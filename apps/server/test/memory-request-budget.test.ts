@@ -16,7 +16,7 @@ import {retainFailureContext} from '../src/execution-failures.js';
 import {materialId} from '../src/materials.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 import {memoryWorkInstruction} from '../src/memory-work-contract.js';
-import {assertMemoryRequestFits,memoryRequestUsage,memoryRequestSizer,type MemoryRequestCapacity} from '../src/memory-request-budget.js';
+import {assertMemoryRequestFits,httpMemoryRequestCapacity,memoryRequestUsage,memoryRequestSizer,type MemoryRequestCapacity} from '../src/memory-request-budget.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryStore} from '../src/memory.js';
@@ -571,4 +571,61 @@ test('multi-chunk batch stops immediately instead of exploding into N single-chu
  assert.equal(job.totalBatches,1,'futile split guard must keep the un-fittable batch intact instead of exploding into 64 single-chunk batches');
  assert.equal(job.batches[0].evidenceRanges.length,64);
  assert.ok(elapsedMs<2000,`expected fast minimal-probe short-circuit, took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('owner retry coalesces over-fragmented untouched pending batches when rebased onto a larger model configuration',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-coalesce-pending-'));
+ const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ let config={owner:'models' as const,fingerprint:'old-98k',revision:1,profileId:'qoder-efficient',provider:'cli-plugin',model:'efficient'};
+ let capacity:MemoryRequestCapacity=httpMemoryRequestCapacity({contextWindow:200_000,maxTokens:65_536});
+ const seenIds=new Set<string>();
+ let extractCalls=0;
+ const empty=(input:MemoryPipelineQuery)=>{
+  if(input.traceContext?.phase==='extract'){extractCalls++;for(const r of input.evidenceRanges??[])seenIds.add(r.id);}
+  return {answer:JSON.stringify({memories:[],coverage:(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
+ };
+ const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',configuration:()=>config,capacity:()=>capacity},phases:{defaultReviewMode:'independent',query:async input=>empty(input),review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>empty(request as MemoryPipelineQuery),{strategy})}});
+ t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ sources.register({id:'generated-coalesce',name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
+ const evidenceIds:string[]=[];
+ for(let i=0;i<40;i++){
+  evidenceIds.push((await sources.upsert('generated-coalesce',{externalId:String(i),revision:'1',text:`第${i}段：合成录音短句用于验证模型窗口扩容后合并未执行碎片批次。`,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
+ }
+ // Create a job and simulate an older exploded state: 1 completed superseded parent + 40 fragmented 1-chunk pending children under old-98k config.
+ const job=pipeline.create({evidenceIds});
+ const originalBatchRow=store.db.prepare('SELECT id,json FROM memory_batches WHERE job_id=?').get(job.id) as {id:string;json:string};
+ const origBatch=JSON.parse(originalBatchRow.json);
+ const childIds:string[]=[];
+ store.db.exec('BEGIN IMMEDIATE');
+ try{
+  for(let i=0;i<origBatch.chunks.length;i++){
+   const chunk=origBatch.chunks[i];
+   const cid=randomUUID();
+   childIds.push(cid);
+   const child={...origBatch,id:cid,index:i+1,status:'pending',attempts:0,memoryIds:[],chunks:[chunk],evidenceRanges:[{id:chunk.id,offset:chunk.offset,length:chunk.length}],coverage:origBatch.coverage?[origBatch.coverage[i]]:undefined};
+   store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(cid,job.id,i+1,JSON.stringify(child));
+   store.db.prepare('INSERT INTO memory_batch_dependencies(batch_id,evidence_id) VALUES(?,?)').run(cid,chunk.id);
+   store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,available_at,lease_until,depends_on,slot,generation,active,optional,ancestors_json,created_at,updated_at,recovery_deadline,error) VALUES(?,?,'memory.batch','memory.batch',?,'blocked',0,0,0,'[]','','',1,0,'[]',1,1,0,'configuration_changed')").run(cid,'memory:'+job.id,JSON.stringify({jobId:job.id,batchId:cid,evidenceIds:[chunk.id]}));
+  }
+  origBatch.status='completed';
+  origBatch.supersededBy=childIds;
+  store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(JSON.stringify(origBatch),origBatch.id);
+  const jobJson=JSON.parse(String(store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json));
+  jobJson.status='waiting_for_model';jobJson.errorCode='configuration_changed';jobJson.configuration=config;jobJson.totalBatches=41;jobJson.completedBatches=1;jobJson.pendingBatches=40;
+  store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(JSON.stringify(jobJson),job.id);
+  store.db.exec('COMMIT');
+ }catch(error){store.db.exec('ROLLBACK');throw error;}
+
+ // Upgrade config fingerprint (200k window) and retry: all 40 fragmented pending batches must coalesce into 1 clean batch!
+ config={...config,fingerprint:'new-200k',revision:2};
+ capacity=httpMemoryRequestCapacity({contextWindow:200_000,maxTokens:65_536});
+ const done=await pipeline.retry(job.id);
+ assert.equal(done.status,'completed');
+ const leafBatches=done.batches.filter(b=>!b.supersededBy?.length);
+ assert.equal(leafBatches.length,1,`expected 40 fragmented pending batches to coalesce into 1 leaf batch under 200k window, got ${leafBatches.length}`);
+ assert.equal(extractCalls,1,'coalesced job should make only 1 extract call instead of 40');
+ assert.equal(seenIds.size,40,'every single original chunk must be preserved and processed');
+ const updatedParent=done.batches.find(b=>b.id===origBatch.id)!;
+ assert.deepEqual(updatedParent.supersededBy,[leafBatches[0].id],'supersededBy must point to the coalesced batch');
+ assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,40);
 });

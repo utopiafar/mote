@@ -151,7 +151,9 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
           const currentPhase=step.kind.startsWith('memory.phase.')&&batch?.generationContract!==undefined&&step.input.generation===batch.generationContract;
           const waitingForAuthority=(parent||currentPhase)&&batch?.status==='pending'&&batch.errorCode==='background_model_authorization_required'&&
             step.state==='waiting'&&step.error==='background_model_authorization_required';
-          if(selectingModel||waitingForAuthority||options.batchId&&(parent||currentPhase))control.renewOwnerRetryAuthority(step);
+          const waitingForModel=(parent||currentPhase)&&job.status==='waiting_for_model'&&
+            ['configuration_changed','model_unconfigured'].includes(job.errorCode??'')&&step.state==='blocked';
+          if(selectingModel||waitingForAuthority||waitingForModel||options.batchId&&(parent||currentPhase))control.renewOwnerRetryAuthority(step);
         }
         return pipeline.acceptRetry(id,true,options.modelProfileId,{quotaOnly:options.quotaOnly,batchId:options.batchId});
       });
@@ -163,12 +165,14 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
         limit:z.number().int().min(1).max(500).default(200),
       }).strict().parse(req.body??{});
       const errorCodeSet=errorCodes?new Set(errorCodes):undefined;
+      const includeModelWait=Boolean(errorCodeSet&&(errorCodeSet.has('configuration_changed')||errorCodeSet.has('model_unconfigured')));
       const candidates=dependencies.store.db.prepare(
         `SELECT j.id FROM memory_jobs j
          WHERE json_extract(j.json,'$.status')='failed'
             OR (json_extract(j.json,'$.status') IN ('completed','queued') AND EXISTS (
               SELECT 1 FROM memory_batches b WHERE b.job_id=j.id AND json_extract(b.json,'$.status')='failed'
             ))
+            ${includeModelWait?"OR json_extract(j.json,'$.status')='waiting_for_model'":''}
          ORDER BY COALESCE(json_extract(j.json,'$.updatedAt'),j.created_at) DESC, j.id ASC`,
       ).all() as {id:string}[];
       const jobIds:string[]=[];
@@ -187,6 +191,10 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
         const failedBatches=job.batches.filter(batch=>batch.status==='failed');
         const retryableBatches=failedBatches.filter(batch=>batch.errorCode!=='memory_context_required');
         const hasRetryableInputPlan=Boolean(retryableInputPlanStmt.get(job.id));
+        const isRetryableModelWait=Boolean(
+          includeModelWait&&job.status==='waiting_for_model'&&job.errorCode&&errorCodeSet!.has(job.errorCode)&&
+          job.batches.some(batch=>batch.status==='pending'||batch.status==='failed'),
+        );
         if(errorCodeSet){
           const jobCodes=new Set<string>([
             ...(job.errorCode?[job.errorCode]:[]),
@@ -194,7 +202,8 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
           ]);
           const matchesFilter=[...jobCodes].some(code=>errorCodeSet.has(code));
           if(!matchesFilter)continue;
-          const retryableMatches=retryableBatches.some(batch=>batch.errorCode!==undefined&&errorCodeSet.has(batch.errorCode))
+          const retryableMatches=isRetryableModelWait
+            ||retryableBatches.some(batch=>batch.errorCode!==undefined&&errorCodeSet.has(batch.errorCode))
             ||Boolean(job.errorCode&&errorCodeSet.has(job.errorCode)&&(retryableBatches.length>0||hasRetryableInputPlan));
           if(!retryableMatches){
             if(failedBatches.some(batch=>batch.errorCode==='memory_context_required'&&errorCodeSet.has('memory_context_required'))){
@@ -207,7 +216,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
         }
         if(['paused','pausing','cancelled'].includes(job.status)){recordSkip(job.status);continue;}
         if(job.status==='running'){recordSkip('already_running');continue;}
-        if(!retryableBatches.length&&!hasRetryableInputPlan){
+        if(!retryableBatches.length&&!hasRetryableInputPlan&&!isRetryableModelWait){
           if(failedBatches.length>0&&failedBatches.every(batch=>batch.errorCode==='memory_context_required')){
             recordSkip('memory_context_required');
           }else{
