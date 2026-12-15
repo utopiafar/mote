@@ -160,6 +160,10 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   const singleOpPlan=planText(db,"SELECT e.* FROM jobs e WHERE e.pool=? AND e.state='waiting' AND e.available_at=0 AND e.operation_id=? AND e.kind=? ORDER BY e.created_at, e.rowid",'memory.batch','memory:1','memory.batch');
   assert.match(singleOpPlan,/SEARCH e USING INDEX jobs_ready_schedule \(pool=\? AND state=\? AND available_at=\? AND operation_id=\?\)/);
 
+  // EvidenceStore.activity() filters captures to screen/activity in SQL using captures_source instead of scanning file/note/memory blobs
+  const activityPlan=planText(db,"SELECT * FROM captures WHERE json_extract(json,'$.source') IN ('screen','activity') ORDER BY captured_at ASC,id ASC");
+  assert.match(activityPlan,/SEARCH captures USING INDEX captures_source/);
+
   // StorageLedger maxAgeMs caches logicalBytes across background writes while exact logicalBytes() stays fresh
   await node.store.measureLogicalStorageAsync();
   const cachedBefore=node.store.logicalBytes({maxAgeMs:60000});

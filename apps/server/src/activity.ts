@@ -20,7 +20,8 @@ const memoryRanks:Record<string,number>={running:6,pausing:6,waiting_for_model:5
 const memoryRankSql=(value:string)=>`CASE ${value} ${Object.entries(memoryRanks).map(([name,rank])=>`WHEN '${name}' THEN ${rank}`).join(' ')} ELSE 2 END`;
 const publicRankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'needs_input' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'waiting' THEN 2 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'excluded' THEN -2 ELSE CASE WHEN ${value} IS NULL THEN NULL ELSE 2 END END`;
 const grantArraySql=(ref:string)=>`CASE WHEN json_type(${ref}.json,'$.automaticGrants')='array' THEN json_extract(${ref}.json,'$.automaticGrants') WHEN json_type(${ref}.json,'$.automaticGrant')='object' THEN json_array(json_extract(${ref}.json,'$.automaticGrant')) ELSE json('[]') END`;
-const leafBatchRankSql=(ref:string)=>`max(${memoryRankSql(`json_extract(${ref}.json,'$.status')`)},CASE WHEN json_extract(${ref}.json,'$.status')='invalidated' THEN 4 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='needs_owner_input' OR (json_extract(cov.value,'$.state')='needs_context' AND json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL)) THEN 5 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='stale') THEN 4 WHEN EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state')='failed') THEN 3 ELSE -1 END)`;
+const leafBatchRankSql=(ref:string)=>`max(${memoryRankSql(`json_extract(${ref}.json,'$.status')`)},CASE WHEN json_extract(${ref}.json,'$.status')='invalidated' THEN 4 WHEN json_type(${ref}.json,'$.coverage')='array' THEN coalesce((SELECT max(CASE json_extract(cov.value,'$.state') WHEN 'needs_owner_input' THEN 5 WHEN 'needs_context' THEN CASE WHEN json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL THEN 5 ELSE -1 END WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 ELSE -1 END) FROM json_each(${ref}.json,'$.coverage') cov),-1) ELSE -1 END)`;
+const leafBatchCardRankSql=(ref:string)=>`CASE WHEN json_extract(${ref}.json,'$.status') IN ('running','pausing') THEN 6 WHEN json_extract(${ref}.json,'$.status')='completed' AND NOT (json_type(${ref}.json,'$.coverage')='array' AND EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state') IN ('needs_owner_input','stale','failed') OR (json_extract(cov.value,'$.state')='needs_context' AND json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL))) THEN 0 ELSE 2 END`;
 function aggregate(values:WorkState[]):WorkState {if(!values.length)return 'waiting';for(const candidate of ['running','needs_input','stale','failed','waiting'] as const)if(values.includes(candidate))return candidate;return values.includes('cancelled')?'cancelled':values.every(value=>value==='excluded')?'excluded':'completed';}
 const goalKeys:Record<string,string>={image:moteText('理解图片'),file:moteText('整理文件'),capture:moteText('理解采集内容'),memory:moteText('整理记忆'),workflow:moteText('整理上下文'),import:moteText('导入资料'),query:moteText('回答问题'),insight:moteText('生成生活回顾'),embedding:moteText('准备检索资料'),'material-index':moteText('建立资料索引'),'recording-sync':moteText('同步录音'),'material-organizer':moteText('整理资料')};
 const destinations:Record<string,string>={image:'library',file:'files',capture:'timeline',memory:'memories',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library','recording-sync':'connections','material-organizer':'library'};
@@ -242,17 +243,23 @@ export class ActivityProjection {
      json_extract(j.json,'$.cancellationCause') cancellation_cause
     FROM candidate c JOIN memory_jobs j ON j.id=c.id
    ),
-   leaf_batches AS MATERIALIZED (
+   high_running AS (
+    SELECT DISTINCT jm.id job_id
+    FROM job_meta jm JOIN memory_batches b ON b.job_id=jm.id AND json_extract(b.json,'$.status') IN ('running','pausing')
+    WHERE jm.job_rank=5 AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+   ),
+   low_leaf_batches AS MATERIALIZED (
     SELECT b.id,b.job_id,${leafBatchRankSql('b')} batch_rank
-    FROM candidate c JOIN memory_batches b ON b.job_id=c.id
-    WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+    FROM job_meta jm JOIN memory_batches b ON b.job_id=jm.id
+    WHERE jm.job_rank<5 AND jm.job_rank!=-1 AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
    ),
    batch_max AS (
-    SELECT job_id,max(batch_rank) max_rank FROM leaf_batches GROUP BY job_id
+    SELECT job_id,max(batch_rank) max_rank FROM low_leaf_batches GROUP BY job_id
    ),
    base_ranks AS MATERIALIZED (
-    SELECT jm.id,jm.job_rank,jm.cancellation_cause,coalesce(bm.max_rank,-2) batch_rank
-    FROM job_meta jm LEFT JOIN batch_max bm ON bm.job_id=jm.id
+    SELECT jm.id,jm.job_rank,jm.cancellation_cause,
+     CASE WHEN jm.job_rank=6 THEN 6 WHEN jm.job_rank=5 THEN CASE WHEN hr.job_id IS NOT NULL THEN 6 ELSE -2 END ELSE coalesce(bm.max_rank,-2) END batch_rank
+    FROM job_meta jm LEFT JOIN high_running hr ON hr.job_id=jm.id LEFT JOIN batch_max bm ON bm.job_id=jm.id
    ),
    uncovered_candidates(id) AS MATERIALIZED (
     SELECT id FROM base_ranks WHERE job_rank!=-1 AND max(job_rank,batch_rank)<2
@@ -274,7 +281,7 @@ export class ActivityProjection {
    SELECT br.id,
     CASE
      WHEN br.job_rank=-1 THEN
-      CASE WHEN br.cancellation_cause='authority' AND EXISTS(SELECT 1 FROM leaf_batches lb WHERE lb.job_id=br.id AND ${pendingQuestion}) THEN 5 ELSE -1 END
+      CASE WHEN br.cancellation_cause='authority' AND EXISTS(SELECT 1 FROM memory_batches lb WHERE lb.job_id=br.id AND coalesce(json_array_length(lb.json,'$.supersededBy'),0)=0 AND ${pendingQuestion}) THEN 5 ELSE -1 END
      ELSE
       max(br.job_rank,br.batch_rank,CASE WHEN uj.job_id IS NOT NULL THEN 2 ELSE -2 END)
     END rank
@@ -375,7 +382,7 @@ export class ActivityProjection {
     FROM json_each(?)
    ),
    leaf_batches AS MATERIALIZED (
-    SELECT b.id,b.job_id,b.json,${leafBatchRankSql('b')} rank
+    SELECT b.id,b.job_id,b.json,${leafBatchCardRankSql('b')} rank
     FROM selected s JOIN memory_batches b ON b.job_id=s.id
     WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
    ),
@@ -389,7 +396,7 @@ export class ActivityProjection {
    ),
    all_outputs(memory_id) AS (
     SELECT CAST(o.value AS TEXT) FROM selected s,json_each(s.json,'$.memoryIds') o
-    UNION SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_batches b ON b.job_id=s.id,json_each(b.json,'$.memoryIds') o
+    UNION SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_batches b ON b.job_id=s.id AND json_array_length(b.json,'$.memoryIds')>0,json_each(b.json,'$.memoryIds') o
    ),
    records AS (
     SELECT i.item_key,CASE WHEN j.status='cancelled' AND coalesce(c.state,'')!='completed' THEN CASE WHEN ${pendingQuestion} THEN 'needs_input' ELSE 'cancelled' END ELSE coalesce(c.state,CASE WHEN NOT EXISTS(SELECT 1 FROM leaf_batches b WHERE b.job_id=j.id) AND j.status!='completed' THEN CASE j.status WHEN 'queued' THEN 'waiting' WHEN 'waiting_for_model' THEN 'needs_input' WHEN 'waiting_for_input' THEN 'needs_input' WHEN 'paused' THEN 'needs_input' WHEN 'pausing' THEN 'running' ELSE j.status END ELSE 'waiting' END) END state

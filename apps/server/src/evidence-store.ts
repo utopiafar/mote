@@ -733,7 +733,8 @@ export class EvidenceStore {
     // A filtered query must not reassign another app's already measured interval to its own samples.
     const extended:Range={deviceId:range.deviceId,sourceIds:range.sourceIds,after:range.after?new Date(Date.parse(range.after)-21600000).toISOString():undefined,before:range.before?new Date(Date.parse(range.before)+300000).toISOString():undefined};
     const {where,values}=this.clauses(extended);
-    const rows=this.db.prepare(`SELECT * FROM captures${where} ORDER BY captured_at ASC,id ASC`).all(...values) as unknown as Row[];
+    const sourceWhere=where?`${where} AND json_extract(json,'$.source') IN ('screen','activity')`:" WHERE json_extract(json,'$.source') IN ('screen','activity')";
+    const rows=this.db.prepare(`SELECT * FROM captures${sourceWhere} ORDER BY captured_at ASC,id ASC`).all(...values) as unknown as Row[];
     type Counts={durationMs:number;captures:number;activityEvents:number;contentCaptures:number};
     const apps=new Map<string,Counts&{appId:string;appName:string}>(),devices=new Map<string,Counts&{deviceId:string;deviceName:string}>(),ends=new Map<string,number>();
     const lower=range.after?Date.parse(range.after):-Infinity,upper=range.before?Date.parse(range.before):Infinity;
