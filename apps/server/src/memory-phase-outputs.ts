@@ -147,21 +147,29 @@ export class MemoryPhaseOutputs {
   return extractionFailure;
  }
  /** A successful model transport can explicitly report incomplete evaluation.
-  * An owner retry must re-review it, never replay that saved verdict forever. */
+  * An owner retry must re-evaluate it rather than replaying the saved verdict
+  * forever: in two-pass mode, re-review while preserving the valid extraction
+  * draft; in direct single-pass mode (no review phase), discard the saved
+  * extract output and retry extract. */
  retryReview(batchId:string,ownerAction:boolean,generation?:string){
-  const rows=this.store.db.prepare(`SELECT id,state,active,json_extract(input,'$.generation') generation FROM jobs WHERE (kind='memory.phase' OR kind LIKE 'memory.phase.%') AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')='review' AND state IN ('waiting','succeeded','failed','blocked') ORDER BY rowid DESC`).all(batchId) as {id:string;state:string;active:number;generation:string|null}[];
-  let retried=false;
-  const retireIds:string[]=[];
-  for(const row of rows){
-   const matches=!generation||row.generation===generation;
-   if(!retried&&row.active&&matches&&['succeeded','failed','blocked'].includes(row.state)){
-    this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").run('mpo:'+row.id);
-    this.engine.retry(row.id,ownerAction);
-    retried=true;
-    continue;
+  const retryPhase=(phase:'extract'|'review')=>{
+   const rows=this.store.db.prepare(`SELECT id,state,active,json_extract(input,'$.generation') generation FROM jobs WHERE (kind='memory.phase' OR kind LIKE 'memory.phase.%') AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')=? AND state IN ('waiting','succeeded','failed','blocked') ORDER BY rowid DESC`).all(batchId,phase) as {id:string;state:string;active:number;generation:string|null}[];
+   let retried=false;
+   const retireIds:string[]=[];
+   for(const row of rows){
+    const matches=!generation||row.generation===generation;
+    if(!retried&&row.active&&matches&&['succeeded','failed','blocked'].includes(row.state)){
+     this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").run('mpo:'+row.id);
+     if(phase==='extract')this.discardExtraction(batchId);
+     this.engine.retry(row.id,ownerAction);
+     retried=true;
+     continue;
+    }
+    if(row.state==='waiting')retireIds.push(row.id);
    }
-   if(row.state==='waiting')retireIds.push(row.id);
-  }
-  if(retireIds.length)this.engine.retireWaitingSteps(retireIds,'superseded');
+   if(retireIds.length)this.engine.retireWaitingSteps(retireIds,'superseded');
+   return retried;
+  };
+  if(!retryPhase('review'))retryPhase('extract');
  }
 }
