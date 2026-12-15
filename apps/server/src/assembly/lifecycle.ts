@@ -1,4 +1,4 @@
-import type {IntervalHistogram} from 'node:perf_hooks';
+import type {monitorEventLoopDelay} from 'node:perf_hooks';
 import type {FastifyInstance} from 'fastify';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ServerResources} from '../server-resources.js';
@@ -27,7 +27,7 @@ export interface ServerLifecycleHookDependencies {
   readonly configurationPlatform:ConfigurationPlatform;
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly executionPlatform:ExecutionPlatform;
-  readonly eventLoop:IntervalHistogram;
+  readonly eventLoop:ReturnType<typeof monitorEventLoopDelay>;
   readonly queryRuns:QueryRuns;
   readonly memoryLifecycleService:Pick<MemoryLifecycleServicePlatform,'quiesce'>;
   readonly memoryPhasePipeline:Pick<MemoryPhasePipelinePlatform,'quiesce'>;
