@@ -154,6 +154,12 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   const withMemPlan=planText(db,"SELECT count(DISTINCT refs.value) AS n FROM memory_batches b, json_each(b.json,'$.memoryIds') refs WHERE b.job_id=? AND json_array_length(b.json,'$.memoryIds')>0",'job-1');
   assert.match(withMemPlan,/memory_batches_with_memories/);
 
+  // jobs_ready_schedule makes JobQueue tiered fairness scheduling index-covered and O(K)
+  const groupPlan=planText(db,"SELECT operation_id, MIN(created_at) FROM jobs WHERE pool=? AND state='waiting' AND available_at=0 GROUP BY operation_id",'memory.batch');
+  assert.match(groupPlan,/SEARCH jobs USING COVERING INDEX jobs_ready_schedule \(pool=\? AND state=\? AND available_at=\?\)/);
+  const singleOpPlan=planText(db,"SELECT e.* FROM jobs e WHERE e.pool=? AND e.state='waiting' AND e.available_at=0 AND e.operation_id=? AND e.kind=? ORDER BY e.created_at, e.rowid",'memory.batch','memory:1','memory.batch');
+  assert.match(singleOpPlan,/SEARCH e USING INDEX jobs_ready_schedule \(pool=\? AND state=\? AND available_at=\? AND operation_id=\?\)/);
+
   // StorageLedger maxAgeMs caches logicalBytes across background writes while exact logicalBytes() stays fresh
   await node.store.measureLogicalStorageAsync();
   const cachedBefore=node.store.logicalBytes({maxAgeMs:60000});
