@@ -23,6 +23,7 @@ import {assertSourceContextDependencies,combineSourceContextDependencies,liveSou
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
+import {encodeMemoryPrivate} from './plugins/memory-private-storage.js';
 import type {ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
 
@@ -208,6 +209,50 @@ export class AssistantFollowup {
   private readonly requestCapacity?:(input?:Pick<QueryInput,'modelProfileId'|'modelOverride'|'modelBudget'>)=>AssistantRequestCapacity|undefined,
   private readonly defaultTimeZone?:()=>string){
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);this.files=new FileObservationReader(reader);
+  this.pruneSettledAutomaticFollowups();
+ }
+ private static readonly SETTLED_PRUNE_KEY='assistant-followup-prune-v1';
+ private isSettledSnapshot(value:unknown):value is {settled:true;input:Input;admission:Snapshot['admission'];batchId:string}{
+  return Boolean(value&&typeof value==='object'&&(value as {settled?:unknown}).settled===true);
+ }
+ /** Slim persisted payloads and redundant task_evidence on settled automatic
+  * assistant-followup operations (keeping head rows + tiny summary result).
+  * Never touches user-initiated assistant.task, manual followups, or active/blocked work. */
+ private pruneSettledAutomaticFollowup(operationId:string){
+  if(!operationId.startsWith('assistant-followup:'))return;
+  const db=this.store.db;
+  const head=db.prepare("SELECT id,state,input_json FROM task_records WHERE operation_id=? AND kind='assistant.followup'").get(operationId) as {id:string;state:string;input_json:string|null}|undefined;
+  if(!head||!['succeeded','cancelled','stale'].includes(head.state))return;
+  let parsed:Record<string,unknown>|undefined;
+  if(head.input_json){
+   try{parsed=JSON.parse(head.input_json.startsWith('json:')?head.input_json.slice(5):head.input_json) as Record<string,unknown>;}catch{return;}
+   const admission=(parsed?.admission as {kind?:unknown}|undefined)?.kind;
+   if(admission!=='automatic')return;
+  }
+  const own=!db.isTransaction;
+  if(own)db.exec('BEGIN IMMEDIATE');
+  try{
+   db.prepare("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE operation_id=? AND kind IN ('batch','batch.item') AND (input_json IS NOT NULL OR result_json IS NOT NULL)").run(operationId);
+   if(head.state==='succeeded'&&parsed&&!parsed.settled&&parsed.input&&parsed.admission&&typeof parsed.batchId==='string'){
+    const compact=encodeMemoryPrivate(this.store,{settled:true,input:parsed.input,admission:parsed.admission,batchId:parsed.batchId});
+    db.prepare('UPDATE task_records SET input_json=? WHERE id=?').run(compact,head.id);
+   }else if(head.state!=='succeeded'){
+    db.prepare('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=? AND (input_json IS NOT NULL OR result_json IS NOT NULL)').run(head.id);
+   }
+   db.prepare("DELETE FROM task_evidence WHERE task_id IN (SELECT id FROM task_records WHERE operation_id=? AND kind IN ('assistant.followup','batch','batch.item'))").run(operationId);
+   if(own)db.exec('COMMIT');
+  }catch(error){
+   if(own&&db.isTransaction)db.exec('ROLLBACK');
+   throw error;
+  }
+ }
+ private pruneSettledAutomaticFollowups(){
+  const db=this.store.db;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return;
+  if(db.prepare('SELECT 1 FROM settings WHERE key=?').get(AssistantFollowup.SETTLED_PRUNE_KEY))return;
+  const ops=db.prepare("SELECT DISTINCT operation_id FROM task_records WHERE operation_id LIKE 'assistant-followup:%' AND kind='assistant.followup' AND state IN ('succeeded','cancelled','stale')").all() as {operation_id:string}[];
+  for(const {operation_id} of ops)this.pruneSettledAutomaticFollowup(operation_id);
+  db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(AssistantFollowup.SETTLED_PRUNE_KEY,'1');
  }
  private resolveTimeZone(explicit?:string,scopeZone?:string){
   return explicit??scopeZone??this.defaultTimeZone?.();
@@ -220,7 +265,11 @@ export class AssistantFollowup {
  private prior(input:Input,admission:Snapshot['admission']){
   const prior=this.store.db.prepare('SELECT id FROM task_records WHERE request_id=?').get('assistant-followup:'+input.requestId);
   if(!prior)return;
-  const task=this.tasks.get(String(prior.id)),saved=this.snapshot(task);
+  const task=this.tasks.get(String(prior.id));
+  const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
+   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+  });
+  const saved=this.isSettledSnapshot(raw)?raw:(()=>{this.assertDependencies(raw,raw.dependencies);return raw;})();
   if(task.kind!=='assistant.followup'||canonicalRecipeJson(saved.input)!==canonicalRecipeJson(input)||canonicalRecipeJson(saved.admission)!==canonicalRecipeJson(admission))throw new StoreError('Assistant request ID was reused with different input',409);
   return task;
  }
@@ -708,7 +757,7 @@ export class AssistantFollowup {
     }
     await yieldTurn();active();continue;
    }
-   if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);await yieldTurn();active();continue;}
+   if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);this.pruneSettledAutomaticFollowup(task.operationId);await yieldTurn();active();continue;}
    const progress=this.batch.progress(batchId);
    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
     const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='stale')?'stale':'blocked';
@@ -718,6 +767,7 @@ export class AssistantFollowup {
      if(task.state!==nextTaskState)this.tasks.setState(task.id,task.revision,nextTaskState);
      if(!released.length)changes.settle(batchId,state);
     });
+    if(released.length||state==='cancelled'||state==='stale')this.pruneSettledAutomaticFollowup(task.operationId);
     for(const id of released){
      if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
      this.isolatedWorkIds.add(id);
@@ -729,6 +779,7 @@ export class AssistantFollowup {
     const result=await this.finish(task.id,active);
     await yieldTurn();active();
     changes.complete(batchId,result);
+    this.pruneSettledAutomaticFollowup(task.operationId);
    }
    catch(error){active();this.reportFailure(task.id,error);
     const current=this.tasks.get(task.id);
@@ -740,6 +791,7 @@ export class AssistantFollowup {
      if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
      if(!released.length)changes.settle(batchId,'blocked');
     });
+    if(released.length)this.pruneSettledAutomaticFollowup(task.operationId);
     for(const id of released){
      if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
      this.isolatedWorkIds.add(id);
@@ -1172,8 +1224,15 @@ export class AssistantFollowup {
  async finish(taskId:string,assertActive:()=>void=()=>{}){
   assertActive();
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
+  if(task.state==='succeeded'){
+   const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
+    if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+   });
+   if(this.isSettledSnapshot(raw))return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{})!;
+   this.assertDependencies(raw,raw.dependencies);
+   return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(raw,ids))!;
+  }
   const snapshot=this.snapshot(task),check=(ids:readonly string[])=>this.assertDependencies(snapshot,ids);
-  if(task.state==='succeeded')return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,check)!;
   const result=this.batch.result(snapshot.batchId) as (ReturnType<BatchProcessing['result']>&{evidenceReadRanges?:readonly {id:string;offset:number;length:number}[]})|undefined;
   if(!result)throw new StoreError('Assistant analysis is not complete',409);
   const readRanges=result.evidenceReadRanges;
@@ -1347,8 +1406,11 @@ export class AssistantFollowup {
  progress(taskId:string){
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(task.state==='cancelled'||task.state==='stale')return {task};
-  const snapshot=this.snapshot(task);
-  return {task,batch:this.batch.progress(snapshot.batchId)};
+  const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
+   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+  });
+  const batchId=this.isSettledSnapshot(raw)?raw.batchId:(()=>{this.assertDependencies(raw,raw.dependencies);return raw.batchId;})();
+  return {task,batch:this.batch.progress(batchId)};
  }
  private assertRetryable(task:TaskRecord,snapshot:Snapshot){
   this.assertSnapshot(snapshot);
@@ -1389,9 +1451,16 @@ export class AssistantFollowup {
  }
  result(taskId:string,scope:QueryScope){
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.state!=='succeeded')return;
-  const snapshot=this.snapshot(task);
-  if(!scopeContains(queryScopeSchema.parse(scope),snapshot.input.scope))return;
-  return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(snapshot,ids));
+  const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
+   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
+  });
+  if(this.isSettledSnapshot(raw)){
+   if(!scopeContains(queryScopeSchema.parse(scope),raw.input.scope))return;
+   return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{});
+  }
+  this.assertDependencies(raw,raw.dependencies);
+  if(!scopeContains(queryScopeSchema.parse(scope),raw.input.scope))return;
+  return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(raw,ids));
  }
  cancel(taskId:string){
   const saved=this.tasks.get(taskId);if(saved.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
