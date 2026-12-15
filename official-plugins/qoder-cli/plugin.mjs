@@ -325,6 +325,7 @@ export const cliRuntimeDriver = Object.freeze({
     images: true,
     importWorkspace: true,
     resumeRepair: true,
+    contextWindow: 200_000,
     reasoningEfforts: Object.freeze(['auto', 'off', 'low', 'medium', 'high']),
   }),
 

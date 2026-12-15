@@ -687,34 +687,48 @@ export class MemoryPipeline {
     const pipeline=this;
     const fits=function*(batch:StoredBatch):Generator<void,boolean,void>{
       yield;
-      const input=pipeline.modelInput(activeJob,batch,batch.chunks,records,sizing),strategy=batch.strategy?pipeline.strategies.resolvePinned(batch.strategy).review:undefined,review=Boolean(pipeline.options.phases.review&&strategy!==null);
+      const input=pipeline.modelInput(activeJob,batch,batch.chunks,records,sizing),strategy=batch.strategy?pipeline.strategies.resolvePinned(batch.strategy).review:undefined,directExtraction=batch.strategy?strategy===null:pipeline.options.phases.defaultReviewMode==='direct',review=Boolean(pipeline.options.phases.review&&!directExtraction);
       const planned=review?{...input,question:memoryReviewQuestion(input,strategy??undefined)+memoryReviewRequestSuffix(input,{readBackground:input.evidenceReadRangeFormat==='paged'&&memoryReviewSupportsEdits(input),compact:memoryReviewSupportsEdits(input)}),taskContext:{turns:[],...input.taskContext,untrustedMemoryDraft:{memories:[],coverage:[]}}}:input;
       return measure(planned,review?capacity.draftTokens:0).fits;
+    };
+    const minimalProbeCache=new Map<string,boolean>();
+    const minimalProbeFits=function*(batch:StoredBatch,limited:StoredBatch):Generator<void,boolean,void>{
+      if(!batch.chunks.length)return false;
+      const singleChunkId=batch.chunks.length===1?batch.chunks[0].id:'';
+      const key=JSON.stringify([singleChunkId,batch.strategy?.recipe.fingerprint??'',batch.strategy?.review?.fingerprint??'',batch.workContract??'',(batch.contextChunks??[]).map(c=>c.key)]);
+      const cached=minimalProbeCache.get(key);
+      if(cached!==undefined)return cached;
+      let shortest=batch.chunks[0];
+      for(const chunk of batch.chunks){
+        const curImg=sizing.images.has(chunk.id)?1:0,bestImg=sizing.images.has(shortest.id)?1:0;
+        if(curImg<bestImg||(curImg===bestImg&&chunk.length<shortest.length))shortest=chunk;
+      }
+      const probe=pipeline.minimalChunkProbe(activeJob,batch,shortest,records,refsByEvidence,sizing.images)??shortest;
+      const probeRead=[{id:probe.id,offset:probe.offset,length:probe.length},...(batch.contextChunks??[]).map(({id,offset,length})=>({id,offset,length}))];
+      const probeScope=pipeline.sliceBatchScope(activeJob,batch,[probe]);
+      const ok=yield* fits({...limited,...probeScope,chunks:[probe],evidenceRanges:[{id:probe.id,offset:probe.offset,length:probe.length}],readRanges:probeRead});
+      minimalProbeCache.set(key,ok);
+      return ok;
     };
     const bound=function*(batch:StoredBatch,requiredOnly=false):Generator<void,StoredBatch[],void>{
       const initial=[...batch.chunks,...(batch.contextChunks??[])];
       const required=initial.map(({id,offset,length})=>({id,offset,length}));
       const limited={...batch,readRanges:required};
       if(batch.splitForCapacityRetry||!(yield* fits(limited))){
+        // Never recursively explode a batch into N doomed 1-chunk batches when
+        // fixed framing/prompt/review overhead alone already exceeds model capacity.
+        const probeFits=yield* minimalProbeFits(batch,limited);
         let halves:Chunk[][]|undefined;
-        if(batch.chunks.length>=2){
+        if(probeFits&&batch.chunks.length>=2){
           const middle=Math.ceil(batch.chunks.length/2);
           halves=[batch.chunks.slice(0,middle),batch.chunks.slice(middle)];
-        }else if(batch.chunks.length===1){
+        }else if(probeFits&&batch.chunks.length===1){
           const parentChunk=batch.chunks[0];
           const split=pipeline.splitOversizedChunk(activeJob,batch,parentChunk,records,refsByEvidence,sizing.images);
           if(split){
-            const probe=pipeline.minimalChunkProbe(activeJob,batch,parentChunk,records,refsByEvidence,sizing.images);
-            let probeFits=true;
-            if(probe){
-              const probeRead=[{id:probe.id,offset:probe.offset,length:probe.length},...(batch.contextChunks??[]).map(({id,offset,length})=>({id,offset,length}))];
-              probeFits=yield* fits({...limited,chunks:[probe],evidenceRanges:[{id:probe.id,offset:probe.offset,length:probe.length}],readRanges:probeRead});
-            }
-            if(probeFits){
-              chunkSplits.set(parentChunk.key,[split[0],split[1]]);
-              activeJob.authorizedChunks=expandChunkSplits(activeJob.authorizedChunks,new Map([[parentChunk.key,[split[0],split[1]]]]));
-              halves=[[split[0]],[split[1]]];
-            }
+            chunkSplits.set(parentChunk.key,[split[0],split[1]]);
+            activeJob.authorizedChunks=expandChunkSplits(activeJob.authorizedChunks,new Map([[parentChunk.key,[split[0],split[1]]]]));
+            halves=[[split[0]],[split[1]]];
           }
         }
         // An indivisible range (or one whose fixed overhead alone exceeds capacity,

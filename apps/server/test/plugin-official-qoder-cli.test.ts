@@ -299,6 +299,7 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
   assert.equal(realUsage?.type === 'usage' ? realUsage.usage.complete : true, undefined);
   const realFinish = Array.isArray(parsedNonZeroUsage) ? parsedNonZeroUsage.find(e => e.type === 'finish') : undefined;
   assert.equal(realFinish?.type === 'finish' ? realFinish.reason : '', 'stop');
+  assert.equal(driver.capabilities.contextWindow, 200_000);
 });
 
 test('qoder-cli official plugin installs, probes, lists models, passes connection test, and toggles live availability', async t => {
@@ -632,8 +633,9 @@ test('cli-plugin memory extraction splits oversized multi-chunk jobs against the
   await api('POST', `/api/plugin-instances/${readyInst.id}/enable`, {expectedRevision: readyInst.revision, operationId: randomUUID()});
   await waitFor(async () => Boolean((await api<ModelSettingsView>('GET', '/api/model-settings')).json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id)), 'cliRuntimes active');
 
-  // Bind a cli-plugin profile with a tight contextWindow (12k total, 4k maxTokens -> ~6.8k input allowance)
-  // so 4 captures totaling ~9.6k chars (< default 12k batchCharacters) still exceed the CLI context window
+  // Bind a cli-plugin profile with a tight contextWindow (30k total, 4k maxTokens -> ~23k input allowance)
+  // so 1-2 captures fit alongside the ~16.3k fixed extraction envelope, while 4 captures totaling ~9.6k chars
+  // (< default 12k batchCharacters) still exceed the CLI context window (~29.6k input tokens)
   // and must be split by requestCapacity (with explicit readRanges) rather than failing pre-spawn.
   const mv1 = await api<ModelSettingsView>('GET', '/api/model-settings');
   const profRes = await api('PUT', '/api/model-settings/profiles/qoder-cap', {
@@ -646,7 +648,7 @@ test('cli-plugin memory extraction splits oversized multi-chunk jobs against the
       baseUrl: '',
       model: 'efficient',
       reasoningEffort: 'auto',
-      contextWindow: 12_000,
+      contextWindow: 30_000,
       maxTokens: 4_000,
       modelRequestTimeoutMs: null,
       agentTimeoutMs: 30_000,

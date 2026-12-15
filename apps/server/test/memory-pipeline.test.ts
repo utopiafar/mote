@@ -913,4 +913,24 @@ test('Memory reports invalid_datetime guidance and batches multi-candidate schem
   assert.equal(multiCandidate.memoryRepair,undefined,'multi-candidate schema issues require a full-object repair');
   for(let i=0;i<3;i++)assert.ok(multiCandidate.feedback.includes(`memories[${i}].validFrom (invalid_datetime)`));
   assert.match(multiCandidate.feedback,/RFC 3339/);
+
+  // Cross-field candidate schema rules (e.g. missing evidence across 4 candidates) also batch into one full repair turn.
+  const populated=JSON.parse(fixtureMemoryResult(memories,base).answer).memories[0];
+  const noEvidence={...populated};
+  delete noEvidence.evidence;
+  const rejectedRaw=(rows:Record<string,unknown>[])=>{
+    try{memories.extract({...base,answer:JSON.stringify({memories:rows})},'fixture');}
+    catch(error){assert.ok(error instanceof MemoryOutputValidationError);return error;}
+    assert.fail('Expected schema rejection');
+  };
+  const multiMissingEvidence=rejectedRaw([
+    {...noEvidence,title:'Missing 0'},
+    {...noEvidence,title:'Missing 1'},
+    {...noEvidence,title:'Missing 2'},
+    {...noEvidence,title:'Missing 3'},
+  ]);
+  assert.equal(multiMissingEvidence.code,'schema');
+  assert.equal(multiMissingEvidence.details.schemaIssues?.length,4);
+  assert.equal(multiMissingEvidence.memoryRepair,undefined);
+  for(let i=0;i<4;i++)assert.ok(multiMissingEvidence.feedback.includes(`memories[${i}].evidence (missing_admission_or_evidence)`));
 });
