@@ -323,6 +323,51 @@ test('explicit incomplete assessment remains unfinished until an owner retries i
  const recovered=await f.pipeline.retry(job.id);assert.equal(recovered.status,'completed');assert.equal(recovered.memoryIds.length,1);assert.equal(f.extracts.length,2,'the new generation includes its prior incomplete inspection');assert.deepEqual(f.extracts[1].evidenceRanges,f.extracts[0].evidenceRanges);assert.ok((f.extracts[1].taskContext!.memoryWork as {history:{targets:MemoryWorkMember[]}[]}).history.some(inspection=>inspection.targets.some(target=>target.state==='incomplete')));assert.equal(f.reviews.length,calls+1);assert.equal(recovered.batches[0].reviewReceipt?.reviewRunId,'generated-owner-retried-review');assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
 });
 
+test('direct single-pass incomplete assessment discards its saved extract verdict and re-runs on owner retry',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-range-direct-incomplete-'));
+ const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const extracts:MemoryPipelineQuery[]=[];
+ let attempt=0;
+ const pipeline=new MemoryPipeline({
+  store,memories,batchCharacters:12000,
+  models:{configured:()=>true,model:()=>'generated-direct-model'},
+  phases:{
+   defaultReviewMode:'direct',
+   query:async input=>{
+    extracts.push(input);
+    attempt++;
+    const draft=result(input,[{member:work(input).members[0],quote:facts(12)[0]}],`generated-direct-run-${attempt}`);
+    if(attempt===1){
+     const value=JSON.parse(draft.answer);
+     value.coverage[0]={...value.coverage[0],state:'incomplete',reason:'Generated single-pass incomplete evaluation'};
+     return {...draft,answer:JSON.stringify(value)};
+    }
+    return draft;
+   },
+   review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,async()=>{throw new Error('direct single-pass mode must not call review LLM');},{strategy,recipe}),
+  },
+ });
+ t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ sources.register({id:'generated-direct',name:'Generated direct',kind:'custom',deviceId:'generated',platform:'import'});
+ const capture=await sources.upsert('generated-direct',{externalId:'0',revision:'1',text:facts(12).join('\n'),observedAt:at,kind:'file',layer:'original'});
+ const job=pipeline.create({evidenceIds:[capture.id],workPackage:{id:'generated-direct-pkg',goal:'Assess generated range in single-pass mode',instruction:'Complete evaluation on retry'}});
+ const blocked=await pipeline.run(job.id);
+ assert.equal(blocked.status,'failed');
+ assert.equal(blocked.errorCode,'memory_evaluation_incomplete');
+ assert.equal(extracts.length,1);
+ assert.equal(memories.list().length,0);
+ // Re-running without an owner retry must not automatically loop.
+ await pipeline.run(job.id);
+ assert.equal(extracts.length,1);
+ // Owner retry must discard the saved incomplete extract phase output and re-run extract.
+ const recovered=await pipeline.retry(job.id);
+ assert.equal(recovered.status,'completed');
+ assert.equal(recovered.memoryIds.length,1);
+ assert.equal(extracts.length,2,'owner retry must invoke extract again rather than replaying cached incomplete output');
+ assert.ok((extracts[1].taskContext!.memoryWork as {history:{targets:MemoryWorkMember[]}[]}).history.some(inspection=>inspection.targets.some(target=>target.state==='incomplete')));
+ assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
+});
+
 for(const disposition of ['no_candidates','needs_context','needs_owner_input'] as const)test(`attachment-link text gets bounded independent reassessment into ${disposition} without losing assessed siblings`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-link-text-')),calls:QueryInput[]=[],failures:unknown[]=[];
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-link-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:'https://generated.invalid/v1',apiKey:'generated-unused',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,traceEnabled:false,level:'silent'}}};
