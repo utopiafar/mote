@@ -20,8 +20,6 @@ const memoryRanks:Record<string,number>={running:6,pausing:6,waiting_for_model:5
 const memoryRankSql=(value:string)=>`CASE ${value} ${Object.entries(memoryRanks).map(([name,rank])=>`WHEN '${name}' THEN ${rank}`).join(' ')} ELSE 2 END`;
 const publicRankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'needs_input' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'waiting' THEN 2 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'excluded' THEN -2 ELSE CASE WHEN ${value} IS NULL THEN NULL ELSE 2 END END`;
 const grantArraySql=(ref:string)=>`CASE WHEN json_type(${ref}.json,'$.automaticGrants')='array' THEN json_extract(${ref}.json,'$.automaticGrants') WHEN json_type(${ref}.json,'$.automaticGrant')='object' THEN json_array(json_extract(${ref}.json,'$.automaticGrant')) ELSE json('[]') END`;
-const leafBatchRankSql=(ref:string)=>`max(${memoryRankSql(`json_extract(${ref}.json,'$.status')`)},CASE WHEN json_extract(${ref}.json,'$.status')='invalidated' THEN 4 WHEN json_type(${ref}.json,'$.coverage')='array' THEN coalesce((SELECT max(CASE json_extract(cov.value,'$.state') WHEN 'needs_owner_input' THEN 5 WHEN 'needs_context' THEN CASE WHEN json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL THEN 5 ELSE -1 END WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 ELSE -1 END) FROM json_each(${ref}.json,'$.coverage') cov),-1) ELSE -1 END)`;
-const leafBatchCardRankSql=(ref:string)=>`CASE WHEN json_extract(${ref}.json,'$.status') IN ('running','pausing') THEN 6 WHEN json_extract(${ref}.json,'$.status')='completed' AND NOT (json_type(${ref}.json,'$.coverage')='array' AND EXISTS(SELECT 1 FROM json_each(${ref}.json,'$.coverage') cov WHERE json_extract(cov.value,'$.state') IN ('needs_owner_input','stale','failed') OR (json_extract(cov.value,'$.state')='needs_context' AND json_extract(${ref}.json,'$.contextFeedbackChildId') IS NULL))) THEN 0 ELSE 2 END`;
 function aggregate(values:WorkState[]):WorkState {if(!values.length)return 'waiting';for(const candidate of ['running','needs_input','stale','failed','waiting'] as const)if(values.includes(candidate))return candidate;return values.includes('cancelled')?'cancelled':values.every(value=>value==='excluded')?'excluded':'completed';}
 const goalKeys:Record<string,string>={image:moteText('理解图片'),file:moteText('整理文件'),capture:moteText('理解采集内容'),memory:moteText('整理记忆'),workflow:moteText('整理上下文'),import:moteText('导入资料'),query:moteText('回答问题'),insight:moteText('生成生活回顾'),embedding:moteText('准备检索资料'),'material-index':moteText('建立资料索引'),'recording-sync':moteText('同步录音'),'material-organizer':moteText('整理资料')};
 const destinations:Record<string,string>={image:'library',file:'files',capture:'timeline',memory:'memories',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library','recording-sync':'connections','material-organizer':'library'};
@@ -110,10 +108,27 @@ export function retireLegacyActivityState(store:Store){
 /** Reads execution and product receipts directly from canonical tables.
  * It neither reads original content nor makes semantic decisions. */
 export class ActivityProjection {
+ private memoryCache?:{versionKey:string;groups:Map<string,MemoryGroupEntry>;summaries:Array<{id:string;updatedAt:string;rank:number}>;cards:Map<string,ReturnType<ActivityProjection['computeCardStats']>>};
  constructor(private store:Store,private operations:Operations){
   retireLegacyActivityState(store);
  }
  close(){}
+ private dbVersionKey():string{
+  const db=this.store.db;
+  const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
+  const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
+  const changes=Number((db.prepare('SELECT total_changes() AS n').get() as {n:number}).n);
+  return `${schema}:${data}:${changes}`;
+ }
+ private cachedMemorySnapshot(){
+  if(this.store.db.isTransaction)return undefined;
+  const versionKey=this.dbVersionKey();
+  if(this.memoryCache&&this.memoryCache.versionKey===versionKey)return this.memoryCache;
+  const groups=this.memoryGroups();
+  const summaries=this.memoryGroupSummaries(groups);
+  this.memoryCache={versionKey,groups,summaries,cards:new Map()};
+  return this.memoryCache;
+ }
  private has(table:string){return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));}
  private json<T>(table:string,id:string):T|undefined {if(!this.has(table))return;const row=this.store.db.prepare(`SELECT json FROM ${table} WHERE id=?`).get(id);return row?JSON.parse(String(row.json)) as T:undefined;}
  private sourceName(sourceId:string){const source=this.json<{name?:string}>('source_connections',sourceId);return source?.name??moteText('历史资料');}
@@ -248,13 +263,31 @@ export class ActivityProjection {
     FROM job_meta jm JOIN memory_batches b ON b.job_id=jm.id AND json_extract(b.json,'$.status') IN ('running','pausing')
     WHERE jm.job_rank=5 AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
    ),
-   low_leaf_batches AS MATERIALIZED (
-    SELECT b.id,b.job_id,${leafBatchRankSql('b')} batch_rank
+   low_batch_fields AS MATERIALIZED (
+    SELECT b.id,b.job_id,
+     json_extract(b.json,'$.status') status,
+     json_extract(b.json,'$.contextFeedbackChildId') fb_child,
+     coalesce(json_array_length(b.json,'$.coverage'),0) cov_len,
+     CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END cov_json
     FROM job_meta jm JOIN memory_batches b ON b.job_id=jm.id
     WHERE jm.job_rank<5 AND jm.job_rank!=-1 AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
    ),
+   low_cov_rows AS MATERIALIZED (
+    SELECT bf.id batch_id,bf.job_id,bf.fb_child,bf.cov_len,
+     json_extract(cov.value,'$.id') eid,
+     json_extract(cov.value,'$.state') cstate
+    FROM low_batch_fields bf,json_each(bf.cov_json) cov
+   ),
+   cov_max AS (
+    SELECT batch_id,
+     max(CASE cstate WHEN 'needs_owner_input' THEN 5 WHEN 'needs_context' THEN CASE WHEN fb_child IS NULL THEN 5 ELSE -1 END WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 ELSE -1 END) cov_rank
+    FROM low_cov_rows WHERE cov_len>0 GROUP BY batch_id
+   ),
    batch_max AS (
-    SELECT job_id,max(batch_rank) max_rank FROM low_leaf_batches GROUP BY job_id
+    SELECT bf.job_id,
+     max(max(${memoryRankSql('bf.status')},CASE WHEN bf.status='invalidated' THEN 4 ELSE coalesce(cm.cov_rank,-1) END)) max_rank
+    FROM low_batch_fields bf LEFT JOIN cov_max cm ON cm.batch_id=bf.id
+    GROUP BY bf.job_id
    ),
    base_ranks AS MATERIALIZED (
     SELECT jm.id,jm.job_rank,jm.cancellation_cause,
@@ -269,11 +302,9 @@ export class ActivityProjection {
     FROM uncovered_candidates uc JOIN memory_jobs j ON j.id=uc.id,json_each(j.json,'$.evidenceIds') e
    ),
    covered_ev(job_id,eid) AS (
-    SELECT b.job_id,json_extract(cov.value,'$.id')
-    FROM uncovered_candidates uc JOIN memory_batches b ON b.job_id=uc.id,
-     json_each(CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END) cov
-    WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
-     AND NOT (json_extract(b.json,'$.contextFeedbackChildId') IS NOT NULL AND coalesce(json_extract(cov.value,'$.state'),'')='needs_context')
+    SELECT c.job_id,c.eid
+    FROM uncovered_candidates uc JOIN low_cov_rows c ON c.job_id=uc.id
+    WHERE NOT (c.fb_child IS NOT NULL AND coalesce(c.cstate,'')='needs_context')
    ),
    uncovered_jobs(job_id) AS MATERIALIZED (
     SELECT DISTINCT job_id FROM (SELECT job_id,eid FROM required_ev EXCEPT SELECT job_id,eid FROM covered_ev)
@@ -310,6 +341,17 @@ export class ActivityProjection {
  }
 
  private cardStats(group:MemoryGroupEntry,captureIds:string[]=[]){
+  if(!captureIds.length&&!this.store.db.isTransaction&&this.memoryCache&&this.memoryCache.versionKey===this.dbVersionKey()){
+   const cached=this.memoryCache.cards.get(group.id);
+   if(cached)return cached;
+   const computed=this.computeCardStats(group,captureIds);
+   this.memoryCache.cards.set(group.id,computed);
+   return computed;
+  }
+  return this.computeCardStats(group,captureIds);
+ }
+
+ private computeCardStats(group:MemoryGroupEntry,captureIds:string[]=[]){
   const db=this.store.db,sources=group.sources;
   const requests=this.has('material_memory_requests')&&this.has('material_heads'),authorizations=this.has('memory_input_authorizations');
   const assigned=requests?`OR EXISTS(SELECT 1 FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id=a.source_id AND r.input_key=a.input_key AND r.scope=a.scope AND r.job_id IS NOT NULL)`:'';
@@ -319,28 +361,99 @@ export class ActivityProjection {
   const plans=!sources.length&&this.has('memory_input_plans')?`SELECT p.material_id||':pending' item_key,CASE WHEN s.status='cancelled' THEN 'cancelled' ELSE 'waiting' END state FROM memory_input_plans p JOIN selected s ON s.id=p.job_id WHERE coalesce(json_array_length(p.json,'$.resolvedInput.evidenceIds'),0)=0`:"SELECT NULL item_key,NULL state WHERE 0";
   const pendingQuestion=authorityPendingQuestionSql(this.has('owner_questions'),authorizations,'j.id','c.batch_id','c.idx');
   const jobIdsJson=JSON.stringify(group.jobIds);
-  // Resolve item keys in a shallow first pass so SQLite never hits its nested-view limit on continuations.
-  const baseRows=db.prepare(`WITH selected_ids(id) AS (SELECT value FROM json_each(?)),
-   selected AS MATERIALIZED (SELECT j.id,j.json FROM selected_ids s JOIN memory_jobs j ON j.id=s.id),
-   raw_evidence AS MATERIALIZED (SELECT j.id job_id,CAST(e.value AS TEXT) ref,min(CAST(e.key AS INTEGER)) ordinal FROM selected j,json_each(j.json,'$.evidenceIds') e GROUP BY j.id,CAST(e.value AS TEXT)),
-   pins AS MATERIALIZED (SELECT j.id job_id,CAST(p.key AS INTEGER) ordinal,json_extract(p.value,'$.materialId') material_id,json_extract(p.value,'$.materialId')||':'||json_extract(p.value,'$.fingerprint') item_key,json_extract(p.value,'$.evidenceIds') evidence_ids FROM selected j,json_each(j.json,'$.materialInputs') p),
-   pin_evidence AS MATERIALIZED (SELECT p.job_id,p.ordinal,p.material_id,p.item_key,CAST(e.value AS TEXT) ref FROM pins p,json_each(p.evidence_ids) e),
-   first_pin AS MATERIALIZED (SELECT job_id,ref,material_id,item_key,row_number() OVER (PARTITION BY job_id,ref ORDER BY ordinal) choice FROM pin_evidence),
-   work_inputs AS MATERIALIZED (SELECT j.id job_id,CAST(w.key AS INTEGER) ordinal,json_extract(w.value,'$.materialId') material_id,json_extract(w.value,'$.ref') material_ref,json_array(json_extract(w.value,'$.sourceId'),json_extract(w.value,'$.inputKey')) item_key FROM selected j,json_each(j.json,'$.workPackage.inputs') w),
-   material_refs AS MATERIALIZED (SELECT j.id job_id,r.key ref,CAST(r.value AS TEXT) material_ref FROM selected j,json_each(j.json,'$.materialRefs') r),
-   work_matches AS MATERIALIZED (
-    SELECT p.job_id,p.ref,w.ordinal,w.item_key FROM pin_evidence p JOIN work_inputs w ON w.job_id=p.job_id AND w.material_id=p.material_id
-    UNION SELECT r.job_id,r.ref,w.ordinal,w.item_key FROM material_refs r JOIN work_inputs w ON w.job_id=r.job_id AND w.material_ref=r.material_ref
-   ),
-   first_work AS MATERIALIZED (SELECT job_id,ref,item_key,row_number() OVER (PARTITION BY job_id,ref ORDER BY ordinal) choice FROM work_matches),
-   grants AS MATERIALIZED (SELECT j.id job_id,json_array(json_extract(g.value,'$.sourceId'),json_extract(g.value,'$.inputKey')) item_key FROM selected j,json_each(${grantArraySql('j')}) g),
-   single_grant AS MATERIALIZED (SELECT job_id,min(item_key) item_key FROM grants GROUP BY job_id HAVING count(*)=1)
-   SELECT e.job_id,e.ref,fp.material_id,coalesce(w.item_key,g.item_key,fp.item_key,e.ref) item_key
-   FROM raw_evidence e
-   LEFT JOIN first_work w ON w.job_id=e.job_id AND w.ref=e.ref AND w.choice=1
-   LEFT JOIN single_grant g ON g.job_id=e.job_id
-   LEFT JOIN first_pin fp ON fp.job_id=e.job_id AND fp.ref=e.ref AND fp.choice=1
-   ORDER BY e.job_id,e.ordinal`).all(jobIdsJson) as Array<{job_id:string;ref:string;material_id:string|null;item_key:string}>;
+
+  // Single-pass parse of selected memory_jobs JSON (avoids 5x re-parse in SQLite json_each CTEs).
+  const jobRows=db.prepare('SELECT j.id,j.created_at,j.json FROM memory_jobs j WHERE j.id IN (SELECT value FROM json_each(?)) ORDER BY j.id').all(jobIdsJson) as Array<{id:string;created_at:string;json:string}>;
+  const selectedMeta:Array<[string,string,string,string]>=[];
+  const jobMemoryIds=new Set<string>();
+  const baseRows:Array<{job_id:string;ref:string;material_id:string|null;item_key:string}>=[];
+  for(const row of jobRows){
+   const j=JSON.parse(row.json) as {
+    createdAt?:string;updatedAt?:string;status?:string;evidenceIds?:unknown[];memoryIds?:unknown[];
+    materialInputs?:Array<{materialId?:string;fingerprint?:string;evidenceIds?:unknown[]}>;
+    materialRefs?:Record<string,unknown>;
+    workPackage?:{inputs?:Array<{materialId?:string;ref?:string;sourceId?:unknown;inputKey?:unknown}>};
+    automaticGrant?:{sourceId?:unknown;inputKey?:unknown};
+    automaticGrants?:Array<{sourceId?:unknown;inputKey?:unknown}>;
+   };
+   const createdAt=j.createdAt??row.created_at;
+   const updatedAt=j.updatedAt??row.created_at;
+   const status=j.status??'queued';
+   selectedMeta.push([row.id,createdAt,updatedAt,status]);
+   if(Array.isArray(j.memoryIds))for(const memId of j.memoryIds)if(memId!==null&&memId!==undefined)jobMemoryIds.add(String(memId));
+
+   // Deduplicate raw evidenceIds keeping first ordinal.
+   const rawEvidence:string[]=[];
+   const seenEv=new Set<string>();
+   if(Array.isArray(j.evidenceIds)){
+    for(const val of j.evidenceIds){
+     if(val===null||val===undefined)continue;
+     const ref=String(val);
+     if(!seenEv.has(ref)){seenEv.add(ref);rawEvidence.push(ref);}
+    }
+   }
+   if(!rawEvidence.length)continue;
+
+   const firstPinByRef=new Map<string,{materialId:string|null;itemKey:string|null}>();
+   const pinMaterialsByRef=new Map<string,Set<string>>();
+   if(Array.isArray(j.materialInputs)){
+    for(const pin of j.materialInputs){
+     if(!pin||!Array.isArray(pin.evidenceIds))continue;
+     const materialId=pin.materialId!==undefined&&pin.materialId!==null?String(pin.materialId):null;
+     const itemKey=materialId!==null&&pin.fingerprint!==undefined&&pin.fingerprint!==null?`${materialId}:${String(pin.fingerprint)}`:null;
+     for(const ev of pin.evidenceIds){
+      if(ev===null||ev===undefined)continue;
+      const ref=String(ev);
+      if(!firstPinByRef.has(ref))firstPinByRef.set(ref,{materialId,itemKey});
+      if(materialId!==null){
+       let set=pinMaterialsByRef.get(ref);
+       if(!set){set=new Set();pinMaterialsByRef.set(ref,set);}
+       set.add(materialId);
+      }
+     }
+    }
+   }
+
+   const workByMaterial=new Map<string,{ordinal:number;itemKey:string}>();
+   const workByRef=new Map<string,{ordinal:number;itemKey:string}>();
+   if(Array.isArray(j.workPackage?.inputs)){
+    for(let ordinal=0;ordinal<j.workPackage.inputs.length;ordinal++){
+     const w=j.workPackage.inputs[ordinal];
+     if(!w)continue;
+     const itemKey=JSON.stringify([w.sourceId??null,w.inputKey??null]);
+     if(w.materialId!==undefined&&w.materialId!==null){
+      const mid=String(w.materialId);
+      if(!workByMaterial.has(mid))workByMaterial.set(mid,{ordinal,itemKey});
+     }
+     if(w.ref!==undefined&&w.ref!==null){
+      const mref=String(w.ref);
+      if(!workByRef.has(mref))workByRef.set(mref,{ordinal,itemKey});
+     }
+    }
+   }
+
+   const grants=Array.isArray(j.automaticGrants)?j.automaticGrants:j.automaticGrant&&typeof j.automaticGrant==='object'?[j.automaticGrant]:[];
+   const singleGrantKey=grants.length===1?JSON.stringify([grants[0]?.sourceId??null,grants[0]?.inputKey??null]):null;
+   const materialRefs=j.materialRefs&&typeof j.materialRefs==='object'?j.materialRefs:undefined;
+
+   for(const ref of rawEvidence){
+    let bestWork:{ordinal:number;itemKey:string}|undefined;
+    const pinMats=pinMaterialsByRef.get(ref);
+    if(pinMats){
+     for(const mid of pinMats){
+      const match=workByMaterial.get(mid);
+      if(match&&(!bestWork||match.ordinal<bestWork.ordinal))bestWork=match;
+     }
+    }
+    const mrefRaw=materialRefs?.[ref];
+    if(mrefRaw!==undefined&&mrefRaw!==null){
+     const match=workByRef.get(String(mrefRaw));
+     if(match&&(!bestWork||match.ordinal<bestWork.ordinal))bestWork=match;
+    }
+    const fp=firstPinByRef.get(ref);
+    baseRows.push({job_id:row.id,ref,material_id:fp?.materialId??null,item_key:bestWork?.itemKey??singleGrantKey??fp?.itemKey??ref});
+   }
+  }
 
   let resolvedItems:Array<[string,string,string]>;
   if(group.ancestors.length){
@@ -372,30 +485,50 @@ export class ActivityProjection {
    resolvedItems=baseRows.map(row=>[row.job_id,row.ref,row.item_key]);
   }
 
-  const sql=`WITH selected_ids(id) AS (SELECT value FROM json_each(?)),
-   selected AS MATERIALIZED (
-    SELECT j.id,coalesce(json_extract(j.json,'$.createdAt'),j.created_at) created_at,coalesce(json_extract(j.json,'$.updatedAt'),j.created_at) updated_at,coalesce(json_extract(j.json,'$.status'),'queued') status,j.json
-    FROM selected_ids s JOIN memory_jobs j ON j.id=s.id
+  const sql=`WITH selected AS MATERIALIZED (
+    SELECT json_extract(value,'$[0]') id,json_extract(value,'$[1]') created_at,json_extract(value,'$[2]') updated_at,json_extract(value,'$[3]') status
+    FROM json_each(?)
    ),
    job_items AS MATERIALIZED (
     SELECT json_extract(value,'$[0]') job_id,json_extract(value,'$[1]') ref,json_extract(value,'$[2]') item_key
     FROM json_each(?)
    ),
-   leaf_batches AS MATERIALIZED (
-    SELECT b.id,b.job_id,b.json,${leafBatchCardRankSql('b')} rank
+   leaf_batch_fields AS MATERIALIZED (
+    SELECT b.id,b.job_id,
+     json_extract(b.json,'$.status') status,
+     json_extract(b.json,'$.contextFeedbackChildId') fb_child,
+     coalesce(json_array_length(b.json,'$.coverage'),0) cov_len,
+     CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END cov_json
     FROM selected s JOIN memory_batches b ON b.job_id=s.id
     WHERE coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
    ),
+   raw_coverage AS MATERIALIZED (
+    SELECT b.id batch_id,b.job_id,b.status batch_status,b.fb_child,b.cov_len,CAST(c.key AS INTEGER) idx,
+     json_extract(c.value,'$.id') ref,json_extract(c.value,'$.state') cstate
+    FROM leaf_batch_fields b,json_each(b.cov_json) c
+   ),
+   batch_cov_issue AS (
+    SELECT batch_id,
+     max(CASE WHEN cov_len>0 AND (cstate IN ('needs_owner_input','stale','failed') OR (cstate='needs_context' AND fb_child IS NULL)) THEN 1 ELSE 0 END) has_issue
+    FROM raw_coverage GROUP BY batch_id
+   ),
+   leaf_batches AS MATERIALIZED (
+    SELECT b.id,b.job_id,
+     CASE WHEN b.status IN ('running','pausing') THEN 6
+      WHEN b.status='completed' AND coalesce(i.has_issue,0)=0 THEN 0
+      ELSE 2 END rank
+    FROM leaf_batch_fields b LEFT JOIN batch_cov_issue i ON i.batch_id=b.id
+   ),
    coverage AS MATERIALIZED (
-    SELECT b.id batch_id,b.job_id,CAST(c.key AS INTEGER) idx,json_extract(c.value,'$.id') ref,
-     CASE WHEN json_extract(b.json,'$.status')='invalidated' THEN 'stale'
-      WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN CASE json_extract(c.value,'$.state') WHEN 'checked' THEN 'completed' WHEN 'no_candidates' THEN 'completed' WHEN 'needs_context' THEN 'needs_input' WHEN 'needs_owner_input' THEN 'needs_input' WHEN 'pending' THEN 'waiting' ELSE coalesce(json_extract(c.value,'$.state'),'waiting') END
-      ELSE CASE json_extract(b.json,'$.status') WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' WHEN 'running' THEN 'running' WHEN 'cancelled' THEN 'cancelled' ELSE 'waiting' END END state
-    FROM leaf_batches b,json_each(CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END) c
-    WHERE NOT (json_extract(b.json,'$.contextFeedbackChildId') IS NOT NULL AND coalesce(json_extract(c.value,'$.state'),'')='needs_context')
+    SELECT batch_id,job_id,idx,ref,
+     CASE WHEN batch_status='invalidated' THEN 'stale'
+      WHEN cov_len>0 THEN CASE cstate WHEN 'checked' THEN 'completed' WHEN 'no_candidates' THEN 'completed' WHEN 'needs_context' THEN 'needs_input' WHEN 'needs_owner_input' THEN 'needs_input' WHEN 'pending' THEN 'waiting' ELSE coalesce(cstate,'waiting') END
+      ELSE CASE batch_status WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' WHEN 'running' THEN 'running' WHEN 'cancelled' THEN 'cancelled' ELSE 'waiting' END END state
+    FROM raw_coverage
+    WHERE NOT (fb_child IS NOT NULL AND coalesce(cstate,'')='needs_context')
    ),
    all_outputs(memory_id) AS (
-    SELECT CAST(o.value AS TEXT) FROM selected s,json_each(s.json,'$.memoryIds') o
+    SELECT CAST(value AS TEXT) FROM json_each(?)
     UNION SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_batches b ON b.job_id=s.id AND json_array_length(b.json,'$.memoryIds')>0,json_each(b.json,'$.memoryIds') o
    ),
    records AS (
@@ -419,7 +552,7 @@ export class ActivityProjection {
     (SELECT count(*) FROM leaf_batches b JOIN selected s ON s.id=b.job_id WHERE b.rank=6 AND s.status!='cancelled') running_branches,
     (SELECT count(*) FROM leaf_batches WHERE rank=0) completed_branches,
     (SELECT json_group_array('memory:'||id) FROM (SELECT id FROM selected ORDER BY created_at,id LIMIT 100)) operations`;
-  const params:unknown[]=[jobIdsJson,JSON.stringify(resolvedItems)];
+  const params:unknown[]=[JSON.stringify(selectedMeta),JSON.stringify(resolvedItems),JSON.stringify([...jobMemoryIds])];
   if(authorizations&&sources.length)params.push(JSON.stringify(sources));
   if(requests&&sources.length)params.push(JSON.stringify(sources));
   if(authorizations&&captureIds.length)params.push(JSON.stringify(captureIds));
@@ -584,7 +717,10 @@ export class ActivityProjection {
  }
 
  page(args:{state?:'active'|'running'|'waiting'|'attention'|'completed';kind?:string;cursor?:number;limit?:number;materialId?:string;sourceId?:string}={}):WorkActivityPage {
-  const related=this.relatedScope(args),groups=this.memoryGroups(related?.jobIds,args.sourceId),memorySummaries=this.memoryGroupSummaries(groups);
+  const related=this.relatedScope(args);
+  const cached=!related&&!args.sourceId?this.cachedMemorySnapshot():undefined;
+  const groups=cached?cached.groups:this.memoryGroups(related?.jobIds,args.sourceId);
+  const memorySummaries=cached?cached.summaries:this.memoryGroupSummaries(groups);
   const queryRunsSql=this.has('query_runs')
    ?`SELECT coalesce(json_extract(json,'$.operationId'),'query:'||id) id,id lookup_id,'query' category,'query' kind,json_extract(json,'$.updatedAt') updated_at,${rankSql("json_extract(json,'$.status')")} rank FROM query_runs`
    :`SELECT NULL id,NULL lookup_id,'query' category,'query' kind,'' updated_at,0 rank WHERE 0`;
@@ -598,31 +734,37 @@ export class ActivityProjection {
     SELECT json_extract(value,'$.id'),json_extract(value,'$.id'),'memory','memory',json_extract(value,'$.updatedAt'),json_extract(value,'$.rank') FROM json_each(?)
    ), queries(id,lookup_id,category,kind,updated_at,rank) AS (${queryRunsSql}), op_members AS (${OPERATION_MEMBERSHIP_CTE_SQL}), operation_grouped AS (
     SELECT ${OPERATION_PROGRESS_SELECT_SQL} FROM op_members m WHERE (m.operation_id<'memory:' OR m.operation_id>='memory;') GROUP BY m.operation_id
-   ), operation_projected AS (
+   ), operation_projected AS MATERIALIZED (
     SELECT *,${OPERATION_STATE_CASE_SQL} AS state,substr(id,1,instr(id,':')-1) AS kind FROM operation_grouped
    ), candidates AS (
     SELECT * FROM memory UNION ALL SELECT * FROM queries UNION ALL
     SELECT p.id,p.id,'operation',p.kind,strftime('%Y-%m-%dT%H:%M:%fZ',p.updated_at/1000.0,'unixepoch'),${rankSql('p.state')} FROM operation_projected p WHERE NOT EXISTS(SELECT 1 FROM queries q WHERE q.id=p.id)
-   ), scoped AS (
+   ), scoped AS MATERIALIZED (
     SELECT * FROM candidates${scopeFilters.length?' WHERE '+scopeFilters.join(' AND '):''}
    )`;
   const baseParams=[...(related?.parameters??[]),JSON.stringify(memorySummaries),...(args.kind?[args.kind]:[])];
-  const countRow=this.store.db.prepare(`${baseCte}
-   SELECT
-    COALESCE(SUM(CASE WHEN rank=6 THEN 1 ELSE 0 END),0) AS running,
-    COALESCE(SUM(CASE WHEN rank=2 THEN 1 ELSE 0 END),0) AS waiting,
-    COALESCE(SUM(CASE WHEN rank IN (3,4,5) THEN 1 ELSE 0 END),0) AS attention,
-    COALESCE(SUM(CASE WHEN rank<=0 THEN 1 ELSE 0 END),0) AS completed
-   FROM scoped`).get(...baseParams) as Record<string,unknown>|undefined;
-  const counts:WorkActivityCounts={running:Number(countRow?.running??0),waiting:Number(countRow?.waiting??0),attention:Number(countRow?.attention??0),completed:Number(countRow?.completed??0)};
   const pageOrderBy=args.state==='active'?'r.rank DESC,r.updated_at DESC,r.id':'r.updated_at DESC,r.id';
-  const rows=this.store.db.prepare(`${baseCte}, page_rows AS (
+  const combined=this.store.db.prepare(`${baseCte}, page_rows AS (
     SELECT id,lookup_id,category,rank,updated_at FROM scoped WHERE ${filter} ORDER BY ${orderBy} LIMIT ? OFFSET ?
    )
-   SELECT r.id,r.lookup_id,r.category,
-    p.created_at AS op_created_at,p.updated_at AS op_updated_at,p.total,p.not_scheduled,p.waiting,p.running,p.blocked,p.succeeded,p.failed,p.cancelled,p.stale,p.state AS op_state,p.kind AS op_kind
-   FROM page_rows r LEFT JOIN operation_projected p ON r.category='operation' AND p.id=r.id
-   ORDER BY ${pageOrderBy}`).all(...baseParams,limit+1,start);
+   SELECT
+    (SELECT COALESCE(SUM(CASE WHEN rank=6 THEN 1 ELSE 0 END),0) FROM scoped) AS running,
+    (SELECT COALESCE(SUM(CASE WHEN rank=2 THEN 1 ELSE 0 END),0) FROM scoped) AS waiting,
+    (SELECT COALESCE(SUM(CASE WHEN rank IN (3,4,5) THEN 1 ELSE 0 END),0) FROM scoped) AS attention,
+    (SELECT COALESCE(SUM(CASE WHEN rank<=0 THEN 1 ELSE 0 END),0) FROM scoped) AS completed,
+    (SELECT coalesce(json_group_array(json_object(
+      'id',id,'lookup_id',lookup_id,'category',category,
+      'op_created_at',op_created_at,'op_updated_at',op_updated_at,'total',total,'not_scheduled',not_scheduled,
+      'waiting',waiting,'running',running,'blocked',blocked,'succeeded',succeeded,'failed',failed,'cancelled',cancelled,'stale',stale,
+      'op_state',op_state,'op_kind',op_kind
+    )),'[]') FROM (
+      SELECT r.id,r.lookup_id,r.category,
+       p.created_at AS op_created_at,p.updated_at AS op_updated_at,p.total,p.not_scheduled,p.waiting,p.running,p.blocked,p.succeeded,p.failed,p.cancelled,p.stale,p.state AS op_state,p.kind AS op_kind
+      FROM page_rows r LEFT JOIN operation_projected p ON r.category='operation' AND p.id=r.id
+      ORDER BY ${pageOrderBy}
+    )) AS page_json`).get(...baseParams,limit+1,start) as Record<string,unknown>|undefined;
+  const counts:WorkActivityCounts={running:Number(combined?.running??0),waiting:Number(combined?.waiting??0),attention:Number(combined?.attention??0),completed:Number(combined?.completed??0)};
+  const rows=(combined?.page_json?JSON.parse(String(combined.page_json)):[]) as Array<Record<string,unknown>>;
   const items=rows.slice(0,limit).map(row=>{
    let work:WorkActivity;
    if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);

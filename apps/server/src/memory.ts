@@ -254,6 +254,42 @@ export class MemoryStore {
     }
     if(chunk.length)yield chunk;
   }
+  /** Lightweight metadata iterator for visibility counting without constructing overview JSON projections. */
+  *iterateVisibilityMeta(args:Parameters<MemoryStore['page']>[0]={},batchSize=500):Generator<Array<{id:string;evidence:string;evidenceIds:string|null;status:string|null;contextPriority:string|null;domain:string|null;codingKind:string|null}>>{
+    const {conditions,values}=this.buildPageQuery(args);
+    const statement=this.store.db.prepare(`SELECT id,
+      json_extract(memories.json,'$.evidence') AS evidence,
+      json_extract(memories.json,'$.evidenceIds') AS evidence_ids,
+      json_extract(memories.json,'$.status') AS status,
+      json_extract(memories.json,'$.contextPriority') AS context_priority,
+      json_extract(memories.json,'$.domain') AS domain,
+      json_extract(memories.json,'$.coding.kind') AS coding_kind
+      FROM memories ${conditions.length?'WHERE '+conditions.join(' AND '):''}`);
+    let chunk:Array<{id:string;evidence:string;evidenceIds:string|null;status:string|null;contextPriority:string|null;domain:string|null;codingKind:string|null}>=[];
+    for(const row of statement.iterate(...values)){
+      chunk.push({
+        id:String(row.id),
+        evidence:String(row.evidence??'[]'),
+        evidenceIds:row.evidence_ids===null||row.evidence_ids===undefined?null:String(row.evidence_ids),
+        status:row.status===null||row.status===undefined?null:String(row.status),
+        contextPriority:row.context_priority===null||row.context_priority===undefined?null:String(row.context_priority),
+        domain:row.domain===null||row.domain===undefined?null:String(row.domain),
+        codingKind:row.coding_kind===null||row.coding_kind===undefined?null:String(row.coding_kind),
+      });
+      if(chunk.length>=batchSize){yield chunk;chunk=[];}
+    }
+    if(chunk.length)yield chunk;
+  }
+  /** Earliest future validity/supersession timestamp after nowIso, or Infinity when none exists. */
+  nextTimedVisibilityBoundary(nowIso:string):number{
+    const row=this.store.db.prepare(`SELECT MIN(ts) AS next_at FROM (
+      SELECT json_extract(json,'$.validFrom') AS ts FROM memories WHERE json_extract(json,'$.validFrom') IS NOT NULL AND julianday(json_extract(json,'$.validFrom'))>julianday(?)
+      UNION ALL SELECT json_extract(json,'$.validUntil') AS ts FROM memories WHERE json_extract(json,'$.validUntil') IS NOT NULL AND julianday(json_extract(json,'$.validUntil'))>julianday(?)
+      UNION ALL SELECT json_extract(json,'$.supersededAt') AS ts FROM memories WHERE json_extract(json,'$.supersededBy') IS NOT NULL AND json_extract(json,'$.supersededAt') IS NOT NULL AND julianday(json_extract(json,'$.supersededAt'))>julianday(?)
+    )`).get(nowIso,nowIso,nowIso) as {next_at?:string|null}|undefined;
+    const parsed=row?.next_at?Date.parse(String(row.next_at)):NaN;
+    return Number.isFinite(parsed)?parsed:Infinity;
+  }
   page(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string}={}):{items:any[];nextCursor:string|null;total?:number} {
     if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
     const limit=Math.max(1,Math.min(args.limit??30,200)),offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));

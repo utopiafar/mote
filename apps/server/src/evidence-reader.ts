@@ -97,6 +97,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private dependencyTombstoneStatement?:StatementSync;
   private dependencyMemoriesStatement?:StatementSync;
   private memoryOriginalsStatement?:StatementSync;
+  private readonly ownerMemoryTotalCache=new Map<string,{total:number;expiresAt:number}>();
   constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store),memory?:{records?:MemoryStore}){
     this.archivedFiles=new ArchivedFileStore(store);
     if(materials)installAssistantCardMaterialVisibility(store.db);
@@ -130,25 +131,35 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return this.readEvidence(refs,scope,true);
   }
   hasCodingOriginals(ids:string[]){return this.materials?.hasCodingOriginals(ids)??false;}
+  private static isEmptyRange(scope:Range):boolean {
+    return scope.deviceId===undefined&&scope.source===undefined&&scope.sourceId===undefined&&scope.sourceIds===undefined&&
+      scope.projectKey===undefined&&scope.repositoryKey===undefined&&scope.provider===undefined&&scope.sessionId===undefined&&
+      scope.after===undefined&&scope.before===undefined&&scope.appId===undefined&&scope.collection===undefined&&scope.ocrStatus===undefined;
+  }
   private readEvidence(refs:string[],scope:Range,includeHistorical:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},metadataOnly=false){
     const ids=[...new Set(refs.map(ref=>parseEvidenceRef(ref)).filter(ref=>ref?.kind==='capture').map(ref=>ref!.id))];
+    const fastOwnerMembership=metadataOnly&&includeHistorical&&EvidenceReader.isEmptyRange(scope);
     const rawMaterialRecords=this.materials?.evidence(ids,false,metadataOnly)??[];
     const currentMaterialIds=rawMaterialRecords.length?this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined;
     const materialRecords=rawMaterialRecords.flatMap(record=>{
       const ref=record.provenance?.uri?.split('#')[0];if(!ref)return [];
       const prior=this.materials?.get(ref),current=prior&&this.materials?.get(prior.id);
-      const active=current&&this.currentMaterialAnchor(record,current,metadataOnly,currentMaterialIds);
+      const active=current&&(fastOwnerMembership&&prior?.ref===current.ref?(currentMaterialIds?.has(record.id)?record:undefined):this.currentMaterialAnchor(record,current,metadataOnly,currentMaterialIds));
       const material=active?current:includeHistorical?prior:undefined;
       if(!material)return [];
       if(batchViews&&!batchViews.scoped.has(material.ref))batchViews.scoped.set(material.ref,Boolean(this.scopedMaterial(material.ref,scope)));
       if(!(batchViews?batchViews.scoped.get(material.ref):this.scopedMaterial(material.ref,scope)))return [];
       const selected=active??record;
+      if(fastOwnerMembership)return [selected];
       if(batchViews&&!batchViews.heads.has(material.ref))batchViews.heads.set(material.ref,this.materialHead(material,scope));
       const head=batchViews?batchViews.heads.get(material.ref):this.materialHead(material,scope);
       return [head?this.materialCard(material,head,undefined,selected)??selected:selected];
     });
-    const captureRecords=metadataOnly?scopeRecords(this.store,ids):this.store.evidence(ids);
+    const captureRecords=fastOwnerMembership
+      ?(ids.length?(this.store.db.prepare('SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
+      :metadataOnly?scopeRecords(this.store,ids):this.store.evidence(ids);
     const records=[...captureRecords,...materialRecords,...(this.files?.evidence(ids,metadataOnly)??[])];
+    if(fastOwnerMembership)return records;
     const contexts=metadataOnly?undefined:this.materials?.contextsForEvidence(records);
     return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})).filter(record=>{
       if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
@@ -385,42 +396,104 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(category==='people'&&members!.personIds.size===0||category==='matters'&&members!.matterEvidenceIds.size===0)return empty();
       const batchViews={scoped:new Map<string,boolean>(),heads:new Map<string,CaptureRecord|undefined>()};
       const originalsCache=new Map<string,number>();
+      const declarationCache={sources:new Map<string,boolean>(),intact:new Map<string,boolean>()};
       const items:Memory[]=[];
       let lastCursor:string|null=null,matched=0,hasMore=false;
       const consume=(entries:{item:Memory;cursor:string}[])=>{
         const cursorById=new Map(entries.map(entry=>[entry.item.id,entry.cursor]));
-        const visible=this.ownerMemoryListVisible(entries.map(entry=>entry.item),args,batchViews,originalsCache,category,members);
+        const visible=this.ownerMemoryListVisible(entries.map(entry=>entry.item),args,batchViews,originalsCache,category,members,declarationCache);
         for(const item of visible){
           if(matched>=offset&&items.length<limit){items.push(item);lastCursor=cursorById.get(item.id)??null;}
           else if(matched>=offset+limit)hasMore=true;
           matched++;
         }
       };
-      if(!needTotal){
-        const first=this.memories.page({...queryArgs,level:'overview',limit:Math.min(200,limit+1)});
-        const visible=this.ownerMemoryListVisible(first.items,args,batchViews,originalsCache,category,members);
-        for(const item of visible){
-          if(matched>=offset&&items.length<limit)items.push(item);
-          else if(matched>=offset+limit)hasMore=true;
-          matched++;
-        }
-        if(hasMore||!first.nextCursor){
-          const last=items.at(-1);
-          return {items,nextCursor:hasMore&&last?this.memories.cursorFor(last.id):null};
-        }
+      const first=this.memories.page({...queryArgs,level:'overview',limit:Math.min(200,offset+limit+1)});
+      const visible=this.ownerMemoryListVisible(first.items,args,batchViews,originalsCache,category,members,declarationCache);
+      for(const item of visible){
+        if(matched>=offset&&items.length<limit)items.push(item);
+        else if(matched>=offset+limit)hasMore=true;
+        matched++;
+      }
+      if(!hasMore&&first.nextCursor){
         for(const chunk of this.memories.iterateOverview({...queryArgs,cursor:first.nextCursor},200)){
           consume(chunk);
           if(hasMore)break;
         }
-        const last=items.at(-1);
-        return {items,nextCursor:hasMore&&last?(lastCursor??this.memories.cursorFor(last.id)):null};
       }
-      for(const chunk of this.memories.iterateOverview(queryArgs,200)){
-        consume(chunk);
-      }
-      return {items,nextCursor:hasMore?lastCursor:null,total:matched};
+      const last=items.at(-1);
+      const nextCursor=hasMore&&last?(lastCursor??this.memories.cursorFor(last.id)):null;
+      if(!needTotal)return {items,nextCursor};
+      if(!hasMore)return {items,nextCursor:null,total:matched};
+      const total=this.ownerMemoryTotal(args,queryArgs,batchViews,originalsCache,category,members,declarationCache);
+      return {items,nextCursor,total};
     };
     return this.materials?this.materials.withReadMetadata(scan):scan();
+  }
+  private ownerMemoryDomainVersionKey(members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>}):string{
+    const db=this.store.db;
+    const hasTable=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+    const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
+    const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
+    const del=this.store.deletionRevision();
+    const mem=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number};
+    const src=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
+    const heads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
+    const mats=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_heads").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
+    const ctx=hasTable('item_artifacts')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM item_artifacts WHERE kind='source_context_declaration'").get() as {c:number;u:string}:{c:0,u:''};
+    const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
+    const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};
+    const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
+    const memberKey=members?[...members.personIds].sort().join(',')+'|'+[...members.matterEvidenceIds].sort().join(','):'';
+    return JSON.stringify([schema,data,del,mem,src,heads,mats,ctx,excl,files,revocations,memberKey]);
+  }
+  private ownerMemoryTotal(
+    args:MemoryPageArgs,
+    queryArgs:NonNullable<Parameters<MemoryStore['page']>[0]>,
+    batchViews:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},
+    originalsCache:Map<string,number>,
+    category:MemoryCategoryFilter|undefined,
+    members:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>}|undefined,
+    declarationCache:{sources:Map<string,boolean>;intact:Map<string,boolean>},
+  ):number{
+    const db=this.store.db,now=Date.now();
+    const {limit:_limit,offset:_offset,level:_level,cursor:_cursor,includeTotal:_includeTotal,...filterArgs}=queryArgs;
+    const cacheKey=!db.isTransaction?JSON.stringify([this.ownerMemoryDomainVersionKey(members),category??null,filterArgs]):undefined;
+    if(cacheKey){
+      const cached=this.ownerMemoryTotalCache.get(cacheKey);
+      if(cached&&now<cached.expiresAt)return cached.total;
+    }
+    let total=0;
+    for(const chunk of this.memories.iterateVisibilityMeta(queryArgs,500)){
+      const ids=chunk.map(row=>row.id),dependencies=this.memoryDependencyIds(ids);
+      const originals=this.memoryOriginalsInScope([...dependencies.values()].flat(),args,true,batchViews,originalsCache);
+      for(const row of chunk){
+        const lineage=dependencies.get(row.id);
+        if(!lineage?.length||!lineage.every(id=>originals.get(id)===1))continue;
+        if(!this.memoryDeclarationsCurrent(JSON.parse(row.evidence) as Memory['evidence'],declarationCache))continue;
+        if(category){
+          const evidenceIds=row.evidenceIds?JSON.parse(row.evidenceIds) as string[]:[];
+          const resolved=row.status==='proposed'?'proposed'
+            :row.contextPriority==='standing'?'standing'
+            :members?.personIds.has(row.id)?'people'
+            :row.codingKind==='preference'?'preference'
+            :evidenceIds.some(id=>members?.matterEvidenceIds.has(id))?'matters'
+            :row.domain==='personal'?'preference':'all';
+          if(resolved!==category)continue;
+        }
+        total++;
+      }
+    }
+    if(cacheKey){
+      const boundary=!queryArgs.includeHistory&&!queryArgs.asOf?this.memories.nextTimedVisibilityBoundary(new Date(now).toISOString()):Infinity;
+      this.ownerMemoryTotalCache.delete(cacheKey);
+      this.ownerMemoryTotalCache.set(cacheKey,{total,expiresAt:Math.min(boundary,now+60_000)});
+      if(this.ownerMemoryTotalCache.size>64){
+        const oldest=this.ownerMemoryTotalCache.keys().next().value;
+        if(oldest!==undefined)this.ownerMemoryTotalCache.delete(oldest);
+      }
+    }
+    return total;
   }
   private memoryCatalogPage(args:MemoryPageArgs,ownerArchive:boolean,visibility:'available'|'withdrawn'='available'){
     const id=args.id===undefined?undefined:evidenceRefId(args.id,'memory');
@@ -527,16 +600,35 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  private memoryDeclarationsCurrent(evidence:Memory['evidence']){
-    if(!sourceContextDeclarationsIntact(this.sources.contexts,evidence.flatMap(value=>value.attributionContext?.sourceContextDeclarations??[])))return false;
+  private memoryDeclarationsCurrent(evidence:Memory['evidence'],cache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
+    const pins=evidence.flatMap(value=>value.attributionContext?.sourceContextDeclarations??[]);
+    if(pins.length){
+      if(cache){
+        for(const pin of pins){
+          const key=JSON.stringify([pin.sourceId,pin.version,pin.fingerprint]);
+          let ok=cache.intact.get(key);
+          if(ok===undefined){ok=sourceContextDeclarationsIntact(this.sources.contexts,[pin]);cache.intact.set(key,ok);}
+          if(!ok)return false;
+        }
+      }else if(!sourceContextDeclarationsIntact(this.sources.contexts,pins))return false;
+    }
     for(const reference of evidence){
       const declaration=reference.attributionContext?.sourceDeclaration;
       if(!declaration)continue;
-      try{this.sources.getSource(declaration.sourceId);}catch{return false;}
+      if(cache){
+        let ok=cache.sources.get(declaration.sourceId);
+        if(ok===undefined){
+          try{this.sources.getSource(declaration.sourceId);ok=true;}catch{ok=false;}
+          cache.sources.set(declaration.sourceId,ok);
+        }
+        if(!ok)return false;
+      }else{
+        try{this.sources.getSource(declaration.sourceId);}catch{return false;}
+      }
     }
     return true;
   }
-  private ownerMemoryListVisible(items:Memory[],scope:Range,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>}){
+  private ownerMemoryListVisible(items:Memory[],scope:Range,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>},declarationCache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
     if(!items.length)return items;
     const ids=items.map(value=>value.id),dependencies=this.memoryDependencyIds(ids);
     const originals=this.memoryOriginalsInScope([...dependencies.values()].flat(),scope,true,batchViews,originalsCache);
@@ -545,7 +637,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       .all(JSON.stringify(ids)).map(row=>[String(row.id),row]));
     return items.flatMap(value=>{
       const lineage=dependencies.get(value.id),stored=facts.get(value.id);
-      if(!lineage?.length||!stored||!lineage.every(id=>originals.get(id)===1)||!this.memoryDeclarationsCurrent(JSON.parse(String(stored.evidence))))return [];
+      if(!lineage?.length||!stored||!lineage.every(id=>originals.get(id)===1)||!this.memoryDeclarationsCurrent(JSON.parse(String(stored.evidence)),declarationCache))return [];
       if(category){
         const evidenceIds=stored.evidence_ids?JSON.parse(String(stored.evidence_ids)) as string[]:[];
         const resolved=value.status==='proposed'?'proposed'
