@@ -1,4 +1,4 @@
-import {monitorEventLoopDelay,type IntervalHistogram} from 'node:perf_hooks';
+import {monitorEventLoopDelay} from 'node:perf_hooks';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
@@ -77,7 +77,7 @@ export interface ObservabilityAssembly {
   readonly diagnostics:ServerDiagnostics;
   readonly usage:UsageLedger;
   readonly admittedUsage:AdmittedUsageFactory;
-  readonly eventLoop:IntervalHistogram;
+  readonly eventLoop:ReturnType<typeof monitorEventLoopDelay>;
   readonly softwareUpdate:ReturnType<typeof createUpdateService>;
   read():ObservabilityRead;
   /** Invalidates this access only; it neither closes sibling accesses nor stops the platform. */
@@ -142,7 +142,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
   if(!Number.isSafeInteger(config.eventLoopResolutionMs??20)||(config.eventLoopResolutionMs??20)<1)throw unavailable();
   let diagnostics:ServerDiagnostics|undefined;
   let ledger:UsageLedger|undefined;
-  let eventLoop:IntervalHistogram|undefined,softwareUpdate:ReturnType<typeof createUpdateService>|undefined;
+  let eventLoop:ReturnType<typeof monitorEventLoopDelay>|undefined,softwareUpdate:ReturnType<typeof createUpdateService>|undefined;
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopping'|'stopped'|'disposed'='created';
   let closing:Promise<void>|undefined,mounted=false;
   const ownerCurrent=()=>{

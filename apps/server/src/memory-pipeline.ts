@@ -77,7 +77,21 @@ export interface MemoryPhasePorts {
 export type MemoryPipelineOptions={allowQueryImages?:()=>boolean;models:MemoryModelSelection;phases:MemoryPhasePorts;onPublished?:(step:ExecutionStep,memories:readonly import('./memory-schema.js').Memory[],job:MemoryJob)=>void;assertIntegrationAuthority?:()=>void;withIntegrationAuthority?:<T>(id:string,manual:boolean,evidenceIds:string[],task:()=>Promise<T>)=>Promise<T>;integrationReadInput?:(cards:readonly Memory[])=>Pick<QueryInput,'processingImages'|'processingMaterialInputs'|'processingEvidence'>;assertIntegrationReadable?:(cards:readonly Memory[])=>void;admission?:MemoryInputAdmissionOptions;ownerPublication?:MemoryOwnerPublication;strategies?:MemoryStrategies;executor?:ExecutionEngine;concurrency?:()=>number;store:Store;memories:MemoryStore;batchCharacters?:number|(()=>number)};
 
 type EvaluatedBatchOutput={contextReadChunks?:Chunk[];workContract?:MemoryWorkContract;feedbackPlan?:MemoryFeedbackPlan;coverage?:MemoryWorkCoverage;strategy?:MemoryRecipeBinding;result:QueryResult;reviewReceipt?:MemoryReviewReceipt;model:string;profile:'personal'|'coding';skillVersion:string;ranges:EvidenceRange[];chunks:Chunk[]};
-type BatchOutput={transportBatches:StoredBatch[]}|EvaluatedBatchOutput;
+type BatchOutput={transportBatches:StoredBatch[];chunkSplits?:Map<string,Chunk[]>}|EvaluatedBatchOutput;
+type BudgetPlan={batches:StoredBatch[];chunkSplits:Map<string,Chunk[]>};
+
+function expandChunkSplits(chunks:Chunk[],splits:ReadonlyMap<string,Chunk[]>):Chunk[]{
+  if(!splits.size)return chunks;
+  const seen=new Set<string>();
+  const out:Chunk[]=[];
+  const expand=(chunk:Chunk):void=>{
+    const parts=splits.get(chunk.key);
+    if(parts){for(const part of parts)expand(part);return;}
+    if(!seen.has(chunk.key)){seen.add(chunk.key);out.push(chunk);}
+  };
+  for(const chunk of chunks)expand(chunk);
+  return out;
+}
 
 function memoryReadRangeKey({id,offset,length}:EvidenceRange){
   return JSON.stringify([id,offset,length]);
@@ -543,9 +557,62 @@ export class MemoryPipeline {
     }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
     return this.get(job.id);
   }
+  private chunkKey(job:MemoryJob,chunk:Pick<Chunk,'id'|'fingerprint'|'offset'|'length'|'strategy'|'profile'|'profileVersion'|'reviewFingerprint'>,refsByEvidence:Map<string,{id:string;revision:string}[]>,image?:MemoryImageLocator,skillVersion=job.skillVersion){
+    let key=sha256(JSON.stringify([chunk.id,chunk.fingerprint,chunk.offset,chunk.length,chunk.strategy??(chunk.profile==='coding'?chunk.profileVersion:skillVersion),chunk.strategy?[job.contextTime,job.timeZone??'UTC',job.language]:chunk.reviewFingerprint]));
+    if(!chunk.strategy&&job.workContract)key=sha256(JSON.stringify([key,job.workContract]));
+    if(job.workPackage)key=sha256(JSON.stringify([key,'memory-work@1']));
+    if(job.artifactRefs?.length)key=sha256(JSON.stringify([key,refsByEvidence.get(chunk.id)??[]]));
+    // A prior text-only locator assessment cannot certify this image target.
+    if(image)key=sha256(JSON.stringify([key,{imageTarget:{originalSha256:image.sha256}}]));
+    return key;
+  }
+  private artifactRefsByEvidence(job:MemoryJob,strict=false){
+    const refsByEvidence=new Map<string,{id:string;revision:string}[]>();
+    for(const ref of job.artifactRefs??[]){
+      const artifact=this.store.archive.get(ref.id);
+      if(!artifact||artifact.revision!==ref.revision){if(strict)throw new StoreError('Semantic input changed',409);continue;}
+      for(const range of (artifact.metadata.evidenceRanges??[]) as EvidenceRange[]){
+        const refs=refsByEvidence.get(range.id)??[];
+        if(!refs.some(r=>r.id===ref.id))refs.push(ref);
+        refsByEvidence.set(range.id,refs);
+      }
+    }
+    return refsByEvidence;
+  }
+  private minimalChunkProbe(job:MemoryJob,batch:StoredBatch,chunk:Chunk,records:EvidenceSnapshot,refsByEvidence:Map<string,{id:string;revision:string}[]>,images:ReadonlyMap<string,MemoryImageLocator>):Chunk|undefined{
+    const record=records.get(chunk.id);
+    if(!record||chunk.offset>=record.ocrText.length||chunk.length<1)return;
+    const text=record.ocrText;
+    const minLen=chunk.offset+1<chunk.offset+chunk.length&&/[\uD800-\uDBFF]/.test(text[chunk.offset])&&/[\uDC00-\uDFFF]/.test(text[chunk.offset+1])?2:1;
+    const probe:Chunk={...chunk,length:minLen,key:''};
+    probe.key=this.chunkKey(job,probe,refsByEvidence,images.get(chunk.id),batch.skillVersion??job.skillVersion);
+    return probe;
+  }
+  private splitOversizedChunk(job:MemoryJob,batch:StoredBatch,chunk:Chunk,records:EvidenceSnapshot,refsByEvidence:Map<string,{id:string;revision:string}[]>,images:ReadonlyMap<string,MemoryImageLocator>):[Chunk,Chunk]|undefined{
+    const record=records.get(chunk.id);
+    if(!record||chunk.length<2)return;
+    const text=record.ocrText,start=chunk.offset,end=chunk.offset+chunk.length;
+    if(end>text.length)return;
+    const mid=start+Math.floor(chunk.length/2),quarter=Math.floor(chunk.length/4),lo=start+quarter,hi=end-quarter;
+    const prevNl=text.lastIndexOf('\n',mid-1),prevCut=prevNl>=lo?prevNl+1:-1;
+    const nextNl=text.indexOf('\n',mid),nextCut=nextNl>=0&&nextNl+1<=hi?nextNl+1:-1;
+    let split=mid;
+    if(prevCut>start&&nextCut>start&&nextCut<end)split=Math.abs(prevCut-mid)<=Math.abs(nextCut-mid)?prevCut:nextCut;
+    else if(prevCut>start&&prevCut<end)split=prevCut;
+    else if(nextCut>start&&nextCut<end)split=nextCut;
+    if(split>start&&split<end&&/[\uD800-\uDBFF]/.test(text[split-1])&&/[\uDC00-\uDFFF]/.test(text[split])){
+      split=split-1>start?split-1:split+1;
+    }
+    if(split<=start||split>=end)return;
+    const skillVersion=batch.skillVersion??job.skillVersion,image=images.get(chunk.id);
+    const left:Chunk={...chunk,offset:start,length:split-start,key:''};
+    left.key=this.chunkKey(job,left,refsByEvidence,image,skillVersion);
+    const right:Chunk={...chunk,offset:split,length:end-split,key:''};
+    right.key=this.chunkKey(job,right,refsByEvidence,image,skillVersion);
+    return [left,right];
+  }
   private makeBatches(job:MemoryJob,plans:ReadyInputScope[],evidenceRanges?:EvidenceRange[],startIndex=0,contextEvidenceRanges?:EvidenceRange[]){
-    const budget=job.batchCharacters,all:Chunk[]=[],authorizedChunks:Chunk[]=[],authorizedKeys=new Set<string>(),refsByEvidence=new Map<string,{id:string;revision:string}[]>();let skippedChunks=0;
-    for(const ref of job.artifactRefs??[]){const artifact=this.store.archive.get(ref.id);if(!artifact||artifact.revision!==ref.revision)throw new StoreError('Semantic input changed',409);for(const range of (artifact.metadata.evidenceRanges??[]) as EvidenceRange[]){const refs=refsByEvidence.get(range.id)??[];if(!refs.some(r=>r.id===ref.id))refs.push(ref);refsByEvidence.set(range.id,refs);}}
+    const budget=job.batchCharacters,all:Chunk[]=[],authorizedChunks:Chunk[]=[],authorizedKeys=new Set<string>(),refsByEvidence=this.artifactRefsByEvidence(job,true);let skippedChunks=0;
     const records=new Map(this.options.memories.readCurrentEvidence(plans.flatMap(plan=>plan.ids)).map(record=>[record.id,record]));
     const imageLocators=memoryImageLocators(this.store,[...records.keys()]);
     for(const plan of plans)for(const id of plan.ids){
@@ -562,12 +629,8 @@ export class MemoryPipeline {
           if(end<record.ocrText.length&&/[\uD800-\uDBFF]/.test(record.ocrText[end-1])&&/[\uDC00-\uDFFF]/.test(record.ocrText[end]))end--;
           const reviewFingerprint=this.options.phases.review&&this.options.phases.defaultReviewMode!=='direct'?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined,strategy=plan.strategy;
           const materialInputFingerprints=plan.inputs.filter(pin=>pin.evidenceIds.includes(id)).map(pin=>pin.fingerprint);
-          const chunk:Chunk={...(materialInputFingerprints.length?{materialInputFingerprints}:{}),id,profile:profile.id,profileVersion:profile.version,strategy,reviewFingerprint:strategy?undefined:reviewFingerprint,group:JSON.stringify([strategy??null,profile.group]),offset,length:end-offset,fingerprint,key:sha256(JSON.stringify([id,fingerprint,offset,end-offset,strategy??(profile.id==='coding'?profile.version:job.skillVersion),strategy?[job.contextTime,job.timeZone??'UTC',job.language]:reviewFingerprint]))};
-          if(!strategy&&job.workContract)chunk.key=sha256(JSON.stringify([chunk.key,job.workContract]));
-          if(job.workPackage)chunk.key=sha256(JSON.stringify([chunk.key,'memory-work@1']));
-          if(job.artifactRefs?.length)chunk.key=sha256(JSON.stringify([chunk.key,refsByEvidence.get(id)??[]]));
-          // A prior text-only locator assessment cannot certify this image target.
-          if(image)chunk.key=sha256(JSON.stringify([chunk.key,{imageTarget:{originalSha256:image.sha256}}]));
+          const chunk:Chunk={...(materialInputFingerprints.length?{materialInputFingerprints}:{}),id,profile:profile.id,profileVersion:profile.version,strategy,reviewFingerprint:strategy?undefined:reviewFingerprint,group:JSON.stringify([strategy??null,profile.group]),offset,length:end-offset,fingerprint,key:''};
+          chunk.key=this.chunkKey(job,chunk,refsByEvidence,image);
           if(!authorizedKeys.has(chunk.key)){authorizedKeys.add(chunk.key);authorizedChunks.push({...chunk});}
           if(target){if(this.checkpoint(chunk))skippedChunks++;else all.push(chunk);}
           if(all.length>10000)throw new StoreError('Memory input exceeds 10000 chunks; use smaller jobs',413);offset=end;
@@ -581,7 +644,8 @@ export class MemoryPipeline {
       return {strategy:chunks[0].strategy,planIds:[...new Set(selected.flatMap(plan=>plan.planIds??[]))],materialInputs:inputs,materialRefs:Object.fromEntries(selected.flatMap(plan=>Object.entries(plan.refs)).filter(([id])=>ids.has(id))),artifactRefs:[...new Map(chunks.flatMap(c=>refsByEvidence.get(c.id)??[]).map(ref=>[ref.id,ref])).values()],id:randomUUID(),index:startIndex+index,status:'pending',chunks,evidenceRanges:chunks.map(({id,offset,length})=>({id,offset,length})),attempts:0,memoryIds:[]};
     });
     const budgetJob={...job,materialRefs:{...job.materialRefs,...Object.assign({},...plans.map(plan=>plan.refs))},materialInputs:[...new Map([...job.materialInputs,...plans.flatMap(plan=>plan.inputs)].map(pin=>[JSON.stringify(pin),pin])).values()],authorizedChunks:[...new Map([...job.authorizedChunks,...authorizedChunks].map(chunk=>[chunk.key,chunk])).values()]};
-    const bounded=this.budgetBatches(budgetJob,batches,records);
+    const {batches:bounded,chunkSplits}=this.budgetBatches(budgetJob,batches,records);
+    const finalAuthorizedChunks=expandChunkSplits(authorizedChunks,chunkSplits);
     for(const [index,batch] of bounded.entries()){
       batch.index=startIndex+index;
       // New input plans are not persisted until after batching. Resolve their
@@ -590,24 +654,25 @@ export class MemoryPipeline {
       batch.planIds=[...new Set(plans.filter(plan=>JSON.stringify(plan.strategy)===JSON.stringify(batch.strategy)&&plan.ids.some(id=>ids.has(id))).flatMap(plan=>plan.planIds??[]))];
       if(job.workPackage||job.workContract||batch.strategy?.workContract)batch.coverage=this.workMembers(job,batch,batch.chunks,records);
     }
-    return {batches:bounded,skippedChunks,authorizedChunks};
+    return {batches:bounded,skippedChunks,authorizedChunks:finalAuthorizedChunks};
   }
 
   /** Partition by measured transport cost, never candidate count or meaning.
    * Every target keeps its exact range/checkpoint identity. Only the current
    * call's optional read catalog is narrowed; the job retains every grant. */
-  private budgetBatches(job:MemoryJob,batches:StoredBatch[],records:ReadonlyMap<string,ReturnType<MemoryStore['readEvidence']>[number]>){
+  private budgetBatches(job:MemoryJob,batches:StoredBatch[],records:ReadonlyMap<string,ReturnType<MemoryStore['readEvidence']>[number]>):BudgetPlan{
     const candidates=this.budgetCandidates(job,batches,records);let next=candidates.next();
     while(!next.done)next=candidates.next();return next.value;
   }
   /** Recovery measures the same candidates as synchronous admission, allowing
    * HTTP, shutdown and authority withdrawal between complete measurements. */
-  private async budgetRecoveredBatch(job:MemoryJob,batch:StoredBatch,records:EvidenceSnapshot,assertGrant:()=>void){
+  private async budgetRecoveredBatch(job:MemoryJob,batch:StoredBatch,records:EvidenceSnapshot,assertGrant:()=>void):Promise<BudgetPlan>{
     const candidates=this.budgetCandidates(job,[batch],records,batch.readRanges);
     while(true){await yieldTurn();assertGrant();this.assertStrategies(batch);this.assertConfiguration(job);const next=candidates.next();if(next.done)return next.value;}
   }
-  private *budgetCandidates(job:MemoryJob,batches:StoredBatch[],records:EvidenceSnapshot,readLimit?:EvidenceRange[]):Generator<void,StoredBatch[],void>{
-    const capacity=this.options.models.capacity?.(job.modelProfileId,job.modelOverride);if(!capacity)return batches;
+  private *budgetCandidates(job:MemoryJob,batches:StoredBatch[],records:EvidenceSnapshot,readLimit?:EvidenceRange[]):Generator<void,BudgetPlan,void>{
+    const chunkSplits=new Map<string,Chunk[]>();
+    const capacity=this.options.models.capacity?.(job.modelProfileId,job.modelOverride);if(!capacity)return {batches,chunkSplits};
     const missing=job.authorizedChunks.filter(chunk=>!records.has(chunk.id)).map(chunk=>chunk.id);
     if(missing.length)records=new Map([...records,...this.options.memories.readEvidence([...new Set(missing)]).map(record=>[record.id,record] as const)]);
     // A planning pass reuses this bounded local snapshot. Rebuilding image
@@ -615,10 +680,12 @@ export class MemoryPipeline {
     // startup and HTTP. This snapshot grants no execution/publication authority;
     // recovery rechecks live input pins after the final measurement.
     const sizing:MemorySizingSnapshot={images:memoryImageLocators(this.store,[...records.keys()]),grants:memoryImageGrants(this.store,job.materialInputs),batches:this.batches(job.id),members:new Map()},measure=memoryRequestSizer([...records.values()],capacity);
+    const refsByEvidence=this.artifactRefsByEvidence(job,false);
+    const activeJob:MemoryJob={...job,authorizedChunks:[...job.authorizedChunks]};
     const pipeline=this;
     const fits=function*(batch:StoredBatch):Generator<void,boolean,void>{
       yield;
-      const input=pipeline.modelInput(job,batch,batch.chunks,records,sizing),strategy=batch.strategy?pipeline.strategies.resolvePinned(batch.strategy).review:undefined,review=Boolean(pipeline.options.phases.review&&strategy!==null);
+      const input=pipeline.modelInput(activeJob,batch,batch.chunks,records,sizing),strategy=batch.strategy?pipeline.strategies.resolvePinned(batch.strategy).review:undefined,review=Boolean(pipeline.options.phases.review&&strategy!==null);
       const planned=review?{...input,question:memoryReviewQuestion(input,strategy??undefined)+memoryReviewRequestSuffix(input,{readBackground:input.evidenceReadRangeFormat==='paged'&&memoryReviewSupportsEdits(input),compact:memoryReviewSupportsEdits(input)}),taskContext:{turns:[],...input.taskContext,untrustedMemoryDraft:{memories:[],coverage:[]}}}:input;
       return measure(planned,review?capacity.draftTokens:0).fits;
     };
@@ -627,16 +694,37 @@ export class MemoryPipeline {
       const required=initial.map(({id,offset,length})=>({id,offset,length}));
       const limited={...batch,readRanges:required};
       if(batch.splitForCapacityRetry||!(yield* fits(limited))){
-        // An indivisible range can still exceed capacity (for example large
-        // attribution metadata). Keep it intact and explicitly recoverable;
+        let halves:Chunk[][]|undefined;
+        if(batch.chunks.length>=2){
+          const middle=Math.ceil(batch.chunks.length/2);
+          halves=[batch.chunks.slice(0,middle),batch.chunks.slice(middle)];
+        }else if(batch.chunks.length===1){
+          const parentChunk=batch.chunks[0];
+          const split=pipeline.splitOversizedChunk(activeJob,batch,parentChunk,records,refsByEvidence,sizing.images);
+          if(split){
+            const probe=pipeline.minimalChunkProbe(activeJob,batch,parentChunk,records,refsByEvidence,sizing.images);
+            let probeFits=true;
+            if(probe){
+              const probeRead=[{id:probe.id,offset:probe.offset,length:probe.length},...(batch.contextChunks??[]).map(({id,offset,length})=>({id,offset,length}))];
+              probeFits=yield* fits({...limited,chunks:[probe],evidenceRanges:[{id:probe.id,offset:probe.offset,length:probe.length}],readRanges:probeRead});
+            }
+            if(probeFits){
+              chunkSplits.set(parentChunk.key,[split[0],split[1]]);
+              activeJob.authorizedChunks=expandChunkSplits(activeJob.authorizedChunks,new Map([[parentChunk.key,[split[0],split[1]]]]));
+              halves=[[split[0]],[split[1]]];
+            }
+          }
+        }
+        // An indivisible range (or one whose fixed overhead alone exceeds capacity,
+        // such as large attribution metadata) stays intact and explicitly recoverable;
         // the actual pre-dispatch guard will fail it without certifying it.
-        if(batch.chunks.length<2)return [limited];
-        const middle=Math.ceil(batch.chunks.length/2),result:StoredBatch[]=[];
-        for(const chunks of [batch.chunks.slice(0,middle),batch.chunks.slice(middle)]){
+        if(!halves)return [limited];
+        const result:StoredBatch[]=[];
+        for(const chunks of halves){
           const child:StoredBatch={id:randomUUID(),index:batch.index,status:'pending',attempts:0,memoryIds:[],strategy:batch.strategy,
             workContract:batch.workContract,workerGoal:batch.workerGoal,workerInstruction:batch.workerInstruction,skillVersion:batch.skillVersion,
             artifactRefs:batch.artifactRefs,replanRound:batch.replanRound,contextChunks:batch.contextChunks,contextRanges:batch.contextRanges,
-            chunks,evidenceRanges:chunks.map(({id,offset,length})=>({id,offset,length})),...pipeline.sliceBatchScope(job,batch,chunks)};
+            chunks,evidenceRanges:chunks.map(({id,offset,length})=>({id,offset,length})),...pipeline.sliceBatchScope(activeJob,batch,chunks)};
           result.push(...yield* bound(child,requiredOnly||batch.splitForCapacityRetry===true));
         }
         return result;
@@ -645,7 +733,7 @@ export class MemoryPipeline {
       // Nearby ranges are a deterministic transport order, not semantic
       // selection. The model can request useful missing context through the
       // existing reviewed context workflow; no omitted range becomes checked.
-      const initialKeys=new Set(initial.map(memoryReadRangeKey)),all=pipeline.contextReadScope(job,{...batch,readRanges:readLimit}).chunks;
+      const initialKeys=new Set(initial.map(memoryReadRangeKey)),all=pipeline.contextReadScope(activeJob,{...batch,readRanges:readLimit}).chunks;
       const positions=all.flatMap((chunk,index)=>initialKeys.has(memoryReadRangeKey(chunk))?[index]:[]),first=positions[0]??0,last=positions.at(-1)??first;
       const optional=all.map((chunk,index)=>({chunk,distance:index<first?first-index:index>last?index-last:0,index})).filter(({chunk})=>!initialKeys.has(memoryReadRangeKey(chunk))).sort((a,b)=>a.distance-b.distance||a.index-b.index).map(({chunk})=>chunk);
       const candidate=(count:number)=>({...limited,readRanges:[...required,...optional.slice(0,count).map(({id,offset,length})=>({id,offset,length}))]});
@@ -653,7 +741,7 @@ export class MemoryPipeline {
       while(low<high){const middle=Math.ceil((low+high)/2);if(yield* fits(candidate(middle)))low=middle;else high=middle-1;}
       return [candidate(low)];
     };
-    const result:StoredBatch[]=[];for(const batch of batches)result.push(...yield* bound(batch));return result;
+    const result:StoredBatch[]=[];for(const batch of batches)result.push(...yield* bound(batch));return {batches:result,chunkSplits};
   }
   private insertBatch(jobId:string,batch:StoredBatch){
     const json=encodeMemoryBatch(this.store,batch),dependencies=this.evidenceDependencies([...batch.chunks,...(batch.contextChunks??[])].map(chunk=>chunk.id));
@@ -1064,7 +1152,9 @@ export class MemoryPipeline {
         // This owner action authorizes another failed preparation call. Parent
         // re-entry and resource waiting alone must never reopen these children.
         if(!quotaOnly&&(batch.status==='failed'||isProviderQuotaWait(batch.errorCode)))for(const child of db.prepare("SELECT id FROM jobs WHERE kind LIKE 'context-dag.%' AND payload_json IS NOT NULL AND json_extract(payload_json,'$.parentGrant.stepId')=? AND state='failed'").all(batch.id))this.engine.retry(String(child.id),ownerAction);
-        const extractionFailure=quotaOnly?undefined:this.phaseOutputs.retryFailed(batch.id,ownerAction,this.generationContract(job,batch,batch.chunks));
+        const batchGeneration=this.generationContract(job,batch,batch.chunks);
+        const reviewFailure=quotaOnly?undefined:this.phaseOutputs.latestPhaseFailure(batch.id,'review',batchGeneration);
+        const extractionFailure=quotaOnly?undefined:this.phaseOutputs.retryFailed(batch.id,ownerAction,batchGeneration);
         // A startup failure before any request is sent does not indicate an
         // oversized input; retrying keeps the existing read scope unchanged.
         // Capacity rejections (processing_limit) still clear/split on retry even
@@ -1072,10 +1162,20 @@ export class MemoryPipeline {
         const keepReadScope=!configurationChanged&&extractionFailure?.executionStarted===false&&extractionFailure.code!=='processing_limit';
         const step=this.engine.get(batch.id);
         if(step)this.engine.retry(batch.id,ownerAction);
-        // With the same model allowance the previous estimate would repeat the
-        // rejected extraction. Reuse the frozen targets in smaller requests.
-        if(ownerAction&&capacity&&!keepReadScope&&batch.readRanges&&batch.errorCode==='processing_limit'&&batch.phase==='extract'&&
-          !batch.feedbackOnly&&batch.strategy?.review!==null&&!configurationChanged){
+        // When a saved extraction draft deterministically overflows independent
+        // review at Host preflight (executionStarted=false), discard that draft
+        // and split the batch so each smaller half produces a reviewable draft.
+        const splittable=batch.chunks.length>=2||(batch.chunks.length===1&&batch.chunks[0].length>=2);
+        const reviewPreflightOverflow=Boolean(ownerAction&&capacity&&splittable&&!configurationChanged&&!batch.feedbackOnly&&
+          batch.errorCode==='processing_limit'&&batch.phase==='review'&&
+          reviewFailure?.executionStarted===false&&reviewFailure.code==='processing_limit');
+        if(reviewPreflightOverflow){
+          this.phaseOutputs.discardExtraction(batch.id);
+          batch.splitForCapacityRetry=true;
+        }else if(ownerAction&&capacity&&!keepReadScope&&batch.readRanges&&batch.errorCode==='processing_limit'&&batch.phase==='extract'&&
+          !batch.feedbackOnly&&!configurationChanged){
+          // With the same model allowance the previous estimate would repeat the
+          // rejected extraction. Reuse the frozen targets in smaller requests.
           batch.splitForCapacityRetry=true;
         }
         batch.status='pending';delete batch.errorCode;delete batch.availableAt;
@@ -1209,6 +1309,10 @@ export class MemoryPipeline {
     if('transportBatches' in output){
       const batch=this.batch(String(step.input.batchId));this.admitBatch(job,batch);this.assertStrategies(batch);
       if(batch.supersededBy?.length)return;
+      if(output.chunkSplits?.size){
+        job.authorizedChunks=expandChunkSplits(job.authorizedChunks,output.chunkSplits);
+        this.saveJob(job);
+      }
       let index=Number(this.store.db.prepare('SELECT coalesce(max(idx),-1)+1 n FROM memory_batches WHERE job_id=?').get(job.id)!.n);
       for(const child of output.transportBatches){child.index=index++;child.coverage=this.workMembers(job,child,child.chunks);this.insertBatch(job.id,child);this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:child.id,evidenceIds:[...new Set([...child.chunks,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id:child.id});}
       for(const plan of this.inputPlans.list(job.id))if(plan.batchIds?.includes(batch.id)){plan.batchIds=plan.batchIds.flatMap(id=>id===batch.id?output.transportBatches.map(child=>child.id):[id]);this.inputPlans.put(plan);}
@@ -1278,8 +1382,8 @@ export class MemoryPipeline {
       const records=new Map(this.options.memories.readEvidence([...new Set(job.authorizedChunks.map(chunk=>chunk.id))]).map(record=>[record.id,record]));
       const planned=await this.budgetRecoveredBatch(job,batch,records,assertGrant);assertGrant();
       this.admitBatch(job,batch);this.assertStrategies(batch);this.assertConfiguration(job);
-      if(planned.length>1)return {transportBatches:planned};
-      if(!observeCurrent(()=>{batch.readRanges=planned[0].readRanges;delete batch.splitForCapacityRetry;this.saveBatch(batch);} ))throw new ExecutionFailure('waiting','interrupted');
+      if(planned.batches.length>1)return {transportBatches:planned.batches,chunkSplits:planned.chunkSplits};
+      if(!observeCurrent(()=>{batch.readRanges=planned.batches[0].readRanges;delete batch.splitForCapacityRetry;this.saveBatch(batch);} ))throw new ExecutionFailure('waiting','interrupted');
     }
     let chunks:Chunk[]=[];
     if(!observeCurrent(()=>{

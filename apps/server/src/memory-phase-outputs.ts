@@ -107,9 +107,24 @@ export class MemoryPhaseOutputs {
   }
   return this.engine.retireWaitingSteps(orphanIds,'orphaned');
  }
+ latestPhaseFailure(batchId:string,phase:'extract'|'review',generation:string):ExecutionFailureReceipt|undefined{
+  let latest:ExecutionFailureReceipt|undefined;
+  const rows=this.store.db.prepare("SELECT id,active,json_extract(input,'$.generation') generation FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND json_extract(input,'$.phase')=? AND state IN ('failed','blocked') ORDER BY rowid DESC").all(batchId,phase) as {id:string;active:number;generation:string|null}[];
+  for(const row of rows){
+   if(!row.active||row.generation!==generation)continue;
+   const failure=this.engine.failure(row.id);
+   if(failure?.state==='failed'&&(!latest||failure.at>latest.at))latest=failure;
+  }
+  return latest;
+ }
+ /** Discard a saved extraction output when its independent review deterministically
+  * overflows model context before dispatch, so retry can repartition the batch. */
+ discardExtraction(batchId:string){
+  this.store.db.prepare("DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").run(batchId);
+ }
  retryFailed(batchId:string,ownerAction:boolean,generation:string){
   let extractionFailure:ExecutionFailureReceipt|undefined;
-  const rows=this.store.db.prepare("SELECT id,active,json_extract(input,'$.generation') generation,state FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND state IN ('waiting','failed','blocked') ORDER BY rowid DESC").all(batchId) as {id:string;active:number;generation:string|null;state:string}[];
+  const rows=this.store.db.prepare("SELECT id,active,json_extract(input,'$.generation') generation,json_extract(input,'$.phase') phase,state FROM jobs WHERE kind LIKE 'memory.phase.%' AND json_extract(input,'$.batchId')=? AND state IN ('waiting','failed','blocked') ORDER BY rowid DESC").all(batchId) as {id:string;active:number;generation:string|null;phase:string|null;state:string}[];
   const retireIds:string[]=[];
   for(const row of rows){
    if(row.state==='waiting'){
@@ -118,7 +133,7 @@ export class MemoryPhaseOutputs {
    }
    if(!row.active||row.generation!==generation)continue;
    const failure=this.engine.failure(row.id);
-   if(failure?.phase==='extract'&&failure.state==='failed'&&(!extractionFailure||failure.at>extractionFailure.at))extractionFailure=failure;
+   if((failure?.phase??row.phase)==='extract'&&failure?.state==='failed'&&(!extractionFailure||failure.at>extractionFailure.at))extractionFailure=failure;
    this.engine.retry(row.id,ownerAction);
   }
   if(retireIds.length)this.engine.retireWaitingSteps(retireIds,'superseded');
