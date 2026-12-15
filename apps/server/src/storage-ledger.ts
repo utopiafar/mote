@@ -24,6 +24,8 @@ export class StorageLedger {
   private meters=new Map<string,{plugin:string;expression:string}>();
   private cachedVersion='';
   private cachedAt=0;
+  private hasSnapshot=false;
+  private pendingRefresh?:Promise<void>;
   private registerSeq=0;
   private cachedTotals=new Map<string,number>();
   private cachedRows:{plugin:string;name:string;expression:string}[]=[];
@@ -45,9 +47,13 @@ export class StorageLedger {
         }
       }
     }
-    if(changed){this.registerSeq++;this.cachedVersion='';this.cachedAt=0;}
+    if(changed){this.registerSeq++;this.cachedVersion='';this.cachedAt=0;this.hasSnapshot=false;}
   }
   invalidate(){this.cachedVersion='';this.cachedAt=0;}
+  private refreshInBackground(){
+    if(this.pendingRefresh||!this.db.isOpen||this.db.isTransaction)return;
+    void this.measureAllAsync().catch(()=>{});
+  }
   private isCacheFresh(maxAgeMs?:number):boolean{
     if(!this.cachedVersion||this.db.isTransaction)return false;
     if(maxAgeMs!==undefined&&maxAgeMs>0&&this.cachedAt>0&&Date.now()-this.cachedAt<maxAgeMs)return true;
@@ -57,8 +63,12 @@ export class StorageLedger {
     if(!identifier.test(name))return 0;
     const entry=this.meters.get(name);
     if(!entry)return 0;
-    if(this.cachedTotals.has(name)&&this.isCacheFresh(options?.maxAgeMs)){
-      return this.cachedTotals.get(name)??0;
+    if(!this.db.isTransaction&&this.hasSnapshot&&this.cachedTotals.has(name)){
+      if(this.isCacheFresh(options?.maxAgeMs))return this.cachedTotals.get(name)??0;
+      if(options?.maxAgeMs!==undefined&&options.maxAgeMs>0){
+        this.refreshInBackground();
+        return this.cachedTotals.get(name)??0;
+      }
     }
     if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))return 0;
     try{return Number((this.db.prepare(`SELECT COALESCE(SUM(${entry.expression}),0) AS n FROM "${name}"`).get() as {n:number}).n);}
@@ -87,22 +97,27 @@ export class StorageLedger {
    * so periodic maintenance never stalls HTTP requests on large databases. */
   async measureAllAsync():Promise<void>{
     if(!this.db.isOpen||this.db.isTransaction)return;
-    const seq=this.registerSeq;
-    const keyBefore=this.versionKey();
-    if(keyBefore===this.cachedVersion){this.cachedAt=Date.now();return;}
-    const rows=[...this.meters.entries()].map(([name,{plugin,expression}])=>({plugin,name,expression})).sort((a,b)=>a.plugin.localeCompare(b.plugin)||a.name.localeCompare(b.name));
-    const tables=new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
-    const totals=new Map<string,number>();
-    for(const row of rows){
-      await new Promise<void>(resolve=>setImmediate(resolve));
-      if(!this.db.isOpen||this.registerSeq!==seq)return;
-      if(!identifier.test(row.name)||!tables.has(row.name)){totals.set(row.name,0);continue;}
-      try{totals.set(row.name,Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${row.name}"`).get() as {n:number}).n));}
-      catch{totals.set(row.name,0);}
-    }
-    if(this.db.isOpen&&this.registerSeq===seq){
-      this.cachedRows=rows;this.cachedTotals=totals;this.cachedVersion=this.versionKey();this.cachedAt=Date.now();
-    }
+    if(this.pendingRefresh)return this.pendingRefresh;
+    const run=(async()=>{
+      const seq=this.registerSeq;
+      const keyBefore=this.versionKey();
+      if(this.hasSnapshot&&keyBefore===this.cachedVersion){this.cachedAt=Date.now();return;}
+      const rows=[...this.meters.entries()].map(([name,{plugin,expression}])=>({plugin,name,expression})).sort((a,b)=>a.plugin.localeCompare(b.plugin)||a.name.localeCompare(b.name));
+      const tables=new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
+      const totals=new Map<string,number>();
+      for(const row of rows){
+        await new Promise<void>(resolve=>setImmediate(resolve));
+        if(!this.db.isOpen||this.registerSeq!==seq)return;
+        if(!identifier.test(row.name)||!tables.has(row.name)){totals.set(row.name,0);continue;}
+        try{totals.set(row.name,Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${row.name}"`).get() as {n:number}).n));}
+        catch{totals.set(row.name,0);}
+      }
+      if(this.db.isOpen&&this.registerSeq===seq){
+        this.cachedRows=rows;this.cachedTotals=totals;this.cachedVersion=this.versionKey();this.cachedAt=Date.now();this.hasSnapshot=true;
+      }
+    })();
+    this.pendingRefresh=run;
+    try{await run;}finally{if(this.pendingRefresh===run)this.pendingRefresh=undefined;}
   }
   private versionKey():string{
     const schema=Number((this.db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
@@ -112,7 +127,13 @@ export class StorageLedger {
   }
   private measureAll(options?:{maxAgeMs?:number}){
     const inTransaction=this.db.isTransaction;
-    if(!inTransaction&&this.isCacheFresh(options?.maxAgeMs))return {rows:this.cachedRows,totals:this.cachedTotals};
+    if(!inTransaction&&this.hasSnapshot){
+      if(this.isCacheFresh(options?.maxAgeMs))return {rows:this.cachedRows,totals:this.cachedTotals};
+      if(options?.maxAgeMs!==undefined&&options.maxAgeMs>0){
+        this.refreshInBackground();
+        return {rows:this.cachedRows,totals:this.cachedTotals};
+      }
+    }
     const key=inTransaction?'':this.versionKey();
     const rows=[...this.meters.entries()].map(([name,{plugin,expression}])=>({plugin,name,expression})).sort((a,b)=>a.plugin.localeCompare(b.plugin)||a.name.localeCompare(b.name));
     const tables=new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
@@ -122,7 +143,7 @@ export class StorageLedger {
       try{totals.set(row.name,Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${row.name}"`).get() as {n:number}).n));}
       catch{totals.set(row.name,0);}
     }
-    if(!inTransaction){this.cachedRows=rows;this.cachedTotals=totals;this.cachedVersion=key;this.cachedAt=Date.now();}
+    if(!inTransaction){this.cachedRows=rows;this.cachedTotals=totals;this.cachedVersion=key;this.cachedAt=Date.now();this.hasSnapshot=true;}
     return {rows,totals};
   }
 }
