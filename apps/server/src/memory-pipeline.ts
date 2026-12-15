@@ -253,12 +253,20 @@ export class MemoryPipeline {
       resourceKeys:step=>(step.input.evidenceIds as string[]).map(id=>'memory-evidence:'+id),
       validate:step=>this.validateStep(step),validateGrant:step=>{try{const job=this.storedJob(String(step.input.jobId));if(['cancelled','paused'].includes(job.status))return false;this.assertAutomatic(job);return true;}catch{return false;}},admit:step=>{
         const job=this.storedJob(String(step.input.jobId));
-        if(['paused','pausing'].includes(job.status))return new ExecutionFailure('blocked','paused');
-        if(job.status==='cancelled'||this.closed)return new ExecutionFailure('blocked','cancelled');
-        if(job.activationRequired&&!this.active.has(job.id))return new ExecutionFailure('blocked','awaiting_activation');
+        const blockJob=(code:string)=>{
+          const siblings=this.engine.blockWaitingOperationSteps(step.operationId,'memory.batch',code,step.id);
+          if(siblings.length){
+            this.store.db.prepare("UPDATE memory_batches SET json=json_remove(json_set(json,'$.errorCode',?),'$.availableAt') WHERE job_id=? AND id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='invalidated'").run(code,job.id,JSON.stringify(siblings));
+            for(const siblingId of siblings)this.phaseOutputs.retireWaiting(job.id,siblingId);
+          }
+          return new ExecutionFailure('blocked',code);
+        };
+        if(['paused','pausing'].includes(job.status))return blockJob('paused');
+        if(job.status==='cancelled'||this.closed)return blockJob('cancelled');
+        if(job.activationRequired&&!this.active.has(job.id))return blockJob('awaiting_activation');
         // Lifecycle recovery must still honor its saved retry window and enablement.
-        if(!this.options.models.configured(job.modelProfileId))return new ExecutionFailure('blocked','model_unconfigured');
-        if(this.options.models.configuration){const current=this.options.models.configuration(job.modelProfileId,job.modelOverride);if(job.configuration&&job.configuration.fingerprint!==current.fingerprint)return new ExecutionFailure('blocked','configuration_changed');if(!job.configuration){job.configuration=structuredClone(current);this.saveJob(job);}}
+        if(!this.options.models.configured(job.modelProfileId))return blockJob('model_unconfigured');
+        if(this.options.models.configuration){const current=this.options.models.configuration(job.modelProfileId,job.modelOverride);if(job.configuration&&job.configuration.fingerprint!==current.fingerprint)return blockJob('configuration_changed');if(!job.configuration){job.configuration=structuredClone(current);this.saveJob(job);}}
         // A parent re-entry cannot advance a queued/running semantic child.
         // Keep the engine's existing input/grant validation, but observe that
         // durable child's state before preparing all frozen ranges again.
@@ -1031,23 +1039,24 @@ export class MemoryPipeline {
     if(!db.prepare("SELECT 1 FROM jobs WHERE pool='memory.batch' AND state='waiting' AND available_at<=? AND error IN ('semantic_processing_pending','background_model_authorization_required','interrupted') LIMIT 1").get(now))return [];
     const rows=db.prepare(`WITH candidates AS MATERIALIZED (
       SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
-      FROM jobs parent
+      FROM jobs child
+      CROSS JOIN jobs parent ON parent.id=json_extract(child.payload_json,'$.parentGrant.stepId')
       JOIN memory_batches b ON b.id=parent.id
       JOIN memory_jobs j ON j.id=b.job_id
-      JOIN jobs child ON child.payload_json IS NOT NULL
-        AND json_extract(child.payload_json,'$.parentGrant.stepId')=+parent.id
-        AND child.state IN ('failed','succeeded')
-        AND child.pool='semantic'
+      WHERE child.pool='semantic'
         AND child.kind='context-dag.semantic'
+        AND child.state IN ('failed','succeeded')
+        AND child.payload_json IS NOT NULL
+        AND json_extract(child.payload_json,'$.parentGrant.stepId') IS NOT NULL
         AND json_extract(child.payload_json,'$.processor')='mote.coding-conversation-understanding'
         AND json_extract(child.payload_json,'$.config.memoryPreparation')=1
-        AND json_extract(child.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
-        AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
-        AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
-      WHERE parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
+        AND parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
         AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
         AND json_extract(b.json,'$.status')='pending' AND json_extract(j.json,'$.status') IN ('queued','running')
         AND coalesce(json_array_length(b.json,'$.artifactRefs'),0)=0 AND json_type(b.json,'$.extractionConfiguration') IS NULL
+        AND json_extract(child.payload_json,'$.config.generationContract')=json_extract(b.json,'$.generationContract')
+        AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(b.json,'$.configuration.fingerprint')
+        AND json_extract(child.payload_json,'$.config.modelFingerprint')=json_extract(j.json,'$.configuration.fingerprint')
     )
     SELECT DISTINCT c.parent_id AS id, c.child_state AS childState
     FROM candidates c

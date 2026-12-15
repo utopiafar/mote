@@ -54,3 +54,37 @@ test('a configuration change during Memory review cannot save candidates or chec
  const job=pipeline.create({evidenceIds:[f.id]}),done=await pipeline.run(job.id);assert.equal(done.status,'waiting_for_model');assert.equal(done.errorCode,'configuration_changed');assert.equal(reviews,1);
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(done.memoryIds.length,0);
 });
+
+test('a job-wide configuration_changed blocker immediately blocks all waiting sibling batches and resumes cleanly on retry',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'mote-memory-config-bulk-')),store=new Store(dir),sources=new SourceStore(store),memories=new MemoryStore(store);
+ t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+ sources.register({id:'generated',name:'Generated source',kind:'custom',deviceId:'generated',platform:'import'});
+ const a=await sources.upsert('generated',{externalId:'many-batches',revision:'1',observedAt:'2024-01-01T00:00:00Z',title:'Generated long note',kind:'file',layer:'original',text:'文'.repeat(6400)});
+ let config=snapshot('v1',1),available=true,calls=0;
+ const options={store,memories,batchCharacters:256,models:{model:()=>config.model,configuration:()=>config,configured:()=>available},phases:{query:async()=>{calls++;if(calls===1)available=false;return empty();}}};
+ let pipeline=fixtureMemoryPipeline(options);
+ const job=pipeline.create({evidenceIds:[a.id]});
+ assert.equal(job.totalBatches,25);
+ const firstPause=await pipeline.run(job.id);
+ assert.equal(firstPause.completedBatches,1);
+ assert.equal(calls,1);
+ await pipeline.close();
+ // Reopen under a changed model configuration: the first pending batch's admit()
+ // must block all 24 remaining waiting sibling steps together in one pass.
+ config=snapshot('v2',2);available=true;
+ pipeline=fixtureMemoryPipeline(options);
+ t.after(()=>pipeline.close());
+ const paused=await pipeline.run(job.id);
+ assert.equal(paused.status,'waiting_for_model');
+ assert.equal(paused.errorCode,'configuration_changed');
+ assert.equal(paused.completedBatches,1);
+ assert.equal(calls,1);
+ const blockedSteps=Number((store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='memory.batch' AND state='blocked' AND error='configuration_changed'").get('memory:'+job.id) as {n:number}).n);
+ assert.equal(blockedSteps,24,'all remaining waiting sibling steps must be blocked together');
+ const waitingSteps=Number((store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='memory.batch' AND state='waiting'").get('memory:'+job.id) as {n:number}).n);
+ assert.equal(waitingSteps,0);
+ const completed=await pipeline.retry(job.id);
+ assert.equal(completed.status,'completed');
+ assert.equal(completed.completedBatches,25);
+ assert.equal(calls,25);
+});

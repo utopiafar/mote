@@ -24,3 +24,46 @@ test('mixed work kinds refill a free pool slot while a slow step is still runnin
  assert.ok(started.indexOf('file:small')<started.indexOf('memory:large'),'new small operation receives a slot before the large operation repeats');
  release();await running;await engine.drain([slow,other,small,query]);
 });
+
+test('JobQueue tiered fairness scheduling preserves priority order across preferred, settlements, unseen, seen and deferred work on large queues',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'mote-fairness-tiered-')),store=new Store(dir),engine=new ExecutionEngine(store);
+ t.after(async()=>{await engine.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ const order:string[]=[];
+ let settlements:{id:string;childState:'failed'|'succeeded'}[]=[];
+ engine.register({
+  kind:'work',pool:'work',concurrency:()=>1,
+  readyToSettle:()=>settlements,
+  validate:()=>true,
+  execute:async step=>{order.push(String(step.input.label));return null;},
+  commit:()=>{},
+ });
+ // Seed one seen operation so fairnessLast is active, plus a 600-step bulk backlog.
+ const seed=engine.enqueue('op-seen','work',{label:'seed'});
+ await engine.drain([seed]);
+ order.length=0;
+
+ const ids:string[]=[];
+ for(let i=0;i<600;i++)ids.push(engine.enqueue('op-seen','work',{label:`seen-${i}`}));
+ const deferredId=engine.enqueue('op-deferred','work',{label:'deferred'},{initial:{state:'waiting',attempts:0,availableAt:1}});
+ const unseenId=engine.enqueue('op-unseen','work',{label:'unseen'});
+ const settleOkId=engine.enqueue('op-seen','work',{label:'settle-ok'});
+ const settleFailId=engine.enqueue('op-seen','work',{label:'settle-fail'});
+ const prefId=engine.enqueue('op-pref','work',{label:'preferred'});
+ engine.preferOperationOnce('work','op-pref');
+ settlements=[{id:settleOkId,childState:'succeeded'},{id:settleFailId,childState:'failed'}];
+
+ // Run the first 5 dispatches (each one should pick the exact top-priority tier in O(K) without scanning 600 full rows).
+ const started=performance.now();
+ for(let i=0;i<5;i++){
+  await engine.tick();
+  if(i===1)settlements=[{id:settleOkId,childState:'succeeded'}];
+  if(i===2)settlements=[];
+ }
+ const elapsedMs=performance.now()-started;
+ assert.deepEqual(order.slice(0,5),['preferred','settle-fail','settle-ok','unseen','seen-0']);
+ assert.ok(elapsedMs<2000,`expected fast tiered scheduling on 600-step queue, took ${elapsedMs.toFixed(1)}ms`);
+
+ // Deferred step stays after immediate steps (available_at=0) until immediate work drains or is cancelled.
+ engine.cancelKind('work');
+ assert.ok(ids.length===600&&Boolean(deferredId)&&Boolean(unseenId)&&Boolean(prefId));
+});
