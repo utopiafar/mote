@@ -94,10 +94,11 @@ import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
-import {createClimateMapPlugin} from './plugins/climate-map/index.js';
-import {createBrowsingFootprintPlugin} from './plugins/browsing-footprint/index.js';
-import {createSpendingLedgerPlugin} from './plugins/spending-ledger/index.js';
-import {createTimeAllocationPlugin} from './plugins/time-allocation/index.js';
+import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
+import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
+import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
+import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
+import {createTimeAllocationHostPlugin} from './plugins/time-allocation/index.js';
 import {FactStreamReader} from './fact-stream.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
@@ -291,10 +292,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // cursor, sandbox, sensitive-source filter and hand-edit conflict ledger.
   pluginCenter.outboundHost=new OutboundExportHost({store,materials,repoRoot:repositoryRoot,dataDir:facts.dataDir,
     sourceKind:sourceId=>{try{return sources.getSource(sourceId).kind;}catch{return undefined;}}});
-  pluginCenter.resumeOutboundInstances();
+  const earlyCordisServices=await installEarlyCordisHostServices(backendContext,{outboundHost:pluginCenter.outboundHost});
   const cliRuntimeHost=new CliRuntimeHost(backendContext);
   pluginCenter.cliRuntimeHost=cliRuntimeHost;
   pluginCenter.agentContext=backendContext;
+  pluginCenter.resumeOutboundInstances();
   await pluginCenter.resumeCliRuntimeInstances();
   resources.beforeClose(()=>pluginControlHandle.close('shutdown'));
   // Binding control is prepared by memoryRuntime below, but its disposer keeps
@@ -636,6 +638,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {connectors}=await assembleConnectors({app,resources,pluginStorage:foundation.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
   // Official connector packages install through Plugin Center into this live host.
   pluginCenter.connectorHost=connectors;
+  earlyCordisServices.connectors.bindHost(connectors);
   // Built-in Google/Lark calendar writes stay deployment connectors: they reuse
   // the same Central target, host dispatch and receipt path, and never appear in
   // the installable official catalog.
@@ -853,22 +856,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   const featureRoutes=new FeatureRoutes(backendContext,app,()=>diagnostics.record('request.failed',{category:'internal'},'error'),store);
   resources.defer(()=>featureRoutes.close());
-  // Optional bundled feature plugins register before startBuilds() so persisted
-  // on/off selections take effect before routes open, without touching core domains.
+  // Optional bundled Cordis plugins register before startBuilds() so persisted
+  // on/off selections and configurations take effect before routes open, without touching core domains.
   const pluginOwner=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);};
-  const pluginQueryAgent=(pluginId:string)=>(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
+  const pluginQueryInteractive=(pluginId:string,input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
     modelAuthorizationHost.manual(
       `plugin:${pluginId}:${randomUUID()}`,
       late.availableModelConnections(),
       signal=>query.queryAgent({...input,signal},operation,moduleId),
       input.signal,
     );
-  const pluginAutoQueryAgent=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
+  const pluginQueryAutomatic=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
     query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
-  const registerPluginAgentTools=(descriptors:readonly import('@mote/agent').ToolDescriptor[])=>{
-    const svc=backendContext.get('moteAgent');
-    return svc?svc.registerTools(descriptors):()=>{};
-  };
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
     db:store.db,
     executor,
@@ -877,57 +876,25 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
   const factStream=new FactStreamReader(store);
-  const climateMapPlugin=createClimateMapPlugin({
-    store,
-    owner:pluginOwner,
-    isModelConfigured:()=>agent.configured,
-    queryAgent:pluginQueryAgent('mote.climate-map'),
-    autoQueryAgent:pluginAutoQueryAgent,
+  const insightCordisServices=await installInsightCordisHostServices(backendContext,{
+    factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone},
+    model:{
+      isConfigured:()=>agent.configured,
+      queryInteractive:pluginQueryInteractive,
+      queryAutomatic:pluginQueryAutomatic,
+    },
     autoAnalyzer:insightAutoAnalyzer,
-    registerAgentTools:registerPluginAgentTools,
-    defaultTimeZone:ownerDefaultTimeZone,
+    routes:{ownerGuard:pluginOwner,routeRegistry:routes},
   });
-  pluginCenter.registerBundledPlugin(climateMapPlugin.build);
-  routes.add(climateMapPlugin.id,climateMapPlugin.route);
-  const browsingFootprintPlugin=createBrowsingFootprintPlugin({
-    store,
-    facts:factStream,
-    owner:pluginOwner,
-    isModelConfigured:()=>agent.configured,
-    queryAgent:pluginQueryAgent('mote.browsing-footprint'),
-    autoQueryAgent:pluginAutoQueryAgent,
-    autoAnalyzer:insightAutoAnalyzer,
-    registerAgentTools:registerPluginAgentTools,
-    defaultTimeZone:ownerDefaultTimeZone,
-  });
-  pluginCenter.registerBundledPlugin(browsingFootprintPlugin.build);
-  routes.add(browsingFootprintPlugin.id,browsingFootprintPlugin.route);
-  const spendingLedgerPlugin=createSpendingLedgerPlugin({
-    store,
-    facts:factStream,
-    owner:pluginOwner,
-    isModelConfigured:()=>agent.configured,
-    queryAgent:pluginQueryAgent('mote.spending-ledger'),
-    autoQueryAgent:pluginAutoQueryAgent,
-    autoAnalyzer:insightAutoAnalyzer,
-    registerAgentTools:registerPluginAgentTools,
-    defaultTimeZone:ownerDefaultTimeZone,
-  });
-  pluginCenter.registerBundledPlugin(spendingLedgerPlugin.build);
-  routes.add(spendingLedgerPlugin.id,spendingLedgerPlugin.route);
-  const timeAllocationPlugin=createTimeAllocationPlugin({
-    store,
-    facts:factStream,
-    owner:pluginOwner,
-    isModelConfigured:()=>agent.configured,
-    queryAgent:pluginQueryAgent('mote.time-allocation'),
-    autoQueryAgent:pluginAutoQueryAgent,
-    autoAnalyzer:insightAutoAnalyzer,
-    registerAgentTools:registerPluginAgentTools,
-    defaultTimeZone:ownerDefaultTimeZone,
-  });
-  pluginCenter.registerBundledPlugin(timeAllocationPlugin.build);
-  routes.add(timeAllocationPlugin.id,timeAllocationPlugin.route);
+  for(const insightPlugin of [
+    createClimateMapHostPlugin(store.db,ownerDefaultTimeZone),
+    createBrowsingFootprintHostPlugin(),
+    createSpendingLedgerHostPlugin(),
+    createTimeAllocationHostPlugin(),
+  ]){
+    pluginCenter.registerBundledPlugin(insightPlugin.build);
+    insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
+  }
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();
@@ -955,7 +922,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
   startDispatch();
-  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,backendContext,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

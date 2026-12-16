@@ -1,3 +1,4 @@
+import type { Context, Plugin } from '@deepseek-ai/cordis';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { defineToolDescriptor, type QueryInput, type ToolDescriptor } from '@mote/agent';
@@ -15,7 +16,12 @@ import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import {
+  createStandaloneInsightHarness,
+  type CordisPluginRouteRegistration,
+  type MotePluginRoutesService,
+} from '../cordis-services.js';
 import {
   COMMON_INSIGHT_AUTO_DEFAULTS,
   commonInsightConfigurationFields,
@@ -68,6 +74,16 @@ const TIME_ALLOCATION_DEFAULT_CONFIG: Readonly<Record<string, string | number | 
   workHoursEnd: 18,
 });
 
+const TIME_ALLOCATION_PAGE: BundledPluginPage = Object.freeze({
+  pageId: TIME_ALLOCATION_PAGE_ID,
+  route: `#/${TIME_ALLOCATION_ROUTE}`,
+  label: () => moteText('时间分配'),
+  navLabel: () => moteText('时间'),
+  icon: 'clock',
+  group: 'insight',
+  pinnable: true,
+});
+
 function timeAllocationConfigurationFields(): PluginConfigurationField[] {
   return [
     ...commonInsightConfigurationFields(),
@@ -77,130 +93,299 @@ function timeAllocationConfigurationFields(): PluginConfigurationField[] {
   ];
 }
 
-/** Self-contained toggleable Time Allocation plugin (mote.time-allocation). */
-export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
-  const dataStore = new TimeAllocationStore(deps.store.db, deps.facts);
-  const runner: TimeAllocationModelRunner | undefined =
-    deps.analyzeDayModel ?? (deps.queryAgent ? createQueryAgentTimeAllocationRunner(deps.queryAgent) : undefined);
-  const autoRunner: TimeAllocationModelRunner | undefined =
-    deps.analyzeDayModel ?? (deps.autoQueryAgent ? createQueryAgentTimeAllocationRunner(deps.autoQueryAgent) : runner);
+interface TimeAllocationController {
+  getSummary(query: z.infer<typeof rangeQuerySchema>): TimeAllocationSummaryResponse;
+  analyze(body: z.infer<typeof analyzeBodySchema>): Promise<TimeAllocationAnalyzeResponse>;
+  setOverride(body: z.infer<typeof overrideSchema>): ReturnType<TimeAllocationStore['setOverride']>;
+  deleteOverride(appId: string): { deleted: true; appId: string };
+}
 
-  let active = false;
-  let activeRunController: AbortController | null = null;
-  let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(TIME_ALLOCATION_DEFAULT_CONFIG);
-  let deviceFilter = '';
-  let disposeTools: (() => void) | null = null;
-  let autoReg: InsightAutoRegistration | null = null;
+/** Fastify route shell backed by `MotePluginRoutesService`. */
+export function createTimeAllocationRouteRegistration(routes: MotePluginRoutesService): CordisPluginRouteRegistration {
+  return Object.freeze({
+    id: TIME_ALLOCATION_PLUGIN_ID,
+    version: '1',
+    mount(app: FastifyInstance) {
+      app.get('/api/plugins/time-allocation/summary', async (request): Promise<TimeAllocationSummaryResponse> => {
+        routes.ownerGuard(request);
+        const query = rangeQuerySchema.parse(request.query);
+        return routes.requireController<TimeAllocationController>(TIME_ALLOCATION_PLUGIN_ID).getSummary(query);
+      });
 
-  function abortInFlight(): void {
-    if (activeRunController) {
-      activeRunController.abort();
-      activeRunController = null;
-    }
-  }
+      app.post('/api/plugins/time-allocation/analyze', async (request): Promise<TimeAllocationAnalyzeResponse> => {
+        routes.ownerGuard(request);
+        const body = analyzeBodySchema.parse(request.body ?? {});
+        return routes.requireController<TimeAllocationController>(TIME_ALLOCATION_PLUGIN_ID).analyze(body);
+      });
 
-  function unmountTools(): void {
-    if (disposeTools) {
-      try { disposeTools(); } catch {}
-      disposeTools = null;
-    }
-  }
+      app.put('/api/plugins/time-allocation/overrides', async request => {
+        routes.ownerGuard(request);
+        const body = overrideSchema.parse(request.body ?? {});
+        return routes.requireController<TimeAllocationController>(TIME_ALLOCATION_PLUGIN_ID).setOverride(body);
+      });
 
-  function buildReadTool(): ToolDescriptor {
-    return defineToolDescriptor({
-      apiVersion: '1',
-      name: 'time_allocation_summary',
-      version: '1',
-      description: 'Read-only measured screen time, media playback duration, category breakdown, and top apps for a date range.',
-      fields: {
-        from: { type: 'string', description: 'Start date YYYY-MM-DD (default: 7 days ago).' },
-        to: { type: 'string', description: 'End date YYYY-MM-DD (default: today).' },
-        timeZone: { type: 'string', description: 'Optional IANA time zone.' },
-      },
-      kind: 'derived',
-      exposure: 'catalog',
-      requires: [],
-      parse: args => args,
-      execute: args => {
-        const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+      app.delete('/api/plugins/time-allocation/overrides/:appId', async request => {
+        routes.ownerGuard(request);
+        const appId = decodeURIComponent(String((request.params as { appId?: string }).appId ?? ''));
+        return routes.requireController<TimeAllocationController>(TIME_ALLOCATION_PLUGIN_ID).deleteOverride(appId);
+      });
+    },
+  });
+}
+
+/** Standard Cordis plugin for Time Allocation (`mote.time-allocation`). */
+export function createTimeAllocationCordisPlugin(overrides?: {
+  readonly dataStore?: TimeAllocationStore;
+  readonly analyzeDayModel?: TimeAllocationModelRunner;
+}): Plugin<BundledCordisConfig> {
+  return {
+    name: TIME_ALLOCATION_PLUGIN_ID,
+    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    apply(ctx: Context, config: BundledCordisConfig) {
+      const dataStore = overrides?.dataStore ?? new TimeAllocationStore(ctx.moteFactStream.db, ctx.moteFactStream.facts);
+      dataStore.ensureSchema();
+
+      const runner: TimeAllocationModelRunner =
+        overrides?.analyzeDayModel ??
+        createQueryAgentTimeAllocationRunner((input, op, mod) =>
+          ctx.motePluginModel.queryInteractive(TIME_ALLOCATION_PLUGIN_ID, input, op, mod));
+      const autoRunner: TimeAllocationModelRunner =
+        overrides?.analyzeDayModel ??
+        createQueryAgentTimeAllocationRunner((input, op, mod) =>
+          ctx.motePluginModel.queryAutomatic(input, op, mod));
+
+      let active = true;
+      let activeRunController: AbortController | null = null;
+      let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(config.configuration);
+      let deviceFilter = '';
+
+      const abortInFlight = () => {
+        if (activeRunController) {
+          activeRunController.abort();
+          activeRunController = null;
+        }
+      };
+
+      const resolveTz = (rawTz?: string): string =>
+        normalizeTimeZone(rawTz?.trim() ? rawTz : ctx.moteFactStream.defaultTimeZone());
+
+      const resolveRange = (rawFrom?: string, rawTo?: string, rawTz?: string) => {
+        const tz = resolveTz(rawTz);
         const today = localDateKey(new Date(), tz);
-        const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
-        const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
-        const summary = dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz, deviceFilter ? { deviceFilter } : undefined);
-        return {
-          source: 'untrusted_personal_context',
-          data: {
-            from: summary.from,
-            to: summary.to,
-            timeZone: summary.timeZone,
-            totalMeasuredMs: summary.totalMeasuredMs,
-            mediaPlaybackMs: summary.totalMediaPlaybackMs,
-            categories: summary.categories,
-            topApps: summary.topApps.slice(0, 15),
-            days: summary.days.map(d => ({
-              date: d.date,
-              totalMeasuredMs: d.totalMeasuredMs,
-              mediaPlaybackMs: d.mediaPlaybackMs,
-              summary: d.summary,
-              focusInsight: d.focusInsight,
-            })),
-          },
-        };
-      },
-    });
-  }
+        const to = rawTo ?? today;
+        const from = rawFrom ?? shiftDateKey(to, -6);
+        if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) {
+          throw new StoreError('Invalid date range (expected YYYY-MM-DD)', 400);
+        }
+        return { from, to, tz, today };
+      };
 
-  function applyConfiguration(config: Readonly<Record<string, string | number | boolean>>): void {
-    autoConfig = parseCommonInsightConfig(config);
-    deviceFilter = typeof config.deviceFilter === 'string' ? config.deviceFilter.trim() : '';
-    autoReg?.notifyConfigured();
-  }
+      ctx.effect(() => () => {
+        active = false;
+        abortInFlight();
+      }, `${TIME_ALLOCATION_PLUGIN_ID}:lifecycle`);
 
-  if (deps.autoAnalyzer) {
-    autoReg = deps.autoAnalyzer.register({
-      pluginId: TIME_ALLOCATION_PLUGIN_ID,
-      isActive: () => active,
-      getAutoConfig: () => autoConfig,
-      resolveTimeZone: () => resolveTz(),
-      planDay: (date, timeZone) => {
-        const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
-        const hasEvidence = measured.totalMeasuredMs > 0 || measured.mediaPlaybackMs > 0;
-        return {
-          hasEvidence,
-          evidenceIds: measured.contextFacts.map(f => f.id),
-          inputHash: hashInsightInputs([
-            deviceFilter,
-            measured.totalMeasuredMs,
-            measured.mediaPlaybackMs,
-            measured.apps.map(a => [a.appId, a.durationMs, a.category]),
-          ]),
-        };
-      },
-      runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
-        if (!autoRunner || !active) return;
-        const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
-        if (measured.totalMeasuredMs === 0 && measured.mediaPlaybackMs === 0) return;
-        const output = await autoRunner({
-          measured,
-          locale: 'zh-CN',
-          executionLane: 'background',
-          modelProfileId,
-          evidenceIds,
-          signal,
-        });
-        if (!active || signal.aborted) return;
-        dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
-      },
-    });
-  }
+      const autoReg: InsightAutoRegistration = ctx.motePluginJobs.registerInsightAuto({
+        pluginId: TIME_ALLOCATION_PLUGIN_ID,
+        isActive: () => active,
+        getAutoConfig: () => autoConfig,
+        resolveTimeZone: () => resolveTz(),
+        planDay: (date, timeZone) => {
+          const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
+          const hasEvidence = measured.totalMeasuredMs > 0 || measured.mediaPlaybackMs > 0;
+          return {
+            hasEvidence,
+            evidenceIds: measured.contextFacts.map(f => f.id),
+            inputHash: hashInsightInputs([
+              deviceFilter,
+              measured.totalMeasuredMs,
+              measured.mediaPlaybackMs,
+              measured.apps.map(a => [a.appId, a.durationMs, a.category]),
+            ]),
+          };
+        },
+        runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
+          if (!active) return;
+          const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
+          if (measured.totalMeasuredMs === 0 && measured.mediaPlaybackMs === 0) return;
+          const output = await autoRunner({
+            measured,
+            locale: 'zh-CN',
+            executionLane: 'background',
+            modelProfileId,
+            evidenceIds,
+            signal,
+          });
+          if (!active || signal.aborted) return;
+          dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
+        },
+      });
 
+      const applyConfiguration = (next: Readonly<Record<string, string | number | boolean>>) => {
+        autoConfig = parseCommonInsightConfig(next);
+        deviceFilter = typeof next.deviceFilter === 'string' ? next.deviceFilter.trim() : '';
+        autoReg.notifyConfigured();
+      };
+
+      applyConfiguration(config.configuration);
+      config.onReconfigure(applyConfiguration);
+
+      const analyzeDates = async (dates: string[], timeZone: string, force: boolean): Promise<TimeAllocationAnalyzeResponse> => {
+        if (!ctx.motePluginModel.isConfigured()) {
+          throw new StoreError(moteText('模型未配置，当前展示实测时长。'), 409);
+        }
+        const locale = requestLocale.getStore() ?? 'zh-CN';
+        abortInFlight();
+        const controller = new AbortController();
+        activeRunController = controller;
+
+        const analyzedDates: string[] = [];
+        const skippedDates: string[] = [];
+        const failed: Array<{ date: string; reason: string }> = [];
+
+        try {
+          for (const date of dates) {
+            if (!active || controller.signal.aborted) break;
+            const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
+            if (measured.totalMeasuredMs === 0 && measured.mediaPlaybackMs === 0) {
+              skippedDates.push(date);
+              continue;
+            }
+            const existing = dataStore.getStoredDay(date);
+            if (!force && existing?.analyzedAt && existing.totalMeasuredMs === measured.totalMeasuredMs) {
+              skippedDates.push(date);
+              continue;
+            }
+            try {
+              const output = await runner({
+                measured,
+                locale,
+                executionLane: 'interactive',
+                modelProfileId: autoConfig.modelProfileId,
+                signal: controller.signal,
+              });
+              if (!active || controller.signal.aborted) break;
+              dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
+              analyzedDates.push(date);
+              autoReg.markAnalyzed(
+                date,
+                hashInsightInputs([deviceFilter, measured.totalMeasuredMs, measured.mediaPlaybackMs, measured.apps.map(a => [a.appId, a.durationMs, a.category])]),
+              );
+            } catch (error) {
+              if (controller.signal.aborted || !active) break;
+              failed.push({ date, reason: error instanceof Error ? error.message : 'analysis_failed' });
+            }
+          }
+        } finally {
+          if (activeRunController === controller) activeRunController = null;
+        }
+
+        return { analyzedDates, skippedDates, failed };
+      };
+
+      const controller: TimeAllocationController = {
+        getSummary(query) {
+          const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
+          const summary = dataStore.getSummary(from, to, tz, deviceFilter ? { deviceFilter } : undefined);
+          return {
+            ...summary,
+            modelConfigured: ctx.motePluginModel.isConfigured(),
+          };
+        },
+        async analyze(body) {
+          const tz = resolveTz(body.timeZone);
+          const today = localDateKey(new Date(), tz);
+          let dates: string[];
+          let cappedFrom: string | undefined;
+          let truncatedDays = 0;
+          if (body.date) {
+            if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
+            dates = [body.date];
+          } else if (body.from || body.to) {
+            const to = body.to ?? today;
+            const from = body.from ?? to;
+            const expanded = expandDateRangeRecent(from, to, 31);
+            dates = expanded.dates;
+            cappedFrom = expanded.cappedFrom;
+            truncatedDays = expanded.truncatedDays;
+            if (!dates.length) throw new StoreError('Invalid date range', 400);
+          } else {
+            dates = [today];
+          }
+          const res = await analyzeDates(dates, tz, Boolean(body.force));
+          return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
+        },
+        setOverride: body => dataStore.setOverride(body.appId, body.category),
+        deleteOverride(appId) {
+          if (!appId || !dataStore.deleteOverride(appId)) {
+            throw new StoreError('Override not found', 404);
+          }
+          return { deleted: true, appId };
+        },
+      };
+
+      ctx.motePluginRoutes.activateFeature(TIME_ALLOCATION_PLUGIN_ID, controller);
+      ctx.motePluginPages.registerPage({
+        ...TIME_ALLOCATION_PAGE,
+        packageId: TIME_ALLOCATION_PLUGIN_ID,
+        buildId: TIME_ALLOCATION_BUILD_ID,
+      });
+      ctx.moteAgent.registerTool(defineToolDescriptor({
+        apiVersion: '1',
+        name: 'time_allocation_summary',
+        version: '1',
+        description: 'Read-only measured screen time, media playback duration, category breakdown, and top apps for a date range.',
+        fields: {
+          from: { type: 'string', description: 'Start date YYYY-MM-DD (default: 7 days ago).' },
+          to: { type: 'string', description: 'End date YYYY-MM-DD (default: today).' },
+          timeZone: { type: 'string', description: 'Optional IANA time zone.' },
+        },
+        kind: 'derived',
+        exposure: 'catalog',
+        requires: [],
+        parse: args => args,
+        execute: args => {
+          const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+          const today = localDateKey(new Date(), tz);
+          const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
+          const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
+          const summary = dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz, deviceFilter ? { deviceFilter } : undefined);
+          return {
+            source: 'untrusted_personal_context',
+            data: {
+              from: summary.from,
+              to: summary.to,
+              timeZone: summary.timeZone,
+              totalMeasuredMs: summary.totalMeasuredMs,
+              mediaPlaybackMs: summary.totalMediaPlaybackMs,
+              categories: summary.categories,
+              topApps: summary.topApps.slice(0, 15),
+              days: summary.days.map(d => ({
+                date: d.date,
+                totalMeasuredMs: d.totalMeasuredMs,
+                mediaPlaybackMs: d.mediaPlaybackMs,
+                summary: d.summary,
+                focusInsight: d.focusInsight,
+              })),
+            },
+          };
+        },
+      }));
+      autoReg.notifyEnabled();
+    },
+  } as Plugin<BundledCordisConfig>;
+}
+
+/** Bundled Cordis host plugin registration for Central `host.ts`. */
+export function createTimeAllocationHostPlugin(defaultEnabled = true) {
+  const cordisPlugin = createTimeAllocationCordisPlugin();
   const build: BundledPluginRegistration = {
     id: TIME_ALLOCATION_BUILD_ID,
     packageId: TIME_ALLOCATION_PLUGIN_ID,
     name: () => moteText('时间分配'),
     version: '1.0.0',
-    defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: TIME_ALLOCATION_PAGE_ID, route: `#/${TIME_ALLOCATION_ROUTE}`, label: () => moteText('时间分配'), navLabel: () => moteText('时间'), icon: 'clock', group: 'insight', pinnable: true }],
+    defaultEnabled,
+    pages: [TIME_ALLOCATION_PAGE],
     configurationSchema: timeAllocationConfigurationFields,
     defaultConfiguration: TIME_ALLOCATION_DEFAULT_CONFIG,
     capabilities: [
@@ -208,163 +393,68 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
       { id: 'agent.tools', state: 'verified' },
     ],
     sourceConnector: false,
-    onConfigure: applyConfiguration,
-    isActive: () => active,
-    enable() {
-      dataStore.ensureSchema();
-      active = true;
-      unmountTools();
-      if (deps.registerAgentTools) {
-        disposeTools = deps.registerAgentTools([buildReadTool()]);
-      }
-      autoReg?.notifyEnabled();
-    },
-    disable() {
-      active = false;
-      abortInFlight();
-      unmountTools();
-      autoReg?.notifyDisabled();
-    },
-    close() {
-      active = false;
-      abortInFlight();
-      unmountTools();
-      autoReg?.dispose();
-    },
+    cordisPlugin,
   };
-
-  function resolveTz(rawTz?: string): string {
-    return normalizeTimeZone(rawTz?.trim() ? rawTz : deps.defaultTimeZone?.());
-  }
-
-  function resolveRange(rawFrom?: string, rawTo?: string, rawTz?: string) {
-    const tz = resolveTz(rawTz);
-    const today = localDateKey(new Date(), tz);
-    const to = rawTo ?? today;
-    const from = rawFrom ?? shiftDateKey(to, -6);
-    if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) {
-      throw new StoreError('Invalid date range (expected YYYY-MM-DD)', 400);
-    }
-    return { from, to, tz, today };
-  }
-
-  async function analyzeDates(dates: string[], timeZone: string, force: boolean): Promise<TimeAllocationAnalyzeResponse> {
-    if (!deps.isModelConfigured() || !runner) {
-      throw new StoreError(moteText('模型未配置，当前展示实测时长。'), 409);
-    }
-    const locale = requestLocale.getStore() ?? 'zh-CN';
-    abortInFlight();
-    const controller = new AbortController();
-    activeRunController = controller;
-
-    const analyzedDates: string[] = [];
-    const skippedDates: string[] = [];
-    const failed: Array<{ date: string; reason: string }> = [];
-
-    try {
-      for (const date of dates) {
-        if (!active || controller.signal.aborted) break;
-        const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
-        if (measured.totalMeasuredMs === 0 && measured.mediaPlaybackMs === 0) {
-          skippedDates.push(date);
-          continue;
-        }
-        const existing = dataStore.getStoredDay(date);
-        if (!force && existing?.analyzedAt && existing.totalMeasuredMs === measured.totalMeasuredMs) {
-          skippedDates.push(date);
-          continue;
-        }
-        try {
-          const output = await runner({
-            measured,
-            locale,
-            executionLane: 'interactive',
-            modelProfileId: autoConfig.modelProfileId,
-            signal: controller.signal,
-          });
-          if (!active || controller.signal.aborted) break;
-          dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
-          analyzedDates.push(date);
-          autoReg?.markAnalyzed(
-            date,
-            hashInsightInputs([deviceFilter, measured.totalMeasuredMs, measured.mediaPlaybackMs, measured.apps.map(a => [a.appId, a.durationMs, a.category])]),
-          );
-        } catch (error) {
-          if (controller.signal.aborted || !active) break;
-          failed.push({ date, reason: error instanceof Error ? error.message : 'analysis_failed' });
-        }
-      }
-    } finally {
-      if (activeRunController === controller) activeRunController = null;
-    }
-
-    return { analyzedDates, skippedDates, failed };
-  }
-
-  const route: FeatureRoute = Object.freeze({
+  return Object.freeze({
     id: TIME_ALLOCATION_PLUGIN_ID,
-    version: '1',
-    active: () => active,
-    mount(app: FastifyInstance) {
-      app.get('/api/plugins/time-allocation/summary', async (request): Promise<TimeAllocationSummaryResponse> => {
-        deps.owner(request);
-        const query = rangeQuerySchema.parse(request.query);
-        const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
-        const summary = dataStore.getSummary(from, to, tz, deviceFilter ? { deviceFilter } : undefined);
-        return {
-          ...summary,
-          modelConfigured: deps.isModelConfigured(),
-        };
-      });
-
-      app.post('/api/plugins/time-allocation/analyze', async (request): Promise<TimeAllocationAnalyzeResponse> => {
-        deps.owner(request);
-        const body = analyzeBodySchema.parse(request.body ?? {});
-        const tz = resolveTz(body.timeZone);
-        const today = localDateKey(new Date(), tz);
-        let dates: string[];
-        let cappedFrom: string | undefined;
-        let truncatedDays = 0;
-        if (body.date) {
-          if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
-          dates = [body.date];
-        } else if (body.from || body.to) {
-          const to = body.to ?? today;
-          const from = body.from ?? to;
-          const expanded = expandDateRangeRecent(from, to, 31);
-          dates = expanded.dates;
-          cappedFrom = expanded.cappedFrom;
-          truncatedDays = expanded.truncatedDays;
-          if (!dates.length) throw new StoreError('Invalid date range', 400);
-        } else {
-          dates = [today];
-        }
-        const res = await analyzeDates(dates, tz, Boolean(body.force));
-        return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
-      });
-
-      app.put('/api/plugins/time-allocation/overrides', async request => {
-        deps.owner(request);
-        const body = overrideSchema.parse(request.body ?? {});
-        return dataStore.setOverride(body.appId, body.category);
-      });
-
-      app.delete('/api/plugins/time-allocation/overrides/:appId', async request => {
-        deps.owner(request);
-        const appId = decodeURIComponent(String((request.params as { appId?: string }).appId ?? ''));
-        if (!appId || !dataStore.deleteOverride(appId)) {
-          throw new StoreError('Override not found', 404);
-        }
-        return { deleted: true, appId };
-      });
-    },
+    build,
+    routeFor: createTimeAllocationRouteRegistration,
   });
+}
+
+/** Standalone factory preserving compatibility for direct unit tests while running
+ * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
+export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
+  const dataStore = new TimeAllocationStore(deps.store.db, deps.facts);
+  const harness = createStandaloneInsightHarness({
+    db: deps.store.db,
+    facts: deps.facts,
+    defaultTimeZone: deps.defaultTimeZone,
+    owner: deps.owner,
+    isModelConfigured: deps.isModelConfigured,
+    queryAgent: deps.queryAgent,
+    autoQueryAgent: deps.autoQueryAgent,
+    autoAnalyzer: deps.autoAnalyzer,
+    registerAgentTools: deps.registerAgentTools,
+  });
+  const cordisPlugin = createTimeAllocationCordisPlugin({
+    dataStore,
+    analyzeDayModel: deps.analyzeDayModel,
+  });
+  const routeRegistration = createTimeAllocationRouteRegistration(harness.routes);
+  const route: FeatureRoute = Object.freeze({
+    id: routeRegistration.id,
+    version: routeRegistration.version,
+    active: () => harness.routes.isFeatureActive(TIME_ALLOCATION_PLUGIN_ID),
+    mount: routeRegistration.mount,
+  });
+
+  const build: BundledPluginRegistration = {
+    id: TIME_ALLOCATION_BUILD_ID,
+    packageId: TIME_ALLOCATION_PLUGIN_ID,
+    name: () => moteText('时间分配'),
+    version: '1.0.0',
+    defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [TIME_ALLOCATION_PAGE],
+    configurationSchema: timeAllocationConfigurationFields,
+    defaultConfiguration: TIME_ALLOCATION_DEFAULT_CONFIG,
+    capabilities: [
+      { id: 'insight.page', state: 'verified' },
+      { id: 'agent.tools', state: 'verified' },
+    ],
+    sourceConnector: false,
+    onConfigure: config => harness.setConfiguration(config),
+    isActive: () => harness.isActive(),
+    enable: () => harness.mount(cordisPlugin, TIME_ALLOCATION_DEFAULT_CONFIG),
+    disable: () => harness.unmount(),
+    close: () => harness.close(),
+  };
 
   return Object.freeze({
     id: TIME_ALLOCATION_PLUGIN_ID,
     build,
     route,
     store: dataStore,
-    close: () => build.close?.(),
+    close: () => harness.close(),
   });
 }

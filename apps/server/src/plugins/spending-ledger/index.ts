@@ -1,3 +1,4 @@
+import type { Context, Plugin } from '@deepseek-ai/cordis';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { defineToolDescriptor, type QueryInput, type ToolDescriptor } from '@mote/agent';
@@ -16,7 +17,12 @@ import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import {
+  createStandaloneInsightHarness,
+  type CordisPluginRouteRegistration,
+  type MotePluginRoutesService,
+} from '../cordis-services.js';
 import {
   COMMON_INSIGHT_AUTO_DEFAULTS,
   commonInsightConfigurationFields,
@@ -88,6 +94,16 @@ const SPENDING_DEFAULT_CONFIG: Readonly<Record<string, string | number | boolean
   undatedImportPolicy: 'annotated',
 });
 
+const SPENDING_LEDGER_PAGE: BundledPluginPage = Object.freeze({
+  pageId: SPENDING_LEDGER_PAGE_ID,
+  route: `#/${SPENDING_LEDGER_ROUTE}`,
+  label: () => moteText('消费账本'),
+  navLabel: () => moteText('账本'),
+  icon: 'receipt',
+  group: 'insight',
+  pinnable: true,
+});
+
 function spendingConfigurationFields(): PluginConfigurationField[] {
   return [
     ...commonInsightConfigurationFields(),
@@ -118,132 +134,319 @@ function spendingConfigurationFields(): PluginConfigurationField[] {
   ];
 }
 
-/** Self-contained toggleable Spending Ledger plugin (mote.spending-ledger). */
-export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
-  const dataStore = new SpendingLedgerStore(deps.store.db, deps.facts);
-  const runner: SpendingModelRunner | undefined =
-    deps.analyzeDayModel ?? (deps.queryAgent ? createQueryAgentSpendingRunner(deps.queryAgent) : undefined);
-  const autoRunner: SpendingModelRunner | undefined =
-    deps.analyzeDayModel ?? (deps.autoQueryAgent ? createQueryAgentSpendingRunner(deps.autoQueryAgent) : runner);
+interface SpendingLedgerController {
+  getSummary(query: z.infer<typeof rangeQuerySchema>): SpendingLedgerSummaryResponse;
+  analyze(body: z.infer<typeof analyzeBodySchema>): Promise<SpendingAnalyzeResponse>;
+  createEntry(body: z.infer<typeof createEntrySchema>): ReturnType<SpendingLedgerStore['createOwnerEntry']>;
+  patchEntry(id: string, body: z.infer<typeof patchEntrySchema>): NonNullable<ReturnType<SpendingLedgerStore['patchEntry']>>;
+  deleteEntry(id: string): { deleted: true; id: string };
+}
 
-  let active = false;
-  let activeRunController: AbortController | null = null;
-  let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(SPENDING_DEFAULT_CONFIG);
-  let defaultCurrency = 'CNY';
-  let minAmount = 0;
-  let undatedImportPolicy: 'annotated' | 'exclude' = 'annotated';
-  let disposeTools: (() => void) | null = null;
-  let autoReg: InsightAutoRegistration | null = null;
+/** Fastify route shell backed by `MotePluginRoutesService`. */
+export function createSpendingLedgerRouteRegistration(routes: MotePluginRoutesService): CordisPluginRouteRegistration {
+  return Object.freeze({
+    id: SPENDING_LEDGER_PLUGIN_ID,
+    version: '1',
+    mount(app: FastifyInstance) {
+      app.get('/api/plugins/spending-ledger/summary', async (request): Promise<SpendingLedgerSummaryResponse> => {
+        routes.ownerGuard(request);
+        const query = rangeQuerySchema.parse(request.query);
+        return routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).getSummary(query);
+      });
 
-  function abortInFlight(): void {
-    if (activeRunController) {
-      activeRunController.abort();
-      activeRunController = null;
-    }
-  }
+      app.post('/api/plugins/spending-ledger/analyze', async (request): Promise<SpendingAnalyzeResponse> => {
+        routes.ownerGuard(request);
+        const body = analyzeBodySchema.parse(request.body ?? {});
+        return routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).analyze(body);
+      });
 
-  function unmountTools(): void {
-    if (disposeTools) {
-      try { disposeTools(); } catch {}
-      disposeTools = null;
-    }
-  }
+      app.post('/api/plugins/spending-ledger/entries', async (request, reply) => {
+        routes.ownerGuard(request);
+        const body = createEntrySchema.parse(request.body ?? {});
+        const created = routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).createEntry(body);
+        return reply.code(201).send(created);
+      });
 
-  function buildReadTool(): ToolDescriptor {
-    return defineToolDescriptor({
-      apiVersion: '1',
-      name: 'spending_ledger_summary',
-      version: '1',
-      description: 'Read-only personal Spending Ledger totals by currency/category and recorded transactions for a date range.',
-      fields: {
-        from: { type: 'string', description: 'Start date YYYY-MM-DD (default: 30 days ago).' },
-        to: { type: 'string', description: 'End date YYYY-MM-DD (default: today).' },
-        timeZone: { type: 'string', description: 'Optional IANA time zone.' },
-      },
-      kind: 'derived',
-      exposure: 'catalog',
-      requires: [],
-      parse: args => args,
-      execute: args => {
-        const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+      app.patch('/api/plugins/spending-ledger/entries/:id', async request => {
+        routes.ownerGuard(request);
+        const id = String((request.params as { id?: string }).id ?? '');
+        const body = patchEntrySchema.parse(request.body ?? {});
+        return routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).patchEntry(id, body);
+      });
+
+      app.delete('/api/plugins/spending-ledger/entries/:id', async request => {
+        routes.ownerGuard(request);
+        const id = String((request.params as { id?: string }).id ?? '');
+        return routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).deleteEntry(id);
+      });
+    },
+  });
+}
+
+/** Standard Cordis plugin for Spending Ledger (`mote.spending-ledger`). */
+export function createSpendingLedgerCordisPlugin(overrides?: {
+  readonly dataStore?: SpendingLedgerStore;
+  readonly analyzeDayModel?: SpendingModelRunner;
+}): Plugin<BundledCordisConfig> {
+  return {
+    name: SPENDING_LEDGER_PLUGIN_ID,
+    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    apply(ctx: Context, config: BundledCordisConfig) {
+      const dataStore = overrides?.dataStore ?? new SpendingLedgerStore(ctx.moteFactStream.db, ctx.moteFactStream.facts);
+      dataStore.ensureSchema();
+
+      const runner: SpendingModelRunner =
+        overrides?.analyzeDayModel ??
+        createQueryAgentSpendingRunner((input, op, mod) =>
+          ctx.motePluginModel.queryInteractive(SPENDING_LEDGER_PLUGIN_ID, input, op, mod));
+      const autoRunner: SpendingModelRunner =
+        overrides?.analyzeDayModel ??
+        createQueryAgentSpendingRunner((input, op, mod) =>
+          ctx.motePluginModel.queryAutomatic(input, op, mod));
+
+      let active = true;
+      let activeRunController: AbortController | null = null;
+      let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(config.configuration);
+      let defaultCurrency = 'CNY';
+      let minAmount = 0;
+      let undatedImportPolicy: 'annotated' | 'exclude' = 'annotated';
+
+      const abortInFlight = () => {
+        if (activeRunController) {
+          activeRunController.abort();
+          activeRunController = null;
+        }
+      };
+
+      const resolveTz = (rawTz?: string): string =>
+        normalizeTimeZone(rawTz?.trim() ? rawTz : ctx.moteFactStream.defaultTimeZone());
+
+      const resolveRange = (rawFrom?: string, rawTo?: string, rawTz?: string) => {
+        const tz = resolveTz(rawTz);
         const today = localDateKey(new Date(), tz);
-        const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
-        const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -29);
-        const summary = dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz);
-        return {
-          source: 'untrusted_personal_context',
-          data: {
-            from: summary.from,
-            to: summary.to,
-            timeZone: summary.timeZone,
-            totalsByCurrency: summary.totalsByCurrency,
-            byCategory: summary.byCategory,
-            entryCount: summary.entries.length,
-            entries: summary.entries.slice(0, 60).map(e => ({
-              date: e.date,
-              merchant: e.merchant,
-              itemSummary: e.itemSummary,
-              amount: e.amount,
-              currency: e.currency,
-              category: e.category,
-              status: e.status,
-              source: e.source,
-            })),
-          },
-        };
-      },
-    });
-  }
+        const to = rawTo ?? today;
+        const from = rawFrom ?? shiftDateKey(to, -29);
+        if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) {
+          throw new StoreError('Invalid date range (expected YYYY-MM-DD)', 400);
+        }
+        return { from, to, tz, today };
+      };
 
-  function applyConfiguration(config: Readonly<Record<string, string | number | boolean>>): void {
-    autoConfig = parseCommonInsightConfig(config);
-    defaultCurrency = typeof config.defaultCurrency === 'string' && config.defaultCurrency.trim() ? config.defaultCurrency.trim().toUpperCase() : 'CNY';
-    minAmount = typeof config.minAmount === 'number' && Number.isFinite(config.minAmount) && config.minAmount > 0 ? config.minAmount : 0;
-    undatedImportPolicy = config.undatedImportPolicy === 'exclude' ? 'exclude' : 'annotated';
-    autoReg?.notifyConfigured();
-  }
+      ctx.effect(() => () => {
+        active = false;
+        abortInFlight();
+      }, `${SPENDING_LEDGER_PLUGIN_ID}:lifecycle`);
 
-  if (deps.autoAnalyzer) {
-    autoReg = deps.autoAnalyzer.register({
-      pluginId: SPENDING_LEDGER_PLUGIN_ID,
-      isActive: () => active,
-      getAutoConfig: () => autoConfig,
-      resolveTimeZone: () => resolveTz(),
-      planDay: (date, timeZone) => {
-        const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
-        return {
-          hasEvidence: dayFacts.length > 0,
-          evidenceIds: dayFacts.map(f => f.id),
-          inputHash: hashInsightInputs([undatedImportPolicy, minAmount, dayFacts.map(f => [f.id, f.occurredAt, f.text.slice(0, 160)])]),
-        };
-      },
-      runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
-        if (!autoRunner || !active) return;
-        const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
-        if (!dayFacts.length) return;
-        const drafts = await autoRunner({
-          date,
-          timeZone,
-          locale: 'zh-CN',
-          facts: dayFacts,
-          executionLane: 'background',
-          modelProfileId,
-          evidenceIds,
-          signal,
-        });
-        if (!active || signal.aborted) return;
-        dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
-      },
-    });
-  }
+      const autoReg: InsightAutoRegistration = ctx.motePluginJobs.registerInsightAuto({
+        pluginId: SPENDING_LEDGER_PLUGIN_ID,
+        isActive: () => active,
+        getAutoConfig: () => autoConfig,
+        resolveTimeZone: () => resolveTz(),
+        planDay: (date, timeZone) => {
+          const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+          return {
+            hasEvidence: dayFacts.length > 0,
+            evidenceIds: dayFacts.map(f => f.id),
+            inputHash: hashInsightInputs([undatedImportPolicy, minAmount, dayFacts.map(f => [f.id, f.occurredAt, f.text.slice(0, 160)])]),
+          };
+        },
+        runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
+          if (!active) return;
+          const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+          if (!dayFacts.length) return;
+          const drafts = await autoRunner({
+            date,
+            timeZone,
+            locale: 'zh-CN',
+            facts: dayFacts,
+            executionLane: 'background',
+            modelProfileId,
+            evidenceIds,
+            signal,
+          });
+          if (!active || signal.aborted) return;
+          dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
+        },
+      });
 
+      const applyConfiguration = (next: Readonly<Record<string, string | number | boolean>>) => {
+        autoConfig = parseCommonInsightConfig(next);
+        defaultCurrency = typeof next.defaultCurrency === 'string' && next.defaultCurrency.trim() ? next.defaultCurrency.trim().toUpperCase() : 'CNY';
+        minAmount = typeof next.minAmount === 'number' && Number.isFinite(next.minAmount) && next.minAmount > 0 ? next.minAmount : 0;
+        undatedImportPolicy = next.undatedImportPolicy === 'exclude' ? 'exclude' : 'annotated';
+        autoReg.notifyConfigured();
+      };
+
+      applyConfiguration(config.configuration);
+      config.onReconfigure(applyConfiguration);
+
+      const analyzeDates = async (dates: string[], timeZone: string, force: boolean): Promise<SpendingAnalyzeResponse> => {
+        if (!ctx.motePluginModel.isConfigured()) {
+          throw new StoreError(moteText('模型未配置，可先手动记账。'), 409);
+        }
+        const locale = requestLocale.getStore() ?? 'zh-CN';
+        abortInFlight();
+        const controller = new AbortController();
+        activeRunController = controller;
+
+        const analyzedDates: string[] = [];
+        const skippedDates: string[] = [];
+        const failed: Array<{ date: string; reason: string }> = [];
+        let entriesAdded = 0;
+
+        try {
+          for (const date of dates) {
+            if (!active || controller.signal.aborted) break;
+            if (!force && dataStore.isDateAnalyzed(date)) {
+              skippedDates.push(date);
+              continue;
+            }
+            const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+            if (!dayFacts.length) {
+              skippedDates.push(date);
+              continue;
+            }
+            try {
+              const drafts = await runner({
+                date,
+                timeZone,
+                locale,
+                facts: dayFacts,
+                executionLane: 'interactive',
+                modelProfileId: autoConfig.modelProfileId,
+                signal: controller.signal,
+              });
+              if (!active || controller.signal.aborted) break;
+              entriesAdded += dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
+              analyzedDates.push(date);
+              autoReg.markAnalyzed(
+                date,
+                hashInsightInputs([undatedImportPolicy, minAmount, dayFacts.map(f => [f.id, f.occurredAt, f.text.slice(0, 160)])]),
+              );
+            } catch (error) {
+              if (controller.signal.aborted || !active) break;
+              failed.push({ date, reason: error instanceof Error ? error.message : 'analysis_failed' });
+            }
+          }
+        } finally {
+          if (activeRunController === controller) activeRunController = null;
+        }
+
+        return { analyzedDates, skippedDates, failed, entriesAdded };
+      };
+
+      const controller: SpendingLedgerController = {
+        getSummary(query) {
+          const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
+          const summary = dataStore.getSummary(from, to, tz);
+          return {
+            ...summary,
+            modelConfigured: ctx.motePluginModel.isConfigured(),
+          };
+        },
+        async analyze(body) {
+          const tz = resolveTz(body.timeZone);
+          const today = localDateKey(new Date(), tz);
+          let dates: string[];
+          let cappedFrom: string | undefined;
+          let truncatedDays = 0;
+          if (body.date) {
+            if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
+            dates = [body.date];
+          } else if (body.from || body.to) {
+            const to = body.to ?? today;
+            const from = body.from ?? to;
+            const expanded = expandDateRangeRecent(from, to, 31);
+            dates = expanded.dates;
+            cappedFrom = expanded.cappedFrom;
+            truncatedDays = expanded.truncatedDays;
+            if (!dates.length) throw new StoreError('Invalid date range', 400);
+          } else {
+            dates = [today];
+          }
+          const res = await analyzeDates(dates, tz, Boolean(body.force));
+          return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
+        },
+        createEntry(body) {
+          return dataStore.createOwnerEntry({ ...body, currency: body.currency ?? defaultCurrency });
+        },
+        patchEntry(id, body) {
+          const updated = dataStore.patchEntry(id, body);
+          if (!updated) throw new StoreError('Spending entry not found', 404);
+          return updated;
+        },
+        deleteEntry(id) {
+          if (!id || !dataStore.deleteEntry(id)) {
+            throw new StoreError('Spending entry not found', 404);
+          }
+          return { deleted: true, id };
+        },
+      };
+
+      ctx.motePluginRoutes.activateFeature(SPENDING_LEDGER_PLUGIN_ID, controller);
+      ctx.motePluginPages.registerPage({
+        ...SPENDING_LEDGER_PAGE,
+        packageId: SPENDING_LEDGER_PLUGIN_ID,
+        buildId: SPENDING_LEDGER_BUILD_ID,
+      });
+      ctx.moteAgent.registerTool(defineToolDescriptor({
+        apiVersion: '1',
+        name: 'spending_ledger_summary',
+        version: '1',
+        description: 'Read-only personal Spending Ledger totals by currency/category and recorded transactions for a date range.',
+        fields: {
+          from: { type: 'string', description: 'Start date YYYY-MM-DD (default: 30 days ago).' },
+          to: { type: 'string', description: 'End date YYYY-MM-DD (default: today).' },
+          timeZone: { type: 'string', description: 'Optional IANA time zone.' },
+        },
+        kind: 'derived',
+        exposure: 'catalog',
+        requires: [],
+        parse: args => args,
+        execute: args => {
+          const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+          const today = localDateKey(new Date(), tz);
+          const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
+          const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -29);
+          const summary = dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz);
+          return {
+            source: 'untrusted_personal_context',
+            data: {
+              from: summary.from,
+              to: summary.to,
+              timeZone: summary.timeZone,
+              totalsByCurrency: summary.totalsByCurrency,
+              byCategory: summary.byCategory,
+              entryCount: summary.entries.length,
+              entries: summary.entries.slice(0, 60).map(e => ({
+                date: e.date,
+                merchant: e.merchant,
+                itemSummary: e.itemSummary,
+                amount: e.amount,
+                currency: e.currency,
+                category: e.category,
+                status: e.status,
+                source: e.source,
+              })),
+            },
+          };
+        },
+      }));
+      autoReg.notifyEnabled();
+    },
+  } as Plugin<BundledCordisConfig>;
+}
+
+/** Bundled Cordis host plugin registration for Central `host.ts`. */
+export function createSpendingLedgerHostPlugin(defaultEnabled = true) {
+  const cordisPlugin = createSpendingLedgerCordisPlugin();
   const build: BundledPluginRegistration = {
     id: SPENDING_LEDGER_BUILD_ID,
     packageId: SPENDING_LEDGER_PLUGIN_ID,
     name: () => moteText('消费账本'),
     version: '1.0.0',
-    defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: SPENDING_LEDGER_PAGE_ID, route: `#/${SPENDING_LEDGER_ROUTE}`, label: () => moteText('消费账本'), navLabel: () => moteText('账本'), icon: 'receipt', group: 'insight', pinnable: true }],
+    defaultEnabled,
+    pages: [SPENDING_LEDGER_PAGE],
     configurationSchema: spendingConfigurationFields,
     defaultConfiguration: SPENDING_DEFAULT_CONFIG,
     capabilities: [
@@ -251,175 +454,68 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
       { id: 'agent.tools', state: 'verified' },
     ],
     sourceConnector: false,
-    onConfigure: applyConfiguration,
-    isActive: () => active,
-    enable() {
-      dataStore.ensureSchema();
-      active = true;
-      unmountTools();
-      if (deps.registerAgentTools) {
-        disposeTools = deps.registerAgentTools([buildReadTool()]);
-      }
-      autoReg?.notifyEnabled();
-    },
-    disable() {
-      active = false;
-      abortInFlight();
-      unmountTools();
-      autoReg?.notifyDisabled();
-    },
-    close() {
-      active = false;
-      abortInFlight();
-      unmountTools();
-      autoReg?.dispose();
-    },
+    cordisPlugin,
   };
-
-  function resolveTz(rawTz?: string): string {
-    return normalizeTimeZone(rawTz?.trim() ? rawTz : deps.defaultTimeZone?.());
-  }
-
-  function resolveRange(rawFrom?: string, rawTo?: string, rawTz?: string) {
-    const tz = resolveTz(rawTz);
-    const today = localDateKey(new Date(), tz);
-    const to = rawTo ?? today;
-    const from = rawFrom ?? shiftDateKey(to, -29);
-    if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) {
-      throw new StoreError('Invalid date range (expected YYYY-MM-DD)', 400);
-    }
-    return { from, to, tz, today };
-  }
-
-  async function analyzeDates(dates: string[], timeZone: string, force: boolean): Promise<SpendingAnalyzeResponse> {
-    if (!deps.isModelConfigured() || !runner) {
-      throw new StoreError(moteText('模型未配置，可先手动记账。'), 409);
-    }
-    const locale = requestLocale.getStore() ?? 'zh-CN';
-    abortInFlight();
-    const controller = new AbortController();
-    activeRunController = controller;
-
-    const analyzedDates: string[] = [];
-    const skippedDates: string[] = [];
-    const failed: Array<{ date: string; reason: string }> = [];
-    let entriesAdded = 0;
-
-    try {
-      for (const date of dates) {
-        if (!active || controller.signal.aborted) break;
-        if (!force && dataStore.isDateAnalyzed(date)) {
-          skippedDates.push(date);
-          continue;
-        }
-        const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
-        if (!dayFacts.length) {
-          skippedDates.push(date);
-          continue;
-        }
-        try {
-          const drafts = await runner({
-            date,
-            timeZone,
-            locale,
-            facts: dayFacts,
-            executionLane: 'interactive',
-            modelProfileId: autoConfig.modelProfileId,
-            signal: controller.signal,
-          });
-          if (!active || controller.signal.aborted) break;
-          entriesAdded += dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
-          analyzedDates.push(date);
-          autoReg?.markAnalyzed(
-            date,
-            hashInsightInputs([undatedImportPolicy, minAmount, dayFacts.map(f => [f.id, f.occurredAt, f.text.slice(0, 160)])]),
-          );
-        } catch (error) {
-          if (controller.signal.aborted || !active) break;
-          failed.push({ date, reason: error instanceof Error ? error.message : 'analysis_failed' });
-        }
-      }
-    } finally {
-      if (activeRunController === controller) activeRunController = null;
-    }
-
-    return { analyzedDates, skippedDates, failed, entriesAdded };
-  }
-
-  const route: FeatureRoute = Object.freeze({
+  return Object.freeze({
     id: SPENDING_LEDGER_PLUGIN_ID,
-    version: '1',
-    active: () => active,
-    mount(app: FastifyInstance) {
-      app.get('/api/plugins/spending-ledger/summary', async (request): Promise<SpendingLedgerSummaryResponse> => {
-        deps.owner(request);
-        const query = rangeQuerySchema.parse(request.query);
-        const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
-        const summary = dataStore.getSummary(from, to, tz);
-        return {
-          ...summary,
-          modelConfigured: deps.isModelConfigured(),
-        };
-      });
-
-      app.post('/api/plugins/spending-ledger/analyze', async (request): Promise<SpendingAnalyzeResponse> => {
-        deps.owner(request);
-        const body = analyzeBodySchema.parse(request.body ?? {});
-        const tz = resolveTz(body.timeZone);
-        const today = localDateKey(new Date(), tz);
-        let dates: string[];
-        let cappedFrom: string | undefined;
-        let truncatedDays = 0;
-        if (body.date) {
-          if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
-          dates = [body.date];
-        } else if (body.from || body.to) {
-          const to = body.to ?? today;
-          const from = body.from ?? to;
-          const expanded = expandDateRangeRecent(from, to, 31);
-          dates = expanded.dates;
-          cappedFrom = expanded.cappedFrom;
-          truncatedDays = expanded.truncatedDays;
-          if (!dates.length) throw new StoreError('Invalid date range', 400);
-        } else {
-          dates = [today];
-        }
-        const res = await analyzeDates(dates, tz, Boolean(body.force));
-        return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
-      });
-
-      app.post('/api/plugins/spending-ledger/entries', async (request, reply) => {
-        deps.owner(request);
-        const body = createEntrySchema.parse(request.body ?? {});
-        const created = dataStore.createOwnerEntry({ ...body, currency: body.currency ?? defaultCurrency });
-        return reply.code(201).send(created);
-      });
-
-      app.patch('/api/plugins/spending-ledger/entries/:id', async request => {
-        deps.owner(request);
-        const id = String((request.params as { id?: string }).id ?? '');
-        const body = patchEntrySchema.parse(request.body ?? {});
-        const updated = dataStore.patchEntry(id, body);
-        if (!updated) throw new StoreError('Spending entry not found', 404);
-        return updated;
-      });
-
-      app.delete('/api/plugins/spending-ledger/entries/:id', async request => {
-        deps.owner(request);
-        const id = String((request.params as { id?: string }).id ?? '');
-        if (!id || !dataStore.deleteEntry(id)) {
-          throw new StoreError('Spending entry not found', 404);
-        }
-        return { deleted: true, id };
-      });
-    },
+    build,
+    routeFor: createSpendingLedgerRouteRegistration,
   });
+}
+
+/** Standalone factory preserving compatibility for direct unit tests while running
+ * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
+export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
+  const dataStore = new SpendingLedgerStore(deps.store.db, deps.facts);
+  const harness = createStandaloneInsightHarness({
+    db: deps.store.db,
+    facts: deps.facts,
+    defaultTimeZone: deps.defaultTimeZone,
+    owner: deps.owner,
+    isModelConfigured: deps.isModelConfigured,
+    queryAgent: deps.queryAgent,
+    autoQueryAgent: deps.autoQueryAgent,
+    autoAnalyzer: deps.autoAnalyzer,
+    registerAgentTools: deps.registerAgentTools,
+  });
+  const cordisPlugin = createSpendingLedgerCordisPlugin({
+    dataStore,
+    analyzeDayModel: deps.analyzeDayModel,
+  });
+  const routeRegistration = createSpendingLedgerRouteRegistration(harness.routes);
+  const route: FeatureRoute = Object.freeze({
+    id: routeRegistration.id,
+    version: routeRegistration.version,
+    active: () => harness.routes.isFeatureActive(SPENDING_LEDGER_PLUGIN_ID),
+    mount: routeRegistration.mount,
+  });
+
+  const build: BundledPluginRegistration = {
+    id: SPENDING_LEDGER_BUILD_ID,
+    packageId: SPENDING_LEDGER_PLUGIN_ID,
+    name: () => moteText('消费账本'),
+    version: '1.0.0',
+    defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [SPENDING_LEDGER_PAGE],
+    configurationSchema: spendingConfigurationFields,
+    defaultConfiguration: SPENDING_DEFAULT_CONFIG,
+    capabilities: [
+      { id: 'insight.page', state: 'verified' },
+      { id: 'agent.tools', state: 'verified' },
+    ],
+    sourceConnector: false,
+    onConfigure: config => harness.setConfiguration(config),
+    isActive: () => harness.isActive(),
+    enable: () => harness.mount(cordisPlugin, SPENDING_DEFAULT_CONFIG),
+    disable: () => harness.unmount(),
+    close: () => harness.close(),
+  };
 
   return Object.freeze({
     id: SPENDING_LEDGER_PLUGIN_ID,
     build,
     route,
     store: dataStore,
-    close: () => build.close?.(),
+    close: () => harness.close(),
   });
 }

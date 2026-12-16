@@ -2,7 +2,7 @@
 
 插件中心管理包、配置实例和实际运行状态；资料来源管理账号、读取范围与同步；模型设置管理Memory当前方案及自动处理。这些入口共用现有宿主，不各建一套授权或任务系统。
 
-当前随Central分发的连接器（Gmail、Google Calendar、飞书、录音）与洞察插件（气候地图、消费账本、时间分配、浏览足迹）均通过统一的 PluginCenter 控制面独立启停与配置。声明了 `configurationSchema` 的随中央分发插件与外部安装插件共用同一套声明式配置表单与 `PATCH /api/plugin-builds/:id/configuration` / `/api/plugin-instances/:id` 校验逻辑（含 `model-profile` 预设校验），保存后立即生效。关闭插件立即撤回其路由、定时任务与只读 Agent 工具，保留账号、配置与已归档资料；重启先读取持久配置与启停意图再恢复。当前UI不为归档/鉴权等必需组件提供关闭按钮。原生能力仍随客户端构建，移动端复用中央同源受鉴权页面（`CentralPluginWebActivity`），动态包不能装载任意远程React代码。
+当前随Central分发的连接器（Gmail、Google Calendar、飞书、录音）与洞察插件（气候地图、消费账本、时间分配、浏览足迹）均通过统一的 PluginCenter 控制面独立启停与配置。洞察插件与外部服务包统一运行在共享的 Cordis 后端运行时（`backendContext`）之上：随中央分发插件经由受信任宿主服务（`moteFactStream`、`motePluginModel`、`motePluginRoutes`、`motePluginPages`、`motePluginJobs`、`moteAgent`）挂载标准 Cordis fiber，外部安装服务包则在清单能力门控（manifest capability-gated）的隔离 Cordis 子作用域内按声明的 `inject`（仅允许 `moteConnectors`、`moteOutboundExport`、`moteAgent` 等对应表面）探测与运行，越权访问未声明宿主服务直接返回 `422`。声明了 `configurationSchema` 的随中央分发插件与外部安装插件共用同一套声明式配置表单与 `PATCH /api/plugin-builds/:id/configuration` / `/api/plugin-instances/:id` 校验逻辑（含 `model-profile` 预设校验），保存后立即生效。关闭插件立即通过 Cordis `fiber.dispose()` 原子撤回其路由、导航页活跃态、后台定时任务、进行中的分析与只读 Agent 工具，保留账号、配置与已归档资料；重启先读取持久配置与启停意图再恢复。当前UI不为归档/鉴权等必需组件提供关闭按钮。原生能力仍随客户端构建，移动端复用中央同源受鉴权页面（`CentralPluginWebActivity`），动态包不能装载任意远程React代码。
 
 ## 安装、配置和启用
 
