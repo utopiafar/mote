@@ -15,11 +15,12 @@ import {insightResult} from './insights.js';
 import {registerMemoryIntegration} from './memory-integration.js';
 import {MemoryIntegrationSettings} from './memory-integration-settings.js';
 
-export function registerMemoryExtensions({integrationSettings,lifecycle,store,files,memories,pipeline,working,query,model,semanticArtifacts,providerCooldownCheck,insights}:{
+export function registerMemoryExtensions({integrationSettings,lifecycle,store,files,memories,pipeline,working,query,model,semanticArtifacts,providerCooldownCheck,insights,defaultTimeZone}:{
   integrationSettings?:MemoryIntegrationSettings;
   semanticArtifacts?:(ids:string[],operationId?:string,mode?:'lifecycle')=>Promise<string[]>;
   providerCooldownCheck?:()=>void;
   insights?:InsightRuns|false;insightTimeout?:()=>number|null;
+  defaultTimeZone?:()=>string;
   lifecycle:MemoryLifecycle;store:Store;files:FileStore;memories:MemoryStore;pipeline:MemoryPipeline;working:WorkingMemory;
   query:(input:QueryInput,module:'memories'|'insights'|'conversations')=>Promise<QueryResult>;model:()=>string;
 }){
@@ -74,7 +75,7 @@ export function registerMemoryExtensions({integrationSettings,lifecycle,store,fi
     const id=randomUUID(),prompt=modelPrompt('scheduledInsight');
     execution?.signal.throwIfAborted();checkpoint('insight:'+id);if(execution)execution.commit(()=>linkOperationParent(store,execution.operationId,'insight:'+id));
     const abort=()=>{try{runs.cancel(id);}catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}};execution?.signal.addEventListener('abort',abort,{once:true});
-    try{await runs.perform(id,{prompt,timeZone:'UTC'},async(observe,signal,snapshot)=>{
+    try{await runs.perform(id,{prompt,timeZone:defaultTimeZone?.()??'UTC'},async(observe,signal,snapshot)=>{
       const result=insightResult(await query({...snapshot.scope,contextTime:snapshot.asOf,insightSnapshot:snapshot,signal,traceContext:{operationId:'insight:'+id,jobId:window.id},onProgress:observe,memoryCoverage:{scope:'archive',pendingBatches:coverage.pendingBatches??0,failedBatches:coverage.failedBatches??0,lastSavedAt},skill:'personal-insight',responseMode:'personal-insight',question:'Completed semantic artifact IDs (expand selectively using segments): '+JSON.stringify(current.slice(0,30))+'\n'+prompt},'insights'));
       signal.throwIfAborted();execution?.signal.throwIfAborted();return {...result,snapshot};
     },{beforeCommit:execution?()=>execution.commit(()=>{}):undefined});}finally{execution?.signal.removeEventListener('abort',abort);}

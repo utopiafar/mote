@@ -33,9 +33,10 @@ export function buildSpendingPrompt(input: {
   facts: readonly NormalizedFact[];
 }): string {
   const lines = input.facts.slice(0, 100).map(fact => {
-    const time = localTimeHm(fact.capturedAt, input.timeZone);
+    const time = localTimeHm(fact.occurredAt, input.timeZone);
+    const undatedTag = fact.eventTimeBasis === 'unknown' ? ' [added on this date, original date unknown]' : '';
     const snippet = fact.text.replace(/\s+/g, ' ').slice(0, 320);
-    return `- [id=${fact.id}] ${time} [${fact.source}/${fact.appName || fact.appId}] | ${snippet}`;
+    return `- [id=${fact.id}] ${time} [${fact.source}/${fact.appName || fact.appId}]${undatedTag} | ${snippet}`;
   });
   return [
     `Extract confirmed or clearly completed personal spending transactions for ${input.date} (time zone: ${input.timeZone}).`,
@@ -44,6 +45,7 @@ export function buildSpendingPrompt(input: {
     'STRICT PRECISION RULES:',
     '- ONLY extract actual payments, completed orders, receipts, or explicit expense notes.',
     '- NEVER count mere product browsing pages showing a price unless there is clear payment/order completion evidence.',
+    '- Items tagged `[added on this date, original date unknown]` were imported without a reliable original date; skip historical documents unless they clearly record a purchase on this date.',
     '- Deduplicate when both a notification and a screen/order page describe the exact same purchase.',
     '- Normalize currency symbols to ISO codes (¥ / RMB -> CNY, $ -> USD, € -> EUR, £ -> GBP, HK$ -> HKD, JP¥ -> JPY).',
     '- Cite ONLY exact `evidenceId` values present in the input lines.',
@@ -107,7 +109,7 @@ export function createQueryAgentSpendingRunner(
       const fact = byId.get(tx.evidenceId);
       if (!fact) continue;
       drafts.push({
-        occurredAt: fact.capturedAt,
+        occurredAt: fact.occurredAt,
         merchant: tx.merchant,
         itemSummary: tx.itemSummary,
         amount: tx.amount,

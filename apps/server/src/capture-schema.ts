@@ -11,14 +11,16 @@ export function captureSchema(db:DatabaseSync){
         id TEXT PRIMARY KEY, device_id TEXT NOT NULL, captured_at TEXT NOT NULL, received_at TEXT NOT NULL,
         json TEXT NOT NULL, fingerprint TEXT NOT NULL, blob_hash TEXT, mime TEXT, index_status TEXT NOT NULL, context_at TEXT, context_end TEXT,
         summary TEXT, embedding TEXT, embedding_model TEXT, index_error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
-        original_fingerprint TEXT, observation_key TEXT
+        original_fingerprint TEXT, observation_key TEXT, event_time_basis TEXT
       );`);
  const cols=db.prepare('PRAGMA table_info(captures)').all() as {name:string}[];
  if(!cols.some(col=>col.name==='observation_key'))db.exec('ALTER TABLE captures ADD COLUMN observation_key TEXT');
+ if(!cols.some(col=>col.name==='event_time_basis'))db.exec('ALTER TABLE captures ADD COLUMN event_time_basis TEXT');
  db.exec(`
  CREATE INDEX IF NOT EXISTS captures_vectors ON captures(embedding_model,captured_at DESC,id) WHERE embedding IS NOT NULL;
  CREATE INDEX IF NOT EXISTS captures_time ON captures(captured_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS captures_effective_time ON captures(COALESCE(context_at,captured_at) DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS captures_context_basis ON captures(event_time_basis,context_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS captures_blob_hash ON captures(blob_hash) WHERE blob_hash IS NOT NULL;
  CREATE INDEX IF NOT EXISTS captures_observation_key ON captures(observation_key,captured_at,id);
  CREATE INDEX IF NOT EXISTS captures_state_series ON captures(id) WHERE json_extract(json,'$.stateSeries.samples') IS NOT NULL;

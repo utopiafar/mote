@@ -8,7 +8,7 @@ import {
   type TimeAllocationOverride,
 } from '@mote/shared/time-allocation';
 import type { FactStreamReader, NormalizedFact } from '../../fact-stream.js';
-import { expandDateRange, localDateKey, normalizeTimeZone, paddedUtcWindow } from '../insight-dates.js';
+import { expandDateRange, localDateKey, localDayUtcBounds, normalizeTimeZone } from '../insight-dates.js';
 
 export interface MeasuredDayData {
   date: string;
@@ -108,18 +108,15 @@ export class TimeAllocationStore {
   measureDay(date: string, timeZone: string): MeasuredDayData {
     this.ensureSchema();
     const tz = normalizeTimeZone(timeZone);
-    const { after, before } = paddedUtcWindow(date, date);
-    const allFacts = this.facts
-      .query({ after, before, limit: 1500 })
-      .filter(fact => localDateKey(fact.capturedAt, tz) === date);
-
+    const { after, before } = localDayUtcBounds(date, date, tz);
     const overrides = new Map(this.listOverrides().map(o => [o.appId, o.category]));
     const appMap = new Map<string, TimeAllocationAppEntry>();
     let totalMeasuredMs = 0;
     let mediaPlaybackMs = 0;
-    const contextFacts: NormalizedFact[] = [];
 
-    for (const fact of allFacts) {
+    // Use the exact same midnight-clipped duration stream as getSummary so
+    // single-day analysis and range summaries always agree to the millisecond.
+    for (const fact of this.facts.durationFacts({ after, before })) {
       if (fact.source === 'activity' && fact.durationMs > 0) {
         totalMeasuredMs += fact.durationMs;
         const appId = fact.appId || fact.appName || 'unknown';
@@ -139,11 +136,18 @@ export class TimeAllocationStore {
         }
       } else if (fact.source === 'media') {
         mediaPlaybackMs += fact.durationMs;
-        contextFacts.push(fact);
-      } else if (fact.source === 'ui_page' || fact.source === 'screen') {
-        if (fact.text.trim() || fact.url) contextFacts.push(fact);
       }
     }
+
+    const { dated: contextFacts } = this.facts.queryDay({
+      date,
+      timeZone: tz,
+      sources: ['ui_page', 'screen', 'media'],
+      timeMode: 'event_or_added',
+      maxDated: 80,
+      maxUndated: 0,
+    });
+    const filteredContext = contextFacts.filter(fact => fact.source === 'media' || Boolean(fact.text.trim() || fact.url));
 
     const apps = [...appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId));
     const categories = emptyTimeCategories();
@@ -158,7 +162,7 @@ export class TimeAllocationStore {
       mediaPlaybackMs,
       apps,
       categories,
-      contextFacts: contextFacts.slice(0, 80),
+      contextFacts: filteredContext.slice(0, 80),
     };
   }
 
@@ -242,9 +246,8 @@ export class TimeAllocationStore {
     }>();
     const dateSet = new Set(dates);
     if (dates.length) {
-      const { after, before } = paddedUtcWindow(dates[0], dates.at(-1)!);
-      for (const fact of this.facts.durationFacts({ after, before })) {
-        const date = localDateKey(fact.capturedAt, tz);
+      for (const fact of this.facts.durationFactsByDay({ from: dates[0], to: dates.at(-1)!, timeZone: tz })) {
+        const date = fact.date;
         if (!dateSet.has(date)) continue;
         let bucket = measuredByDate.get(date);
         if (!bucket) {

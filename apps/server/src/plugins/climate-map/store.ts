@@ -14,9 +14,9 @@ import {
   type ClimateWeather,
   type ClimateYearDay,
 } from '@mote/shared/climate-map';
-import { formatEvidenceRef } from '@mote/shared';
+import { formatEvidenceRef, resolveCaptureEventTime, type EventTimeBasis } from '@mote/shared';
 import { availableFileAttachmentSql, readableFileSql } from '../../file-access.js';
-import { localDateKey, localTimeHm, monthDateKeys, normalizeTimeZone, paddedUtcWindow, yearDateKeys } from './date.js';
+import { localDateKey, localDayUtcBounds, localTimeHm, monthDateKeys, normalizeTimeZone, yearDateKeys } from './date.js';
 
 const WEATHER_DEFAULTS: Record<ClimateWeather, { energy: number | null; pressure: number | null }> = {
   flow: { energy: 86, pressure: 40 },
@@ -106,15 +106,23 @@ function captureKindCode(source: string, mime: string | null, contentRole: strin
 }
 
 const MAX_ACCEPTED_CAPTURES = 80;
+const MAX_ACCEPTED_UNDATED = 8;
 const MAX_ACCEPTED_TURNS = 60;
 const MAX_ACCEPTED_MEMORIES = 60;
 
 export class ClimateMapStore {
   private readonly db: DatabaseSync;
+  private readonly defaultTimeZone?: (explicit?: string) => string;
   private initialized = false;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, defaultTimeZone?: (explicit?: string) => string) {
     this.db = db;
+    this.defaultTimeZone = defaultTimeZone;
+  }
+
+  private resolveTz(explicit?: string): string {
+    if (explicit?.trim()) return normalizeTimeZone(explicit);
+    return normalizeTimeZone(this.defaultTimeZone?.() ?? DEFAULT_CLIMATE_SETTINGS.timeZone);
   }
 
   /** Lazily create plugin-owned tables without modifying core vault schema. */
@@ -148,7 +156,7 @@ export class ClimateMapStore {
   getSettings(fallbackTz?: string): ClimateMapSettings {
     this.ensureSchema();
     const row = this.db.prepare('SELECT json FROM climate_map_settings WHERE id = 1').get() as { json?: string } | undefined;
-    const baseTz = normalizeTimeZone(fallbackTz ?? DEFAULT_CLIMATE_SETTINGS.timeZone);
+    const baseTz = this.resolveTz(fallbackTz);
     if (!row?.json) {
       return {
         sources: { ...DEFAULT_CLIMATE_SETTINGS.sources },
@@ -331,29 +339,40 @@ export class ClimateMapStore {
     return clauses;
   }
 
-  /** Match MemoryStore's current published validity predicate (status=published, not superseded, within validity window). */
+  /** Published, non-superseded memories valid during historical inspection.
+   * Unlike live recall (`validUntil > now`), Climate Map reviews past days so
+   * expired historical memories remain visible on the day they occurred. */
   private publishedMemoryWhere(): string {
     return [
       "json_extract(json, '$.status') = 'published'",
       "json_extract(json, '$.supersededBy') IS NULL",
-      "(json_extract(json, '$.validFrom') IS NULL OR julianday(json_extract(json, '$.validFrom')) <= julianday(?))",
       "(json_extract(json, '$.validUntil') IS NULL OR julianday(json_extract(json, '$.validUntil')) > julianday(?))",
     ].join(' AND ');
   }
 
-  /** Count real Mote items per local day across a date window (fast index scan). */
+  private resolveMemoryEventIso(row: { sort_at?: number | null; created_at: string; valid_from?: string | null }): string {
+    if (row.valid_from && Number.isFinite(Date.parse(row.valid_from))) {
+      return new Date(Date.parse(row.valid_from)).toISOString();
+    }
+    if (typeof row.sort_at === 'number' && Number.isFinite(row.sort_at) && row.sort_at > 0) {
+      return new Date(row.sort_at).toISOString();
+    }
+    return row.created_at;
+  }
+
+  /** Count real Mote items per local day across a date window (exact DST-aware UTC bounds). */
   countEvidenceByDate(startDate: string, endDate: string, timeZone: string, sources: ClimateMapSettings['sources']): Map<string, number> {
     const counts = new Map<string, number>();
     const bump = (day: string) => {
       if (day >= startDate && day <= endDate) counts.set(day, (counts.get(day) ?? 0) + 1);
     };
-    const { after, before } = paddedUtcWindow(startDate, endDate);
+    const { after, before, afterMs, beforeMs } = localDayUtcBounds(startDate, endDate, timeZone);
     const seenCaptureIds = new Set<string>();
 
     if (this.hasTable('captures')) {
       const visible = this.visibleCaptureClauses().join(' AND ');
       const stmt = this.db.prepare(
-        `SELECT id, COALESCE(context_at, captured_at) AS ts, json_extract(json, '$.source') AS src, mime, json_extract(json, '$.provenance.document.contentRole') AS content_role FROM captures WHERE COALESCE(context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) <= ? AND ${visible}`,
+        `SELECT id, COALESCE(context_at, captured_at) AS ts, json_extract(json, '$.source') AS src, mime, json_extract(json, '$.provenance.document.contentRole') AS content_role FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible}`,
       );
       for (const raw of stmt.iterate(after, before)) {
         const row = raw as { id: string; ts: string; src: string | null; mime: string | null; content_role: string | null };
@@ -369,7 +388,7 @@ export class ClimateMapStore {
 
     if (sources.chat && this.hasTable('conversation_turns')) {
       const stmt = this.db.prepare(
-        "SELECT id, json_extract(json, '$.createdAt') AS ts, json_extract(json, '$.supersededBy') AS superseded FROM conversation_turns WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') <= ?",
+        "SELECT id, json_extract(json, '$.createdAt') AS ts, json_extract(json, '$.supersededBy') AS superseded FROM conversation_turns WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ?",
       );
       for (const raw of stmt.iterate(after, before)) {
         const row = raw as { id: string; ts: string | null; superseded: string | null };
@@ -380,35 +399,40 @@ export class ClimateMapStore {
     }
 
     if (sources.memories && this.hasTable('memories')) {
-      const asOf = new Date().toISOString();
       const stmt = this.db.prepare(
-        `SELECT created_at AS ts FROM memories WHERE created_at >= ? AND created_at <= ? AND ${this.publishedMemoryWhere()}`,
+        `SELECT created_at, sort_at, json_extract(json, '$.validFrom') AS valid_from FROM memories WHERE ${this.publishedMemoryWhere()} AND ((sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND created_at >= ? AND created_at < ?))`,
       );
-      for (const raw of stmt.iterate(after, before, asOf, asOf)) {
-        const row = raw as { ts: string };
-        bump(localDateKey(row.ts, timeZone));
+      for (const raw of stmt.iterate(after, afterMs, beforeMs, after, before, after, before)) {
+        const row = raw as { created_at: string; sort_at: number | null; valid_from: string | null };
+        const ts = this.resolveMemoryEventIso(row);
+        bump(localDateKey(ts, timeZone));
       }
     }
 
     return counts;
   }
 
-  /** Gather actual Mote evidence items & compact prompt text for one local date. */
+  /** Gather actual Mote evidence items & compact prompt text for one local date.
+   * Dated facts and undated added-today imports use independent quotas so bulk
+   * undated imports never crowd out the day's real notes, calendar, or memories. */
   gatherDayContext(date: string, timeZone: string, sources: ClimateMapSettings['sources']): DayContextSnapshot {
-    const { after, before } = paddedUtcWindow(date, date);
-    const items: Array<{ sortTs: number; item: ClimateEvidenceItem; promptLine: string }> = [];
+    const { after, before, afterMs, beforeMs } = localDayUtcBounds(date, date, timeZone);
+    type Entry = { sortTs: number; item: ClimateEvidenceItem; promptLine: string; undated: boolean };
+    const datedItems: Entry[] = [];
+    const undatedItems: Entry[] = [];
     const seenCaptureIds = new Set<string>();
 
     if (this.hasTable('captures')) {
       const visible = this.visibleCaptureClauses().join(' AND ');
       const stmt = this.db.prepare(
-        `SELECT id, COALESCE(context_at, captured_at) AS ts, mime, summary, json FROM captures WHERE COALESCE(context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) <= ? AND ${visible} ORDER BY COALESCE(context_at, captured_at) ASC`,
+        `SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, mime, summary, json FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible} ORDER BY COALESCE(context_at, captured_at) ASC`,
       );
 
-      let acceptedCaptures = 0;
+      let acceptedDated = 0;
+      let acceptedUndated = 0;
       for (const raw of stmt.iterate(after, before)) {
-        if (acceptedCaptures >= MAX_ACCEPTED_CAPTURES) break;
-        const row = raw as { id: string; ts: string; mime: string | null; summary: string | null; json: string };
+        if (acceptedDated >= MAX_ACCEPTED_CAPTURES && acceptedUndated >= MAX_ACCEPTED_UNDATED) break;
+        const row = raw as { id: string; ts: string; basis: string | null; mime: string | null; summary: string | null; json: string };
         if (localDateKey(row.ts, timeZone) !== date) continue;
         let parsed: Record<string, unknown>;
         try { parsed = JSON.parse(row.json) as Record<string, unknown>; } catch { continue; }
@@ -419,6 +443,11 @@ export class ClimateMapStore {
         const contentRole = typeof provenance?.document?.contentRole === 'string' ? provenance.document.contentRole : null;
         const bucket = captureBucket(src, row.mime, contentRole);
         if (!sources[bucket]) continue;
+
+        const basis = (row.basis || resolveCaptureEventTime(parsed as { capturedAt: string }).basis) as EventTimeBasis;
+        const isUndated = basis === 'unknown';
+        if (isUndated && acceptedUndated >= MAX_ACCEPTED_UNDATED) continue;
+        if (!isUndated && acceptedDated >= MAX_ACCEPTED_CAPTURES) continue;
 
         const appName = typeof parsed.appName === 'string' ? parsed.appName : '';
         const windowTitle = typeof parsed.windowTitle === 'string' ? parsed.windowTitle : '';
@@ -432,20 +461,28 @@ export class ClimateMapStore {
         const time = localTimeHm(row.ts, timeZone);
         const ref = formatEvidenceRef('capture', row.id);
         const moodTag = mood ? ` [owner mood: ${mood}]` : '';
+        const undatedTag = isUndated ? ' [added on this date, original event date unknown]' : '';
 
         seenCaptureIds.add(row.id);
-        acceptedCaptures++;
-        items.push({
+        const entry: Entry = {
           sortTs: Date.parse(row.ts) || 0,
-          item: { ref, kind, label, time, excerpt: excerpt || label },
-          promptLine: `[${time}] (${kind}) ${label}${moodTag}: ${excerptOf(ocrText || row.summary || windowTitle, 280)}`,
-        });
+          item: { ref, kind, label, time, excerpt: excerpt || label, timeBasis: basis },
+          promptLine: `[${time}] (${kind}) ${label}${moodTag}${undatedTag}: ${excerptOf(ocrText || row.summary || windowTitle, 280)}`,
+          undated: isUndated,
+        };
+        if (isUndated) {
+          acceptedUndated++;
+          undatedItems.push(entry);
+        } else {
+          acceptedDated++;
+          datedItems.push(entry);
+        }
       }
     }
 
     if (sources.chat && this.hasTable('conversation_turns')) {
       const stmt = this.db.prepare(
-        "SELECT id, json_extract(json, '$.createdAt') AS ts, json FROM conversation_turns WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') <= ? ORDER BY ts ASC",
+        "SELECT id, json_extract(json, '$.createdAt') AS ts, json FROM conversation_turns WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ? ORDER BY ts ASC",
       );
       let acceptedTurns = 0;
       for (const raw of stmt.iterate(after, before)) {
@@ -459,47 +496,56 @@ export class ClimateMapStore {
         if (!question) continue;
         const time = localTimeHm(row.ts, timeZone);
         acceptedTurns++;
-        items.push({
+        datedItems.push({
           sortTs: Date.parse(row.ts) || 0,
-          item: { ref: `turn:${row.id}`, kind: 'chat', label: 'Mote Chat', time, excerpt: question },
+          item: { ref: `turn:${row.id}`, kind: 'chat', label: 'Mote Chat', time, excerpt: question, timeBasis: 'observed' },
           promptLine: `[${time}] (chat) Owner: ${question}`,
+          undated: false,
         });
       }
     }
 
     if (sources.memories && this.hasTable('memories')) {
-      const asOf = new Date().toISOString();
       const stmt = this.db.prepare(
-        `SELECT id, created_at AS ts, json FROM memories WHERE created_at >= ? AND created_at <= ? AND ${this.publishedMemoryWhere()} ORDER BY created_at ASC`,
+        `SELECT id, created_at, sort_at, json_extract(json, '$.validFrom') AS valid_from, json FROM memories WHERE ${this.publishedMemoryWhere()} AND ((sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND created_at >= ? AND created_at < ?)) ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC`,
       );
       let acceptedMemories = 0;
-      for (const raw of stmt.iterate(after, before, asOf, asOf)) {
+      for (const raw of stmt.iterate(after, afterMs, beforeMs, after, before, after, before)) {
         if (acceptedMemories >= MAX_ACCEPTED_MEMORIES) break;
-        const row = raw as { id: string; ts: string; json: string };
-        if (localDateKey(row.ts, timeZone) !== date) continue;
+        const row = raw as { id: string; created_at: string; sort_at: number | null; valid_from: string | null; json: string };
+        const ts = this.resolveMemoryEventIso(row);
+        if (localDateKey(ts, timeZone) !== date) continue;
         let parsed: { title?: string; statement?: string; status?: string; supersededBy?: string } | undefined;
         try { parsed = JSON.parse(row.json) as { title?: string; statement?: string; status?: string; supersededBy?: string }; } catch { continue; }
         if (parsed?.status !== 'published' || parsed?.supersededBy) continue;
         const title = excerptOf(parsed?.title, 60) || 'Memory';
         const statement = excerptOf(parsed?.statement, 220);
         if (!statement) continue;
-        const time = localTimeHm(row.ts, timeZone);
+        const time = localTimeHm(ts, timeZone);
         acceptedMemories++;
-        items.push({
-          sortTs: Date.parse(row.ts) || 0,
-          item: { ref: formatEvidenceRef('memory', row.id), kind: 'memory', label: title, time, excerpt: statement },
+        datedItems.push({
+          sortTs: Date.parse(ts) || 0,
+          item: { ref: formatEvidenceRef('memory', row.id), kind: 'memory', label: title, time, excerpt: statement, timeBasis: 'occurred' },
           promptLine: `[${time}] (memory) ${title}: ${statement}`,
+          undated: false,
         });
       }
     }
 
-    items.sort((a, b) => a.sortTs - b.sortTs);
-    const totalEvidenceCount = this.countEvidenceByDate(date, date, timeZone, sources).get(date) ?? items.length;
+    datedItems.sort((a, b) => a.sortTs - b.sortTs);
+    undatedItems.sort((a, b) => a.sortTs - b.sortTs);
+    // Dated items take priority in both preview list (40) and prompt budget (50);
+    // undated added-today imports occupy their own bounded trailing slice.
+    const promptBudgetDated = Math.max(0, 50 - Math.min(undatedItems.length, MAX_ACCEPTED_UNDATED));
+    const promptSelection = [...datedItems.slice(0, promptBudgetDated), ...undatedItems.slice(0, MAX_ACCEPTED_UNDATED)];
+    const evidenceBudgetDated = Math.max(0, 40 - Math.min(undatedItems.length, MAX_ACCEPTED_UNDATED));
+    const evidenceSelection = [...datedItems.slice(0, evidenceBudgetDated), ...undatedItems.slice(0, MAX_ACCEPTED_UNDATED)];
+    const totalEvidenceCount = this.countEvidenceByDate(date, date, timeZone, sources).get(date) ?? (datedItems.length + undatedItems.length);
     return {
       date,
-      evidence: items.slice(0, 40).map(entry => entry.item),
-      totalEvidenceCount: Math.max(totalEvidenceCount, items.length),
-      promptLines: items.slice(0, 50).map(entry => entry.promptLine),
+      evidence: evidenceSelection.map(entry => entry.item),
+      totalEvidenceCount: Math.max(totalEvidenceCount, datedItems.length + undatedItems.length),
+      promptLines: promptSelection.map(entry => entry.promptLine),
     };
   }
 

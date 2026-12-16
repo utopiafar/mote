@@ -28,6 +28,7 @@ export interface TimeAllocationPluginDeps {
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
   readonly analyzeDayModel?: TimeAllocationModelRunner;
   readonly defaultEnabled?: boolean;
+  readonly defaultTimeZone?: (explicit?: string) => string;
 }
 
 const rangeQuerySchema = z.object({
@@ -87,8 +88,12 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
     },
   };
 
+  function resolveTz(rawTz?: string): string {
+    return normalizeTimeZone(rawTz?.trim() ? rawTz : deps.defaultTimeZone?.());
+  }
+
   function resolveRange(rawFrom?: string, rawTo?: string, rawTz?: string) {
-    const tz = normalizeTimeZone(rawTz);
+    const tz = resolveTz(rawTz);
     const today = localDateKey(new Date(), tz);
     const to = rawTo ?? today;
     const from = rawFrom ?? shiftDateKey(to, -6);
@@ -160,7 +165,7 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
       app.post('/api/plugins/time-allocation/analyze', async (request): Promise<TimeAllocationAnalyzeResponse> => {
         deps.owner(request);
         const body = analyzeBodySchema.parse(request.body ?? {});
-        const tz = normalizeTimeZone(body.timeZone);
+        const tz = resolveTz(body.timeZone);
         const today = localDateKey(new Date(), tz);
         let dates: string[];
         let cappedFrom: string | undefined;

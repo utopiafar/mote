@@ -13,7 +13,7 @@ import {isStateExtension,samples as stateSamples} from '@mote/shared/state-serie
 import { moteText } from './i18n.js';
 import {textSearch} from './text-search.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
-import {systemEventText,sourceContentTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
+import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
 import {retireLegacyExternalMemoryStorage} from './plugins/memory-private-storage.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
@@ -129,8 +129,9 @@ export class EvidenceStore {
     if(!priorTable)this.db.exec('BEGIN IMMEDIATE');
     this.db.function('mote_central_ocr_status',{deterministic:true},(state,error,enabled)=>centralOcrState({state:String(state),error:error===null?null:String(error)},enabled!==0).status);
     this.db.function('mote_ocr_status',{deterministic:true},json=>captureOcrState(JSON.parse(String(json))).status);
-    this.db.function('mote_context_end',{deterministic:true},json=>{const c=JSON.parse(String(json));return new Date(c.stateSeries?.samples?.at(-1)?.at??sourceContentTime(c)).toISOString();});
-    this.db.function('mote_context_time',{deterministic:true},json=>new Date(sourceContentTime(JSON.parse(String(json)))).toISOString());
+    this.db.function('mote_context_end',{deterministic:true},json=>resolveCaptureEventTime(JSON.parse(String(json))).effectiveEnd);
+    this.db.function('mote_context_time',{deterministic:true},json=>resolveCaptureEventTime(JSON.parse(String(json))).effectiveAt);
+    this.db.function('mote_event_time_basis',{deterministic:true},json=>resolveCaptureEventTime(JSON.parse(String(json))).basis);
     this.db.function('mote_search_text',{deterministic:true},json=>searchText(JSON.parse(String(json))));
     this.db.function('mote_indexable_capture_text',{deterministic:true},json=>hasIndexableCaptureText(JSON.parse(String(json)))?1:0);
     // Register before installVaultSchema so ALTER TABLE migrations on existing vaults can re-parse captures triggers.

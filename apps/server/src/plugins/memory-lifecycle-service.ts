@@ -32,6 +32,7 @@ export interface MemoryLifecycleServiceDependencies {
   readonly providerCooldownCheck?:()=>void;
   readonly insights?:InsightRuns|false;
   readonly insightTimeout?:()=>number|null;
+  readonly defaultTimeZone?:()=>string;
   readonly query:(input:QueryInput,module:'memories'|'insights'|'conversations')=>Promise<QueryResult>;
   readonly model:()=>string;
   /** Background polling and periodic recovery; startup recovery always runs. */
@@ -144,7 +145,7 @@ export function createMemoryLifecycleService(dependencies:MemoryLifecycleService
           integrationSettings:dependencies.integrationSettings,lifecycle:ownedLifecycle,store:dependencies.store,files:dependencies.files,
           memories:dependencies.memories,pipeline:dependencies.pipeline,working:ownedWorking,query:dependencies.query,model:dependencies.model,
           semanticArtifacts:dependencies.semanticArtifacts,providerCooldownCheck:dependencies.providerCooldownCheck,insights:dependencies.insights,
-          insightTimeout:dependencies.insightTimeout,
+          insightTimeout:dependencies.insightTimeout,defaultTimeZone:dependencies.defaultTimeZone,
         });
         for(const extension of dependencies.extensions??[])ownedLifecycle.replace(extension);
         lifecycle=ownedLifecycle;working=ownedWorking;phase='prepared';

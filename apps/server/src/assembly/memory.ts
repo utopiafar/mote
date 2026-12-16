@@ -9,7 +9,8 @@ import {sha256,StoreError,type EvidenceStore as Store} from '../evidence-store.j
 import type {ConnectionCredential} from '../connections.js';
 import type {AssistantCommitments} from '../assistant-commitments.js';
 import {registerMemoryAssociationRoutes} from '../features/memory/associations.js';
-import {memoryConfigDomain,perceptionConfigDomain} from '../config.js';
+import {actionsConfigDomain,memoryConfigDomain,notificationsConfigDomain,perceptionConfigDomain} from '../config.js';
+import {resolveDefaultTimeZone} from '../timezone-resolution.js';
 import type {ConfigService} from '../config-service.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {ServerResources} from '../server-resources.js';
@@ -240,7 +241,9 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
     store,configService,executor,semanticContextTime:dependencies.semanticContextTime,configured:()=>agent.configured,conversations,
     files,memories,pipeline:memoryPipeline,integrationSettings:memoryIntegrationSettings,
     semanticArtifacts:lifecycleRuntime.semanticArtifacts,providerCooldownCheck:lifecycleRuntime.providerCooldownCheck,
-    insights:lifecycleRuntime.insights,insightTimeout:lifecycleRuntime.insightTimeout,query:lifecycleRuntime.query,
+    insights:lifecycleRuntime.insights,insightTimeout:lifecycleRuntime.insightTimeout,
+    defaultTimeZone:()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone}),
+    query:lifecycleRuntime.query,
     model:()=>modelSettings.select('memory').settings.model,extensions:lifecycleRuntime.replacements,
     automatic:lifecycleRuntime.automatic,whenReady:lifecycleRuntime.whenReady,
   });
