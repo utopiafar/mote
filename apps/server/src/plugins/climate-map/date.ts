@@ -1,4 +1,36 @@
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const timeFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function dateFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = dateFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    if (dateFormatters.size > 64) dateFormatters.clear();
+    dateFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function timeFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = timeFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    if (timeFormatters.size > 64) timeFormatters.clear();
+    timeFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
 
 export function normalizeTimeZone(raw?: string): string {
   const candidate = (raw ?? '').trim();
@@ -27,12 +59,7 @@ export function isValidDateKey(value: string): boolean {
 export function localDateKey(input: string | Date, timeZone: string): string {
   const date = typeof input === 'string' ? new Date(input) : input;
   if (Number.isNaN(date.getTime())) return '';
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
+  const parts = dateFormatter(timeZone).formatToParts(date);
   const y = parts.find(p => p.type === 'year')?.value ?? '1970';
   const m = parts.find(p => p.type === 'month')?.value ?? '01';
   const d = parts.find(p => p.type === 'day')?.value ?? '01';
@@ -42,12 +69,7 @@ export function localDateKey(input: string | Date, timeZone: string): string {
 export function localTimeHm(input: string | Date, timeZone: string): string {
   const date = typeof input === 'string' ? new Date(input) : input;
   if (Number.isNaN(date.getTime())) return '';
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(date);
+  const parts = timeFormatter(timeZone).formatToParts(date);
   const hh = parts.find(p => p.type === 'hour')?.value ?? '00';
   const mm = parts.find(p => p.type === 'minute')?.value ?? '00';
   return `${hh === '24' ? '00' : hh}:${mm}`;

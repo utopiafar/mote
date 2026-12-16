@@ -16,7 +16,7 @@ import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
 import type { BundledPluginRegistration } from '../../plugin-center.js';
-import { expandDateRange, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
+import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
 import {
   createQueryAgentBrowsingRunner,
   inferBrowsingHeuristic,
@@ -73,7 +73,7 @@ export function createBrowsingFootprintPlugin(deps: BrowsingFootprintPluginDeps)
     name: () => moteText('浏览足迹'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: BROWSING_FOOTPRINT_PAGE_ID, route: `#/${BROWSING_FOOTPRINT_ROUTE}`, label: () => moteText('浏览足迹'), group: 'insight', pinnable: true }],
+    pages: [{ pageId: BROWSING_FOOTPRINT_PAGE_ID, route: `#/${BROWSING_FOOTPRINT_ROUTE}`, label: () => moteText('浏览足迹'), navLabel: () => moteText('足迹'), icon: 'footprints', group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();
@@ -173,18 +173,24 @@ export function createBrowsingFootprintPlugin(deps: BrowsingFootprintPluginDeps)
         const tz = normalizeTimeZone(body.timeZone);
         const today = localDateKey(new Date(), tz);
         let dates: string[];
+        let cappedFrom: string | undefined;
+        let truncatedDays = 0;
         if (body.date) {
           if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
           dates = [body.date];
         } else if (body.from || body.to) {
           const to = body.to ?? today;
           const from = body.from ?? to;
-          dates = expandDateRange(from, to, 31);
+          const expanded = expandDateRangeRecent(from, to, 31);
+          dates = expanded.dates;
+          cappedFrom = expanded.cappedFrom;
+          truncatedDays = expanded.truncatedDays;
           if (!dates.length) throw new StoreError('Invalid date range', 400);
         } else {
           dates = [today];
         }
-        return analyzeDates(dates, tz, Boolean(body.force));
+        const res = await analyzeDates(dates, tz, Boolean(body.force));
+        return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
       });
 
       app.delete('/api/plugins/browsing-footprint/items/:id', async request => {

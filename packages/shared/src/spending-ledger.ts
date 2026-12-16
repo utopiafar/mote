@@ -78,6 +78,8 @@ export interface SpendingAnalyzeResponse {
   skippedDates: string[];
   failed: Array<{ date: string; reason: string }>;
   entriesAdded: number;
+  cappedFrom?: string;
+  truncatedDays?: number;
 }
 
 export interface SpendingEntryCreateRequest {

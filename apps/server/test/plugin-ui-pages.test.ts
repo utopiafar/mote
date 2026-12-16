@@ -48,13 +48,22 @@ test('GET /api/ui/plugin-pages projects enabled bundled plugin pages and pinnedP
     schemaVersion: number;
     revision: number;
     pinnedPages: string[];
-    pages: Array<{ pageId: string; packageId: string; buildId: string; route: string; label: string; group: string; pinnable: boolean; enabled: boolean }>;
+    pages: Array<{ pageId: string; packageId: string; buildId: string; route: string; label: string; navLabel?: string; icon?: string; group: string; pinnable: boolean; enabled: boolean }>;
   };
   assert.equal(body1.schemaVersion, 1);
   assert.deepEqual(body1.pinnedPages, []);
   const ids = body1.pages.map(p => p.pageId).sort();
   assert.deepEqual(ids, ['browsing-footprint', 'climate-map', 'spending-ledger', 'time-allocation']);
   assert.ok(body1.pages.every(p => p.enabled && p.pinnable && p.route.startsWith('#/')));
+  // Each insight page declares a rail-sized short name and a closed-set icon.
+  const compact = Object.fromEntries(body1.pages.map(p => [p.pageId, [p.navLabel, p.icon]]));
+  assert.deepEqual(compact, {
+    'browsing-footprint': ['足迹', 'footprints'],
+    'climate-map': ['心情', 'cloud-sun'],
+    'spending-ledger': ['账本', 'receipt'],
+    'time-allocation': ['时间', 'clock'],
+  });
+  assert.ok(body1.pages.every(p => p.label.length > (p.navLabel ?? '').length));
 
   // Pinning a page via PUT /api/configuration/ui updates revision & pinnedPages.
   const pinRes = await node.app.inject({

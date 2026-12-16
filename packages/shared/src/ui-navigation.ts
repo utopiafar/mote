@@ -21,7 +21,17 @@ export const officialNavigation: readonly NavItem[] = [
   {id: 'settings', label: '设置', group: 'manage', order: 30, icon: 'sliders-horizontal', packageId: 'mote.system'},
 ];
 
-export type PinnedNavPage = {pageId: string; label: string; packageId: string};
+/** Icons a plugin page may request for its compact sidebar entry. Unknown
+ * names fall back to the generic plugin icon so a page cannot inject markup. */
+export const pluginNavIcons = ['puzzle', 'cloud-sun', 'receipt', 'clock', 'footprints', 'book-open', 'chart-pie', 'calendar', 'globe', 'heart', 'sparkles'] as const;
+export type PluginNavIcon = typeof pluginNavIcons[number];
+export function pluginNavIcon(value: unknown): PluginNavIcon {
+  return typeof value === 'string' && (pluginNavIcons as readonly string[]).includes(value) ? value as PluginNavIcon : 'puzzle';
+}
+
+/** `label` is the page's full title; `navLabel` is an optional short name for
+ * narrow navigation rails (≤3 CJK characters or ≤10 Latin characters). */
+export type PinnedNavPage = {pageId: string; label: string; packageId: string; navLabel?: string; icon?: PluginNavIcon};
 
 export function navigationFor({enabledPackages, registered, pinned = []}: {
   enabledPackages: ReadonlySet<string>;

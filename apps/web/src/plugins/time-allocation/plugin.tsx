@@ -17,6 +17,8 @@ const pages: PageEntry[] = [
     id: TIME_ALLOCATION_PAGE_ID,
     route: TIME_ALLOCATION_ROUTE,
     label: moteText('时间分配'),
+    navLabel: moteText('时间'),
+    icon: 'clock',
     standalone: true,
     featureId: TIME_ALLOCATION_PLUGIN_ID,
     requires: ['http:GET:/api/plugins/time-allocation/summary'],

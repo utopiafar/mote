@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Clock, Sparkles } from 'lucide-react';
+import { Clock, RotateCcw, Sparkles } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
 import {
   TIME_ALLOCATION_CATEGORIES,
@@ -106,7 +106,7 @@ export function TimeAllocationPage({ api }: { api: Api }) {
 
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
-  const runAnalyze = async () => {
+  const runAnalyze = async (force = false) => {
     analyzeControllerRef.current?.abort();
     const controller = new AbortController();
     analyzeControllerRef.current = controller;
@@ -116,11 +116,18 @@ export function TimeAllocationPage({ api }: { api: Api }) {
     try {
       const res = await api.request<TimeAllocationAnalyzeResponse>('/api/plugins/time-allocation/analyze', {
         method: 'POST',
-        body: JSON.stringify({ from, to, timeZone: tz, force: true }),
+        body: JSON.stringify({ from, to, timeZone: tz, force }),
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
-      setNotice(moteText('已完成时间分配洞察'));
+      const baseNotice = res.analyzedDates.length > 0
+        ? moteText('已完成时间分配洞察（分析 {0} 天）', String(res.analyzedDates.length))
+        : moteText('当前范围无需更新');
+      setNotice(
+        res.truncatedDays && res.cappedFrom
+          ? `${baseNotice} · ${moteText('单次最多分析最近 31 天（自 {0} 起，略过更早的 {1} 天）。', res.cappedFrom, String(res.truncatedDays))}`
+          : baseNotice,
+      );
       if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
       await load(controller.signal);
     } catch (err) {
@@ -173,9 +180,15 @@ export function TimeAllocationPage({ api }: { api: Api }) {
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
           <span>—</span>
           <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
-          <button type="button" className="button primary" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
+          <button type="button" className="button primary" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze(false)}>
             <Sparkles size={15} />{analyzing ? moteText('分析中…') : moteText('AI 洞察分析')}
           </button>
+          <button type="button" className="button subtle" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze(true)}>
+            <RotateCcw size={14} />{moteText('重新分析')}
+          </button>
+          {data && !data.modelConfigured && (
+            <a className="text-button" href="#/system/models">{moteText('前往模型与服务配置')}</a>
+          )}
         </div>
       </header>
 

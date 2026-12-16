@@ -17,7 +17,7 @@ import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
 import type { BundledPluginRegistration } from '../../plugin-center.js';
-import { expandDateRange, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
+import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
 import { createQueryAgentSpendingRunner, type SpendingModelRunner } from './analyzer.js';
 import { SpendingLedgerStore } from './store.js';
 
@@ -89,7 +89,7 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
     name: () => moteText('消费账本'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: SPENDING_LEDGER_PAGE_ID, route: `#/${SPENDING_LEDGER_ROUTE}`, label: () => moteText('消费账本'), group: 'insight', pinnable: true }],
+    pages: [{ pageId: SPENDING_LEDGER_PAGE_ID, route: `#/${SPENDING_LEDGER_ROUTE}`, label: () => moteText('消费账本'), navLabel: () => moteText('账本'), icon: 'receipt', group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();
@@ -181,18 +181,24 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
         const tz = normalizeTimeZone(body.timeZone);
         const today = localDateKey(new Date(), tz);
         let dates: string[];
+        let cappedFrom: string | undefined;
+        let truncatedDays = 0;
         if (body.date) {
           if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
           dates = [body.date];
         } else if (body.from || body.to) {
           const to = body.to ?? today;
           const from = body.from ?? to;
-          dates = expandDateRange(from, to, 31);
+          const expanded = expandDateRangeRecent(from, to, 31);
+          dates = expanded.dates;
+          cappedFrom = expanded.cappedFrom;
+          truncatedDays = expanded.truncatedDays;
           if (!dates.length) throw new StoreError('Invalid date range', 400);
         } else {
           dates = [today];
         }
-        return analyzeDates(dates, tz, Boolean(body.force));
+        const res = await analyzeDates(dates, tz, Boolean(body.force));
+        return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
       });
 
       app.post('/api/plugins/spending-ledger/entries', async (request, reply) => {

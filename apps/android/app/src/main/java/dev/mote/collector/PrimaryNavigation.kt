@@ -401,7 +401,7 @@ internal class MoteManageMenu(private val activity: Activity, private val onSele
                             tag = "menu-plugin:${pluginPage.pageId}"
                             background = MoteUi.clickable(context, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTAINER, false)
                             setOnClickListener { onOpenPluginPage(pluginPage) }
-                            addView(MoteComponents.icon(context, MoteGlyph.BOLT, NativeColorRole.ACCENT, 18), LinearLayout.LayoutParams(context.moteDp(20), context.moteDp(20)).apply { marginEnd = context.moteDp(14) })
+                            addView(MoteComponents.icon(context, pluginPage.glyph(), NativeColorRole.ACCENT, 18), LinearLayout.LayoutParams(context.moteDp(20), context.moteDp(20)).apply { marginEnd = context.moteDp(14) })
                             addView(TextView(context).apply {
                                 text = pluginPage.label; MoteUi.type(this, NativeFontRole.BODY); MoteUi.textColor(this, NativeColorRole.INK)
                             }, LinearLayout.LayoutParams(0, -2, 1f))
