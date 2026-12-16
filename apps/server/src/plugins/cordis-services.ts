@@ -5,7 +5,7 @@ import { pluginNavIcon, type PluginNavIcon, type QueryResult } from '@mote/share
 import type { FastifyRequest } from 'fastify';
 import type { ConnectorManifest } from '../connectors/registry.js';
 import { StoreError } from '../evidence-store.js';
-import type { FactStreamReader } from '../fact-stream.js';
+import { readExcludedSourceIds, type FactStreamReader } from '../fact-stream.js';
 import type { FeatureRoute } from '../features/index.js';
 import type { ServerRouteRegistry } from '../foundation.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
@@ -49,6 +49,7 @@ export interface CordisFactStreamDeps {
   readonly db: DatabaseSync;
   readonly facts: FactStreamReader;
   readonly defaultTimeZone?: (explicit?: string) => string;
+  readonly getExcludedSourceIds?: () => readonly string[];
 }
 
 export interface CordisPluginRoutesDeps {
@@ -191,16 +192,22 @@ export class MoteFactStreamService extends Service {
   readonly db: DatabaseSync;
   readonly facts: FactStreamReader;
   private readonly resolveTz: (explicit?: string) => string;
+  private readonly getExcluded?: () => readonly string[];
 
   constructor(ctx: Context, deps: CordisFactStreamDeps) {
     super(ctx, 'moteFactStream');
     this.db = deps.db;
     this.facts = deps.facts;
     this.resolveTz = deps.defaultTimeZone ?? (explicit => explicit?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    this.getExcluded = deps.getExcludedSourceIds;
   }
 
   defaultTimeZone(explicit?: string): string {
     return this.resolveTz(explicit);
+  }
+
+  excludedSourceIds(): readonly string[] {
+    return this.getExcluded ? this.getExcluded() : readExcludedSourceIds(this.db);
   }
 }
 

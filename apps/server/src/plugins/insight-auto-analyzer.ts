@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ProviderFailure, type PluginConfigurationField } from '@mote/shared';
+import { BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS } from '../background-model-authorization.js';
 import { ExecutionEngine, ExecutionFailure } from '../execution-engine.js';
 import { EXECUTION_POLICIES } from '../execution-policy.js';
+import { readBackgroundModelAuthorized } from '../fact-stream.js';
 import { moteText } from '../i18n.js';
 import { localDateKey, normalizeTimeZone, shiftDateKey } from './insight-dates.js';
 
@@ -114,6 +116,7 @@ export interface InsightAutoAnalyzerOptions {
   readonly db: DatabaseSync;
   readonly executor: ExecutionEngine;
   readonly isModelConfigured: () => boolean;
+  readonly isBackgroundAuthorized?: () => boolean;
   readonly enabled?: boolean;
   readonly now?: () => number;
   readonly tickIntervalMs?: number;
@@ -130,6 +133,7 @@ export class InsightAutoAnalyzer {
   private readonly db: DatabaseSync;
   private readonly executor: ExecutionEngine;
   private readonly isModelConfigured: () => boolean;
+  private readonly isBackgroundAuthorized: () => boolean;
   private readonly enabled: boolean;
   private readonly now: () => number;
   private readonly targets = new Map<string, InsightAutoTarget>();
@@ -143,6 +147,7 @@ export class InsightAutoAnalyzer {
     this.db = options.db;
     this.executor = options.executor;
     this.isModelConfigured = options.isModelConfigured;
+    this.isBackgroundAuthorized = options.isBackgroundAuthorized ?? (() => readBackgroundModelAuthorized(this.db));
     this.enabled = options.enabled ?? true;
     this.now = options.now ?? (() => Date.now());
 
@@ -151,7 +156,13 @@ export class InsightAutoAnalyzer {
       pool: 'plugin-insights',
       concurrency: () => 1,
       policy: EXECUTION_POLICIES.modelCall,
-      admit: () => (this.closed ? new ExecutionFailure('waiting', 'insight_auto_closing', 1000) : undefined),
+      admit: () => {
+        if (this.closed) return new ExecutionFailure('waiting', 'insight_auto_closing', 1000);
+        if (!this.isBackgroundAuthorized()) {
+          return new ExecutionFailure('waiting', 'background_model_authorization_required', BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS);
+        }
+        return undefined;
+      },
       validate: step => {
         const pluginId = String(step.input.pluginId ?? '');
         const target = this.targets.get(pluginId);
@@ -166,6 +177,9 @@ export class InsightAutoAnalyzer {
         const cfg = target.getAutoConfig();
         if (!cfg.autoAnalyze) return { skipped: true, reason: 'auto_disabled' };
         if (!this.isModelConfigured()) return { skipped: true, reason: 'model_unconfigured' };
+        if (!this.isBackgroundAuthorized()) {
+          throw new ExecutionFailure('waiting', 'background_model_authorization_required', BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS);
+        }
         const plan = target.planDay(date, timeZone);
         if (!plan.hasEvidence || plan.ownerLocked) return { skipped: true, reason: 'no_work' };
         if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) return { skipped: true, reason: 'unchanged' };
