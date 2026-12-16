@@ -395,7 +395,6 @@ export function ClimateMapPage({
                 if (event.key === 'Enter') {
                   void patchDay(selectedDay.date, {
                     ownerNote: noteDraft,
-                    weather: selectedDay.weather === 'blank' ? 'steady' : selectedDay.weather,
                   }, moteText('手记已保存'));
                 }
               }}
@@ -406,7 +405,6 @@ export function ClimateMapPage({
               disabled={saving}
               onClick={() => void patchDay(selectedDay.date, {
                 ownerNote: noteDraft,
-                weather: selectedDay.weather === 'blank' ? 'steady' : selectedDay.weather,
               }, moteText('手记已保存'))}
             >
               {moteText('保存')}
@@ -488,7 +486,11 @@ export function ClimateMapPage({
 
         <div>
           <button type="button" className="cm-ev-btn" onClick={() => setEvidenceOpen(open => !open)}>
-            <span>{moteText('原始依据（{0}）', String(selectedDay.evidenceCount))}</span>
+            <span>
+              {selectedDay.evidenceCount > selectedDay.evidence.length
+                ? moteText('原始依据（显示 {0} / 共 {1}）', String(selectedDay.evidence.length), String(selectedDay.evidenceCount))
+                : moteText('原始依据（{0}）', String(selectedDay.evidenceCount))}
+            </span>
             <span>{evidenceOpen ? '▲' : '▼'}</span>
           </button>
           {evidenceOpen && (
@@ -496,22 +498,32 @@ export function ClimateMapPage({
               {selectedDay.evidence.length === 0 ? (
                 <div className="cm-tile-muted">{moteText('当日没有已授权资料。')}</div>
               ) : (
-                selectedDay.evidence.map(ev => (
-                  <button
-                    key={ev.ref + ev.time}
-                    type="button"
-                    className="cm-ev-card"
-                    onClick={() => {
-                      if (ev.ref.startsWith('capture:') || ev.ref.startsWith('memory:')) onOpen(ev.ref);
-                    }}
-                  >
-                    <div className="cm-ev-head">
-                      <span>{evidenceKindLabel(ev.kind)} · {ev.label}</span>
-                      <span className="cm-tile-muted">{ev.time}</span>
-                    </div>
-                    <div className="cm-ev-excerpt">{ev.excerpt}</div>
-                  </button>
-                ))
+                <>
+                  {selectedDay.evidence.map(ev => (
+                    <button
+                      key={ev.ref + ev.time}
+                      type="button"
+                      className="cm-ev-card"
+                      onClick={() => {
+                        if (ev.ref.startsWith('capture:') || ev.ref.startsWith('memory:')) onOpen(ev.ref);
+                      }}
+                    >
+                      <div className="cm-ev-head">
+                        <span>{evidenceKindLabel(ev.kind)} · {ev.label}</span>
+                        <span className="cm-tile-muted">{ev.time}</span>
+                      </div>
+                      <div className="cm-ev-excerpt">{ev.excerpt}</div>
+                    </button>
+                  ))}
+                  {selectedDay.evidenceCount > selectedDay.evidence.length && (
+                    <a
+                      className="text-button"
+                      href={`#/library?after=${encodeURIComponent(selectedDay.date)}&before=${encodeURIComponent(selectedDay.date)}`}
+                    >
+                      {moteText('在资料库查看全部')}
+                    </a>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -577,6 +589,11 @@ export function ClimateMapPage({
                   <Sparkles size={14} aria-hidden="true" />
                   {analyzing ? moteText('分析中') : moteText('分析本月')}
                 </button>
+                {!monthData.modelConfigured && (
+                  <a className="text-button" href="#/system/models">
+                    {moteText('前往模型与服务配置')}
+                  </a>
+                )}
               </div>
             </div>
 

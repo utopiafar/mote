@@ -420,7 +420,8 @@ test('createQueryAgentClimateRunner disables host tools and validates bare JSON 
     locale: 'zh-CN',
     context: {
       date: '2026-12-04',
-      evidence: [{ id: 'ev-1', kind: 'note', time: '10:30', title: 'Notes', snippet: 'Core work' }],
+      evidence: [{ ref: 'capture:ev-1', kind: 'note', time: '10:30', label: 'Notes', excerpt: 'Core work' }],
+      totalEvidenceCount: 1,
       promptLines: ['[10:30] [note] Notes: Core work'],
     },
     signal: new AbortController().signal,
@@ -470,4 +471,53 @@ test('createQueryAgentClimateRunner disables host tools and validates bare JSON 
   assert.equal(synthesis.highlight, '完成关键模块');
   assert.deepEqual(synthesis.activityMix, { create: 65, collab: 20, life: 10, chores: 5 });
   assert.equal(synthesis.activities.length, 1);
+});
+
+test('climate-map keeps blank weather on note-only update and preserves true evidenceCount above 40', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-climate-count-'));
+  const store = new EvidenceStore(directory);
+  t.after(() => {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const plugin = createClimateMapPlugin({
+    store,
+    owner: () => {},
+    isModelConfigured: () => false,
+  });
+  await plugin.build.enable();
+  t.after(() => plugin.close());
+
+  for (let i = 0; i < 45; i++) {
+    const id = randomUUID();
+    const at = new Date(Date.parse('2026-12-06T02:00:00.000Z') + i * 60_000).toISOString();
+    store.db.prepare(
+      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+    ).run(
+      id,
+      'fixture-device',
+      at,
+      at,
+      JSON.stringify({ id, capturedAt: at, source: 'note', windowTitle: `Note ${i}`, ocrText: `Generated note body ${i}`, privacy: { collection: 'content', excluded: false } }),
+      `fp-${id}`,
+      null,
+      null,
+      'indexed',
+      at,
+    );
+  }
+
+  const day = plugin.store.getDay('2026-12-06', 'Asia/Shanghai');
+  const month = plugin.store.getMonth(2026, 12, 'Asia/Shanghai');
+  const monthDay = month.days.find(d => d.date === '2026-12-06')!;
+  assert.equal(day.evidence.length, 40, 'drawer caps preview items at 40');
+  assert.equal(day.evidenceCount, 45, 'drawer reports full un-truncated count');
+  assert.equal(monthDay.evidenceCount, 45, 'month cell matches drawer count');
+
+  // Saving ownerNote alone on a blank day must keep weather as blank (not coerce to steady)
+  const noted = plugin.store.upsertOwnerDay('2026-12-06', { ownerNote: 'Just jotting a quick reflection' }, 'Asia/Shanghai');
+  assert.equal(noted.weather, 'blank');
+  assert.equal(noted.ownerNote, 'Just jotting a quick reflection');
+  assert.equal(noted.evidenceCount, 45);
 });

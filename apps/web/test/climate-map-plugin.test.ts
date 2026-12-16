@@ -371,3 +371,77 @@ test('climate-map registers as a standalone page and exposes toggle + pin contro
   assert.equal(updatedRow.getAttribute('data-skill-state'), 'disabled');
   assert.equal(updatedRow.querySelector(`[data-page-id="${CLIMATE_MAP_PAGE_ID}"]`), null, 'disabled build hides pin toggle');
 });
+
+test('ClimateMapPage note save preserves blank weather, shows truncated evidence total with library link, and links to model settings', async t => {
+  const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const sampleEvidence = Array.from({ length: 2 }, (_, i) => ({
+    ref: `capture:gen-${i}`,
+    kind: 'note',
+    label: `Note ${i}`,
+    time: `10:0${i}`,
+    excerpt: `Generated excerpt ${i}`,
+  }));
+  const day = makeDay('2026-12-11', {
+    weather: 'blank',
+    source: 'empty',
+    evidence: sampleEvidence,
+    evidenceCount: 55,
+  });
+  const api = {
+    request: async (path: string, init?: RequestInit) => {
+      if (init?.method === 'PUT' && path.includes('/api/climate-map/day/')) {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        writes.push({ path, body });
+        return { ...day, ownerNote: String(body.ownerNote ?? '') };
+      }
+      if (path.startsWith('/api/climate-map/month')) {
+        return {
+          year: 2026,
+          month: 12,
+          timeZone: 'Asia/Shanghai',
+          today: '2026-12-11',
+          modelConfigured: false,
+          days: [day],
+          summary: { recordedDays: 0, blankDays: 1, sunnyDays: 0, stormDays: 0, avgEnergy: null, avgPressure: null, counts: { flow: 0, bright: 0, calm: 0, steady: 0, tense: 0, drained: 0, blank: 1 } },
+        };
+      }
+      if (path.startsWith('/api/climate-map/day/')) return day;
+      return {};
+    },
+  } as unknown as Api;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => { await act(async () => root.unmount()); container.remove(); });
+
+  await act(async () => {
+    root.render(React.createElement(ClimateMapPage, { api, onOpen: () => {}, onPage: () => {} }));
+    await tick();
+    await tick();
+  });
+
+  // Model unconfigured guidance link
+  assert.ok(container.querySelector('a[href="#/system/models"]'), 'shows link to model settings when unconfigured');
+
+  // Evidence toggle shows displayed / total and library deep-link when expanded
+  const evToggle = container.querySelector<HTMLButtonElement>('.cm-ev-btn')!;
+  assert.match(evToggle.textContent ?? '', /显示 2 \/ 共 55/);
+  await act(async () => { evToggle.click(); await tick(); });
+  const libLink = container.querySelector<HTMLAnchorElement>('a[href="#/library?after=2026-12-11&before=2026-12-11"]');
+  assert.ok(libLink, 'shows link to Library filtered for the selected day');
+
+  // Saving ownerNote on blank day does NOT inject weather: "steady"
+  const noteInput = container.querySelector<HTMLInputElement>('.cm-drawer .cm-field-row input.cm-input')!;
+  const saveBtn = container.querySelector<HTMLButtonElement>('.cm-drawer .cm-field-row button.cm-btn')!;
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(noteInput, 'Quiet day note');
+    noteInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await tick();
+  });
+  await act(async () => { saveBtn.click(); await tick(); });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]!.body.ownerNote, 'Quiet day note');
+  assert.equal(writes[0]!.body.weather, undefined, 'must not coerce blank weather to steady');
+});

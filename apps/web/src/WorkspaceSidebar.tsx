@@ -1,10 +1,11 @@
 import {
-  Brain, ChevronDown, LayoutGrid, Lightbulb, MessageCircle, Newspaper, Plug, Puzzle, SlidersHorizontal, SquareCheck,
+  BookOpen, Brain, Calendar, ChartPie, ChevronDown, Clock, CloudSun, Footprints, Globe, Heart, LayoutGrid, Lightbulb, MessageCircle,
+  Newspaper, Plug, Puzzle, Receipt, SlidersHorizontal, Sparkles, SquareCheck,
   type LucideIcon,
 } from 'lucide-react';
 import {useContext,useEffect,useRef} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import {featureRequirementsAvailable,moteBrand,navigationFor,type FeatureInventory,type PinnedNavPage} from '@mote/shared/web-shell';
+import {featureRequirementsAvailable,moteBrand,navigationFor,pluginNavIcon,type FeatureInventory,type PinnedNavPage,type PluginNavIcon} from '@mote/shared/web-shell';
 import type {Api} from './api';
 import {FEATURE_INVENTORY_POLL_MS} from './resource-cache';
 import {useResource} from './useResource';
@@ -25,6 +26,20 @@ const icons:Record<string,LucideIcon>={
   puzzle:Puzzle,
   plug:Plug,
   'sliders-horizontal':SlidersHorizontal,
+};
+/** Plugin pages may only pick from this closed set (see `pluginNavIcons`). */
+const pluginIcons:Record<PluginNavIcon,LucideIcon>={
+  puzzle:Puzzle,
+  'cloud-sun':CloudSun,
+  receipt:Receipt,
+  clock:Clock,
+  footprints:Footprints,
+  'book-open':BookOpen,
+  'chart-pie':ChartPie,
+  calendar:Calendar,
+  globe:Globe,
+  heart:Heart,
+  sparkles:Sparkles,
 };
 
 type PinnedSidebarItem=PinnedNavPage&{page:Page};
@@ -61,18 +76,20 @@ function usePinnedNavigation(api?:Api|null):PinnedNavPage[]{
   return daily.filter((item):item is PinnedNavPage=>'pageId' in item);
 }
 
-function navItemIdentity(item:WorkspaceNavItem|PinnedSidebarItem){
+/** `label` is the accessible full name; `short` is what the narrow rail shows.
+ * Pinned plugin pages use their declared short name when present. */
+export function navItemIdentity(item:WorkspaceNavItem|PinnedSidebarItem){
   return 'pageId' in item
-    ? {id:item.pageId,label:item.label,icon:'puzzle',page:item.page,badge:undefined}
-    : {id:item.id,label:item.label,icon:item.icon,page:item.page,badge:item.badge};
+    ? {id:item.pageId,label:item.label,short:item.navLabel||item.label,Icon:pluginIcons[pluginNavIcon(item.icon)],page:item.page,badge:undefined}
+    : {id:item.id,label:item.label,short:item.label,Icon:icons[item.icon]??Puzzle,page:item.page,badge:item.badge};
 }
 
-function NavLinks({items,page,onPage}:{items:Array<WorkspaceNavItem|PinnedSidebarItem>} & Omit<NavigationProps,'groups'>){
+export function NavLinks({items,page,onPage}:{items:Array<WorkspaceNavItem|PinnedSidebarItem>} & Omit<NavigationProps,'groups'>){
   const badges=useContext(NavStateContext)?.badges;
   const active=primaryDestination(page);
   return items.map(item=>{
-    const identity=navItemIdentity(item),Icon=icons[identity.icon];
-    const label=moteText(identity.label);
+    const identity=navItemIdentity(item),Icon=identity.Icon;
+    const label=moteText(identity.label),short=moteText(identity.short);
     const ideas=badges?.ideas??0;
     const count=identity.badge==='ideas'&&ideas>0?ideas:undefined;
     const needsAuthorization=identity.badge==='connections'&&badges?.connections===true;
@@ -84,7 +101,7 @@ function NavLinks({items,page,onPage}:{items:Array<WorkspaceNavItem|PinnedSideba
         {count!==undefined&&<span className="workspace-nav-badge" data-nav-badge="ideas" aria-hidden="true">{count}</span>}
         {needsAuthorization&&<span className="workspace-nav-badge" data-nav-badge="connections" aria-hidden="true"/>}
       </span>
-      <span className="workspace-nav-label">{label}</span>
+      <span className="workspace-nav-label"><span className="workspace-nav-label-full">{label}</span><span className="workspace-nav-label-short" aria-hidden="true">{short}</span></span>
     </button>;
   });
 }
@@ -138,6 +155,7 @@ export function WorkspaceMenu({groups,page,pageLabel,onPage,api}:Omit<Navigation
 }
 
 const sidebarStyles=`
+.workspace-nav-label-short { display: none; }
 .workspace-nav-icon {
   position: relative;
   display: inline-flex;
@@ -232,12 +250,22 @@ const sidebarStyles=`
   }
   .workspace-sidebar .workspace-nav-label {
     max-width: 100%;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
   }
-  .workspace-sidebar .workspace-nav-label:is(:lang(zh),:lang(ja)) {
+  /* The rail shows the short name; names that still do not fit wrap to two
+   * lines (e.g. 2×2 CJK) instead of being cut off. The full name stays in
+   * title/aria-label. */
+  .workspace-sidebar .workspace-nav-label-full { display: none; }
+  .workspace-sidebar .workspace-nav-label-short {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .workspace-sidebar .workspace-nav-label:is(:lang(zh),:lang(ja)) .workspace-nav-label-short {
     max-width: min(100%, 3.5em);
+    margin-inline: auto;
   }
   .app-shell[data-navigation=top] .workspace-sidebar [data-nav-group] {
     flex-direction: row;

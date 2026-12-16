@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, EyeOff, Plus, Receipt, Sparkles, Trash2 } from 'lucide-react';
+import { Check, EyeOff, Pencil, Plus, Receipt, RotateCcw, Sparkles, Trash2, X } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
 import {
   SPENDING_CATEGORIES,
@@ -48,6 +48,8 @@ function categoryLabel(category: SpendingCategory): string {
   }
 }
 
+const CURRENCIES = ['CNY', 'USD', 'EUR', 'JPY', 'HKD', 'GBP'] as const;
+
 export function SpendingLedgerPage({
   api,
   onOpen,
@@ -65,10 +67,19 @@ export function SpendingLedgerPage({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  const [entryDate, setEntryDate] = useState(today);
   const [merchant, setMerchant] = useState('');
   const [amount, setAmount] = useState('');
+  const [currency, setCurrency] = useState('CNY');
   const [category, setCategory] = useState<SpendingCategory>('dining');
   const [itemSummary, setItemSummary] = useState('');
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editMerchant, setEditMerchant] = useState('');
+  const [editAmount, setEditAmount] = useState('');
+  const [editCurrency, setEditCurrency] = useState('CNY');
+  const [editCategory, setEditCategory] = useState<SpendingCategory>('other');
+  const [editSummary, setEditSummary] = useState('');
 
   const loadControllerRef = useRef<AbortController | null>(null);
   const analyzeControllerRef = useRef<AbortController | null>(null);
@@ -103,7 +114,7 @@ export function SpendingLedgerPage({
 
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
-  const runAnalyze = async () => {
+  const runAnalyze = async (force = false) => {
     analyzeControllerRef.current?.abort();
     const controller = new AbortController();
     analyzeControllerRef.current = controller;
@@ -113,11 +124,18 @@ export function SpendingLedgerPage({
     try {
       const res = await api.request<SpendingAnalyzeResponse>('/api/plugins/spending-ledger/analyze', {
         method: 'POST',
-        body: JSON.stringify({ from, to, timeZone: tz, force: true }),
+        body: JSON.stringify({ from, to, timeZone: tz, force }),
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
-      setNotice(moteText('已完成账单识别'));
+      const baseNotice = res.analyzedDates.length > 0
+        ? moteText('已完成账单识别（分析 {0} 天，新增 {1} 笔）', String(res.analyzedDates.length), String(res.entriesAdded))
+        : moteText('当前范围无需更新');
+      setNotice(
+        res.truncatedDays && res.cappedFrom
+          ? `${baseNotice} · ${moteText('单次最多分析最近 31 天（自 {0} 起，略过更早的 {1} 天）。', res.cappedFrom, String(res.truncatedDays))}`
+          : baseNotice,
+      );
       if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
       await load(controller.signal);
     } catch (err) {
@@ -138,11 +156,50 @@ export function SpendingLedgerPage({
     try {
       await api.request('/api/plugins/spending-ledger/entries', {
         method: 'POST',
-        body: JSON.stringify({ date: to, merchant: merchant.trim(), amount: num, currency: 'CNY', category, itemSummary: itemSummary.trim() }),
+        body: JSON.stringify({
+          date: entryDate || today,
+          merchant: merchant.trim(),
+          amount: num,
+          currency,
+          category,
+          itemSummary: itemSummary.trim(),
+        }),
       });
       setMerchant('');
       setAmount('');
       setItemSummary('');
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const startEdit = (entry: SpendingLedgerEntry) => {
+    setEditingId(entry.id);
+    setEditMerchant(entry.merchant);
+    setEditAmount(String(entry.amount));
+    setEditCurrency(entry.currency || 'CNY');
+    setEditCategory(entry.category);
+    setEditSummary(entry.itemSummary);
+  };
+
+  const saveEdit = async (e: React.FormEvent, id: string) => {
+    e.preventDefault();
+    const num = Number(editAmount);
+    if (!editMerchant.trim() || !Number.isFinite(num) || num <= 0) return;
+    setError('');
+    try {
+      await api.request(`/api/plugins/spending-ledger/entries/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          merchant: editMerchant.trim(),
+          amount: num,
+          currency: editCurrency,
+          category: editCategory,
+          itemSummary: editSummary.trim(),
+        }),
+      });
+      setEditingId(null);
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -198,9 +255,15 @@ export function SpendingLedgerPage({
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
           <span>—</span>
           <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
-          <button type="button" className="button primary" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze()}>
+          <button type="button" className="button primary" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze(false)}>
             <Sparkles size={15} />{analyzing ? moteText('识别中…') : moteText('AI 识别账单')}
           </button>
+          <button type="button" className="button subtle" disabled={analyzing || !data?.modelConfigured} onClick={() => void runAnalyze(true)}>
+            <RotateCcw size={14} />{moteText('重新分析')}
+          </button>
+          {data && !data.modelConfigured && (
+            <a className="text-button" href="#/system/models">{moteText('前往模型与服务配置')}</a>
+          )}
         </div>
       </header>
 
@@ -208,8 +271,12 @@ export function SpendingLedgerPage({
       {notice && <div className="notice" role="status">{notice}</div>}
 
       <form className="sp-card sp-form" onSubmit={e => void addManualEntry(e)}>
+        <input type="date" value={entryDate} onChange={e => setEntryDate(e.target.value)} aria-label={moteText('消费日期')} />
         <input type="text" placeholder={moteText('商户名称')} value={merchant} onChange={e => setMerchant(e.target.value)} required />
         <input type="number" step="0.01" min="0.01" placeholder={moteText('金额')} value={amount} onChange={e => setAmount(e.target.value)} required style={{ width: 110 }} />
+        <select value={currency} onChange={e => setCurrency(e.target.value)} aria-label={moteText('币种')}>
+          {CURRENCIES.map(code => <option key={code} value={code}>{code}</option>)}
+        </select>
         <select value={category} onChange={e => setCategory(e.target.value as SpendingCategory)} aria-label={moteText('分类')}>
           {SPENDING_CATEGORIES.map(c => <option key={c} value={c}>{categoryLabel(c)}</option>)}
         </select>
@@ -246,36 +313,57 @@ export function SpendingLedgerPage({
               <div className="sp-card muted">{moteText('该时间段暂无消费记录。')}</div>
             ) : data.entries.map(entry => (
               <article key={entry.id} className={`sp-row${entry.status === 'ignored' ? ' ignored' : ''}`}>
-                <div>
-                  <strong>{entry.merchant}</strong> {entry.itemSummary && <span>· {entry.itemSummary}</span>}
-                  <div className="sp-meta">
-                    <span>{entry.date}</span>
-                    <span>{categoryLabel(entry.category)}</span>
-                    {entry.channel && <span>{entry.channel}</span>}
-                    <span>{entry.status === 'confirmed' ? moteText('已确认') : entry.status === 'ignored' ? moteText('已忽略') : moteText('待核对')}</span>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <strong>{entry.currency} {entry.amount.toFixed(2)}</strong>
-                  {entry.evidenceId && (
-                    <button type="button" className="text-button" onClick={() => onOpen(`capture:${entry.evidenceId}`)}>
-                      {moteText('查看证据')}
-                    </button>
-                  )}
-                  {entry.status !== 'confirmed' && (
-                    <button type="button" className="text-button" aria-label={moteText('确认')} onClick={() => void updateStatus(entry, 'confirmed')}>
-                      <Check size={14} />
-                    </button>
-                  )}
-                  {entry.status !== 'ignored' && (
-                    <button type="button" className="text-button" aria-label={moteText('忽略')} onClick={() => void updateStatus(entry, 'ignored')}>
-                      <EyeOff size={14} />
-                    </button>
-                  )}
-                  <button type="button" className="text-button" aria-label={moteText('移除')} onClick={() => void removeEntry(entry.id)}>
-                    <Trash2 size={14} />
-                  </button>
-                </div>
+                {editingId === entry.id ? (
+                  <form className="sp-form" style={{ flex: 1 }} onSubmit={e => void saveEdit(e, entry.id)}>
+                    <input type="text" value={editMerchant} onChange={e => setEditMerchant(e.target.value)} aria-label={moteText('商户名称')} required />
+                    <input type="number" step="0.01" min="0.01" value={editAmount} onChange={e => setEditAmount(e.target.value)} aria-label={moteText('金额')} required style={{ width: 100 }} />
+                    <select value={editCurrency} onChange={e => setEditCurrency(e.target.value)} aria-label={moteText('币种')}>
+                      {Array.from(new Set([...CURRENCIES, editCurrency])).map(code => <option key={code} value={code}>{code}</option>)}
+                    </select>
+                    <select value={editCategory} onChange={e => setEditCategory(e.target.value as SpendingCategory)} aria-label={moteText('分类')}>
+                      {SPENDING_CATEGORIES.map(c => <option key={c} value={c}>{categoryLabel(c)}</option>)}
+                    </select>
+                    <input type="text" value={editSummary} onChange={e => setEditSummary(e.target.value)} aria-label={moteText('商品或备注（可选）')} style={{ flex: 1, minWidth: 140 }} />
+                    <button type="submit" className="button primary">{moteText('保存')}</button>
+                    <button type="button" className="text-button" aria-label={moteText('取消')} onClick={() => setEditingId(null)}><X size={14} /></button>
+                  </form>
+                ) : (
+                  <>
+                    <div>
+                      <strong>{entry.merchant}</strong> {entry.itemSummary && <span>· {entry.itemSummary}</span>}
+                      <div className="sp-meta">
+                        <span>{entry.date}</span>
+                        <span>{categoryLabel(entry.category)}</span>
+                        {entry.channel && <span>{entry.channel}</span>}
+                        <span>{entry.status === 'confirmed' ? moteText('已确认') : entry.status === 'ignored' ? moteText('已忽略') : moteText('待核对')}</span>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <strong>{entry.currency} {entry.amount.toFixed(2)}</strong>
+                      {entry.evidenceId && (
+                        <button type="button" className="text-button" onClick={() => onOpen(`capture:${entry.evidenceId}`)}>
+                          {moteText('查看证据')}
+                        </button>
+                      )}
+                      <button type="button" className="text-button" aria-label={moteText('编辑')} onClick={() => startEdit(entry)}>
+                        <Pencil size={14} />
+                      </button>
+                      {entry.status !== 'confirmed' && (
+                        <button type="button" className="text-button" aria-label={moteText('确认')} onClick={() => void updateStatus(entry, 'confirmed')}>
+                          <Check size={14} />
+                        </button>
+                      )}
+                      {entry.status !== 'ignored' && (
+                        <button type="button" className="text-button" aria-label={moteText('忽略')} onClick={() => void updateStatus(entry, 'ignored')}>
+                          <EyeOff size={14} />
+                        </button>
+                      )}
+                      <button type="button" className="text-button" aria-label={moteText('移除')} onClick={() => void removeEntry(entry.id)}>
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </>
+                )}
               </article>
             ))}
           </section>

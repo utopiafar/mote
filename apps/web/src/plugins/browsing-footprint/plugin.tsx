@@ -17,6 +17,8 @@ const pages: PageEntry[] = [
     id: BROWSING_FOOTPRINT_PAGE_ID,
     route: BROWSING_FOOTPRINT_ROUTE,
     label: moteText('浏览足迹'),
+    navLabel: moteText('足迹'),
+    icon: 'footprints',
     standalone: true,
     featureId: BROWSING_FOOTPRINT_PLUGIN_ID,
     requires: ['http:GET:/api/plugins/browsing-footprint/summary'],

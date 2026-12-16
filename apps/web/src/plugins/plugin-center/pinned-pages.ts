@@ -4,7 +4,7 @@ import {createApi,type Api} from '../../api';
 import type {PageEntry} from '../../features/types';
 import {readStoredSession} from '../../session';
 
-export type PinnablePage=Pick<PageEntry,'id'|'route'|'label'|'featureId'|'navItem'>;
+export type PinnablePage=Pick<PageEntry,'id'|'route'|'label'|'navLabel'|'icon'|'featureId'|'navItem'>;
 
 /** The owner configuration domain that stores sidebar pins. The web shell
  * reads it directly; plugin packages never receive the full document. */
@@ -30,7 +30,7 @@ export function pinnedNavPages(ids:readonly string[],pages:readonly PinnablePage
   const page=pages.find(entry=>entry.id===id);
   if(!page||page.navItem||!enabledPackages.has(page.featureId))continue;
   seen.add(id);
-  result.push({pageId:id,label:page.label??id,packageId:page.featureId});
+  result.push({pageId:id,label:page.label??id,packageId:page.featureId,...(page.navLabel?{navLabel:page.navLabel}:{}),...(page.icon?{icon:page.icon}:{})});
  }
  return result;
 }

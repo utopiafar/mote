@@ -431,4 +431,15 @@ test('downstream insight plugins consume unified Android+macOS FactStream end-to
   })).json() as TimeAllocationSummaryResponse;
   assert.equal(taOverride.categories.learning, 1_800_000);
   assert.equal(taOverride.categories.entertainment, 0);
+
+  // --- D. Trailing 31-day cap keeps the newest dates (never silently drops `to`) ---
+  const capRes = await node.app.inject({
+    method: 'POST', url: '/api/plugins/browsing-footprint/analyze', headers: ownerHeaders,
+    payload: { from: '2026-09-20', to: '2026-11-05', timeZone: 'Asia/Shanghai', force: false },
+  });
+  assert.equal(capRes.statusCode, 200, capRes.body);
+  const capJson = capRes.json() as { analyzedDates: string[]; skippedDates: string[]; cappedFrom?: string; truncatedDays?: number };
+  assert.equal(capJson.cappedFrom, '2026-10-06');
+  assert.equal(capJson.truncatedDays, 16);
+  assert.ok(capJson.skippedDates.includes('2026-11-05'), 'newest day in the 47-day range is included, not dropped');
 });

@@ -1,5 +1,6 @@
 package dev.mote.collector
 
+import dev.mote.collector.ui.MoteGlyph
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -16,7 +17,27 @@ internal data class CentralPluginPage(
     val group: String,
     val pinnable: Boolean,
     val enabled: Boolean,
-)
+    val navLabel: String? = null,
+    val icon: String? = null,
+) {
+    /** Compact label for narrow navigation surfaces; full `label` remains the heading and a11y name. */
+    fun compactLabel(): String = navLabel?.takeIf(String::isNotBlank) ?: label
+
+    /** Closed-set icon mapping matching shared `pluginNavIcons`; unknown names fall back safely. */
+    fun glyph(): MoteGlyph = when (icon) {
+        "cloud-sun" -> MoteGlyph.PULSE
+        "receipt" -> MoteGlyph.FILE
+        "clock" -> MoteGlyph.CLOCK
+        "footprints" -> MoteGlyph.HISTORY
+        "book-open" -> MoteGlyph.LIBRARY
+        "chart-pie" -> MoteGlyph.PULSE
+        "calendar" -> MoteGlyph.CALENDAR
+        "globe" -> MoteGlyph.GLOBE
+        "heart" -> MoteGlyph.PULSE
+        "sparkles" -> MoteGlyph.BOLT
+        else -> MoteGlyph.PLUG
+    }
+}
 
 internal data class CentralPluginPagesSnapshot(
     val revision: Long,
@@ -69,6 +90,8 @@ internal data class CentralPluginPagesSnapshot(
                 val packageId = item.optString("packageId").trim()
                 val buildId = item.optString("buildId").trim()
                 val label = item.optString("label").trim()
+                val navLabel = item.optString("navLabel", "").trim().ifEmpty { null }
+                val icon = item.optString("icon", "").trim().ifEmpty { null }
                 val route = item.optString("route").trim()
                 val group = item.optString("group", "custom").trim().ifEmpty { "custom" }
                 if (pageId.isEmpty() || packageId.isEmpty() || label.isEmpty() || !isSafeHashRoute(route) || !seen.add(pageId)) continue
@@ -81,6 +104,8 @@ internal data class CentralPluginPagesSnapshot(
                     group = group,
                     pinnable = item.optBoolean("pinnable", true),
                     enabled = item.optBoolean("enabled", false),
+                    navLabel = navLabel,
+                    icon = icon,
                 )
             }
             return CentralPluginPagesSnapshot(revision, pinned, parsedPages)

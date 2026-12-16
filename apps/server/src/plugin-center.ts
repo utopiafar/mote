@@ -1,4 +1,4 @@
-import {actionPluginCapabilitySchema,type ActionPluginProvider,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt,type PluginSourceContribution} from '@mote/shared';
+import {actionPluginCapabilitySchema,pluginNavIcon,type PluginNavIcon,type ActionPluginProvider,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt,type PluginSourceContribution} from '@mote/shared';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -777,7 +777,7 @@ export class PluginCenter {
   }
   buildViews(){return this.control.builds().map(value=>this.unifiedBuildView(value,value.id));}
   uiPages(){
-    const pages:Array<{pageId:string;packageId:string;buildId:string;label:string;route:string;group:'insight'|'connector'|'system'|'custom';pinnable:boolean;enabled:boolean}>=[];
+    const pages:Array<{pageId:string;packageId:string;buildId:string;label:string;navLabel?:string;icon?:PluginNavIcon;route:string;group:'insight'|'connector'|'system'|'custom';pinnable:boolean;enabled:boolean}>=[];
     for(const plugin of this.bundledPlugins.values()){
       if(!plugin.pages?.length)continue;
       const enabled=plugin.isActive();
@@ -787,6 +787,8 @@ export class PluginCenter {
           packageId:plugin.packageId,
           buildId:plugin.id,
           label:typeof page.label==='function'?page.label():page.label,
+          ...(page.navLabel?{navLabel:typeof page.navLabel==='function'?page.navLabel():page.navLabel}:{}),
+          ...(page.icon?{icon:pluginNavIcon(page.icon)}:{}),
           route:page.route,
           group:page.group,
           pinnable:page.pinnable??true,
@@ -1074,6 +1076,10 @@ export interface BundledPluginPage {
   readonly pageId:string;
   readonly route:string;
   readonly label:string|(()=>string);
+  /** Short name for narrow navigation rails (≤3 CJK or ≤10 Latin characters). */
+  readonly navLabel?:string|(()=>string);
+  /** One of `pluginNavIcons`; unknown values render the generic plugin icon. */
+  readonly icon?:PluginNavIcon;
   readonly group:'insight'|'connector'|'system'|'custom';
   readonly pinnable?:boolean;
 }

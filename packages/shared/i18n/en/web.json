@@ -3182,7 +3182,6 @@
   "帖子": "Posts",
   "视频": "Videos",
   "对话主题": "Chat topics",
-  "已完成浏览足迹整理": "Browsing footprint organized.",
   "汇总手机与电脑浏览过的帖子、商品、文章与网页足迹": "Aggregate posts, products, articles, and pages browsed across phone and desktop",
   "分析中…": "Analyzing…",
   "整理足迹": "Organize footprint",
@@ -3203,7 +3202,6 @@
   "账单缴费": "Bills & utilities",
   "差旅": "Travel",
   "健康医疗": "Health",
-  "已完成账单识别": "Spending scan complete.",
   "基于订单页面、支付通知与笔记自动汇总消费流水，支持核对与手动记账": "Summarize expenses from order pages, payment notifications, and notes with owner review and manual entry",
   "识别中…": "Scanning…",
   "AI 识别账单": "AI Scan Spending",
@@ -3223,7 +3221,6 @@
   "购物消费": "Shopping",
   "影音娱乐": "Media & leisure",
   "生活工具": "Life & utilities",
-  "已完成时间分配洞察": "Time allocation insights updated.",
   "基于手机与电脑实测使用时长与上下文，呈现每日工作、沟通与娱乐分布": "Break down daily work, communication, and leisure from measured phone and desktop durations and context",
   "AI 洞察分析": "AI Insights",
   "实测总时长": "Measured screen time",
@@ -3291,5 +3288,12 @@
   "目前没有正在运行的任务": "No running tasks",
   "目前没有排队中的任务": "No queued tasks",
   "这里会显示已完成的任务": "Completed tasks appear here",
-  "正在重新排队…": "Requeuing…"
+  "正在重新排队…": "Requeuing…",
+  "已完成浏览足迹整理（分析 {0} 天，保存 {1} 条）": "Browsing footprint updated ({0} days analyzed, {1} items saved)",
+  "单次最多分析最近 31 天（自 {0} 起，略过更早的 {1} 天）。": "At most the latest 31 days are analyzed per run (from {0}; {1} earlier days skipped).",
+  "原始依据（显示 {0} / 共 {1}）": "Original evidence (showing {0} of {1})",
+  "在资料库查看全部": "View all in Library",
+  "已完成账单识别（分析 {0} 天，新增 {1} 笔）": "Spending scan complete ({0} days analyzed, {1} entries added)",
+  "消费日期": "Expense date",
+  "已完成时间分配洞察（分析 {0} 天）": "Time allocation insights updated ({0} days analyzed)"
 }

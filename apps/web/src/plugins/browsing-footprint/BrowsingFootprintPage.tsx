@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, Globe, Sparkles, Trash2 } from 'lucide-react';
+import { ExternalLink, Globe, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
 import {
   BROWSING_ITEM_KINDS,
@@ -95,7 +95,7 @@ export function BrowsingFootprintPage({
 
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
-  const runAnalyze = async () => {
+  const runAnalyze = async (force = false) => {
     analyzeControllerRef.current?.abort();
     const controller = new AbortController();
     analyzeControllerRef.current = controller;
@@ -105,11 +105,18 @@ export function BrowsingFootprintPage({
     try {
       const res = await api.request<BrowsingAnalyzeResponse>('/api/plugins/browsing-footprint/analyze', {
         method: 'POST',
-        body: JSON.stringify({ from, to, timeZone: tz, force: true }),
+        body: JSON.stringify({ from, to, timeZone: tz, force }),
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
-      setNotice(moteText('已完成浏览足迹整理'));
+      const baseNotice = res.analyzedDates.length > 0
+        ? moteText('已完成浏览足迹整理（分析 {0} 天，保存 {1} 条）', String(res.analyzedDates.length), String(res.itemsSaved))
+        : moteText('当前范围无需更新');
+      setNotice(
+        res.truncatedDays && res.cappedFrom
+          ? `${baseNotice} · ${moteText('单次最多分析最近 31 天（自 {0} 起，略过更早的 {1} 天）。', res.cappedFrom, String(res.truncatedDays))}`
+          : baseNotice,
+      );
       if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
       await load(controller.signal);
     } catch (err) {
@@ -167,9 +174,15 @@ export function BrowsingFootprintPage({
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} aria-label={moteText('开始日期')} />
           <span>—</span>
           <input type="date" value={to} onChange={e => setTo(e.target.value)} aria-label={moteText('结束日期')} />
-          <button type="button" className="button primary" disabled={analyzing} onClick={() => void runAnalyze()}>
+          <button type="button" className="button primary" disabled={analyzing} onClick={() => void runAnalyze(false)}>
             <Sparkles size={15} />{analyzing ? moteText('分析中…') : moteText('整理足迹')}
           </button>
+          <button type="button" className="button subtle" disabled={analyzing} onClick={() => void runAnalyze(true)}>
+            <RotateCcw size={14} />{moteText('重新分析')}
+          </button>
+          {data && !data.modelConfigured && (
+            <a className="text-button" href="#/system/models">{moteText('前往模型与服务配置')}</a>
+          )}
         </div>
       </header>
 

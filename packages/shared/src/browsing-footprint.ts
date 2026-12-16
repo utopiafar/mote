@@ -71,4 +71,6 @@ export interface BrowsingAnalyzeResponse {
   skippedDates: string[];
   failed: Array<{ date: string; reason: string }>;
   itemsSaved: number;
+  cappedFrom?: string;
+  truncatedDays?: number;
 }

@@ -102,7 +102,7 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     name: () => moteText('气候地图'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: CLIMATE_MAP_PAGE_ID, route: `#/${CLIMATE_MAP_ROUTE}`, label: () => moteText('气候地图'), group: 'insight', pinnable: true }],
+    pages: [{ pageId: CLIMATE_MAP_PAGE_ID, route: `#/${CLIMATE_MAP_ROUTE}`, label: () => moteText('气候地图'), navLabel: () => moteText('心情'), icon: 'cloud-sun', group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();

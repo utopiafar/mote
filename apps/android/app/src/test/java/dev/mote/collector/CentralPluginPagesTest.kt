@@ -1,5 +1,6 @@
 package dev.mote.collector
 
+import dev.mote.collector.ui.MoteGlyph
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -22,6 +23,8 @@ class CentralPluginPagesTest {
                         .put("packageId", "mote.climate-map")
                         .put("buildId", "mote.climate-map.build")
                         .put("label", "气候地图")
+                        .put("navLabel", "心情")
+                        .put("icon", "cloud-sun")
                         .put("route", "#/climate-map")
                         .put("group", "insight")
                         .put("pinnable", true)
@@ -70,6 +73,12 @@ class CentralPluginPagesTest {
         assertEquals(listOf("spending-ledger"), snapshot.quickAccessPages().map { it.pageId })
         assertTrue(snapshot.isPinned("spending-ledger"))
         assertFalse(snapshot.isPinned("climate-map"))
+        val climate = snapshot.enabledPages().first { it.pageId == "climate-map" }
+        val spending = snapshot.enabledPages().first { it.pageId == "spending-ledger" }
+        assertEquals("心情", climate.compactLabel())
+        assertEquals(MoteGlyph.PULSE, climate.glyph())
+        assertEquals("消费账本", spending.compactLabel())
+        assertEquals(MoteGlyph.PLUG, spending.glyph())
     }
 
     @Test fun fallsBackToEnabledInsightPagesWhenNoneArePinned() {

@@ -12,6 +12,8 @@ const pages: PageEntry[] = [
     id: CLIMATE_MAP_PAGE_ID,
     route: CLIMATE_MAP_ROUTE,
     label: moteText('气候地图'),
+    navLabel: moteText('心情'),
+    icon: 'cloud-sun',
     standalone: true,
     featureId: CLIMATE_MAP_PLUGIN_ID,
     requires: ['http:GET:/api/climate-map/month'],

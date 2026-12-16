@@ -47,6 +47,7 @@ export interface StoredClimateDay {
 export interface DayContextSnapshot {
   date: string;
   evidence: ClimateEvidenceItem[];
+  totalEvidenceCount: number;
   promptLines: string[];
 }
 
@@ -493,9 +494,11 @@ export class ClimateMapStore {
     }
 
     items.sort((a, b) => a.sortTs - b.sortTs);
+    const totalEvidenceCount = this.countEvidenceByDate(date, date, timeZone, sources).get(date) ?? items.length;
     return {
       date,
       evidence: items.slice(0, 40).map(entry => entry.item),
+      totalEvidenceCount: Math.max(totalEvidenceCount, items.length),
       promptLines: items.slice(0, 50).map(entry => entry.promptLine),
     };
   }
@@ -525,11 +528,11 @@ export class ClimateMapStore {
     const tz = normalizeTimeZone(timeZone ?? settings.timeZone);
     const stored = this.getStoredDay(date);
     const ctx = this.gatherDayContext(date, tz, settings.sources);
-    if (!stored) return this.emptyRecord(date, ctx.evidence.length, ctx.evidence);
+    if (!stored) return this.emptyRecord(date, ctx.totalEvidenceCount, ctx.evidence);
     return {
       ...stored,
       evidence: ctx.evidence,
-      evidenceCount: ctx.evidence.length,
+      evidenceCount: ctx.totalEvidenceCount,
     };
   }
 
@@ -706,7 +709,7 @@ export class ClimateMapStore {
         updatedAt: now,
       };
       this.saveStored(blankRecord);
-      return { ...blankRecord, evidence: ctx.evidence, evidenceCount: ctx.evidence.length };
+      return { ...blankRecord, evidence: ctx.evidence, evidenceCount: ctx.totalEvidenceCount };
     }
 
     const defaults = WEATHER_DEFAULTS[weather];
@@ -743,7 +746,7 @@ export class ClimateMapStore {
       updatedAt: now,
     };
     this.saveStored(saved);
-    return { ...saved, evidence: ctx.evidence, evidenceCount: ctx.evidence.length };
+    return { ...saved, evidence: ctx.evidence, evidenceCount: ctx.totalEvidenceCount };
   }
 
   confirmDay(date: string, timeZone?: string): ClimateDayRecord {

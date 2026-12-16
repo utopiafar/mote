@@ -16,7 +16,7 @@ import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
 import type { BundledPluginRegistration } from '../../plugin-center.js';
-import { expandDateRange, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
+import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
 import { createQueryAgentTimeAllocationRunner, type TimeAllocationModelRunner } from './analyzer.js';
 import { TimeAllocationStore } from './store.js';
 
@@ -71,7 +71,7 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
     name: () => moteText('时间分配'),
     version: '1.0.0',
     defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: TIME_ALLOCATION_PAGE_ID, route: `#/${TIME_ALLOCATION_ROUTE}`, label: () => moteText('时间分配'), group: 'insight', pinnable: true }],
+    pages: [{ pageId: TIME_ALLOCATION_PAGE_ID, route: `#/${TIME_ALLOCATION_ROUTE}`, label: () => moteText('时间分配'), navLabel: () => moteText('时间'), icon: 'clock', group: 'insight', pinnable: true }],
     isActive: () => active,
     enable() {
       dataStore.ensureSchema();
@@ -163,18 +163,24 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
         const tz = normalizeTimeZone(body.timeZone);
         const today = localDateKey(new Date(), tz);
         let dates: string[];
+        let cappedFrom: string | undefined;
+        let truncatedDays = 0;
         if (body.date) {
           if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
           dates = [body.date];
         } else if (body.from || body.to) {
           const to = body.to ?? today;
           const from = body.from ?? to;
-          dates = expandDateRange(from, to, 31);
+          const expanded = expandDateRangeRecent(from, to, 31);
+          dates = expanded.dates;
+          cappedFrom = expanded.cappedFrom;
+          truncatedDays = expanded.truncatedDays;
           if (!dates.length) throw new StoreError('Invalid date range', 400);
         } else {
           dates = [today];
         }
-        return analyzeDates(dates, tz, Boolean(body.force));
+        const res = await analyzeDates(dates, tz, Boolean(body.force));
+        return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
       });
 
       app.put('/api/plugins/time-allocation/overrides', async request => {

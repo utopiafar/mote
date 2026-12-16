@@ -68,6 +68,8 @@ export interface TimeAllocationAnalyzeResponse {
   analyzedDates: string[];
   skippedDates: string[];
   failed: Array<{ date: string; reason: string }>;
+  cappedFrom?: string;
+  truncatedDays?: number;
 }
 
 export function emptyTimeCategories(): Record<TimeAllocationCategory, number> {

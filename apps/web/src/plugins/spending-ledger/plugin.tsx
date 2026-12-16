@@ -17,6 +17,8 @@ const pages: PageEntry[] = [
     id: SPENDING_LEDGER_PAGE_ID,
     route: SPENDING_LEDGER_ROUTE,
     label: moteText('消费账本'),
+    navLabel: moteText('账本'),
+    icon: 'receipt',
     standalone: true,
     featureId: SPENDING_LEDGER_PLUGIN_ID,
     requires: ['http:GET:/api/plugins/spending-ledger/summary'],
