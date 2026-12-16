@@ -11,7 +11,7 @@ import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js
 type ChangeRow={seq:number;kind:'original'|'material'|'feedback';identity:string;source_id:string|null;object_id:string|null;previous_revision:string|null;at:number};
 type WorkRow={key:string;root:string;source_id:string;capture_id:string|null;material_id:string|null;previous_revision:string|null;task_id:string;first_at:number;last_at:number;started_batch:string|null;needs_review:number};
 type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
-type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null};
+type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null};
 const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'')";
 const ingestedTimeSql="COALESCE(c.captured_at,h.created_at,'')";
 const readyFrom=`FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id
@@ -397,7 +397,7 @@ export class AssistantChangeFeed {
   limit:number,
   accept:(input:AssistantChangeInput)=>boolean,
   assertActive:()=>void=()=>{},
-  acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;captureId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string})=>boolean,
+  acceptRow?:(row:{taskId:string;sourceId:string;sourceKind:string|null;materialId:string|null;captureId:string|null;blocked:boolean;lastAt:number;firstAt:number;contentAt:string;ingestedAt:string;titleHint?:string;modifiedAt?:string;deviceTimeZone?:string})=>boolean,
   options?:AssistantReadySqlFilter,
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
@@ -419,14 +419,17 @@ export class AssistantChangeFeed {
    clauses.push(`(${contentTimeSql}='' OR ${ingestedTimeSql}='' OR julianday(${ingestedTimeSql}) IS NULL OR julianday(${contentTimeSql}) IS NULL OR (julianday(${ingestedTimeSql})-julianday(${contentTimeSql}))<=?)`);
    filterParams.push(options.maxBackfillAgeMs/86_400_000+0.001);
   }
-  const rows=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind
+  const rows=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind,
+   COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id,'') title_hint,
+   COALESCE(json_extract(c.json,'$.provenance.modifiedAt'),'') modified_at,
+   COALESCE(json_extract(c.json,'$.provenance.metadata.file.deviceTimeZone'),'') device_time_zone
    ${readyFrom} WHERE ${clauses.join(' AND ')}
    ORDER BY ${readyOrder}`)
    .all(...filterParams) as ReadyRow[];
   const selected:ReadyChange[]=[];let skipped=0;
   for(const row of rows){
    assertActive();
-   if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,captureId:row.capture_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at})){
+   if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,captureId:row.capture_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at,titleHint:row.title_hint||undefined,modifiedAt:row.modified_at||undefined,deviceTimeZone:row.device_time_zone||undefined})){
     if(++skipped%32===0){await yieldTurn();assertActive();}
     continue;
    }

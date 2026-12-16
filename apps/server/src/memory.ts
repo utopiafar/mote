@@ -65,8 +65,13 @@ export const MEMORY_EXTRACTION_PROMPT=MEMORY_ADMISSION_PROMPT+'Inspect every sup
 type MemoryRecord=CaptureRecord&{fileEvidence?:unknown};
 export function memoryEvidenceFingerprint(record:MemoryRecord):string {
   // A processing container can change while the exact versioned chunk remains identical.
+  // Additive Central identity/voiceprint/call enrichments are read-time context and
+  // must not invalidate existing published memories or saved work fingerprints.
   const file=record.fileEvidence&&typeof record.fileEvidence==='object'?Object.fromEntries(Object.entries(record.fileEvidence).filter(([key])=>key!=='artifactId')):record.fileEvidence;
-  return sha256(JSON.stringify([record.id,record.ocrText,record.capturedAt,record.provenance??null,record.metadata??null,...(file?[file]:[]),...(record.attributionContext&&(record.attributionContext.basis!=='default'||record.attributionContext.correction||record.attributionContext.sourceDeclaration||record.attributionContext.materialDeclarations||record.attributionContext.declarations||record.attributionContext.ownerStatements||record.attributionContext.importDeclarations||record.attributionContext.importStatements||record.attributionContext.sourceContextDeclarations?.length||record.attributionContext.sourceContextStatements?.length||record.attributionContext.recordContextDeclarations?.length||record.attributionContext.recordContextStatements?.length)?[record.attributionContext]:[])]));
+  const stableAttribution=record.attributionContext
+    ?(({ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...rest})=>rest)(record.attributionContext)
+    :undefined;
+  return sha256(JSON.stringify([record.id,record.ocrText,record.capturedAt,record.provenance??null,record.metadata??null,...(file?[file]:[]),...(stableAttribution&&(stableAttribution.basis!=='default'||stableAttribution.correction||stableAttribution.sourceDeclaration||stableAttribution.materialDeclarations||stableAttribution.declarations||stableAttribution.ownerStatements||stableAttribution.importDeclarations||stableAttribution.importStatements||stableAttribution.sourceContextDeclarations?.length||stableAttribution.sourceContextStatements?.length||stableAttribution.recordContextDeclarations?.length||stableAttribution.recordContextStatements?.length)?[stableAttribution]:[])]));
 }
 function reference(record:MemoryRecord,span?:{offset?:number;length?:number;quote?:string;image?:MemoryEvidence['image']}):MemoryEvidence {
   const p=record.provenance,d=p?.document;

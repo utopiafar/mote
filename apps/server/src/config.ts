@@ -15,6 +15,7 @@ import { lifecycleSettingsSchema } from './memory-configuration.js';
 import { actionsRuntimeSettingsSchema } from './actions-configuration.js';
 import { workflowConfigurationSchema } from './workflow-configuration.js';
 import { notificationSettingsSchema } from './notification-configuration.js';
+import { assistantSettingsSchema } from './assistant-configuration.js';
 import type { ConfigDomainReference, ConfigDomainRegistration, ConfigService } from './config-service.js';
 import { defaultLogMaxBytes, logRetentionFromDocument, LogRetentionError, MAX_LOG_FILE_BYTES, DEFAULT_LOG_RETENTION, type LogRetention, MiB } from './log-retention-config.mjs';
 
@@ -116,6 +117,7 @@ export const uiConfigSchema = z.object({
 export const uiConfigDomain = Object.freeze({id:'ui',schema:uiConfigSchema}) satisfies ConfigDomainReference<typeof uiConfigSchema>;
 export const conversationsConfigDomain = Object.freeze({id:'conversations',schema:conversationSettingsSchema}) satisfies ConfigDomainReference<typeof conversationSettingsSchema>;
 export const notificationsConfigDomain = Object.freeze({id:'notifications',schema:notificationSettingsSchema}) satisfies ConfigDomainReference<typeof notificationSettingsSchema>;
+export const assistantConfigDomain = Object.freeze({id:'assistant',schema:assistantSettingsSchema}) satisfies ConfigDomainReference<typeof assistantSettingsSchema>;
 export const actionsConfigDomain = Object.freeze({id:'actions',schema:actionsRuntimeSettingsSchema}) satisfies ConfigDomainReference<typeof actionsRuntimeSettingsSchema>;
 export const perceptionConfigDomain = Object.freeze({id:'perception',schema:perceptionConfigurationSchema}) satisfies ConfigDomainReference<typeof perceptionConfigurationSchema>;
 export const capturePolicyConfigDomain = Object.freeze({id:'capturePolicy',schema:capturePolicySchema}) satisfies ConfigDomainReference<typeof capturePolicySchema>;
@@ -196,6 +198,7 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     definition(uiConfigDomain.id, uiConfigDomain.schema, false, [{path:'pinnedPages',effect:'immediate'}]),
     definition(actionsConfigDomain.id, actionsConfigDomain.schema, false, [{ path: 'enabled', effect: 'immediate' }, { path: 'timeZone', effect: 'next-request' }]),
     definition(notificationsConfigDomain.id, notificationsConfigDomain.schema, false, [{path:'enabled',effect:'immediate'},{path:'timeZone',effect:'immediate'},{path:'quietHours',effect:'immediate'},{path:'minIntervalMinutes',effect:'immediate'}]),
+    definition(assistantConfigDomain.id, assistantConfigDomain.schema, false, [{path:'backfillDays',effect:'immediate'},{path:'autoArchiveDays',effect:'immediate'},{path:'codingReviewIdeas',effect:'immediate'},{path:'codingMaxOpenPerRepo',effect:'immediate'},{path:'dedupCrossSourceContent',effect:'immediate'}]),
     definition(workflowConfigDomain.id, workflowConfigDomain.schema, false, Object.keys(workflowConfigurationSchema.parse({})).flatMap(path => [{ path: `${path}.enabled`, effect: 'immediate' as const }, { path: `${path}.concurrency`, effect: 'next-admission' as const }])),
   ];
 }

@@ -39,6 +39,33 @@ export const attributionContextSchema=z.object({
   /** A frozen owner description of this exact original and its derived excerpts. */
   recordContextDeclarations:z.array(z.object({captureId:z.string().uuid(),version:z.literal(1),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).optional(),
   recordContextStatements:z.array(z.object({captureId:z.string().uuid(),version:z.literal(1),description:z.string().max(12000)}).strict()).optional(),
+  /** Confirmed Central owner identity profile snapshot (revocable via profile version/fingerprint). */
+  ownerIdentity:z.object({
+    version:z.number().int().nonnegative(),
+    fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
+    canonicalName:z.string().max(100).optional(),
+    aliases:z.array(z.string().max(100)).max(50).optional(),
+    confirmed:z.boolean(),
+    personalMonologueIsOwner:z.boolean().optional(),
+  }).strict().optional(),
+  /** Calibrated speaker attributions from Central voiceprints for this recording. */
+  voiceprintSpeakers:z.array(z.object({
+    speakerLabel:z.string().min(1).max(64),
+    name:z.string().min(1).max(100),
+    role:z.enum(['owner','contact']),
+    confidence:z.number().min(0).max(1),
+    matchBasis:z.string().min(1).max(64),
+  }).strict()).max(32).optional(),
+  /** Structured call-recording participant metadata derived from filename + owner identity rules. */
+  callParticipantContext:z.object({
+    isCallRecording:z.literal(true),
+    contactName:z.string().max(100).optional(),
+    phoneNumber:z.string().max(32).optional(),
+    isServiceNumber:z.boolean(),
+    ownerAlwaysPresent:z.boolean(),
+    knownPersonName:z.string().max(100).optional(),
+    knownPersonRelation:z.string().max(80).optional(),
+  }).strict().optional(),
 }).strict();
 export type AttributionContext=z.infer<typeof attributionContextSchema>;
 export const unknownAttributionContext=():AttributionContext=>({version:1,ownerRelation:'unknown',basis:'default'});

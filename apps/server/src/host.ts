@@ -4,6 +4,10 @@ import {AssistantWorkbench} from './assistant-workbench.js';
 import {registerAssistantMatterRoutes} from './assistant-matter-routes.js';
 import {AssistantCards} from './assistant-cards.js';
 import {AssistantFollowup} from './assistant-followup.js';
+import {ContextRecallService} from './context-recall.js';
+import {listShadowedCaptureIds} from './cross-source-dedup.js';
+import {OwnerIdentityService,registerOwnerIdentityRoutes} from './owner-identity.js';
+import {schedulePeriodicTask} from './periodic-poller.js';
 import {resolveDefaultTimeZone} from './timezone-resolution.js';
 import {registerHotwordRoutes} from './hotwords.js';
 import {registerVoiceprintRoutes} from './voiceprints.js';
@@ -61,7 +65,7 @@ import { existsSync,readFileSync } from 'node:fs';
 import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
 import {installAgentReadTools} from './plugins/agent-read-tools.js';
-import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,conversationsConfigDomain,uiConfigDomain } from './config.js';
+import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,conversationsConfigDomain,uiConfigDomain,assistantConfigDomain } from './config.js';
 import type {ConfigurationPlatformOptions} from './config.js';
 import { ConfigService,ConfigServiceError } from './config-service.js';
 import { ConnectionError,Connections,type ConnectionCredential } from './connections.js';
@@ -469,11 +473,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return {revision:item.revision,calendar:item.calendar};
   },(id,scope)=>{try{const matter=assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
   late.assistantRoutines=assistantRoutines;
-  const mountGoalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks,authorityEpoch:()=>`${configService.revision}:${memoryStrategies.authorityEpoch()}`});
+  let goalsAndIdeasRef:ReturnType<typeof prepareAssistantGoalAndIdeaRoutes>|undefined;
   routes.add('mote.ask',(app,scope)=>{
     const owner=(req:FastifyRequest)=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);};
     registerAssistantMatterRoutes(app,{store,matters:assistantMatters,routines:assistantRoutines,commitments:assistantCommitments,tasks:assistantTasks,reader:evidenceReader,cards:assistantCards,owner});
-    mountGoalsAndIdeas(app,owner,scope);
+    goalsAndIdeasRef?.mount(app,owner,scope);
   });
   assistantDrafts.setVersionValidator(context=>assistantTasks.validateDraftVersion(context));
   assistantDrafts.register('assistant.task.start',context=>assistantTasks.start(context));
@@ -494,6 +498,36 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Fastify/Pino request and Error serializers may contain raw URLs, bodies or SDK text.
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
+  const ownerIdentity=new OwnerIdentityService(store,{voiceprints});
+  materials.bindIdentityServices({ownerIdentity,voiceprints});
+  ownerIdentity.onChange(profile=>{
+    if(!profile.confirmed)return;
+    const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?listShadowedCaptureIds(store):new Set<string>();
+    ownerQuestions.ignoreWhere(question=>{
+      if(question.provider.id!=='mote.memory-owner-question')return false;
+      let mat:ReturnType<typeof materials.get>|undefined;
+      if(question.materialId){try{mat=materials.get(question.materialId);}catch{mat=undefined;}}
+      const callCtx=mat?ownerIdentity.resolveCallContext(mat.title):undefined;
+      if(callCtx?.ownerAlwaysPresent)return true;
+      const text=`${question.title}\n${question.prompt}\n${question.reason??''}`;
+      if(profile.canonicalName&&text.includes(profile.canonicalName))return true;
+      if(profile.aliases.some(alias=>alias.length>=2&&text.includes(alias)))return true;
+      if(profile.rules.personalRecordingMonologueIsOwner&&mat&&(mat.title.includes('录音')||mat.origin.sourceId.includes('recordings'))&&!callCtx){
+        return /(?:是不是你|是否是您|是否本人|为你本人|说话人|发言人|哪一位是你|主讲人)/.test(text);
+      }
+      if(shadowed.size>0&&question.evidence.length>0&&question.evidence.every(e=>shadowed.has(e.id)))return true;
+      return false;
+    });
+  });
+  const resolveAssistantTimeZone=()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
+  const goalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({
+    store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,
+    reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks,
+    authorityEpoch:()=>`${configService.revision}:${memoryStrategies.authorityEpoch()}:${ownerIdentity.epoch()}`,
+    ideasExtras:{getSettings:()=>configService.current(assistantConfigDomain),ownerIdentity,defaultTimeZone:resolveAssistantTimeZone},
+  });
+  goalsAndIdeasRef=goalsAndIdeas;
+  const contextRecall=new ContextRecallService(store,evidenceReader,{ownerIdentity,cards:assistantCards,commitments:assistantCommitments});
   pluginCenter.processingHost=createProcessingPluginHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
   pluginCenter.registerBuild(voiceprintPlugin.build);
   pluginCenter.registerBuild(auxiliaryAsr.build);
@@ -825,7 +859,30 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       draftTokens:settings.maxTokens,
       language:requestLocale.getStore()??'zh-CN',
     };
-  },()=>ownerDefaultTimeZone());
+  },()=>ownerDefaultTimeZone(),{
+    getSettings:()=>configService.current(assistantConfigDomain),
+    contextRecall,
+    ownerIdentity,
+  });
+  const runAssistantLifecycleSweep=(nowIso?:string)=>{
+    const cfg=configService.current(assistantConfigDomain);
+    const timeZone=ownerDefaultTimeZone();
+    const cardsResult=assistantCards.autoArchiveExpired({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
+    const commitmentsResult=goalsAndIdeas.goals.autoArchiveExpiredCommitments({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
+    return {archivedCardIds:cardsResult.archivedCardIds,archivedCommitmentIds:commitmentsResult.archivedCommitmentIds};
+  };
+  if(dependencies?.backgroundWorker!==false){
+    let initialSweepTimer:ReturnType<typeof setTimeout>|undefined;
+    const stopSweep=schedulePeriodicTask(6*3_600_000,()=>{runAssistantLifecycleSweep();});
+    app.addHook('onReady',async()=>{
+      initialSweepTimer=setTimeout(()=>{try{runAssistantLifecycleSweep();}catch{}},15_000);
+      initialSweepTimer.unref?.();
+    });
+    resources.beforeClose(()=>{
+      if(initialSweepTimer)clearTimeout(initialSweepTimer);
+      stopSweep();
+    });
+  }
   late.assistantFollowup=assistantFollowup;
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
@@ -839,6 +896,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:()=>assistantFollowup.retryBlocked(assistantChanges)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
+    assistantGoals:goalsAndIdeas.goals,assistantIdeas:goalsAndIdeas.ideas,ownerIdentity,contextRecall,runAssistantLifecycleSweep,
     configService,runtimeSettings,availableModelConnections:()=>late.availableModelConnections(),assistantMatters,
     executor,providerAdmission,llmGate,diagnostics,serverVersion,
     sourcePipelines,sources,ingress,notesSource,files,fileEvidence,filesSource:{playback:filesPlayback},
@@ -900,6 +958,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   await pluginControl.startBuilds();
   registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,uiPagesConfig:()=>({revision:configService.view().revision,pinnedPages:configService.current(uiConfigDomain).pinnedPages}),owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
+  registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard);
   registerHotwordRoutes(app,hotwords,ownerAudioGuard);
   registerVoiceprintRoutes(app,voiceprints,ownerAudioGuard);
   registerRefinementRoutes(app,refinement,ownerAudioGuard);

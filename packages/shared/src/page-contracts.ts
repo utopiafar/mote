@@ -192,6 +192,28 @@ export const startedIdeaSchema=z.object({
 }).strict();
 export type StartedIdea=z.infer<typeof startedIdeaSchema>;
 
+export const autoArchivedReasonCodeSchema=z.enum(['age_expired','coding_git_resolved','historical_backfill','duplicate_source']);
+export type AutoArchivedReasonCode=z.infer<typeof autoArchivedReasonCodeSchema>;
+
+export const autoArchivedItemSchema=z.object({
+  id:z.string().uuid(),
+  entityKind:z.enum(['card','commitment']),
+  cardKind:z.enum(['suggestion','question','topic']).optional(),
+  title:pageText(200),
+  reasonCode:autoArchivedReasonCodeSchema,
+  reason:pageText(240),
+  archivedAt:timestamp,
+}).strict();
+export type AutoArchivedItem=z.infer<typeof autoArchivedItemSchema>;
+
+export const ownerIdentityNoticeSchema=z.object({
+  confirmed:z.boolean(),
+  canonicalName:z.string().max(100),
+  pendingQuestionsCount:z.number().int().nonnegative(),
+  hasVoiceprintCandidate:z.boolean(),
+}).strict();
+export type OwnerIdentityNotice=z.infer<typeof ownerIdentityNoticeSchema>;
+
 export const ideasViewSchema=z.object({
   revision:pageRevision,
   /** A scoped view cannot supply a watermark for the unscoped ignore command. */
@@ -201,6 +223,8 @@ export const ideasViewSchema=z.object({
   mine:z.array(ideaItemSchema),
   yours:z.array(ideaItemSchema),
   started:z.array(startedIdeaSchema),
+  autoArchived:z.array(autoArchivedItemSchema).optional(),
+  ownerIdentityNotice:ownerIdentityNoticeSchema.optional(),
 }).strict();
 export type IdeasView=z.infer<typeof ideasViewSchema>;
 
@@ -301,6 +325,7 @@ export type GoalGroup=z.infer<typeof goalGroupSchema>;
 export const goalsViewSchema=z.object({
   revision:pageRevision,
   groups:z.array(goalGroupSchema).max(1000),
+  autoArchived:z.array(autoArchivedItemSchema).optional(),
 }).strict();
 export type GoalsView=z.infer<typeof goalsViewSchema>;
 

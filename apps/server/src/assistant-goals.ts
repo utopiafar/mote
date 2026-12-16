@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {
-  calendarInstant,calendarWallTime,goalCreateInputSchema,queryScopeSchema,
-  type ActionProposal,type GoalAction,type GoalGroup,type GoalItem,type GoalsView,type QueryScope,
+  calendarInstant,calendarWallTime,goalCreateInputSchema,queryScopeSchema,sourceContentTime,
+  type ActionProposal,type AutoArchivedItem,type AutoArchivedReasonCode,type GoalAction,type GoalGroup,type GoalItem,type GoalsView,type QueryScope,
 } from '@mote/shared';
 import {z} from 'zod';
 import type {Actions} from './actions.js';
@@ -9,7 +9,9 @@ import type {AssistantCards} from './assistant-cards.js';
 import type {AssistantCommitments} from './assistant-commitments.js';
 import type {AssistantMatters} from './assistant-matters.js';
 import type {AssistantRoutines} from './assistant-routines.js';
+import {effectiveContentTimeMs,isHistoricalContentBackfill} from './content-time-fallback.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
+import {moteText} from './i18n.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TodoStore,type Todo} from './todos.js';
@@ -60,7 +62,7 @@ export class AssistantGoals {
  constructor(private readonly store:Store,private readonly commitments:AssistantCommitments,
   private readonly matters:AssistantMatters,private readonly routines:AssistantRoutines,
   private readonly reader:EvidenceReader,private readonly goalsActions:()=>GoalsActions|undefined,
-  private readonly now=()=>Date.now(),private readonly cards?:Pick<AssistantCards,'openRecordingItems'>){this.todos=new TodoStore(store);}
+  private readonly now=()=>Date.now(),private readonly cards?:Pick<AssistantCards,'openRecordingItems'>&Partial<Pick<AssistantCards,'listAutoArchived'|'restoreAutoArchivedCard'>>){this.todos=new TodoStore(store);}
 
  private actions(){try{return this.goalsActions();}catch{return undefined;}}
  private timeZone(explicit?:string){if(explicit)return zone(explicit);try{return this.actions()?.settings().timeZone??'UTC';}catch{return 'UTC';}}
@@ -87,11 +89,20 @@ export class AssistantGoals {
   return items.slice(0,CAP);
  }
 
+ private autoArchivedCommitmentIds():Set<string>{
+  const db=this.store.db;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return new Set();
+  const rows=db.prepare(`SELECT item_id FROM item_artifacts
+   WHERE kind='assistant_auto_archive' AND current=1 AND json_extract(metadata_json,'$.entityKind')='commitment'`).all() as {item_id:string}[];
+  return new Set(rows.map(row=>row.item_id));
+ }
+
  private commitmentPage(scope:QueryScope){
+  const archived=this.autoArchivedCommitmentIds();
   const items=[];let cursor:string|undefined;
   do{
    const page=this.commitments.page({scope,limit:100,...(cursor?{cursor}:{})});
-   items.push(...page.items.filter(item=>item.status!=='completed'&&item.status!=='cancelled'));
+   items.push(...page.items.filter(item=>item.status!=='completed'&&item.status!=='cancelled'&&!archived.has(item.id)));
    cursor=page.nextCursor??undefined;
   }while(cursor&&items.length<CAP);
   return items.slice(0,CAP);
@@ -189,12 +200,13 @@ export class AssistantGoals {
    ...(dueState?{dueState}:{}),inferred,revision:value.version,actions};
  }
 
- private revision(grouping:Grouping,scope:QueryScope,groups:GoalGroup[]){
+ private revision(grouping:Grouping,scope:QueryScope,groups:GoalGroup[],autoArchived?:AutoArchivedItem[]){
   return sha256(canonicalRecipeJson({grouping,scope,groups:groups.map(group=>[group.key,
    group.theirs.map(item=>[item.kind,item.id,item.revision]),
    group.mine.map(item=>[item.kind,item.id,item.revision]),
    group.unconfirmed.map(item=>[item.kind,item.id,item.revision]),
-   group.recordingItems?.map(item=>[item.id,item.revision])??[]])}));
+   group.recordingItems?.map(item=>[item.id,item.revision])??[]]),
+   ...(autoArchived?.length?{autoArchived:autoArchived.map(item=>[item.id,item.archivedAt])}:{})}));
  }
 
  /** Owner page read. `matter` groups by saved active matter; `person` uses only
@@ -243,7 +255,105 @@ export class AssistantGoals {
    const difference=rank(left)-rank(right);if(difference)return difference;
    return keyOf(left.key).localeCompare(keyOf(right.key));
   });
-  return {revision:this.revision(input.group,scope,ordered),groups:ordered};
+  const autoArchived=all(scope)?this.listAutoArchived(50):[];
+  return {revision:this.revision(input.group,scope,ordered,autoArchived),groups:ordered,...(autoArchived.length?{autoArchived}:{})};
+ }
+
+ /** Soft-archive stale unconfirmed commitments older than maxAgeDays without
+  * an explicit future deadline or active follow-up rule. Stores reversible
+  * state in item_artifacts without fabricating commitment timeline events. */
+ autoArchiveExpiredCommitments(options:{maxAgeDays:number;timeZone?:string;nowIso?:string}):{archivedCommitmentIds:string[]}{
+  const nowIso=options.nowIso??new Date(this.now()).toISOString();
+  const nowMs=Date.parse(nowIso);
+  if(!Number.isFinite(nowMs))return {archivedCommitmentIds:[]};
+  const maxAgeDays=Math.max(1,Math.floor(options.maxAgeDays));
+  const maxAgeMs=maxAgeDays*86_400_000;
+  const db=this.store.db;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return {archivedCommitmentIds:[]};
+  const restoredStmt=db.prepare("SELECT current,json_extract(metadata_json,'$.restoredAt') AS restored_at FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive'");
+  const archivedCommitmentIds:string[]=[];
+  const activeCommitments=this.commitmentPage({kind:'all'});
+  for(const item of activeCommitments){
+   if(item.status!=='pending_confirmation')continue;
+   if(this.followed(item.id))continue;
+   if(item.deadline?.at){
+    const dueMs=Date.parse(item.deadline.at);
+    if(Number.isFinite(dueMs)&&dueMs>nowMs)continue;
+   }
+   const artifactId=`auto-archive:commitment:${item.id}`;
+   const prev=restoredStmt.get(artifactId) as {current:number;restored_at:string|null}|undefined;
+   if(prev&&prev.current===0&&prev.restored_at){
+    const restoredMs=Date.parse(prev.restored_at);
+    if(Number.isFinite(restoredMs)&&nowMs-restoredMs<maxAgeMs)continue;
+   }
+   const latestProgress=[...item.timeline].reverse().find(event=>event.kind==='progress');
+   const progressMs=latestProgress?Date.parse(latestProgress.occurredAt??latestProgress.createdAt):NaN;
+   if(Number.isFinite(progressMs)&&nowMs-progressMs<maxAgeMs)continue;
+   const uuidDeps=item.evidenceDependencies.ids.filter(id=>uuid.safeParse(id).success);
+   let capture=uuidDeps.length?this.store.evidenceMetadata(uuidDeps)[0]:undefined;
+   if(!capture&&uuidDeps.length&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'").get()){
+    const matRow=db.prepare(`SELECT SUBSTR(m.ref,9) AS capture_id
+     FROM material_evidence e
+     JOIN material_members m ON m.material_id=e.material_id AND m.revision=e.revision
+     WHERE e.id IN (SELECT value FROM json_each(?)) AND m.kind='capture' AND SUBSTR(m.ref,1,8)='capture:'
+     LIMIT 1`).get(JSON.stringify(uuidDeps)) as {capture_id:string}|undefined;
+    if(matRow?.capture_id)capture=this.store.evidenceMetadata([matRow.capture_id])[0];
+   }
+   const contentAt=capture?sourceContentTime(capture):item.createdAt;
+   const ingestedAt=capture?.capturedAt??item.createdAt;
+   const backfill=capture?isHistoricalContentBackfill({
+    contentAt,ingestedAt,title:capture.windowTitle,modifiedAt:capture.provenance?.modifiedAt,timeZone:options.timeZone,
+   },maxAgeMs):false;
+   const contentMs=effectiveContentTimeMs({
+    contentAt,ingestedAt,title:capture?.windowTitle,modifiedAt:capture?.provenance?.modifiedAt,timeZone:options.timeZone,
+   });
+   const updatedMs=Date.parse(item.updatedAt);
+   const effectiveMs=Number.isFinite(progressMs)
+    ?progressMs
+    :(contentMs!==undefined&&Number.isFinite(updatedMs)?Math.min(updatedMs,contentMs):(contentMs??updatedMs));
+   if(!backfill&&(!Number.isFinite(effectiveMs)||nowMs-effectiveMs<=maxAgeMs))continue;
+   const reasonCode:AutoArchivedReasonCode=backfill?'historical_backfill':'age_expired';
+   const reason=backfill
+    ?moteText('历史回溯资料（超过 {0} 天）',maxAgeDays)
+    :moteText('超过 {0} 天未确认且无未来截止日期',maxAgeDays);
+   const metadata=JSON.stringify({
+    entityKind:'commitment',
+    title:trimmed(item.title,200),
+    reason,
+    archivedAt:nowIso,
+   });
+   db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    VALUES(?,?,'assistant_auto_archive',?,?,?,1,?,?)
+    ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=1,updated_at=excluded.updated_at`)
+    .run(artifactId,item.id,String(item.revision),reasonCode,metadata,nowIso,nowIso);
+   archivedCommitmentIds.push(item.id);
+  }
+  return {archivedCommitmentIds};
+ }
+
+ listAutoArchived(limit=50):AutoArchivedItem[]{
+  const topics=this.cards?.listAutoArchived?.({entityKind:'card',cardKinds:['topic'],limit})??[];
+  const commitments=this.cards?.listAutoArchived?.({entityKind:'commitment',limit})??[];
+  return [...topics,...commitments]
+   .sort((a,b)=>b.archivedAt.localeCompare(a.archivedAt))
+   .slice(0,limit);
+ }
+
+ restoreAutoArchived(id:string):{id:string;entityKind:'card'|'commitment';restored:true}{
+  uuid.parse(id);
+  const db=this.store.db;
+  const commitArtifactId=`auto-archive:commitment:${id}`;
+  const commitRow=db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive' AND current=1").get(commitArtifactId);
+  if(commitRow){
+   const at=new Date(this.now()).toISOString();
+   db.prepare("UPDATE item_artifacts SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,commitArtifactId);
+   return {id,entityKind:'commitment',restored:true};
+  }
+  if(this.cards?.restoreAutoArchivedCard){
+   const restored=this.cards.restoreAutoArchivedCard(id);
+   return {id:restored.id,entityKind:'card',restored:true};
+  }
+  throw new StoreError('Auto-archived goal not found',404);
  }
 
  /** The existing routine service is the persistent follow-up mechanism. The

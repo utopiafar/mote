@@ -5,6 +5,9 @@ import {installSchemaPlan} from './schema-installation.js';
 import {materialSchemaInstallation} from './material-schema.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
 import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import type {OwnerIdentityService} from './owner-identity.js';
+import type {VoiceprintService} from './voiceprints.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -125,7 +128,7 @@ export function prepareMaterialEvidenceUriLookup(db:Store['db']){
 type BlockRow={block_id:string;anchor_id?:string|null;kind:'text'|'asset';format:string|null;payload:string;asset_hash:string|null;mime_type:string|null;member_ids:string;locator:string|null;start_offset:number;end_offset:number};
 const canonicalContext=(value:unknown):unknown=>Array.isArray(value)?value.map(canonicalContext):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonicalContext(item)])):value;
 /** Catalogs and range descriptors carry authority identities, never declaration prose. */
-const contextMetadata=(context:AttributionContext):AttributionContext=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return metadata;};
+const contextMetadata=(context:AttributionContext):AttributionContext=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...metadata}=context;return metadata;};
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const parseId=(id:string)=>materialIdSchema.parse(id);
 const parseRevision=(revision:string)=>revisionSchema.parse(revision);
@@ -180,12 +183,71 @@ export class MaterialStore {
   private readonly importAttribution:ImportAttributionStore;
   private readonly sourceContexts:SourceContextStore;
   private readonly recordContexts:RecordContextStore;
+  private ownerIdentity?:Pick<OwnerIdentityService,'attributionSnapshot'|'resolveCallContext'>;
+  private voiceprints?:Pick<VoiceprintService,'getCallAttributions'>;
+  private captureTitleStatement?:StatementSync;
   constructor(readonly store:Store){
     this.importAttribution=new ImportAttributionStore(store);
     this.sourceContexts=new SourceContextStore(store);
     this.recordContexts=new RecordContextStore(store);
     installSchemaPlan(store.db,[materialSchemaInstallation]);
     installEvidenceDependencies(store);
+  }
+
+  /** Bind Central owner-identity and voiceprint services so every authorized
+   * open read automatically carries structured identity, voiceprint, and
+   * call-participant metadata without altering persisted Material manifests. */
+  bindIdentityServices(services:{ownerIdentity?:Pick<OwnerIdentityService,'attributionSnapshot'|'resolveCallContext'>;voiceprints?:Pick<VoiceprintService,'getCallAttributions'>}){
+    if(services.ownerIdentity!==undefined)this.ownerIdentity=services.ownerIdentity;
+    if(services.voiceprints!==undefined)this.voiceprints=services.voiceprints;
+  }
+
+  private enrichOpenAttribution(context:AttributionContext,captureIds:readonly string[]):AttributionContext {
+    const ownerIdentity=this.ownerIdentity?.attributionSnapshot();
+    let voiceprintSpeakers:AttributionContext['voiceprintSpeakers'];
+    let callParticipantContext:AttributionContext['callParticipantContext'];
+
+    if(captureIds.length){
+      const uniqueIds=[...new Set(captureIds)].slice(0,16);
+      if(this.voiceprints){
+        const byLabel=new Map<string,NonNullable<AttributionContext['voiceprintSpeakers']>[number]>();
+        for(const captureId of uniqueIds){
+          for(const attr of this.voiceprints.getCallAttributions(captureId)){
+            const existing=byLabel.get(attr.speakerLabel);
+            if(!existing||attr.confidence>existing.confidence){
+              byLabel.set(attr.speakerLabel,{
+                speakerLabel:attr.speakerLabel,
+                name:attr.name,
+                role:attr.role,
+                confidence:attr.confidence,
+                matchBasis:attr.matchBasis,
+              });
+            }
+          }
+        }
+        if(byLabel.size)voiceprintSpeakers=[...byLabel.values()].slice(0,32);
+      }
+      const titleStmt=(this.captureTitleStatement??=this.store.db.prepare("SELECT json_extract(json,'$.windowTitle') AS title FROM captures WHERE id=?"));
+      for(const captureId of uniqueIds){
+        const row=titleStmt.get(captureId) as {title?:string|null}|undefined;
+        const title=typeof row?.title==='string'?row.title:'';
+        if(!title)continue;
+        const resolved=this.ownerIdentity
+          ?this.ownerIdentity.resolveCallContext(title)
+          :(()=>{
+            const meta=parseCallRecordingFilename(title);
+            return meta.isCallRecording?{isCallRecording:true as const,...(meta.contactName?{contactName:meta.contactName}:{}),...(meta.phoneNumber?{phoneNumber:meta.phoneNumber}:{}),isServiceNumber:meta.isServiceNumber,ownerAlwaysPresent:false}:undefined;
+          })();
+        if(resolved){callParticipantContext=resolved;break;}
+      }
+    }
+
+    return {
+      ...context,
+      ...(ownerIdentity?{ownerIdentity}:{}),
+      ...(voiceprintSpeakers?.length?{voiceprintSpeakers}:{}),
+      ...(callParticipantContext?{callParticipantContext}:{}),
+    };
   }
 
   /** Host-only binding. The ordinary publication service accepts only the
@@ -344,7 +406,8 @@ export class MaterialStore {
       :[...(context.sourceContextDeclarations??[]).filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];
     const importStatements=open?this.importAttribution.open(importDeclarations):[];
     const sourceContextStatements=open?this.scopedSourceStatements(sourceContextDeclarations,channelMembers):[];
-    return {...base,...(sourceContextDeclarations.length?{sourceContextDeclarations}:{}),...(recordContextDeclarations.length?{recordContextDeclarations}:{}),...(recordContextStatements.length?{recordContextStatements}:{}),...(importDeclarations.length?{importDeclarations}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
+    const assembled:AttributionContext={...base,...(sourceContextDeclarations.length?{sourceContextDeclarations}:{}),...(recordContextDeclarations.length?{recordContextDeclarations}:{}),...(recordContextStatements.length?{recordContextStatements}:{}),...(importDeclarations.length?{importDeclarations}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
+    return open?this.enrichOpenAttribution(assembled,captureIds):assembled;
   }
   private scopedSourceStatements(pins:NonNullable<AttributionContext['sourceContextDeclarations']>,members:Map<string,string[]>):NonNullable<AttributionContext['sourceContextStatements']>{
     return this.sourceContexts.open(pins).flatMap(value=>{
@@ -439,8 +502,8 @@ export class MaterialStore {
   private openContext(id:string,context:AttributionContext):AttributionContext {
     const ownerStatements=(context.declarations??[]).flatMap(value=>{const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='material_owner_decl'").get(`mat_od:${id}:${value.id}:${value.version}`);if(!row)return [];const body=decodeMemoryPrivate<{question:string;answer:string}>(this.store,JSON.parse(String(row.json)).private);return [{id:value.id,...body}];});
     const members=(this.contextMembersStatement??=this.store.db.prepare("SELECT m.ref FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE h.id=? AND m.kind='capture'")).all(id).map(row=>String(row.ref).slice('capture:'.length));
-    const {importStatements:_,sourceContextStatements:__,recordContextStatements:___,...base}=context,recordContextStatements=this.recordContexts.open(context.recordContextDeclarations??[]),importStatements=this.importAttribution.open(context.importDeclarations??[]),sourceContextStatements=this.scopedSourceStatements(context.sourceContextDeclarations??[],captureContextMembers(this.store,members));
-    return {...base,...(recordContextStatements.length?{recordContextStatements}:{}),...(ownerStatements.length?{ownerStatements}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
+    const {importStatements:_,sourceContextStatements:__,recordContextStatements:___,ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...base}=context,recordContextStatements=this.recordContexts.open(context.recordContextDeclarations??[]),importStatements=this.importAttribution.open(context.importDeclarations??[]),sourceContextStatements=this.scopedSourceStatements(context.sourceContextDeclarations??[],captureContextMembers(this.store,members));
+    return this.enrichOpenAttribution({...base,...(recordContextStatements.length?{recordContextStatements}:{}),...(ownerStatements.length?{ownerStatements}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})},members);
   }
   /** Semantic dependencies follow original and excerpt lineage without revoking either original. */
   private invalidateCaptureSemantics(captureIds:string|readonly string[]){

@@ -1,9 +1,10 @@
 import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {Temporal} from '@js-temporal/polyfill';
 import {z} from 'zod';
-import {activityUpdateSchema,codingNextStepSchema,evidenceDependenciesSchema,goalRecordingDetailsSchema,ownerQuestionEvidenceSchema,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,sourceContextDeclarationSchema,type AssistantEvidenceOrigin,type CaptureRecord,type FeedCategoryCount,type FeedItem,type FeedPage,type FeedQuery,type GoalRecordingItem,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
+import {activityUpdateSchema,codingNextStepSchema,evidenceDependenciesSchema,goalRecordingDetailsSchema,ownerQuestionEvidenceSchema,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,sourceContextDeclarationSchema,type AssistantEvidenceOrigin,type AutoArchivedItem,type AutoArchivedReasonCode,type CaptureRecord,type FeedCategoryCount,type FeedItem,type FeedPage,type FeedQuery,type GoalRecordingItem,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
+import {effectiveContentTimeMs,isHistoricalContentBackfill} from './content-time-fallback.js';
 import {retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
@@ -1011,6 +1012,211 @@ export class AssistantCards {
    }
    const items=found.slice(0,selected.limit),last=items.at(-1);
    return {items,nextCursor:found.length>selected.limit&&last?this.historyCursor(card,selected.scope,last.version):null};
+  });
+ }
+ private hasFutureDueText(dueText:string|undefined,nowMs:number):boolean{
+  if(!dueText)return false;
+  const iso=/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(dueText);
+  if(iso){
+   const ms=Date.UTC(Number(iso[1]),Number(iso[2])-1,Number(iso[3]),23,59,59);
+   if(Number.isFinite(ms)&&ms>nowMs)return true;
+  }
+  const zh=/(\d{4})年(\d{1,2})月(\d{1,2})日?/.exec(dueText);
+  if(zh){
+   const ms=Date.UTC(Number(zh[1]),Number(zh[2])-1,Number(zh[3]),23,59,59);
+   if(Number.isFinite(ms)&&ms>nowMs)return true;
+  }
+  return false;
+ }
+ private cardPrimaryCapture(body:Body):CaptureRecord|undefined{
+  const first=body.evidence[0];
+  if(!first)return undefined;
+  const ref=first.ref?parseEvidenceRef(first.ref):undefined;
+  const candidateId=ref?.kind==='capture'?ref.id:first.id;
+  const direct=this.store.evidenceMetadata([candidateId])[0];
+  if(direct)return direct;
+  const db=this.store.db;
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_chunks'").get()){
+   const chunkRow=db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(candidateId) as {capture_id:string}|undefined;
+   if(chunkRow?.capture_id){
+    const meta=this.store.evidenceMetadata([chunkRow.capture_id])[0];
+    if(meta)return meta;
+   }
+  }
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'").get()){
+   const matRow=db.prepare(`SELECT SUBSTR(m.ref,9) AS capture_id
+    FROM material_evidence e
+    JOIN material_members m ON m.material_id=e.material_id AND m.revision=e.revision
+    WHERE e.id=? AND m.kind='capture' AND SUBSTR(m.ref,1,8)='capture:'
+    LIMIT 1`).get(candidateId) as {capture_id:string}|undefined;
+   if(matRow?.capture_id){
+    const meta=this.store.evidenceMetadata([matRow.capture_id])[0];
+    if(meta)return meta;
+   }
+  }
+  return undefined;
+ }
+ /** Soft-archive an open unaccepted card with a transparent reason stored in
+  * item_artifacts so the owner can review and restore it in one click. */
+ autoArchiveCard(id:string,reasonCode:AutoArchivedReasonCode,reason:string,options:{nowIso?:string}={}):boolean{
+  uuid.parse(id);
+  return this.transaction(()=>{
+   const row=this.store.db.prepare('SELECT * FROM assistant_cards WHERE id=?').get(id) as CardRow|undefined;
+   if(!row||row.state!=='open'||row.accepted_task_id!==null||!['suggestion','question','topic'].includes(row.kind))return false;
+   const versionRow=this.versionRow(row.id,row.current_version);
+   if(!versionRow?.private_json)return false;
+   const body=this.payload(versionRow);
+   const at=options.nowIso??this.now();
+   const nextRevision=row.revision+1;
+   this.store.db.prepare("UPDATE assistant_cards SET state='resolved',revision=?,updated_at=? WHERE id=?").run(nextRevision,at,row.id);
+   const title=body.title.replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,200)||row.id;
+   const cleanReason=reason.replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,240);
+   const metadata=JSON.stringify({
+    entityKind:'card',
+    cardKind:row.kind,
+    title,
+    reason:cleanReason,
+    archivedAt:at,
+    previousState:row.state,
+   });
+   this.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    VALUES(?,?,'assistant_auto_archive',?,?,?,1,?,?)
+    ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=1,updated_at=excluded.updated_at`)
+    .run(`auto-archive:card:${row.id}`,row.id,String(nextRevision),reasonCode,metadata,at,at);
+   return true;
+  });
+ }
+ /** Daily age-based soft-archive sweep for open unaccepted suggestion/question/topic
+  * cards without a future deadline or recent progress/restore. */
+ autoArchiveExpired(options:{maxAgeDays:number;timeZone?:string;nowIso?:string}):{archivedCardIds:string[]}{
+  const nowIso=options.nowIso??this.now();
+  const nowMs=Date.parse(nowIso);
+  if(!Number.isFinite(nowMs))return {archivedCardIds:[]};
+  const maxAgeDays=Math.max(1,Math.floor(options.maxAgeDays));
+  const maxAgeMs=maxAgeDays*86_400_000;
+  const db=this.store.db;
+  const rows=db.prepare(`SELECT * FROM assistant_cards c
+   WHERE c.state='open' AND c.accepted_task_id IS NULL AND c.kind IN ('suggestion','question','topic')
+    AND NOT EXISTS(SELECT 1 FROM assistant_card_feedback f WHERE f.card_id=c.id AND f.action IN ('ignore','never_remind'))
+   ORDER BY c.seq ASC`).all() as CardRow[];
+  const restoredStmt=db.prepare("SELECT current,json_extract(metadata_json,'$.restoredAt') AS restored_at FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive'");
+  const archivedCardIds:string[]=[];
+  for(const row of rows){
+   const prev=restoredStmt.get(`auto-archive:card:${row.id}`) as {current:number;restored_at:string|null}|undefined;
+   if(prev&&prev.current===0&&prev.restored_at){
+    const restoredMs=Date.parse(prev.restored_at);
+    if(Number.isFinite(restoredMs)&&nowMs-restoredMs<maxAgeMs)continue;
+   }
+   const snapshot=this.versionRow(row.id,row.current_version);
+   if(!snapshot?.private_json||snapshot.stale)continue;
+   let body:Body;
+   try{body=this.payload(snapshot);}catch{continue;}
+   if(this.hasFutureDueText(body.recording?.dueText,nowMs))continue;
+   const progressAt=body.recording?.lastProgress?.at?Date.parse(body.recording.lastProgress.at):NaN;
+   if(Number.isFinite(progressAt)&&nowMs-progressAt<maxAgeMs)continue;
+   const capture=this.cardPrimaryCapture(body);
+   const contentAt=capture?sourceContentTime(capture):(body.recording?.recordedAt??row.created_at);
+   const ingestedAt=capture?.capturedAt??row.created_at;
+   const backfill=capture?isHistoricalContentBackfill({
+    contentAt,ingestedAt,title:capture.windowTitle,modifiedAt:capture.provenance?.modifiedAt,timeZone:options.timeZone,
+   },maxAgeMs):false;
+   const contentMs=effectiveContentTimeMs({
+    contentAt,ingestedAt,title:capture?.windowTitle,modifiedAt:capture?.provenance?.modifiedAt,timeZone:options.timeZone,
+   });
+   const updatedMs=Date.parse(row.updated_at);
+   const effectiveMs=Number.isFinite(progressAt)
+    ?progressAt
+    :(contentMs!==undefined&&Number.isFinite(updatedMs)?Math.min(updatedMs,contentMs):(contentMs??updatedMs));
+   if(!backfill&&(!Number.isFinite(effectiveMs)||nowMs-effectiveMs<=maxAgeMs))continue;
+   const reasonCode:AutoArchivedReasonCode=backfill?'historical_backfill':'age_expired';
+   const reason=backfill
+    ?moteText('历史回溯资料（超过 {0} 天）',maxAgeDays)
+    :moteText('超过 {0} 天无新进展且无未来截止日期',maxAgeDays);
+   if(this.autoArchiveCard(row.id,reasonCode,reason,{nowIso}))archivedCardIds.push(row.id);
+  }
+  return {archivedCardIds};
+ }
+ /** Read-only list of recoverable auto-archived items stored in item_artifacts. */
+ listAutoArchived(options:{entityKind?:'card'|'commitment';cardKinds?:readonly ('suggestion'|'question'|'topic')[];limit?:number}={}):AutoArchivedItem[]{
+  const db=this.store.db;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return [];
+  const limit=Math.max(1,Math.min(options.limit??50,200));
+  const rows=db.prepare(`SELECT item_id,content_text,metadata_json,updated_at FROM item_artifacts
+   WHERE kind='assistant_auto_archive' AND current=1
+   ORDER BY updated_at DESC LIMIT ?`).all(limit*4) as {item_id:string;content_text:string;metadata_json:string;updated_at:string}[];
+  const items:AutoArchivedItem[]=[];
+  for(const row of rows){
+   if(items.length>=limit)break;
+   let meta:{entityKind?:string;cardKind?:string;title?:string;reason?:string;archivedAt?:string};
+   try{meta=JSON.parse(row.metadata_json);}catch{continue;}
+   if(meta.entityKind!=='card'&&meta.entityKind!=='commitment')continue;
+   if(options.entityKind&&meta.entityKind!==options.entityKind)continue;
+   if(meta.entityKind==='card'){
+    if(options.cardKinds&&(!meta.cardKind||!options.cardKinds.includes(meta.cardKind as 'suggestion'|'question'|'topic')))continue;
+    const card=db.prepare('SELECT state FROM assistant_cards WHERE id=?').get(row.item_id) as {state:string}|undefined;
+    if(!card||card.state!=='resolved')continue;
+   }
+   const reasonCode=(['age_expired','coding_git_resolved','historical_backfill','duplicate_source'] as const).includes(row.content_text as AutoArchivedReasonCode)
+    ?(row.content_text as AutoArchivedReasonCode):'age_expired';
+   const title=(meta.title??'').trim().slice(0,200);
+   const reason=(meta.reason??'').trim().slice(0,240);
+   const archivedAt=meta.archivedAt??row.updated_at;
+   if(!title||!reason||!uuid.safeParse(row.item_id).success)continue;
+   items.push({
+    id:row.item_id,
+    entityKind:meta.entityKind,
+    ...(meta.entityKind==='card'&&meta.cardKind?{cardKind:meta.cardKind as 'suggestion'|'question'|'topic'}:{}),
+    title,
+    reasonCode,
+    reason,
+    archivedAt,
+   });
+  }
+  return items;
+ }
+ /** Restore an auto-archived card back to open and record restoredAt so the
+  * periodic sweep does not immediately archive it again. */
+ restoreAutoArchivedCard(id:string):{id:string;entityKind:'card';restored:true;revision:number}{
+  uuid.parse(id);
+  return this.transaction(()=>{
+   const artifactId=`auto-archive:card:${id}`;
+   const existing=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive' AND current=1").get(artifactId) as {metadata_json:string}|undefined;
+   if(!existing)throw new StoreError('Auto-archived card not found',404);
+   const row=this.row(id);
+   if(row.state==='stale')throw new StoreError('Assistant card evidence changed',409);
+   const at=this.now();
+   const nextRevision=row.revision+1;
+   this.store.db.prepare("UPDATE assistant_cards SET state='open',revision=?,updated_at=? WHERE id=?").run(nextRevision,at,id);
+   this.store.db.prepare("UPDATE item_artifacts SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,artifactId);
+   return {id,entityKind:'card' as const,restored:true as const,revision:nextRevision};
+  });
+ }
+ /** Count currently open, unaccepted, non-ignored Coding suggestion/question cards
+  * for a given repo/subject key (or total if subject is omitted). Used to enforce
+  * codingMaxOpenPerRepo. */
+ openCodingCardCount(scope:QueryScope,subject?:string):number{
+  const needle=subject?.trim().toLocaleLowerCase();
+  return this.transaction(()=>{
+   const rows=this.store.db.prepare(`SELECT c.*,v.seq AS v_seq,v.request_hash AS v_request_hash,v.state AS v_state,v.stale AS v_stale,v.private_json AS v_private_json,v.created_at AS v_created_at
+    FROM assistant_card_versions v JOIN assistant_cards c ON c.id=v.card_id AND c.current_version=v.version
+    WHERE v.stale=0 AND v.private_json IS NOT NULL AND c.kind IN ('suggestion','question') AND c.state='open' AND c.accepted_task_id IS NULL`).all() as (CardRow&{v_seq:number;v_request_hash:string;v_state:'open'|'resolved';v_stale:number;v_private_json:string|null;v_created_at:string})[];
+   let count=0;
+   const ignoredStmt=this.store.db.prepare("SELECT 1 FROM assistant_card_feedback WHERE card_id=? AND action IN ('ignore','never_remind') LIMIT 1");
+   for(const row of rows){
+    if(ignoredStmt.get(row.id))continue;
+    const snapshot:VersionRow={seq:row.v_seq,card_id:row.id,version:row.current_version,request_hash:row.v_request_hash,state:row.v_state,stale:row.v_stale,private_json:row.v_private_json,created_at:row.v_created_at};
+    let body:Body;
+    try{body=this.payload(snapshot);}catch{continue;}
+    const isCoding=Boolean(body.codingNextStep)||this.reader.hasCodingOriginals(body.evidence.map(e=>e.id));
+    if(!isCoding)continue;
+    if(!this.visibleVersion(snapshot,scope))continue;
+    if(needle){
+     const cardSubject=(body.subject??'').trim().toLocaleLowerCase();
+     if(cardSubject&&cardSubject!==needle&&!cardSubject.includes(needle)&&!needle.includes(cardSubject))continue;
+    }
+    count++;
+   }
+   return count;
   });
  }
 }

@@ -260,5 +260,8 @@
   "历史保留天数": "Retention days",
   "超出保留天数的自动整理足迹将在后续整理时清理。": "Inferred browsing entries older than this will be pruned during future runs.",
   "忽略应用或域名": "Excluded apps or domains",
-  "以英文逗号分隔要跳过的 appId、应用名或域名关键词。": "Comma-separated app IDs, app names, or domain keywords to skip."
+  "以英文逗号分隔要跳过的 appId、应用名或域名关键词。": "Comma-separated app IDs, app names, or domain keywords to skip.",
+  "历史回溯资料（超过 {0} 天）": "Historical backfill (older than {0} days)",
+  "超过 {0} 天无新进展且无未来截止日期": "No new progress for over {0} days and no future deadline",
+  "超过 {0} 天未确认且无未来截止日期": "Unconfirmed for over {0} days with no future deadline"
 }

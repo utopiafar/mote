@@ -185,6 +185,30 @@ export class OwnerQuestions {
    return seen?this.ignoreSeen(seen):0;
   });
  }
+ /** Hide pending questions that match a deterministic predicate (for example,
+  * identity questions resolved after confirming Central OwnerIdentity or
+  * shadowed cross-source duplicates). Keeps original work intact and auditable. */
+ ignoreWhere(predicate:(question:OwnerQuestion)=>boolean):number{
+  return this.transaction(()=>{
+   const at=this.now();
+   let ignored=0,cursor:string|undefined;
+   do{
+    const page=this.page({state:['open','deferred'],limit:100,cursor});
+    for(const question of page.items){
+     if(question.ignoredAt||!predicate(question))continue;
+     const value=this.decode(this.row(question.id));
+     if(value.record.question.ignoredAt)continue;
+     value.record.question.ignoredAt=at;
+     value.record.question.revision++;
+     value.record.question.updatedAt=at;
+     this.save(value.record,value.stored.installationEpoch);
+     ignored++;
+    }
+    cursor=page.nextCursor??undefined;
+   }while(cursor);
+   return ignored;
+  });
+ }
  private ignoreSeen(seen:ReadonlyMap<string,number>):number{
   const at=this.now();
   let ignored=0,cursor:string|undefined;
