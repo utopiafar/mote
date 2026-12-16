@@ -30,4 +30,7 @@ export function initializeReadModels(db:DatabaseSync){
   if(db.prepare('SELECT 1 FROM captures WHERE event_time_basis IS NULL LIMIT 1').get()){
     db.exec('UPDATE captures SET context_at=mote_context_time(json),context_end=mote_context_end(json),event_time_basis=mote_event_time_basis(json) WHERE event_time_basis IS NULL');
   }
+  if(db.prepare("SELECT 1 FROM captures WHERE event_time_basis='unknown' AND mote_event_time_basis(json)!='unknown' LIMIT 1").get()){
+    db.exec("UPDATE captures SET context_at=mote_context_time(json),context_end=mote_context_end(json),event_time_basis=mote_event_time_basis(json) WHERE event_time_basis='unknown' AND mote_event_time_basis(json)!='unknown'");
+  }
 }

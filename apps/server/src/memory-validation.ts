@@ -96,6 +96,56 @@ export function normalizeModelDatetime(value:unknown,timeZone='UTC'):unknown {
 export function tolerantModelDatetimeSchema(timeZone='UTC'){
   return z.preprocess(value=>normalizeModelDatetime(value,timeZone),rfc3339DatetimeSchema.optional());
 }
+
+/** Tolerantly normalize a memory's independent semantic `eventTime` (decoupled
+ * from `validFrom`/`validUntil` claim validity). Preserves partial precision
+ * (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) instead of silently dropping fuzzy dates. */
+export function normalizeModelEventTime(value:unknown,timeZone='UTC'):unknown {
+  if(value===undefined||value===null)return undefined;
+  const parsePart=(raw:unknown):{iso:string;precision:'instant'|'day'|'month'|'year'}|undefined=>{
+    if(typeof raw!=='string')return undefined;
+    const trimmed=raw.trim();
+    if(!trimmed)return undefined;
+    if(/^\d{4}$/.test(trimmed)){
+      const y=Number(trimmed);
+      return y>=1900&&y<=2100?{iso:`${trimmed}-07-01T12:00:00.000Z`,precision:'year'}:undefined;
+    }
+    if(/^\d{4}-\d{2}$/.test(trimmed)){
+      const m=Number(trimmed.slice(5,7));
+      return m>=1&&m<=12?{iso:`${trimmed}-15T12:00:00.000Z`,precision:'month'}:undefined;
+    }
+    if(/^\d{4}-\d{2}-\d{2}$/.test(trimmed)){
+      const normalized=normalizeModelDatetime(trimmed,timeZone);
+      return typeof normalized==='string'?{iso:normalized,precision:'day'}:undefined;
+    }
+    const normalized=normalizeModelDatetime(trimmed,timeZone);
+    return typeof normalized==='string'?{iso:normalized,precision:'instant'}:undefined;
+  };
+  if(typeof value==='string'){
+    const parsed=parsePart(value);
+    return parsed?{start:parsed.iso,precision:parsed.precision,basis:'occurred'}:undefined;
+  }
+  if(typeof value!=='object'||Array.isArray(value))return value;
+  const obj=value as Record<string,unknown>;
+  const start=parsePart(obj.start);
+  if(!start)return undefined;
+  const endRaw=obj.end!==undefined&&obj.end!==null?parsePart(obj.end):undefined;
+  const end=endRaw&&Date.parse(endRaw.iso)>=Date.parse(start.iso)?endRaw:undefined;
+  const precision=(typeof obj.precision==='string'&&['instant','day','month','year','range'].includes(obj.precision))
+    ?obj.precision
+    :(end&&end.iso!==start.iso?'range':start.precision);
+  const basis=(typeof obj.basis==='string'&&['occurred','recorded','inferred'].includes(obj.basis))?obj.basis:'occurred';
+  return {start:start.iso,...(end?{end:end.iso}:{}),precision,basis};
+}
+
+export function tolerantModelEventTimeSchema(timeZone='UTC'){
+  return z.preprocess(value=>normalizeModelEventTime(value,timeZone),z.object({
+    start:rfc3339DatetimeSchema,
+    end:rfc3339DatetimeSchema.optional(),
+    precision:z.enum(['instant','day','month','year','range']).default('instant'),
+    basis:z.enum(['occurred','recorded','inferred']).default('occurred'),
+  }).strict().optional());
+}
 const MEMORY_SCHEMA_FEEDBACK='Every candidate needs admission (layer observation|memory, reason, scope, attribution user|third_party|observed|inferred) and exact evidence quotes. Consolidated candidates must be layer memory and include only relatedMemoryIds actually used from supplied cards. Empty output is valid.';
 export const validationFeedback={
   coverage:'Work-package coverage rows use target anchors (T01, T02, ...) or listed member keys, with state checked, no_candidates, needs_context, needs_owner_input (with question), or incomplete (with reason). Omitted targets are derived automatically from verified candidate quotes; report explicit rows for needs_context, needs_owner_input, or incomplete.',
@@ -246,7 +296,7 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
 }
 
 /** Schema-owned locations only; never echo arbitrary keys, bad values or model text. */
-const fields=new Set('memories domain relations admission layer reason scope attribution relatedMemoryIds coding kind applicability validation validFrom validUntil title statement uncertainty evidenceIds evidence id offset length quote citationIds coverage key state candidateIndexes contextRefs question prompt choices label answer capacity saturated memoryId fingerprint version summary memoryCandidates workRecords requirements constraints decisions results openItems artifactRefs events occurredAt actor status basis sourceTime ref actionCues cards commitments recordingItems activities action cardId relatedCardIds body reminderReason feed category subject gist matterId codingNextStep request workEvidenceIndex evidenceIndex commitmentId direction changes dueText caveat progress update'.split(' '));
+const fields=new Set('memories domain relations admission layer reason scope attribution relatedMemoryIds coding kind applicability validation eventTime start end precision validFrom validUntil title statement uncertainty evidenceIds evidence id offset length quote citationIds coverage key state candidateIndexes contextRefs question prompt choices label answer capacity saturated memoryId fingerprint version summary memoryCandidates workRecords requirements constraints decisions results openItems artifactRefs events occurredAt actor status basis sourceTime ref actionCues cards commitments recordingItems activities action cardId relatedCardIds body reminderReason feed category subject gist matterId codingNextStep request workEvidenceIndex evidenceIndex commitmentId direction changes dueText caveat progress update'.split(' '));
 export function validationLocation(path:(string|number)[]){return path.every(key=>typeof key==='number'?Number.isSafeInteger(key)&&key>=0:fields.has(key))?path.reduce<string>((value,key)=>typeof key==='number'?value+'['+key+']':value+(value?'.':'')+key,''):'unrecognized_field';}
 function candidateEvidenceLimitAffectsCoverage(code:MemoryOutputValidationCode,details:MemoryValidationDetails){
  return code==='schema'&&details.workContract==='range-evaluation@1'&&details.problem==='too_big'&&details.maxItems!==undefined&&

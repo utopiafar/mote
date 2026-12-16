@@ -3296,5 +3296,6 @@
   "已完成账单识别（分析 {0} 天，新增 {1} 笔）": "Spending scan complete ({0} days analyzed, {1} entries added)",
   "消费日期": "Expense date",
   "已完成时间分配洞察（分析 {0} 天）": "Time allocation insights updated ({0} days analyzed)",
-  "按添加日期": "By added date"
+  "按添加日期": "By added date",
+  "推断日期": "Inferred date"
 }
