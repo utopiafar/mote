@@ -1,6 +1,6 @@
 # Interface languages
 
-Web, macOS and Android support `zh-CN`, `en`, `ja`, `fr`, `de`, `es` and `ru`. Settings offer system default plus 中文, English, 日本語, Français, Deutsch, Español and Русский. Unsupported system languages use English. All layouts remain LTR.
+Web, macOS and Android support `zh-CN` and `en`. Settings offer system default plus 中文 and English. Unsupported system languages use English. All layouts remain LTR.
 
 The central API negotiates `Accept-Language` per request and returns `Content-Language` and `Vary: Accept-Language`. Requests without a supported language keep the existing Chinese API default. Async request context prevents concurrent clients from changing each other's language. Protocol identifiers, error codes, logs, captured evidence, user-entered names and model output are not translated by the interface catalog.
 
