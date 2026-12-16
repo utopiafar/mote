@@ -1,3 +1,5 @@
+import type { EventTimeBasis } from './sources.js';
+
 export const CLIMATE_MAP_PLUGIN_ID = 'mote.climate-map';
 export const CLIMATE_MAP_BUILD_ID = 'bundled:climate-map';
 export const CLIMATE_MAP_PAGE_ID = 'climate-map';
@@ -31,6 +33,7 @@ export interface ClimateEvidenceItem {
   label: string;
   time: string;
   excerpt: string;
+  timeBasis?: EventTimeBasis;
 }
 
 export interface ClimateDayRecord {

@@ -114,6 +114,68 @@ export function expandDateRangeRecent(
   };
 }
 
+/** Exact UTC millisecond when local civil date `dateKey` begins in `timeZone`
+ * (handles 23/25-hour DST transitions cleanly). */
+export function localDayStartMs(dateKey: string, timeZone: string): number {
+  const tz = normalizeTimeZone(timeZone);
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const approx = Date.UTC(y, m - 1, d, 0, 0, 0);
+  let low = approx - 15 * 3600 * 1000;
+  let high = approx + 15 * 3600 * 1000;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (localDateKey(new Date(mid), tz) < dateKey) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+/** Exact half-open UTC bounds `[after, before)` covering local civil dates
+ * `startDate..endDate` inclusive in `timeZone` — eliminates ±15h bleed from
+ * adjacent days. */
+export function localDayUtcBounds(
+  startDate: string,
+  endDate: string,
+  timeZone: string,
+): { after: string; before: string; afterMs: number; beforeMs: number } {
+  const tz = normalizeTimeZone(timeZone);
+  const afterMs = localDayStartMs(startDate, tz);
+  const beforeMs = localDayStartMs(shiftDateKey(endDate, 1), tz);
+  return {
+    after: new Date(afterMs).toISOString(),
+    before: new Date(beforeMs).toISOString(),
+    afterMs,
+    beforeMs,
+  };
+}
+
+/** Split a UTC interval `[startMs, endMs)` across local civil day boundaries so
+ * midnight-spanning activity/media durations are attributed accurately per day. */
+export function splitIntervalByLocalDay(
+  startMs: number,
+  endMs: number,
+  timeZone: string,
+): Array<{ date: string; durationMs: number }> {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return [];
+  const tz = normalizeTimeZone(timeZone);
+  const out: Array<{ date: string; durationMs: number }> = [];
+  let cursor = startMs;
+  let guard = 0;
+  while (cursor < endMs && guard < 16) {
+    guard++;
+    const date = localDateKey(new Date(cursor), tz);
+    if (!date) break;
+    const nextStart = localDayStartMs(shiftDateKey(date, 1), tz);
+    const sliceEnd = nextStart > cursor ? Math.min(endMs, nextStart) : endMs;
+    if (sliceEnd > cursor) out.push({ date, durationMs: sliceEnd - cursor });
+    cursor = sliceEnd;
+  }
+  return out;
+}
+
 /** Wide UTC bracket (±15h) covering any IANA timezone offset for indexed SQL scans. */
 export function paddedUtcWindow(startDate: string, endDate: string): { after: string; before: string } {
   const [sy, sm, sd] = startDate.split('-').map(Number);

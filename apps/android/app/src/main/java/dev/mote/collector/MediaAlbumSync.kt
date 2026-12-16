@@ -693,8 +693,14 @@ internal class MediaAlbumSyncEngine(
                 )
             }
             val document = JSONObject().put("originalMetadata", originalMeta)
-            if (item.effectiveTimestampMs > 0L) {
-                document.put("recordedAt", Instant.ofEpochMilli(item.effectiveTimestampMs).toString())
+            if (item.dateTakenMs > 0L) {
+                document.put("recordedAt", Instant.ofEpochMilli(item.dateTakenMs).toString())
+                document.put("timeBasis", "recorded")
+            } else {
+                document.put("timeBasis", "unknown")
+                if (item.dateAddedSec > 0L) {
+                    originalMeta.put("mediaStoreDateAddedAt", Instant.ofEpochSecond(item.dateAddedSec).toString())
+                }
             }
             return JSONObject()
                 .put("externalId", externalId)

@@ -10,7 +10,7 @@ import {
   type SpendingLedgerEntry,
 } from '@mote/shared/spending-ledger';
 import type { FactStreamReader, NormalizedFact } from '../../fact-stream.js';
-import { localDateKey, normalizeTimeZone, paddedUtcWindow } from '../insight-dates.js';
+import { localDateKey, normalizeTimeZone } from '../insight-dates.js';
 
 export interface SpendingEntryDraft {
   occurredAt: string;
@@ -78,14 +78,15 @@ export class SpendingLedgerStore {
 
   gatherDayFacts(date: string, timeZone: string): NormalizedFact[] {
     const tz = normalizeTimeZone(timeZone);
-    const { after, before } = paddedUtcWindow(date, date);
-    const raw = this.facts.query({
-      after,
-      before,
-      sources: ['notification', 'ui_page', 'screen', 'note'],
-      limit: 400,
+    const { dated, undated } = this.facts.queryDay({
+      date,
+      timeZone: tz,
+      sources: ['notification', 'ui_page', 'screen', 'note', 'file'],
+      timeMode: 'event_or_added',
+      maxDated: 200,
+      maxUndated: 8,
     });
-    return raw.filter(fact => localDateKey(fact.capturedAt, tz) === date && Boolean(fact.text.trim()));
+    return [...dated, ...undated].filter(fact => Boolean(fact.text.trim()));
   }
 
   isDateAnalyzed(date: string): boolean {

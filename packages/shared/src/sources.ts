@@ -148,17 +148,88 @@ export const documentSchema=z.object({
   originalMetadata:originalMetadataSchema.optional(),
 }).strict();
 export type SourceDocument=z.infer<typeof documentSchema>;
-/** A document's event/recording time, including the start of a dated Coding
- * block. Keep its observation timestamp independent of the content date. */
-export function sourceContentTime(record:{capturedAt:string;provenance?:{document?:SourceDocument}}):string {
+export const eventTimeBases=['occurred','recorded','scheduled','observed','inferred','unknown'] as const;
+export type EventTimeBasis=(typeof eventTimeBases)[number];
+export const eventTimePrecisions=['instant','day','month','year','range'] as const;
+export type EventTimePrecision=(typeof eventTimePrecisions)[number];
+export interface ResolvedEventTime {
+  /** Authoritative or inferred event start (UTC ISO), or null when `basis === 'unknown'`. */
+  readonly start:string|null;
+  /** Authoritative or inferred event end (UTC ISO), or null when `basis === 'unknown'`. */
+  readonly end:string|null;
+  /** Non-null chronological index timestamp (`start ?? capturedAt`). */
+  readonly effectiveAt:string;
+  /** Non-null chronological range end (`end ?? stateSeries last sample ?? effectiveAt`). */
+  readonly effectiveEnd:string;
+  readonly basis:EventTimeBasis;
+  readonly precision:EventTimePrecision;
+  readonly source:string;
+}
+export type EventTimeRecordInput={
+  capturedAt:string;
+  source?:string;
+  durationMs?:number;
+  stateSeries?:{samples?:ReadonlyArray<{at?:string;durationMs?:number}>};
+  metadata?:{uiPage?:{observations?:{firstAt?:string;lastAt?:string}}};
+  provenance?:{
+    calendar?:{start?:string;end?:string;allDay?:boolean;timeZone?:string};
+    document?:SourceDocument;
+  };
+};
+function isoOrNull(raw:string|undefined):string|null {
+  if(!raw)return null;
+  const ms=Date.parse(raw);
+  return Number.isFinite(ms)?new Date(ms).toISOString():null;
+}
+/** Resolve a capture/source item's canonical event time while preserving explicit
+ * provenance (`occurred`, `recorded`, `scheduled`, `observed`, `inferred`, `unknown`)
+ * so undated imports are never silently confused with real event dates. */
+export function resolveCaptureEventTime(record:EventTimeRecordInput):ResolvedEventTime {
+  const capturedIso=isoOrNull(record.capturedAt)??record.capturedAt;
+  const stateLast=isoOrNull(record.stateSeries?.samples?.at(-1)?.at);
+  const calendar=record.provenance?.calendar;
+  const calStart=isoOrNull(calendar?.start);
+  if(calStart){
+    const calEnd=isoOrNull(calendar?.end)??calStart;
+    return {
+      start:calStart,end:calEnd,effectiveAt:calStart,effectiveEnd:calEnd,
+      basis:'scheduled',precision:calendar?.allDay?'day':'instant',source:'calendar',
+    };
+  }
   const document=record.provenance?.document;
-  if(document?.timeBasis==='occurred'&&document.occurredAt)return document.occurredAt;
-  if(document?.recordedAt)return document.recordedAt;
+  if(document?.timeBasis==='occurred'){
+    const occurred=isoOrNull(document.occurredAt);
+    if(occurred)return {start:occurred,end:occurred,effectiveAt:occurred,effectiveEnd:occurred,basis:'occurred',precision:'instant',source:'document.occurredAt'};
+  }
+  if(document?.timeBasis!=='unknown'){
+    const recorded=isoOrNull(document?.recordedAt);
+    if(recorded)return {start:recorded,end:recorded,effectiveAt:recorded,effectiveEnd:recorded,basis:'recorded',precision:'instant',source:'document.recordedAt'};
+  }
   if(document?.coding?.role==='transcript'&&document.codingMessages?.length){
     const times=document.codingMessages.map(span=>Date.parse(span.recordedAt??''));
-    if(times.every(Number.isFinite))return new Date(Math.min(...times)).toISOString();
+    if(times.every(Number.isFinite)){
+      const start=new Date(Math.min(...times)).toISOString(),end=new Date(Math.max(...times)).toISOString();
+      return {start,end,effectiveAt:start,effectiveEnd:end,basis:'recorded',precision:'instant',source:'coding.messages'};
+    }
   }
-  return record.capturedAt;
+  const actStart=isoOrNull(document?.activity?.time?.start);
+  if(actStart){
+    const actEnd=isoOrNull(document?.activity?.time?.end)??actStart;
+    const rawPrec=document?.activity?.time?.precision;
+    const precision:EventTimePrecision=rawPrec==='day'?'day':rawPrec==='range'?'range':'instant';
+    return {start:actStart,end:actEnd,effectiveAt:actStart,effectiveEnd:actEnd,basis:'recorded',precision,source:'document.activity'};
+  }
+  if(document?.timeBasis==='unknown'||(record.source==='file'&&!document?.occurredAt&&!document?.recordedAt)){
+    const fallbackEnd=stateLast??capturedIso;
+    return {start:null,end:null,effectiveAt:capturedIso,effectiveEnd:fallbackEnd,basis:'unknown',precision:'instant',source:'added_fallback'};
+  }
+  const effectiveEnd=stateLast??capturedIso;
+  return {start:capturedIso,end:effectiveEnd,effectiveAt:capturedIso,effectiveEnd,basis:'observed',precision:'instant',source:'capture.live'};
+}
+/** A document's event/recording time, including calendar schedules and dated
+ * Coding blocks. Keep its observation timestamp independent of content date. */
+export function sourceContentTime(record:EventTimeRecordInput):string {
+  return resolveCaptureEventTime(record).effectiveAt;
 }
 export const sourceIdSchema=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
 /** Built-in source kinds remain stable; deployment plugins use a bounded dotted namespace. */

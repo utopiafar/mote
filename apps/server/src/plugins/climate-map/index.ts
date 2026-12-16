@@ -28,6 +28,7 @@ export interface ClimateMapPluginDeps {
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
   readonly analyzeDayModel?: ClimateModelRunner;
   readonly defaultEnabled?: boolean;
+  readonly defaultTimeZone?: (explicit?: string) => string;
 }
 
 const monthQuerySchema = z.object({
@@ -80,7 +81,7 @@ const analyzeBodySchema = z.object({
 /** Self-contained Climate Map plugin. Disabling stops all HTTP routes and cancels
  * in-flight analysis immediately without touching core Mote tables or routes. */
 export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
-  const dataStore = new ClimateMapStore(deps.store.db);
+  const dataStore = new ClimateMapStore(deps.store.db, deps.defaultTimeZone);
   const runner: ClimateModelRunner | undefined =
     deps.analyzeDayModel ?? (deps.queryAgent ? createQueryAgentClimateRunner(deps.queryAgent) : undefined);
 

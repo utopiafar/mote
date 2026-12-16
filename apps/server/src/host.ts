@@ -776,6 +776,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   configService.setHandler(connectorsConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>connectors.configureSyncInterval(next.syncIntervalMs),rollback:()=>connectors.configureSyncInterval(previous.syncIntervalMs)}));
   const assistantNotifications=new AssistantNotifications(assistantCards,()=>configService.current(notificationsConfigDomain));
   const assistantWorkbench=new AssistantWorkbench(store,evidenceReader,assistantMatters,assistantCommitments,memoryOwnerPublication);
+  const ownerDefaultTimeZone=(explicit?:string)=>resolveDefaultTimeZone({
+    explicitTimeZone:explicit,
+    devices:store.devices(),
+    actionsTimeZone:configService.current(actionsConfigDomain).timeZone,
+    notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone,
+  });
   const assistantFollowup=new AssistantFollowup(store,materials,evidenceReader,assistantCards,assistantCommitments,assistantMatters,batchProcessing,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
@@ -804,7 +810,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       draftTokens:settings.maxTokens,
       language:requestLocale.getStore()??'zh-CN',
     };
-  },()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone}));
+  },()=>ownerDefaultTimeZone());
   late.assistantFollowup=assistantFollowup;
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
@@ -851,6 +857,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.climate-map'),
+    defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(climateMapPlugin.build);
   routes.add(climateMapPlugin.id,climateMapPlugin.route);
@@ -860,6 +867,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.browsing-footprint'),
+    defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(browsingFootprintPlugin.build);
   routes.add(browsingFootprintPlugin.id,browsingFootprintPlugin.route);
@@ -869,6 +877,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.spending-ledger'),
+    defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(spendingLedgerPlugin.build);
   routes.add(spendingLedgerPlugin.id,spendingLedgerPlugin.route);
@@ -878,6 +887,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.time-allocation'),
+    defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(timeAllocationPlugin.build);
   routes.add(timeAllocationPlugin.id,timeAllocationPlugin.route);

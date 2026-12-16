@@ -7,7 +7,7 @@ import {
   type BrowsingItemKind,
 } from '@mote/shared/browsing-footprint';
 import type { FactStreamReader, NormalizedFact } from '../../fact-stream.js';
-import { localDateKey, normalizeTimeZone, paddedUtcWindow } from '../insight-dates.js';
+import { localDateKey, normalizeTimeZone } from '../insight-dates.js';
 
 export interface BrowsingFootprintItemDraft {
   capturedAt: string;
@@ -93,14 +93,15 @@ export class BrowsingFootprintStore {
 
   gatherDayFacts(date: string, timeZone: string): NormalizedFact[] {
     const tz = normalizeTimeZone(timeZone);
-    const { after, before } = paddedUtcWindow(date, date);
-    const raw = this.facts.query({
-      after,
-      before,
+    const { dated, undated } = this.facts.queryDay({
+      date,
+      timeZone: tz,
       sources: ['ui_page', 'screen', 'media'],
-      limit: 400,
+      timeMode: 'event_or_added',
+      maxDated: 200,
+      maxUndated: 4,
     });
-    return raw.filter(fact => localDateKey(fact.capturedAt, tz) === date && Boolean(fact.text.trim() || fact.url));
+    return [...dated, ...undated].filter(fact => Boolean(fact.text.trim() || fact.url));
   }
 
   getDigest(date: string): BrowsingDayDigest | null {

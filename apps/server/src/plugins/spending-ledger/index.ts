@@ -29,6 +29,7 @@ export interface SpendingLedgerPluginDeps {
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
   readonly analyzeDayModel?: SpendingModelRunner;
   readonly defaultEnabled?: boolean;
+  readonly defaultTimeZone?: (explicit?: string) => string;
 }
 
 const rangeQuerySchema = z.object({
@@ -105,8 +106,12 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
     },
   };
 
+  function resolveTz(rawTz?: string): string {
+    return normalizeTimeZone(rawTz?.trim() ? rawTz : deps.defaultTimeZone?.());
+  }
+
   function resolveRange(rawFrom?: string, rawTo?: string, rawTz?: string) {
-    const tz = normalizeTimeZone(rawTz);
+    const tz = resolveTz(rawTz);
     const today = localDateKey(new Date(), tz);
     const to = rawTo ?? today;
     const from = rawFrom ?? shiftDateKey(to, -29);
@@ -178,7 +183,7 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
       app.post('/api/plugins/spending-ledger/analyze', async (request): Promise<SpendingAnalyzeResponse> => {
         deps.owner(request);
         const body = analyzeBodySchema.parse(request.body ?? {});
-        const tz = normalizeTimeZone(body.timeZone);
+        const tz = resolveTz(body.timeZone);
         const today = localDateKey(new Date(), tz);
         let dates: string[];
         let cappedFrom: string | undefined;

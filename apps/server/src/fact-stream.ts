@@ -1,5 +1,6 @@
-import { sourceContentTime, type CaptureInput, type CaptureRecord } from '@mote/shared';
+import { resolveCaptureEventTime, type CaptureInput, type CaptureRecord, type EventTimeBasis } from '@mote/shared';
 import type { EvidenceStore as Store } from './evidence-store.js';
+import { localDayUtcBounds, normalizeTimeZone, splitIntervalByLocalDay } from './plugins/insight-dates.js';
 
 export type FactSource = CaptureInput['source'];
 
@@ -30,6 +31,9 @@ export interface NormalizedFact {
   readonly source: FactSource;
   readonly capturedAt: string;
   readonly occurredAt: string;
+  readonly eventEnd: string;
+  readonly eventTimeBasis: EventTimeBasis;
+  readonly eventTimeSource: string;
   readonly durationMs: number;
   readonly appId: string;
   readonly appName: string;
@@ -44,6 +48,8 @@ export interface NormalizedFact {
   readonly deviceAction?: string;
 }
 
+export type FactTimeMode = 'event' | 'event_or_added' | 'added';
+
 export interface FactStreamQuery {
   readonly after?: string;
   readonly before?: string;
@@ -51,7 +57,24 @@ export interface FactStreamQuery {
   readonly appIds?: readonly string[];
   readonly deviceId?: string;
   readonly platform?: string;
+  readonly timeMode?: FactTimeMode;
   readonly limit?: number;
+}
+
+export interface FactDayQuery {
+  readonly date: string;
+  readonly timeZone: string;
+  readonly sources?: readonly FactSource[];
+  readonly timeMode?: FactTimeMode;
+  readonly maxDated?: number;
+  readonly maxUndated?: number;
+  readonly dedupeWindowMs?: number;
+}
+
+export interface FactDayResult {
+  readonly dated: NormalizedFact[];
+  readonly undated: NormalizedFact[];
+  readonly totalMatched: number;
 }
 
 export interface FactAppDuration {
@@ -73,6 +96,7 @@ export interface FactWindow {
 
 export interface DurationFact {
   readonly capturedAt: string;
+  readonly startAt: string;
   readonly source: 'activity' | 'media';
   readonly platform: string;
   readonly appId: string;
@@ -170,6 +194,8 @@ export function normalizeCaptureFact(record: CaptureRecord): NormalizedFact {
   }
   if (!text && deviceAction) text = deviceAction;
 
+  const resolvedTime = resolveCaptureEventTime(record);
+
   return {
     id: record.id,
     deviceId: record.deviceId,
@@ -177,7 +203,10 @@ export function normalizeCaptureFact(record: CaptureRecord): NormalizedFact {
     platform: record.platform,
     source: record.source,
     capturedAt: record.capturedAt,
-    occurredAt: new Date(sourceContentTime(record)).toISOString(),
+    occurredAt: resolvedTime.effectiveAt,
+    eventEnd: resolvedTime.effectiveEnd,
+    eventTimeBasis: resolvedTime.basis,
+    eventTimeSource: resolvedTime.source,
     durationMs: measuredDurationMs(record),
     appId: record.appId ?? '',
     appName: record.appName ?? '',
@@ -198,19 +227,64 @@ export function normalizeCaptureFact(record: CaptureRecord): NormalizedFact {
  * Downstream insight plugins consume normalized cross-source facts through this port
  * rather than duplicating raw capture SQL or mutating core tables.
  */
+/** Spread-sample an ordered list to `cap` items while preserving high-signal
+ * notes/notifications and covering morning, afternoon, and evening evenly. */
+function spreadSampleFacts(facts: readonly NormalizedFact[], cap: number): NormalizedFact[] {
+  if (facts.length <= cap) return [...facts];
+  if (cap <= 0) return [];
+  const highPriority: NormalizedFact[] = [];
+  const regular: NormalizedFact[] = [];
+  for (const fact of facts) {
+    if (fact.source === 'notification' || fact.source === 'note') highPriority.push(fact);
+    else regular.push(fact);
+  }
+  const selected: NormalizedFact[] = [];
+  if (highPriority.length <= cap) {
+    selected.push(...highPriority);
+    const remaining = cap - selected.length;
+    if (remaining > 0 && regular.length > 0) {
+      const step = regular.length / remaining;
+      for (let i = 0; i < remaining; i++) {
+        selected.push(regular[Math.min(regular.length - 1, Math.floor(i * step))]!);
+      }
+    }
+  } else {
+    const step = highPriority.length / cap;
+    for (let i = 0; i < cap; i++) {
+      selected.push(highPriority[Math.min(highPriority.length - 1, Math.floor(i * step))]!);
+    }
+  }
+  return selected.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id));
+}
+
 export class FactStreamReader {
   constructor(private readonly store: Store) {}
 
-  query(args: FactStreamQuery = {}): NormalizedFact[] {
-    const clauses: string[] = [];
+  private buildWhere(args: FactStreamQuery): { where: string; params: (string | number)[]; orderBy: string } {
+    const mode: FactTimeMode = args.timeMode ?? 'event_or_added';
+    const clauses: string[] = ["COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0"];
     const params: (string | number)[] = [];
-    if (args.after) {
-      clauses.push('c.captured_at >= ?');
-      params.push(args.after);
-    }
-    if (args.before) {
-      clauses.push('c.captured_at < ?');
-      params.push(args.before);
+    if (mode === 'added') {
+      if (args.after) {
+        clauses.push('c.captured_at >= ?');
+        params.push(args.after);
+      }
+      if (args.before) {
+        clauses.push('c.captured_at < ?');
+        params.push(args.before);
+      }
+    } else {
+      if (mode === 'event') {
+        clauses.push("COALESCE(c.event_time_basis, 'observed') != 'unknown'");
+      }
+      if (args.after) {
+        clauses.push('COALESCE(c.context_end, c.context_at, c.captured_at) >= ?');
+        params.push(args.after);
+      }
+      if (args.before) {
+        clauses.push('COALESCE(c.context_at, c.captured_at) < ?');
+        params.push(args.before);
+      }
     }
     if (args.deviceId) {
       clauses.push('c.device_id = ?');
@@ -231,9 +305,17 @@ export class FactStreamReader {
       params.push(...args.appIds);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderBy = mode === 'added'
+      ? 'c.captured_at ASC, c.id ASC'
+      : 'COALESCE(c.context_at, c.captured_at) ASC, c.id ASC';
+    return { where, params, orderBy };
+  }
+
+  query(args: FactStreamQuery = {}): NormalizedFact[] {
+    const { where, params, orderBy } = this.buildWhere(args);
     const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
     const rows = this.store.db
-      .prepare(`SELECT c.id FROM captures c ${where} ORDER BY c.captured_at ASC, c.id ASC LIMIT ?`)
+      .prepare(`SELECT c.id FROM captures c ${where} ORDER BY ${orderBy} LIMIT ?`)
       .all(...params, limit) as { id: string }[];
     if (!rows.length) return [];
     const current = this.store.currentEvidenceIds(rows.map(row => row.id));
@@ -249,8 +331,78 @@ export class FactStreamReader {
     return result;
   }
 
-  /** Lightweight single-pass duration facts for activity/media summaries without loading screen/page OCR payloads. */
+  /** Read an entire local civil day using exact DST-aware UTC boundaries without
+   * morning truncation, deduplicating repetitive captures and separating dated
+   * facts from undated added-today items with an independent quota. */
+  queryDay(args: FactDayQuery): FactDayResult {
+    const tz = normalizeTimeZone(args.timeZone);
+    const { after, before } = localDayUtcBounds(args.date, args.date, tz);
+    const { where, params, orderBy } = this.buildWhere({
+      after,
+      before,
+      sources: args.sources,
+      timeMode: args.timeMode ?? 'event_or_added',
+    });
+    const dedupeWindowMs = args.dedupeWindowMs ?? 5 * 60_000;
+    const stmt = this.store.db.prepare(`SELECT c.id FROM captures c ${where} ORDER BY ${orderBy}`);
+    const datedAll: NormalizedFact[] = [];
+    const undatedAll: NormalizedFact[] = [];
+    const lastSeenKey = new Map<string, number>();
+    let totalMatched = 0;
+
+    const flushBatch = (batchIds: string[]) => {
+      if (!batchIds.length) return;
+      const current = this.store.currentEvidenceIds(batchIds);
+      const liveIds = batchIds.filter(id => current.has(id));
+      if (!liveIds.length) return;
+      const records = this.store.evidence(liveIds);
+      const byId = new Map(records.map(r => [r.id, r]));
+      for (const id of liveIds) {
+        const record = byId.get(id);
+        if (!record) continue;
+        const fact = normalizeCaptureFact(record);
+        totalMatched++;
+        if (dedupeWindowMs > 0 && fact.source !== 'notification' && fact.source !== 'note') {
+          const ts = Date.parse(fact.occurredAt);
+          const key = `${fact.source}|${fact.appId}|${fact.url ?? ''}|${fact.windowTitle.slice(0, 80)}|${fact.text.replace(/\s+/g, ' ').slice(0, 120)}`;
+          const prev = lastSeenKey.get(key);
+          if (prev !== undefined && Number.isFinite(ts) && ts - prev < dedupeWindowMs) continue;
+          if (Number.isFinite(ts)) lastSeenKey.set(key, ts);
+        }
+        if (fact.eventTimeBasis === 'unknown') undatedAll.push(fact);
+        else datedAll.push(fact);
+      }
+    };
+
+    const batch: string[] = [];
+    for (const row of stmt.iterate(...params) as Iterable<{ id: string }>) {
+      batch.push(row.id);
+      if (batch.length >= 250) {
+        flushBatch(batch.splice(0, batch.length));
+      }
+    }
+    flushBatch(batch);
+
+    const maxDated = args.maxDated ?? 400;
+    const maxUndated = args.maxUndated ?? 8;
+    return {
+      dated: spreadSampleFacts(datedAll, maxDated),
+      undated: spreadSampleFacts(undatedAll, maxUndated),
+      totalMatched,
+    };
+  }
+
+  /** Lightweight single-pass duration facts clipped to exact `[after, before)`
+   * bounds — splits multi-hour `stateSeries` and scalar `durationMs` cleanly
+   * across midnight boundaries. */
   *durationFacts(args: { after: string; before: string }): Generator<DurationFact> {
+    const afterMs = Date.parse(args.after);
+    const beforeMs = Date.parse(args.before);
+    if (!Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) return;
+    // Widen SQL scan start by 6h (max stateSeries span) and end by 5m (max scalar
+    // durationMs) so intervals crossing either boundary are clipped accurately.
+    const scanAfter = new Date(afterMs - 6 * 3600_000).toISOString();
+    const scanBefore = new Date(beforeMs + 300_000).toISOString();
     const stmt = this.store.db.prepare(`
       SELECT
         c.captured_at,
@@ -262,12 +414,13 @@ export class FactStreamReader {
         json_extract(c.json, '$.stateSeries.samples') AS samples_json
       FROM captures c
       WHERE c.captured_at >= ? AND c.captured_at < ?
+        AND COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0
         AND json_extract(c.json, '$.source') IN ('activity', 'media')
         AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id = c.id)
           OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id = c.id AND h.deleted = 0))
       ORDER BY c.captured_at ASC, c.id ASC
     `);
-    for (const raw of stmt.iterate(args.after, args.before)) {
+    for (const raw of stmt.iterate(scanAfter, scanBefore)) {
       const row = raw as {
         captured_at: string;
         source: 'activity' | 'media';
@@ -277,25 +430,77 @@ export class FactStreamReader {
         duration_ms: number | null;
         samples_json: string | null;
       };
-      let durationMs = Math.max(0, Number(row.duration_ms ?? 0));
+      const base = {
+        source: row.source,
+        platform: row.platform ?? '',
+        appId: row.app_id ?? '',
+        appName: row.app_name ?? '',
+      };
+      let emittedFromSeries = false;
       if (row.samples_json) {
         try {
-          const samples = JSON.parse(row.samples_json) as Array<{ durationMs?: number }>;
+          const samples = JSON.parse(row.samples_json) as Array<{ at?: string; durationMs?: number }>;
           if (Array.isArray(samples) && samples.length) {
-            durationMs = samples.reduce((sum, s) => sum + Math.max(0, Number(s?.durationMs ?? 0)), 0);
+            emittedFromSeries = true;
+            for (const sample of samples) {
+              const dur = Math.max(0, Number(sample?.durationMs ?? 0));
+              const endMs = Date.parse(sample?.at ?? '');
+              if (dur <= 0 || !Number.isFinite(endMs)) continue;
+              const clippedStart = Math.max(afterMs, endMs - dur);
+              const clippedEnd = Math.min(beforeMs, endMs);
+              if (clippedEnd <= clippedStart) continue;
+              yield {
+                ...base,
+                startAt: new Date(clippedStart).toISOString(),
+                capturedAt: new Date(clippedEnd).toISOString(),
+                durationMs: clippedEnd - clippedStart,
+              };
+            }
           }
         } catch {
           // fall back to scalar durationMs
         }
       }
-      yield {
-        capturedAt: row.captured_at,
-        source: row.source,
-        platform: row.platform ?? '',
-        appId: row.app_id ?? '',
-        appName: row.app_name ?? '',
-        durationMs,
-      };
+      if (!emittedFromSeries) {
+        const dur = Math.max(0, Number(row.duration_ms ?? 0));
+        const endMs = Date.parse(row.captured_at);
+        if (dur > 0 && Number.isFinite(endMs)) {
+          const clippedStart = Math.max(afterMs, endMs - dur);
+          const clippedEnd = Math.min(beforeMs, endMs);
+          if (clippedEnd > clippedStart) {
+            yield {
+              ...base,
+              startAt: new Date(clippedStart).toISOString(),
+              capturedAt: new Date(clippedEnd).toISOString(),
+              durationMs: clippedEnd - clippedStart,
+            };
+          }
+        } else if (Number.isFinite(endMs) && endMs >= afterMs && endMs < beforeMs) {
+          yield {
+            ...base,
+            startAt: row.captured_at,
+            capturedAt: row.captured_at,
+            durationMs: 0,
+          };
+        }
+      }
+    }
+  }
+
+  /** Split duration facts by local civil day across `[from, to]` in `timeZone`. */
+  *durationFactsByDay(args: { from: string; to: string; timeZone: string }): Generator<DurationFact & { date: string }> {
+    const tz = normalizeTimeZone(args.timeZone);
+    const { after, before } = localDayUtcBounds(args.from, args.to, tz);
+    for (const fact of this.durationFacts({ after, before })) {
+      const startMs = Date.parse(fact.startAt);
+      const endMs = Date.parse(fact.capturedAt);
+      if (fact.durationMs <= 0 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        continue;
+      }
+      for (const slice of splitIntervalByLocalDay(startMs, endMs, tz)) {
+        if (slice.date < args.from || slice.date > args.to) continue;
+        yield { ...fact, date: slice.date, durationMs: slice.durationMs };
+      }
     }
   }
 
