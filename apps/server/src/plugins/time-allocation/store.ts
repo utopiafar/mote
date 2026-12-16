@@ -105,10 +105,12 @@ export class TimeAllocationStore {
     return Number(this.db.prepare('DELETE FROM plugin_time_allocation_overrides WHERE app_id = ?').run(appId).changes) > 0;
   }
 
-  measureDay(date: string, timeZone: string): MeasuredDayData {
+  measureDay(date: string, timeZone: string, options?: { deviceFilter?: string }): MeasuredDayData {
     this.ensureSchema();
     const tz = normalizeTimeZone(timeZone);
     const { after, before } = localDayUtcBounds(date, date, tz);
+    const deviceFilter = options?.deviceFilter?.trim().toLowerCase() ?? '';
+    const matchesDevice = (deviceId: string) => !deviceFilter || deviceId.toLowerCase().includes(deviceFilter);
     const overrides = new Map(this.listOverrides().map(o => [o.appId, o.category]));
     const appMap = new Map<string, TimeAllocationAppEntry>();
     let totalMeasuredMs = 0;
@@ -117,6 +119,7 @@ export class TimeAllocationStore {
     // Use the exact same midnight-clipped duration stream as getSummary so
     // single-day analysis and range summaries always agree to the millisecond.
     for (const fact of this.facts.durationFacts({ after, before })) {
+      if (!matchesDevice(fact.deviceId)) continue;
       if (fact.source === 'activity' && fact.durationMs > 0) {
         totalMeasuredMs += fact.durationMs;
         const appId = fact.appId || fact.appName || 'unknown';
@@ -147,7 +150,7 @@ export class TimeAllocationStore {
       maxDated: 80,
       maxUndated: 0,
     });
-    const filteredContext = contextFacts.filter(fact => fact.source === 'media' || Boolean(fact.text.trim() || fact.url));
+    const filteredContext = contextFacts.filter(fact => matchesDevice(fact.deviceId) && (fact.source === 'media' || Boolean(fact.text.trim() || fact.url)));
 
     const apps = [...appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId));
     const categories = emptyTimeCategories();
@@ -221,9 +224,11 @@ export class TimeAllocationStore {
     return this.getStoredDay(measured.date)!;
   }
 
-  getSummary(from: string, to: string, timeZone?: string) {
+  getSummary(from: string, to: string, timeZone?: string, options?: { deviceFilter?: string }) {
     this.ensureSchema();
     const tz = normalizeTimeZone(timeZone);
+    const deviceFilter = options?.deviceFilter?.trim().toLowerCase() ?? '';
+    const matchesDevice = (deviceId: string) => !deviceFilter || deviceId.toLowerCase().includes(deviceFilter);
     const dates = expandDateRange(from, to, 90);
     const overrides = this.listOverrides();
     const overrideMap = new Map(overrides.map(o => [o.appId, o.category]));
@@ -247,6 +252,7 @@ export class TimeAllocationStore {
     const dateSet = new Set(dates);
     if (dates.length) {
       for (const fact of this.facts.durationFactsByDay({ from: dates[0], to: dates.at(-1)!, timeZone: tz })) {
+        if (!matchesDevice(fact.deviceId)) continue;
         const date = fact.date;
         if (!dateSet.has(date)) continue;
         let bucket = measuredByDate.get(date);

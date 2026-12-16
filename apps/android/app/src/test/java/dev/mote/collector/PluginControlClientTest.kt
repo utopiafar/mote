@@ -108,4 +108,38 @@ class PluginControlClientTest {
         assertTrue(runCatching { control.execute(intent) }.isFailure)
         assertEquals(1, sends)
     }
+
+    @Test fun bundledHostBuildProjectsConfigurationSchemaAndSubmitsBuildConfigurationIntent() {
+        val rawBuild = JSONObject()
+            .put("id", "bundled:climate-map")
+            .put("packageId", "mote.climate-map")
+            .put("installationId", "bundled:climate-map")
+            .put("name", "气候地图")
+            .put("version", "1.0.0")
+            .put("revision", 4)
+            .put("runtime", "host")
+            .put("retired", false)
+            .put("observed", "active")
+            .put("desired", JSONObject().put("packageId", "mote.climate-map").put("version", "1.0.0").put("configurationRevision", 1))
+            .put("blockers", JSONArray())
+            .put("issues", JSONArray())
+            .put("configuration", JSONObject().put("autoAnalyze", true).put("backfillDays", 30))
+            .put("configurationSchema", JSONArray()
+                .put(JSONObject().put("id", "autoAnalyze").put("label", "Auto analyze").put("type", "boolean"))
+                .put(JSONObject().put("id", "backfillDays").put("label", "Backfill days").put("type", "number")))
+            .put("capabilities", JSONArray())
+            .put("allowedActions", JSONArray().put("configure").put("enable").put("disable"))
+            .put("sourceConnector", false)
+        val build = PluginControlProjection.build(rawBuild)
+        assertFalse(build.sourceConnector)
+        assertTrue("configure" in build.allowedActions)
+        assertEquals(2, build.fields.size)
+        assertEquals(30, build.configuration.getInt("backfillDays"))
+
+        val intent = PluginControlClient.configureBuild(build.id, build.revision, JSONObject().put("autoAnalyze", false).put("backfillDays", 14))
+        assertEquals("/api/plugin-builds/bundled%3Aclimate-map/configuration", intent.path)
+        assertEquals("PATCH", intent.method)
+        assertEquals(4L, intent.payload().getLong("expectedRevision"))
+        assertEquals(14, intent.payload().getJSONObject("configuration").getInt("backfillDays"))
+    }
 }

@@ -1264,5 +1264,17 @@
   "已重新排队 {0} 个失败记忆任务，跳过 {1} 个暂不可重试任务。": "Requeued {0} failed Memory jobs; skipped {1} currently unavailable.",
   "已重新排队 {0} 个失败记忆任务。": "Requeued {0} failed Memory jobs.",
   "没有可立即重试的失败记忆任务（跳过 {0} 个）。": "No failed Memory jobs can be retried right now ({0} skipped).",
-  "当前没有失败的记忆任务。": "There are no failed Memory jobs right now."
+  "当前没有失败的记忆任务。": "There are no failed Memory jobs right now.",
+  "主对话记录": "Main chat",
+  "周一": "Mon",
+  "周日": "Sun",
+  "屏幕与文件采集": "Screen & file captures",
+  "当日无记录时保持留白": "Never fabricate state on empty days",
+  "录音与听记": "Recordings & minutes",
+  "快速笔记": "Quick notes",
+  "无资料日保留静夜": "Keep empty days blank",
+  "日历日程": "Calendar events",
+  "长期记忆": "Long-term memories",
+  "跟随系统默认": "Use system default",
+  "保存后立即生效，无需重启插件。": "Takes effect immediately after saving without restarting the plugin."
 }

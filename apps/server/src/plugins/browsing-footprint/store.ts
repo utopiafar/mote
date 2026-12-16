@@ -91,17 +91,35 @@ export class BrowsingFootprintStore {
     this.schemaReady = true;
   }
 
-  gatherDayFacts(date: string, timeZone: string): NormalizedFact[] {
+  gatherDayFacts(date: string, timeZone: string, options?: { includeMedia?: boolean; excludedApps?: readonly string[] }): NormalizedFact[] {
     const tz = normalizeTimeZone(timeZone);
+    const sources: Array<'ui_page' | 'screen' | 'media'> = options?.includeMedia === false
+      ? ['ui_page', 'screen']
+      : ['ui_page', 'screen', 'media'];
     const { dated, undated } = this.facts.queryDay({
       date,
       timeZone: tz,
-      sources: ['ui_page', 'screen', 'media'],
+      sources,
       timeMode: 'event_or_added',
       maxDated: 200,
       maxUndated: 4,
     });
-    return [...dated, ...undated].filter(fact => Boolean(fact.text.trim() || fact.url));
+    const excluded = (options?.excludedApps ?? []).map(token => token.trim().toLowerCase()).filter(Boolean);
+    return [...dated, ...undated].filter(fact => {
+      if (!fact.text.trim() && !fact.url) return false;
+      if (excluded.length) {
+        const hay = `${fact.appId} ${fact.appName} ${fact.url ?? ''}`.toLowerCase();
+        if (excluded.some(token => hay.includes(token))) return false;
+      }
+      return true;
+    });
+  }
+
+  pruneOlderThan(cutoffDate: string): number {
+    this.ensureSchema();
+    const items = Number(this.db.prepare('DELETE FROM plugin_browsing_footprint_items WHERE date < ?').run(cutoffDate).changes);
+    this.db.prepare('DELETE FROM plugin_browsing_footprint_digests WHERE date < ?').run(cutoffDate);
+    return items;
   }
 
   getDigest(date: string): BrowsingDayDigest | null {

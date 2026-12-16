@@ -298,16 +298,26 @@ export class PluginCenter {
     });return this.view();
   }
   private secretValue(value:string){return (this.resolveSecretReference??resolvePluginSecretReference)(value);}
-  private validateConfiguration(manifest:PluginManifest,configuration:Record<string,string|number|boolean>,complete=false){
-    const isCli=this.isCliRuntimeManifest(manifest);
-    if(Object.keys(configuration).some(key=>!manifest.configuration.some(field=>field.id===key)))throw new StoreError('Unknown plugin configuration field');
-    for(const field of manifest.configuration){const value=configuration[field.id];if(value===undefined||value===''){if(complete&&field.required)throw new StoreError('A required plugin configuration value is missing');continue;}
-      if(field.type==='number'?typeof value!=='number':field.type==='boolean'?typeof value!=='boolean':typeof value!=='string')throw new StoreError('Invalid plugin configuration value');
-      if(isCli&&field.id==='maxConcurrency'&&field.type==='number'&&(typeof value!=='number'||!Number.isInteger(value)||value<1||value>MAX_CLI_CONCURRENCY))throw new StoreError(`Max concurrency must be an integer between 1 and ${MAX_CLI_CONCURRENCY}`,422);
+  private validateConfigurationFields(schema:readonly PluginConfigurationField[],configuration:Record<string,string|number|boolean>,options:{complete?:boolean;isCli?:boolean;serviceRuntime?:boolean}={}){
+    const {complete=false,isCli=false,serviceRuntime=false}=options;
+    if(Object.keys(configuration).some(key=>!schema.some(field=>field.id===key)))throw new StoreError('Unknown plugin configuration field');
+    for(const field of schema){
+      const value=configuration[field.id];
+      if(value===undefined||value===''){if(complete&&field.required)throw new StoreError('A required plugin configuration value is missing');continue;}
+      if(field.type==='number'?typeof value!=='number'||!Number.isFinite(value):field.type==='boolean'?typeof value!=='boolean':typeof value!=='string')throw new StoreError('Invalid plugin configuration value');
+      if(field.type==='number'&&typeof value==='number'){
+        if(isCli&&field.id==='maxConcurrency'&&(!Number.isInteger(value)||value<1||value>MAX_CLI_CONCURRENCY))throw new StoreError(`Max concurrency must be an integer between 1 and ${MAX_CLI_CONCURRENCY}`,422);
+        if(field.min!==undefined&&value<field.min)throw new StoreError(`Configuration value for ${field.id} must be at least ${field.min}`,422);
+        if(field.max!==undefined&&value>field.max)throw new StoreError(`Configuration value for ${field.id} must be at most ${field.max}`,422);
+        if(field.step===1&&!Number.isInteger(value))throw new StoreError(`Configuration value for ${field.id} must be an integer`,422);
+      }
       if(field.type==='select'&&!field.options?.some(option=>option.value===value))throw new StoreError('Invalid plugin configuration option');
       if(field.type==='model-profile'&&!this.configurationAllowed?.(field,value))throw new StoreError('The referenced model profile or secret is unavailable');
-      if(field.type==='secret-reference'&&!this.configurationAllowed?.(field,value)&&!(manifest.runtime==='service'&&this.secretValue(String(value))!==undefined))throw new StoreError('The referenced model profile or secret is unavailable');
+      if(field.type==='secret-reference'&&!this.configurationAllowed?.(field,value)&&!(serviceRuntime&&this.secretValue(String(value))!==undefined))throw new StoreError('The referenced model profile or secret is unavailable');
     }
+  }
+  private validateConfiguration(manifest:PluginManifest,configuration:Record<string,string|number|boolean>,complete=false){
+    this.validateConfigurationFields(manifest.configuration,configuration,{complete,isCli:this.isCliRuntimeManifest(manifest),serviceRuntime:manifest.runtime==='service'});
   }
   /** One installed instance's non-secret configuration plus host-resolved
    * credentials. Only the reference is persisted; the value is handed to the
@@ -727,15 +737,33 @@ export class PluginCenter {
     if(apis.size!==1)throw new StoreError('A host contribution must use one declared API version',409);
     this.builds.set(key,Object.freeze({...build,contribution,requires:structuredClone(build.requires??[]),optional:structuredClone(build.optional??[])}));
   }
-  /** Register an optional bundled feature plugin that can be toggled on/off at runtime without touching core routes. */
+  private bundledConfigurationSchema(plugin:BundledPluginRegistration):PluginConfigurationField[]{
+    const raw=typeof plugin.configurationSchema==='function'?plugin.configurationSchema():(plugin.configurationSchema??[]);
+    return raw.map(field=>({...field,...(field.options?{options:field.options.map(option=>({...option}))}:{})}));
+  }
+  private persistedBundledConfiguration(plugin:BundledPluginRegistration,record:BuildInstance|undefined):Record<string,string|number|boolean>{
+    const merged:Record<string,string|number|boolean>={...(plugin.defaultConfiguration??{})};
+    for(const [key,value] of Object.entries(record?.configuration??{})){
+      if(value==='')delete merged[key];
+      else merged[key]=value;
+    }
+    return merged;
+  }
+  private effectiveBundledConfiguration(plugin:BundledPluginRegistration,record:BuildInstance|undefined):Record<string,string|number|boolean>{
+    const merged=this.persistedBundledConfiguration(plugin,record);
+    return plugin.readConfiguration?plugin.readConfiguration(merged):merged;
+  }
+  /** Register an optional bundled feature plugin that can be toggled on/off and configured at runtime without touching core routes. */
   registerBundledPlugin(plugin:BundledPluginRegistration){
     this.bundledPlugins.set(plugin.id,plugin);
-    if(!this.control.build(plugin.id)){
+    const existing=this.control.build(plugin.id);
+    if(!existing){
       const selection:BuildSelection={packageId:plugin.packageId,version:plugin.version,configurationRevision:0};
       this.control.saveBuild({
         id:plugin.id,packageId:plugin.packageId,version:plugin.version,installationId:plugin.id,kind:'native',revision:1,
         desired:plugin.defaultEnabled?selection:null,retired:false,
         observed:plugin.defaultEnabled?'starting':'stopped',blockers:[],operationId:'bootstrap:'+plugin.id,
+        ...(plugin.defaultConfiguration?{configuration:{...plugin.defaultConfiguration},configurationRevision:0}:{}),
       });
     }
   }
@@ -749,16 +777,22 @@ export class PluginCenter {
       const observed=value.observed==='active'&&!live?'blocked':value.observed;
       return {...value,observed,active:live?selection:null,blockers:value.observed==='active'&&!live?['connector_unavailable']:value.blockers,
         restartRequired:false,name:bundled.name,version:selection.version,runtime:'host',source:null,configuration:{},configurationSchema:[],
-        capabilities:[],allowedActions:['enable','disable'],package:false};
+        capabilities:[{id:'source.connector',state:live?'verified':'unknown'}],allowedActions:['enable','disable'],package:false,sourceConnector:true};
     }
     const bundledPlugin=this.bundledPlugins.get(id);
     if(bundledPlugin){
       const live=bundledPlugin.isActive();
-      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:0};
+      const configRevision=value.configurationRevision??0;
+      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:configRevision};
       const observed=value.observed==='active'&&!live?'blocked':value.observed;
+      const schema=this.bundledConfigurationSchema(bundledPlugin);
+      const configuration=this.effectiveBundledConfiguration(bundledPlugin,value);
       return {...value,observed,active:live?selection:null,blockers:value.observed==='active'&&!live?['plugin_unavailable']:value.blockers,
-        restartRequired:false,name:typeof bundledPlugin.name==='function'?bundledPlugin.name():bundledPlugin.name,version:bundledPlugin.version,runtime:'host',source:null,configuration:{},configurationSchema:[],
-        capabilities:[],allowedActions:['enable','disable'],package:false};
+        restartRequired:false,name:typeof bundledPlugin.name==='function'?bundledPlugin.name():bundledPlugin.name,version:bundledPlugin.version,runtime:'host',source:null,
+        configuration,configurationSchema:schema,
+        capabilities:[...(bundledPlugin.capabilities??[])],
+        allowedActions:[...(schema.length?['configure' as const]:[]),'enable','disable'],
+        package:false,sourceConnector:Boolean(bundledPlugin.sourceConnector)};
     }
     const record=value as StoredBuild,worker=record.kind==='package'||record.kind==='instance',pkg=record.package??(worker?this.packageBuild(record.packageId)?.package:undefined),
       instance=record.instance?.view,native=!record.kind||record.kind==='native';
@@ -837,11 +871,11 @@ export class PluginCenter {
     const bundledPlugin=this.bundledPlugins.get(id);
     if(bundledPlugin){
       if(!prior)throw new StoreError('Bundled plugin is unavailable',503);
-      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:0};
+      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:prior.configurationRevision??0};
       if(input.selection&&input.selection.packageId!==selection.packageId)throw new StoreError('Choose the bundled plugin build',409);
       const applied=this.command('build:'+id,input,()=>this.control.build(id)!.revision,()=>{
         const record=this.control.build(id)!;
-        record.desired=input.selection?selection:null;record.revision++;record.operationId=input.operationId;
+        record.desired=input.selection?{...selection,configurationRevision:record.configurationRevision??0}:null;record.revision++;record.operationId=input.operationId;
         record.observed=input.selection?'starting':'draining';record.blockers=[];this.control.saveBuild(record);
       });
       if(applied){
@@ -849,8 +883,11 @@ export class PluginCenter {
         const task=before.catch(()=>{}).then(async()=>{
           if(this.control.build(id)?.operationId!==input.operationId||!this.accepting)return;
           try{
-            if(input.selection)await bundledPlugin.enable();
-            else await bundledPlugin.disable();
+            const latest=this.control.build(id)!;
+            if(input.selection){
+              await bundledPlugin.onConfigure?.(this.persistedBundledConfiguration(bundledPlugin,latest));
+              await bundledPlugin.enable();
+            }else await bundledPlugin.disable();
             const record=this.control.build(id)!;
             if(record.operationId!==input.operationId||!this.accepting)return;
             const live=bundledPlugin.isActive();
@@ -927,6 +964,46 @@ export class PluginCenter {
     }else if(!applied)await this.applying.get(id);
     return this.buildView(id);
   }
+  /** Persist and hot-apply declarative configuration for a bundled host plugin
+   * using the same field validation rules and revision concurrency as external packages. */
+  async configureBuild(id:string,raw:unknown):Promise<PluginBuildView>{
+    const input=memoryControlCommandSchema.extend({configuration:configurationSchema}).strict().parse(raw);
+    const bundledPlugin=this.bundledPlugins.get(id);
+    if(!bundledPlugin)throw new StoreError('Configurable host build not found',404);
+    const schema=this.bundledConfigurationSchema(bundledPlugin);
+    if(!schema.length)throw new StoreError('This host build has no configurable settings',409);
+    const prior=this.control.build(id);
+    if(!prior)throw new StoreError('Build instance not found',404);
+    let nextEffective:Record<string,string|number|boolean>|undefined;
+    const applied=this.command('configure-build:'+id,input,()=>this.control.build(id)!.revision,()=>{
+      const record=this.control.build(id)!;
+      this.validateConfigurationFields(schema,input.configuration,{complete:true});
+      const sanitized=Object.fromEntries(Object.entries(input.configuration).filter(([,value])=>value!==''));
+      const nextConfig:Record<string,string|number|boolean>={...(bundledPlugin.defaultConfiguration??{}),...sanitized};
+      for(const field of schema){
+        if(input.configuration[field.id]===''||!(field.id in input.configuration)){
+          if(field.type==='model-profile'||field.type==='text'||field.type==='secret-reference')delete nextConfig[field.id];
+        }
+      }
+      record.configuration=nextConfig;
+      record.configurationRevision=(record.configurationRevision??0)+1;
+      record.revision++;
+      record.operationId=input.operationId;
+      if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
+      this.control.saveBuild(record);
+      nextEffective=this.persistedBundledConfiguration(bundledPlugin,record);
+    });
+    if(applied&&nextEffective){
+      const before=this.applying.get(id)??Promise.resolve();
+      const task=before.catch(()=>{}).then(async()=>{
+        if(!this.accepting)return;
+        await bundledPlugin.onConfigure?.(nextEffective!);
+      });
+      this.applying.set(id,task);
+      try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
+    }else await this.applying.get(id);
+    return this.buildView(id);
+  }
   /** Trusted next-start assembly calls this once. Online restart-only commands
    * never invoke it, and receipt replay never retries a failed factory. */
   async startBuilds(){
@@ -937,6 +1014,7 @@ export class PluginCenter {
       const bundledPlugin=this.bundledPlugins.get(record.id);
       if(bundledPlugin){
         try{
+          await bundledPlugin.onConfigure?.(this.persistedBundledConfiguration(bundledPlugin,record));
           if(record.desired)await bundledPlugin.enable();
           else await bundledPlugin.disable();
           const live=bundledPlugin.isActive();
@@ -1090,6 +1168,12 @@ export interface BundledPluginRegistration {
   readonly version:string;
   readonly defaultEnabled:boolean;
   readonly pages?:readonly BundledPluginPage[];
+  readonly configurationSchema?:readonly PluginConfigurationField[]|(()=>readonly PluginConfigurationField[]);
+  readonly defaultConfiguration?:Readonly<Record<string,string|number|boolean>>;
+  readonly capabilities?:readonly PluginCapability[];
+  readonly sourceConnector?:boolean;
+  readConfiguration?(persisted:Readonly<Record<string,string|number|boolean>>):Record<string,string|number|boolean>;
+  onConfigure?(configuration:Readonly<Record<string,string|number|boolean>>):Promise<void>|void;
   isActive():boolean;
   enable():Promise<void>|void;
   disable():Promise<void>|void;

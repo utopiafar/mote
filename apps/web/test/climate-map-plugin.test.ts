@@ -27,6 +27,7 @@ Object.assign(globalThis, {
 const { createRoot } = await import('react-dom/client');
 const { ClimateMapPage } = await import('../src/plugins/climate-map/ClimateMapPage.js');
 const { SkillsPage } = await import('../src/plugins/plugin-center/SkillsPage.js');
+const { PluginCenter } = await import('../src/plugins/plugin-center/PluginCenter.js');
 const { webFeatures } = await import('../src/features/registry.js');
 const { primaryDestination, isSettingsContext } = await import('../src/WorkspaceNavigation.js');
 const { climateMap } = await import('../src/plugins/climate-map/plugin.js');
@@ -444,4 +445,107 @@ test('ClimateMapPage note save preserves blank weather, shows truncated evidence
   assert.equal(writes.length, 1);
   assert.equal(writes[0]!.body.ownerNote, 'Quiet day note');
   assert.equal(writes[0]!.body.weather, undefined, 'must not coerce blank weather to steady');
+});
+
+test('SkillsPage opens unified settings modal for configurable bundled builds and PluginCenter only shows Data Sources on connector builds', async t => {
+  let savedConfig: Record<string, unknown> | undefined;
+  const insightBuild: PluginBuildView = {
+    id: CLIMATE_MAP_BUILD_ID,
+    packageId: CLIMATE_MAP_PLUGIN_ID,
+    installationId: CLIMATE_MAP_BUILD_ID,
+    revision: 2,
+    desired: { packageId: CLIMATE_MAP_PLUGIN_ID, version: '1.0.0', configurationRevision: 0 },
+    retired: false,
+    observed: 'active',
+    blockers: [],
+    operationId: 'op-1',
+    restartRequired: false,
+    name: '气候地图',
+    version: '1.0.0',
+    runtime: 'host',
+    source: null,
+    configuration: { autoAnalyze: true, backfillDays: 30, modelProfileId: '' },
+    configurationSchema: [
+      { id: 'autoAnalyze', label: '自动后台分析', type: 'boolean' },
+      { id: 'backfillDays', label: '首次/回溯分析天数', type: 'number', min: 1, max: 365, step: 1 },
+      { id: 'modelProfileId', label: '分析模型配置', type: 'model-profile' },
+    ],
+    capabilities: [{ id: 'insight.page', state: 'verified' }],
+    issues: [],
+    allowedActions: ['configure', 'enable', 'disable'],
+    package: false,
+    sourceConnector: false,
+  };
+  const connectorBuild: PluginBuildView = {
+    ...insightBuild,
+    id: 'bundled:gmail',
+    packageId: 'mote.connector.gmail',
+    installationId: 'bundled:gmail',
+    name: 'Gmail',
+    configuration: {},
+    configurationSchema: [],
+    allowedActions: ['enable', 'disable'],
+    sourceConnector: true,
+  };
+
+  const api = {
+    request: async (path: string, init?: RequestInit) => {
+      if (path === '/api/plugins') {
+        return { revision: 1, installation: { supported: true, runtime: 'service', restartRequired: false }, packages: [], instances: [], builds: [insightBuild, connectorBuild], catalog: [], sourceContributions: [] };
+      }
+      if (path === '/api/plugin-builds') return [insightBuild, connectorBuild];
+      if (path === '/api/configuration') {
+        return { version: 1, revision: 1, configFile: 'g', domains: [{ id: 'ui', saved: { pinnedPages: [] }, effective: { pinnedPages: [] }, fields: [], status: 'applied' }], lastError: null, profile: 'f', runtime: 'native', hostConfigFile: null, ownerCredential: { configured: true, source: 'programmatic' }, baseDir: '/g', readOnly: false, restartRequired: false, description: 'g', storage: { dataDir: '/g', sqlitePath: '/g/db', assetDir: '/g/a', logDir: '/g/l', kind: 'local-directory', source: null, mountPath: null, description: 'g' } };
+      }
+      if (path === '/api/model-settings') {
+        return { revision: 1, profiles: [{ id: 'prof-1', name: 'Fast Model' }] };
+      }
+      if (path === `/api/plugin-builds/${encodeURIComponent(CLIMATE_MAP_BUILD_ID)}/configuration` && init?.method === 'PATCH') {
+        savedConfig = JSON.parse(String(init.body));
+        return { ...insightBuild, revision: insightBuild.revision + 1, configuration: (savedConfig as { configuration: Record<string, unknown> }).configuration };
+      }
+      if (path === '/api/memory-spaces/default/binding') {
+        return { revision: 1, generation: 1, mode: 'modules', modules: [], activePlan: { id: 'p', name: 'Default', mode: 'modules', modules: [], capabilities: [], available: true, allowedActions: [] }, plans: [], admission: { desired: true, state: 'enabled', generation: 1, queued: 0, running: 0, checkpointed: 0, resultUnknown: 0 }, allowedActions: [] };
+      }
+      if (path === '/api/model-authorization') return { authorization: { revision: 1, state: 'on' } };
+      return {};
+    },
+  } as unknown as Api;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => { await act(async () => root.unmount()); container.remove(); });
+
+  await act(async () => {
+    root.render(React.createElement(SkillsPage, { api, pages: [] }));
+    await tick();
+    await tick();
+  });
+
+  const insightRow = container.querySelector<HTMLElement>(`[data-skill-id="build:${CLIMATE_MAP_BUILD_ID}"]`)!;
+  assert.ok(insightRow.textContent!.includes('自动分析'), 'shows auto-analysis badge when enabled');
+  const settingsBtn = insightRow.querySelector<HTMLButtonElement>('button.skills-configure-button');
+  assert.ok(settingsBtn, 'SkillsPage renders unified Settings button on configurable bundled build');
+
+  await act(async () => { settingsBtn.click(); await tick(); await tick(); });
+  const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+  assert.ok(dialog, 'unified configuration modal opens for bundled build');
+  const submitBtn = dialog.querySelector<HTMLButtonElement>('button.primary')!;
+  await act(async () => { submitBtn.click(); await tick(); await tick(); });
+  assert.ok(savedConfig, 'submits PATCH /api/plugin-builds/:id/configuration');
+  assert.equal((savedConfig as { expectedRevision: number }).expectedRevision, 2);
+
+  // Also verify PluginCenter hides Data Sources button on insight plugins, keeps it on connector builds
+  window.location.hash = '#/skills?tab=installed';
+  await act(async () => {
+    root.render(React.createElement(PluginCenter, { api, onPage: () => {} }));
+    await tick();
+    await tick();
+  });
+  const pcInsightRow = container.querySelector<HTMLElement>(`[data-build-id="${CLIMATE_MAP_BUILD_ID}"]`)!;
+  const pcConnRow = container.querySelector<HTMLElement>(`[data-build-id="bundled:gmail"]`)!;
+  assert.ok(!pcInsightRow.textContent!.includes('数据来源'), 'insight build never displays spurious Data Sources button');
+  assert.ok(pcInsightRow.textContent!.includes('配置'), 'insight build displays Configure button in PluginCenter');
+  assert.ok(pcConnRow.textContent!.includes('数据来源'), 'connector build still displays Data Sources button');
 });

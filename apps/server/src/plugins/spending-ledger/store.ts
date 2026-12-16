@@ -76,7 +76,7 @@ export class SpendingLedgerStore {
     this.schemaReady = true;
   }
 
-  gatherDayFacts(date: string, timeZone: string): NormalizedFact[] {
+  gatherDayFacts(date: string, timeZone: string, options?: { undatedImportPolicy?: 'annotated' | 'exclude' }): NormalizedFact[] {
     const tz = normalizeTimeZone(timeZone);
     const { dated, undated } = this.facts.queryDay({
       date,
@@ -84,7 +84,7 @@ export class SpendingLedgerStore {
       sources: ['notification', 'ui_page', 'screen', 'note', 'file'],
       timeMode: 'event_or_added',
       maxDated: 200,
-      maxUndated: 8,
+      maxUndated: options?.undatedImportPolicy === 'exclude' ? 0 : 8,
     });
     return [...dated, ...undated].filter(fact => Boolean(fact.text.trim()));
   }
@@ -97,9 +97,10 @@ export class SpendingLedgerStore {
     return Boolean(row?.analyzed_at);
   }
 
-  saveInferredDay(date: string, timeZone: string, drafts: readonly SpendingEntryDraft[]): number {
+  saveInferredDay(date: string, timeZone: string, drafts: readonly SpendingEntryDraft[], options?: { minAmount?: number }): number {
     this.ensureSchema();
     const now = new Date().toISOString();
+    const minAmount = options?.minAmount && Number.isFinite(options.minAmount) && options.minAmount > 0 ? options.minAmount : 0;
     let added = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -117,7 +118,7 @@ export class SpendingLedgerStore {
       `);
 
       for (const draft of drafts) {
-        if (!Number.isFinite(draft.amount) || draft.amount <= 0) continue;
+        if (!Number.isFinite(draft.amount) || draft.amount <= 0 || draft.amount < minAmount) continue;
         const id = stableEntryId(date, draft);
         if (existsStmt.get(id)) continue;
         const category: SpendingCategory = SPENDING_CATEGORIES.includes(draft.category) ? draft.category : 'other';

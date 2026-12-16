@@ -57,6 +57,14 @@ export function registerPluginControlHttp(app: FastifyInstance, {plugins, bindin
       throw error;
     }
   });
+  app.patch('/api/plugin-builds/:id/configuration', async request => {
+    owner(request);
+    try{return await plugins.configureBuild(id(request),request.body);}
+    catch(error){
+      if(error instanceof PluginHostError&&['stale_scope','revoked','cancelled'].includes(error.code))throw new StoreError('Plugin host operation is unavailable',503);
+      throw error;
+    }
+  });
   app.post('/api/plugin-builds/:id/retire', async request => { owner(request); return plugins.retireBuild(id(request), request.body); });
 
   app.get('/api/memory-spaces/default/binding', async (request, reply) => { owner(request); return sendConditionalJson(request, reply, bindings.view()); });

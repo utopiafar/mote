@@ -16,6 +16,9 @@ export type BrowsingModelRunner = (input: {
   timeZone: string;
   locale: string;
   facts: readonly NormalizedFact[];
+  executionLane?: 'interactive' | 'background';
+  modelProfileId?: string;
+  evidenceIds?: readonly string[];
   signal: AbortSignal;
 }) => Promise<BrowsingAnalysisOutput>;
 
@@ -129,7 +132,7 @@ export function inferBrowsingHeuristic(facts: readonly NormalizedFact[]): Browsi
 export function createQueryAgentBrowsingRunner(
   queryAgent: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>,
 ): BrowsingModelRunner {
-  return async ({ date, timeZone, locale, facts, signal }) => {
+  return async ({ date, timeZone, locale, facts, executionLane, modelProfileId, evidenceIds, signal }) => {
     const byId = new Map(facts.map(f => [f.id, f]));
     const question = buildBrowsingPrompt({ date, timeZone, locale, facts });
     const result = await queryAgent(
@@ -137,7 +140,9 @@ export function createQueryAgentBrowsingRunner(
         question,
         timeZone,
         signal,
-        executionLane: 'interactive',
+        executionLane: executionLane ?? 'interactive',
+        ...(modelProfileId ? { modelProfileId } : {}),
+        ...(evidenceIds?.length ? { evidenceIds: [...evidenceIds] } : {}),
         hostRetrieval: 'none',
         hostToolSelection: [],
         responseMode: 'other',

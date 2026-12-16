@@ -1099,7 +1099,7 @@ export function ClimateMapPage({
           <div className="cm-setting-row">
             <div>
               <div className="cm-setting-title">{moteText('插件启停与侧栏固定')}</div>
-              <div className="cm-setting-desc">{moteText('在插件与扩展中随时开关本插件')}</div>
+              <div className="cm-setting-desc">{moteText('在插件与扩展中配置自动分析、回溯天数、模型与侧栏固定')}</div>
             </div>
             <a className="cm-btn" href={pageHash('skills')}>
               <Settings2 size={14} aria-hidden="true" />
