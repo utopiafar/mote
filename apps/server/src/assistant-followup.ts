@@ -33,6 +33,7 @@ const automaticContextBytes=Math.floor(BATCH_CONTEXT_MAX_BYTES*0.8);
 const automaticBackfillMaxAgeMs=14*86_400_000;
 const deferredBackoffBaseMs=30_000;
 const deferredBackoffMaxMs=900_000;
+const automaticConflictMaxRetries=2;
 const catalogPaddingScanLimit=120;
 function isHistoricalBackfill(contentAt:string,ingestedAt:string){
  if(!contentAt||!ingestedAt)return false;
@@ -108,6 +109,12 @@ function followupRejectReason(error:unknown,phase?:RejectPhase):RejectReason{
  if(phase==='cards'&&error instanceof StoreError&&error.statusCode===409)return 'card_identity';
  return 'unclassified';
 }
+/** 409 conflicts caused by concurrent state drift during an automatic follow-up
+ * run, safe for bounded automatic re-analysis with a fresh snapshot. */
+const recoverableConflictReasons=new Set<RejectReason>([
+ 'memory_changed','cards_changed','commitments_changed','matter_changed',
+ 'understanding_changed','observation_changed','owner_question_changed','source_context_changed',
+]);
 
 const uuid=z.string().uuid();
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
@@ -262,6 +269,7 @@ export class AssistantFollowup {
  private readonly understanding:AssistantUnderstandingReader;
  private readonly files:FileObservationReader;
  private readonly deferredBackoff=new Map<string,{attempts:number;nextAt:number;stamp:string}>();
+ private readonly conflictRetries=new Map<string,number>();
  private readonly isolatedWorkIds=new Set<string>();
  private polling?:Promise<void>;
  private rerun=false;
@@ -501,7 +509,9 @@ export class AssistantFollowup {
   const memoryRecords=this.reader.memories.readEvidence(unique(memoryPage.items.flatMap(memory=>memory.evidenceIds)));
   const pins=liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
    ...this.materials.contextsForEvidence(memoryRecords).map(context=>context.sourceContextDeclarations)]));
-  const currentRecords=this.reader.memories.readCurrentEvidence(contextDependencies),evidenceIds=unique(currentRecords.map(record=>record.id));
+  const currentRecords=this.reader.memories.readCurrentEvidence(contextDependencies);
+  const currentRecordIds=new Set(currentRecords.map(record=>record.id));
+  const evidenceIds=unique(contextDependencies.filter(id=>currentRecordIds.has(id)));
   const timeZone=this.resolveTimeZone(undefined,scope.timeZone);
   this.prepareRequest(withAssistantCardOutput({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},outputSchema,followupOutputFormat),originals,capacity,input.materialRefs.length===1,currentRecords);
   await yieldTurn();assertActive();
@@ -858,9 +868,11 @@ export class AssistantFollowup {
    }
    if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
    try{
+    const completedWorkIds=(this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId) as {task_id:string}[]).map(entry=>entry.task_id);
     const result=await this.finish(task.id,active);
     await yieldTurn();active();
     changes.complete(batchId,result);
+    for(const id of completedWorkIds)this.conflictRetries.delete(id);
     this.pruneSettledAutomaticFollowup(task.operationId);
     this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
      sizes:{workItems:Number(row.work_count),cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
@@ -868,15 +880,43 @@ export class AssistantFollowup {
    catch(error){active();this.reportFailure(task.id,error,undefined,'save',{batchId});
     const current=this.tasks.get(task.id);
     const canSplit=!['stale','cancelled','succeeded','blocked'].includes(current.state);
-    const released=canSplit?changes.releaseForSplit(batchId):[];
-    this.transaction(()=>{
-     const refreshed=this.tasks.get(task.id);
-     const nextTaskState=released.length?'cancelled':'blocked';
-     if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
-     if(!released.length)changes.settle(batchId,'blocked');
-    });
-    this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-     sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
+    let released=canSplit?changes.releaseForSplit(batchId):[];
+    let conflictRetried=false;
+    // Bounded automatic retry for single-item state-drift 409 conflicts so
+    // concurrent card/memory updates don't leave valid work stranded in blocked.
+    if(!released.length&&canSplit&&this.control?.view().state==='on'&&error instanceof StoreError&&error.statusCode===409){
+     const reason=followupRejectReason(error);
+     if(recoverableConflictReasons.has(reason)){
+      const workRow=this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').get(batchId) as {task_id:string}|undefined;
+      const used=workRow?(this.conflictRetries.get(workRow.task_id)??0):automaticConflictMaxRetries;
+      if(workRow&&used<automaticConflictMaxRetries){
+       const retriedIds=changes.releaseBlockedBatch(batchId,()=>{
+        this.batch.supersede(batchId);
+        const refreshed=this.tasks.get(task.id);
+        if(!['stale','cancelled','succeeded'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+       });
+       if(retriedIds.length){
+        if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workRow.task_id)){
+         const first=this.conflictRetries.keys().next().value;if(first!==undefined)this.conflictRetries.delete(first);
+        }
+        this.conflictRetries.set(workRow.task_id,used+1);
+        released=retriedIds;conflictRetried=true;
+        this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,attempt:used+1,
+         sizes:{conflictAutoRetry:1,released:retriedIds.length}},'info');
+       }
+      }
+     }
+    }
+    if(!conflictRetried){
+     this.transaction(()=>{
+      const refreshed=this.tasks.get(task.id);
+      const nextTaskState=released.length?'cancelled':'blocked';
+      if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
+      if(!released.length)changes.settle(batchId,'blocked');
+     });
+     this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
+      sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
+    }
     if(released.length)this.pruneSettledAutomaticFollowup(task.operationId);
     for(const id of released){
      if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
@@ -890,25 +930,45 @@ export class AssistantFollowup {
   const nowMs=this.clockMs();
   let cachedGlobalStamp:string|undefined;
   const currentGlobalStamp=()=>cachedGlobalStamp??=this.globalBackoffStamp();
+  let reviewable:Awaited<ReturnType<AssistantChangeFeed['selectReady']>>=[];
+  for(let round=0;round<5;round++){
    const ready=await changes.selectReady(5,
-   input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),
-   active,
-   row=>{
-    if(excluded.has(row.sourceId))return false;
-    // Bulk archive imports ('upload') and historical backfills older than 14 days
-    // at ingestion stay searchable and Memory-eligible without crowding out
-    // real-time automatic Feed/Goals follow-up.
-    if(row.sourceKind==='upload'||isHistoricalBackfill(row.contentAt,row.ingestedAt))return false;
-    if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
-    if(!this.deferredBackoff.has(row.taskId))return true;
-    return !this.isDeferred(row.taskId,nowMs,this.backoffStamp({materialId:row.materialId,captureId:row.captureId},currentGlobalStamp()));
-   },{requireMaterial:true,excludeSourceKinds:['upload'],excludeSourceIds:[...excluded],maxBackfillAgeMs:automaticBackfillMaxAgeMs});
-  if(!ready.length)return;
-  const isIsolated=(candidate:(typeof ready)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
-  const nextSelection=(pool:typeof ready)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));
-  let selected=nextSelection(ready),includeCatalog=selected.length>0&&!isIsolated(selected[0]);
+    input=>Boolean(input.material)&&!excluded.has(input.sourceId)&&this.allowsAutomatic(input.evidenceIds),
+    active,
+    row=>{
+     if(excluded.has(row.sourceId))return false;
+     // Bulk archive imports ('upload') and historical backfills older than 14 days
+     // at ingestion stay searchable and Memory-eligible without crowding out
+     // real-time automatic Feed/Goals follow-up.
+     if(row.sourceKind==='upload'||isHistoricalBackfill(row.contentAt,row.ingestedAt))return false;
+     if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
+     if(!this.deferredBackoff.has(row.taskId))return true;
+     return !this.isDeferred(row.taskId,nowMs,this.backoffStamp({materialId:row.materialId,captureId:row.captureId},currentGlobalStamp()));
+    },{requireMaterial:true,excludeSourceKinds:['upload'],excludeSourceIds:[...excluded],maxBackfillAgeMs:automaticBackfillMaxAgeMs});
+   if(!ready.length)return;
+   // Finished audio recordings with zero speech text, zero semantic products,
+   // no previous file revision, and no linked cards cannot support grounded
+   // Dynamics items; settle them cleanly without spending a model call.
+   let skippedEmpty=0;
+   for(const candidate of ready){
+    if(this.isEmptySilentRecording(candidate,all)&&changes.settleEmpty(candidate.task.id)){
+     this.deferredBackoff.delete(candidate.task.id);
+     this.isolatedWorkIds.delete(candidate.task.id);
+     this.conflictRetries.delete(candidate.task.id);
+     skippedEmpty++;
+     this.diagnostics?.record('agent.followup_lifecycle',{jobId:candidate.task.id,sizes:{skippedEmptyRecording:1}},'info');
+     continue;
+    }
+    reviewable.push(candidate);
+   }
+   if(reviewable.length||!skippedEmpty)break;
+  }
+  if(!reviewable.length)return;
+  const isIsolated=(candidate:(typeof reviewable)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
+  const nextSelection=(pool:typeof reviewable)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));
+  let selected=nextSelection(reviewable),includeCatalog=selected.length>0&&!isIsolated(selected[0]);
   this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0]?.task.id,
-   sizes:{pending:pending.length,ready:ready.length,selected:selected.length,includeCatalog:includeCatalog?1:0,isolated:selected[0]&&isIsolated(selected[0])?1:0}},'debug');
+   sizes:{pending:pending.length,ready:reviewable.length,selected:selected.length,includeCatalog:includeCatalog?1:0,isolated:selected[0]&&isIsolated(selected[0])?1:0}},'debug');
   while(selected.length){
    try{await this.consumeGroup(changes,selected,excluded,all,active,includeCatalog);for(const item of selected)this.isolatedWorkIds.delete(item.task.id);return;}
    catch(error){active();
@@ -935,9 +995,41 @@ export class AssistantFollowup {
     this.recordDeferred(selected[0].task.id,this.clockMs(),stamp);
     const deferred=this.deferredBackoff.get(selected[0].task.id);
     this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,attempt:deferred?.attempts,delayMs:deferred?Math.max(0,deferred.nextAt-this.clockMs()):undefined,
-     sizes:{deferred:1,remainingReady:ready.length-ready.indexOf(selected[0])-1}},'debug');
-    selected=nextSelection(ready.slice(ready.indexOf(selected[0])+1));includeCatalog=false;
+     sizes:{deferred:1,remainingReady:reviewable.length-reviewable.indexOf(selected[0])-1}},'debug');
+    selected=nextSelection(reviewable.slice(reviewable.indexOf(selected[0])+1));includeCatalog=false;
    }
+  }
+ }
+ private isEmptySilentRecording(candidate:ReturnType<AssistantChangeFeed['ready']>[number],all:QueryScope):boolean{
+  const ref=candidate.input.material?.ref;
+  if(!ref)return false;
+  let view:ReturnType<AssistantUnderstandingReader['read']>;
+  try{view=this.understanding.read({ref,scope:all,limit:10});}catch{return false;}
+  if(view.coverage.extraction.status!=='ready'||view.material.coverage.state!=='complete'||view.products.length>0)return false;
+  const records=this.store.evidenceMetadata(view.disclosureDependencies.ids);
+  const fileRecords=records.filter(record=>record.source==='file'&&record.provenance);
+  if(!fileRecords.length||!fileRecords.every(record=>Boolean(record.provenance?.mimeType?.startsWith('audio/'))))return false;
+  for(const record of fileRecords){
+   try{if(this.files.read({captureId:record.id,scope:all}).previous)return false;}catch{return false;}
+  }
+  if(this.cards.review({kind:'selection',evidenceIds:view.disclosureDependencies.ids}).items.length>0)return false;
+  if(!view.material.textLength)return true;
+  const page=this.reader.materialRead({ref,...all,offset:0,length:Math.min(view.material.textLength,12000)});
+  const spans=page.spans.filter(span=>span.kind==='text'&&span.evidenceId&&span.evidenceOffset!==undefined);
+  if(!spans.length)return true;
+  const current=new Map(this.reader.memories.readCurrentEvidence(unique(spans.map(span=>span.evidenceId!))).map(record=>[record.id,record]));
+  const windows=spans.flatMap(span=>{
+   const record=current.get(span.evidenceId!);
+   const length=Math.min(span.pageRange.end-span.pageRange.start,(record?.ocrText.length??0)-span.evidenceOffset!);
+   return length<1?[]:[{id:span.evidenceId!,offset:span.evidenceOffset!,length,start:span.pageRange.start}];
+  });
+  if(!windows.length)return true;
+  try{
+   const selected=this.understanding.readOriginals({ref,scope:all,ranges:windows});
+   return !selected.some((original,index)=>Boolean(original&&original.quote===page.text.slice(windows[index]!.start,windows[index]!.start+windows[index]!.length)));
+  }catch(error){
+   if(error instanceof StoreError&&(error.statusCode===404||error.statusCode===416))return true;
+   return false;
   }
  }
  private readonly reportedFailures=new WeakSet<object>();
@@ -1382,19 +1474,53 @@ export class AssistantFollowup {
   if(activityError)throw new StoreError(activityError,409);
   phase='memory_check';
   // Re-read the external Memory provider before the synchronous transaction.
-  const memory=await readCurrentMemoryPage(this.reader,snapshot.input.scope,{level:'detail',limit:10,asOf:this.now()});
-  if(JSON.stringify(memory.items.map(item=>[item.id,item.version,item.fingerprint]))!==JSON.stringify(snapshot.memoryRevisions.map(item=>[item.id,item.version,item.fingerprint]))){
-   // Counts only: how the bounded recent-memory page moved during the run.
-   const before=new Map(snapshot.memoryRevisions.map(item=>[item.id,`${item.version}:${item.fingerprint}`]));
-   const after=new Map(memory.items.map(item=>[item.id,`${item.version}:${item.fingerprint}`]));
-   const citedMemoryIds=new Set(output.commitments.map(item=>item.changes.personMemoryId).filter((id):id is string=>Boolean(id)));
-   rejectSizes={memoryBefore:before.size,memoryAfter:after.size,
-    memoryAdded:[...after.keys()].filter(id=>!before.has(id)).length,memoryRemoved:[...before.keys()].filter(id=>!after.has(id)).length,
-    memoryRevised:[...after].filter(([id,value])=>before.has(id)&&before.get(id)!==value).length,
-    memoryOrderChanged:[...before.keys()].filter(id=>after.has(id)).join()!==[...after.keys()].filter(id=>before.has(id)).join()?1:0,
-    outputCards:output.cards.length,outputCommitments:output.commitments.length,outputActivities:output.activities.length,outputRecordingItems:output.recordingItems.length,
-    outputCitedMemories:citedMemoryIds.size,outputCitedChangedMemories:[...citedMemoryIds].filter(id=>before.get(id)!==after.get(id)).length};
-   throw new StoreError('Memory changed; analyze again',409);
+  const asOfNow=this.now();
+  const memory=await readCurrentMemoryPage(this.reader,snapshot.input.scope,{level:'detail',limit:10,asOf:asOfNow});
+  let pinnedMemories=memory.items;
+  if(snapshot.input.mode.kind==='briefing'){
+   if(JSON.stringify(memory.items.map(item=>[item.id,item.version,item.fingerprint]))!==JSON.stringify(snapshot.memoryRevisions.map(item=>[item.id,item.version,item.fingerprint]))){
+    const before=new Map(snapshot.memoryRevisions.map(item=>[item.id,`${item.version}:${item.fingerprint}`]));
+    const after=new Map(memory.items.map(item=>[item.id,`${item.version}:${item.fingerprint}`]));
+    const citedMemoryIds=new Set(output.commitments.map(item=>item.changes.personMemoryId).filter((id):id is string=>Boolean(id)));
+    rejectSizes={memoryBefore:before.size,memoryAfter:after.size,
+     memoryAdded:[...after.keys()].filter(id=>!before.has(id)).length,memoryRemoved:[...before.keys()].filter(id=>!after.has(id)).length,
+     memoryRevised:[...after].filter(([id,value])=>before.has(id)&&before.get(id)!==value).length,
+     memoryOrderChanged:[...before.keys()].filter(id=>after.has(id)).join()!==[...after.keys()].filter(id=>before.has(id)).join()?1:0,
+     outputCards:output.cards.length,outputCommitments:output.commitments.length,outputActivities:output.activities.length,outputRecordingItems:output.recordingItems.length,
+     outputCitedMemories:citedMemoryIds.size,outputCitedChangedMemories:[...citedMemoryIds].filter(id=>before.get(id)!==after.get(id)).length};
+    throw new StoreError('Memory changed; analyze again',409);
+   }
+  }else{
+   // For change reviews, verify every pinned memory the model actually saw is
+   // still current and unchanged (even if unrelated background memories pushed
+   // it past the top-10 page), and still fence new owner corrections or
+   // standing constraints overlapping this snapshot.
+   const pageById=new Map(memory.items.map(item=>[item.id,item]));
+   const verifiedPins:typeof memory.items=[];
+   let pinMissing=0,pinRevised=0;
+   for(const pin of snapshot.memoryRevisions){
+    const current=pageById.get(pin.id)??(await readCurrentMemoryPage(this.reader,snapshot.input.scope,{id:pin.id,level:'detail',limit:1,asOf:asOfNow})).items[0];
+    if(!current){pinMissing++;continue;}
+    if(current.version!==pin.version||current.fingerprint!==pin.fingerprint){pinRevised++;continue;}
+    verifiedPins.push(current);
+   }
+   const pinIds=new Set(snapshot.memoryRevisions.map(pin=>pin.id));
+   const snapshotDepSet=new Set(snapshot.dependencies);
+   const conflictingNew=memory.items.filter(item=>!pinIds.has(item.id)&&(Boolean(item.correction)||item.contextPriority==='standing')&&item.evidenceIds.some((id:string)=>snapshotDepSet.has(id)));
+   if(pinMissing>0||pinRevised>0||conflictingNew.length>0){
+    const citedMemoryIds=new Set(output.commitments.map(item=>item.changes.personMemoryId).filter((id):id is string=>Boolean(id)));
+    rejectSizes={memoryBefore:snapshot.memoryRevisions.length,memoryAfter:memory.items.length,
+     memoryRemoved:pinMissing,memoryRevised:pinRevised,memoryConflictingNew:conflictingNew.length,
+     outputCards:output.cards.length,outputCommitments:output.commitments.length,outputActivities:output.activities.length,outputRecordingItems:output.recordingItems.length,
+     outputCitedMemories:citedMemoryIds.size};
+    throw new StoreError('Memory changed; analyze again',409);
+   }
+   const addedCount=memory.items.filter(item=>!pinIds.has(item.id)).length;
+   if(addedCount>0){
+    this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId:snapshot.batchId,
+     sizes:{memoryConcurrentAdded:addedCount,pinnedMemoriesIntact:verifiedPins.length}},'debug');
+   }
+   pinnedMemories=verifiedPins;
   }
   phase='snapshot_check';
   return this.transaction(()=>{
@@ -1463,7 +1589,7 @@ export class AssistantFollowup {
     }
     const preMemory=raw.size?new Set(taskEvidenceIds(this.store,deps([...raw]))):new Set<string>();
     const matchedMemoryEvidence:string[]=[];
-    for(const mem of memory.items){
+    for(const mem of pinnedMemories){
      const matches=includeAll||lineageInput.personMemoryId===mem.id||mem.evidenceIds.some((id:string)=>preMemory.has(id)||expandedSeeds.has(id));
      if(!matches)continue;
      raw.add(mem.id);
@@ -1678,6 +1804,7 @@ export class AssistantFollowup {
   const excluded=new Set(this.control.view().excludedSourceIds);
   const addIsolated=(id:string)=>{
    this.deferredBackoff.delete(id);
+   this.conflictRetries.delete(id);
    if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
    this.isolatedWorkIds.add(id);
   };

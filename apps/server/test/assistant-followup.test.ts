@@ -1,7 +1,7 @@
 import {testScope} from './fixtures/plugin-scope.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -2021,8 +2021,8 @@ test('feed exposes followupStatus for blocked recent work and owner retry-blocke
  assert.equal(offRes.statusCode,409);
 });
 
-test('followup finish conflict records exact rejectReason, phase, and memory drift counts without duplicating agent.failed',async t=>{
- const f=await fixture(t),note=await f.add('Generated conflict diagnostic note.'),other=await f.add('Generated concurrent memory source.');
+test('unrelated concurrent memory publication does not abort an automatic change follow-up, while card conflict logs diagnostics and auto-retries cleanly',async t=>{
+ const f=await fixture(t),note=await f.add('Generated follow-up note during concurrent memory write.'),other=await f.add('Generated concurrent memory source.');
  const raw:QueryResult={answer:JSON.stringify({memories:[{title:'Generated baseline memory',statement:`${note.text} [${note.id}]`,uncertainty:'Generated fixture',evidenceIds:[note.id]}]}),citations:[{id:note.id,capturedAt:at,appName:'Generated',excerpt:note.text}],trace:[],runId:randomUUID()};
  const draft=f.node.memories.extract(fixtureMemoryResult(f.node.memories,raw),'generated').items[0]!;
  f.node.memories.publish(draft.id,draft.version);
@@ -2030,32 +2030,137 @@ test('followup finish conflict records exact rejectReason, phase, and memory dri
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
  f.node.assistantChanges.tick(100);now+=60001;
- f.programs.push(context=>answer([card(evidence(context,note.text))]));
- await f.service.tick(f.node.assistantChanges);
+ f.programs.push(context=>answer([card(evidence(context,note.text),{title:'Published despite concurrent memory'})]));
  const paused=t.mock.method(f.service,'tick',async()=>{});
+ paused.mock.restore();
+ // Run only the initial submission, pause auto-tick before waiting on batch.
+ await f.service.tick(f.node.assistantChanges);
+ const pause2=t.mock.method(f.service,'tick',async()=>{});
  const followupRow=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
  assert.ok(followupRow);
  const followupTask=f.tasks.get(followupRow.id);
  await f.wait(followupTask);
- paused.mock.restore();
- // Publish an unrelated new memory while the follow-up was running (the exact
- // memory-pipeline race): the task is still waiting, and finish() rejects at memory_check.
- const raw2:QueryResult={answer:JSON.stringify({memories:[{title:'Generated concurrent memory',statement:`${other.text} [${other.id}]`,uncertainty:'Generated fixture',evidenceIds:[other.id]}]}),citations:[{id:other.id,capturedAt:at,appName:'Generated',excerpt:other.text}],trace:[],runId:randomUUID()};
- const draft2=f.node.memories.extract(fixtureMemoryResult(f.node.memories,raw2),'generated').items[0]!;
- f.node.memories.publish(draft2.id,draft2.version);
+ pause2.mock.restore();
+ // Publish 12 unrelated new memories while the follow-up was running (pushing
+ // the pinned baseline memory past the top-10 page): pinned memory is intact, so
+ // finish() must succeed without 409!
+ for(let i=0;i<12;i++){
+  const mRaw:QueryResult={answer:JSON.stringify({memories:[{title:`Generated concurrent memory ${i}`,statement:`Concurrent fact ${i}: ${other.text} [${other.id}]`,uncertainty:'Generated fixture',evidenceIds:[other.id]}]}),citations:[{id:other.id,capturedAt:at,appName:'Generated',excerpt:other.text}],trace:[],runId:randomUUID()};
+  const mDraft=f.node.memories.extract(fixtureMemoryResult(f.node.memories,mRaw),'generated').items[0]!;
+  f.node.memories.publish(mDraft.id,mDraft.version);
+ }
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.tasks.get(followupTask.id).state,'succeeded','unrelated concurrent memory writes must not abort an intact change follow-up');
+ assert.ok(f.node.featureServices.assistantCards.page({scope:all}).items.some(c=>c.title==='Published despite concurrent memory'));
+
+ // Now test an actual recoverable 409 conflict (cards_changed) on a single-item
+ // automatic follow-up: logs exact rejectReason/rejectPhase without duplicate
+ // agent.failed, auto-retries cleanly with a fresh snapshot, and succeeds.
+ const note2=await f.add('Generated note encountering card conflict.','generated-card-conflict');
+ const unrelated=await f.add('Generated unrelated card trigger.','generated-unrelated-card');
+ f.node.assistantChanges.tick(100);now+=60001;
+ // Settle unrelated first or isolate note2 by completing unrelated.
+ f.node.store.db.prepare("UPDATE task_records SET state='succeeded' WHERE id IN (SELECT task_id FROM assistant_change_work WHERE capture_id=?)").run(unrelated.id);
+ f.programs.push(
+  context=>answer([card(evidence(context,note2.text),{title:'First attempt before card conflict'})]),
+  context=>answer([card(evidence(context,note2.text),{title:'Recovered after auto-retry'})]),
+ );
+ await f.service.tick(f.node.assistantChanges);
+ const pause3=t.mock.method(f.service,'tick',async()=>{});
+ const row2=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
+ assert.ok(row2);
+ const task2=f.tasks.get(row2.id);
+ await f.wait(task2);
+ pause3.mock.restore();
+ // Publish a new card referencing unrelated so the snapshot's card fence changes.
+ f.node.featureServices.assistantCards.publish({
+  id:randomUUID(),kind:'suggestion',matterId:null,version:'concurrent-card-v1',state:'open',
+  title:'Concurrent card',body:'Drifts card snapshot.',evidence:[{id:unrelated.id,offset:0,quote:unrelated.text}],
+  evidenceDependencies:{version:1,complete:true,ids:[unrelated.id]},
+ },undefined,all,()=>{});
  const diagnostics=t.mock.method(f.node.diagnostics,'record');
  await f.service.tick(f.node.assistantChanges);
- const failedCalls=diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed'&&call.arguments[1]?.jobId===followupTask.id);
- assert.equal(failedCalls.length,1,'consumer catch must not emit a duplicate agent.failed for the same error');
- assert.equal(failedCalls[0].arguments[1]?.rejectReason,'memory_changed');
- assert.equal(failedCalls[0].arguments[1]?.rejectPhase,'memory_check');
- const rejectedCall=diagnostics.mock.calls.find(call=>call.arguments[0]==='agent.followup_rejected'&&call.arguments[1]?.jobId===followupTask.id);
+ const failedCalls=diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed'&&call.arguments[1]?.jobId===task2.id);
+ assert.equal(failedCalls.length,1,'consumer catch must not emit a duplicate agent.failed');
+ assert.equal(failedCalls[0].arguments[1]?.rejectReason,'cards_changed');
+ assert.equal(failedCalls[0].arguments[1]?.rejectPhase,'snapshot_check');
+ const rejectedCall=diagnostics.mock.calls.find(call=>call.arguments[0]==='agent.followup_rejected'&&call.arguments[1]?.jobId===task2.id);
  assert.ok(rejectedCall);
- assert.equal(rejectedCall.arguments[1]?.rejectReason,'memory_changed');
- assert.equal(rejectedCall.arguments[1]?.rejectPhase,'memory_check');
- assert.equal(rejectedCall.arguments[1]?.sizes?.memoryBefore,1);
- assert.equal(rejectedCall.arguments[1]?.sizes?.memoryAfter,2);
- assert.equal(rejectedCall.arguments[1]?.sizes?.memoryAdded,1);
- assert.equal(rejectedCall.arguments[1]?.sizes?.memoryRemoved,0);
- assert.doesNotMatch(JSON.stringify(rejectedCall.arguments),/Generated concurrent memory|Generated conflict/,'rejection diagnostics never contain prose');
+ assert.equal(rejectedCall.arguments[1]?.rejectReason,'cards_changed');
+ assert.equal(rejectedCall.arguments[1]?.sizes?.cardsAdded,1);
+ const retryLifecycle=diagnostics.mock.calls.find(call=>call.arguments[0]==='agent.followup_lifecycle'&&call.arguments[1]?.sizes?.conflictAutoRetry===1);
+ assert.ok(retryLifecycle,'recoverable 409 triggers bounded automatic retry');
+ assert.doesNotMatch(JSON.stringify(rejectedCall.arguments),/Concurrent card|Generated note/,'diagnostics never contain prose');
+ // The auto-retry batch is now running/waiting; wait for it to finish and complete!
+ const rowRetry=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
+ assert.ok(rowRetry,'auto-retry submitted a fresh follow-up batch');
+ await f.wait(f.tasks.get(rowRetry.id));
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note2.id)?.state,'succeeded');
+ assert.ok(f.node.featureServices.assistantCards.page({scope:all}).items.some(c=>c.title==='Recovered after auto-retry'));
+});
+
+test('empty silent audio recording with zero speech spans settles directly without calling the model',async t=>{
+ const f=await fixture(t),sourceId='generated-silent-call-rec';
+ f.node.sources.register({id:sourceId,name:'call_rec',kind:'local-files',deviceId:sourceId,platform:'android',retention:'archive'});
+ const bytes=Buffer.from('ID3-generated-silent-mp3-fixture');
+ const digest=createHash('sha256').update(bytes).digest('hex');
+ const session=f.node.files.begin({sourceId,relativePath:'silent-call-001.mp3',sha256:digest,sizeBytes:bytes.length,
+  item:{externalId:'silent-call-001.mp3',revision:'v1',kind:'file',title:'silent-call-001.mp3',observedAt:at,mimeType:'audio/mpeg',layer:'original'}},()=>{});
+ f.node.files.part(session.uploadId,0,bytes,()=>{});
+ const ack=await f.node.files.commit(session.uploadId,()=>{});
+ // Simulate finished FunASR transcription with 0 speech segments (exact shape of silent call_rec).
+ f.node.store.db.prepare("INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)")
+  .run(randomUUID(),ack.id,'transcript',at,'1',JSON.stringify({transcript:{durationMs:1000,coverage:'full',segments:[]},complete:true,coverage:'full'}));
+ f.node.store.db.prepare("UPDATE file_jobs SET state='succeeded' WHERE capture_id=?").run(ack.id);
+ await f.node.materialOrganizer.tick(100);
+ let now=Date.now()+60001;
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ f.node.assistantChanges.tick(100);now+=60001;
+ const callsBefore=f.seen.length;
+ const diagnostics=t.mock.method(f.node.diagnostics,'record');
+ await f.service.tick(f.node.assistantChanges);
+ assert.equal(f.seen.length,callsBefore,'empty silent audio recording must not invoke the model');
+ const workRow=f.node.store.db.prepare('SELECT t.state,w.started_batch,w.needs_review FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(ack.id) as {state:string;started_batch:string|null;needs_review:number}|undefined;
+ assert.ok(workRow);
+ assert.equal(workRow.state,'succeeded');
+ assert.equal(workRow.started_batch,null);
+ assert.equal(workRow.needs_review,0);
+ assert.equal(f.service.feedStatus().blockedCount,0);
+ assert.ok(diagnostics.mock.calls.some(call=>call.arguments[0]==='agent.followup_lifecycle'&&call.arguments[1]?.sizes?.skippedEmptyRecording===1));
+});
+
+test('single-item recoverable 409 stops auto-retrying after the cap and recovers on owner retry-blocked',async t=>{
+ const f=await fixture(t),note=await f.add('Generated capped conflict note.');
+ const unrelated=await f.add('Generated unrelated conflict trigger.','generated-capped-other');
+ let now=Date.now()+60001;
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ f.node.assistantChanges.tick(100);now+=60001;
+ f.node.store.db.prepare("UPDATE task_records SET state='succeeded' WHERE id IN (SELECT task_id FROM assistant_change_work WHERE capture_id=?)").run(unrelated.id);
+ for(let i=0;i<4;i++)f.programs.push(context=>answer([card(evidence(context,note.text),{title:`Attempt ${i}`})]));
+ await f.service.tick(f.node.assistantChanges);
+ // Cause 3 consecutive cards_changed conflicts: attempts 1 and 2 auto-retry, attempt 3 settles to blocked.
+ for(let attempt=0;attempt<3;attempt++){
+  const pause=t.mock.method(f.service,'tick',async()=>{});
+  const row=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
+  assert.ok(row,`attempt ${attempt+1} must have a waiting follow-up`);
+  await f.wait(f.tasks.get(row.id));
+  pause.mock.restore();
+  f.node.featureServices.assistantCards.publish({
+   id:randomUUID(),kind:'suggestion',matterId:null,version:`cap-drift-${attempt}`,state:'open',
+   title:`Drift ${attempt}`,body:'Forces snapshot card drift.',evidence:[{id:unrelated.id,offset:0,quote:unrelated.text}],
+   evidenceDependencies:{version:1,complete:true,ids:[unrelated.id]},
+  },undefined,all,()=>{});
+  await f.service.tick(f.node.assistantChanges);
+ }
+ assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)?.state,'blocked','after 2 automatic retries, the 3rd conflict blocks honestly');
+ assert.equal(f.service.feedStatus().blockedCount,1);
+ // Explicit owner retry clears the automatic retry cap and succeeds.
+ const retryRes=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers});
+ assert.equal(retryRes.statusCode,200,retryRes.body);
+ assert.equal(retryRes.json().retried,1);
+ await until(()=>f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)?.state==='succeeded');
+ assert.equal(f.service.feedStatus().blockedCount,0);
 });
