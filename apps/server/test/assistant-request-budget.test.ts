@@ -10,6 +10,7 @@ import {zstdDecompressSync} from 'node:zlib';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {estimateSerializedTokens} from '@mote/agent';
+import {assistantRequestBreakdown} from '../src/assistant-request-budget.js';
 import type {ModelDomain} from '@mote/shared/models';
 
 const at='2026-11-01T00:00:00.000Z',headers={authorization:'Bearer generated-budget-owner'};
@@ -240,9 +241,18 @@ test('an indivisible full request stays blocked and unclaimed, then resumes afte
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
  const id=randomUUID(),created=await f.node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-unfit',deviceName:'Generated',platform:'import',capturedAt:at,text:'Generated current evidence still requires its complete context.'}});assert.equal(created.statusCode,201,created.body);
  await f.node.materialOrganizer.tick(100);f.node.assistantChanges.tick(100);now+=60001;
+ const recordCalls=t.mock.method(f.node.diagnostics,'record');
  await service.tick(f.node.assistantChanges);
  const state=()=>f.node.store.db.prepare('SELECT t.state,w.started_batch FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)!;
  assert.equal(state().state,'blocked');assert.equal(state().started_batch,null);assert.equal(f.requests.length,0);
+ const budgetCall=recordCalls.mock.calls.find(call=>call.arguments[0]==='agent.followup_budget'&&call.arguments[2]==='warn');
+ assert.ok(budgetCall,'oversized request records a numeric budget breakdown');
+ assert.equal(budgetCall.arguments[1]?.sizes?.contextWindow,132000);
+ assert.ok((budgetCall.arguments[1]?.sizes?.full_totalTokens??0)>132000);
+ assert.ok((budgetCall.arguments[1]?.sizes?.taskContextBytes??0)>0);
+ assert.doesNotMatch(JSON.stringify(budgetCall.arguments),/Generated current evidence/,'budget breakdown contains only numeric structure sizes');
+ const breakdown=assistantRequestBreakdown({question:'test',evidenceIds:[id],taskContext:{turns:[],materials:[{ref:'m'}]} as never},[],f.node.evidenceReader.memories.readCurrentEvidence([id]),{contextWindow:132000,maxOutputTokens:8192,outputReserve:8192,draftTokens:8192});
+ assert.equal(breakdown.originalCount,0);assert.equal(breakdown.hasEvidenceRanges,0);assert.equal(breakdown.full_rangeCount,1);
  const settings=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
  const changed=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:272000,contextWindowSource:'configured'}}}});assert.equal(changed.statusCode,200,changed.body);
  f.setExpectedWindow(272000);

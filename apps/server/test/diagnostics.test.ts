@@ -739,3 +739,30 @@ test('detailed tracing stops after 24 hours and repeated low-level noise cannot 
  d.record('agent.failed',{category:'unavailable',diagnostic:{source:'http',httpStatus:503,stage:'model'}},'error');for(let i=0;i<10;i++)d.agentTrace({type:'fixture.noise'});assert.ok(d.recent().some(e=>e.level==='error'));await d.flush();
  now=new Date('2026-10-02T00:00:00Z');const seq=d.snapshot().lastSeq;d.agentTrace({type:'fixture.after-expiry'});assert.equal(d.snapshot().lastSeq,seq);assert.equal(d.snapshot().agentTrace.enabled,false);
 });
+
+test('followup diagnostic events preserve structured codes and numeric sizes across reload and obey log level',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'mote-followup-diagnostics-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+  const d=new ServerDiagnostics({directory,level:'info',traceEnabled:false});await d.init();
+  const jobId=randomUUID(),batchId=randomUUID(),runId=randomUUID();
+  d.record('agent.followup_budget',{jobId,bytes:32330,sizes:{contextWindow:200000,full_totalTokens:215000,badKey:-1,prose:marker as unknown as number,'bad key':5},...{message:marker}} as never,'warn');
+  d.record('agent.followup_rejected',{jobId,batchId,runId,rejectReason:'memory_changed',rejectPhase:'memory_check',sizes:{memoryBefore:10,memoryAfter:10,memoryAdded:2}},'warn');
+  d.record('agent.followup_rejected',{jobId,rejectReason:marker as never,rejectPhase:marker as never},'warn');
+  d.record('agent.followup_lifecycle',{jobId,sizes:{ready:3,selected:1}},'debug');
+  await d.flush();
+  assert.ok(!d.recent().some(e=>e.event==='agent.followup_lifecycle'),'debug lifecycle event is suppressed at info level');
+  await d.configure({enabled:true,debug:false,traceEnabled:false,level:'debug'});
+  d.record('agent.followup_lifecycle',{jobId,sizes:{ready:3,selected:1}},'debug');
+  await d.close();
+  const raw=await allRaw(directory);
+  assert.ok(!raw.includes(marker),'raw prose or invalid enum values never enter diagnostics');
+  const reloaded=new ServerDiagnostics({directory,level:'debug'});await reloaded.init();t.after(()=>reloaded.close());
+  const events=reloaded.events().items;
+  const budget=events.find(e=>e.event==='agent.followup_budget')!;
+  assert.equal(budget.jobId,jobId);assert.equal(budget.bytes,32330);assert.deepEqual(budget.sizes,{contextWindow:200000,full_totalTokens:215000});
+  const rejected=events.filter(e=>e.event==='agent.followup_rejected');
+  assert.equal(rejected.length,2);
+  assert.equal(rejected[0].rejectReason,'memory_changed');assert.equal(rejected[0].rejectPhase,'memory_check');assert.equal(rejected[0].sizes?.memoryAdded,2);
+  assert.equal(rejected[1].rejectReason,undefined);assert.equal(rejected[1].rejectPhase,undefined);
+  const lifecycle=events.find(e=>e.event==='agent.followup_lifecycle')!;
+  assert.equal(lifecycle.level,'debug');assert.deepEqual(lifecycle.sizes,{ready:3,selected:1});
+});

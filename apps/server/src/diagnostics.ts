@@ -30,7 +30,7 @@ export interface AgentTraceInput {
 }
 const levels = ['debug','info','warn','error','silent'] as const;
 const operations:Operation[] = ['recording_metadata','recording_discover','recording_transcript','recording_media','recording_decode','recording_publish','capture','note','import','embedding','search','timeline','evidence','activity','devices','query','insight','retention','extract','diarize','align','turns','summary','file_upload','file_part','file_commit','file_revision','file_process','file_settings','file_retry'];
-const events = new Set(['server.started','server.stopping','server.listening','server.stopped','server.stop_failed','server.start_failed','process.exited','process.spawn_failed','process.stderr','process.output_suppressed','process.output_dropped','config.shutdown_drain_failed','request.started','request.completed','request.failed','request.event_loop_stall','queue.snapshot','support.exported','agent.trace','agent.runtime_attempt_terminal','agent.runtime_run_terminal','agent.runtime_event_rejected','agent.opencode_request_usage','agent.fragment_timing','agent.harness_timing','agent.tool_rejected','agent.research_failed','agent.memory_validation_failed','agent.output_validation_failed','agent.waiting','agent.yielded','agent.heartbeat','file.waiting','file.blocked','file.retry','file.cached','file.cancelled','file.settings','file.step.started','file.step.completed','file.step.failed',...['ingest','index','agent','source','maintenance','file'].flatMap(s=>[`${s}.started`,`${s}.completed`,`${s}.failed`])]);
+const events = new Set(['server.started','server.stopping','server.listening','server.stopped','server.stop_failed','server.start_failed','process.exited','process.spawn_failed','process.stderr','process.output_suppressed','process.output_dropped','config.shutdown_drain_failed','request.started','request.completed','request.failed','request.event_loop_stall','queue.snapshot','support.exported','agent.trace','agent.runtime_attempt_terminal','agent.runtime_run_terminal','agent.runtime_event_rejected','agent.opencode_request_usage','agent.fragment_timing','agent.harness_timing','agent.tool_rejected','agent.research_failed','agent.memory_validation_failed','agent.output_validation_failed','agent.followup_budget','agent.followup_rejected','agent.followup_retry','agent.followup_lifecycle','agent.waiting','agent.yielded','agent.heartbeat','file.waiting','file.blocked','file.retry','file.cached','file.cancelled','file.settings','file.step.started','file.step.completed','file.step.failed',...['ingest','index','agent','source','maintenance','file'].flatMap(s=>[`${s}.started`,`${s}.completed`,`${s}.failed`])]);
 const routes = new Set(['files','file-sync','file-processing','conversations','configuration','sources','memories','layers','connectors','health','status','captures','notes','image','devices','connections','updates','activity','query','insights','index','export','import','diagnostics','support','web','unknown']);
 const routeSegment = String.raw`(?:[a-z]+(?:-[a-z]+)*|v[0-9]+|:[A-Za-z][A-Za-z0-9_]*|\.well-known)`;
 const routeTemplatePattern = new RegExp(`^(?:/${routeSegment})*(?:/\\*|/)?$`);
@@ -114,7 +114,12 @@ async function readLogLine(file:FileHandle,range:LogLineRange):Promise<string> {
   // The scanner's chunk is valid until its next iteration; ordinary short lines need no extra I/O.
   return range.chunk?range.chunk.toString('utf8',range.offset!,range.offset!+range.length):readLogText(file,range.position,range.length);
 }
-export type EventFields = Metrics & ExecutionCorrelation & Partial<OpenCodeRequestUsage> & {memoryPhase?:string; researchStage?:'prepare'|'query'|'receipt';lane?:'background'|'interactive';unit?:'agent_fragment'|'harness_session';status?:'completed'|'failed'|'yielded';taskId?:string;attemptId?:string;requestId?:string;jobId?:string;batchId?:string;runId?:string;evidenceId?:string;validationCode?:string;toolErrorCode?:string;validationPhase?:'extract'|'review'|'followup'|'conversation';fieldPath?:string;problem?:string;method?:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'|'HEAD'|'OPTIONS';operation?:Operation;route?:string;routeTemplate?:string;category?:string;reason?:string;diagnostic?:FailureDiagnostics };
+/** Host-authored reason codes for an Automatic follow-up whose saved answer was not published. */
+export const followupRejectReasons=['memory_changed','cards_changed','commitments_changed','matter_changed','understanding_changed','evidence_not_permitted',
+  'evidence_changed','source_context_changed','task_changed','card_publish_conflict','quotation_mismatch','activity_evidence','recording_item','card_identity','unavailable_reference','product_reference','observation_changed',
+  'owner_question_changed','automatic_stopped','batch_context_changed','consumer_closed','not_complete','output_invalid','batch_failed','unclassified'] as const;
+export const followupRejectPhases=['prepare','parse','activity_check','memory_check','snapshot_check','cards','recording_items','activities','commitments','save'] as const;
+export type EventFields = Metrics & ExecutionCorrelation & Partial<OpenCodeRequestUsage> & {sizes?:Record<string,number>;rejectReason?:typeof followupRejectReasons[number];rejectPhase?:typeof followupRejectPhases[number];memoryPhase?:string; researchStage?:'prepare'|'query'|'receipt';lane?:'background'|'interactive';unit?:'agent_fragment'|'harness_session';status?:'completed'|'failed'|'yielded';taskId?:string;attemptId?:string;requestId?:string;jobId?:string;batchId?:string;runId?:string;evidenceId?:string;validationCode?:string;toolErrorCode?:string;validationPhase?:'extract'|'review'|'followup'|'conversation';fieldPath?:string;problem?:string;method?:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'|'HEAD'|'OPTIONS';operation?:Operation;route?:string;routeTemplate?:string;category?:string;reason?:string;diagnostic?:FailureDiagnostics };
 export interface DiagnosticEvent extends EventFields { seq:number;at:string;instanceId:string;event:string;level:Exclude<LogLevel,'silent'>;stage?:DiagnosticStage;truncated?:boolean;trace?:Record<string,unknown> }
 export interface ServerDiagnosticsOptions { enabled?:boolean;debug?:boolean;level?:LogLevel;directory:string;maxBytes?:number;maxTotalBytes?:number;retention?:LogRetention;maxEntries?:number;traceExpiresAt?:number;now?:()=>Date;traceEnabled?:boolean }
 
@@ -194,6 +199,17 @@ function fields(raw:unknown,event?:string):EventFields {
   if((event==='request.completed'||event==='request.event_loop_stall')&&isDiagnosticRouteTemplate(value.routeTemplate))out.routeTemplate=value.routeTemplate;
   if(typeof value.category==='string'&&categories.has(value.category))out.category=value.category;
   if(typeof value.reason==='string'&&Object.hasOwn(responseReasons,value.reason))out.reason=value.reason;
+  if(event==='agent.followup_rejected'||event==='agent.followup_budget'||event==='agent.failed'){
+    if(typeof value.rejectReason==='string'&&(followupRejectReasons as readonly string[]).includes(value.rejectReason))out.rejectReason=value.rejectReason as EventFields['rejectReason'];
+    if(typeof value.rejectPhase==='string'&&(followupRejectPhases as readonly string[]).includes(value.rejectPhase))out.rejectPhase=value.rejectPhase as EventFields['rejectPhase'];
+  }
+  if((event==='agent.followup_budget'||event==='agent.followup_rejected'||event==='agent.followup_retry'||event==='agent.followup_lifecycle')&&value.sizes&&typeof value.sizes==='object'&&!Array.isArray(value.sizes)){
+    // Structure names and counts only: keys are host identifiers, values are finite numbers.
+    const sizes:Record<string,number>={};
+    for(const [key,n] of Object.entries(value.sizes as Record<string,unknown>).slice(0,96))
+      if(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(key)&&typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=Number.MAX_SAFE_INTEGER)sizes[key]=Math.round(n*1000)/1000;
+    if(Object.keys(sizes).length)out.sizes=sizes;
+  }
   if(event==='agent.opencode_request_usage'){
     const usage=normalizeOpenCodeRequestUsage(value);
     if(usage)Object.assign(out,usage);

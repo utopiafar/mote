@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
-import {assistantBatchContext,assistantQueryWithinCapacity,type AssistantRequestCapacity} from './assistant-request-budget.js';
+import {assistantBatchContext,assistantQueryWithinCapacity,assistantRequestBreakdown,assistantRequestUsage,type AssistantRequestCapacity} from './assistant-request-budget.js';
 import {activityUpdate,assistantActivityEvidenceRef,assistantCardProposal,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsExactAssistantQuote,indexedAssistantWorkEvidence,
  isVerifiedCodingNextStepRequest,readAssistantCardOutput,resolveAssistantOriginalQuote,resolveAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence,type AssistantCheckIssue} from './assistant-card-output.js';
 import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type FeedFollowupRetryResult,type FeedFollowupStatus,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
@@ -24,7 +24,7 @@ import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import {encodeMemoryPrivate} from './plugins/memory-private-storage.js';
-import type {ServerDiagnostics} from './diagnostics.js';
+import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
 
 // The transport ceiling is not a packing target. Leave room for small context
@@ -41,7 +41,72 @@ function isHistoricalBackfill(contentAt:string,ingestedAt:string){
  return ingestedMs-contentMs>automaticBackfillMaxAgeMs;
 }
 class AssistantContextLimit extends StoreError {
- constructor(readonly bytes:number){super('Assistant context exceeds the bounded review; narrow the scope',413);}
+ constructor(readonly bytes:number,readonly sizes?:Record<string,number>){super('Assistant context exceeds the bounded review; narrow the scope',413);}
+}
+/** Byte size of each host-defined top-level context section (no content). */
+function contextSectionSizes(context:Record<string,unknown>,prefix='ctx'):Record<string,number>{
+ const out:Record<string,number>={};
+ for(const [key,value] of Object.entries(context).slice(0,32)){
+  if(!/^[a-zA-Z][a-zA-Z0-9]{0,39}$/.test(key)||value===undefined)continue;
+  out[`${prefix}_${key}_bytes`]=Buffer.byteLength(JSON.stringify(value)??'');
+  if(Array.isArray(value))out[`${prefix}_${key}_count`]=value.length;
+ }
+ return out;
+}
+type RejectReason=NonNullable<EventFields['rejectReason']>;
+type RejectPhase=NonNullable<EventFields['rejectPhase']>;
+/** Exact host-authored conflict messages mapped to stable diagnostic codes.
+ * Raw error text never enters ordinary diagnostics. */
+const rejectMessages:Readonly<Record<string,RejectReason>>={
+ 'Memory changed; analyze again':'memory_changed',
+ 'Assistant cards changed; analyze again':'cards_changed',
+ 'Commitments changed; analyze again':'commitments_changed',
+ 'Matter changed; analyze again':'matter_changed',
+ 'Understanding changed; analyze again':'understanding_changed',
+ 'Assistant evidence is no longer permitted':'evidence_not_permitted',
+ 'Assistant automatic context is no longer permitted':'evidence_not_permitted',
+ 'Historical assistant context requires a current-evidence review':'evidence_not_permitted',
+ 'Assistant quotation is no longer current':'evidence_changed',
+ 'Assistant quotation is not in the supplied original':'quotation_mismatch',
+ 'Activity quotation is outside the selected original':'activity_evidence',
+ 'Activity is unavailable':'activity_evidence',
+ 'Progress or item quotation is outside the selected new recording':'recording_item',
+ 'Recording item is unavailable':'recording_item',
+ 'Recording item original is unavailable':'recording_item',
+ 'Recording item matter is unavailable':'recording_item',
+ 'Assistant referenced an unavailable matter':'unavailable_reference',
+ 'Assistant referenced an unavailable commitment':'unavailable_reference',
+ 'Assistant referenced an unavailable commitment link':'unavailable_reference',
+ 'Semantic product reference is invalid':'product_reference',
+ 'File observation changed; analyze again':'observation_changed',
+ 'Assistant owner question changed; analyze again':'owner_question_changed',
+ 'Assistant automatic analysis was stopped':'automatic_stopped',
+ 'Assistant batch context changed':'batch_context_changed',
+ 'Assistant consumer is closed':'consumer_closed',
+ 'Assistant analysis is not complete':'not_complete',
+ 'Source context changed; retry with current context':'source_context_changed',
+ 'Source context is no longer available':'source_context_changed',
+ 'Task record changed; reload before continuing':'task_changed',
+ 'Task record is already finished':'task_changed',
+ 'Task input is no longer available':'task_changed',
+ 'Task request ID was reused with different content':'task_changed',
+ 'Assistant card evidence or scope changed':'card_publish_conflict',
+ 'Assistant card changed; reload before continuing':'card_publish_conflict',
+ 'Card evidence is outside its disclosure dependencies':'card_publish_conflict',
+ 'Recording item evidence is invalid':'card_publish_conflict',
+ 'Card version was reused or retired':'card_publish_conflict',
+ 'Activity progress needs an existing item or supporting milestone evidence':'card_publish_conflict',
+};
+function followupRejectReason(error:unknown,phase?:RejectPhase):RejectReason{
+ if(error&&typeof error==='object'&&(error as {code?:unknown}).code==='source_context_changed')return 'source_context_changed';
+ const message=error instanceof Error?error.message:'';
+ const known=rejectMessages[message];
+ if(known)return known;
+ if(error instanceof Error&&error.name==='ZodError')return 'output_invalid';
+ if(phase==='parse')return 'output_invalid';
+ if(phase==='activity_check'||phase==='activities')return 'activity_evidence';
+ if(phase==='cards'&&error instanceof StoreError&&error.statusCode===409)return 'card_identity';
+ return 'unclassified';
 }
 
 const uuid=z.string().uuid();
@@ -204,7 +269,7 @@ export class AssistantFollowup {
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
   private readonly cards:AssistantCards,private readonly commitments:AssistantCommitments,private readonly matters:AssistantMatters,
   private readonly batch:BatchProcessing,private readonly assertCurrent:AssertTaskCurrent,private readonly now=()=>new Date().toISOString(),private readonly control?:BackgroundModelAuthorization,
-  private readonly allowsAutomatic:(ids:readonly string[])=>boolean=()=>false,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>,
+  private readonly allowsAutomatic:(ids:readonly string[])=>boolean=()=>false,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>&Partial<Pick<ServerDiagnostics,'accepts'>>,
   private readonly questions?:Pick<OwnerQuestionsPort,'get'|'page'>,
   private readonly requestCapacity?:(input?:Pick<QueryInput,'modelProfileId'|'modelOverride'|'modelBudget'>)=>AssistantRequestCapacity|undefined,
   private readonly defaultTimeZone?:()=>string){
@@ -428,7 +493,7 @@ export class AssistantFollowup {
   // review in the private snapshot once the inline batch context fills. The
   // full model request must still fit before any original receipt is claimed.
   const queryContext=bytes>limit&&allowSavedContext&&capacity?context:undefined;
-  if(bytes>limit&&!queryContext)throw new AssistantContextLimit(bytes);
+  if(bytes>limit&&!queryContext)throw new AssistantContextLimit(bytes,{taskContextBytes:bytes,taskContextLimitBytes:limit,materialCount:views.length,...contextSectionSizes(context as Record<string,unknown>)});
   const historicalIds=this.historicalDependencies(contextDependencies,observations,scope);
   if(!historicalIds)throw new StoreError('Historical assistant context requires a current-evidence review',409);
   await yieldTurn();assertActive();
@@ -646,16 +711,30 @@ export class AssistantFollowup {
   if(saved&&!capacity)throw new AssistantContextLimit(Buffer.byteLength(JSON.stringify(saved)));
   // The saved batch owns its exact group. Page its original catalog when
   // needed so a retry can keep every grant and the same material selection.
-  return this.prepareRequest(saved?{...validated,taskContext:saved}:validated,snapshot.originals,capacity,true);
+  return this.prepareRequest(saved?{...validated,taskContext:saved}:validated,snapshot.originals,capacity,true,undefined,{jobId:taskId,batchId});
  }
- private prepareRequest(input:QueryInput,originals:Snapshot['originals'],capacity:AssistantRequestCapacity|undefined,allowCatalogPaging:boolean,currentRecords?:ReturnType<EvidenceReader['memories']['readCurrentEvidence']>){
+ private prepareRequest(input:QueryInput,originals:Snapshot['originals'],capacity:AssistantRequestCapacity|undefined,allowCatalogPaging:boolean,currentRecords?:ReturnType<EvidenceReader['memories']['readCurrentEvidence']>,correlation?:{jobId?:string;batchId?:string}){
   const context=input.taskContext;
   if(!capacity){
    if(!context||'originals' in context)return input;
    const taskContext={...context,originals};return {...input,taskContext};
   }
   const records=currentRecords??this.reader.memories.readCurrentEvidence(input.evidenceIds??[]),prepared=assistantQueryWithinCapacity(input,originals,records,capacity,allowCatalogPaging);
-  if(!prepared)throw new AssistantContextLimit(Buffer.byteLength(JSON.stringify(input.taskContext)));
+  if(!prepared){
+   let sizes:Record<string,number>|undefined;
+   try{sizes={...assistantRequestBreakdown(input,originals,records,capacity),allowCatalogPaging:allowCatalogPaging?1:0};}catch{sizes=undefined;}
+   throw new AssistantContextLimit(Buffer.byteLength(JSON.stringify(input.taskContext)),sizes);
+  }
+  if(this.diagnostics?.accepts?.('debug')){
+   try{
+    const usage=assistantRequestUsage({...prepared,assertContextAuthority:undefined},records,capacity);
+    this.diagnostics.record('agent.followup_budget',{...(correlation?.jobId?{jobId:correlation.jobId}:{}),...(correlation?.batchId?{batchId:correlation.batchId}:{}),
+     sizes:{contextWindow:capacity.contextWindow,inputTokens:usage.inputTokens,outputReserveTokens:usage.outputTokens,
+     bufferTokens:usage.bufferTokens,totalTokens:usage.totalTokens,evidenceCount:prepared.evidenceIds?.length??0,rangeCount:prepared.evidenceRanges?.length??0,
+     readRangeCount:prepared.evidenceReadRanges?.length??0,originalCount:originals.length,paged:prepared.evidenceReadRangeFormat==='paged'?1:0,
+     taskContextBytes:Buffer.byteLength(JSON.stringify(prepared.taskContext??null))}},'debug');
+   }catch{}
+  }
   return prepared;
  }
  private clockMs(){
@@ -762,6 +841,9 @@ export class AssistantFollowup {
    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
     const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='stale')?'stale':'blocked';
     const released=state==='blocked'?changes.releaseForSplit(batchId):[];
+    if(state==='blocked')this.diagnostics?.record('agent.followup_rejected',{jobId:task.id,batchId,rejectReason:'batch_failed',
+     sizes:{workItems:Number(row.work_count),released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
+      blockedSteps:progress.items.filter(step=>step.state==='blocked').length}},'warn');
     this.transaction(()=>{
      const nextTaskState=released.length?'cancelled':state;
      if(task.state!==nextTaskState)this.tasks.setState(task.id,task.revision,nextTaskState);
@@ -780,8 +862,10 @@ export class AssistantFollowup {
     await yieldTurn();active();
     changes.complete(batchId,result);
     this.pruneSettledAutomaticFollowup(task.operationId);
+    this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
+     sizes:{workItems:Number(row.work_count),cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
    }
-   catch(error){active();this.reportFailure(task.id,error);
+   catch(error){active();this.reportFailure(task.id,error,undefined,'save',{batchId});
     const current=this.tasks.get(task.id);
     const canSplit=!['stale','cancelled','succeeded','blocked'].includes(current.state);
     const released=canSplit?changes.releaseForSplit(batchId):[];
@@ -791,6 +875,8 @@ export class AssistantFollowup {
      if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
      if(!released.length)changes.settle(batchId,'blocked');
     });
+    this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
+     sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
     if(released.length)this.pruneSettledAutomaticFollowup(task.operationId);
     for(const id of released){
      if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
@@ -821,28 +907,55 @@ export class AssistantFollowup {
   const isIsolated=(candidate:(typeof ready)[number])=>candidate.task.state==='blocked'||this.isolatedWorkIds.has(candidate.task.id);
   const nextSelection=(pool:typeof ready)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));
   let selected=nextSelection(ready),includeCatalog=selected.length>0&&!isIsolated(selected[0]);
+  this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0]?.task.id,
+   sizes:{pending:pending.length,ready:ready.length,selected:selected.length,includeCatalog:includeCatalog?1:0,isolated:selected[0]&&isIsolated(selected[0])?1:0}},'debug');
   while(selected.length){
    try{await this.consumeGroup(changes,selected,excluded,all,active,includeCatalog);for(const item of selected)this.isolatedWorkIds.delete(item.task.id);return;}
    catch(error){active();
     await yieldTurn();active();
-    if(includeCatalog){includeCatalog=false;continue;}
+    if(includeCatalog){
+     this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,statusCode:error instanceof StoreError?error.statusCode:500,
+      sizes:{selected:selected.length,droppedCatalog:1}},'debug');
+     includeCatalog=false;continue;
+    }
     if(error instanceof StoreError&&error.statusCode===413){
-     if(selected.length>1){selected=selected.slice(0,Math.ceil(selected.length/2));continue;}
-    }else if(selected.length>1){selected=selected.slice(0,1);includeCatalog=false;continue;}
-    this.reportFailure(selected[0].task.id,error);changes.defer(selected[0].task.id);
+     if(selected.length>1){
+      const nextCount=Math.ceil(selected.length/2);
+      this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,statusCode:413,sizes:{selectedBefore:selected.length,selectedAfter:nextCount}},'debug');
+      selected=selected.slice(0,nextCount);continue;
+     }
+    }else if(selected.length>1){
+     this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,statusCode:error instanceof StoreError?error.statusCode:500,sizes:{selectedBefore:selected.length,selectedAfter:1}},'debug');
+     selected=selected.slice(0,1);includeCatalog=false;continue;
+    }
+    this.reportFailure(selected[0].task.id,error,undefined,'prepare');changes.defer(selected[0].task.id);
     let failedMaterialId:string|null=null;
     if(selected[0].input.material){try{failedMaterialId=parseMaterialRef(selected[0].input.material.ref).id;}catch{}}
-    this.recordDeferred(selected[0].task.id,this.clockMs(),this.backoffStamp({materialId:failedMaterialId,captureId:selected[0].input.captureId??null}));
+    const stamp=this.backoffStamp({materialId:failedMaterialId,captureId:selected[0].input.captureId??null});
+    this.recordDeferred(selected[0].task.id,this.clockMs(),stamp);
+    const deferred=this.deferredBackoff.get(selected[0].task.id);
+    this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0].task.id,attempt:deferred?.attempts,delayMs:deferred?Math.max(0,deferred.nextAt-this.clockMs()):undefined,
+     sizes:{deferred:1,remainingReady:ready.length-ready.indexOf(selected[0])-1}},'debug');
     selected=nextSelection(ready.slice(ready.indexOf(selected[0])+1));includeCatalog=false;
    }
   }
  }
- private reportFailure(taskId:string|undefined,error:unknown,runId?:string){
+ private readonly reportedFailures=new WeakSet<object>();
+ private reportFailure(taskId:string|undefined,error:unknown,runId?:string,phase?:RejectPhase,extra?:{batchId?:string;sizes?:Record<string,number>}){
+  // finish() reports its own rejection with phase detail; the consumer catch
+  // then sees the same error object and must not log a second identical failure.
+  if(error&&typeof error==='object'){if(this.reportedFailures.has(error))return;this.reportedFailures.add(error);}
   const status=error instanceof StoreError?error.statusCode:500;
+  const rejectReason=status===409?followupRejectReason(error,phase):undefined;
   this.diagnostics?.record('agent.failed',{operation:'query',jobId:taskId,...(runId?{runId}:{}),statusCode:status,
    category:status===413?'too_large':status===409?'input_changed':status===404?'unavailable':status===507?'storage_full':'internal',
    reason:status===413?'processing_limit':status===409?'input_changed':status===507?'storage_full':'host_validation',
+   ...(rejectReason?{rejectReason}:{}),...(phase?{rejectPhase:phase}:{}),
    ...(error instanceof AssistantContextLimit?{bytes:error.bytes}:{})},'warn');
+  if(error instanceof AssistantContextLimit&&error.sizes)
+   this.diagnostics?.record('agent.followup_budget',{jobId:taskId,bytes:error.bytes,sizes:error.sizes},'warn');
+  if(rejectReason)
+   this.diagnostics?.record('agent.followup_rejected',{jobId:taskId,...(runId?{runId}:{}),...(extra?.batchId?{batchId:extra.batchId}:{}),rejectReason,...(phase?{rejectPhase:phase}:{}),...(extra?.sizes?{sizes:extra.sizes}:{})},'warn');
  }
  private async consumeGroup(changes:AssistantChangeFeed,ready:ReturnType<AssistantChangeFeed['ready']>,excluded:Set<string>,all:QueryScope,active:()=>void,includeCatalog:boolean){
   const refs=unique(ready.map(candidate=>candidate.input.material!.ref));
@@ -952,27 +1065,52 @@ export class AssistantFollowup {
   const rows=this.store.db.prepare('SELECT id,accepted_task_id FROM assistant_cards WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as {id:string;accepted_task_id:string|null}[];
   return new Map(rows.map(row=>[String(row.id),row.accepted_task_id?String(row.accepted_task_id):null]));
  }
- private assertSnapshot(snapshot:Snapshot){
+ private assertSnapshot(snapshot:Snapshot,onDrift?:(sizes:Record<string,number>)=>void){
   this.assertDependencies(snapshot,snapshot.dependencies);assertSourceContextDependencies(this.reader.sources.contexts,snapshot.pins);
   const views=snapshot.materialRefs.map(ref=>this.understanding.read({ref,scope:snapshot.input.scope,limit:10}));
   const materialProducts=views.map(view=>({ref:view.material.ref,products:view.products.map(product=>product.ref),nextCursor:view.nextCursor,coverage:view.coverage}));
-  if(canonicalRecipeJson(materialProducts)!==canonicalRecipeJson(snapshot.materialProducts))throw new StoreError('Understanding changed; analyze again',409);
+  if(canonicalRecipeJson(materialProducts)!==canonicalRecipeJson(snapshot.materialProducts)){
+   onDrift?.({viewsBefore:snapshot.materialProducts.length,viewsAfter:materialProducts.length,
+    productsBefore:snapshot.materialProducts.reduce((sum,entry)=>sum+entry.products.length,0),
+    productsAfter:materialProducts.reduce((sum,entry)=>sum+entry.products.length,0)});
+   throw new StoreError('Understanding changed; analyze again',409);
+  }
   const current=this.cards.review(snapshot.input.scope);
   const useContentFence=snapshot.cards.every(card=>card.version!==undefined);
   if(useContentFence){
    const acceptedTasks=this.cardAcceptedTaskIds(current.items.map(card=>card.id));
    const currentFence=current.items.map(card=>[card.id,card.version,card.state,card.matterId??null,Boolean(card.evidenceStale),acceptedTasks.get(card.id)??null,sha256(canonicalRecipeJson(card.feedback))]);
    const pinnedFence=snapshot.cards.map(card=>[card.id,card.version,card.state,card.matterId??null,Boolean(card.evidenceStale),card.acceptedTaskId??null,card.feedbackDigest??'']);
-   if(JSON.stringify(currentFence)!==JSON.stringify(pinnedFence))throw new StoreError('Assistant cards changed; analyze again',409);
-  }else if(JSON.stringify(current.items.map(card=>[card.id,card.revision,card.state]))!==JSON.stringify(snapshot.cards.map(card=>[card.id,card.revision,card.state])))throw new StoreError('Assistant cards changed; analyze again',409);
+   if(JSON.stringify(currentFence)!==JSON.stringify(pinnedFence)){
+    const beforeMap=new Map(pinnedFence.map(entry=>[String(entry[0]),JSON.stringify(entry)]));
+    const afterMap=new Map(currentFence.map(entry=>[String(entry[0]),JSON.stringify(entry)]));
+    onDrift?.({cardsBefore:beforeMap.size,cardsAfter:afterMap.size,
+     cardsAdded:[...afterMap.keys()].filter(id=>!beforeMap.has(id)).length,
+     cardsRemoved:[...beforeMap.keys()].filter(id=>!afterMap.has(id)).length,
+     cardsModified:[...afterMap].filter(([id,val])=>beforeMap.has(id)&&beforeMap.get(id)!==val).length,useContentFence:1});
+    throw new StoreError('Assistant cards changed; analyze again',409);
+   }
+  }else if(JSON.stringify(current.items.map(card=>[card.id,card.revision,card.state]))!==JSON.stringify(snapshot.cards.map(card=>[card.id,card.revision,card.state]))){
+   onDrift?.({cardsBefore:snapshot.cards.length,cardsAfter:current.items.length,useContentFence:0});
+   throw new StoreError('Assistant cards changed; analyze again',409);
+  }
   const commitments=this.commitments.page({scope:snapshot.input.scope,limit:30});
-  if(commitments.nextCursor||JSON.stringify(commitments.items.map(item=>[item.id,item.revision]))!==JSON.stringify(snapshot.commitments.map(item=>[item.id,item.revision])))throw new StoreError('Commitments changed; analyze again',409);
+  if(commitments.nextCursor||JSON.stringify(commitments.items.map(item=>[item.id,item.revision]))!==JSON.stringify(snapshot.commitments.map(item=>[item.id,item.revision]))){
+   onDrift?.({commitmentsBefore:snapshot.commitments.length,commitmentsAfter:commitments.items.length,nextCursor:commitments.nextCursor?1:0});
+   throw new StoreError('Commitments changed; analyze again',409);
+  }
   const matters=this.matters.page({state:'active',limit:100});
   const readable=new Set(snapshot.dependencies.filter(id=>!snapshot.suppressionIds.includes(id)));
   const visible=matters.items.filter(matter=>scopeContains(snapshot.input.scope,matter.scope)&&matter.evidenceIds.every(id=>readable.has(id))).map(matter=>({id:matter.id,revision:matter.revision}));
-  if(matters.nextCursor||JSON.stringify(visible)!==JSON.stringify(snapshot.matterRevisions))throw new StoreError('Matter changed; analyze again',409);
+  if(matters.nextCursor||JSON.stringify(visible)!==JSON.stringify(snapshot.matterRevisions)){
+   onDrift?.({mattersBefore:snapshot.matterRevisions.length,mattersAfter:visible.length,nextCursor:matters.nextCursor?1:0});
+   throw new StoreError('Matter changed; analyze again',409);
+  }
   for(const pin of snapshot.memoryRevisions){const memory=this.reader.memories.get(pin.id);
-   if(memory.status!=='published'||memory.supersededBy||memory.version!==pin.version||memory.fingerprint!==pin.fingerprint||memory.validFrom&&Date.parse(memory.validFrom)>Date.parse(this.now())||memory.validUntil&&Date.parse(memory.validUntil)<=Date.parse(this.now()))throw new StoreError('Memory changed; analyze again',409);
+   if(memory.status!=='published'||memory.supersededBy||memory.version!==pin.version||memory.fingerprint!==pin.fingerprint||memory.validFrom&&Date.parse(memory.validFrom)>Date.parse(this.now())||memory.validUntil&&Date.parse(memory.validUntil)<=Date.parse(this.now())){
+    onDrift?.({memoryPins:snapshot.memoryRevisions.length,superseded:memory.supersededBy?1:0,versionChanged:memory.version!==pin.version?1:0,fingerprintChanged:memory.fingerprint!==pin.fingerprint?1:0});
+    throw new StoreError('Memory changed; analyze again',409);
+   }
   }
   return {views,cards:current.items,commitments:commitments.items,matters:matters.items};
  }
@@ -1236,16 +1374,33 @@ export class AssistantFollowup {
   const result=this.batch.result(snapshot.batchId) as (ReturnType<BatchProcessing['result']>&{evidenceReadRanges?:readonly {id:string;offset:number;length:number}[]})|undefined;
   if(!result)throw new StoreError('Assistant analysis is not complete',409);
   const readRanges=result.evidenceReadRanges;
+  let phase:RejectPhase='parse',rejectSizes:Record<string,number>|undefined;
   try{
   const output=parseOutput(result.answer);
+  phase='activity_check';
   const activityError=this.activityIssue(output.activities,snapshot,readRanges);
   if(activityError)throw new StoreError(activityError,409);
+  phase='memory_check';
   // Re-read the external Memory provider before the synchronous transaction.
   const memory=await readCurrentMemoryPage(this.reader,snapshot.input.scope,{level:'detail',limit:10,asOf:this.now()});
-  if(JSON.stringify(memory.items.map(item=>[item.id,item.version,item.fingerprint]))!==JSON.stringify(snapshot.memoryRevisions.map(item=>[item.id,item.version,item.fingerprint])))throw new StoreError('Memory changed; analyze again',409);
+  if(JSON.stringify(memory.items.map(item=>[item.id,item.version,item.fingerprint]))!==JSON.stringify(snapshot.memoryRevisions.map(item=>[item.id,item.version,item.fingerprint]))){
+   // Counts only: how the bounded recent-memory page moved during the run.
+   const before=new Map(snapshot.memoryRevisions.map(item=>[item.id,`${item.version}:${item.fingerprint}`]));
+   const after=new Map(memory.items.map(item=>[item.id,`${item.version}:${item.fingerprint}`]));
+   const citedMemoryIds=new Set(output.commitments.map(item=>item.changes.personMemoryId).filter((id):id is string=>Boolean(id)));
+   rejectSizes={memoryBefore:before.size,memoryAfter:after.size,
+    memoryAdded:[...after.keys()].filter(id=>!before.has(id)).length,memoryRemoved:[...before.keys()].filter(id=>!after.has(id)).length,
+    memoryRevised:[...after].filter(([id,value])=>before.has(id)&&before.get(id)!==value).length,
+    memoryOrderChanged:[...before.keys()].filter(id=>after.has(id)).join()!==[...after.keys()].filter(id=>before.has(id)).join()?1:0,
+    outputCards:output.cards.length,outputCommitments:output.commitments.length,outputActivities:output.activities.length,outputRecordingItems:output.recordingItems.length,
+    outputCitedMemories:citedMemoryIds.size,outputCitedChangedMemories:[...citedMemoryIds].filter(id=>before.get(id)!==after.get(id)).length};
+   throw new StoreError('Memory changed; analyze again',409);
+  }
+  phase='snapshot_check';
   return this.transaction(()=>{
    assertActive();
-   const verified=this.assertSnapshot(snapshot),cardIds:string[]=[],commitmentIds:string[]=[],scope=snapshot.input.scope;
+   const verified=this.assertSnapshot(snapshot,sizes=>{rejectSizes=sizes;}),cardIds:string[]=[],commitmentIds:string[]=[],scope=snapshot.input.scope;
+   phase='cards';
    // Each published card/commitment binds only the lineage that actually
    // established or updated it (its cited materials, updated prior cards,
    // linked matters, and overlapping memories), rather than inheriting every
@@ -1354,6 +1509,7 @@ export class AssistantFollowup {
      ...(coding.step?{codingNextStep:coding.step}:{}),evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})};
     this.cards.publish(publication,existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);cardIds.push(id);
    }
+   phase='recording_items';
    for(const [index,item] of output.recordingItems.entries()){
     const id=item.action==='new'?stableId(task.id,'topic',index):item.cardId;
     const built=this.recordingPublication(item,id,`followup:${task.id}:topic:${index}`,snapshot,resolveItemLineage);
@@ -1362,6 +1518,7 @@ export class AssistantFollowup {
     const revision=pinned?(cardById.get(id)?.revision??pinned.revision):undefined;
     this.cards.publish(built.publication,revision,scope,check,built.internalDependencies,built.historicalIds);cardIds.push(id);
    }
+   phase='activities';
    for(const [index,item] of output.activities.entries()){
     const existing=item.cardId?snapshot.cards.find(card=>card.id===item.cardId):undefined;
     if(item.cardId&&existing?.kind!=='activity')throw new StoreError('Activity is unavailable',409);
@@ -1382,6 +1539,7 @@ export class AssistantFollowup {
      evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})},existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);
     cardIds.push(id);
    }
+   phase='commitments';
    for(const [index,item] of output.commitments.entries()){
     const {resolved:commitmentEvidence}=this.resolveProof(item.evidence,snapshot,readRanges);const existing=item.commitmentId?snapshot.commitments.find(value=>value.id===item.commitmentId):undefined;
     if(item.commitmentId&&!existing)throw new StoreError('Assistant referenced an unavailable commitment',409);
@@ -1399,9 +1557,10 @@ export class AssistantFollowup {
     const proposal=commitmentProposalSchema.parse({...item,evidence:commitmentEvidence,commitmentId,eventId,evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})});
     this.commitments.publish(proposal,existing?.revision,scope,check,lineage.internalDependencies,lineage.historicalIds);commitmentIds.push(commitmentId);
    }
+   phase='save';
    const saved={reason:output.reason,cardIds,commitmentIds};this.tasks.saveResult(task.id,task.revision,saved,deps(snapshot.dependencies),check);return saved;
   });
-  }catch(error){this.reportFailure(task.id,error,result.runId);throw error;}
+  }catch(error){this.reportFailure(task.id,error,result.runId,phase,{batchId:snapshot.batchId,...(rejectSizes?{sizes:rejectSizes}:{})});throw error;}
  }
  progress(taskId:string){
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
@@ -1566,6 +1725,9 @@ export class AssistantFollowup {
    .map(row=>row.task_id);
   for(const id of changes.requeueBlockedWork(eligibleDeferred)){addIsolated(id);retried++;}
   if(retried>0)void this.tick(changes).catch(()=>{});
-  return {retried,...this.feedStatus()};
+  const status=this.feedStatus();
+  this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches:blockedBatches.length,blockedDeferred:deferredRows.length,
+   eligibleDeferred:eligibleDeferred.length,blockedAfter:status.blockedCount,pendingAfter:status.pendingCount}},'info');
+  return {retried,...status};
  }
 }
