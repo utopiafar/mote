@@ -89,7 +89,7 @@ export class ModelAuthorizationHost {
             matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
           }
         }
-        for(const row of db.prepare('SELECT e.id FROM json_each(?) w JOIN material_evidence e ON e.id=w.value JOIN material_heads h ON h.id=e.material_id AND h.retired=0').all(encoded) as {id:string}[]){
+        for(const row of db.prepare('SELECT e.id FROM json_each(?) w CROSS JOIN material_evidence e ON e.id=w.value CROSS JOIN material_heads h ON h.id=e.material_id WHERE h.retired=0').all(encoded) as {id:string}[]){
           matched.add(row.id);
         }
       }
@@ -147,7 +147,7 @@ export class ModelAuthorizationHost {
       }
     }
     if(this.hasTable('material_evidence')&&this.hasTable('material_heads')){
-      for(const row of db.prepare('SELECT DISTINCT h.source_id FROM json_each(?) w JOIN material_evidence e ON e.id=w.value JOIN material_heads h ON h.id=e.material_id').all(encoded) as {source_id:string|null}[]){
+      for(const row of db.prepare('SELECT DISTINCT h.source_id FROM json_each(?) w CROSS JOIN material_evidence e ON e.id=w.value CROSS JOIN material_heads h ON h.id=e.material_id').all(encoded) as {source_id:string|null}[]){
         if(row.source_id)sources.add(row.source_id);
       }
     }

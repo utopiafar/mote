@@ -68,6 +68,7 @@ export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOw
       const {job,member,strategy}=pipeline.ownerQuestionScope(jobId,batchId,key),{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters}=job;
       return {job:{id,modelProfileId,modelOverride,recipes,contextTime,timeZone,batchCharacters},member,strategy};
     },
+    validateScopes:requests=>pipeline.validateOwnerQuestionScopes(requests),
     assertCurrent:(jobId,ref,ids)=>pipeline.assertOwnerContinuationCurrent(jobId,ref,ids),
     create:input=>view(pipeline.create(input).id),
     link:(jobId,batchId,continuation,key)=>pipeline.continuedOwnerQuestion(jobId,batchId,continuation,key),

@@ -130,6 +130,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   archivedEvidence(refs:string[],scope:Range={}){
     return this.readEvidence(refs,scope,true);
   }
+  withReadMetadata<T>(read:()=>T):T {
+    return this.materials?this.materials.withReadMetadata(read):read();
+  }
+  authorityEpoch():string {
+    return `${this.sources.authorityEpoch()}:${this.sourcePipelines?.authorityEpoch()??''}`;
+  }
   hasCodingOriginals(ids:string[]){return this.materials?.hasCodingOriginals(ids)??false;}
   private static isEmptyRange(scope:Range):boolean {
     return scope.deviceId===undefined&&scope.source===undefined&&scope.sourceId===undefined&&scope.sourceIds===undefined&&

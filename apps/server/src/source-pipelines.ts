@@ -45,17 +45,19 @@ export interface SourcePipeline {
 export class SourcePipelineRegistry {
   private entries=new Map<string,SourcePipeline>();
   private admissions=new Map<string,boolean>();
+  private revision=0;
   readonly epochs:PluginEpochs;
   private declaredKinds=new Set<string>();
   constructor(scope?:HostScope){this.epochs=new PluginEpochs(scope);}
+  authorityEpoch():number{return this.revision;}
   register(pipeline:SourcePipeline){
     if(!/^[a-z0-9.-]+$/.test(pipeline.id)||!pipeline.version||this.entries.has(pipeline.id)||!pipeline.sourceKinds.length||pipeline.modelInput!=='material'||!['records','archive'].includes(pipeline.storage)||!['none','material'].includes(pipeline.index)||pipeline.storage==='archive'&&!pipeline.recipe)throw Error('Invalid source pipeline');
     if([...this.entries.values()].some(p=>(p.priority??0)===(pipeline.priority??0)&&p.sourceKinds.some(kind=>pipeline.sourceKinds.includes(kind))))throw Error('Ambiguous source pipeline');
     pipeline.sourceKinds.forEach(kind=>this.declaredKinds.add(kind));
-    const revoke=this.epochs.install(pipeline.id);this.entries.set(pipeline.id,pipeline);this.admissions.set(pipeline.id,true);return ()=>{revoke();if(this.entries.get(pipeline.id)===pipeline){this.entries.delete(pipeline.id);this.admissions.delete(pipeline.id);}};
+    const revoke=this.epochs.install(pipeline.id);this.entries.set(pipeline.id,pipeline);this.admissions.set(pipeline.id,true);this.revision++;return ()=>{revoke();if(this.entries.get(pipeline.id)===pipeline){this.entries.delete(pipeline.id);this.admissions.delete(pipeline.id);this.revision++;}};
   }
-  start(id:string){if(this.entries.has(id))this.admissions.set(id,true);}
-  quiesce(id:string){if(this.entries.has(id))this.admissions.set(id,false);}
+  start(id:string){if(this.entries.has(id)){this.admissions.set(id,true);this.revision++;}}
+  quiesce(id:string){if(this.entries.has(id)){this.admissions.set(id,false);this.revision++;}}
   accepting(id:string){return this.admissions.get(id)===true;}
   declared(kind:string){return this.declaredKinds.has(kind);}
   get(id:string){return this.entries.get(id);}
@@ -104,6 +106,7 @@ export class SourcePipelineRuntime {
     this.ready=(async()=>{try{await services;for(const plugin of plugins)await install(plugin);}finally{this.initializing=false;}})();
   }
   private assertAccepting(){if(!this.accepting||this.stopped||this.initializing)throw new StoreError('Source pipeline unavailable',409);}
+  authorityEpoch():string{return `${this.registry.authorityEpoch()}:${Number(this.accepting)}:${Number(this.stopped)}:${Number(this.initializing)}`;}
   start(){if(this.stopped)throw new StoreError('Source pipeline unavailable',409);this.accepting=true;}
   quiesce(){this.accepting=false;}
   private recipeFor(pipeline:SourcePipeline,source:SourceConnection):InstalledRecipe|undefined {
