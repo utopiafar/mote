@@ -505,6 +505,20 @@ export class AssistantChangeFeed {
    }
   });
  }
+ /** Settle an unclaimed automatic change item directly with an empty result when
+  * host inspection confirms it has no readable content or prior cards to review. */
+ settleEmpty(taskId:string,result:{cardIds:string[];commitmentIds:string[]}={cardIds:[],commitmentIds:[]}){
+  return this.transaction(()=>{
+   const row=this.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE task_id=?').get(taskId);
+   if(!row||row.started_batch)return false;
+   const task=this.tasks.get(taskId);
+   if(!['waiting','blocked'].includes(task.state))return false;
+   const input=this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
+   this.tasks.saveResult(task.id,task.revision,result,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
+   this.store.db.prepare('UPDATE assistant_change_work SET needs_review=0 WHERE task_id=?').run(task.id);
+   return true;
+  });
+ }
  /** Explicit owner retry resumes the already claimed work. It creates no new
   * receipt, trigger or batch, and rechecks the frozen input before projection. */
  resume(batchId:string){

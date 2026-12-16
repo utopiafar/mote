@@ -10,7 +10,7 @@ import {zstdDecompressSync} from 'node:zlib';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {estimateSerializedTokens} from '@mote/agent';
-import {assistantRequestBreakdown} from '../src/assistant-request-budget.js';
+import {assistantQueryInput,assistantQueryWithinCapacity,assistantRequestBreakdown} from '../src/assistant-request-budget.js';
 import type {ModelDomain} from '@mote/shared/models';
 
 const at='2026-11-01T00:00:00.000Z',headers={authorization:'Bearer generated-budget-owner'};
@@ -252,7 +252,19 @@ test('an indivisible full request stays blocked and unclaimed, then resumes afte
  assert.ok((budgetCall.arguments[1]?.sizes?.taskContextBytes??0)>0);
  assert.doesNotMatch(JSON.stringify(budgetCall.arguments),/Generated current evidence/,'budget breakdown contains only numeric structure sizes');
  const breakdown=assistantRequestBreakdown({question:'test',evidenceIds:[id],taskContext:{turns:[],materials:[{ref:'m'}]} as never},[],f.node.evidenceReader.memories.readCurrentEvidence([id]),{contextWindow:132000,maxOutputTokens:8192,outputReserve:8192,draftTokens:8192});
- assert.equal(breakdown.originalCount,0);assert.equal(breakdown.hasEvidenceRanges,0);assert.equal(breakdown.full_rangeCount,1);
+ assert.equal(breakdown.originalCount,0);assert.equal(breakdown.hasEvidenceRanges,1);assert.equal(breakdown.full_rangeCount,1);
+ // Empty originals with hundreds of background records must seed only one minimal record
+ // and page the read catalog instead of inlining every background record as a full seed.
+ const emptyTarget={...f.node.evidenceReader.memories.readCurrentEvidence([id])[0]!,id:randomUUID(),ocrText:''};
+ const bgRecords=Array.from({length:505},(_,i)=>({...emptyTarget,id:randomUUID(),ocrText:`Generated background note ${i}. `.repeat(3)}));
+ const allRecords=[emptyTarget,...bgRecords];
+ const packedEmpty=assistantQueryWithinCapacity({question:'test',evidenceIds:allRecords.map(r=>r.id),taskContext:{turns:[],materials:[{ref:'m'}],originals:[]} as never},[],allRecords,{contextWindow:200000,maxOutputTokens:65536,outputReserve:8192,draftTokens:65536},true);
+ assert.ok(packedEmpty,'empty-originals request with 505 background records fits within 200k window');
+ assert.deepEqual(packedEmpty.evidenceIds,[emptyTarget.id]);
+ assert.equal(packedEmpty.evidenceRanges,undefined);
+ assert.equal(packedEmpty.evidenceReadRanges?.length,505);
+ const preparedEmpty=assistantQueryInput({question:'test',evidenceIds:allRecords.map(r=>r.id),taskContext:{turns:[]} as never},[],allRecords);
+ assert.deepEqual(preparedEmpty.evidenceIds,[emptyTarget.id]);assert.equal(preparedEmpty.evidenceRanges,undefined);assert.equal(preparedEmpty.evidenceReadRanges?.length,505);
  const settings=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
  const changed=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:272000,contextWindowSource:'configured'}}}});assert.equal(changed.statusCode,200,changed.body);
  f.setExpectedWindow(272000);

@@ -19,9 +19,21 @@ export function assistantBatchContext<T extends {originals:readonly Original[]}>
  * The frozen batch keeps the full ID set for authority, citations and erasure.
  * This also applies when the owner retries an older saved batch. */
 export function assistantQueryInput(input:QueryInput,originals:readonly Original[],records:readonly ContextRecord[]):QueryInput{
- if(!originals.length)return input;
  const allowed=new Set(input.evidenceIds),byId=new Map(records.map(record=>[record.id,record]));
  if(byId.size!==allowed.size||records.some(record=>!allowed.has(record.id)))throw new StoreError('Assistant evidence is no longer permitted',409);
+ const readRanges=records.filter(record=>record.ocrText.length).map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
+ if(!originals.length){
+  if(!input.evidenceIds?.length)return input;
+  // Never inline hundreds of background context records as full seeds when the
+  // target review has zero quoted text spans (e.g. an empty/metadata-only file).
+  // Retain one minimal seed ID to satisfy the restricted session contract and
+  // expose all readable context through evidenceReadRanges.
+  const seedId=input.evidenceIds.find(id=>!byId.get(id)?.ocrText.length)??input.evidenceIds[0]!;
+  const seedRecord=byId.get(seedId)!;
+  return {...input,evidenceIds:[seedId],
+   ...(seedRecord.ocrText.length?{evidenceRanges:[{id:seedId,offset:0,length:Math.min(seedRecord.ocrText.length,1000)}]}:{evidenceRanges:undefined}),
+   ...(readRanges.length?{evidenceReadRanges:readRanges}:{})};
+ }
  const ranges=new Map<string,{id:string;offset:number;length:number}>();
  for(const original of originals){
   const record=byId.get(original.id);
@@ -30,7 +42,7 @@ export function assistantQueryInput(input:QueryInput,originals:readonly Original
   const range={id:original.id,offset:original.offset,length:original.quote.length};ranges.set(JSON.stringify(range),range);
  }
  return {...input,evidenceIds:[...new Set(originals.map(original=>original.id))],evidenceRanges:[...ranges.values()],
-  evidenceReadRanges:records.filter(record=>record.ocrText.length).map(record=>({id:record.id,offset:0,length:record.ocrText.length}))};
+  evidenceReadRanges:readRanges};
 }
 
 /** The same envelope and original projection as dispatch, including escaping,
@@ -81,10 +93,11 @@ export function assistantRequestBreakdown(input:QueryInput,originals:readonly Or
  if(prepared){
   out.hasEvidenceRanges=prepared.evidenceRanges?.length?1:0;
   measure('full',prepared);
-  // The smallest candidate the planner can try: paged catalog and one seed.
+  // The smallest candidate the planner can try: paged catalog and at most one seed.
   const {originals:_,...withoutOriginals}=(prepared.taskContext??{}) as Record<string,unknown>;
   if(prepared.evidenceRanges?.length)measure('minimal',{...prepared,taskContext:{...withoutOriginals,originals} as unknown as QueryInput['taskContext'],evidenceReadRangeFormat:'paged',
    evidenceIds:[prepared.evidenceRanges[0]!.id],evidenceRanges:prepared.evidenceRanges.slice(0,1)});
+  else if(prepared.evidenceReadRanges?.length)measure('minimal',{...prepared,taskContext:withoutOriginals as unknown as QueryInput['taskContext'],evidenceReadRangeFormat:'paged'});
  }
  return out;
 }
@@ -97,7 +110,7 @@ export function assistantQueryWithinCapacity(input:QueryInput,originals:readonly
  const prepared=assistantQueryInput(input,originals,records);
  if(fits(prepared))return prepared;
  const context=prepared.taskContext,ranges=prepared.evidenceRanges;
- if(!ranges?.length||!context)return;
+ if(!context||(!ranges?.length&&!prepared.evidenceReadRanges?.length))return;
  const {originals:duplicate,...taskContext}=context as typeof context&{originals?:readonly Original[]};
  if(duplicate!==undefined&&canonicalRecipeJson(duplicate)!==canonicalRecipeJson(originals))return;
  // The host seed already carries each exact span, ID, offset and provenance.
@@ -110,6 +123,7 @@ export function assistantQueryWithinCapacity(input:QueryInput,originals:readonly
  for(const evidenceReadRangeFormat of catalogFormats){
   const packed:QueryInput={...compact,evidenceReadRangeFormat};
   if(fits(packed))return packed;
+  if(!ranges||ranges.length<=1)continue;
   // Preserve every quote and retain the longest affordable prefix of its rich
   // original receipts. Other original text can still be read using its grant.
   let low=1,high=ranges.length-1,best:QueryInput|undefined;
