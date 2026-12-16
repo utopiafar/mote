@@ -455,7 +455,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return {revision:item.revision,calendar:item.calendar};
   },(id,scope)=>{try{const matter=assistantMatters.get(id);return matter.state==='active'&&isDeepStrictEqual(matter.scope,scope);}catch{return false;}});
   late.assistantRoutines=assistantRoutines;
-  const mountGoalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks});
+  const mountGoalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks,authorityEpoch:()=>`${configService.revision}:${memoryStrategies.authorityEpoch()}`});
   routes.add('mote.ask',(app,scope)=>{
     const owner=(req:FastifyRequest)=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);};
     registerAssistantMatterRoutes(app,{store,matters:assistantMatters,routines:assistantRoutines,commitments:assistantCommitments,tasks:assistantTasks,reader:evidenceReader,cards:assistantCards,owner});

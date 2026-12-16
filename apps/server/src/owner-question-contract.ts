@@ -19,6 +19,8 @@ export type OwnerQuestionProvider={
  /** Durable installation identity. Reinstalling an adapter must use a new epoch. */
  installationEpoch:string;
  validate:(record:OwnerQuestionRecord)=>boolean;
+ /** Optional batch validation for paged reads; returns booleans aligned with records. */
+ validateMany?:(records:readonly OwnerQuestionRecord[])=>readonly boolean[];
  /** Read-only preparation, including optional model interpretation. No external effects. */
  answer:(record:OwnerQuestionRecord,reply:ResolvedOwnerQuestionReply)=>OwnerQuestionAnswer|Promise<OwnerQuestionAnswer>;
  /** Optional synchronous provider writes run inside the host's fenced transaction. */

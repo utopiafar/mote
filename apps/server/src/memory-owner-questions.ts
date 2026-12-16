@@ -28,7 +28,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
  try{store.db.exec("CREATE TRIGGER IF NOT EXISTS memory_owner_declaration_retired AFTER UPDATE OF json ON owner_questions WHEN json_extract(new.json,'$.state')='obsolete' BEGIN DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision=new.id; END;");if(own)store.db.exec('COMMIT');}
  catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
  store.db.exec("DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision IN (SELECT id FROM owner_questions WHERE json_extract(json,'$.state')='obsolete')");
- const validate=(record:OwnerQuestionRecord)=>{
+ const validateOne=(record:OwnerQuestionRecord)=>{
   try{
    const scope=context(record);
    if(scope.continuationId){
@@ -41,7 +41,30 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    return current.member.fingerprint===scope.member.fingerprint&&current.member.materialRef===scope.member.materialRef;
   }catch{return false;}
  };
- const unregister=questions.register({...provider,installationEpoch:'mote.memory-owner-question@1',validate,
+ const validate=(record:OwnerQuestionRecord)=>materials.withReadMetadata(()=>validateOne(record));
+ const validateMany=(records:readonly OwnerQuestionRecord[]):boolean[]=>materials.withReadMetadata(()=>{
+  if(!continuations.validateScopes||records.length<=1)return records.map(validateOne);
+  const results=new Array<boolean>(records.length).fill(false);
+  const batchIndices:number[]=[];
+  const batchRequests:Array<{jobId:string;batchId:string;key:string;fingerprint:string;materialRef?:string}>=[];
+  for(let i=0;i<records.length;i++){
+   const record=records[i]!;
+   let scope:Context|undefined;
+   try{scope=context(record);}catch{continue;}
+   if(!scope||scope.continuationId||!scope.member){
+    results[i]=validateOne(record);
+   }else{
+    batchIndices.push(i);
+    batchRequests.push({jobId:scope.jobId,batchId:scope.batchId,key:scope.member.key,fingerprint:scope.member.fingerprint,materialRef:scope.member.materialRef});
+   }
+  }
+  if(batchRequests.length){
+   const batchResults=continuations.validateScopes(batchRequests);
+   for(let j=0;j<batchIndices.length;j++)results[batchIndices[j]!]=Boolean(batchResults[j]);
+  }
+  return results;
+ });
+ const unregister=questions.register({...provider,installationEpoch:'mote.memory-owner-question@1',validate,validateMany,
   answer:async(record,reply):Promise<OwnerQuestionAnswer>=>{
    if(reply.action==='unknown')return {kind:'closed',outcome:moteText('归属仍然未知，本次评估已结束；原始资料继续保留。')};
    if(reply.choiceId)return {kind:'continued',continuationId:'prepared'};

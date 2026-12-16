@@ -20,6 +20,13 @@ export type MemoryInputAdmissionOptions={
   materialAllowedForMemory?:(ref:string,profileId?:string,required?:readonly string[],selectionReady?:boolean)=>boolean;
   evidenceAllowedForMemory?:(id:string,profileId?:string)=>boolean;
 };
+export type MemoryAdmitContext={
+  currentEvidence?:ReadonlyMap<string,ReturnType<MemoryEvidenceLineage['readCurrentEvidence']>[number]>;
+  materialRefs?:ReadonlyMap<string,string>;
+  materialAllowed?:Map<string,boolean>;
+  evidenceAllowed?:Map<string,boolean>;
+  selections?:Map<string,(MaterialInputPin&{ready:boolean;dependencies?:MaterialDependencyStatus[]})|undefined>;
+};
 export type MemoryReadyInputScope={strategy?:MemoryRecipeBinding;ids:string[];inputs:MaterialInputPin[];refs:Record<string,string>;planIds?:string[]};
 export interface MemoryInputAdmissionPort {
   assert(ids:readonly string[],profileId?:string):void;
@@ -43,10 +50,13 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   currentMaterialRef(id:string):string|undefined {
     return this.currentMaterialRefs([id]).get(id);
   }
-  private currentMaterialRefs(ids:readonly string[]):Map<string,string> {
+  currentMaterialRefs(ids:readonly string[]):Map<string,string> {
     if(!ids.length||!this.formalMaterialsEnabled())return new Map();
-    const rows=(this.materialRefsStatement??=this.store.db.prepare(`SELECT e.id evidence_id,h.id,h.revision FROM material_evidence e
-      JOIN material_heads h ON h.id=e.material_id WHERE h.retired=0 AND e.id IN (SELECT value FROM json_each(?))`)).all(JSON.stringify(ids)) as {evidence_id:string;id:string;revision:string}[];
+    // Drive the join from requested IDs; a head-first join scans all retained
+    // material_evidence rows for a single anchor lookup.
+    const rows=(this.materialRefsStatement??=this.store.db.prepare(`SELECT e.id evidence_id,h.id,h.revision FROM json_each(?) wanted
+      CROSS JOIN material_evidence e ON e.id=wanted.value
+      CROSS JOIN material_heads h ON h.id=e.material_id WHERE h.retired=0`)).all(JSON.stringify([...new Set(ids)])) as {evidence_id:string;id:string;revision:string}[];
     return new Map(rows.map(row=>[row.evidence_id,formatMaterialRef(row.id,row.revision)]));
   }
   sourceCurrent(pin:MaterialSourcePin,materialId:string){return Boolean(this.options.materialSourceCurrent?.(pin,materialId));}
@@ -56,8 +66,8 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   get hasSelection(){return Boolean(this.options.materialInput);}
   selection(ref:string,required:readonly string[]){return this.options.materialInput?.(ref,required);}
   requirements(ref:string){return this.options.materialRequirements?.(ref);}
-  admit(ids:readonly string[],pinned?:Readonly<Record<string,string>>,profileId?:string,inputs:readonly MaterialInputPin[]=[],expected:readonly {id:string;fingerprint:string}[]=[]):Record<string,string> {
-    const refs:Record<string,string>={},currentEvidence=new Map(this.evidence.readCurrentEvidence(ids).map(record=>[record.id,record])),fingerprints=new Map<string,string>();
+  admit(ids:readonly string[],pinned?:Readonly<Record<string,string>>,profileId?:string,inputs:readonly MaterialInputPin[]=[],expected:readonly {id:string;fingerprint:string}[]=[],context?:MemoryAdmitContext):Record<string,string> {
+    const refs:Record<string,string>={},currentEvidence=context?.currentEvidence??new Map(this.evidence.readCurrentEvidence(ids).map(record=>[record.id,record])),fingerprints=new Map<string,string>();
     for(const pin of expected){
       const record=currentEvidence.get(pin.id);if(!record)throw new StoreError('Memory evidence changed',409);
       const current=fingerprints.get(pin.id)??memoryEvidenceFingerprint(record);fingerprints.set(pin.id,current);
@@ -65,17 +75,39 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
     }
     const byEvidence=new Map<string,MaterialInputPin[]>(),checked=new Map<MaterialInputPin,{ref:string;allowed:boolean}>();
     for(const input of inputs)for(const id of input.evidenceIds){const selected=byEvidence.get(id)??[];selected.push(input);byEvidence.set(id,selected);}
-    const materialRefs=this.currentMaterialRefs(ids);
+    const materialRefs=context?.materialRefs??this.currentMaterialRefs(ids);
+    const checkEvidenceAllowed=(id:string)=>{
+      if(!context?.evidenceAllowed)return this.evidenceAllowed(id,profileId);
+      const key=`${id}\0${profileId??''}`;
+      let allowed=context.evidenceAllowed.get(key);
+      if(allowed===undefined){allowed=this.evidenceAllowed(id,profileId);context.evidenceAllowed.set(key,allowed);}
+      return allowed;
+    };
+    const readSelection=(ref:string,required:readonly string[])=>{
+      if(!context?.selections)return this.selection(ref,required);
+      const key=JSON.stringify([ref,required]);
+      if(context.selections.has(key))return context.selections.get(key);
+      const result=this.selection(ref,required);
+      context.selections.set(key,result);
+      return result;
+    };
+    const checkMaterialAllowed=(ref:string,required?:readonly string[],selectionReady?:boolean)=>{
+      if(!context?.materialAllowed)return this.options.materialAllowedForMemory?.(ref,profileId,required,selectionReady);
+      const key=JSON.stringify([ref,profileId??null,required??null,selectionReady??null]);
+      let allowed=context.materialAllowed.get(key);
+      if(allowed===undefined){allowed=Boolean(this.options.materialAllowedForMemory?.(ref,profileId,required,selectionReady));context.materialAllowed.set(key,allowed);}
+      return allowed;
+    };
     for(const id of ids){
-      if(!this.evidenceAllowed(id,profileId))throw new StoreError('Memory evidence is not allowed for this model',409);
+      if(!checkEvidenceAllowed(id))throw new StoreError('Memory evidence is not allowed for this model',409);
       const ref=materialRefs.get(id);
       if(!ref){if(this.rawSourceItem(id))throw new StoreError('Source item Memory requires a published Material',409);if(pinned?.[id])throw new StoreError('Memory Material changed',409);continue;}
       const selections=byEvidence.get(id)??[];
       const allowed=selections.length?selections.every(input=>{
         const prior=checked.get(input);if(prior?.ref===ref)return prior.allowed;
-        const current=this.selection(ref,input.required),allowed=Boolean(current?.ready&&current.materialId===input.materialId&&current.fingerprint===input.fingerprint&&this.options.materialAllowedForMemory?.(ref,profileId,input.required,true));
+        const current=readSelection(ref,input.required),allowed=Boolean(current?.ready&&current.materialId===input.materialId&&current.fingerprint===input.fingerprint&&checkMaterialAllowed(ref,input.required,true));
         checked.set(input,{ref,allowed});return allowed;
-      }):this.options.materialAllowedForMemory?.(ref,profileId);
+      }):checkMaterialAllowed(ref);
       if(!currentEvidence.has(id)||!allowed||pinned&&!selections.length&&pinned[id]!==ref)throw new StoreError('Memory Material dependency is not ready or changed',409);
       refs[id]=ref;
     }

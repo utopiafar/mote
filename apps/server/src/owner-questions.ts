@@ -13,13 +13,14 @@ import {ownerQuestionAnswerSchema,ownerQuestionCreateSchema,ownerQuestionProvide
 
 type PrivatePayload={title:string;prompt:string;reason?:string;evidence:OwnerQuestion['evidence'];choices:OwnerQuestion['choices'];messages:OwnerQuestion['messages'];outcome?:string;context?:unknown};
 type StoredQuestion=Omit<OwnerQuestion,'title'|'prompt'|'reason'|'evidence'|'choices'|'messages'|'outcome'>&{installationEpoch:string;private?:string};
-type Row={id:string;identity:string;json:string};
+type Row={id:string;identity:string;json:string;updated_at?:string};
 const providerKey=(ref:OwnerQuestionProviderRef)=>JSON.stringify([ref.id,ref.version]);
 
 /** Durable owner questions never occupy an executor/model slot while awaiting a reply.
  * Semantic decisions and continuation writes belong to exact installed providers. */
 export class OwnerQuestions {
  private providers=new Map<string,OwnerQuestionProvider>();
+ private providerEpoch=0;
  private pending=new Map<string,{hash:string;work:Promise<OwnerQuestion>}>();
  private readonly surfaces=new Map<number,Map<string,number>>();
  private readonly surfaceViews=new Map<string,Map<string,number>>();
@@ -36,18 +37,19 @@ export class OwnerQuestions {
    UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE json_extract(json,'$.state')!='obsolete' AND json_extract(json,'$.materialId')=old.id;
   END;`);
  }
+ authorityEpoch():number{return this.providerEpoch;}
  register(provider:OwnerQuestionProvider){
   ownerQuestionProviderInstallationSchema.parse({id:provider.id,version:provider.version,installationEpoch:provider.installationEpoch});
   if(typeof provider.validate!=='function'||typeof provider.answer!=='function'||provider.commit!==undefined&&typeof provider.commit!=='function')throw new StoreError('Invalid owner question provider');
   const key=providerKey(provider);if(this.providers.has(key))throw new StoreError('Owner question provider already installed',409);
-  this.providers.set(key,provider);return()=>{if(this.providers.get(key)===provider)this.providers.delete(key);};
+  this.providers.set(key,provider);this.providerEpoch++;return()=>{if(this.providers.get(key)===provider){this.providers.delete(key);this.providerEpoch++;}};
  }
  private transaction<T>(run:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=run();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
  private row(id:string):Row{const row=this.store.db.prepare('SELECT id,identity,json FROM owner_questions WHERE id=?').get(id) as Row|undefined;if(!row)throw new StoreError('Owner question not found',404);return row;}
  private decode(row:Row):{record:OwnerQuestionRecord;stored:StoredQuestion}{
   const stored=JSON.parse(row.json) as StoredQuestion,{private:encoded,installationEpoch:_epoch,...metadata}=stored;
   const payload=encoded?decodeMemoryPrivate<PrivatePayload>(this.store,encoded):undefined;
-  const question=ownerQuestionSchema.parse({...metadata,title:payload?.title??'',prompt:payload?.prompt??'',evidence:payload?.evidence??[],choices:payload?.choices??[],messages:payload?.messages??[],...(payload?.reason!==undefined?{reason:payload.reason}:{}),...(payload?.outcome!==undefined?{outcome:payload.outcome}:{}),updatedAt:stored.state==='obsolete'?String(this.store.db.prepare('SELECT updated_at FROM owner_questions WHERE id=?').get(row.id)!.updated_at):metadata.updatedAt});
+  const question=ownerQuestionSchema.parse({...metadata,title:payload?.title??'',prompt:payload?.prompt??'',evidence:payload?.evidence??[],choices:payload?.choices??[],messages:payload?.messages??[],...(payload?.reason!==undefined?{reason:payload.reason}:{}),...(payload?.outcome!==undefined?{outcome:payload.outcome}:{}),updatedAt:stored.state==='obsolete'?(row.updated_at??String(this.store.db.prepare('SELECT updated_at FROM owner_questions WHERE id=?').get(row.id)!.updated_at)):metadata.updatedAt});
   return {record:{question,context:payload?.context},stored};
  }
  private encode(record:OwnerQuestionRecord,installationEpoch:string):string{
@@ -95,10 +97,46 @@ export class OwnerQuestions {
   // the requested page contains current matches, rather than reporting no pending work.
   while(found.length<=selected.limit){
    const where=[...conditions,...cursor?['(updated_at<? OR (updated_at=? AND id<?))']:[]];
-   const rows=this.store.db.prepare(`SELECT id,updated_at FROM owner_questions ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY updated_at DESC,id DESC LIMIT ?`).all(...parameters,...cursor?[cursor.at,cursor.at,cursor.id]:[],Math.max(30,selected.limit+1));
+   const fetchSize=Math.max(30,selected.limit+1);
+   const rows=this.store.db.prepare(`SELECT id,identity,json,updated_at FROM owner_questions ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY updated_at DESC,id DESC LIMIT ?`).all(...parameters,...cursor?[cursor.at,cursor.at,cursor.id]:[],fetchSize) as (Row&{updated_at:string})[];
    if(!rows.length)break;
-   for(const row of rows){cursor={at:String(row.updated_at),id:String(row.id)};const question=this.get(cursor.id);if(!states||states.includes(question.state))found.push({question,cursor});if(found.length>selected.limit)break;}
-   if(found.length>selected.limit||rows.length<Math.max(30,selected.limit+1))break;
+   for(let offset=0;offset<rows.length&&found.length<=selected.limit;){
+    const slice=rows.slice(offset,offset+(selected.limit+1-found.length));
+    offset+=slice.length;
+    const entries=slice.map(row=>{
+     const decoded=this.decode(row);
+     const provider=decoded.record.question.state==='obsolete'?undefined:this.providers.get(providerKey(decoded.record.question.provider));
+     return {row,decoded,provider,valid:true};
+    });
+    const groups=new Map<OwnerQuestionProvider,typeof entries>();
+    for(const entry of entries){
+     if(!entry.provider)continue;
+     if(entry.provider.installationEpoch!==entry.decoded.stored.installationEpoch){entry.valid=false;continue;}
+     if(entry.provider.validateMany){
+      let list=groups.get(entry.provider);
+      if(!list){list=[];groups.set(entry.provider,list);}
+      list.push(entry);
+     }
+    }
+    for(const [provider,list] of groups){
+     const results=provider.validateMany!(list.map(entry=>entry.decoded.record));
+     for(let i=0;i<list.length;i++)list[i]!.valid=Boolean(results[i]);
+    }
+    for(const entry of entries){
+     cursor={at:String(entry.row.updated_at),id:String(entry.row.id)};
+     let question:OwnerQuestion;
+     if(entry.provider){
+      const ok=entry.provider.validateMany?entry.valid:(entry.valid&&entry.provider.validate(entry.decoded.record));
+      if(!ok){this.obsolete(cursor.id);question=structuredClone(this.current(cursor.id).record.question);}
+      else question=structuredClone(entry.decoded.record.question);
+     }else{
+      question=structuredClone(entry.decoded.record.question);
+     }
+     if(!states||states.includes(question.state))found.push({question,cursor});
+     if(found.length>selected.limit)break;
+    }
+   }
+   if(found.length>selected.limit||rows.length<fetchSize)break;
   }
   const page=found.slice(0,selected.limit),last=page.at(-1);
   return {items:page.map(item=>item.question),nextCursor:found.length>selected.limit&&last?Buffer.from(JSON.stringify(last.cursor)).toString('base64url'):null};

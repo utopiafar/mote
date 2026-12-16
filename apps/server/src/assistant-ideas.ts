@@ -8,15 +8,44 @@ import type {AssistantCards} from './assistant-cards.js';
 import type {AssistantTasks} from './assistant-tasks.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {sha256,StoreError,type EvidenceStore} from './evidence-store.js';
-import {readOperationProgress} from './operation-projection.js';
-import {moteText} from './i18n.js';
+import {etagMatches} from './file-thumbnails.js';
+import {computeJsonEtag} from './http-etag.js';
+import {moteText,requestLocale} from './i18n.js';
 import {registerNavBadge} from './nav-state.js';
-import {sendConditionalJson} from './http-etag.js';
+import {readOperationProgress} from './operation-projection.js';
 import type {OwnerQuestions} from './owner-questions.js';
+import {IdeasProjectionRevisions} from './projection-revisions.js';
+import {canonicalRecipeJson} from './recipe-contract.js';
 import {taskEvidenceIds} from './task-evidence.js';
 import {TaskRecords} from './task-records.js';
 
 type IdeaCard=ReturnType<AssistantCards['ideaCandidates']>[number];
+type QuestionSeen={watermark:number;items:Array<{id:string;revision:number}>;operationIds:Set<string>};
+type BaseCacheEntry={
+ baseKey:string;
+ mine:IdeaItem[];
+ yoursCards:IdeaItem[];
+ clarifications:IdeaItem[];
+ watermark:number;
+ questionWatermark:number;
+ questionSeen:QuestionSeen;
+ hasStartable:boolean;
+ nextSnoozeAt:number;
+};
+type ViewCacheEntry={
+ baseKey:string;
+ startedRevision:number;
+ view:IdeasView;
+ body:string;
+ etag:string;
+ questionWatermark:number;
+ questionSeen:Array<{id:string;revision:number}>;
+ nextSnoozeAt:number;
+ bytes:number;
+};
+
+const MAX_VIEW_CACHE_ENTRIES=32;
+const MAX_VIEW_CACHE_BYTES=4*1024*1024;
 const all:QueryScope={kind:'all'};
 const unfiltered=(scope:QueryScope)=>scope.kind==='all'&&scope.deviceId===undefined&&
  scope.after===undefined&&scope.before===undefined&&scope.evidenceIds===undefined;
@@ -48,32 +77,36 @@ const taskStatus={
  * feedback is also the sole writer for a bulk dismissal. */
 export class AssistantIdeas{
  private readonly records:TaskRecords;
- private countCache?:{versionKey:string;count:number;expiresAt:number};
- constructor(private readonly store:EvidenceStore,private readonly cards:Pick<AssistantCards,'ideaCandidates'|'feedback'>,
-  private readonly questions:Pick<OwnerQuestions,'page'|'ignoreAll'|'ignoreView'|'markSurfaced'>,private readonly tasks:Pick<AssistantTasks,'get'>,
-  private readonly reader:EvidenceReader){
+ private readonly revisions:IdeasProjectionRevisions;
+ private baseCache?:BaseCacheEntry;
+ private readonly viewCache=new Map<string,ViewCacheEntry>();
+ private viewCacheBytes=0;
+
+ constructor(
+  private readonly store:EvidenceStore,
+  private readonly cards:Pick<AssistantCards,'ideaCandidates'|'feedback'>&Partial<Pick<AssistantCards,'startedIdeaCandidates'>>,
+  private readonly questions:Pick<OwnerQuestions,'page'|'ignoreAll'|'ignoreView'|'markSurfaced'>&Partial<Pick<OwnerQuestions,'authorityEpoch'>>,
+  private readonly tasks:Pick<AssistantTasks,'get'>,
+  private readonly reader:EvidenceReader,
+  private readonly externalAuthorityEpoch?:()=>string,
+ ){
   this.records=new TaskRecords(store);
+  this.revisions=new IdeasProjectionRevisions(store.db);
  }
- private domainVersionKey():string{
-  const db=this.store.db;
-  const hasTable=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-  const hasIndex=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name));
-  const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
-  const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
-  const del=this.store.deletionRevision();
-  const cards=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r,COALESCE(MAX(seq),0) AS s,COALESCE(SUM(CASE WHEN accepted_task_id IS NOT NULL THEN 1 ELSE 0 END),0) AS a FROM assistant_cards").get() as {c:number;r:number;s:number;a:number};
-  const fb=db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(seq),0) AS s FROM assistant_card_feedback').get() as {c:number;s:number};
-  const questions=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u,COALESCE(SUM(json_extract(json,'$.revision')),0) AS r FROM owner_questions").get() as {c:number;u:string;r:number};
-  const sources=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
-  const sourceHeads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
-  const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
-  const contexts=hasTable('item_artifacts')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM item_artifacts WHERE kind='source_context_declaration'").get() as {c:number;u:string}:{c:0,u:''};
-  const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
-  const qJobs=hasTable('memory_jobs')?db.prepare(`SELECT COUNT(*) AS c,COALESCE(GROUP_CONCAT(json_extract(j.json,'$.status')),'') AS s FROM memory_jobs j ${hasIndex('memory_jobs_scheduling')?'INDEXED BY memory_jobs_scheduling ':''}WHERE j.id IN (SELECT substr(json_extract(q.json,'$.operationId'),8) FROM owner_questions q WHERE json_extract(q.json,'$.state') IN ('open','deferred') AND json_extract(q.json,'$.operationId') LIKE 'memory:%')`).get() as {c:number;s:string}:{c:0,s:''};
-  const qMats=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(revision),'') AS m FROM material_heads WHERE id IN (SELECT json_extract(q.json,'$.materialId') FROM owner_questions q WHERE json_extract(q.json,'$.state') IN ('open','deferred') AND json_extract(q.json,'$.materialId') IS NOT NULL)").get() as {c:number;r:number;m:string}:{c:0,r:0,m:''};
-  const qReqs=hasTable('material_memory_requests')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(auto_authorized),0) AS a FROM material_memory_requests WHERE material_id IN (SELECT json_extract(q.json,'$.materialId') FROM owner_questions q WHERE json_extract(q.json,'$.state') IN ('open','deferred') AND json_extract(q.json,'$.materialId') IS NOT NULL)").get() as {c:number;a:number}:{c:0,a:0};
-  const settings=hasTable('settings')?db.prepare("SELECT key,value FROM settings WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') ORDER BY key").all() as {key:string;value:string}[]:[];
-  return JSON.stringify([schema,data,del,cards,fb,questions,sources,sourceHeads,memories,contexts,excluded,qJobs,qMats,qReqs,settings]);
+
+ ensureProjectionRevisions():void{
+  this.revisions.ensureTriggers();
+ }
+
+ private authorityEpoch():string{
+  return `${this.store.deletionRevision()}:${this.questions.authorityEpoch?.()??0}:${this.reader.authorityEpoch()}:${this.externalAuthorityEpoch?.()??''}`;
+ }
+
+ private revisionState(){
+  const rev=this.revisions.read();
+  const auth=this.authorityEpoch();
+  const baseKey=JSON.stringify([rev.schemaVersion,rev.dataVersion,rev.baseRevision,auth]);
+  return {rev,auth,baseKey};
  }
 
  private snapshot<T>(read:()=>T):T{
@@ -89,34 +122,72 @@ export class AssistantIdeas{
   }
  }
 
- private *questionIdeas(scope:QueryScope,seen:{watermark:number;items:Array<{id:string;revision:number}>;operationIds:Set<string>}):Generator<IdeaItem>{
-  if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return;
-  const dependencyIds=this.store.db.prepare('SELECT evidence_id FROM owner_question_dependencies WHERE question_id=?');
-  const scoped=!unfiltered(scope);
-  const selected=scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
-  let cursor:string|undefined;
-  do{
-   const page=this.questions.page({state:['open','deferred'],limit:100,cursor});
-   for(const question of page.items){
-    if(question.ignoredAt)continue;
-    const ids=[...new Set([...dependencyIds.all(question.id).map(row=>String(row.evidence_id)),...question.evidence.map(span=>span.id)])];
-    if(!this.reader.contextDependenciesAllowed(ids))continue;
-    if(scoped){
-     if(!ids.length||selected&&ids.some(id=>!selected.has(id)))continue;
-     const records=this.reader.memories.readEvidenceIfCurrent(ids);
-     if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
+ private rememberView(key:string,entry:ViewCacheEntry){
+  const prior=this.viewCache.get(key);
+  if(prior){
+   this.viewCacheBytes-=prior.bytes;
+   this.viewCache.delete(key);
+  }
+  if(entry.bytes>MAX_VIEW_CACHE_BYTES)return;
+  this.viewCache.set(key,entry);
+  this.viewCacheBytes+=entry.bytes;
+  while(this.viewCache.size>MAX_VIEW_CACHE_ENTRIES||this.viewCacheBytes>MAX_VIEW_CACHE_BYTES){
+   const oldest=this.viewCache.entries().next().value as [string,ViewCacheEntry]|undefined;
+   if(!oldest)break;
+   this.viewCache.delete(oldest[0]);
+   this.viewCacheBytes-=oldest[1].bytes;
+  }
+ }
+
+ private questionIdeas(scope:QueryScope,seen:QuestionSeen):IdeaItem[]{
+  const items:IdeaItem[]=[];
+  if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return items;
+  return this.reader.withReadMetadata(()=>{
+   const db=this.store.db;
+   const batchDepsStmt=db.prepare('SELECT question_id,evidence_id FROM owner_question_dependencies WHERE question_id IN (SELECT value FROM json_each(?))');
+   const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
+   const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
+   const scoped=!unfiltered(scope);
+   const selected=scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
+   let cursor:string|undefined;
+   do{
+    const page=this.questions.page({state:['open','deferred'],limit:100,cursor});
+    const active=page.items.filter(question=>!question.ignoredAt);
+    if(active.length){
+     const depsByQuestion=new Map<string,string[]>();
+     for(const row of batchDepsStmt.all(JSON.stringify(active.map(question=>question.id))) as {question_id:string;evidence_id:string}[]){
+      let list=depsByQuestion.get(row.question_id);
+      if(!list){list=[];depsByQuestion.set(row.question_id,list);}
+      list.push(row.evidence_id);
+     }
+     const idsByQuestion=active.map(question=>[...new Set([...(depsByQuestion.get(question.id)??[]),...question.evidence.map(span=>span.id)])]);
+     const allIds=[...new Set(idsByQuestion.flat())];
+     // When no dependency is a Memory ID, contextDependenciesAllowed has no cross-ID
+     // retainedClaims/pausedClaims coupling, so a passing union proves every subset passes.
+     const allAllowed=allIds.length===0
+      ||(Boolean(!anyMemoryStmt?.get(JSON.stringify(allIds)))&&this.reader.contextDependenciesAllowed(allIds));
+     for(let i=0;i<active.length;i++){
+      const question=active[i]!,ids=idsByQuestion[i]!;
+      if(!allAllowed&&!this.reader.contextDependenciesAllowed(ids))continue;
+      if(scoped){
+       if(!ids.length||selected&&ids.some(id=>!selected.has(id)))continue;
+       const records=this.reader.memories.readEvidenceIfCurrent(ids);
+       if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
+      }
+      const detail=displayText(question.prompt,200),title=displayText(question.title,80)||displayText(detail,80);
+      if(!title)continue;
+      const updated=Date.parse(question.updatedAt);
+      if(Number.isFinite(updated))seen.watermark=Math.max(seen.watermark,updated);
+      seen.items.push({id:question.id,revision:question.revision});
+      seen.operationIds.add(question.operationId);
+      items.push({id:question.id,source:'owner-question',kind:'needs-info',title,detail:detail||undefined,
+       revision:question.revision,seq:0,actions:['answer']});
+     }
     }
-    const detail=displayText(question.prompt,200),title=displayText(question.title,80)||displayText(detail,80);
-    if(!title)continue;
-    const updated=Date.parse(question.updatedAt);
-    if(Number.isFinite(updated))seen.watermark=Math.max(seen.watermark,updated);
-    seen.items.push({id:question.id,revision:question.revision});
-    seen.operationIds.add(question.operationId);
-    yield {id:question.id,source:'owner-question',kind:'needs-info',title,detail:detail||undefined,
-     revision:question.revision,seq:0,actions:['answer']};
-   }
-   cursor=page.nextCursor??undefined;
-  }while(cursor);
+    cursor=page.nextCursor??undefined;
+   }while(cursor);
+   return items;
+  });
  }
 
  private startedIdea(card:IdeaCard,scope:QueryScope,activeQuestionOperations:ReadonlySet<string>):StartedIdea|undefined{
@@ -140,11 +211,44 @@ export class AssistantIdeas{
   }
  }
 
- private read(scope:QueryScope,now:number,includeStarted=false,onSnoozedUntil?:(at:number)=>void,includeStartable=includeStarted){
-  const mine:IdeaItem[]=[],yours:IdeaItem[]=[],started:StartedIdea[]=[];
+ private read(
+  scope:QueryScope,
+  now:number,
+  includeStarted=false,
+  onSnoozedUntil?:(at:number)=>void,
+  includeStartable=includeStarted,
+  reusableBase?:BaseCacheEntry,
+ ){
   const canIgnoreAll=unfiltered(scope);
-  const questionSeen={watermark:0,items:[] as Array<{id:string;revision:number}>,operationIds:new Set<string>()};
-  const clarifications=[...this.questionIdeas(scope,questionSeen)];
+  if(canIgnoreAll&&reusableBase&&reusableBase.hasStartable&&includeStartable&&includeStarted){
+   const started:StartedIdea[]=[];
+   const acceptedCards=this.cards.startedIdeaCandidates
+    ?this.cards.startedIdeaCandidates(scope,now)
+    :this.cards.ideaCandidates(scope,now,{includeStarted:true,includeStartable:false}).filter(card=>Boolean(card.taskId));
+   for(const card of acceptedCards){
+    const item=this.startedIdea(card,scope,reusableBase.questionSeen.operationIds);
+    if(item)started.push(item);
+   }
+   if(reusableBase.nextSnoozeAt<Infinity)onSnoozedUntil?.(reusableBase.nextSnoozeAt);
+   return {
+    watermark:reusableBase.watermark,
+    questionWatermark:reusableBase.questionWatermark,
+    mine:[...reusableBase.mine],
+    yoursCards:[...reusableBase.yoursCards],
+    clarifications:[...reusableBase.clarifications],
+    yours:[...reusableBase.yoursCards,...reusableBase.clarifications],
+    started,
+    questionSeen:reusableBase.questionSeen,
+   };
+  }
+  const mine:IdeaItem[]=[],yoursCards:IdeaItem[]=[],started:StartedIdea[]=[];
+  const reuseQuestions=canIgnoreAll&&reusableBase;
+  const questionSeen:QuestionSeen=reuseQuestions
+   ?reusableBase.questionSeen
+   :{watermark:0,items:[],operationIds:new Set<string>()};
+  const clarifications=reuseQuestions
+   ?[...reusableBase.clarifications]
+   :this.questionIdeas(scope,questionSeen);
   let watermark=0;
   for(const card of this.cards.ideaCandidates(scope,now,{includeStarted,includeStartable,onSnoozedUntil})){
    if(card.taskId){
@@ -154,41 +258,142 @@ export class AssistantIdeas{
    }
    const item=cardIdea(card);
    if(!item)continue;
-   (item.kind==='suggestion'?mine:yours).push(item);
+   (item.kind==='suggestion'?mine:yoursCards).push(item);
    // The command has no scope parameter. Only an unfiltered read can
    // supply a watermark for ignoring cards across the owner's scope.
    if(canIgnoreAll)watermark=Math.max(watermark,item.seq);
   }
-  yours.push(...clarifications);
-  return {watermark,questionWatermark:canIgnoreAll?questionSeen.watermark:0,mine,yours,started,questionSeen};
+  return {
+   watermark,
+   questionWatermark:canIgnoreAll?questionSeen.watermark:0,
+   mine,
+   yoursCards,
+   clarifications,
+   yours:[...yoursCards,...clarifications],
+   started,
+   questionSeen,
+  };
  }
 
- private viewAt(scope:QueryScope,now:number,recordSurface=false):IdeasView{
-  const {questionSeen,...items}=this.read(scope,now,true);
+ private viewAt(scope:QueryScope,now:number,recordSurface=false,onSnoozedUntil?:(at:number)=>void,reusableBase?:BaseCacheEntry){
+  const {questionSeen,yoursCards,clarifications,...items}=this.read(scope,now,true,onSnoozedUntil,true,reusableBase);
   const view=ideasViewSchema.parse({...items,revision:sha256(JSON.stringify(items))});
   if(recordSurface&&unfiltered(scope)&&questionSeen.items.length)this.questions.markSurfaced(view.questionWatermark,view.revision,questionSeen.items);
-  return view;
+  return {view,questionSeen,yoursCards,clarifications};
+ }
+
+ private computeCachedView(scope:QueryScope,locale:string):{view:IdeasView;body:string;etag:string}{
+  const db=this.store.db,now=Date.now(),isUnfiltered=unfiltered(scope);
+  const canCache=!db.isTransaction;
+  const scopeKey=canonicalRecipeJson(scope);
+  if(canCache){
+   const state=this.revisionState();
+   if(state.rev.ready){
+    const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
+    const hit=this.viewCache.get(viewKey);
+    if(hit&&now<hit.nextSnoozeAt){
+     this.viewCache.delete(viewKey);
+     this.viewCache.set(viewKey,hit);
+     if(isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
+     const fence=this.revisionState();
+     if(fence.rev.ready&&fence.baseKey===hit.baseKey&&fence.rev.startedRevision===hit.startedRevision){
+      return {view:hit.view,body:hit.body,etag:hit.etag};
+     }
+    }
+   }
+  }
+  for(let attempt=0;attempt<2;attempt++){
+   const attemptNow=attempt===0?now:Date.now();
+   const before=canCache?this.revisionState():undefined;
+   const reusableBase=canCache&&isUnfiltered&&before?.rev.ready&&this.baseCache&&this.baseCache.baseKey===before.baseKey&&attemptNow<this.baseCache.nextSnoozeAt
+    ?this.baseCache
+    :undefined;
+   let nextSnoozeAt=Infinity;
+   const computed=this.snapshot(()=>this.viewAt(scope,attemptNow,true,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},reusableBase));
+   const {body,etag}=computeJsonEtag(computed.view);
+   if(!canCache)return {view:computed.view,body,etag};
+   const after=this.revisionState();
+   if(before&&(after.rev.dataVersion!==before.rev.dataVersion||after.auth!==before.auth)){
+    if(attempt===0)continue;
+    return {view:computed.view,body,etag};
+   }
+   if(after.rev.ready){
+    if(isUnfiltered){
+     this.baseCache={
+      baseKey:after.baseKey,
+      mine:computed.view.mine,
+      yoursCards:computed.yoursCards,
+      clarifications:computed.clarifications,
+      watermark:computed.view.watermark,
+      questionWatermark:computed.view.questionWatermark,
+      questionSeen:computed.questionSeen,
+      hasStartable:true,
+      nextSnoozeAt,
+     };
+    }
+    const viewKey=JSON.stringify([scopeKey,locale,after.baseKey,after.rev.startedRevision]);
+    this.rememberView(viewKey,{
+     baseKey:after.baseKey,
+     startedRevision:after.rev.startedRevision,
+     view:computed.view,
+     body,
+     etag,
+     questionWatermark:computed.view.questionWatermark,
+     questionSeen:computed.questionSeen.items,
+     nextSnoozeAt,
+     bytes:Buffer.byteLength(body),
+    });
+   }
+   return {view:computed.view,body,etag};
+  }
+  throw new StoreError('Unable to compute ideas view',500);
  }
 
  view(scope:QueryScope):IdeasView{
-  return this.snapshot(()=>this.viewAt(scope,Date.now(),true));
+  return structuredClone(this.computeCachedView(scope,requestLocale.getStore()??'').view);
+ }
+
+ viewResponse(scope:QueryScope,locale=requestLocale.getStore()??''):{body:string;etag:string}{
+  const {body,etag}=this.computeCachedView(scope,locale);
+  return {body,etag};
  }
 
  count():number{
-  const db=this.store.db,now=Date.now();
-  if(!db.isTransaction){
-   const key=this.domainVersionKey();
-   if(this.countCache&&this.countCache.versionKey===key&&now<this.countCache.expiresAt)return this.countCache.count;
+  const db=this.store.db,now=Date.now(),canCache=!db.isTransaction;
+  if(canCache){
+   const state=this.revisionState();
+   if(state.rev.ready&&this.baseCache&&this.baseCache.baseKey===state.baseKey&&now<this.baseCache.nextSnoozeAt){
+    return this.baseCache.mine.length+this.baseCache.yoursCards.length+this.baseCache.clarifications.length;
+   }
   }
-  let nextSnooze=Infinity;
-  const total=this.snapshot(()=>{
-   const {mine,yours}=this.read(all,now,false,at=>{if(at<nextSnooze)nextSnooze=at;},false);
-   return mine.length+yours.length;
-  });
-  if(!db.isTransaction){
-   this.countCache={versionKey:this.domainVersionKey(),count:total,expiresAt:Math.min(nextSnooze,now+30_000)};
+  for(let attempt=0;attempt<2;attempt++){
+   const attemptNow=attempt===0?now:Date.now();
+   const before=canCache?this.revisionState():undefined;
+   let nextSnoozeAt=Infinity;
+   const data=this.snapshot(()=>this.read(all,attemptNow,false,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},false));
+   const total=data.mine.length+data.yours.length;
+   if(!canCache)return total;
+   const after=this.revisionState();
+   if(before&&(after.rev.dataVersion!==before.rev.dataVersion||after.auth!==before.auth)){
+    if(attempt===0)continue;
+    return total;
+   }
+   if(after.rev.ready){
+    this.baseCache={
+     baseKey:after.baseKey,
+     mine:data.mine,
+     yoursCards:data.yoursCards,
+     clarifications:data.clarifications,
+     watermark:data.watermark,
+     questionWatermark:data.questionWatermark,
+     questionSeen:data.questionSeen,
+     hasStartable:false,
+     nextSnoozeAt,
+    };
+   }
+   return total;
   }
-  return total;
+  throw new StoreError('Unable to compute ideas count',500);
  }
 
  ignoreAll({upToSeq,upToQuestionAt,viewRevision}:IdeasIgnoreAllInput):IdeasIgnoreAllResult{
@@ -201,16 +406,21 @@ export class AssistantIdeas{
     ignored++;
    }
    if(upToQuestionAt!==undefined)ignored+=viewRevision?this.questions.ignoreView(viewRevision):this.questions.ignoreAll(upToQuestionAt);
-   return {ignored,revision:this.viewAt(all,now).revision};
+   return {ignored,revision:this.viewAt(all,now).view.revision};
   });
  }
 }
 
 export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantIdeas,owner:(request:FastifyRequest)=>void,scope?:PluginResourceScope){
+ app.addHook('onReady',async()=>{ideas.ensureProjectionRevisions();});
  scope?.defer(registerNavBadge('ideas',()=>ideas.count()));
  app.get('/api/assistant/ideas',async(request,reply)=>{
   owner(request);
-  return sendConditionalJson(request,reply,ideas.view(ideasQuerySchema.parse(request.query).scope));
+  const {scope:queryScope}=ideasQuerySchema.parse(request.query);
+  const {body,etag}=ideas.viewResponse(queryScope,requestLocale.getStore()??'');
+  reply.header('Cache-Control','no-store').header('ETag',etag);
+  if(etagMatches(request.headers['if-none-match'],etag))return reply.code(304).send();
+  return reply.type('application/json; charset=utf-8').send(body);
  });
  app.post('/api/assistant/ideas/ignore-all',{bodyLimit:16384},async request=>{
   owner(request);

@@ -595,8 +595,12 @@ export class MaterialStore {
    * durable outbox lets privacy deletion succeed when an FTS table is damaged. */
   pruneIndexes(_limit=200){}
   indexStatus(id:string):MaterialIndexStatus {
+    const cached=this.readScope?.indexStatus.get(id);
+    if(cached)return cached;
     const row=(this.indexStatusStatement??=this.store.db.prepare("SELECT revision,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM item_artifacts WHERE id=? AND kind='material_index_request'")).get(`mat_idx:${id}`);
-    return row?{revision:String(row.revision),state:row.state as MaterialIndexStatus['state'],...(row.error?{reason:String(row.error)}:{})}:{state:'disabled'};
+    const status:MaterialIndexStatus=row?{revision:String(row.revision),state:row.state as MaterialIndexStatus['state'],...(row.error?{reason:String(row.error)}:{})}:{state:'disabled'};
+    this.readScope?.indexStatus.set(id,status);
+    return status;
   }
   /** Publication only records intent. Search authority is withdrawn immediately;
    * the independent execution step restores it after the whole index commits. */
@@ -664,16 +668,28 @@ export class MaterialStore {
    * Older organizers without block mappings retain whole-revision semantics. */
   input(ref:string,rawRequired:readonly string[]):(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined {
     return this.withReadMetadata(()=>{
-      const required=materialRequirementsSchema.parse([...rawRequired]),material=this.get(ref);
-      if(!material||this.get(material.id)?.ref!==material.ref)return;
+      const required=materialRequirementsSchema.parse([...rawRequired]);
+      const reqKey=JSON.stringify([ref,required]);
+      if(this.readScope?.inputs.has(reqKey))return this.readScope.inputs.get(reqKey);
+      const material=this.get(ref);
+      if(!material||this.get(material.id)?.ref!==material.ref){this.readScope?.inputs.set(reqKey,undefined);return;}
+      const canonicalKey=JSON.stringify([material.ref,required]);
+      if(this.readScope?.inputs.has(canonicalKey)){
+        const hit=this.readScope.inputs.get(canonicalKey);
+        this.readScope.inputs.set(reqKey,hit);
+        return hit;
+      }
       const status=materialDependencyStatus(material,required),artifacts=required.map(key=>material.artifacts?.find(a=>a.key===key));
       const mapped=required.every((key,i)=>key!=='material'&&artifacts[i]?.blockIds!==undefined);
       // The current visible head already selects active snapshot or Coding blocks.
       // Check anchor invalidation in the ordered block read used for the pin.
       const anchors=this.evidenceAnchors(material,mapped?[...new Set(artifacts.flatMap(a=>a!.blockIds!))]:undefined,undefined,true);
       const evidenceIds=anchors.map(row=>row.anchor_id);
-      return {...status,ready:status.ready&&anchors.length>0&&anchors.every(row=>row.active===1),materialId:material.id,required,evidenceIds,
+      const pin={...status,ready:status.ready&&anchors.length>0&&anchors.every(row=>row.active===1),materialId:material.id,required,evidenceIds,
         fingerprint:hash(JSON.stringify([material.id,material.attributionContext,required,mapped?artifacts.map(a=>[a!.key,a!.revision??null,a!.blockIds]):material.ref,evidenceIds]))};
+      this.readScope?.inputs.set(canonicalKey,pin);
+      this.readScope?.inputs.set(reqKey,pin);
+      return pin;
     });
   }
   /** includeRetired is only for host archive proof validation; product readers
@@ -757,7 +773,13 @@ export class MaterialStore {
     this.readScope?.heads.set(id,row);
     return row;
   }
-  private version(id:string,revision:string):RevisionRow|undefined{return (this.versionStatement??=this.store.db.prepare('SELECT revision,sequence,manifest,created_at AS version_created_at,text_length,block_count,member_count,asset_count,draft_hash FROM material_revisions WHERE material_id=? AND revision=?')).get(id,revision) as RevisionRow|undefined;}
+  private version(id:string,revision:string):RevisionRow|undefined{
+    const key=`${id}:${revision}`;
+    if(this.readScope?.versions.has(key))return this.readScope.versions.get(key);
+    const row=(this.versionStatement??=this.store.db.prepare('SELECT revision,sequence,manifest,created_at AS version_created_at,text_length,block_count,member_count,asset_count,draft_hash FROM material_revisions WHERE material_id=? AND revision=?')).get(id,revision) as RevisionRow|undefined;
+    this.readScope?.versions.set(key,row);
+    return row;
+  }
   private record(head:HeadRow,row:RevisionRow,open=true):MaterialRecord {
     const {derivation:_,codingRelations:__,...manifest}=JSON.parse(row.manifest) as Omit<MaterialDraft,'blocks'|'members'>&{derivation?:MaterialDerivation};
     const rebuilding=head.revision===row.revision&&this.needsRebuild(head.id,row.revision,row.sequence);
@@ -771,12 +793,12 @@ export class MaterialStore {
       createdAt:head.created_at,updatedAt:row.version_created_at,blockCount:row.block_count,memberCount:row.member_count,
       textLength:row.text_length,assetCount:row.asset_count,indexing:this.indexStatus(head.id)};
   }
-  private readScope?:{heads:Map<string,HeadRow|undefined>;records:Map<string,MaterialRecord|undefined>;derivedAllowed:Map<string,boolean>;codingLayout:Map<string,boolean>};
+  private readScope?:{heads:Map<string,HeadRow|undefined>;versions:Map<string,RevisionRow|undefined>;records:Map<string,MaterialRecord|undefined>;authRecords:Map<string,MaterialRecord|undefined>;derivedAllowed:Map<string,boolean>;codingLayout:Map<string,boolean>;indexStatus:Map<string,MaterialIndexStatus>;inputs:Map<string,(MaterialInputPin&ReturnType<typeof materialDependencyStatus>)|undefined>};
   /** A synchronous host read shares formal metadata, never a later request or
    * publication fence. finally also clears it before any returned promise runs. */
   withReadMetadata<T>(read:()=>T):T {
     const prior=this.readScope;
-    this.readScope??={heads:new Map(),records:new Map(),derivedAllowed:new Map(),codingLayout:new Map()};
+    this.readScope??={heads:new Map(),versions:new Map(),records:new Map(),authRecords:new Map(),derivedAllowed:new Map(),codingLayout:new Map(),indexStatus:new Map(),inputs:new Map()};
     try{return read();}finally{this.readScope=prior;}
   }
   get(ref:string):MaterialRecord|undefined {
@@ -790,9 +812,14 @@ export class MaterialStore {
   /** Private permission checks need current representation metadata, not owner
    * declarations or import statements decrypted for model context. */
   authorizationMetadata(ref:string):MaterialRecord|undefined {
+    if(this.readScope?.authRecords.has(ref))return this.readScope.authRecords.get(ref);
     const {id,revision}=parseMaterialRef(ref),head=this.head(id);
-    if(!head||head.retired)return undefined;
-    const row=this.version(id,revision??head.revision);return row&&row.sequence>=head.min_visible_sequence?this.record(head,row,false):undefined;
+    if(!head||head.retired){this.readScope?.authRecords.set(ref,undefined);return undefined;}
+    const row=this.version(id,revision??head.revision);
+    const result=row&&row.sequence>=head.min_visible_sequence?this.record(head,row,false):undefined;
+    if(result&&row?.revision===head.revision){this.readScope?.authRecords.set(id,result);this.readScope?.authRecords.set(result.ref,result);}
+    this.readScope?.authRecords.set(ref,result);
+    return result;
   }
   /** A source tombstone makes the old head and all of its derived evidence
    * unavailable in the same receive transaction, before reconstruction starts. */

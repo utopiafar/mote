@@ -12,10 +12,11 @@ export function prepareAssistantGoalAndIdeaRoutes(dependencies:{
   cards:ConstructorParameters<typeof AssistantIdeas>[1]&NonNullable<ConstructorParameters<typeof AssistantGoals>[7]>;
   questions:ConstructorParameters<typeof AssistantIdeas>[2];
   tasks:ConstructorParameters<typeof AssistantIdeas>[3];
+  authorityEpoch?:ConstructorParameters<typeof AssistantIdeas>[5];
 }){
-  const {store,commitments,matters,routines,reader,actions,cards,questions,tasks}=dependencies;
+  const {store,commitments,matters,routines,reader,actions,cards,questions,tasks,authorityEpoch}=dependencies;
   const goals=new AssistantGoals(store,commitments,matters,routines,reader,actions,undefined,cards);
-  const ideas=new AssistantIdeas(store,cards,questions,tasks,reader);
+  const ideas=new AssistantIdeas(store,cards,questions,tasks,reader,authorityEpoch);
   return (app:FastifyInstance,owner:(request:FastifyRequest)=>void,scope?:PluginResourceScope)=>{
     registerAssistantGoalRoutes(app,{goals,owner});
     registerAssistantIdeaRoutes(app,ideas,owner,scope);

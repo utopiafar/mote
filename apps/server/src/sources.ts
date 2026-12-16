@@ -15,9 +15,17 @@ export type SourceRegistration=z.infer<typeof sourceConnectionSchema>;
 export class SourceStore {
   private pending=new Map<string,Promise<unknown>>();
   private readonly authorizationListeners=new Set<(id:string)=>void>();
+  private capabilityEpoch=0;
   readonly capabilities=sourceCapabilities.clone();
   readonly contexts:SourceContextStore;
-  constructor(public store:Store,public pipelines?:SourcePipelineRuntime,private readonly memoryInputs:MemoryInputAuthorization|undefined=pipelines?.memoryWork.inputs){this.contexts=new SourceContextStore(store);}
+  constructor(public store:Store,public pipelines?:SourcePipelineRuntime,private readonly memoryInputs:MemoryInputAuthorization|undefined=pipelines?.memoryWork.inputs){
+    this.contexts=new SourceContextStore(store);
+    const origRegister=this.capabilities.register.bind(this.capabilities);
+    const origUnregister=this.capabilities.unregister.bind(this.capabilities);
+    this.capabilities.register=(kind,descriptor)=>{origRegister(kind,descriptor);this.capabilityEpoch++;};
+    this.capabilities.unregister=kind=>{origUnregister(kind);this.capabilityEpoch++;};
+  }
+  authorityEpoch():number{return this.capabilityEpoch;}
   usesMemoryInputs(inputs:MemoryInputAuthorization){return this.memoryInputs===inputs;}
   private control<T>(write:()=>T,authorize?:()=>void):T{
     const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');

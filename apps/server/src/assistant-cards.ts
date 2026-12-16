@@ -287,16 +287,17 @@ export class AssistantCards {
  }
  /** Leave earlier Coding suggestions accessible as history. A previously
   * accepted card remains visible so a running task keeps its home. */
- private feedEligible(row:CardRow,body:Body){
+ private feedEligible(row:CardRow,body:Body,noCodingOriginals=false){
   if(row.kind==='topic')return false;
   if(row.kind!=='suggestion'||row.accepted_task_id||body.codingNextStep||!body.evidence.length)return true;
+  if(noCodingOriginals)return true;
   return !this.reader.hasCodingOriginals(body.evidence.map(item=>item.id));
  }
- private visibleVersion(row:VersionRow,scope:QueryScope,requireReminder=false,review?:ReviewEvidence):VisibleVersion|undefined{
+ private visibleVersion(row:VersionRow,scope:QueryScope,requireReminder=false,review?:ReviewEvidence,preloaded?:{body?:Body;ids?:string[]}):VisibleVersion|undefined{
   if(!row.private_json)return;
-  const body=this.payload(row);
+  const body=preloaded?.body??this.payload(row);
   if(requireReminder&&!body.reminderReason)return;
-  const pins=body.sourceContextDependencies??[],historical=new Set(body.historicalEvidenceIds??[]),ids=this.ids(row.card_id,row.version);
+  const pins=body.sourceContextDependencies??[],historical=new Set(body.historicalEvidenceIds??[]),ids=preloaded?.ids??this.ids(row.card_id,row.version);
   const sources=pins.map(pin=>pin.sourceId);
   if(!this.valid(ids.filter(id=>!historical.has(id)),scope,Boolean(row.stale),sources,review)||
    historical.size&&!this.valid([...historical],scope,true,sources,review)||
@@ -318,23 +319,35 @@ export class AssistantCards {
  /** A suggestion lends only its complete retained lineage to a new task. The
   * feed scope is a disclosure filter, never a request to read the whole feed.
   * Resolve canonical originals/anchors without browsing unrelated Materials. */
- private taskInput(row:CardRow,snapshot:VersionRow,ids:string[],review?:ReviewEvidence){
+ private taskInput(row:CardRow,snapshot:VersionRow,ids:string[],review?:ReviewEvidence,validatedNonHistorical=false){
   if(row.kind!=='suggestion'||row.state==='stale'||snapshot.stale)return {taskScope:null,taskEvidence:[]};
-  const records=this.reader.memories.readCurrentEvidence(ids).sort((a,b)=>a.id.localeCompare(b.id));
+  let records:CaptureRecord[];
+  if(review&&ids.every(id=>review.current.has(id))){
+   const seen=new Set<string>();
+   records=[];
+   for(const id of ids)for(const rec of review.current.get(id)??[]){if(!seen.has(rec.id)){seen.add(rec.id);records.push(rec);}}
+   records.sort((a,b)=>a.id.localeCompare(b.id));
+  }else{
+   records=this.reader.memories.readCurrentEvidence(ids).sort((a,b)=>a.id.localeCompare(b.id));
+  }
+  if(!records.length)return {taskScope:null,taskEvidence:[]};
   const taskScope:QueryScope={kind:'selection',evidenceIds:records.map(record=>record.id)};
-  const taskReview:ReviewEvidence|undefined=review?{current:review.current,historical:review.historical,checks:review.checks}:undefined;
-  if(!records.length||!this.valid(ids,taskScope,false,[],taskReview))return {taskScope:null,taskEvidence:[]};
+  if(!validatedNonHistorical){
+   const taskReview:ReviewEvidence|undefined=review?{current:review.current,historical:review.historical,checks:review.checks}:undefined;
+   if(!this.valid(ids,taskScope,false,[],taskReview))return {taskScope:null,taskEvidence:[]};
+  }
   return {taskScope,taskEvidence:records.map(record=>({id:record.id,title:record.windowTitle||record.appName||'',
    ...(record.provenance?.sourceId?{sourceId:record.provenance.sourceId}:{}),deviceId:record.deviceId,at:record.capturedAt}))};
  }
  private feedbackRows(id:string):FeedbackRow[]{
   return this.store.db.prepare('SELECT seq,version,action,stale,private_json,created_at FROM assistant_card_feedback WHERE card_id=? ORDER BY seq').all(id) as FeedbackRow[];
  }
- private visibleFeedback(id:string,scope:QueryScope,review?:ReviewEvidence){
-  return this.feedbackRows(id).flatMap(entry=>{
-   const prior=this.versionRow(id,entry.version);
-   const ids=this.store.db.prepare('SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=? ORDER BY evidence_id').all(entry.seq).map(value=>String(value.evidence_id));
-   const sources=this.store.db.prepare('SELECT source_id FROM assistant_card_feedback_context WHERE feedback_seq=? ORDER BY source_id').all(entry.seq).map(value=>String(value.source_id));
+ private visibleFeedback(id:string,scope:QueryScope,review?:ReviewEvidence,preloaded?:{rows?:FeedbackRow[];versions?:ReadonlyMap<string,VersionRow>;evidence?:ReadonlyMap<number,string[]>;context?:ReadonlyMap<number,string[]>}){
+  const entries=preloaded?.rows??this.feedbackRows(id);
+  return entries.flatMap(entry=>{
+   const prior=preloaded?.versions?preloaded.versions.get(`${id}\0${entry.version}`):this.versionRow(id,entry.version);
+   const ids=preloaded?.evidence?(preloaded.evidence.get(entry.seq)??[]):this.store.db.prepare('SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=? ORDER BY evidence_id').all(entry.seq).map(value=>String(value.evidence_id));
+   const sources=preloaded?.context?(preloaded.context.get(entry.seq)??[]):this.store.db.prepare('SELECT source_id FROM assistant_card_feedback_context WHERE feedback_seq=? ORDER BY source_id').all(entry.seq).map(value=>String(value.source_id));
    if(!prior?.private_json||!this.valid(ids,scope,Boolean(entry.stale),sources,review))return [];
    const detail=entry.private_json?decodeMemoryPrivate<{note?:string;until?:string}>(this.store,entry.private_json):{};
    return [{ids,sources,item:{version:entry.version,action:entry.action,...detail,...(entry.stale?{evidenceStale:true}:{}),createdAt:entry.created_at}}];
@@ -512,28 +525,128 @@ export class AssistantCards {
   * watermark of a page that only saw its predecessor. */
  ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false,includeStartable=true,onSnoozedUntil}:{upToSeq?:number;includeStarted?:boolean;includeStartable?:boolean;onSnoozedUntil?:(at:number)=>void}={}):IdeaCard[]{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return [];
-  return this.transaction(()=>{
+  return this.transaction(()=>this.reader.withReadMetadata(()=>{
    const db=this.store.db,items:IdeaCard[]=[];
-   const rows=db.prepare(`SELECT c.* FROM assistant_card_versions v
+   const rows=db.prepare(`SELECT c.*,
+     v.seq AS v_seq,v.request_hash AS v_request_hash,v.state AS v_state,v.stale AS v_stale,v.private_json AS v_private_json,v.created_at AS v_created_at
+    FROM assistant_card_versions v
     JOIN assistant_cards c ON c.id=v.card_id AND c.current_version=v.version
     WHERE v.seq<=? AND v.stale=0 AND v.private_json IS NOT NULL AND c.kind IN ('suggestion','question')
      AND ((c.state='open' AND c.accepted_task_id IS NULL)
        OR (?=1 AND c.state!='stale' AND c.accepted_task_id IS NOT NULL))
-    ORDER BY v.seq DESC`).all(upToSeq,Number(includeStarted)) as (CardRow&{kind:IdeaCard['kind']})[];
-   const decisions=db.prepare("SELECT count(*) AS n FROM assistant_card_feedback WHERE card_id=? AND action IN ('later','ignore','never_remind')");
+    ORDER BY v.seq DESC`).all(upToSeq,Number(includeStarted)) as (CardRow&{kind:IdeaCard['kind'];v_seq:number;v_request_hash:string;v_state:'open'|'resolved';v_stale:number;v_private_json:string|null;v_created_at:string})[];
+   if(!rows.length)return items;
    const evidence=this.reviewEvidence(scope);
-   for(const row of rows){
-    const snapshot=this.versionRow(row.id,row.current_version);
-    const visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
-    if(!visible||!this.feedEligible(row,visible.body))continue;
+   // Batch-load current-version evidence IDs for all candidates in one query.
+   const evidenceByVersion=new Map<string,string[]>();
+   const versionPairs=rows.map(row=>({card_id:row.id,version:row.current_version}));
+   for(const ev of db.prepare(`SELECT e.card_id,e.version,e.evidence_id FROM json_each(?) req
+    JOIN assistant_card_evidence e ON e.card_id=json_extract(req.value,'$.card_id') AND e.version=json_extract(req.value,'$.version')
+    ORDER BY e.card_id,e.version,e.evidence_id`).all(JSON.stringify(versionPairs)) as {card_id:string;version:string;evidence_id:string}[]){
+    const k=`${ev.card_id}\0${ev.version}`;
+    let list=evidenceByVersion.get(k);
+    if(!list){list=[];evidenceByVersion.set(k,list);}
+    list.push(ev.evidence_id);
+   }
+   // Batch-load feedback rows and decision counts for unaccepted candidates.
+   const unacceptedIds=rows.filter(row=>!row.accepted_task_id).map(row=>row.id);
+   const feedbackByCard=new Map<string,FeedbackRow[]>();
+   const decisionCountByCard=new Map<string,number>();
+   const allFeedbackSeqs:number[]=[];
+   const feedbackVersionPairs:Array<{card_id:string;version:string}>=[];
+   if(unacceptedIds.length){
+    const seenFeedbackVersion=new Set<string>();
+    for(const fb of db.prepare(`SELECT card_id,seq,version,action,stale,private_json,created_at FROM assistant_card_feedback
+     WHERE card_id IN (SELECT value FROM json_each(?)) ORDER BY card_id,seq`).all(JSON.stringify(unacceptedIds)) as (FeedbackRow&{card_id:string})[]){
+     let list=feedbackByCard.get(fb.card_id);
+     if(!list){list=[];feedbackByCard.set(fb.card_id,list);}
+     list.push(fb);
+     if(fb.action==='later'||fb.action==='ignore'||fb.action==='never_remind'){
+      decisionCountByCard.set(fb.card_id,(decisionCountByCard.get(fb.card_id)??0)+1);
+     }
+     allFeedbackSeqs.push(fb.seq);
+     const vk=`${fb.card_id}\0${fb.version}`;
+     if(!seenFeedbackVersion.has(vk)){seenFeedbackVersion.add(vk);feedbackVersionPairs.push({card_id:fb.card_id,version:fb.version});}
+    }
+   }
+   const feedbackVersions=new Map<string,VersionRow>();
+   const feedbackEvidenceBySeq=new Map<number,string[]>();
+   const feedbackContextBySeq=new Map<number,string[]>();
+   if(allFeedbackSeqs.length){
+    for(const v of db.prepare(`SELECT v.* FROM json_each(?) req
+     JOIN assistant_card_versions v ON v.card_id=json_extract(req.value,'$.card_id') AND v.version=json_extract(req.value,'$.version')`)
+     .all(JSON.stringify(feedbackVersionPairs)) as VersionRow[]){
+     feedbackVersions.set(`${v.card_id}\0${v.version}`,v);
+    }
+    for(const row of db.prepare(`SELECT feedback_seq,evidence_id FROM assistant_card_feedback_evidence
+     WHERE feedback_seq IN (SELECT value FROM json_each(?)) ORDER BY feedback_seq,evidence_id`).all(JSON.stringify(allFeedbackSeqs)) as {feedback_seq:number;evidence_id:string}[]){
+     let list=feedbackEvidenceBySeq.get(row.feedback_seq);
+     if(!list){list=[];feedbackEvidenceBySeq.set(row.feedback_seq,list);}
+     list.push(row.evidence_id);
+    }
+    for(const row of db.prepare(`SELECT feedback_seq,source_id FROM assistant_card_feedback_context
+     WHERE feedback_seq IN (SELECT value FROM json_each(?)) ORDER BY feedback_seq,source_id`).all(JSON.stringify(allFeedbackSeqs)) as {feedback_seq:number;source_id:string}[]){
+     let list=feedbackContextBySeq.get(row.feedback_seq);
+     if(!list){list=[];feedbackContextBySeq.set(row.feedback_seq,list);}
+     list.push(row.source_id);
+    }
+   }
+   // Decode snapshots once and pre-warm shared checks/evidence across all candidates.
+   const prepared=rows.map(row=>{
+    const snapshot:VersionRow={seq:row.v_seq,card_id:row.id,version:row.current_version,request_hash:row.v_request_hash,state:row.v_state,stale:row.v_stale,private_json:row.v_private_json,created_at:row.v_created_at};
+    const body=snapshot.private_json?this.payload(snapshot):undefined;
+    const ids=evidenceByVersion.get(`${row.id}\0${row.current_version}`)??[];
+    return {row,snapshot,body,ids};
+   });
+   const allCurrentIdSet=new Set<string>();
+   const codingProofIds=new Set<string>();
+   for(const {row,body,ids} of prepared){
+    if(!body)continue;
+    const historical=new Set(body.historicalEvidenceIds??[]);
+    for(const id of ids)if(!historical.has(id))allCurrentIdSet.add(id);
+    if(row.kind==='suggestion'&&!row.accepted_task_id&&!body.codingNextStep){
+     for(const proof of body.evidence)codingProofIds.add(proof.id);
+    }
+   }
+   const allCurrentIds=[...allCurrentIdSet];
+   const checks=evidence.checks!;
+   if(allCurrentIds.length){
+    // Pre-warm withdrawn, memory status, direct dependency disclosure, and current evidence in batch.
+    if(!this.reader.hasWithdrawnMemory(allCurrentIds)){
+     for(const id of allCurrentIds)checks.withdrawnIds.set(id,false);
+    }
+    for(const id of allCurrentIds)checks.memoryIds.set(id,{present:false,unpublished:false});
+    const allMemoryIds:string[]=[];
+    for(const row of db.prepare(`SELECT id,coalesce(json_extract(json,'$.status'),'')!='published' OR json_extract(json,'$.supersededBy') IS NOT NULL AS unpub FROM memories WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(allCurrentIds)) as {id:string;unpub:number}[]){
+     checks.memoryIds.set(row.id,{present:true,unpublished:Boolean(row.unpub)});
+     if(!row.unpub)allMemoryIds.push(row.id);
+    }
+    const allDirectIds=allCurrentIds.filter(id=>!checks.memoryIds.get(id)?.present);
+    if(allDirectIds.length&&this.reader.contextDependenciesAllowed(allDirectIds,undefined,false)){
+     for(const id of allDirectIds)checks.allowedDirectCurrent.set(id,true);
+    }
+    if(allMemoryIds.length&&this.reader.contextDependenciesAllowed(allMemoryIds,undefined,false)){
+     for(const id of allMemoryIds)checks.allowedDirectCurrent.set(id,true);
+    }
+    const preloadedCurrent=this.reader.memories.readEvidenceIfCurrent(allCurrentIds);
+    if(preloadedCurrent){
+     for(const id of allCurrentIds)evidence.current.set(id,[]);
+     for(const rec of preloadedCurrent)evidence.current.get(rec.id)?.push(rec);
+    }
+   }
+   const noCodingOriginals=codingProofIds.size>0?!this.reader.hasCodingOriginals([...codingProofIds]):true;
+   for(const {row,snapshot,body,ids} of prepared){
+    const visible=this.visibleVersion(snapshot,scope,false,evidence,{body,ids});
+    if(!visible||!this.feedEligible(row,visible.body,noCodingOriginals))continue;
     const taskId=this.acceptedTask(row,scope,evidence);
     if(row.accepted_task_id){
      if(!taskId)continue;
     }else{
-     const feedback=this.visibleFeedback(row.id,scope,evidence).map(({item})=>item)
-      .filter(({action})=>action==='later'||action==='ignore'||action==='never_remind');
+     const cardFeedback=feedbackByCard.get(row.id)??[];
+     const feedback=cardFeedback.length?this.visibleFeedback(row.id,scope,evidence,{rows:cardFeedback,versions:feedbackVersions,evidence:feedbackEvidenceBySeq,context:feedbackContextBySeq}).map(({item})=>item)
+      .filter(({action})=>action==='later'||action==='ignore'||action==='never_remind'):[];
      // A hidden decision cannot make a handled card actionable again.
-     if(decisions.get(row.id)?.n!==feedback.length||feedback.some(({action})=>action!=='later'))continue;
+     if((decisionCountByCard.get(row.id)??0)!==feedback.length||feedback.some(({action})=>action!=='later'))continue;
      const later=feedback.at(-1);
      if(later){
       const until=later.until?Date.parse(later.until):NaN;
@@ -543,11 +656,40 @@ export class AssistantCards {
       }
      }
     }
+    const validatedNonHistorical=!(visible.body.historicalEvidenceIds?.length)&&!visible.snapshot.stale&&row.state!=='stale';
     items.push({id:row.id,kind:row.kind,seq:visible.snapshot.seq,revision:row.revision,title:visible.body.title,
-     body:visible.body.body,taskId,startable:includeStartable&&!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence).taskScope!==null});
+     body:visible.body.body,taskId,startable:includeStartable&&!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence,validatedNonHistorical).taskScope!==null});
    }
    return items;
-  });
+  }));
+ }
+ /** Accepted suggestion/question cards only; lets started-task updates refresh
+  * without re-validating unaccepted cards or owner questions. */
+ startedIdeaCandidates(scope:QueryScope,now:number):IdeaCard[]{
+  if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return [];
+  return this.transaction(()=>this.reader.withReadMetadata(()=>{
+   const db=this.store.db,items:IdeaCard[]=[];
+   const rows=db.prepare(`SELECT c.*,
+     v.seq AS v_seq,v.request_hash AS v_request_hash,v.state AS v_state,v.stale AS v_stale,v.private_json AS v_private_json,v.created_at AS v_created_at
+    FROM assistant_card_versions v
+    JOIN assistant_cards c ON c.id=v.card_id AND c.current_version=v.version
+    WHERE v.stale=0 AND v.private_json IS NOT NULL AND c.kind IN ('suggestion','question')
+     AND c.state!='stale' AND c.accepted_task_id IS NOT NULL
+    ORDER BY v.seq DESC`).all() as (CardRow&{kind:IdeaCard['kind'];v_seq:number;v_request_hash:string;v_state:'open'|'resolved';v_stale:number;v_private_json:string|null;v_created_at:string})[];
+   if(!rows.length)return items;
+   const evidence=this.reviewEvidence(scope);
+   for(const row of rows){
+    const snapshot:VersionRow={seq:row.v_seq,card_id:row.id,version:row.current_version,request_hash:row.v_request_hash,state:row.v_state,stale:row.v_stale,private_json:row.v_private_json,created_at:row.v_created_at};
+    const visible=this.visibleVersion(snapshot,scope,false,evidence);
+    if(!visible||!this.feedEligible(row,visible.body))continue;
+    const taskId=this.acceptedTask(row,scope,evidence);
+    if(!taskId)continue;
+    items.push({id:row.id,kind:row.kind,seq:visible.snapshot.seq,revision:row.revision,title:visible.body.title,
+     body:visible.body.body,taskId,startable:false});
+   }
+   void now;
+   return items;
+  }));
  }
  feedback(id:string,raw:AssistantCardFeedback,rawScope:QueryScope){
   const input=assistantCardFeedbackSchema.parse(raw),scope=queryScopeSchema.parse(rawScope);
@@ -714,7 +856,9 @@ export class AssistantCards {
   const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};
   const accepted=hasTable('task_records')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r FROM task_records WHERE id IN (SELECT accepted_task_id FROM assistant_cards WHERE accepted_task_id IS NOT NULL)').get() as {c:number;r:number}:{c:0,r:0};
   const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
-  const settings=hasTable('settings')?db.prepare("SELECT key,value FROM settings WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') ORDER BY key").all() as {key:string;value:string}[]:[];
+  const settings=hasTable('settings')?db.prepare(`SELECT key,
+   CASE WHEN key='background-model-authorization' THEN json_object('revision',json_extract(value,'$.revision'),'state',json_extract(value,'$.state'),'excludedSourceIds',json_extract(value,'$.excludedSourceIds')) ELSE value END AS value
+   FROM settings WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') ORDER BY key`).all() as {key:string;value:string}[]:[];
   const timeZone=query.tz??query.scope.timeZone??'UTC';
   const bounds=feedWindow(query.window,timeZone,this.now());
   return sha256(canonicalRecipeJson({
@@ -762,7 +906,7 @@ export class AssistantCards {
   * links still come from one card snapshot; discoveries add a second ordered
   * stream whose position is carried in the same signed cursor. */
  feed(query:FeedQuery):FeedPage{
-  return this.transaction(()=>{
+  return this.transaction(()=>this.reader.withReadMetadata(()=>{
    const scope=query.scope,timeZone=query.tz??scope.timeZone??'UTC',{from,to}=feedWindow(query.window,timeZone,this.now());
    const revision=this.feedRevision(),empty:FeedPage={items:[],nextCursor:null,categories:[],revision};
    if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return empty;
@@ -797,7 +941,7 @@ export class AssistantCards {
     remaining=after?entries.filter(entry=>entry.at<after.at||entry.at===after.at&&entry.position.id<after.id):entries,
     page=remaining.slice(0,query.limit);
    return {items:page.map(entry=>entry.item??this.feedCardItem(entry.card!,scope)),nextCursor:remaining.length>query.limit&&page.length?this.feedNextCursor(page,filter):null,categories,revision};
-  });
+  }));
  }
  /** Internal analysis input. Read all visible cards and feedback in one
   * scoped snapshot unless the caller asks for a bounded preview. Historical

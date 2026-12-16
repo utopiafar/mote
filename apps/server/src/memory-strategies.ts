@@ -74,15 +74,17 @@ export class MemoryStrategies {
   private integrators=new Map<string,MemoryIntegrationStrategy>();
   private integrationRecipes=new Map<string,ReturnType<typeof memoryIntegrationRecipeSchema.parse>>();
   private identities=new Map<string,string>();
+  private revision=0;
   constructor(contributions:readonly MemoryStrategyContribution[]=[defaultMemoryStrategyContribution]){
     for(const contribution of contributions)installMemoryStrategyContribution(this,contribution);
   }
+  authorityEpoch():number{return this.revision;}
   private install<T extends MemoryStrategyRef>(kind:string,map:Map<string,T>,value:T):()=>void {
     const id=key(value),identity=kind+':'+id,fingerprint=recipeFingerprint(value);
     if(map.has(id))throw Error(`Memory ${kind} ${id} is already installed`);
     if(this.identities.has(identity)&&this.identities.get(identity)!==fingerprint)throw Error(`Memory ${kind} ${id} changed without a new version`);
-    const frozen=freezeRecipe(value) as T;this.identities.set(identity,fingerprint);map.set(id,frozen);
-    return ()=>{if(map.get(id)===frozen)map.delete(id);};
+    const frozen=freezeRecipe(value) as T;this.identities.set(identity,fingerprint);map.set(id,frozen);this.revision++;
+    return ()=>{if(map.get(id)===frozen){map.delete(id);this.revision++;}};
   }
   private pin(kind:string,value:MemoryStrategyRef):MemoryStrategyPin {
     // Only installed, frozen definitions reach this method. Reuse the hash

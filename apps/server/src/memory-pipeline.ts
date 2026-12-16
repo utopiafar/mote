@@ -6,7 +6,7 @@ import {decodeMemoryJob,encodeMemoryJob,decodeMemoryBatch,encodeMemoryBatch,inst
 import {memoryWorkPackageSchema,memoryWorkInstruction,memoryTargetAnchor,readMemoryWorkCoverage,type MemoryWorkPackage,type MemoryWorkMember,type MemoryWorkCoverage,type MemoryOwnerQuestion,type MemoryWorkInspection} from './memory-work-contract.js';
 import type {MaterialInputPin} from './material-readiness.js';
 import {MemoryInputPlans,manualMemoryInputPlanSchema,type ManualMemoryInputPlanRequest,type ManualMemoryInputPlan,type MemoryPlanSummary,type MemoryRecipeProgress} from './memory-input-plans.js';
-import {MemoryInputAdmission,type MemoryInputAdmissionOptions,type MemoryInputAdmissionPort,type MemoryReadyInputScope as ReadyInputScope} from './memory-input-admission.js';
+import {MemoryInputAdmission,type MemoryAdmitContext,type MemoryInputAdmissionOptions,type MemoryInputAdmissionPort,type MemoryReadyInputScope as ReadyInputScope} from './memory-input-admission.js';
 import {automaticMemoryGrantSchema,type AutomaticMemoryGrant} from './memory-input-authorization.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionStep} from './execution-engine.js';
 import {publishStepOperationChanges} from './operation-projection.js';
@@ -39,7 +39,7 @@ import {memoryReviewReceiptSchema,type MemoryReviewReceipt} from './memory-schem
 import {MemoryPhaseOutputs} from './memory-phase-outputs.js';
 import {memoryReadRanges,assertMemoryTargetSupport,mergeMemoryReadRanges,retainedMemoryReadReceipt} from './memory-read-context.js';
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
-import type {MemoryOwnerContinuationView,MemoryOwnerQuestionHandler} from './memory-owner-continuation.js';
+import type {MemoryOwnerContinuationView,MemoryOwnerQuestionHandler,MemoryOwnerScopeValidationRequest} from './memory-owner-continuation.js';
 
 export type MemoryValidationFailure={at:string;code:string;phase:'extract'|'review';attempt?:number;runId?:string;details?:MemoryValidationDetails};
 export type MemoryValidationFailureEvent=MemoryValidationFailure&{jobId:string;batchId:string;batchIndex:number};
@@ -112,12 +112,19 @@ export class MemoryPipeline {
   /** Current read/continuation authority; models never receive this control plane. */
   ownerQuestionScope(jobId:string,batchId:string,key:string){
     const job=this.storedJob(jobId),batch=this.batch(batchId);
+    if(job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')throw new StoreError('Memory owner question work changed',409);
     const covered=batch.coverage?.find(value=>value.key===key);
     const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
-    const member=(matched.length?this.workMembers(job,batch,matched):this.workMembers(job,batch,batch.chunks)).find(value=>value.key===key);
-    if(!member||job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')throw new StoreError('Memory owner question work changed',409);
-    const chunk=(matched.length?matched:batch.chunks).find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
-    if(!chunk||!this.valid(chunk))throw new StoreError('Memory owner question evidence changed',409);
+    const targetChunks=matched.length?matched:batch.chunks;
+    const targetIds=[...new Set(targetChunks.map(value=>value.id))];
+    const currentEvidence=new Map(this.options.memories.readCurrentEvidence(targetIds).map(record=>[record.id,record]));
+    if(matched.length&&!matched.some(value=>currentEvidence.has(value.id)))throw new StoreError('Memory owner question evidence changed',409);
+    const snapshot=targetIds.every(id=>currentEvidence.has(id))?currentEvidence:undefined;
+    const member=this.workMembers(job,batch,targetChunks,snapshot).find(value=>value.key===key);
+    if(!member)throw new StoreError('Memory owner question work changed',409);
+    const chunk=targetChunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
+    const currentRecord=chunk?currentEvidence.get(chunk.id):undefined;
+    if(!chunk||!currentRecord||memoryEvidenceFingerprint(currentRecord)!==chunk.fingerprint)throw new StoreError('Memory owner question evidence changed',409);
     const grants=job.automaticGrants??(job.automaticGrant?[job.automaticGrant]:[]);
     if(grants.length){
       const selected=grants.filter(grant=>grant.sourceId===member.sourceId&&grant.inputKey===member.inputKey&&grant.scope===member.scope);
@@ -127,8 +134,145 @@ export class MemoryPipeline {
     this.assertConfiguration(job);this.assertStrategies(batch);
     const scope=this.batchScope(job,batch),inputs=scope.materialInputs.filter(pin=>pin.evidenceIds.includes(member.id));
     for(const id of batch.planIds??[]){const plan=this.inputPlans.get(id);if(plan?.resolvedInput?.evidenceIds.includes(member.id)&&!this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId))throw new StoreError('Memory owner question original selection changed',409);}
-    this.inputAdmission.admit([member.id],scope.materialRefs[member.id]?{[member.id]:scope.materialRefs[member.id]}:{},job.modelProfileId,inputs);
+    this.inputAdmission.admit([member.id],scope.materialRefs[member.id]?{[member.id]:scope.materialRefs[member.id]}:{},job.modelProfileId,inputs,[],{currentEvidence});
     return {job,member,strategy:batch.strategy};
+  }
+  /** Request-scoped batch validation for paged owner-question reads. Reuses
+   * parsed jobs/batches, evidence reads, material refs and policy checks only
+   * within this synchronous call; write paths still run live single checks. */
+  validateOwnerQuestionScopes(requests:readonly MemoryOwnerScopeValidationRequest[]):boolean[]{
+    const results=new Array<boolean>(requests.length).fill(false);
+    if(!requests.length)return results;
+    const jobs=new Map<string,MemoryJob|null>();
+    const batches=new Map<string,StoredBatch|null>();
+    const getJob=(id:string)=>{
+      if(jobs.has(id))return jobs.get(id)!;
+      let job:MemoryJob|null=null;
+      try{job=this.storedJob(id);}catch{}
+      jobs.set(id,job);
+      return job;
+    };
+    const getBatch=(id:string)=>{
+      if(batches.has(id))return batches.get(id)!;
+      let batch:StoredBatch|null=null;
+      try{batch=this.batch(id);}catch{}
+      batches.set(id,batch);
+      return batch;
+    };
+    type Prepared={index:number;req:MemoryOwnerScopeValidationRequest;job:MemoryJob;batch:StoredBatch;matched:Chunk[];targetChunks:Chunk[]};
+    const prepared:Prepared[]=[];
+    const neededChunkIds=new Set<string>();
+    for(let i=0;i<requests.length;i++){
+      const req=requests[i]!;
+      const job=getJob(req.jobId),batch=getBatch(req.batchId);
+      if(!job||!batch)continue;
+      if(job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')continue;
+      const covered=batch.coverage?.find(value=>value.key===req.key);
+      const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
+      const targetChunks=matched.length?matched:batch.chunks;
+      for(const chunk of targetChunks)neededChunkIds.add(chunk.id);
+      prepared.push({index:i,req,job,batch,matched,targetChunks});
+    }
+    if(!prepared.length)return results;
+    const allIds=[...neededChunkIds];
+    const currentEvidence=new Map(this.options.memories.readCurrentEvidence(allIds).map(record=>[record.id,record]));
+    const images=memoryImageLocators(this.store,allIds);
+    const materialRefs=this.inputAdmission.currentMaterialRefs(allIds);
+    const fingerprints=new Map<string,string>();
+    const fingerprintOf=(id:string)=>{
+      let fp=fingerprints.get(id);
+      if(fp===undefined){
+        const rec=currentEvidence.get(id);
+        if(!rec)return;
+        fp=memoryEvidenceFingerprint(rec);
+        fingerprints.set(id,fp);
+      }
+      return fp;
+    };
+    const configChecked=new Map<string,boolean>();
+    const resolvedStrategies=new Set<string>();
+    const batchStrategiesChecked=new Map<string,boolean>();
+    let defaultReviewChecked=false;
+    let defaultReviewFingerprint:string|undefined;
+    const checkStrategies=(batch:StoredBatch)=>{
+      const cached=batchStrategiesChecked.get(batch.id);
+      if(cached!==undefined)return cached;
+      let ok=true;
+      try{
+        for(const chunk of batch.chunks){
+          if(chunk.strategy){
+            const key=JSON.stringify(chunk.strategy);
+            if(resolvedStrategies.has(key))continue;
+            try{this.strategies.resolvePinned(chunk.strategy);resolvedStrategies.add(key);}
+            catch{throw new ExecutionFailure('permanent','memory_strategy_unavailable');}
+          }else if(chunk.reviewFingerprint!==undefined){
+            if(!defaultReviewChecked){
+              defaultReviewChecked=true;
+              defaultReviewFingerprint=this.options.phases.review&&this.options.phases.defaultReviewMode!=='direct'?memoryStrategyPin(defaultMemoryReviewStrategy).fingerprint:undefined;
+            }
+            if(chunk.reviewFingerprint!==defaultReviewFingerprint)throw new ExecutionFailure('stale','memory_strategy_changed');
+          }
+        }
+      }catch{ok=false;}
+      batchStrategiesChecked.set(batch.id,ok);
+      return ok;
+    };
+    const checkConfiguration=(job:MemoryJob)=>{
+      if(!job.configuration||!this.options.models.configuration)return true;
+      const key=JSON.stringify([job.modelProfileId??null,job.modelOverride??null,job.configuration.fingerprint]);
+      const cached=configChecked.get(key);
+      if(cached!==undefined)return cached;
+      let ok=true;
+      try{this.assertConfiguration(job);}catch{ok=false;}
+      configChecked.set(key,ok);
+      return ok;
+    };
+    const automaticChecked=new Map<string,boolean>();
+    const planSourceChecked=new Map<string,boolean>();
+    const admitContext:MemoryAdmitContext={currentEvidence,materialRefs,materialAllowed:new Map(),evidenceAllowed:new Map(),selections:new Map()};
+    const membersByJob=new Map<string,Map<string,MemoryWorkMember>>();
+
+    for(const item of prepared){
+      const {index,req,job,batch,matched,targetChunks}=item;
+      try{
+        if(matched.length&&!matched.some(value=>currentEvidence.has(value.id)))continue;
+        const snapshot=targetChunks.every(value=>currentEvidence.has(value.id))?currentEvidence:undefined;
+        let jobMembers=membersByJob.get(job.id);
+        if(!jobMembers){jobMembers=new Map();membersByJob.set(job.id,jobMembers);}
+        const member=this.workMembers(job,batch,targetChunks,snapshot,snapshot?{images,grants:[],batches:[],members:jobMembers}:undefined).find(value=>value.key===req.key);
+        if(!member||member.fingerprint!==req.fingerprint||member.materialRef!==req.materialRef)continue;
+        const chunk=targetChunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
+        if(!chunk||fingerprintOf(chunk.id)!==chunk.fingerprint)continue;
+        const grants=job.automaticGrants??(job.automaticGrant?[job.automaticGrant]:[]);
+        if(grants.length){
+          const selected=grants.filter(grant=>grant.sourceId===member.sourceId&&grant.inputKey===member.inputKey&&grant.scope===member.scope);
+          if(!selected.length)continue;
+          const autoKey=JSON.stringify([job.id,selected]);
+          let autoOk=automaticChecked.get(autoKey);
+          if(autoOk===undefined){
+            autoOk=true;
+            try{this.assertAutomatic({...job,automaticGrant:undefined,automaticGrants:selected});}catch{autoOk=false;}
+            automaticChecked.set(autoKey,autoOk);
+          }
+          if(!autoOk)continue;
+        }
+        if(!checkConfiguration(job)||!checkStrategies(batch))continue;
+        const scope=this.batchScope(job,batch),inputs=scope.materialInputs.filter(pin=>pin.evidenceIds.includes(member.id));
+        let plansOk=true;
+        for(const id of batch.planIds??[]){
+          const plan=this.inputPlans.get(id);
+          if(plan?.resolvedInput?.evidenceIds.includes(member.id)){
+            let current=planSourceChecked.get(id);
+            if(current===undefined){current=this.inputAdmission.sourceCurrent(plan.sourcePin,plan.materialId);planSourceChecked.set(id,current);}
+            if(!current){plansOk=false;break;}
+          }
+        }
+        if(!plansOk)continue;
+        this.inputAdmission.admit([member.id],scope.materialRefs[member.id]?{[member.id]:scope.materialRefs[member.id]}:{},job.modelProfileId,inputs,[],admitContext);
+        results[index]=true;
+      }catch{}
+    }
+    return results;
   }
   /** A saved owner reply may await fresh derived inputs. Validate authority and
    * the current originals here; the execution engine admits recipe dependencies. */
