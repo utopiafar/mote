@@ -47,6 +47,48 @@ export function assistantRequestUsage(input:QueryInput,records:readonly ContextR
  return {inputTokens,outputTokens:outputReserve,bufferTokens,totalTokens,fits:totalTokens<=capacity.contextWindow};
 }
 
+/** Numeric-only diagnosis of an Assistant request that did not fit. Keys are
+ * host-defined structure names; no original text, title or ID is included. */
+export function assistantRequestBreakdown(input:QueryInput,originals:readonly Original[],records:readonly ContextRecord[],capacity:AssistantRequestCapacity):Record<string,number> {
+ const out:Record<string,number>={contextWindow:capacity.contextWindow,maxOutputTokens:capacity.maxOutputTokens,
+  outputReserveTokens:capacity.outputReserve??capacity.maxOutputTokens,bufferTokens:Math.ceil(capacity.contextWindow/10),draftTokens:capacity.draftTokens||0,
+  evidenceCount:input.evidenceIds?.length??0,recordCount:records.length,recordChars:records.reduce((sum,record)=>sum+record.ocrText.length,0),
+  originalCount:originals.length,originalChars:originals.reduce((sum,original)=>sum+original.quote.length,0)};
+ const context=input.taskContext as Record<string,unknown>|undefined;
+ if(context&&typeof context==='object'){
+  out.taskContextBytes=Buffer.byteLength(JSON.stringify(context));
+  for(const [key,value] of Object.entries(context).slice(0,32)){
+   if(!/^[a-zA-Z][a-zA-Z0-9]{0,39}$/.test(key)||value===undefined)continue;
+   out[`ctx_${key}_bytes`]=Buffer.byteLength(JSON.stringify(value)??'');
+   if(Array.isArray(value))out[`ctx_${key}_count`]=value.length;
+  }
+ }
+ const measure=(prefix:string,request:QueryInput)=>{
+  try{
+   const byId=new Map(records.map(record=>[record.id,record]));
+   const ranges=request.evidenceRanges??request.evidenceIds?.map(id=>({id,offset:0,length:12000}))??[];
+   const seeds=ranges.flatMap(range=>{const record=byId.get(range.id);return record?[originalEvidenceReceipt(record,range.offset,range.length,request.timeZone)]:[];});
+   const {system,tools,prompt,outputSchema}=assembleHostContext({...request,assertContextAuthority:undefined,language:request.language??capacity.language??'zh-CN'},seeds,capacity.draftTokens);
+   const usage=assistantRequestUsage({...request,assertContextAuthority:undefined},records,capacity);
+   out[`${prefix}_rangeCount`]=ranges.length;out[`${prefix}_readRangeCount`]=request.evidenceReadRanges?.length??0;
+   out[`${prefix}_systemTokens`]=estimateSerializedTokens(system).tokens;out[`${prefix}_toolsTokens`]=estimateSerializedTokens(tools).tokens;
+   out[`${prefix}_promptTokens`]=estimateSerializedTokens(prompt).tokens;out[`${prefix}_schemaTokens`]=estimateSerializedTokens(outputSchema).tokens;
+   out[`${prefix}_inputTokens`]=usage.inputTokens;out[`${prefix}_totalTokens`]=usage.totalTokens;
+  }catch{out[`${prefix}_failed`]=1;}
+ };
+ let prepared:QueryInput|undefined;
+ try{prepared=assistantQueryInput(input,originals,records);}catch{out.prepareFailed=1;}
+ if(prepared){
+  out.hasEvidenceRanges=prepared.evidenceRanges?.length?1:0;
+  measure('full',prepared);
+  // The smallest candidate the planner can try: paged catalog and one seed.
+  const {originals:_,...withoutOriginals}=(prepared.taskContext??{}) as Record<string,unknown>;
+  if(prepared.evidenceRanges?.length)measure('minimal',{...prepared,taskContext:{...withoutOriginals,originals} as unknown as QueryInput['taskContext'],evidenceReadRangeFormat:'paged',
+   evidenceIds:[prepared.evidenceRanges[0]!.id],evidenceRanges:prepared.evidenceRanges.slice(0,1)});
+ }
+ return out;
+}
+
 export function assistantQueryWithinCapacity(input:QueryInput,originals:readonly Original[],records:readonly ContextRecord[],capacity:AssistantRequestCapacity,allowCatalogPaging=false):QueryInput|undefined {
  // Every candidate here uses the same admitted originals and is measured
  // synchronously. Keep the live authority callback on the returned request.

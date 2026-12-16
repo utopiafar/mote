@@ -2020,3 +2020,42 @@ test('feed exposes followupStatus for blocked recent work and owner retry-blocke
  const offRes=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers});
  assert.equal(offRes.statusCode,409);
 });
+
+test('followup finish conflict records exact rejectReason, phase, and memory drift counts without duplicating agent.failed',async t=>{
+ const f=await fixture(t),note=await f.add('Generated conflict diagnostic note.'),other=await f.add('Generated concurrent memory source.');
+ const raw:QueryResult={answer:JSON.stringify({memories:[{title:'Generated baseline memory',statement:`${note.text} [${note.id}]`,uncertainty:'Generated fixture',evidenceIds:[note.id]}]}),citations:[{id:note.id,capturedAt:at,appName:'Generated',excerpt:note.text}],trace:[],runId:randomUUID()};
+ const draft=f.node.memories.extract(fixtureMemoryResult(f.node.memories,raw),'generated').items[0]!;
+ f.node.memories.publish(draft.id,draft.version);
+ let now=Date.now()+60001;
+ (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
+ f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
+ f.node.assistantChanges.tick(100);now+=60001;
+ f.programs.push(context=>answer([card(evidence(context,note.text))]));
+ await f.service.tick(f.node.assistantChanges);
+ const paused=t.mock.method(f.service,'tick',async()=>{});
+ const followupRow=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
+ assert.ok(followupRow);
+ const followupTask=f.tasks.get(followupRow.id);
+ await f.wait(followupTask);
+ paused.mock.restore();
+ // Publish an unrelated new memory while the follow-up was running (the exact
+ // memory-pipeline race): the task is still waiting, and finish() rejects at memory_check.
+ const raw2:QueryResult={answer:JSON.stringify({memories:[{title:'Generated concurrent memory',statement:`${other.text} [${other.id}]`,uncertainty:'Generated fixture',evidenceIds:[other.id]}]}),citations:[{id:other.id,capturedAt:at,appName:'Generated',excerpt:other.text}],trace:[],runId:randomUUID()};
+ const draft2=f.node.memories.extract(fixtureMemoryResult(f.node.memories,raw2),'generated').items[0]!;
+ f.node.memories.publish(draft2.id,draft2.version);
+ const diagnostics=t.mock.method(f.node.diagnostics,'record');
+ await f.service.tick(f.node.assistantChanges);
+ const failedCalls=diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed'&&call.arguments[1]?.jobId===followupTask.id);
+ assert.equal(failedCalls.length,1,'consumer catch must not emit a duplicate agent.failed for the same error');
+ assert.equal(failedCalls[0].arguments[1]?.rejectReason,'memory_changed');
+ assert.equal(failedCalls[0].arguments[1]?.rejectPhase,'memory_check');
+ const rejectedCall=diagnostics.mock.calls.find(call=>call.arguments[0]==='agent.followup_rejected'&&call.arguments[1]?.jobId===followupTask.id);
+ assert.ok(rejectedCall);
+ assert.equal(rejectedCall.arguments[1]?.rejectReason,'memory_changed');
+ assert.equal(rejectedCall.arguments[1]?.rejectPhase,'memory_check');
+ assert.equal(rejectedCall.arguments[1]?.sizes?.memoryBefore,1);
+ assert.equal(rejectedCall.arguments[1]?.sizes?.memoryAfter,2);
+ assert.equal(rejectedCall.arguments[1]?.sizes?.memoryAdded,1);
+ assert.equal(rejectedCall.arguments[1]?.sizes?.memoryRemoved,0);
+ assert.doesNotMatch(JSON.stringify(rejectedCall.arguments),/Generated concurrent memory|Generated conflict/,'rejection diagnostics never contain prose');
+});
