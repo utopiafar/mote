@@ -140,6 +140,9 @@ export const documentSchema=z.object({
   activity:documentActivitySchema.optional(),
   fileId:z.string().min(1).max(200).optional(),path:z.string().max(4000).optional(),
   recordedAt:timestamp.describe('Explicit original authored/recording date; never the import or observation time. Omit when unknown.').optional(),occurredAt:timestamp.describe('Explicit time of the described event; omit when unknown.').optional(),
+  inferredAt:timestamp.describe('Explicitly inferred event/document date (e.g. from filename); never presented as original source metadata.').optional(),
+  inferredPrecision:z.enum(['instant','day','month','year']).optional(),
+  inferredBasis:z.string().min(1).max(200).optional(),
   timeBasis:z.enum(['recorded','occurred','unknown']).optional(),
   contentRole:z.enum(['authored','transcript','summary','reference','other']).optional(),
   /** A host-verified attachment relationship. This declaration alone never grants access. */
@@ -168,11 +171,15 @@ export interface ResolvedEventTime {
 export type EventTimeRecordInput={
   capturedAt:string;
   source?:string;
+  mime?:string|null;
+  windowTitle?:string;
   durationMs?:number;
   stateSeries?:{samples?:ReadonlyArray<{at?:string;durationMs?:number}>};
   metadata?:{uiPage?:{observations?:{firstAt?:string;lastAt?:string}}};
   provenance?:{
+    mimeType?:string;
     calendar?:{start?:string;end?:string;allDay?:boolean;timeZone?:string};
+    metadata?:{file?:{deviceTimeZone?:string}};
     document?:SourceDocument;
   };
 };
@@ -181,7 +188,80 @@ function isoOrNull(raw:string|undefined):string|null {
   const ms=Date.parse(raw);
   return Number.isFinite(ms)?new Date(ms).toISOString():null;
 }
-/** Resolve a capture/source item's canonical event time while preserving explicit
+function extractMetadataInferredDate(meta:Record<string,unknown>|undefined):{iso:string;precision:EventTimePrecision;source:string}|null {
+  if(!meta||typeof meta!=='object')return null;
+  const candidates:Array<[unknown,string]>=[
+    [meta.inferredAt,'originalMetadata.inferredAt'],
+    [meta.inferredDate,'originalMetadata.inferredDate'],
+    [meta.filenameDate,'originalMetadata.filenameDate'],
+    [meta.inferred_date,'originalMetadata.inferred_date'],
+    [(meta.dateInference as Record<string,unknown>|undefined)?.date,'originalMetadata.dateInference'],
+    [(meta.filenameInference as Record<string,unknown>|undefined)?.date,'originalMetadata.filenameInference'],
+  ];
+  for(const [raw,source] of candidates){
+    if(typeof raw!=='string')continue;
+    const trimmed=raw.trim();
+    if(!trimmed)continue;
+    if(/^\d{4}-\d{2}-\d{2}$/.test(trimmed)){
+      // Noon UTC keeps civil date-only inferences on the exact date across UTC-11..UTC+12.
+      const iso=isoOrNull(`${trimmed}T12:00:00.000Z`);
+      if(iso)return {iso,precision:'day',source};
+    }
+    if(/^\d{4}-\d{2}$/.test(trimmed)){
+      const iso=isoOrNull(`${trimmed}-15T12:00:00.000Z`);
+      if(iso)return {iso,precision:'month',source};
+    }
+    if(/^\d{4}$/.test(trimmed)){
+      const iso=isoOrNull(`${trimmed}-07-01T12:00:00.000Z`);
+      if(iso)return {iso,precision:'year',source};
+    }
+    const exact=isoOrNull(trimmed);
+    if(exact)return {iso:exact,precision:'instant',source};
+  }
+  return null;
+}
+function extractCallRecordingFilenameDate(record:EventTimeRecordInput):{iso:string;precision:EventTimePrecision;source:string}|null {
+  const mime=record.mime??record.provenance?.mimeType??'';
+  const rawName=record.windowTitle||record.provenance?.document?.path||'';
+  if(!rawName)return null;
+  const isAudio=mime.startsWith('audio/')||/\.(?:mp3|m4a|wav|amr|aac|ogg|opus|flac|3gp|wma)$/i.test(rawName);
+  if(!isAudio)return null;
+  const stem=(rawName.split(/[\\/]/).pop()??rawName).replace(/\.[a-z0-9]{1,8}$/i,'').trim();
+  let y='',m='',d='',H='',M='',S='';
+  const p1=/^.+?\([+\d\s-]{3,20}\)_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:_\d+)?$/.exec(stem)
+    ??/^([+\d][\d\s-]{1,18}\d)_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:_\d+)?$/.exec(stem);
+  if(p1){
+    const offset=p1.length===8?2:1;
+    [y,m,d,H,M,S]=[p1[offset]!,p1[offset+1]!,p1[offset+2]!,p1[offset+3]!,p1[offset+4]!,p1[offset+5]!];
+  }else{
+    const p3=/^.+?[_-](\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(?:[_-]\d+)?$/.exec(stem)
+      ??/^.+?[_-](\d{4})-(\d{2})-(\d{2})[\s_T-](\d{2})[:-](\d{2})[:-](\d{2})(?:[_-]\d+)?$/.exec(stem)
+      ??/^(\d{4})-(\d{2})-(\d{2})[\s_T](\d{2})[:-](\d{2})[:-](\d{2})(?:[_-].+)?$/.exec(stem);
+    if(p3)[y,m,d,H,M,S]=[p3[1]!,p3[2]!,p3[3]!,p3[4]!,p3[5]!,p3[6]!];
+  }
+  if(!y)return null;
+  const year=Number(y),month=Number(m),day=Number(d),hour=Number(H),minute=Number(M),second=Number(S);
+  if(year<2000||year>2100||month<1||month>12||day<1||day>31||hour>23||minute>59||second>59)return null;
+  // Without an explicit device timezone we avoid fabricating a clock offset and keep civil-day precision (noon UTC).
+  const tz=record.provenance?.metadata?.file?.deviceTimeZone;
+  if(tz){
+    try{
+      const targetWall=Date.UTC(year,month-1,day,hour,minute,second);
+      let guess=targetWall;
+      const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+      for(let i=0;i<2;i++){
+        const parts=fmt.formatToParts(new Date(guess));
+        const get=(t:string)=>Number(parts.find(p=>p.type===t)?.value??'0');
+        const wall=Date.UTC(get('year'),get('month')-1,get('day'),get('hour')===24?0:get('hour'),get('minute'),get('second'));
+        guess-=wall-targetWall;
+      }
+      return {iso:new Date(guess).toISOString(),precision:'instant',source:'filename.call_recording'};
+    }catch{/* fall through to day precision */}
+  }
+  const iso=isoOrNull(`${y}-${m}-${d}T12:00:00.000Z`);
+  return iso?{iso,precision:'day',source:'filename.call_recording'}:null;
+}
+/** Single source of truth for resolving a capture's event time and time-basis
  * provenance (`occurred`, `recorded`, `scheduled`, `observed`, `inferred`, `unknown`)
  * so undated imports are never silently confused with real event dates. */
 export function resolveCaptureEventTime(record:EventTimeRecordInput):ResolvedEventTime {
@@ -218,6 +298,29 @@ export function resolveCaptureEventTime(record:EventTimeRecordInput):ResolvedEve
     const rawPrec=document?.activity?.time?.precision;
     const precision:EventTimePrecision=rawPrec==='day'?'day':rawPrec==='range'?'range':'instant';
     return {start:actStart,end:actEnd,effectiveAt:actStart,effectiveEnd:actEnd,basis:'recorded',precision,source:'document.activity'};
+  }
+  const explicitInferred=isoOrNull(document?.inferredAt);
+  if(explicitInferred){
+    return {
+      start:explicitInferred,end:explicitInferred,effectiveAt:explicitInferred,effectiveEnd:explicitInferred,
+      basis:'inferred',precision:document?.inferredPrecision??'day',source:document?.inferredBasis??'document.inferredAt',
+    };
+  }
+  const metaInferred=extractMetadataInferredDate(document?.originalMetadata as Record<string,unknown>|undefined);
+  if(metaInferred){
+    return {
+      start:metaInferred.iso,end:metaInferred.iso,effectiveAt:metaInferred.iso,effectiveEnd:metaInferred.iso,
+      basis:'inferred',precision:metaInferred.precision,source:metaInferred.source,
+    };
+  }
+  if(record.source==='file'||document?.timeBasis==='unknown'){
+    const callInferred=extractCallRecordingFilenameDate(record);
+    if(callInferred){
+      return {
+        start:callInferred.iso,end:callInferred.iso,effectiveAt:callInferred.iso,effectiveEnd:callInferred.iso,
+        basis:'inferred',precision:callInferred.precision,source:callInferred.source,
+      };
+    }
   }
   if(document?.timeBasis==='unknown'||(record.source==='file'&&!document?.occurredAt&&!document?.recordedAt)){
     const fallbackEnd=stateLast??capturedIso;

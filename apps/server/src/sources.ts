@@ -193,9 +193,9 @@ export class SourceStore {
     if(args.deviceId){clauses.push('c.device_id=?');values.push(args.deviceId);}
     if(!args.includeDeleted)clauses.push('h.deleted=0');
     if(args.kind){clauses.push("json_extract(c.json,'$.source')=?");values.push(args.kind);}
-    // Calendars use planned time; documents use explicit authored time, otherwise observation time.
+    // context_at / context_end are resolved centrally via resolveCaptureEventTime (including calendar schedules and inferred dates).
     const sort=args.collectedOrder?"c.captured_at":"c.context_at";
-    const start=args.collectedOrder?sort:"COALESCE(json_extract(c.json,'$.provenance.calendar.start'),c.context_at)",end=args.collectedOrder?sort:"COALESCE(json_extract(c.json,'$.provenance.calendar.end'),c.context_at)";
+    const start=args.collectedOrder?sort:"c.context_at",end=args.collectedOrder?sort:"COALESCE(c.context_end,c.context_at)";
     if(args.after){clauses.push(`julianday(${end})>=julianday(?)`);values.push(args.after);}
     if(args.before){clauses.push(`julianday(${start})<julianday(?)`);values.push(args.before);}
     let position:{at:string;id:string}|undefined;

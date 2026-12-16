@@ -514,6 +514,9 @@ export function ClimateMapPage({
                           {ev.timeBasis === 'unknown' && (
                             <span className="cm-tile-muted"> · {moteText('按添加日期')}</span>
                           )}
+                          {ev.timeBasis === 'inferred' && (
+                            <span className="cm-tile-muted"> · {moteText('推断日期')}</span>
+                          )}
                         </span>
                         <span className="cm-tile-muted">{ev.time}</span>
                       </div>

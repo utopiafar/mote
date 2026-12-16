@@ -350,7 +350,10 @@ export class ClimateMapStore {
     ].join(' AND ');
   }
 
-  private resolveMemoryEventIso(row: { sort_at?: number | null; created_at: string; valid_from?: string | null }): string {
+  private resolveMemoryEventIso(row: { event_time_start?: string | null; sort_at?: number | null; created_at: string; valid_from?: string | null }): string {
+    if (row.event_time_start && Number.isFinite(Date.parse(row.event_time_start))) {
+      return new Date(Date.parse(row.event_time_start)).toISOString();
+    }
     if (row.valid_from && Number.isFinite(Date.parse(row.valid_from))) {
       return new Date(Date.parse(row.valid_from)).toISOString();
     }
@@ -358,6 +361,13 @@ export class ClimateMapStore {
       return new Date(row.sort_at).toISOString();
     }
     return row.created_at;
+  }
+
+  private normalizeMemoryBasis(raw: string | null | undefined): EventTimeBasis {
+    if (raw === 'occurred' || raw === 'recorded' || raw === 'scheduled' || raw === 'observed' || raw === 'inferred' || raw === 'unknown') {
+      return raw;
+    }
+    return 'occurred';
   }
 
   /** Count real Mote items per local day across a date window (exact DST-aware UTC bounds). */
@@ -400,10 +410,10 @@ export class ClimateMapStore {
 
     if (sources.memories && this.hasTable('memories')) {
       const stmt = this.db.prepare(
-        `SELECT created_at, sort_at, json_extract(json, '$.validFrom') AS valid_from FROM memories WHERE ${this.publishedMemoryWhere()} AND ((sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND created_at >= ? AND created_at < ?))`,
+        `SELECT created_at, sort_at, event_start, json_extract(json, '$.eventTime.start') AS event_time_start, json_extract(json, '$.validFrom') AS valid_from FROM memories WHERE ${this.publishedMemoryWhere()} AND ((event_start IS NOT NULL AND event_start >= ? AND event_start < ?) OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?))`,
       );
-      for (const raw of stmt.iterate(after, afterMs, beforeMs, after, before, after, before)) {
-        const row = raw as { created_at: string; sort_at: number | null; valid_from: string | null };
+      for (const raw of stmt.iterate(after, after, before, afterMs, beforeMs, after, before, after, before)) {
+        const row = raw as { created_at: string; sort_at: number | null; event_start: string | null; event_time_start: string | null; valid_from: string | null };
         const ts = this.resolveMemoryEventIso(row);
         bump(localDateKey(ts, timeZone));
       }
@@ -507,12 +517,12 @@ export class ClimateMapStore {
 
     if (sources.memories && this.hasTable('memories')) {
       const stmt = this.db.prepare(
-        `SELECT id, created_at, sort_at, json_extract(json, '$.validFrom') AS valid_from, json FROM memories WHERE ${this.publishedMemoryWhere()} AND ((sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND created_at >= ? AND created_at < ?)) ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC`,
+        `SELECT id, created_at, sort_at, event_start, event_time_basis, json_extract(json, '$.eventTime.start') AS event_time_start, json_extract(json, '$.validFrom') AS valid_from, json FROM memories WHERE ${this.publishedMemoryWhere()} AND ((event_start IS NOT NULL AND event_start >= ? AND event_start < ?) OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?)) ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC`,
       );
       let acceptedMemories = 0;
-      for (const raw of stmt.iterate(after, afterMs, beforeMs, after, before, after, before)) {
+      for (const raw of stmt.iterate(after, after, before, afterMs, beforeMs, after, before, after, before)) {
         if (acceptedMemories >= MAX_ACCEPTED_MEMORIES) break;
-        const row = raw as { id: string; created_at: string; sort_at: number | null; valid_from: string | null; json: string };
+        const row = raw as { id: string; created_at: string; sort_at: number | null; event_start: string | null; event_time_basis: string | null; event_time_start: string | null; valid_from: string | null; json: string };
         const ts = this.resolveMemoryEventIso(row);
         if (localDateKey(ts, timeZone) !== date) continue;
         let parsed: { title?: string; statement?: string; status?: string; supersededBy?: string } | undefined;
@@ -522,10 +532,11 @@ export class ClimateMapStore {
         const statement = excerptOf(parsed?.statement, 220);
         if (!statement) continue;
         const time = localTimeHm(ts, timeZone);
+        const basis = this.normalizeMemoryBasis(row.event_time_basis);
         acceptedMemories++;
         datedItems.push({
           sortTs: Date.parse(ts) || 0,
-          item: { ref: formatEvidenceRef('memory', row.id), kind: 'memory', label: title, time, excerpt: statement, timeBasis: 'occurred' },
+          item: { ref: formatEvidenceRef('memory', row.id), kind: 'memory', label: title, time, excerpt: statement, timeBasis: basis },
           promptLine: `[${time}] (memory) ${title}: ${statement}`,
           undated: false,
         });
