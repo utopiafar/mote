@@ -28,6 +28,9 @@ export type ClimateModelRunner = (input: {
   locale: string;
   context: DayContextSnapshot;
   ownerNote?: string;
+  executionLane?: 'interactive' | 'background';
+  modelProfileId?: string;
+  evidenceIds?: readonly string[];
   signal: AbortSignal;
 }) => Promise<ClimateModelSynthesis>;
 
@@ -108,14 +111,16 @@ export function buildClimatePrompt(input: {
 export function createQueryAgentClimateRunner(
   queryAgent: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>,
 ): ClimateModelRunner {
-  return async ({ date, timeZone, locale, context, ownerNote, signal }) => {
+  return async ({ date, timeZone, locale, context, ownerNote, executionLane, modelProfileId, evidenceIds, signal }) => {
     const question = buildClimatePrompt({ date, timeZone, locale, context, ownerNote });
     const result = await queryAgent(
       {
         question,
         timeZone,
         signal,
-        executionLane: 'interactive',
+        executionLane: executionLane ?? 'interactive',
+        ...(modelProfileId ? { modelProfileId } : {}),
+        ...(evidenceIds?.length ? { evidenceIds: [...evidenceIds] } : {}),
         hostRetrieval: 'none',
         hostToolSelection: [],
         responseMode: 'other',

@@ -92,6 +92,8 @@ import {CliRuntimeHost} from './plugins/cli-runtime-host.js';
 import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
+import {resolvePluginSecretReference} from './plugins/secret-reference.js';
+import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {createClimateMapPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerPlugin} from './plugins/spending-ledger/index.js';
@@ -388,6 +390,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     allowQueryImages:()=>perception.settings().allowQueryImages,cliRuntimeHost,agent:dependencies?.agent,toolStatistics:usageStatistics.recorder,
   });
   const modelSettings=configurationPlatform.modelSettings;
+  pluginCenter.configurationAllowed=(field,value)=>{
+    if(field.type==='model-profile'){
+      if(value==='')return true;
+      return typeof value==='string'&&modelSettings.profiles().some(profile=>profile.id===value);
+    }
+    if(field.type==='secret-reference'){
+      return typeof value==='string'&&resolvePluginSecretReference(value)!==undefined;
+    }
+    return true;
+  };
   late.availableModelConnections=()=>{
     const models=[...modelSettings.profiles(),...MODEL_FEATURES.map(feature=>modelSettings.select(feature))].map(profile=>agentModelConnection({kind:'profile',id:profile.id},profile.settings));
     if(embedding.model&&embedding.baseUrl)models.push(modelConnection('embedding:central',embedding));
@@ -851,12 +863,28 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       signal=>query.queryAgent({...input,signal},operation,moduleId),
       input.signal,
     );
+  const pluginAutoQueryAgent=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
+    query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
+  const registerPluginAgentTools=(descriptors:readonly import('@mote/agent').ToolDescriptor[])=>{
+    const svc=backendContext.get('moteAgent');
+    return svc?svc.registerTools(descriptors):()=>{};
+  };
+  const insightAutoAnalyzer=new InsightAutoAnalyzer({
+    db:store.db,
+    executor,
+    isModelConfigured:()=>agent.configured,
+    enabled:dependencies?.backgroundWorker!==false,
+  });
+  resources.beforeClose(()=>insightAutoAnalyzer.close());
   const factStream=new FactStreamReader(store);
   const climateMapPlugin=createClimateMapPlugin({
     store,
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.climate-map'),
+    autoQueryAgent:pluginAutoQueryAgent,
+    autoAnalyzer:insightAutoAnalyzer,
+    registerAgentTools:registerPluginAgentTools,
     defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(climateMapPlugin.build);
@@ -867,6 +895,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.browsing-footprint'),
+    autoQueryAgent:pluginAutoQueryAgent,
+    autoAnalyzer:insightAutoAnalyzer,
+    registerAgentTools:registerPluginAgentTools,
     defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(browsingFootprintPlugin.build);
@@ -877,6 +908,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.spending-ledger'),
+    autoQueryAgent:pluginAutoQueryAgent,
+    autoAnalyzer:insightAutoAnalyzer,
+    registerAgentTools:registerPluginAgentTools,
     defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(spendingLedgerPlugin.build);
@@ -887,6 +921,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     owner:pluginOwner,
     isModelConfigured:()=>agent.configured,
     queryAgent:pluginQueryAgent('mote.time-allocation'),
+    autoQueryAgent:pluginAutoQueryAgent,
+    autoAnalyzer:insightAutoAnalyzer,
+    registerAgentTools:registerPluginAgentTools,
     defaultTimeZone:ownerDefaultTimeZone,
   });
   pluginCenter.registerBundledPlugin(timeAllocationPlugin.build);
@@ -918,7 +955,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
   startDispatch();
-  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,foundation,configurationBootstrap:facts,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

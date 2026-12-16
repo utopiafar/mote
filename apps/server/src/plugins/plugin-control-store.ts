@@ -16,6 +16,9 @@ export interface BuildInstance {
   blockers:string[];operationId:string;
   /** Worker activation retained for draining despite desired becoming null. */
   activeSelection?:BuildSelection|null;
+  /** Persisted declarative configuration for configurable host/bundled plugins. */
+  configuration?:Record<string,string|number|boolean>;
+  configurationRevision?:number;
   readonly kind?:'native'|'package'|'instance';
   readonly version?:string;
   readonly package?:BuildPackageRecord;

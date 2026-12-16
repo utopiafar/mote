@@ -188,6 +188,10 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
                 ui.text(build.name, NativeFontRole.ROW, card)
                 ui.text(state(build.observed), parent = card)
                 build.blockers.forEach { ui.text(it, parent = card) }
+                if ("configure" in build.allowedActions && build.fields.isNotEmpty()) {
+                    ui.button(MoteI18n.text("配置"), parent = card) { hostBuildConfiguration(build) }
+                        .apply { tag = "plugin-configure:" + build.id }
+                }
                 ui.button(if (build.desired == null) MoteI18n.text("启用") else MoteI18n.text("停用"), parent = card) {
                     submit(PluginControlClient.selectBuild(build, build.desired == null))
                 }.apply { tag = "plugin-toggle:" + build.id; isEnabled = build.observed !in setOf("starting", "draining") }
@@ -285,6 +289,47 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
         val intent = PluginControlClient.install(preview, revision)
         ui.button(MoteI18n.text("安装此版本"), true) { submit(intent) { tab = "installed"; load() } }.isEnabled = preview.getBoolean("installable") && inventory?.installation?.optBoolean("supported") == true
         ui.button(MoteI18n.text("取消")) { load() }
+    }
+    private fun hostBuildConfiguration(build: PluginBuild) {
+        close(); val control = screens.client
+        ui.work(MoteI18n.text("正在读取…"), { if (build.fields.any { it.type == "model-profile" }) control.get("/api/model-settings") else JSONObject() }) { models ->
+            renderHostBuildConfiguration(build, models)
+        }
+    }
+    private fun renderHostBuildConfiguration(build: PluginBuild, models: JSONObject) {
+        body.removeAllViews(); listVisible = false; val fields = build.fields; val initial = build.configuration
+        ui.text(build.name, NativeFontRole.TITLE_MOBILE)
+        ui.text(MoteI18n.text("保存后立即生效，无需重启插件。"))
+        val reads = linkedMapOf<String, () -> Any?>()
+        fields.forEach { field ->
+            when (field.type) {
+                "boolean" -> { val toggle = CheckBox(ui).apply { text = field.label; isChecked = initial.optBoolean(field.id) }; body.addView(toggle); MoteUi.styleTree(toggle); reads[field.id] = { toggle.isChecked } }
+                "select", "model-profile" -> {
+                    val options = if (field.type == "model-profile") PluginControlProjection.objects(models.optJSONArray("profiles")).map { it.getString("id") to it.getString("name") } else field.options
+                    val emptyLabel = if (field.type == "model-profile" && !field.required) MoteI18n.text("跟随系统默认") else MoteI18n.text("选择")
+                    val choices = listOf("" to emptyLabel) + options
+                    ui.text(field.label, NativeFontRole.SUPPORT)
+                    val select = Spinner(ui).apply { contentDescription = field.label; adapter = ArrayAdapter(ui, android.R.layout.simple_spinner_dropdown_item, choices.map { it.second }); setSelection(choices.indexOfFirst { it.first == initial.optString(field.id) }.coerceAtLeast(0)) }; body.addView(select, LinearLayout.LayoutParams(-1, ui.moteDp(52))); reads[field.id] = { choices[select.selectedItemPosition].first }
+                }
+                "text", "secret-reference", "number" -> {
+                    val input = ui.field(field.label, if (initial.has(field.id)) initial.opt(field.id)?.toString().orEmpty() else "")
+                    if (field.type == "number") input.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+                    reads[field.id] = { val text = input.text.toString(); if (field.type == "number" && text.isNotBlank()) text.toLongOrNull() ?: text.toDoubleOrNull() ?: text else text }
+                }
+                else -> ui.text(MoteI18n.text("此配置字段暂不支持：{0}", field.label))
+            }
+            if (field.description.isNotBlank()) ui.text(field.description, NativeFontRole.META)
+        }
+        fun collect() = JSONObject(initial.toString()).apply { reads.forEach { (id, read) -> val value = read(); if (value == null || value == "") remove(id) else put(id, value) } }
+        fun dirty() = collect().toString() != initial.toString()
+        fun back() { if (dirty()) { screens.setBack { back() }; screens.confirm(MoteI18n.text("取消"), MoteI18n.text("有未保存的修改。离开并丢弃修改？")) { load() } } else load() }
+        screens.setBack { back() }
+        ui.button(MoteI18n.text("保存配置"), true) {
+            val selectedConfiguration = collect()
+            require(PluginControlProjection.configured(fields, selectedConfiguration)) { MoteI18n.text("检查必填字段与配置值") }
+            submit(PluginControlClient.configureBuild(build.id, build.revision, selectedConfiguration)) { load() }
+        }
+        ui.button(MoteI18n.text("取消")) { back() }
     }
     private fun configuration(item: PluginPackage, instance: PluginInstance?) {
         close(); val control = screens.client
@@ -449,7 +494,7 @@ internal data class PluginInstance(val id: String, val packageId: String, val na
 internal data class PluginPackage(val id: String, val name: String, val version: String, val source: JSONObject, val runtime: String, val state: String, val observed: String, val issues: List<String>, val allowedActions: Set<String>, val fields: List<PluginField> = emptyList())
 /** Native and worker builds share one projection: identity, candidate/active
  * selection, observed state, blockers, source, configuration and capabilities. */
-internal data class PluginBuild(val id: String, val packageId: String, val installationId: String, val name: String, val version: String, val revision: Long, val runtime: String, val retired: Boolean, val observed: String, val desired: JSONObject?, val active: JSONObject?, val blockers: List<String>, val issues: List<String>, val source: JSONObject?, val configuration: JSONObject, val capabilities: List<PluginCapability>, val allowedActions: Set<String> = emptySet())
+internal data class PluginBuild(val id: String, val packageId: String, val installationId: String, val name: String, val version: String, val revision: Long, val runtime: String, val retired: Boolean, val observed: String, val desired: JSONObject?, val active: JSONObject?, val blockers: List<String>, val issues: List<String>, val source: JSONObject?, val configuration: JSONObject, val capabilities: List<PluginCapability>, val allowedActions: Set<String> = emptySet(), val fields: List<PluginField> = emptyList(), val sourceConnector: Boolean = false)
 internal data class PluginInventory(val revision: Long, val installation: JSONObject, val packages: List<PluginPackage>, val instances: List<PluginInstance>, val builds: List<PluginBuild>, val catalog: List<JSONObject>, val sourceContributions: List<JSONObject> = emptyList(), val snapshot: String = "")
 internal data class MemoryPlan(val id: String, val name: String, val mode: String, val available: Boolean, val reason: String, val modules: List<JSONObject>, val capabilities: List<PluginCapability>, val allowedActions: Set<String>)
 internal data class MemoryBinding(val revision: Long, val generation: Long, val mode: String, val activePlan: MemoryPlan, val plans: List<MemoryPlan>, val modules: List<JSONObject>, val admission: JSONObject, val preparation: JSONObject?, val allowedActions: Set<String>)
@@ -463,7 +508,7 @@ internal object PluginControlProjection {
         PluginField(field.getString("id"), field.getString("label"), field.getString("type"), field.optBoolean("required"), objects(field.optJSONArray("options")).map { it.getString("value") to it.getString("label") }, field.optString("description"))
     }
     fun instance(value: JSONObject) = PluginInstance(value.getString("id"), value.getString("packageId"), value.getString("name"), value.getLong("revision"), value.getString("scope"), value.getJSONObject("configuration"), fields(value.getJSONArray("configurationSchema")), capabilities(value.getJSONArray("capabilities")), value.getBoolean("desired"), value.getString("observed"), strings(value.getJSONArray("issues")), actions(value), value.getJSONObject("secretStatus"))
-    fun build(value: JSONObject) = PluginBuild(value.getString("id"), value.getString("packageId"), value.getString("installationId"), value.optString("name", value.getString("id")), value.optString("version"), value.getLong("revision"), value.optString("runtime", "host"), value.optBoolean("retired"), value.getString("observed"), value.optJSONObject("desired"), value.optJSONObject("active"), strings(value.optJSONArray("blockers")), strings(value.optJSONArray("issues")), value.optJSONObject("source"), value.optJSONObject("configuration") ?: JSONObject(), capabilities(value.optJSONArray("capabilities")), actions(value))
+    fun build(value: JSONObject) = PluginBuild(value.getString("id"), value.getString("packageId"), value.getString("installationId"), value.optString("name", value.getString("id")), value.optString("version"), value.getLong("revision"), value.optString("runtime", "host"), value.optBoolean("retired"), value.getString("observed"), value.optJSONObject("desired"), value.optJSONObject("active"), strings(value.optJSONArray("blockers")), strings(value.optJSONArray("issues")), value.optJSONObject("source"), value.optJSONObject("configuration") ?: JSONObject(), capabilities(value.optJSONArray("capabilities")), actions(value), fields(value.optJSONArray("configurationSchema")), value.optBoolean("sourceConnector"))
     fun inventory(value: JSONObject) = PluginInventory(value.getLong("revision"), value.getJSONObject("installation"), objects(value.getJSONArray("packages")).map { PluginPackage(it.getString("id"), it.getString("name"), it.getString("version"), it.getJSONObject("source"), it.getString("runtime"), it.getString("state"), it.getString("observed"), strings(it.getJSONArray("issues")), actions(it), fields(it.optJSONArray("configurationSchema"))) }, objects(value.getJSONArray("instances")).map(::instance), objects(value.optJSONArray("builds")).map(::build), objects(value.getJSONArray("catalog")), objects(value.optJSONArray("sourceContributions")), value.toString())
     fun plan(value: JSONObject) = MemoryPlan(value.getString("id"), value.getString("name"), value.getString("mode"), value.getBoolean("available"), value.optString("reason"), objects(value.getJSONArray("modules")), capabilities(value.getJSONArray("capabilities")), actions(value))
     fun binding(value: JSONObject) = MemoryBinding(value.getLong("revision"), value.getLong("generation"), value.getString("mode"), plan(value.getJSONObject("activePlan")), objects(value.getJSONArray("plans")).map(::plan), objects(value.getJSONArray("modules")), value.getJSONObject("admission"), value.optJSONObject("preparation"), actions(value))
@@ -497,6 +542,9 @@ internal class PluginControlClient(private val client: CentralClient) {
         fun selectBuild(build: PluginBuild, enabled: Boolean) = intent(
             "/api/plugin-builds/" + CentralScreens.encode(build.id), build.revision,
             JSONObject().put("selection", if (enabled) JSONObject().put("packageId", build.packageId).put("version", build.version).put("configurationRevision", 0) else JSONObject.NULL), "PATCH")
+        fun configureBuild(buildId: String, revision: Long, configuration: JSONObject) = intent(
+            "/api/plugin-builds/" + CentralScreens.encode(buildId) + "/configuration", revision,
+            JSONObject().put("configuration", configuration), "PATCH")
         fun configure(packageId: String, instanceId: String?, revision: Long, name: String, scope: String, configuration: JSONObject) = intent(
             if (instanceId == null) "/api/plugin-instances" else "/api/plugin-instances/" + CentralScreens.encode(instanceId), revision,
             JSONObject().put("name", name).put("scope", scope).put("configuration", configuration).apply { if (instanceId == null) put("packageId", packageId) }, if (instanceId == null) "POST" else "PATCH")

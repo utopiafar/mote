@@ -17,6 +17,9 @@ export interface TimeAllocationAnalysisOutput {
 export type TimeAllocationModelRunner = (input: {
   measured: MeasuredDayData;
   locale: string;
+  executionLane?: 'interactive' | 'background';
+  modelProfileId?: string;
+  evidenceIds?: readonly string[];
   signal: AbortSignal;
 }) => Promise<TimeAllocationAnalysisOutput>;
 
@@ -67,14 +70,16 @@ export function buildTimeAllocationPrompt(input: {
 export function createQueryAgentTimeAllocationRunner(
   queryAgent: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>,
 ): TimeAllocationModelRunner {
-  return async ({ measured, locale, signal }) => {
+  return async ({ measured, locale, executionLane, modelProfileId, evidenceIds, signal }) => {
     const question = buildTimeAllocationPrompt({ measured, locale });
     const result = await queryAgent(
       {
         question,
         timeZone: measured.timeZone,
         signal,
-        executionLane: 'interactive',
+        executionLane: executionLane ?? 'interactive',
+        ...(modelProfileId ? { modelProfileId } : {}),
+        ...(evidenceIds?.length ? { evidenceIds: [...evidenceIds] } : {}),
         hostRetrieval: 'none',
         hostToolSelection: [],
         responseMode: 'other',

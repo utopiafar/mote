@@ -97,6 +97,7 @@ export interface FactWindow {
 export interface DurationFact {
   readonly capturedAt: string;
   readonly startAt: string;
+  readonly deviceId: string;
   readonly source: 'activity' | 'media';
   readonly platform: string;
   readonly appId: string;
@@ -406,6 +407,7 @@ export class FactStreamReader {
     const stmt = this.store.db.prepare(`
       SELECT
         c.captured_at,
+        c.device_id,
         json_extract(c.json, '$.source') AS source,
         json_extract(c.json, '$.platform') AS platform,
         json_extract(c.json, '$.appId') AS app_id,
@@ -423,6 +425,7 @@ export class FactStreamReader {
     for (const raw of stmt.iterate(scanAfter, scanBefore)) {
       const row = raw as {
         captured_at: string;
+        device_id: string | null;
         source: 'activity' | 'media';
         platform: string | null;
         app_id: string | null;
@@ -431,6 +434,7 @@ export class FactStreamReader {
         samples_json: string | null;
       };
       const base = {
+        deviceId: row.device_id ?? '',
         source: row.source,
         platform: row.platform ?? '',
         appId: row.app_id ?? '',

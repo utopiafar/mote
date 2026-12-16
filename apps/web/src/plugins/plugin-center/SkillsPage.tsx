@@ -56,7 +56,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
   useForegroundResources(api,['/api/plugins','/api/plugin-builds','/api/configuration']);
   const [query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState('');
-  const [configureDialog,setConfigureDialog]=useState<{pkg:PluginPackageView;instance:PluginInstanceView}>();
+  const [configureDialog,setConfigureDialog]=useState<{kind:'instance';pkg:PluginPackageView;instance:PluginInstanceView}|{kind:'build';build:PluginBuildView}>();
   const dialogRef=useRef<HTMLElement>(null),openerRef=useRef<HTMLElement|null>(null);
   useEffect(()=>configureDialog&&dialogRef.current?containDialogFocus(dialogRef.current,openerRef.current):undefined,[configureDialog]);
   const view=pluginResource.data,builds=buildResource.data??[],pinned=pinnedPageIds(configuration.data);
@@ -70,7 +70,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   /** A page contribution keeps its declaring package ID even when an external
    * package runs under a scoped instance. */
   const contributedPages=(packageId:string)=>pages.filter(page=>page.featureId===packageId&&!page.navItem);
-  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings'));
+  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings')||key==='/api/climate-map/settings');
 
   async function command(key:string,path:string,init:RequestInit,after:()=>void,onSuccess?:()=>void){
     if(busy)return;
@@ -83,13 +83,30 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     if(!confirmNavigation())return;
     openerRef.current=trigger??document.activeElement as HTMLElement;
     setError('');setNotice('');
-    setConfigureDialog({pkg,instance});
+    setConfigureDialog({kind:'instance',pkg,instance});
+  }
+  function openConfigureBuild(build:PluginBuildView,trigger?:HTMLElement){
+    if(!confirmNavigation())return;
+    openerRef.current=trigger??document.activeElement as HTMLElement;
+    setError('');setNotice('');
+    setConfigureDialog({kind:'build',build});
   }
   function closeConfigure(){
     if(!busy&&confirmNavigation())setConfigureDialog(undefined);
   }
   function saveConfigure(body:Record<string,unknown>){
     if(!configureDialog)return;
+    if(configureDialog.kind==='build'){
+      const latest=builds.find(item=>item.id===configureDialog.build.id)??configureDialog.build;
+      void command(
+        'configure-build:'+latest.id,
+        '/api/plugin-builds/'+encodeURIComponent(latest.id)+'/configuration',
+        {method:'PATCH',body:JSON.stringify({configuration:body.configuration,expectedRevision:latest.revision,operationId:crypto.randomUUID()})},
+        refreshPlugins,
+        ()=>{setConfigureDialog(undefined);setNotice(moteText('配置已保存。'));},
+      );
+      return;
+    }
     const latest=view?.instances.find(item=>item.id===configureDialog.instance.id)??configureDialog.instance;
     void command(
       'configure:'+latest.id,
@@ -153,10 +170,12 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     });
   });
   const buildRows:SkillRow[]=builds.filter(build=>!build.retired&&build.runtime==='host'&&Boolean(build.allowedActions?.includes('disable'))).map(build=>{
-    const buildPages=contributedPages(build.packageId),connector=build.id.startsWith('bundled:')&&build.packageId.startsWith('mote.connector.');
+    const buildPages=contributedPages(build.packageId),connector=Boolean(build.sourceConnector??(build.id.startsWith('bundled:')&&build.packageId.startsWith('mote.connector.')));
+    const contributions=contributionLabels(connector?1:0,buildPages.length,build.capabilities?.map(capability=>capability.id)??[],false);
+    if(build.desired&&build.configuration?.autoAnalyze===true)contributions.push(moteText('自动分析'));
     return {key:'build:'+build.id,name:build.name??build.id,
       enabled:Boolean(build.desired),failed:build.observed==='blocked',
-      contributions:contributionLabels(connector?1:0,buildPages.length,build.capabilities?.map(capability=>capability.id)??[],false),pages:build.desired?buildPages:[],build};
+      contributions,pages:build.desired?buildPages:[],build};
   });
   const rows=[...buildRows,...packageRows];
   const normalized=query.trim().toLocaleLowerCase();
@@ -189,17 +208,31 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
           </div>
           <div className="skills-row-actions">
             {row.failed&&<button className="text-button" disabled={Boolean(busy)} onClick={row.build?()=>retryBuild(row.build!):retryPackage}><RefreshCw size={14}/>{moteText('重试')}</button>}
-            {row.pkg&&row.instance&&row.instance.allowedActions.includes('configure')
-              ? <button type="button" className="button subtle skills-configure-button" aria-label={row.name+' · '+moteText('设置')} disabled={Boolean(busy)} onClick={event=>openConfigure(row.pkg!,row.instance!,event.currentTarget)}><Settings2 size={14} aria-hidden="true"/>{moteText('设置')}</button>
-              : row.pkg&&(row.pkg.configurationSchema?.length||row.instance?.configurationSchema?.length)
-                ? <a className="text-button" href={pageHash('skills',{tab:'installed',package:row.pkg.id})}>{moteText('设置')}</a>
-                : null}
+            {row.build&&row.build.allowedActions?.includes('configure')&&(row.build.configurationSchema?.length??0)>0
+              ? <button type="button" className="button subtle skills-configure-button" aria-label={row.name+' · '+moteText('设置')} disabled={Boolean(busy)} onClick={event=>openConfigureBuild(row.build!,event.currentTarget)}><Settings2 size={14} aria-hidden="true"/>{moteText('设置')}</button>
+              : row.pkg&&row.instance&&row.instance.allowedActions.includes('configure')
+                ? <button type="button" className="button subtle skills-configure-button" aria-label={row.name+' · '+moteText('设置')} disabled={Boolean(busy)} onClick={event=>openConfigure(row.pkg!,row.instance!,event.currentTarget)}><Settings2 size={14} aria-hidden="true"/>{moteText('设置')}</button>
+                : row.pkg&&(row.pkg.configurationSchema?.length||row.instance?.configurationSchema?.length)
+                  ? <a className="text-button" href={pageHash('skills',{tab:'installed',package:row.pkg.id})}>{moteText('设置')}</a>
+                  : null}
             {action&&<button type="button" role="switch" className="skills-switch" aria-checked={row.enabled} aria-label={row.name} disabled={busy===('build:'+row.build?.id)||busy===('instance:'+row.instance?.id)||!allowed} onClick={()=>row.build?toggleBuild(row.build!):toggleInstance(row.instance!)}/>}
           </div>
         </article>;
       })}</div>
     </section>
     {configureDialog&&(()=>{
+      if(configureDialog.kind==='build'){
+        const latest=builds.find(item=>item.id===configureDialog.build.id);
+        const title=configureDialog.build.name??configureDialog.build.id;
+        return <div className="modal-backdrop plugin-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget&&!busy)closeConfigure();}} onKeyDown={event=>{if(event.key==='Escape'&&!busy){event.stopPropagation();closeConfigure();}}}>
+          <section className="modal plugin-modal" role="dialog" aria-modal="true" aria-label={title+' · '+moteText('设置')} ref={dialogRef}>
+            <div className="section-heading"><h2>{title}</h2><button className="icon-button" aria-label={moteText('关闭详情')} disabled={Boolean(busy)} onClick={closeConfigure}><X size={20}/></button></div>
+            {error&&<p className="notice error" role="alert">{error}</p>}
+            {latest&&latest.revision!==configureDialog.build.revision&&<p className="notice">{moteText('配置已被其他会话更新；当前草稿尚未覆盖服务器。')}<button className="text-button" disabled={Boolean(busy)} onClick={()=>{if(confirmNavigation())setConfigureDialog({kind:'build',build:latest});}}>{moteText('重新读取配置并丢弃草稿')}</button></p>}
+            <PluginConfiguration key={configureDialog.build.id+':'+configureDialog.build.revision} api={api} build={configureDialog.build} busy={Boolean(busy)} onSave={saveConfigure}/>
+          </section>
+        </div>;
+      }
       const latest=view?.instances.find(item=>item.id===configureDialog.instance.id);
       return <div className="modal-backdrop plugin-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget&&!busy)closeConfigure();}} onKeyDown={event=>{if(event.key==='Escape'&&!busy){event.stopPropagation();closeConfigure();}}}>
         <section className="modal plugin-modal" role="dialog" aria-modal="true" aria-label={configureDialog.pkg.name+' · '+moteText('配置实例')} ref={dialogRef}>

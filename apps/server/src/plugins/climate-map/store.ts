@@ -370,6 +370,16 @@ export class ClimateMapStore {
     return 'occurred';
   }
 
+  private undatedPolicy: 'annotated' | 'include' | 'exclude' = 'annotated';
+
+  setUndatedImportPolicy(policy: 'annotated' | 'include' | 'exclude'): void {
+    this.undatedPolicy = policy;
+  }
+
+  getUndatedImportPolicy(): 'annotated' | 'include' | 'exclude' {
+    return this.undatedPolicy;
+  }
+
   /** Count real Mote items per local day across a date window (exact DST-aware UTC bounds). */
   countEvidenceByDate(startDate: string, endDate: string, timeZone: string, sources: ClimateMapSettings['sources']): Map<string, number> {
     const counts = new Map<string, number>();
@@ -382,10 +392,11 @@ export class ClimateMapStore {
     if (this.hasTable('captures')) {
       const visible = this.visibleCaptureClauses().join(' AND ');
       const stmt = this.db.prepare(
-        `SELECT id, COALESCE(context_at, captured_at) AS ts, json_extract(json, '$.source') AS src, mime, json_extract(json, '$.provenance.document.contentRole') AS content_role FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible}`,
+        `SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, json_extract(json, '$.source') AS src, mime, json_extract(json, '$.provenance.document.contentRole') AS content_role FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible}`,
       );
       for (const raw of stmt.iterate(after, before)) {
-        const row = raw as { id: string; ts: string; src: string | null; mime: string | null; content_role: string | null };
+        const row = raw as { id: string; ts: string; basis: string | null; src: string | null; mime: string | null; content_role: string | null };
+        if (this.undatedPolicy === 'exclude' && row.basis === 'unknown') continue;
         const bucket = captureBucket(row.src ?? 'screen', row.mime, row.content_role);
         if (!sources[bucket]) continue;
         const day = localDateKey(row.ts, timeZone);
@@ -456,8 +467,10 @@ export class ClimateMapStore {
 
         const basis = (row.basis || resolveCaptureEventTime(parsed as { capturedAt: string }).basis) as EventTimeBasis;
         const isUndated = basis === 'unknown';
-        if (isUndated && acceptedUndated >= MAX_ACCEPTED_UNDATED) continue;
-        if (!isUndated && acceptedDated >= MAX_ACCEPTED_CAPTURES) continue;
+        if (isUndated && this.undatedPolicy === 'exclude') continue;
+        const treatAsBoundedUndated = isUndated && this.undatedPolicy === 'annotated';
+        if (treatAsBoundedUndated && acceptedUndated >= MAX_ACCEPTED_UNDATED) continue;
+        if (!treatAsBoundedUndated && acceptedDated >= MAX_ACCEPTED_CAPTURES) continue;
 
         const appName = typeof parsed.appName === 'string' ? parsed.appName : '';
         const windowTitle = typeof parsed.windowTitle === 'string' ? parsed.windowTitle : '';
@@ -471,16 +484,16 @@ export class ClimateMapStore {
         const time = localTimeHm(row.ts, timeZone);
         const ref = formatEvidenceRef('capture', row.id);
         const moodTag = mood ? ` [owner mood: ${mood}]` : '';
-        const undatedTag = isUndated ? ' [added on this date, original event date unknown]' : '';
+        const undatedTag = treatAsBoundedUndated ? ' [added on this date, original event date unknown]' : '';
 
         seenCaptureIds.add(row.id);
         const entry: Entry = {
           sortTs: Date.parse(row.ts) || 0,
           item: { ref, kind, label, time, excerpt: excerpt || label, timeBasis: basis },
           promptLine: `[${time}] (${kind}) ${label}${moodTag}${undatedTag}: ${excerptOf(ocrText || row.summary || windowTitle, 280)}`,
-          undated: isUndated,
+          undated: treatAsBoundedUndated,
         };
-        if (isUndated) {
+        if (treatAsBoundedUndated) {
           acceptedUndated++;
           undatedItems.push(entry);
         } else {

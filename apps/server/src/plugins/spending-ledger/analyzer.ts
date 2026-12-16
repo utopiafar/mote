@@ -11,6 +11,9 @@ export type SpendingModelRunner = (input: {
   timeZone: string;
   locale: string;
   facts: readonly NormalizedFact[];
+  executionLane?: 'interactive' | 'background';
+  modelProfileId?: string;
+  evidenceIds?: readonly string[];
   signal: AbortSignal;
 }) => Promise<SpendingEntryDraft[]>;
 
@@ -73,7 +76,7 @@ export function buildSpendingPrompt(input: {
 export function createQueryAgentSpendingRunner(
   queryAgent: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>,
 ): SpendingModelRunner {
-  return async ({ date, timeZone, locale, facts, signal }) => {
+  return async ({ date, timeZone, locale, facts, executionLane, modelProfileId, evidenceIds, signal }) => {
     const byId = new Map(facts.map(f => [f.id, f]));
     const question = buildSpendingPrompt({ date, timeZone, locale, facts });
     const result = await queryAgent(
@@ -81,7 +84,9 @@ export function createQueryAgentSpendingRunner(
         question,
         timeZone,
         signal,
-        executionLane: 'interactive',
+        executionLane: executionLane ?? 'interactive',
+        ...(modelProfileId ? { modelProfileId } : {}),
+        ...(evidenceIds?.length ? { evidenceIds: [...evidenceIds] } : {}),
         hostRetrieval: 'none',
         hostToolSelection: [],
         responseMode: 'other',
