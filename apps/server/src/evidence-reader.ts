@@ -43,7 +43,7 @@ const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:
 function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
   const strip=(value:AttributionContext|undefined)=>{
     if(!value)return null;
-    const {ownerAccount:_,sourceDeclaration:__,sourceContextDeclarations:___,sourceContextStatements:____,ownerRelation,basis,...rest}=value;
+    const {ownerAccount:_,sourceDeclaration:__,sourceContextDeclarations:___,sourceContextStatements:____,ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,ownerRelation,basis,...rest}=value;
     const materialOwned=basis==='owner_material'||Boolean(rest.correction)||Boolean(rest.materialDeclarations);
     return {...rest,...(materialOwned?{ownerRelation,basis}:{})};
   };

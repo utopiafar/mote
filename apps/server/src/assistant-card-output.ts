@@ -237,6 +237,29 @@ export function assistantCardQuoteIssue(cards:readonly ProposedCard[],originals:
  }
 }
 
+const RECAP_CATEGORY=/^回顾$/;
+const RECAP_TITLE_PREFIX=/^(?:回顾|复盘|总结|今日回顾|事件回顾)[：:\s]/;
+const ACTIONABLE_OFFER_HINT=/(?:我可以|我来|帮你|为您|为你|起草|整理|核对|对比|准备|生成|汇总|查一下|发一封|列一个|拆解|跟进|梳理|Draft|Prepare|Check|Compare|Summarize|Follow up)/i;
+
+/** Enforce strict Feed vs Ideas type separation: reject non-actionable recap
+ * suggestions (feed.category="回顾", feed.action="无"/"none", or recap-prefixed
+ * titles with no concrete deliverable offer) and instruct moving them to activities[]. */
+export function assistantCardActionabilityIssue(
+ cards:readonly (Pick<ProposedCard,'action'|'title'|'body'>&{feed?:{category?:string;action?:string}})[],
+){
+ for(const [index,card] of cards.entries()){
+  if(card.action!=='new')continue;
+  const category=card.feed?.category?.trim()??'';
+  const feedAction=card.feed?.action?.trim().toLocaleLowerCase()??'';
+  if(RECAP_CATEGORY.test(category)||feedAction==='无'||feedAction==='none'){
+   return `Card ${index+1} is a non-actionable recap (feed.category="回顾" or feed.action="无"). Move event recaps to activities[] and emit action:"new" in cards[] only for a concrete task Mote can execute.`;
+  }
+  if(RECAP_TITLE_PREFIX.test(card.title.trim())&&!ACTIONABLE_OFFER_HINT.test(`${card.title}\n${card.body}`)){
+   return `Card ${index+1} looks like a recap rather than an actionable offer. Move recaps to activities[] or rewrite title/body as a concrete offer Mote can perform.`;
+  }
+ }
+}
+
 /** Shared owner-request verification for Coding next-step ideas across follow-up and onboarding. */
 export function isVerifiedCodingNextStepRequest(
  request:CaptureRecord|undefined,

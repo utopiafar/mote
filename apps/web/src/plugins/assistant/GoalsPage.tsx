@@ -1,6 +1,6 @@
-import {goalsViewSchema,pageHash,type AboutRef,type GoalGroup,type GoalItem,type GoalsView,type Matter,type MatterTemplate,type QueryScope,type Routine} from '@mote/shared';
+import {goalsViewSchema,pageHash,type AboutRef,type AutoArchivedItem,type GoalGroup,type GoalItem,type GoalsView,type Matter,type MatterTemplate,type QueryScope,type Routine} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {Ban,Check,Clock,FileText,MessageCircle,Plus,X} from 'lucide-react';
+import {Ban,Check,Clock,FileText,MessageCircle,Plus,RotateCcw,X} from 'lucide-react';
 import React,{useContext,useEffect,useMemo,useRef,useState} from 'react';
 import {ActionDialog} from '../work/ActionDialog';
 import {ApiError,ago,dateTime,errorMessage,type Api} from '../../api';
@@ -32,6 +32,7 @@ export function routineScopeSummary(scope:QueryScope):string{
 }
 
 type Grouping='matter'|'person';
+type KindFilter='all'|'commitment'|'plan'|'topic';
 type Draft={title:string;due:string};
 type Edit={matterId:string;revision:number;goal:string};
 type MatterPage={items:Matter[];nextCursor:string|null};
@@ -51,6 +52,7 @@ const sectionLabels:Record<Section,string>={theirs:'等别人',mine:'我要做',
  * available action or rewrites a conflict. */
 export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   const [grouping,setGrouping]=useState<Grouping>('matter');
+  const [kindFilter,setKindFilter]=useState<KindFilter>('all');
   const [addOpen,setAddOpen]=useState(false);
   const [draft,setDraft]=useState<Draft>(emptyDraft);
   const [edit,setEdit]=useState<Edit>();
@@ -80,7 +82,24 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   },[read.data,read.error]);
   const matters=useMemo(()=>new Map((mattersRead.data?.items??[]).map(matter=>[matter.id,matter])),[mattersRead.data]);
   const view:GoalsView|undefined=parsed??undefined;
-  const groups=useMemo(()=>view?.groups.filter(group=>itemCount(group)>0)??[],[view]);
+  const autoArchived:AutoArchivedItem[]=view?.autoArchived??[];
+  const groups=useMemo(()=>{
+    const raw=view?.groups??[];
+    if(kindFilter==='all')return raw.filter(group=>itemCount(group)>0);
+    return raw.map(group=>{
+      if(kindFilter==='commitment'){
+        return {...group,recordingItems:undefined};
+      }
+      return {
+        ...group,
+        theirs:[],
+        mine:[],
+        unconfirmed:[],
+        recordingItems:group.recordingItems?.filter(item=>item.kind===kindFilter),
+      };
+    }).filter(group=>itemCount(group)>0);
+  },[view,kindFilter]);
+  const rawTotal=(view?.groups??[]).reduce((count,group)=>count+itemCount(group),0);
   const routines=routinesRead.data?.items??[];
   const total=groups.reduce((count,group)=>count+itemCount(group),0);
   const loading=read.loading&&read.data===undefined;
@@ -240,6 +259,16 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     {!loading&&!invalid&&read.error!==undefined&&read.data!==undefined&&<p className="goals-error" role="alert">{errorMessage(read.error)}
       <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></p>}
     {canReadMatters&&mattersRead.error!==undefined&&<p className="goals-partial" role="status">{moteText('事项状态暂不可用')}</p>}
+    {!loading&&!invalid&&view&&rawTotal>0&&<div className="goals-kind-filters" role="group" aria-label={moteText('按类型筛选目标')}>
+      {([
+        ['all',moteText('全部')],
+        ['commitment',moteText('承诺与待办')],
+        ['plan',moteText('计划')],
+        ['topic',moteText('想法与议题')],
+      ] as const).map(([value,label])=><button key={value} type="button" data-kind-filter={value}
+        className={kindFilter===value?'active':undefined} aria-pressed={kindFilter===value}
+        onClick={()=>setKindFilter(value)}>{label}</button>)}
+    </div>}
     {!loading&&!invalid&&view&&total===0&&routines.length===0&&<p className="goals-empty">{moteText('没有待办')}</p>}
     {!loading&&!invalid&&view&&total>0&&<div className="goals-groups" data-grouping={grouping}>{groups.map(group=><article className="goals-group" data-group={groupId(group)} key={groupId(group)}>
       {head(group)}{body(group)}
@@ -267,6 +296,21 @@ export function GoalsPage({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
         {canEditRoutines&&<button type="button" role="switch" className="goals-routine-switch" aria-checked={rule.enabled} aria-label={rule.goal} disabled={busy} onClick={()=>void run('/api/assistant/routines/'+encodeURIComponent(rule.id),{expectedRevision:rule.revision,enabled:!rule.enabled})}/>}
       </article>)}</div>
     </section>}
+    {!loading&&!invalid&&autoArchived.length>0&&<details className="goals-auto-archived">
+      <summary>{moteText('Mote 自动处理了 {0} 条',autoArchived.length)}</summary>
+      <ul className="goals-archived-list">
+        {autoArchived.map(item=><li className="goals-archived-row" key={item.id} data-archived-id={item.id}>
+          <div className="goals-archived-main">
+            <span className="goals-title">{item.title}</span>
+            <p className="goals-progress">{item.reason}{' · '}<time dateTime={item.archivedAt}>{ago(item.archivedAt)}</time></p>
+          </div>
+          <button type="button" className="text-button goals-restore" disabled={busy}
+            onClick={()=>void run('/api/assistant/goals/auto-archived/'+encodeURIComponent(item.id)+'/restore',{})}>
+            <RotateCcw size={14} aria-hidden="true"/>{moteText('恢复')}
+          </button>
+        </li>)}
+      </ul>
+    </details>}
     {addOpen&&<ActionDialog title={moteText('添加目标')} busy={busy} onClose={()=>{if(!busy){setAddOpen(false);setCommandError('');}}}>
       <form onSubmit={event=>{event.preventDefault();void add();}}>
         <label>{moteText('要做什么')}<input autoFocus required maxLength={80} value={draft.title} disabled={busy} onChange={event=>setDraft({...draft,title:event.target.value})}/></label>
@@ -341,6 +385,16 @@ a.goals-group-title:hover { text-decoration:underline; text-underline-offset:4px
 .goals-partial { margin:8px 0; color:var(--mote-muted); font-size:var(--mote-font-meta); }
 .goals-empty { margin:48px 0; color:var(--mote-muted); font-size:var(--mote-font-row); }
 .goals-routines { margin-top:16px; }
+.goals-kind-filters { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-bottom:12px; }
+.goals-kind-filters button { min-height:30px; padding:4px 12px; border:0; border-radius:var(--mote-radius-pill); background:transparent; color:var(--mote-muted); font:inherit; font-size:var(--mote-font-action); cursor:pointer; }
+.goals-kind-filters button:hover { color:var(--mote-ink); }
+.goals-kind-filters button.active { background:var(--mote-ink); color:var(--mote-surface); }
+.goals-auto-archived { margin-top:16px; padding:12px 16px; border:1px solid var(--mote-hair); border-radius:var(--mote-radius-container); background:var(--mote-surface); }
+.goals-auto-archived summary { cursor:pointer; color:var(--mote-muted); font-size:var(--mote-font-meta); }
+.goals-archived-list { margin:10px 0 0; padding:0; list-style:none; }
+.goals-archived-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 0; border-top:1px solid var(--mote-hair); }
+.goals-archived-main { min-width:0; }
+.goals-restore { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
 .goals-routines-list { display:flex; flex-direction:column; margin-top:10px; }
 .goals-routine-row { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:12px; padding:12px 0; border-top:1px solid var(--mote-hair); }
 .goals-routine-icon { display:flex; justify-content:center; color:var(--mote-muted); }

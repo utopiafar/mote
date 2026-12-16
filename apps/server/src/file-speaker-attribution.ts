@@ -1,5 +1,9 @@
 import {fileSpeakerAttributionSchema} from '@mote/shared';
+import type {z} from 'zod';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import type {VoiceprintService} from './voiceprints.js';
+
+type FileSpeakerAttribution=z.infer<typeof fileSpeakerAttributionSchema>;
 
 type ArtifactRow={id:string;kind:string;input:string|null;inputs:string|null};
 /** An owner name belongs to the acoustic separation that produced its label.
@@ -40,4 +44,30 @@ export function readFileSpeakerAttributions(store:Store,captureId:string,artifac
   if(targetRoot&&ownerRoot){if(targetRoot!==ownerRoot)return {};}
   else if(owner!==artifactId)return {};
   return Object.fromEntries(Object.entries(data.names??{}).map(([label,name])=>[label,fileSpeakerAttributionSchema.parse(data.attributions?.[label]??{name,confirmedBy:'owner',confirmationId:String(row.id),confirmedAt:String(row.created_at)})]));
+}
+
+/** Merge manual owner speaker confirmations with calibrated Central voiceprint
+ * attributions (manual owner confirmations always take precedence). */
+export function readEffectiveSpeakerAttributions(
+  store:Store,
+  voiceprints:Pick<VoiceprintService,'getCallAttributions'>|undefined,
+  captureId:string,
+  artifactId:string,
+):Record<string,FileSpeakerAttribution> {
+  const manual=readFileSpeakerAttributions(store,captureId,artifactId);
+  if(!voiceprints)return manual;
+  const merged:Record<string,FileSpeakerAttribution>={...manual};
+  const diarizationRoot=acousticDiarization(store,captureId,artifactId);
+  const attrs=voiceprints.getCallAttributions(captureId,diarizationRoot??artifactId);
+  const fallbackAttrs=attrs.length?attrs:voiceprints.getCallAttributions(captureId);
+  for(const attr of fallbackAttrs){
+    if(merged[attr.speakerLabel])continue;
+    merged[attr.speakerLabel]=fileSpeakerAttributionSchema.parse({
+      name:attr.name,
+      confirmedBy:'owner',
+      confirmationId:attr.profileId,
+      confirmedAt:new Date().toISOString(),
+    });
+  }
+  return merged;
 }

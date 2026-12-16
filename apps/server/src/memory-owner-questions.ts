@@ -111,6 +111,10 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   create:({job,batchId,member,question})=>{
    if(!member.materialRef)throw new StoreError('Owner questions require a published material',409);
    const material=materials.get(member.materialRef);if(!material)throw new StoreError('Material no longer available',409);
+   // Deduplicate at Material granularity: at most one open/deferred question per
+   // Material prevents multi-segment transcript splits from spamming identical prompts.
+   const existing=questions.page({materialId:material.id,state:['open','deferred'],limit:1}).items.find(item=>!item.ignoredAt);
+   if(existing)return existing.id;
    const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare('SELECT 1 FROM material_evidence WHERE id=?').get(id));
    const created=questions.create(provider,{key:member.key,operationId:'memory:'+job.id,workId:'memory:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
     prompt:question.prompt,reason:question.reason??member.reason,evidence:question.evidence.map(span=>({...span,ref:member.materialRef})),choices:question.choices,

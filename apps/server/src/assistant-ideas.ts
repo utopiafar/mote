@@ -1,11 +1,15 @@
 import type {PluginResourceScope} from '@mote/plugin-host';
 import {
- ideasIgnoreAllInputSchema,ideasQuerySchema,ideasViewSchema,
- type IdeaAction,type IdeaItem,type IdeasIgnoreAllInput,type IdeasIgnoreAllResult,type IdeasView,type OperationState,type QueryScope,type StartedIdea,
+ ideasIgnoreAllInputSchema,ideasQuerySchema,ideasViewSchema,sourceContentTime,
+ type AutoArchivedItem,type IdeaAction,type IdeaItem,type IdeasIgnoreAllInput,type IdeasIgnoreAllResult,type IdeasView,type OperationState,type OwnerIdentityNotice,type QueryScope,type StartedIdea,
 } from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
+import {z} from 'zod';
 import type {AssistantCards} from './assistant-cards.js';
+import {DEFAULT_ASSISTANT_SETTINGS,type AssistantSettings} from './assistant-configuration.js';
 import type {AssistantTasks} from './assistant-tasks.js';
+import {isHistoricalContentBackfill} from './content-time-fallback.js';
+import {listShadowedCaptureIds} from './cross-source-dedup.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {sha256,StoreError,type EvidenceStore} from './evidence-store.js';
 import {etagMatches} from './file-thumbnails.js';
@@ -13,6 +17,7 @@ import {computeJsonEtag} from './http-etag.js';
 import {moteText,requestLocale} from './i18n.js';
 import {registerNavBadge} from './nav-state.js';
 import {readOperationProgress} from './operation-projection.js';
+import type {OwnerIdentityService} from './owner-identity.js';
 import type {OwnerQuestions} from './owner-questions.js';
 import {IdeasProjectionRevisions} from './projection-revisions.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
@@ -84,11 +89,16 @@ export class AssistantIdeas{
 
  constructor(
   private readonly store:EvidenceStore,
-  private readonly cards:Pick<AssistantCards,'ideaCandidates'|'feedback'>&Partial<Pick<AssistantCards,'startedIdeaCandidates'>>,
+  private readonly cards:Pick<AssistantCards,'ideaCandidates'|'feedback'>&Partial<Pick<AssistantCards,'startedIdeaCandidates'|'listAutoArchived'|'restoreAutoArchivedCard'>>,
   private readonly questions:Pick<OwnerQuestions,'page'|'ignoreAll'|'ignoreView'|'markSurfaced'>&Partial<Pick<OwnerQuestions,'authorityEpoch'>>,
   private readonly tasks:Pick<AssistantTasks,'get'>,
   private readonly reader:EvidenceReader,
   private readonly externalAuthorityEpoch?:()=>string,
+  private readonly extras?:{
+   getSettings?:()=>AssistantSettings;
+   ownerIdentity?:Pick<OwnerIdentityService,'get'|'view'|'epoch'>;
+   defaultTimeZone?:()=>string;
+  },
  ){
   this.records=new TaskRecords(store);
   this.revisions=new IdeasProjectionRevisions(store.db);
@@ -99,7 +109,7 @@ export class AssistantIdeas{
  }
 
  private authorityEpoch():string{
-  return `${this.store.deletionRevision()}:${this.questions.authorityEpoch?.()??0}:${this.reader.authorityEpoch()}:${this.externalAuthorityEpoch?.()??''}`;
+  return `${this.store.deletionRevision()}:${this.questions.authorityEpoch?.()??0}:${this.reader.authorityEpoch()}:${this.externalAuthorityEpoch?.()??''}:${this.extras?.ownerIdentity?.epoch()??''}`;
  }
 
  private revisionState(){
@@ -144,9 +154,18 @@ export class AssistantIdeas{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return items;
   return this.reader.withReadMetadata(()=>{
    const db=this.store.db;
+   const settings=this.extras?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
+   const maxBackfillMs=settings.backfillDays*86_400_000;
+   const timeZone=this.extras?.defaultTimeZone?.();
    const batchDepsStmt=db.prepare('SELECT question_id,evidence_id FROM owner_question_dependencies WHERE question_id IN (SELECT value FROM json_each(?))');
    const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
    const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
+   const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_members'").get());
+   const materialCapturesBatchStmt=hasMaterialMembers?db.prepare(`SELECT m.material_id,SUBSTR(m.ref,9) AS capture_id FROM material_members m
+    JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision
+    WHERE m.material_id IN (SELECT value FROM json_each(?)) AND m.kind='capture' AND SUBSTR(m.ref,1,8)='capture:'`):undefined;
+   const shadowedCaptureIds=settings.dedupCrossSourceContent?listShadowedCaptureIds(this.store):new Set<string>();
+   const seenMaterialIds=new Set<string>();
    const scoped=!unfiltered(scope);
    const selected=scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
    let cursor:string|undefined;
@@ -162,6 +181,21 @@ export class AssistantIdeas{
      }
      const idsByQuestion=active.map(question=>[...new Set([...(depsByQuestion.get(question.id)??[]),...question.evidence.map(span=>span.id)])]);
      const allIds=[...new Set(idsByQuestion.flat())];
+     // Batch-resolve backing capture IDs & metadata once per page for O(1) dedup/backfill checks.
+     const capturesByMaterial=new Map<string,string[]>();
+     const materialIds=[...new Set(active.map(q=>q.materialId).filter((id):id is string=>Boolean(id)))];
+     if(materialIds.length&&materialCapturesBatchStmt){
+      for(const row of materialCapturesBatchStmt.all(JSON.stringify(materialIds)) as {material_id:string;capture_id:string}[]){
+       if(!row.capture_id)continue;
+       let list=capturesByMaterial.get(row.material_id);
+       if(!list){list=[];capturesByMaterial.set(row.material_id,list);}
+       list.push(row.capture_id);
+      }
+     }
+     const candidateCaptureIds=[...new Set([...allIds,...[...capturesByMaterial.values()].flat()])];
+     const metaByCaptureId=new Map(
+      candidateCaptureIds.length?this.store.evidenceMetadata(candidateCaptureIds).map(rec=>[rec.id,rec]):[],
+     );
      // When no dependency is a Memory ID, contextDependenciesAllowed has no cross-ID
      // retainedClaims/pausedClaims coupling, so a passing union proves every subset passes.
      const allAllowed=allIds.length===0
@@ -174,12 +208,30 @@ export class AssistantIdeas{
        const records=this.reader.memories.readEvidenceIfCurrent(ids);
        if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
       }
+      const captureIds=(question.materialId?capturesByMaterial.get(question.materialId):undefined)
+       ??ids.filter(id=>metaByCaptureId.has(id));
+      if(captureIds.length){
+       if(shadowedCaptureIds.size>0&&captureIds.every(id=>shadowedCaptureIds.has(id)))continue;
+       const metas=captureIds.map(id=>metaByCaptureId.get(id)).filter((rec):rec is NonNullable<typeof rec>=>Boolean(rec));
+       if(metas.length>0&&metas.every(rec=>isHistoricalContentBackfill({
+        contentAt:sourceContentTime(rec),
+        ingestedAt:rec.capturedAt,
+        title:rec.windowTitle,
+        modifiedAt:rec.provenance?.modifiedAt,
+        timeZone,
+       },maxBackfillMs)))continue;
+      }
       const detail=displayText(question.prompt,200),title=displayText(question.title,80)||displayText(detail,80);
       if(!title)continue;
       const updated=Date.parse(question.updatedAt);
       if(Number.isFinite(updated))seen.watermark=Math.max(seen.watermark,updated);
       seen.items.push({id:question.id,revision:question.revision});
       seen.operationIds.add(question.operationId);
+      // Collapse legacy multi-chunk questions down to at most 1 displayed entry per Material.
+      if(question.materialId){
+       if(seenMaterialIds.has(question.materialId))continue;
+       seenMaterialIds.add(question.materialId);
+      }
       items.push({id:question.id,source:'owner-question',kind:'needs-info',title,detail:detail||undefined,
        revision:question.revision,seq:0,actions:['answer']});
      }
@@ -277,9 +329,40 @@ export class AssistantIdeas{
 
  private viewAt(scope:QueryScope,now:number,recordSurface=false,onSnoozedUntil?:(at:number)=>void,reusableBase?:BaseCacheEntry){
   const {questionSeen,yoursCards,clarifications,...items}=this.read(scope,now,true,onSnoozedUntil,true,reusableBase);
-  const view=ideasViewSchema.parse({...items,revision:sha256(JSON.stringify(items))});
+  const canAnnotate=unfiltered(scope);
+  const autoArchived:AutoArchivedItem[]=canAnnotate
+   ?(this.cards.listAutoArchived?.({entityKind:'card',cardKinds:['suggestion','question'],limit:50})??[])
+   :[];
+  let ownerIdentityNotice:OwnerIdentityNotice|undefined;
+  if(canAnnotate&&this.extras?.ownerIdentity&&!this.extras.ownerIdentity.get().confirmed){
+   const identity=this.extras.ownerIdentity.view();
+   const hasSignal=clarifications.length>0
+    ||identity.inference.pendingOwnerQuestionsCount>0
+    ||Boolean(identity.inference.pendingVoiceprintAnchor)
+    ||Boolean(identity.inference.canonicalName)
+    ||identity.inference.knownPeople.length>0;
+   if(hasSignal){
+    ownerIdentityNotice={
+     confirmed:false,
+     canonicalName:identity.inference.canonicalName,
+     pendingQuestionsCount:clarifications.length||identity.inference.pendingOwnerQuestionsCount,
+     hasVoiceprintCandidate:Boolean(identity.inference.pendingVoiceprintAnchor),
+    };
+   }
+  }
+  const payload={
+   ...items,
+   ...(autoArchived.length?{autoArchived}:{}),
+   ...(ownerIdentityNotice?{ownerIdentityNotice}:{}),
+  };
+  const view=ideasViewSchema.parse({...payload,revision:sha256(JSON.stringify(payload))});
   if(recordSurface&&unfiltered(scope)&&questionSeen.items.length)this.questions.markSurfaced(view.questionWatermark,view.revision,questionSeen.items);
   return {view,questionSeen,yoursCards,clarifications};
+ }
+
+ restoreAutoArchived(id:string){
+  if(!this.cards.restoreAutoArchivedCard)throw new StoreError('Auto-archived card restore is unavailable',503);
+  return this.cards.restoreAutoArchivedCard(id);
  }
 
  private computeCachedView(scope:QueryScope,locale:string):{view:IdeasView;body:string;etag:string}{
@@ -425,5 +508,10 @@ export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantI
  app.post('/api/assistant/ideas/ignore-all',{bodyLimit:16384},async request=>{
   owner(request);
   return ideas.ignoreAll(ideasIgnoreAllInputSchema.parse(request.body));
+ });
+ app.post('/api/assistant/ideas/auto-archived/:id/restore',{bodyLimit:1024},async(request,reply)=>{
+  owner(request);
+  const id=z.object({id:z.string().uuid()}).parse(request.params).id;
+  return reply.header('Cache-Control','no-store').send(ideas.restoreAutoArchived(id));
  });
 }

@@ -16,7 +16,7 @@ const revision=z.number().int().positive().safe();
 
 /** Owner-only projection over commitments, follow-up topics, Todos and calendar
  * Actions. Goal commands use the existing item and routine services. */
-export function registerAssistantGoalRoutes(app:FastifyInstance,deps:{goals:Pick<AssistantGoals,'view'|'follow'|'create'|'correct'|'todoReference'>;owner:(request:FastifyRequest)=>void}){
+export function registerAssistantGoalRoutes(app:FastifyInstance,deps:{goals:Pick<AssistantGoals,'view'|'follow'|'create'|'correct'|'todoReference'>&Partial<Pick<AssistantGoals,'restoreAutoArchived'>>;owner:(request:FastifyRequest)=>void}){
  const {goals,owner}=deps;
  app.get('/api/assistant/goals',async(request,reply)=>{
   owner(request);
@@ -44,4 +44,11 @@ export function registerAssistantGoalRoutes(app:FastifyInstance,deps:{goals:Pick
   const result=goals.correct({id:id(request),...body});
   return reply.header('Cache-Control','no-store').send(result);
  });
+ if(goals.restoreAutoArchived){
+  const restore=goals.restoreAutoArchived.bind(goals);
+  app.post('/api/assistant/goals/auto-archived/:id/restore',{bodyLimit:1024},async(request,reply)=>{
+   owner(request);
+   return reply.header('Cache-Control','no-store').send(restore(id(request)));
+  });
+ }
 }

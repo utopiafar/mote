@@ -1,11 +1,11 @@
 import {
   pageHash,
-  type AboutRef,type IdeaItem,type IdeasView,type QueryScope,type StartedIdea,
+  type AboutRef,type AutoArchivedItem,type IdeaItem,type IdeasView,type QueryScope,type StartedIdea,
 } from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
-import {ChevronDown,ChevronRight,CircleAlert,CircleCheck,CircleHelp,ClipboardList,Lightbulb,LoaderCircle,Search,X} from 'lucide-react';
+import {ChevronDown,ChevronRight,CircleAlert,CircleCheck,CircleHelp,ClipboardList,Lightbulb,LoaderCircle,RotateCcw,Search,ShieldCheck,X} from 'lucide-react';
 import React,{useContext,useEffect,useRef,useState} from 'react';
-import {ApiError,errorMessage,type Api} from '../../api';
+import {ago,ApiError,errorMessage,type Api} from '../../api';
 import {chatHref} from '../../chat-link';
 import {Loading} from '../../Loading';
 import {resources} from '../../resource-cache';
@@ -41,6 +41,8 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   const view=read.error===undefined?read.data:undefined;
   const loading=read.loading&&read.data===undefined;
   const mine=view?.mine??[],yours=view?.yours??[],started=view?.started??[],questionWatermark=view?.questionWatermark??0;
+  const autoArchived:AutoArchivedItem[]=view?.autoArchived??[];
+  const identityNotice=view?.ownerIdentityNotice&&!view.ownerIdentityNotice.confirmed?view.ownerIdentityNotice:undefined;
   const hasLiveStarted=started.some(item=>item.state==='waiting'||item.state==='running');
   useEffect(()=>{setPollMs(hasLiveStarted?3000:undefined);},[hasLiveStarted]);
   const counts={all:mine.length+yours.length+started.length,yours:yours.length,mine:mine.length,started:started.length};
@@ -78,6 +80,13 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   const ignoreAll=()=>view&&run('all',()=>api.request('/api/assistant/ideas/ignore-all',{
     method:'POST',body:JSON.stringify({upToSeq:view.watermark,upToQuestionAt:questionWatermark,viewRevision:view.revision}),
   }));
+  const confirmOwnerIdentity=()=>run('owner-identity',async()=>{
+    await api.request('/api/owner-identity/confirm',{method:'POST',body:'{}'});
+    resources(api).invalidate(key=>key==='/api/owner-identity');
+  });
+  const restoreAutoArchived=(item:AutoArchivedItem)=>run('restore:'+item.id,()=>api.request('/api/assistant/ideas/auto-archived/'+encodeURIComponent(item.id)+'/restore',{
+    method:'POST',body:'{}',
+  }));
 
   const needle=search.trim().toLocaleLowerCase();
   const visible=(items:IdeaItem[])=>!needle?items:items.filter(item=>(item.title+' '+(item.detail??'')).toLocaleLowerCase().includes(needle));
@@ -108,6 +117,20 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
         {moteText(value==='all'?'全部':value==='yours'?'需要你':value==='mine'?'我来做':'已开始')} {counts[value]}
       </button>)}
     </div>
+    {identityNotice&&<div className="ideas-identity-banner" role="status">
+      <ShieldCheck size={17} strokeWidth={1.7} aria-hidden="true"/>
+      <span className="ideas-identity-text">
+        {identityNotice.canonicalName
+          ?moteText('确认本人身份「{0}」后，可减少 {1} 条身份确认问题并自动匹配通话声纹。',identityNotice.canonicalName,identityNotice.pendingQuestionsCount)
+          :moteText('确认本人身份后，可减少 {0} 条身份确认问题并自动匹配通话声纹。',identityNotice.pendingQuestionsCount)}
+      </span>
+      <span className="ideas-identity-actions">
+        <button type="button" className="idea-identity-confirm" disabled={busy!==null} onClick={()=>void confirmOwnerIdentity()}>
+          {moteText('一键确认')}
+        </button>
+        <a className="text-button" href="#/system/models?category=processing">{moteText('去设置调整')}</a>
+      </span>
+    </div>}
     {read.error!==undefined&&read.data!==undefined&&<p className="ideas-error" role="alert">{errorMessage(read.error)}
       <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></p>}
     {commandError&&<p className="ideas-error" role="alert">{commandError}</p>}
@@ -122,6 +145,20 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
           onStart={()=>void start(item as IdeaItem)} onLater={()=>void feedback(item as IdeaItem,'later')}
           onIgnore={()=>void feedback(item as IdeaItem,'ignore')}/>)}
     </ul>}
+    {!loading&&autoArchived.length>0&&<details className="ideas-auto-archived">
+      <summary>{moteText('Mote 自动处理了 {0} 条',autoArchived.length)}</summary>
+      <ul className="ideas-archived-list">
+        {autoArchived.map(item=><li className="ideas-archived-row" key={item.id} data-archived-id={item.id}>
+          <span className="idea-text">
+            <span className="idea-title">{item.title}</span>
+            <span className="idea-detail">{item.reason}{' · '}<time dateTime={item.archivedAt}>{ago(item.archivedAt)}</time></span>
+          </span>
+          <button type="button" className="text-button ideas-restore" disabled={busy!==null} onClick={()=>void restoreAutoArchived(item)}>
+            <RotateCcw size={14} aria-hidden="true"/>{moteText('恢复')}
+          </button>
+        </li>)}
+      </ul>
+    </details>}
   </section>;
 }
 
@@ -269,6 +306,17 @@ const ideaStyles=`
 .idea-actions button:disabled { opacity:.5; cursor:default; }
 .ideas-empty { margin:48px 0; color:var(--mote-muted); font-size:var(--mote-font-row); }
 .ideas-error { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0; color:var(--mote-danger); font-size:var(--mote-font-row); }
+.ideas-identity-banner { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0 12px; padding:10px 14px; border:1px solid var(--mote-border); border-radius:var(--mote-radius-control); background:var(--mote-surface-raised); font-size:var(--mote-font-meta); }
+.ideas-identity-text { flex:1; min-width:200px; color:var(--mote-ink); line-height:1.5; }
+.ideas-identity-actions { display:flex; align-items:center; gap:8px; }
+.idea-identity-confirm { min-height:30px; padding:4px 12px; border:0; border-radius:var(--mote-radius-control); background:var(--mote-primary-background); color:var(--mote-primary-ink); font:inherit; cursor:pointer; }
+.idea-identity-confirm:hover:not(:disabled) { background:var(--mote-primary-hover); }
+.idea-identity-confirm:disabled { opacity:.5; cursor:default; }
+.ideas-auto-archived { margin-top:20px; padding:10px 14px; border:1px solid var(--mote-hair); border-radius:var(--mote-radius-control); background:var(--mote-surface); }
+.ideas-auto-archived summary { cursor:pointer; color:var(--mote-muted); font-size:var(--mote-font-meta); }
+.ideas-archived-list { margin:10px 0 0; padding:0; list-style:none; }
+.ideas-archived-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 0; border-top:1px solid var(--mote-hair); }
+.ideas-restore { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
 @media (max-width:640px) {
   .ideas-heading { align-items:flex-start; flex-direction:column; gap:10px; }
   .idea-row,.idea-started-toggle { grid-template-columns:18px minmax(0,1fr); row-gap:4px; }
