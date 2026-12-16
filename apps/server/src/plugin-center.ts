@@ -17,8 +17,8 @@ import {type PluginLifecycle,type ServiceBinding,type ScopeIdentity} from '@mote
 import {PluginHostError,type PluginHost,type PluginHandle,type HostPluginContext,type HostScope} from '@mote/plugin-host';
 import {centralServices} from './plugins/central-contracts.js';
 import {officialPluginCatalog} from './official-plugin-catalog.js';
-import type {Context} from '@deepseek-ai/cordis';
-import {agentCordisPluginFromModule,assertServicePackageSupported,cliDriverFromModule,connectorFromModule,isAgentRuntimeCapability,isAgentToolsCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,outboundExportFromModule,processingPluginFromModule,servicePackageSurfaces,unsupportedServiceContributions,type OutboundExportDescriptor} from './plugins/service-plugin-loader.js';
+import {Context,type Plugin} from '@deepseek-ai/cordis';
+import {assertServicePackageSupported,isAgentRuntimeCapability,isAgentToolsCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,mountScopedCordisService,probeScopedCordisService,processingPluginFromModule,servicePackageSurfaces,unsupportedServiceContributions,type MountedCordisService,type OutboundExportDescriptor} from './plugins/service-plugin-loader.js';
 import {MAX_CLI_CONCURRENCY,type PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
 import type {ProcessingPluginHost} from './plugins/processing-plugin-host.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
@@ -94,9 +94,11 @@ export class PluginCenter {
   processingHost?:ProcessingPluginHost;
   /** Central-owned local Coding Agent CLI runtime host. */
   cliRuntimeHost?:PluginCliRuntimeHost;
-  /** Shared live Cordis Context carrying `moteAgent` for Cordis Agent plugins. */
+  /** Shared live Cordis Context carrying host services (`moteAgent`, `moteConnectors`, etc.). */
   agentContext?:Context;
-  private readonly agentPluginFibers=new Map<string,{dispose():Promise<void>}>();
+  private fallbackCordisContext?:Context;
+  private readonly serviceFibers=new Map<string,MountedCordisService>();
+  private readonly bundledFibers=new Map<string,{fiber:{dispose():Promise<void>};reconfigure?:(config:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void}>();
   private readonly processingInstances=new Map<string,{controller:AbortController;handle?:PluginHandle}>();
   private readonly serviceEpochs=new Map<string,number>();
   /** Bound after built-in connectors start. Selecting or authorizing one never
@@ -508,6 +510,10 @@ export class PluginCenter {
     retired=instances.map(instance=>instance.id);
     // Immutable code remains cached; uninstall never destroys retained Memory or archived source history.
   });if(applied)for(const retiredId of retired){void this.deactivateServiceInstance(retiredId).catch(()=>{});this.retired?.(retiredId);}return this.view();}
+  private cordisRoot():Context{
+    if(this.agentContext)return this.agentContext;
+    return this.fallbackCordisContext??=new Context();
+  }
   private async probeServicePackage(pkg:StoredPackage,instanceId:string,signal:AbortSignal){
     assertServicePackageSupported(pkg.manifest);
     const directory=pkg.directory!;this.releases.verifyInstalled(directory,pkg.view.source.digest,pkg.manifest);
@@ -516,19 +522,36 @@ export class PluginCenter {
     signal.throwIfAborted();
     const capabilities:PluginCapability[]=[];
     const issues:string[]=[];
+    const outbound=surfaces.processing?pkg.manifest.capabilities.filter(isOutboundExportCapability):[];
+    const processing=surfaces.processing?pkg.manifest.capabilities.filter(isProcessingCapability):[];
+    const runtimeCaps=surfaces.agent?pkg.manifest.capabilities.filter(isAgentRuntimeCapability):[];
+    const toolCaps=surfaces.agent?pkg.manifest.capabilities.filter(isAgentToolsCapability):[];
+    const needsCordisProbe=surfaces.ingress||outbound.length>0||runtimeCaps.length>0||toolCaps.length>0;
+    let probeResult:Awaited<ReturnType<typeof probeScopedCordisService>>|undefined;
+    if(needsCordisProbe){
+      try{
+        probeResult=await probeScopedCordisService(module,{manifest:pkg.manifest,configuration:{...this.instance(instanceId).view.configuration}});
+      }catch(error){
+        issues.push(error instanceof Error?error.message:'service_export_invalid');
+      }
+      signal.throwIfAborted();
+    }
     if(surfaces.ingress){
-      try{connectorFromModule(module);capabilities.push(...pkg.manifest.capabilities.filter(id=>id==='source.connector'||id.startsWith('source.')).map(id=>({id,state:'verified' as const,reason:'Connector export verified; OAuth and first sync remain in Sources'})));}
-      catch(error){issues.push(error instanceof Error?error.message:'connector_export_invalid');}
+      if(probeResult){
+        if(probeResult.connectors.length>0){
+          capabilities.push(...pkg.manifest.capabilities.filter(id=>id==='source.connector'||id.startsWith('source.')).map(id=>({id,state:'verified' as const,reason:'Connector export verified; OAuth and first sync remain in Sources'})));
+        }else{
+          issues.push('Service package has no connector export');
+        }
+      }
       // A package that extends an existing account must prove this host owns
       // the binding. A disconnected account is not a check failure; login and
       // scope authorization stay in Sources.
       for(const entry of pkg.manifest.sourceCatalog??[])if(entry.attachToBinding&&!this.connectorHost?.supportsBinding?.(entry.attachToBinding))issues.push('account_binding_unavailable:'+entry.attachToBinding);
     }
     if(surfaces.processing){
-      const outbound=pkg.manifest.capabilities.filter(isOutboundExportCapability);
-      if(outbound.length){
-        try{
-          outboundExportFromModule(module);
+      if(outbound.length&&probeResult){
+        if(probeResult.outboundExports.length>0){
           if(!this.outboundHost)issues.push('outbound_host_unavailable');
           const target=this.instance(instanceId).view.configuration.targetFolder;
           // A missing folder is not a check failure and this check never
@@ -538,44 +561,41 @@ export class PluginCenter {
             if(inspected&&!inspected.ok)issues.push('outbound_target_unsafe:'+inspected.reason);
           }
           capabilities.push(...outbound.map(id=>({id,state:'verified' as const,reason:'Outbound export contract verified; target and scope remain in the outbound settings surface'})));
-        }catch(error){issues.push(error instanceof Error?error.message:'outbound_export_invalid');}
+        }else{
+          issues.push('Outbound export contribution has no valid host contract');
+        }
       }
-      const processing=pkg.manifest.capabilities.filter(isProcessingCapability);
       if(processing.length){
         try{await this.installProcessing(instanceId,module,false,signal);capabilities.push(...processing.map(id=>({id,state:'verified' as const,reason:'Processing declarations validated in an isolated host scope; enablement is required to publish them'})));}
         catch(error){signal.throwIfAborted();issues.push(error instanceof Error?error.message:'processing_export_invalid');}
       }
     }
     if(surfaces.agent){
-      const runtimeCaps=pkg.manifest.capabilities.filter(isAgentRuntimeCapability);
-      if(runtimeCaps.length){
-        try{
-          const driver=cliDriverFromModule(module);
-          if(!this.cliRuntimeHost){
-            issues.push('cli_runtime_host_unavailable');
+      if(runtimeCaps.length&&probeResult){
+        const driver=probeResult.cliDrivers[0];
+        if(!driver){
+          issues.push('Service package has no valid CLI runtime driver export');
+        }else if(!this.cliRuntimeHost){
+          issues.push('cli_runtime_host_unavailable');
+        }else{
+          const probe=await this.cliRuntimeHost.probe(driver,{...this.instance(instanceId).view.configuration},signal);
+          if(probe.ok&&probe.loggedIn!==false){
+            const detail=probe.version?`CLI runtime verified (${probe.version})`:'CLI runtime verified';
+            capabilities.push(...runtimeCaps.map(id=>{
+              if(id==='agent.runtime.import'&&!driver.capabilities.importWorkspace)return {id,state:'unsupported' as const,reason:'CLI driver does not declare importWorkspace capability'};
+              return {id,state:'verified' as const,reason:detail};
+            }));
           }else{
-            const probe=await this.cliRuntimeHost.probe(driver,{...this.instance(instanceId).view.configuration},signal);
-            if(probe.ok&&probe.loggedIn!==false){
-              const detail=probe.version?`CLI runtime verified (${probe.version})`:'CLI runtime verified';
-              capabilities.push(...runtimeCaps.map(id=>{
-                if(id==='agent.runtime.import'&&!driver.capabilities.importWorkspace)return {id,state:'unsupported' as const,reason:'CLI driver does not declare importWorkspace capability'};
-                return {id,state:'verified' as const,reason:detail};
-              }));
-            }else{
-              const reason=probe.reason??(probe.loggedIn===false?'cli_not_logged_in':'cli_probe_failed');
-              issues.push(reason);
-              capabilities.push(...runtimeCaps.map(id=>({id,state:'unknown' as const,reason})));
-            }
+            const reason=probe.reason??(probe.loggedIn===false?'cli_not_logged_in':'cli_probe_failed');
+            issues.push(reason);
+            capabilities.push(...runtimeCaps.map(id=>({id,state:'unknown' as const,reason})));
           }
-        }catch(error){issues.push(error instanceof Error?error.message:'cli_runtime_export_invalid');}
+        }
       }
-      const toolCaps=pkg.manifest.capabilities.filter(isAgentToolsCapability);
-      if(toolCaps.length){
-        try{
-          agentCordisPluginFromModule(module);
-          if(!this.agentContext?.get('moteAgent'))issues.push('agent_context_unavailable');
-          else capabilities.push(...toolCaps.map(id=>({id,state:'verified' as const,reason:'Cordis agent plugin verified; enablement mounts its tools and hooks onto moteAgent'})));
-        }catch(error){issues.push(error instanceof Error?error.message:'agent_plugin_export_invalid');}
+      if(toolCaps.length&&probeResult){
+        if(!probeResult.isCordisPlugin)issues.push('Service package has no valid Cordis agent plugin export');
+        else if(!this.agentContext?.get('moteAgent'))issues.push('agent_context_unavailable');
+        else capabilities.push(...toolCaps.map(id=>({id,state:'verified' as const,reason:'Cordis agent plugin verified; enablement mounts its tools and hooks onto moteAgent'})));
       }
     }
     for(const declaration of pkg.manifest.contributions??[])if(!['ingress','processing','agent'].includes(declaration.surface)||declaration.runtime!=='service'){
@@ -586,13 +606,6 @@ export class PluginCenter {
       capabilities.push({id,state:'unknown',reason:'Requires a capability check'});
     }
     return {capabilities,issues};
-  }
-  private async loadConnectorManifest(instanceId:string){
-    const pkg=this.packageForInstance(instanceId);
-    assertServicePackageSupported(pkg.manifest);
-    if(!servicePackageSurfaces(pkg.manifest).ingress)throw new StoreError('This package does not declare an ingress connector',409);
-    this.releases.verifyInstalled(pkg.directory!,pkg.view.source.digest,pkg.manifest);
-    return connectorFromModule(await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>);
   }
   private queueServiceLifecycle(instanceId:string,work:()=>Promise<void>){
     const before=this.applying.get(instanceId)??Promise.resolve();
@@ -627,45 +640,36 @@ export class PluginCenter {
   private async startServiceInstance(instanceId:string,epoch:number){
     const pkg=this.packageForInstance(instanceId),surfaces=servicePackageSurfaces(pkg.manifest);
     if(this.blockUnsupportedInstance(this.instance(instanceId),pkg.manifest)){this.bump();return;}
-    let connectorId:string|undefined,retired:string[]=[];
+    let mounted:MountedCordisService|undefined,retired:string[]=[];
     try{
       assertServicePackageSupported(pkg.manifest);
       this.releases.verifyInstalled(pkg.directory!,pkg.view.source.digest,pkg.manifest);
-      if(surfaces.ingress){
-        if(!this.connectorHost)throw new StoreError('Connector host is unavailable',503);
-        const connector=await this.loadConnectorManifest(instanceId),activation=this.connectorActivation(instanceId);
-        connectorId=connector.id;
-        const known=this.connectorHost.known?.(connector.id)??this.connectorHost.inventory().some(entry=>entry.id===connector.id);
-        if(known)await this.connectorHost.restart(connector.id,activation);else await this.connectorHost.install(connector,activation);
-        this.activeConnectors.set(instanceId,{connectorId:connector.id,instanceId});
-      }
-      if(surfaces.processing&&pkg.manifest.capabilities.some(isOutboundExportCapability)){
-        if(!this.outboundHost)throw new StoreError('Outbound export host is unavailable',503);
-        const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
-        const descriptor=outboundExportFromModule(module);
-        await this.outboundHost.activate(instanceId,{descriptor,configuration:{...this.instance(instanceId).view.configuration}});
+      const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
+      const priorFiber=this.serviceFibers.get(instanceId);
+      if(priorFiber){this.serviceFibers.delete(instanceId);await priorFiber.dispose();}
+      const needsCordisMount=surfaces.ingress
+        ||(surfaces.processing&&pkg.manifest.capabilities.some(isOutboundExportCapability))
+        ||(surfaces.agent&&(pkg.manifest.capabilities.some(isAgentRuntimeCapability)||pkg.manifest.capabilities.some(isAgentToolsCapability)));
+      if(needsCordisMount){
+        const current=this.instance(instanceId);
+        mounted=await mountScopedCordisService(this.cordisRoot(),module,{
+          instanceId,
+          packageId:pkg.view.id,
+          instanceName:current.view.name||pkg.manifest.name,
+          manifest:pkg.manifest,
+          configuration:{...current.view.configuration},
+          connectorActivation:()=>this.connectorActivation(instanceId),
+          connectorHost:this.connectorHost,
+          outboundHost:this.outboundHost,
+          cliRuntimeHost:this.cliRuntimeHost,
+          onConnectorMounted:connectorId=>{this.activeConnectors.set(instanceId,{connectorId,instanceId});},
+          onConnectorDisposed:()=>{this.activeConnectors.delete(instanceId);},
+          hasOtherConnectorOwner:connectorId=>this.hasOtherConnectorOwner(connectorId),
+        });
+        this.serviceFibers.set(instanceId,mounted);
       }
       if(surfaces.processing&&pkg.manifest.capabilities.some(isProcessingCapability)){
-        const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
         await this.installProcessing(instanceId,module,true,new AbortController().signal,epoch);
-      }
-      if(surfaces.agent&&pkg.manifest.capabilities.some(isAgentRuntimeCapability)){
-        if(!this.cliRuntimeHost)throw new StoreError('CLI runtime host is unavailable',503);
-        const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
-        const driver=cliDriverFromModule(module);
-        const current=this.instance(instanceId);
-        await this.cliRuntimeHost.activate(instanceId,{packageId:pkg.view.id,name:current.view.name||pkg.manifest.name,driver,configuration:{...current.view.configuration}});
-      }
-      if(surfaces.agent&&pkg.manifest.capabilities.some(isAgentToolsCapability)){
-        if(!this.agentContext?.get('moteAgent'))throw new StoreError('Agent Cordis context is unavailable',503);
-        const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
-        const cordisPlugin=agentCordisPluginFromModule(module);
-        const prior=this.agentPluginFibers.get(instanceId);
-        if(prior){this.agentPluginFibers.delete(instanceId);await prior.dispose();}
-        const current=this.instance(instanceId);
-        const fiber=this.agentContext.plugin(cordisPlugin,{...current.view.configuration});
-        await fiber;
-        this.agentPluginFibers.set(instanceId,fiber);
       }
       if(this.admit())throw new PluginHostError('stale_scope');
       const instance=this.instance(instanceId);
@@ -684,11 +688,10 @@ export class PluginCenter {
         }
       }
     }catch(error){
+      const activeFiber=this.serviceFibers.get(instanceId)??mounted;
+      this.serviceFibers.delete(instanceId);
       this.activeConnectors.delete(instanceId);
-      if(connectorId&&this.connectorHost&&!this.hasOtherConnectorOwner(connectorId))try{await this.connectorHost.stop(connectorId);}catch{/* The blocked state below remains the visible fact. */}
-      if(this.outboundHost)try{await this.outboundHost.deactivate(instanceId);}catch{/* The blocked state below remains the visible fact. */}
-      if(this.cliRuntimeHost)try{await this.cliRuntimeHost.deactivate(instanceId);}catch{/* The blocked state below remains the visible fact. */}
-      const agentFiber=this.agentPluginFibers.get(instanceId);this.agentPluginFibers.delete(instanceId);if(agentFiber)try{await agentFiber.dispose();}catch{}
+      if(activeFiber)try{await activeFiber.dispose();}catch{/* The blocked state below remains the visible fact. */}
       const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);processing?.controller.abort();if(processing?.handle)await processing.handle.close('disabled');
       const instance=this.instance(instanceId);
       // Quiesce/shutdown revokes work, not the persisted owner selection.
@@ -706,8 +709,13 @@ export class PluginCenter {
       if(!this.isCliRuntimeManifest(pkg.manifest))return;
       assertServicePackageSupported(pkg.manifest);
       this.releases.verifyInstalled(pkg.directory!,pkg.view.source.digest,pkg.manifest);
-      const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
-      const driver=cliDriverFromModule(module);
+      let driver=this.serviceFibers.get(instanceId)?.cliDrivers[0];
+      if(!driver){
+        const module=await loadServicePackageModule(pkg.directory!,pkg.manifest) as Record<string,unknown>;
+        const probed=await probeScopedCordisService(module,{manifest:pkg.manifest,configuration:{...current.view.configuration}});
+        driver=probed.cliDrivers[0];
+      }
+      if(!driver)throw new StoreError('Service package has no valid CLI runtime driver export',422);
       await this.cliRuntimeHost.activate(instanceId,{packageId:pkg.view.id,name:current.view.name||pkg.manifest.name,driver,configuration:{...current.view.configuration}});
     });
   }
@@ -716,12 +724,16 @@ export class PluginCenter {
     return this.queueServiceLifecycle(instanceId,()=>this.stopServiceInstance(instanceId));
   }
   private async stopServiceInstance(instanceId:string){
-    const owned=this.activeConnectors.get(instanceId);this.activeConnectors.delete(instanceId);
     const tasks:Promise<unknown>[]=[];
-    if(owned&&this.connectorHost&&!this.hasOtherConnectorOwner(owned.connectorId))tasks.push(this.connectorHost.stop(owned.connectorId));
-    if(this.outboundHost)tasks.push(this.outboundHost.deactivate(instanceId));
-    if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.deactivate(instanceId));
-    const agentFiber=this.agentPluginFibers.get(instanceId);this.agentPluginFibers.delete(instanceId);if(agentFiber)tasks.push(agentFiber.dispose());
+    const serviceFiber=this.serviceFibers.get(instanceId);
+    this.serviceFibers.delete(instanceId);
+    if(serviceFiber)tasks.push(serviceFiber.dispose());
+    else{
+      const owned=this.activeConnectors.get(instanceId);this.activeConnectors.delete(instanceId);
+      if(owned&&this.connectorHost&&typeof this.connectorHost.stop==='function'&&!this.hasOtherConnectorOwner(owned.connectorId))tasks.push(this.connectorHost.stop(owned.connectorId));
+      if(this.outboundHost)tasks.push(this.outboundHost.deactivate(instanceId));
+      if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.deactivate(instanceId));
+    }
     const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);if(processing?.handle)tasks.push(processing.handle.close('disabled'));
     const results=await Promise.allSettled(tasks),errors=results.flatMap(value=>value.status==='rejected'?[value.reason]:[]);
     if(errors.length){const instance=this.instance(instanceId);instance.view.observed='blocked';instance.view.issues=['service_stop_failed'];this.saveInstance(instance);throw new AggregateError(errors,'Service instance disposal failed');}
@@ -753,6 +765,59 @@ export class PluginCenter {
     const merged=this.persistedBundledConfiguration(plugin,record);
     return plugin.readConfiguration?plugin.readConfiguration(merged):merged;
   }
+  private isBundledActive(plugin:BundledPluginRegistration):boolean{
+    if(plugin.cordisPlugin){
+      const mounted=this.bundledFibers.has(plugin.id);
+      return plugin.isActive?mounted&&plugin.isActive():mounted;
+    }
+    return Boolean(plugin.isActive?.());
+  }
+  private async enableBundledPlugin(plugin:BundledPluginRegistration,config:Record<string,string|number|boolean>){
+    if(plugin.cordisPlugin){
+      await this.disableBundledPlugin(plugin);
+      const rawPlugin=plugin.cordisPlugin as unknown as {name?:string;inject?:unknown;apply?:(ctx:Context,cfg:BundledCordisConfig)=>unknown};
+      const applyFn=typeof plugin.cordisPlugin==='function'?(plugin.cordisPlugin as unknown as (ctx:Context,cfg:BundledCordisConfig)=>unknown):rawPlugin.apply!;
+      let reconfigure:((next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)|undefined;
+      // Unique apply wrapper prevents Cordis registry deduplication across restarts.
+      const wrapped={
+        ...(rawPlugin.name?{name:rawPlugin.name}:{name:plugin.packageId}),
+        ...(rawPlugin.inject?{inject:rawPlugin.inject}:{}),
+        apply:(ctx:Context,cfg:BundledCordisConfig)=>applyFn(ctx,cfg),
+      } as Plugin<BundledCordisConfig>;
+      const fiber=this.cordisRoot().plugin(wrapped,{
+        configuration:config,
+        onReconfigure:(handler:(next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)=>{reconfigure=handler;},
+      });
+      try{
+        await fiber;
+      }catch(error){
+        try{await fiber.dispose();}catch{}
+        throw error;
+      }
+      this.bundledFibers.set(plugin.id,{fiber,reconfigure});
+      return;
+    }
+    await plugin.onConfigure?.(config);
+    await plugin.enable?.();
+  }
+  private async configureBundledPlugin(plugin:BundledPluginRegistration,config:Record<string,string|number|boolean>){
+    const mounted=this.bundledFibers.get(plugin.id);
+    if(mounted?.reconfigure){
+      await mounted.reconfigure(config);
+      return;
+    }
+    await plugin.onConfigure?.(config);
+  }
+  private async disableBundledPlugin(plugin:BundledPluginRegistration){
+    const mounted=this.bundledFibers.get(plugin.id);
+    if(mounted){
+      this.bundledFibers.delete(plugin.id);
+      await mounted.fiber.dispose();
+    }
+    if(!plugin.cordisPlugin){
+      await plugin.disable?.();
+    }
+  }
   /** Register an optional bundled feature plugin that can be toggled on/off and configured at runtime without touching core routes. */
   registerBundledPlugin(plugin:BundledPluginRegistration){
     this.bundledPlugins.set(plugin.id,plugin);
@@ -781,7 +846,7 @@ export class PluginCenter {
     }
     const bundledPlugin=this.bundledPlugins.get(id);
     if(bundledPlugin){
-      const live=bundledPlugin.isActive();
+      const live=this.isBundledActive(bundledPlugin);
       const configRevision=value.configurationRevision??0;
       const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:configRevision};
       const observed=value.observed==='active'&&!live?'blocked':value.observed;
@@ -811,24 +876,48 @@ export class PluginCenter {
   }
   buildViews(){return this.control.builds().map(value=>this.unifiedBuildView(value,value.id));}
   uiPages(){
-    const pages:Array<{pageId:string;packageId:string;buildId:string;label:string;navLabel?:string;icon?:PluginNavIcon;route:string;group:'insight'|'connector'|'system'|'custom';pinnable:boolean;enabled:boolean}>=[];
+    type UiPage={pageId:string;packageId:string;buildId:string;label:string;navLabel?:string;icon?:PluginNavIcon;route:string;group:'insight'|'connector'|'system'|'custom';pinnable:boolean;enabled:boolean};
+    const pages:UiPage[]=[];
+    const liveService=this.agentContext?.get('motePluginPages');
+    const liveMap=new Map((liveService?.listActive()??[]).map(page=>[page.pageId,page]));
+    const seen=new Set<string>();
     for(const plugin of this.bundledPlugins.values()){
       if(!plugin.pages?.length)continue;
-      const enabled=plugin.isActive();
+      const pluginActive=this.isBundledActive(plugin);
       for(const page of plugin.pages){
+        const live=liveMap.get(page.pageId);
+        const source=live??page;
+        const enabled=plugin.cordisPlugin&&liveService?Boolean(live):pluginActive;
+        seen.add(page.pageId);
         pages.push({
           pageId:page.pageId,
           packageId:plugin.packageId,
           buildId:plugin.id,
-          label:typeof page.label==='function'?page.label():page.label,
-          ...(page.navLabel?{navLabel:typeof page.navLabel==='function'?page.navLabel():page.navLabel}:{}),
-          ...(page.icon?{icon:pluginNavIcon(page.icon)}:{}),
-          route:page.route,
-          group:page.group,
-          pinnable:page.pinnable??true,
+          label:typeof source.label==='function'?source.label():source.label,
+          ...(source.navLabel?{navLabel:typeof source.navLabel==='function'?source.navLabel():source.navLabel}:{}),
+          ...(source.icon?{icon:pluginNavIcon(source.icon)}:{}),
+          route:source.route,
+          group:source.group,
+          pinnable:source.pinnable??true,
           enabled,
         });
       }
+    }
+    // Project any additional live Cordis plugin pages registered dynamically via motePluginPages.
+    for(const live of liveMap.values()){
+      if(seen.has(live.pageId))continue;
+      pages.push({
+        pageId:live.pageId,
+        packageId:live.packageId,
+        buildId:live.buildId,
+        label:typeof live.label==='function'?live.label():live.label,
+        ...(live.navLabel?{navLabel:typeof live.navLabel==='function'?live.navLabel():live.navLabel}:{}),
+        ...(live.icon?{icon:pluginNavIcon(live.icon)}:{}),
+        route:live.route,
+        group:live.group,
+        pinnable:live.pinnable??true,
+        enabled:true,
+      });
     }
     return pages;
   }
@@ -885,17 +974,16 @@ export class PluginCenter {
           try{
             const latest=this.control.build(id)!;
             if(input.selection){
-              await bundledPlugin.onConfigure?.(this.persistedBundledConfiguration(bundledPlugin,latest));
-              await bundledPlugin.enable();
-            }else await bundledPlugin.disable();
+              await this.enableBundledPlugin(bundledPlugin,this.persistedBundledConfiguration(bundledPlugin,latest));
+            }else await this.disableBundledPlugin(bundledPlugin);
             const record=this.control.build(id)!;
             if(record.operationId!==input.operationId||!this.accepting)return;
-            const live=bundledPlugin.isActive();
+            const live=this.isBundledActive(bundledPlugin);
             record.observed=input.selection?(live?'active':'blocked'):(live?'blocked':'stopped');
             record.blockers=Boolean(input.selection)===live?[]:['plugin_unavailable'];
             this.control.saveBuild(record);
           }catch{
-            try{await bundledPlugin.disable();}catch{}
+            try{await this.disableBundledPlugin(bundledPlugin);}catch{}
             const record=this.control.build(id)!;
             if(record.operationId===input.operationId&&this.accepting){record.observed='blocked';record.blockers=['plugin_activation_failed'];this.control.saveBuild(record);}
           }
@@ -997,7 +1085,7 @@ export class PluginCenter {
       const before=this.applying.get(id)??Promise.resolve();
       const task=before.catch(()=>{}).then(async()=>{
         if(!this.accepting)return;
-        await bundledPlugin.onConfigure?.(nextEffective!);
+        await this.configureBundledPlugin(bundledPlugin,nextEffective!);
       });
       this.applying.set(id,task);
       try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
@@ -1014,15 +1102,19 @@ export class PluginCenter {
       const bundledPlugin=this.bundledPlugins.get(record.id);
       if(bundledPlugin){
         try{
-          await bundledPlugin.onConfigure?.(this.persistedBundledConfiguration(bundledPlugin,record));
-          if(record.desired)await bundledPlugin.enable();
-          else await bundledPlugin.disable();
-          const live=bundledPlugin.isActive();
+          const persisted=this.persistedBundledConfiguration(bundledPlugin,record);
+          if(record.desired){
+            await this.enableBundledPlugin(bundledPlugin,persisted);
+          }else{
+            await this.configureBundledPlugin(bundledPlugin,persisted);
+            await this.disableBundledPlugin(bundledPlugin);
+          }
+          const live=this.isBundledActive(bundledPlugin);
           record.observed=record.desired?(live?'active':'blocked'):'stopped';
           record.blockers=Boolean(record.desired)===live?[]:['plugin_unavailable'];
           this.control.saveBuild(record);
         }catch{
-          try{await bundledPlugin.disable();}catch{}
+          try{await this.disableBundledPlugin(bundledPlugin);}catch{}
           record.observed='blocked';record.blockers=['plugin_activation_failed'];this.control.saveBuild(record);
         }
         continue;
@@ -1131,18 +1223,31 @@ export class PluginCenter {
   close(){if(this.closing)return this.closing;this.closed=true;this.quiesce();
     // Removing handlers aborts local calls before resources are released. Never
     // interpret this as rollback of an already submitted provider mutation.
-    const tasks=[...this.disposeHandlers.map(dispose=>dispose())];
-    if(this.outboundHost)tasks.push(this.outboundHost.close());
-    if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.close());
-    for(const fiber of this.agentPluginFibers.values())tasks.push(fiber.dispose());
-    this.agentPluginFibers.clear();
-    for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)tasks.push(owned.handle.close('shutdown'));}
-    for(const plugin of this.bundledPlugins.values())tasks.push(Promise.resolve(plugin.close?plugin.close():plugin.disable()));
-    for(const owned of this.buildHandles.values())tasks.push(owned.handle.close('shutdown'));
-    return this.closing=Promise.allSettled([...tasks,...this.applying.values()]).then(results=>{
-      this.buildHandles.clear();this.processingInstances.clear();const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);
+    return this.closing=(async()=>{
+      const errors:unknown[]=[];
+      const collect=(results:PromiseSettledResult<unknown>[])=>{for(const result of results)if(result.status==='rejected')errors.push(result.reason);};
+      // Wait for in-flight lifecycle transitions and dispose Cordis fibers before closing underlying hosts.
+      const fiberTasks:Promise<unknown>[]=[...this.applying.values()];
+      for(const mounted of this.serviceFibers.values())fiberTasks.push(mounted.dispose());
+      this.serviceFibers.clear();
+      for(const mounted of this.bundledFibers.values())fiberTasks.push(mounted.fiber.dispose());
+      this.bundledFibers.clear();
+      collect(await Promise.allSettled(fiberTasks));
+
+      const hostTasks:Promise<unknown>[]=[...this.disposeHandlers.map(dispose=>dispose())];
+      if(this.outboundHost)hostTasks.push(this.outboundHost.close());
+      if(this.cliRuntimeHost)hostTasks.push(this.cliRuntimeHost.close());
+      for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)hostTasks.push(owned.handle.close('shutdown'));}
+      for(const plugin of this.bundledPlugins.values()){
+        if(!plugin.cordisPlugin)hostTasks.push(Promise.resolve(plugin.close?plugin.close():plugin.disable?.()));
+      }
+      for(const owned of this.buildHandles.values())hostTasks.push(owned.handle.close('shutdown'));
+      if(this.fallbackCordisContext){const ctx=this.fallbackCordisContext;this.fallbackCordisContext=undefined;hostTasks.push(ctx.fiber.dispose());}
+      collect(await Promise.allSettled(hostTasks));
+
+      this.buildHandles.clear();this.processingInstances.clear();
       if(errors.length)throw new AggregateError(errors,'Plugin control disposal failed');
-    });
+    })();
   }
 
 }
@@ -1161,6 +1266,10 @@ export interface BundledPluginPage {
   readonly group:'insight'|'connector'|'system'|'custom';
   readonly pinnable?:boolean;
 }
+export interface BundledCordisConfig {
+  readonly configuration:Readonly<Record<string,string|number|boolean>>;
+  readonly onReconfigure:(handler:(next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)=>void;
+}
 export interface BundledPluginRegistration {
   readonly id:string;
   readonly packageId:string;
@@ -1172,11 +1281,14 @@ export interface BundledPluginRegistration {
   readonly defaultConfiguration?:Readonly<Record<string,string|number|boolean>>;
   readonly capabilities?:readonly PluginCapability[];
   readonly sourceConnector?:boolean;
+  /** Standard Cordis plugin mounted onto `backendContext` by PluginCenter.
+   * Enabling mounts a Cordis fiber; disabling/closing disposes the fiber via `fiber.dispose()`. */
+  readonly cordisPlugin?:Plugin<BundledCordisConfig>;
   readConfiguration?(persisted:Readonly<Record<string,string|number|boolean>>):Record<string,string|number|boolean>;
   onConfigure?(configuration:Readonly<Record<string,string|number|boolean>>):Promise<void>|void;
-  isActive():boolean;
-  enable():Promise<void>|void;
-  disable():Promise<void>|void;
+  isActive?():boolean;
+  enable?():Promise<void>|void;
+  disable?():Promise<void>|void;
   close?():Promise<void>|void;
 }
 export interface TrustedHostDependency {readonly id:string;readonly version:string;readonly binding:ServiceBinding}

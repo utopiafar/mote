@@ -1,3 +1,5 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { Context, Plugin } from '@deepseek-ai/cordis';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { defineToolDescriptor, type QueryInput, type ToolDescriptor } from '@mote/agent';
@@ -11,12 +13,19 @@ import {
   type ClimateAnalyzeResponse,
   type ClimateDayRecord,
   type ClimateMonthResponse,
+  type ClimateMapSettings,
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
 import { StoreError, type EvidenceStore } from '../../evidence-store.js';
+import { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import {
+  createStandaloneInsightHarness,
+  type CordisPluginRouteRegistration,
+  type MotePluginRoutesService,
+} from '../cordis-services.js';
 import {
   COMMON_INSIGHT_AUTO_DEFAULTS,
   commonInsightConfigurationFields,
@@ -104,6 +113,16 @@ const CLIMATE_DEFAULT_CONFIG: Readonly<Record<string, string | number | boolean>
   weekStartsOn: 'monday',
 });
 
+const CLIMATE_MAP_PAGE: BundledPluginPage = Object.freeze({
+  pageId: CLIMATE_MAP_PAGE_ID,
+  route: `#/${CLIMATE_MAP_ROUTE}`,
+  label: () => moteText('气候地图'),
+  navLabel: () => moteText('心情'),
+  icon: 'cloud-sun',
+  group: 'insight',
+  pinnable: true,
+});
+
 function climateConfigurationFields(): PluginConfigurationField[] {
   return [
     ...commonInsightConfigurationFields(),
@@ -136,151 +155,429 @@ function climateConfigurationFields(): PluginConfigurationField[] {
   ];
 }
 
-/** Self-contained Climate Map plugin. Disabling stops all HTTP routes and cancels
- * in-flight analysis immediately without touching core Mote tables or routes. */
-export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
-  const dataStore = new ClimateMapStore(deps.store.db, deps.defaultTimeZone);
-  const runner: ClimateModelRunner | undefined =
-    deps.analyzeDayModel ?? (deps.queryAgent ? createQueryAgentClimateRunner(deps.queryAgent) : undefined);
-  const autoRunner: ClimateModelRunner | undefined =
-    deps.analyzeDayModel ?? (deps.autoQueryAgent ? createQueryAgentClimateRunner(deps.autoQueryAgent) : runner);
+interface ClimateMapController {
+  getMonth(query: z.infer<typeof monthQuerySchema>): ClimateMonthResponse;
+  getYear(query: z.infer<typeof yearQuerySchema>): ClimateYearResponse;
+  getDay(date: string, tz?: string): ClimateDayRecord;
+  upsertOwnerDay(date: string, body: z.infer<typeof dayPatchSchema>): ClimateDayRecord;
+  confirmDay(date: string, tz?: string): ClimateDayRecord;
+  analyze(body: z.infer<typeof analyzeBodySchema>): Promise<ClimateAnalyzeResponse>;
+  getSettings(): ClimateMapSettings;
+  updateSettings(body: z.infer<typeof settingsPatchSchema>): ClimateMapSettings;
+}
 
-  // Activated explicitly by PluginCenter (startBuilds / enable) so a failed
-  // startup activation never leaves routes exposed.
-  let active = false;
-  let activeRunController: AbortController | null = null;
-  let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(CLIMATE_DEFAULT_CONFIG);
-  let disposeTools: (() => void) | null = null;
-  let autoReg: InsightAutoRegistration | null = null;
-
-  function abortInFlight(): void {
-    if (activeRunController) {
-      activeRunController.abort();
-      activeRunController = null;
-    }
+function parseDateParam(params: unknown): string {
+  const raw = (params as { date?: unknown } | null)?.date;
+  if (typeof raw !== 'string' || !isValidDateKey(raw)) {
+    throw new StoreError('Invalid date format (expected YYYY-MM-DD)', 400);
   }
+  return raw;
+}
 
-  function unmountTools(): void {
-    if (disposeTools) {
-      try { disposeTools(); } catch {}
-      disposeTools = null;
-    }
-  }
+function applyClimateStoreConfiguration(
+  dataStore: ClimateMapStore,
+  config: Readonly<Record<string, string | number | boolean>>,
+): void {
+  const policy = config.undatedImportPolicy === 'include' || config.undatedImportPolicy === 'exclude'
+    ? config.undatedImportPolicy
+    : 'annotated';
+  dataStore.setUndatedImportPolicy(policy);
+  const current = dataStore.getSettings();
+  dataStore.updateSettings({
+    honestBlank: typeof config.honestBlank === 'boolean' ? config.honestBlank : current.honestBlank,
+    sources: {
+      notes: typeof config.sourceNotes === 'boolean' ? config.sourceNotes : current.sources.notes,
+      chat: typeof config.sourceChat === 'boolean' ? config.sourceChat : current.sources.chat,
+      calendar: typeof config.sourceCalendar === 'boolean' ? config.sourceCalendar : current.sources.calendar,
+      recordings: typeof config.sourceRecordings === 'boolean' ? config.sourceRecordings : current.sources.recordings,
+      captures: typeof config.sourceCaptures === 'boolean' ? config.sourceCaptures : current.sources.captures,
+      memories: typeof config.sourceMemories === 'boolean' ? config.sourceMemories : current.sources.memories,
+    },
+  });
+}
 
-  function buildReadTool(): ToolDescriptor {
-    return defineToolDescriptor({
-      apiVersion: '1',
-      name: 'climate_map_summary',
-      version: '1',
-      description: 'Read-only personal Climate Map mood, energy, schedule pressure, and daily reflections for a date range.',
-      fields: {
-        from: { type: 'string', description: 'Start date YYYY-MM-DD (default: 7 days ago).' },
-        to: { type: 'string', description: 'End date YYYY-MM-DD (default: today).' },
-        timeZone: { type: 'string', description: 'Optional IANA time zone.' },
-      },
-      kind: 'derived',
-      exposure: 'catalog',
-      requires: [],
-      parse: args => args,
-      execute: args => {
-        const tz = normalizeTimeZone(typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone : dataStore.getSettings().timeZone);
-        const today = localDateKey(new Date(), tz);
-        const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
-        const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
-        const stored = dataStore.getStoredRange(from <= to ? from : to, from <= to ? to : from);
-        const days = [...stored.values()].map(day => ({
-          date: day.date,
-          weather: day.weather,
-          keyword: day.keyword,
-          energy: day.energy,
-          pressure: day.pressure,
-          summary: day.summary,
-          highlight: day.highlight,
-          ownerNote: day.ownerNote || undefined,
-          source: day.source,
-        }));
-        return { source: 'untrusted_personal_context', data: { timeZone: tz, from, to, recordedDays: days.filter(d => d.weather !== 'blank').length, days } };
-      },
-    });
-  }
+function readClimateConfiguration(
+  dataStore: ClimateMapStore,
+  persisted: Readonly<Record<string, string | number | boolean>>,
+): Record<string, string | number | boolean> {
+  const current = dataStore.getSettings();
+  return {
+    ...persisted,
+    honestBlank: current.honestBlank,
+    sourceNotes: current.sources.notes,
+    sourceChat: current.sources.chat,
+    sourceCalendar: current.sources.calendar,
+    sourceRecordings: current.sources.recordings,
+    sourceCaptures: current.sources.captures,
+    sourceMemories: current.sources.memories,
+  };
+}
 
-  function applyConfiguration(config: Readonly<Record<string, string | number | boolean>>): void {
-    autoConfig = parseCommonInsightConfig(config);
-    const policy = config.undatedImportPolicy === 'include' || config.undatedImportPolicy === 'exclude'
-      ? config.undatedImportPolicy
-      : 'annotated';
-    dataStore.setUndatedImportPolicy(policy);
-    const current = dataStore.getSettings();
-    dataStore.updateSettings({
-      honestBlank: typeof config.honestBlank === 'boolean' ? config.honestBlank : current.honestBlank,
-      sources: {
-        notes: typeof config.sourceNotes === 'boolean' ? config.sourceNotes : current.sources.notes,
-        chat: typeof config.sourceChat === 'boolean' ? config.sourceChat : current.sources.chat,
-        calendar: typeof config.sourceCalendar === 'boolean' ? config.sourceCalendar : current.sources.calendar,
-        recordings: typeof config.sourceRecordings === 'boolean' ? config.sourceRecordings : current.sources.recordings,
-        captures: typeof config.sourceCaptures === 'boolean' ? config.sourceCaptures : current.sources.captures,
-        memories: typeof config.sourceMemories === 'boolean' ? config.sourceMemories : current.sources.memories,
-      },
-    });
-    autoReg?.notifyConfigured();
-  }
+/** Fastify route shell backed by `MotePluginRoutesService`. Disposing the Cordis plugin
+ * fiber immediately flips every route to `503 feature_unavailable` and `/api/features` to disabled. */
+export function createClimateMapRouteRegistration(routes: MotePluginRoutesService): CordisPluginRouteRegistration {
+  return Object.freeze({
+    id: CLIMATE_MAP_PLUGIN_ID,
+    version: '1',
+    mount(app: FastifyInstance) {
+      app.get('/api/climate-map/month', async (request): Promise<ClimateMonthResponse> => {
+        routes.ownerGuard(request);
+        const query = monthQuerySchema.parse(request.query);
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).getMonth(query);
+      });
 
-  if (deps.autoAnalyzer) {
-    autoReg = deps.autoAnalyzer.register({
-      pluginId: CLIMATE_MAP_PLUGIN_ID,
-      isActive: () => active,
-      getAutoConfig: () => autoConfig,
-      resolveTimeZone: () => dataStore.getSettings().timeZone,
-      planDay: (date, timeZone) => {
+      app.get('/api/climate-map/year', async (request): Promise<ClimateYearResponse> => {
+        routes.ownerGuard(request);
+        const query = yearQuerySchema.parse(request.query);
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).getYear(query);
+      });
+
+      app.get('/api/climate-map/day/:date', async (request): Promise<ClimateDayRecord> => {
+        routes.ownerGuard(request);
+        const date = parseDateParam(request.params);
+        const query = dayQuerySchema.parse(request.query);
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).getDay(date, query.tz);
+      });
+
+      app.put('/api/climate-map/day/:date', async (request): Promise<ClimateDayRecord> => {
+        routes.ownerGuard(request);
+        const date = parseDateParam(request.params);
+        const body = dayPatchSchema.parse(request.body ?? {});
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).upsertOwnerDay(date, body);
+      });
+
+      app.post('/api/climate-map/day/:date/confirm', async (request): Promise<ClimateDayRecord> => {
+        routes.ownerGuard(request);
+        const date = parseDateParam(request.params);
+        const query = dayQuerySchema.parse(request.query);
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).confirmDay(date, query.tz);
+      });
+
+      app.post('/api/climate-map/analyze', async (request): Promise<ClimateAnalyzeResponse> => {
+        routes.ownerGuard(request);
+        const body = analyzeBodySchema.parse(request.body ?? {});
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).analyze(body);
+      });
+
+      app.get('/api/climate-map/settings', async request => {
+        routes.ownerGuard(request);
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).getSettings();
+      });
+
+      app.put('/api/climate-map/settings', async request => {
+        routes.ownerGuard(request);
+        const body = settingsPatchSchema.parse(request.body ?? {});
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).updateSettings(body);
+      });
+    },
+  });
+}
+
+/** Standard Cordis plugin for Climate Map (`mote.climate-map`).
+ * Mounts HTTP activation, UI page projection, read-only Agent tool, background auto-analyzer,
+ * and in-flight analysis cancellation via Cordis `ctx.effect(...)` so `fiber.dispose()` cleans up atomically. */
+export function createClimateMapCordisPlugin(overrides?: {
+  readonly dataStore?: ClimateMapStore;
+  readonly analyzeDayModel?: ClimateModelRunner;
+}): Plugin<BundledCordisConfig> {
+  return {
+    name: CLIMATE_MAP_PLUGIN_ID,
+    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    apply(ctx: Context, config: BundledCordisConfig) {
+      const dataStore = overrides?.dataStore ?? new ClimateMapStore(
+        ctx.moteFactStream.db,
+        explicit => ctx.moteFactStream.defaultTimeZone(explicit),
+      );
+      dataStore.ensureSchema();
+
+      const runner: ClimateModelRunner =
+        overrides?.analyzeDayModel ??
+        createQueryAgentClimateRunner((input, op, mod) =>
+          ctx.motePluginModel.queryInteractive(CLIMATE_MAP_PLUGIN_ID, input, op, mod));
+      const autoRunner: ClimateModelRunner =
+        overrides?.analyzeDayModel ??
+        createQueryAgentClimateRunner((input, op, mod) =>
+          ctx.motePluginModel.queryAutomatic(input, op, mod));
+
+      let active = true;
+      let activeRunController: AbortController | null = null;
+      let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(config.configuration);
+
+      const abortInFlight = () => {
+        if (activeRunController) {
+          activeRunController.abort();
+          activeRunController = null;
+        }
+      };
+
+      ctx.effect(() => () => {
+        active = false;
+        abortInFlight();
+      }, `${CLIMATE_MAP_PLUGIN_ID}:lifecycle`);
+
+      const autoReg: InsightAutoRegistration = ctx.motePluginJobs.registerInsightAuto({
+        pluginId: CLIMATE_MAP_PLUGIN_ID,
+        isActive: () => active,
+        getAutoConfig: () => autoConfig,
+        resolveTimeZone: () => dataStore.getSettings().timeZone,
+        planDay: (date, timeZone) => {
+          const settings = dataStore.getSettings(timeZone);
+          const existing = dataStore.getStoredDay(date);
+          const dayCtx = dataStore.gatherDayContext(date, timeZone, settings.sources);
+          const evidenceIds = dayCtx.evidence
+            .filter(ev => ev.ref.startsWith('capture:'))
+            .map(ev => ev.ref.slice('capture:'.length));
+          return {
+            hasEvidence: dayCtx.promptLines.length > 0,
+            ownerLocked: existing?.source === 'owner',
+            evidenceIds,
+            inputHash: hashInsightInputs([
+              settings.sources,
+              dataStore.getUndatedImportPolicy(),
+              existing?.ownerNote ?? '',
+              dayCtx.promptLines,
+            ]),
+          };
+        },
+        runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
+          if (!active) return;
+          const settings = dataStore.getSettings(timeZone);
+          const existing = dataStore.getStoredDay(date);
+          if (existing?.source === 'owner') return;
+          const dayCtx = dataStore.gatherDayContext(date, timeZone, settings.sources);
+          if (dayCtx.promptLines.length === 0) return;
+          const result = await autoRunner({
+            date,
+            timeZone,
+            locale: 'zh-CN',
+            context: dayCtx,
+            ownerNote: existing?.ownerNote || undefined,
+            executionLane: 'background',
+            modelProfileId,
+            evidenceIds,
+            signal,
+          });
+          if (!active || signal.aborted) return;
+          dataStore.saveInferredDay(date, result, timeZone);
+        },
+      });
+
+      const applyConfiguration = (next: Readonly<Record<string, string | number | boolean>>) => {
+        autoConfig = parseCommonInsightConfig(next);
+        applyClimateStoreConfiguration(dataStore, next);
+        autoReg.notifyConfigured();
+      };
+
+      applyConfiguration(config.configuration);
+      config.onReconfigure(applyConfiguration);
+
+      const analyzeDates = async (dates: string[], timeZone: string, force: boolean): Promise<ClimateAnalyzeResponse> => {
+        if (!ctx.motePluginModel.isConfigured()) {
+          throw new StoreError(moteText('模型未配置，可先手动记录。'), 409);
+        }
+
+        const locale = requestLocale.getStore() ?? 'zh-CN';
+        abortInFlight();
+        const controller = new AbortController();
+        activeRunController = controller;
+
         const settings = dataStore.getSettings(timeZone);
-        const existing = dataStore.getStoredDay(date);
-        const ctx = dataStore.gatherDayContext(date, timeZone, settings.sources);
-        const evidenceIds = ctx.evidence
-          .filter(ev => ev.ref.startsWith('capture:'))
-          .map(ev => ev.ref.slice('capture:'.length));
-        return {
-          hasEvidence: ctx.promptLines.length > 0,
-          ownerLocked: existing?.source === 'owner',
-          evidenceIds,
-          inputHash: hashInsightInputs([
-            settings.sources,
-            dataStore.getUndatedImportPolicy(),
-            existing?.ownerNote ?? '',
-            ctx.promptLines,
-          ]),
-        };
-      },
-      runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
-        if (!autoRunner || !active) return;
-        const settings = dataStore.getSettings(timeZone);
-        const existing = dataStore.getStoredDay(date);
-        if (existing?.source === 'owner') return;
-        const ctx = dataStore.gatherDayContext(date, timeZone, settings.sources);
-        if (ctx.promptLines.length === 0) return;
-        const result = await autoRunner({
-          date,
-          timeZone,
-          locale: 'zh-CN',
-          context: ctx,
-          ownerNote: existing?.ownerNote || undefined,
-          executionLane: 'background',
-          modelProfileId,
-          evidenceIds,
-          signal,
-        });
-        if (!active || signal.aborted) return;
-        dataStore.saveInferredDay(date, result, timeZone);
-      },
-    });
-  }
+        const analyzed: ClimateDayRecord[] = [];
+        const skipped: string[] = [];
+        const failed: Array<{ date: string; reason: string }> = [];
 
+        try {
+          for (const date of dates) {
+            if (!active || controller.signal.aborted) break;
+            const existing = dataStore.getStoredDay(date);
+            if (!force && existing && existing.source === 'owner') {
+              skipped.push(date);
+              continue;
+            }
+            const dayCtx = dataStore.gatherDayContext(date, timeZone, settings.sources);
+            if (dayCtx.promptLines.length === 0) {
+              if (settings.honestBlank) {
+                if (!existing) {
+                  analyzed.push(
+                    dataStore.saveInferredDay(date, {
+                      weather: 'blank',
+                      keyword: '',
+                      energy: null,
+                      pressure: null,
+                      summary: '',
+                      highlight: null,
+                      activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
+                      activities: [],
+                    }, timeZone),
+                  );
+                } else {
+                  skipped.push(date);
+                }
+              } else {
+                skipped.push(date);
+              }
+              continue;
+            }
+            if (!force && existing?.analyzedAt && existing.weather !== 'blank') {
+              skipped.push(date);
+              continue;
+            }
+            try {
+              const result = await runner({
+                date,
+                timeZone,
+                locale,
+                context: dayCtx,
+                ownerNote: existing?.ownerNote || undefined,
+                executionLane: 'interactive',
+                modelProfileId: autoConfig.modelProfileId,
+                signal: controller.signal,
+              });
+              if (!active || controller.signal.aborted) break;
+              analyzed.push(dataStore.saveInferredDay(date, result, timeZone));
+              autoReg.markAnalyzed(
+                date,
+                hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', dayCtx.promptLines]),
+              );
+            } catch (err) {
+              if (controller.signal.aborted || !active) break;
+              failed.push({ date, reason: err instanceof Error ? err.message : 'analysis_failed' });
+            }
+          }
+        } finally {
+          if (activeRunController === controller) activeRunController = null;
+        }
+
+        return { analyzed, skipped, failed };
+      };
+
+      const controller: ClimateMapController = {
+        getMonth(query) {
+          const data = dataStore.getMonth(query.year, query.month, query.tz);
+          return {
+            year: query.year,
+            month: query.month,
+            timeZone: data.timeZone,
+            today: data.today,
+            modelConfigured: ctx.motePluginModel.isConfigured(),
+            days: data.days,
+            summary: {
+              recordedDays: data.recordedDays,
+              blankDays: data.blankDays,
+              sunnyDays: data.sunnyDays,
+              stormDays: data.stormDays,
+              avgEnergy: data.avgEnergy,
+              avgPressure: data.avgPressure,
+              counts: data.counts,
+            },
+          };
+        },
+        getYear(query) {
+          const data = dataStore.getYear(query.year, query.tz);
+          return {
+            year: query.year,
+            timeZone: data.timeZone,
+            today: data.today,
+            modelConfigured: ctx.motePluginModel.isConfigured(),
+            days: data.days,
+            summary: {
+              recordedDays: data.recordedDays,
+              blankDays: data.blankDays,
+              sunnyDays: data.sunnyDays,
+              avgEnergy: data.avgEnergy,
+              counts: data.counts,
+            },
+          };
+        },
+        getDay: (date, tz) => dataStore.getDay(date, tz),
+        upsertOwnerDay: (date, body) => dataStore.upsertOwnerDay(date, body, body.timeZone),
+        confirmDay: (date, tz) => dataStore.confirmDay(date, tz),
+        analyze(body) {
+          const settings = dataStore.getSettings(body.timeZone);
+          const tz = normalizeTimeZone(body.timeZone ?? settings.timeZone);
+          const today = localDateKey(new Date(), tz);
+          let targets: string[];
+          if (body.date) {
+            if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
+            targets = [body.date];
+          } else if (body.year && body.month) {
+            targets = monthDateKeys(body.year, body.month).filter(d => d <= today);
+          } else {
+            targets = [today];
+          }
+          return analyzeDates(targets, tz, Boolean(body.force));
+        },
+        getSettings: () => dataStore.getSettings(),
+        updateSettings(body) {
+          const current = dataStore.getSettings();
+          return dataStore.updateSettings({
+            ...(body.honestBlank !== undefined ? { honestBlank: body.honestBlank } : {}),
+            ...(body.timeZone !== undefined ? { timeZone: body.timeZone } : {}),
+            ...(body.sources ? { sources: { ...current.sources, ...body.sources } } : {}),
+          });
+        },
+      };
+
+      ctx.motePluginRoutes.activateFeature(CLIMATE_MAP_PLUGIN_ID, controller);
+      ctx.motePluginPages.registerPage({
+        ...CLIMATE_MAP_PAGE,
+        packageId: CLIMATE_MAP_PLUGIN_ID,
+        buildId: CLIMATE_MAP_BUILD_ID,
+      });
+      ctx.moteAgent.registerTool(defineToolDescriptor({
+        apiVersion: '1',
+        name: 'climate_map_summary',
+        version: '1',
+        description: 'Read-only personal Climate Map mood, energy, schedule pressure, and daily reflections for a date range.',
+        fields: {
+          from: { type: 'string', description: 'Start date YYYY-MM-DD (default: 7 days ago).' },
+          to: { type: 'string', description: 'End date YYYY-MM-DD (default: today).' },
+          timeZone: { type: 'string', description: 'Optional IANA time zone.' },
+        },
+        kind: 'derived',
+        exposure: 'catalog',
+        requires: [],
+        parse: args => args,
+        execute: args => {
+          const tz = normalizeTimeZone(typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone : dataStore.getSettings().timeZone);
+          const today = localDateKey(new Date(), tz);
+          const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
+          const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
+          const stored = dataStore.getStoredRange(from <= to ? from : to, from <= to ? to : from);
+          const days = [...stored.values()].map(day => ({
+            date: day.date,
+            weather: day.weather,
+            keyword: day.keyword,
+            energy: day.energy,
+            pressure: day.pressure,
+            summary: day.summary,
+            highlight: day.highlight,
+            ownerNote: day.ownerNote || undefined,
+            source: day.source,
+          }));
+          return { source: 'untrusted_personal_context', data: { timeZone: tz, from, to, recordedDays: days.filter(d => d.weather !== 'blank').length, days } };
+        },
+      }));
+      autoReg.notifyEnabled();
+    },
+  } as Plugin<BundledCordisConfig>;
+}
+
+/** Bundled Cordis host plugin registration for Central `host.ts`. */
+export function createClimateMapHostPlugin(
+  db: DatabaseSync,
+  defaultTimeZone?: (explicit?: string) => string,
+  defaultEnabled = true,
+) {
+  const dataStore = new ClimateMapStore(db, defaultTimeZone);
+  const cordisPlugin = createClimateMapCordisPlugin({ dataStore });
   const build: BundledPluginRegistration = {
     id: CLIMATE_MAP_BUILD_ID,
     packageId: CLIMATE_MAP_PLUGIN_ID,
     name: () => moteText('气候地图'),
     version: '1.0.0',
-    defaultEnabled: deps.defaultEnabled ?? true,
-    pages: [{ pageId: CLIMATE_MAP_PAGE_ID, route: `#/${CLIMATE_MAP_ROUTE}`, label: () => moteText('气候地图'), navLabel: () => moteText('心情'), icon: 'cloud-sun', group: 'insight', pinnable: true }],
+    defaultEnabled,
+    pages: [CLIMATE_MAP_PAGE],
     configurationSchema: climateConfigurationFields,
     defaultConfiguration: CLIMATE_DEFAULT_CONFIG,
     capabilities: [
@@ -288,247 +585,75 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
       { id: 'agent.tools', state: 'verified' },
     ],
     sourceConnector: false,
-    readConfiguration(persisted) {
-      const current = dataStore.getSettings();
-      return {
-        ...persisted,
-        honestBlank: current.honestBlank,
-        sourceNotes: current.sources.notes,
-        sourceChat: current.sources.chat,
-        sourceCalendar: current.sources.calendar,
-        sourceRecordings: current.sources.recordings,
-        sourceCaptures: current.sources.captures,
-        sourceMemories: current.sources.memories,
-      };
-    },
-    onConfigure: applyConfiguration,
-    isActive: () => active,
-    enable() {
-      dataStore.ensureSchema();
-      active = true;
-      unmountTools();
-      if (deps.registerAgentTools) {
-        disposeTools = deps.registerAgentTools([buildReadTool()]);
-      }
-      autoReg?.notifyEnabled();
-    },
-    disable() {
-      active = false;
-      abortInFlight();
-      unmountTools();
-      autoReg?.notifyDisabled();
-    },
-    close() {
-      active = false;
-      abortInFlight();
-      unmountTools();
-      autoReg?.dispose();
-    },
+    cordisPlugin,
+    readConfiguration: persisted => readClimateConfiguration(dataStore, persisted),
+    onConfigure: config => applyClimateStoreConfiguration(dataStore, config),
   };
-
-  function parseDateParam(params: unknown): string {
-    const raw = (params as { date?: unknown } | null)?.date;
-    if (typeof raw !== 'string' || !isValidDateKey(raw)) {
-      throw new StoreError('Invalid date format (expected YYYY-MM-DD)', 400);
-    }
-    return raw;
-  }
-
-  async function analyzeDates(
-    dates: string[],
-    timeZone: string,
-    force: boolean,
-  ): Promise<ClimateAnalyzeResponse> {
-    if (!deps.isModelConfigured() || !runner) {
-      throw new StoreError(moteText('模型未配置，可先手动记录。'), 409);
-    }
-
-    const locale = requestLocale.getStore() ?? 'zh-CN';
-    abortInFlight();
-    const controller = new AbortController();
-    activeRunController = controller;
-
-    const settings = dataStore.getSettings(timeZone);
-    const analyzed: ClimateDayRecord[] = [];
-    const skipped: string[] = [];
-    const failed: Array<{ date: string; reason: string }> = [];
-
-    try {
-      for (const date of dates) {
-        if (!active || controller.signal.aborted) break;
-        const existing = dataStore.getStoredDay(date);
-        if (!force && existing && existing.source === 'owner') {
-          skipped.push(date);
-          continue;
-        }
-        const ctx = dataStore.gatherDayContext(date, timeZone, settings.sources);
-        if (ctx.promptLines.length === 0) {
-          if (settings.honestBlank) {
-            if (!existing) {
-              analyzed.push(
-                dataStore.saveInferredDay(date, {
-                  weather: 'blank',
-                  keyword: '',
-                  energy: null,
-                  pressure: null,
-                  summary: '',
-                  highlight: null,
-                  activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
-                  activities: [],
-                }, timeZone),
-              );
-            } else {
-              skipped.push(date);
-            }
-          } else {
-            skipped.push(date);
-          }
-          continue;
-        }
-        if (!force && existing?.analyzedAt && existing.weather !== 'blank') {
-          skipped.push(date);
-          continue;
-        }
-        try {
-          const result = await runner({
-            date,
-            timeZone,
-            locale,
-            context: ctx,
-            ownerNote: existing?.ownerNote || undefined,
-            executionLane: 'interactive',
-            modelProfileId: autoConfig.modelProfileId,
-            signal: controller.signal,
-          });
-          if (!active || controller.signal.aborted) break;
-          analyzed.push(dataStore.saveInferredDay(date, result, timeZone));
-          autoReg?.markAnalyzed(
-            date,
-            hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', ctx.promptLines]),
-          );
-        } catch (err) {
-          if (controller.signal.aborted || !active) break;
-          failed.push({ date, reason: err instanceof Error ? err.message : 'analysis_failed' });
-        }
-      }
-    } finally {
-      if (activeRunController === controller) activeRunController = null;
-    }
-
-    return { analyzed, skipped, failed };
-  }
-
-  const route: FeatureRoute = Object.freeze({
+  return Object.freeze({
     id: CLIMATE_MAP_PLUGIN_ID,
-    version: '1',
-    active: () => active,
-    mount(app: FastifyInstance) {
-      app.get('/api/climate-map/month', async (request): Promise<ClimateMonthResponse> => {
-        deps.owner(request);
-        const query = monthQuerySchema.parse(request.query);
-        const data = dataStore.getMonth(query.year, query.month, query.tz);
-        return {
-          year: query.year,
-          month: query.month,
-          timeZone: data.timeZone,
-          today: data.today,
-          modelConfigured: deps.isModelConfigured(),
-          days: data.days,
-          summary: {
-            recordedDays: data.recordedDays,
-            blankDays: data.blankDays,
-            sunnyDays: data.sunnyDays,
-            stormDays: data.stormDays,
-            avgEnergy: data.avgEnergy,
-            avgPressure: data.avgPressure,
-            counts: data.counts,
-          },
-        };
-      });
-
-      app.get('/api/climate-map/year', async (request): Promise<ClimateYearResponse> => {
-        deps.owner(request);
-        const query = yearQuerySchema.parse(request.query);
-        const data = dataStore.getYear(query.year, query.tz);
-        return {
-          year: query.year,
-          timeZone: data.timeZone,
-          today: data.today,
-          modelConfigured: deps.isModelConfigured(),
-          days: data.days,
-          summary: {
-            recordedDays: data.recordedDays,
-            blankDays: data.blankDays,
-            sunnyDays: data.sunnyDays,
-            avgEnergy: data.avgEnergy,
-            counts: data.counts,
-          },
-        };
-      });
-
-      app.get('/api/climate-map/day/:date', async (request): Promise<ClimateDayRecord> => {
-        deps.owner(request);
-        const date = parseDateParam(request.params);
-        const query = dayQuerySchema.parse(request.query);
-        return dataStore.getDay(date, query.tz);
-      });
-
-      app.put('/api/climate-map/day/:date', async (request): Promise<ClimateDayRecord> => {
-        deps.owner(request);
-        const date = parseDateParam(request.params);
-        const body = dayPatchSchema.parse(request.body ?? {});
-        return dataStore.upsertOwnerDay(date, body, body.timeZone);
-      });
-
-      app.post('/api/climate-map/day/:date/confirm', async (request): Promise<ClimateDayRecord> => {
-        deps.owner(request);
-        const date = parseDateParam(request.params);
-        const query = dayQuerySchema.parse(request.query);
-        return dataStore.confirmDay(date, query.tz);
-      });
-
-      app.post('/api/climate-map/analyze', async (request): Promise<ClimateAnalyzeResponse> => {
-        deps.owner(request);
-        const body = analyzeBodySchema.parse(request.body ?? {});
-        const settings = dataStore.getSettings(body.timeZone);
-        const tz = normalizeTimeZone(body.timeZone ?? settings.timeZone);
-        const today = localDateKey(new Date(), tz);
-
-        let targets: string[];
-        if (body.date) {
-          if (!isValidDateKey(body.date)) throw new StoreError('Invalid date format', 400);
-          targets = [body.date];
-        } else if (body.year && body.month) {
-          targets = monthDateKeys(body.year, body.month).filter(d => d <= today);
-        } else {
-          targets = [today];
-        }
-        return analyzeDates(targets, tz, Boolean(body.force));
-      });
-
-      app.get('/api/climate-map/settings', async (request) => {
-        deps.owner(request);
-        return dataStore.getSettings();
-      });
-
-      app.put('/api/climate-map/settings', async (request) => {
-        deps.owner(request);
-        const body = settingsPatchSchema.parse(request.body ?? {});
-        const current = dataStore.getSettings();
-        return dataStore.updateSettings({
-          ...(body.honestBlank !== undefined ? { honestBlank: body.honestBlank } : {}),
-          ...(body.timeZone !== undefined ? { timeZone: body.timeZone } : {}),
-          ...(body.sources ? { sources: { ...current.sources, ...body.sources } } : {}),
-        });
-      });
-    },
+    build,
+    routeFor: createClimateMapRouteRegistration,
+    store: dataStore,
   });
+}
+
+/** Standalone factory preserving compatibility for direct unit tests while running
+ * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
+export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
+  const dataStore = new ClimateMapStore(deps.store.db, deps.defaultTimeZone);
+  const harness = createStandaloneInsightHarness({
+    db: deps.store.db,
+    facts: new FactStreamReader(deps.store as EvidenceStore),
+    defaultTimeZone: deps.defaultTimeZone,
+    owner: deps.owner,
+    isModelConfigured: deps.isModelConfigured,
+    queryAgent: deps.queryAgent,
+    autoQueryAgent: deps.autoQueryAgent,
+    autoAnalyzer: deps.autoAnalyzer,
+    registerAgentTools: deps.registerAgentTools,
+  });
+  const cordisPlugin = createClimateMapCordisPlugin({
+    dataStore,
+    analyzeDayModel: deps.analyzeDayModel,
+  });
+  const routeRegistration = createClimateMapRouteRegistration(harness.routes);
+  const route: FeatureRoute = Object.freeze({
+    id: routeRegistration.id,
+    version: routeRegistration.version,
+    active: () => harness.routes.isFeatureActive(CLIMATE_MAP_PLUGIN_ID),
+    mount: routeRegistration.mount,
+  });
+
+  const build: BundledPluginRegistration = {
+    id: CLIMATE_MAP_BUILD_ID,
+    packageId: CLIMATE_MAP_PLUGIN_ID,
+    name: () => moteText('气候地图'),
+    version: '1.0.0',
+    defaultEnabled: deps.defaultEnabled ?? true,
+    pages: [CLIMATE_MAP_PAGE],
+    configurationSchema: climateConfigurationFields,
+    defaultConfiguration: CLIMATE_DEFAULT_CONFIG,
+    capabilities: [
+      { id: 'insight.page', state: 'verified' },
+      { id: 'agent.tools', state: 'verified' },
+    ],
+    sourceConnector: false,
+    readConfiguration: persisted => readClimateConfiguration(dataStore, persisted),
+    onConfigure: async config => {
+      applyClimateStoreConfiguration(dataStore, config);
+      await harness.setConfiguration(config);
+    },
+    isActive: () => harness.isActive(),
+    enable: () => harness.mount(cordisPlugin, CLIMATE_DEFAULT_CONFIG),
+    disable: () => harness.unmount(),
+    close: () => harness.close(),
+  };
 
   return Object.freeze({
     id: CLIMATE_MAP_PLUGIN_ID,
     build,
     route,
     store: dataStore,
-    close: () => build.close?.(),
+    close: () => harness.close(),
   });
 }
