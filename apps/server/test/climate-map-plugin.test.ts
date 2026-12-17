@@ -357,30 +357,30 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
   insertMemory('published', { supersededBy: randomUUID() });
 
   const allOn = { notes: true, chat: true, calendar: true, recordings: true, captures: true, memories: true };
-  const ctxAll = plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOn);
+  const ctxAll = await plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOn);
   // Expect exactly 3 items: recording transcript + deduplicated chat capture + 1 published valid memory
   assert.equal(ctxAll.evidence.length, 3);
   assert.equal(ctxAll.evidence.filter(e => e.kind === 'recording').length, 1);
   assert.equal(ctxAll.evidence.filter(e => e.kind === 'chat').length, 1);
   assert.equal(ctxAll.evidence.filter(e => e.kind === 'memory').length, 1);
-  assert.equal(plugin.store.countEvidenceByDate('2026-12-05', '2026-12-05', 'Asia/Shanghai', allOn).get('2026-12-05'), 3);
+  assert.equal((await plugin.store.countEvidenceByDate('2026-12-05', '2026-12-05', 'Asia/Shanghai', allOn)).get('2026-12-05'), 3);
   // Recording with context_at on Dec 5 must NOT show up on import day Dec 12
-  assert.equal(plugin.store.countEvidenceByDate('2026-12-12', '2026-12-12', 'Asia/Shanghai', allOn).get('2026-12-12') ?? 0, 0);
+  assert.equal((await plugin.store.countEvidenceByDate('2026-12-12', '2026-12-12', 'Asia/Shanghai', allOn)).get('2026-12-12') ?? 0, 0);
 
   // Recordings toggle recognizes transcript (recordings ON + captures OFF includes it; recordings OFF + captures ON excludes it)
   const recOnly = { notes: false, chat: false, calendar: false, recordings: true, captures: false, memories: false };
   const capOnly = { notes: false, chat: false, calendar: false, recordings: false, captures: true, memories: false };
-  assert.equal(plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', recOnly).evidence.length, 1);
-  assert.equal(plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', capOnly).evidence.length, 0);
+  assert.equal((await plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', recOnly)).evidence.length, 1);
+  assert.equal((await plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', capOnly)).evidence.length, 0);
 
   // Turning all source toggles off excludes memories too
   const allOff = { notes: false, chat: false, calendar: false, recordings: false, captures: false, memories: false };
-  assert.equal(plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOff).evidence.length, 0);
-  assert.equal(plugin.store.countEvidenceByDate('2026-12-05', '2026-12-05', 'Asia/Shanghai', allOff).get('2026-12-05') ?? 0, 0);
+  assert.equal((await plugin.store.gatherDayContext('2026-12-05', 'Asia/Shanghai', allOff)).evidence.length, 0);
+  assert.equal((await plugin.store.countEvidenceByDate('2026-12-05', '2026-12-05', 'Asia/Shanghai', allOff)).get('2026-12-05') ?? 0, 0);
 
   // Changing a day to blank preserves its existing ownerNote
-  plugin.store.upsertOwnerDay('2026-12-05', { weather: 'flow', ownerNote: 'Keep this personal note' }, 'Asia/Shanghai');
-  const cleared = plugin.store.upsertOwnerDay('2026-12-05', { weather: 'blank' }, 'Asia/Shanghai');
+  await plugin.store.upsertOwnerDay('2026-12-05', { weather: 'flow', ownerNote: 'Keep this personal note' }, 'Asia/Shanghai');
+  const cleared = await plugin.store.upsertOwnerDay('2026-12-05', { weather: 'blank' }, 'Asia/Shanghai');
   assert.equal(cleared.weather, 'blank');
   assert.equal(cleared.ownerNote, 'Keep this personal note');
 });
@@ -508,15 +508,15 @@ test('climate-map keeps blank weather on note-only update and preserves true evi
     );
   }
 
-  const day = plugin.store.getDay('2026-12-06', 'Asia/Shanghai');
-  const month = plugin.store.getMonth(2026, 12, 'Asia/Shanghai');
+  const day = await plugin.store.getDay('2026-12-06', 'Asia/Shanghai');
+  const month = await plugin.store.getMonth(2026, 12, 'Asia/Shanghai');
   const monthDay = month.days.find(d => d.date === '2026-12-06')!;
   assert.equal(day.evidence.length, 40, 'drawer caps preview items at 40');
   assert.equal(day.evidenceCount, 45, 'drawer reports full un-truncated count');
   assert.equal(monthDay.evidenceCount, 45, 'month cell matches drawer count');
 
   // Saving ownerNote alone on a blank day must keep weather as blank (not coerce to steady)
-  const noted = plugin.store.upsertOwnerDay('2026-12-06', { ownerNote: 'Just jotting a quick reflection' }, 'Asia/Shanghai');
+  const noted = await plugin.store.upsertOwnerDay('2026-12-06', { ownerNote: 'Just jotting a quick reflection' }, 'Asia/Shanghai');
   assert.equal(noted.weather, 'blank');
   assert.equal(noted.ownerNote, 'Just jotting a quick reflection');
   assert.equal(noted.evidenceCount, 45);

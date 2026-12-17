@@ -113,18 +113,18 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
   const allOn = { notes: true, chat: true, calendar: true, recordings: true, captures: true, memories: true };
 
   // Calendar event lands on Dec 10, not Dec 16
-  const dec10 = plugin.store.gatherDayContext('2026-12-10', 'Asia/Shanghai', allOn);
+  const dec10 = await plugin.store.gatherDayContext('2026-12-10', 'Asia/Shanghai', allOn);
   assert.equal(dec10.evidence.length, 1);
   assert.equal(dec10.evidence[0]!.kind, 'calendar');
   assert.equal(dec10.evidence[0]!.timeBasis, 'scheduled');
 
   // Historical expired memory lands on Nov 20 (event time), NOT Dec 16 (extraction time)
-  const nov20 = plugin.store.gatherDayContext('2026-11-20', 'Asia/Shanghai', allOn);
+  const nov20 = await plugin.store.gatherDayContext('2026-11-20', 'Asia/Shanghai', allOn);
   assert.equal(nov20.evidence.length, 1);
   assert.equal(nov20.evidence[0]!.kind, 'memory');
 
   // Dec 16: real notes are preserved, undated imports are bounded (<= 8) & tagged, calendar/memory did NOT pile onto Dec 16
-  const dec16 = plugin.store.gatherDayContext('2026-12-16', 'Asia/Shanghai', allOn);
+  const dec16 = await plugin.store.gatherDayContext('2026-12-16', 'Asia/Shanghai', allOn);
   assert.equal(dec16.evidence.filter(e => e.kind === 'note').length, 2, 'real notes are never crowded out by bulk undated imports');
   assert.equal(dec16.evidence.filter(e => e.kind === 'calendar').length, 0, 'Dec 10 calendar does not leak onto Dec 16 sync day');
   assert.equal(dec16.evidence.filter(e => e.kind === 'memory').length, 0, 'Nov 20 memory does not pile onto Dec 16 extraction day');
@@ -177,7 +177,7 @@ test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits mi
     },
   });
 
-  const spendingFacts = spending.store.gatherDayFacts('2026-12-10', tz);
+  const spendingFacts = await spending.store.gatherDayFacts('2026-12-10', tz);
   assert.ok(spendingFacts.some(f => f.id === eveningPayId), 'evening payment at 21:30 is preserved despite 420 morning screens');
   assert.ok(!spendingFacts.some(f => f.appId === 'com.prev'), 'previous evening captures never bleed into Dec 10');
 
@@ -201,12 +201,12 @@ test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits mi
     stateSeries: { version: 1, samples },
   });
 
-  const dec10Measured = timeAlloc.store.measureDay('2026-12-10', tz);
-  const dec11Measured = timeAlloc.store.measureDay('2026-12-11', tz);
+  const dec10Measured = await timeAlloc.store.measureDay('2026-12-10', tz);
+  const dec11Measured = await timeAlloc.store.measureDay('2026-12-11', tz);
   assert.equal(dec10Measured.totalMeasuredMs, 600_000, '10 minutes credited to Dec 10');
   assert.equal(dec11Measured.totalMeasuredMs, 1_200_000, '20 minutes credited to Dec 11');
 
-  const summary = timeAlloc.store.getSummary('2026-12-10', '2026-12-11', tz);
+  const summary = await timeAlloc.store.getSummary('2026-12-10', '2026-12-11', tz);
   assert.equal(summary.totalMeasuredMs, 1_800_000);
   assert.equal(summary.days.find(d => d.date === '2026-12-10')?.totalMeasuredMs, dec10Measured.totalMeasuredMs);
   assert.equal(summary.days.find(d => d.date === '2026-12-11')?.totalMeasuredMs, dec11Measured.totalMeasuredMs);

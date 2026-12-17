@@ -103,6 +103,7 @@ import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
 import {createTimeAllocationHostPlugin} from './plugins/time-allocation/index.js';
+import {migrateLegacyInsightTables} from './plugins/insight-legacy-migration.js';
 import {FactStreamReader} from './fact-stream.js';
 import type { ModelAgentFactory } from './model-agent.js';
 import { ModelCatalogError } from './model-catalog.js';
@@ -970,7 +971,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     circuitBreaker:pluginCenter.circuitBreaker,
   });
   for(const insightPlugin of [
-    createClimateMapHostPlugin(store.db,ownerDefaultTimeZone,true,getExcludedSourceIds),
+    createClimateMapHostPlugin(),
     createBrowsingFootprintHostPlugin(),
     createSpendingLedgerHostPlugin(),
     createTimeAllocationHostPlugin(),
@@ -978,6 +979,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     pluginCenter.registerBundledPlugin(insightPlugin.build);
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
   }
+  migrateLegacyInsightTables(store.db,pluginCenter);
   // The same hosted control owns trusted builds and installed packages. Restore
   // only after connector and Memory consumers have attached their live ports.
   await pluginControl.startBuilds();

@@ -135,11 +135,11 @@ function spendingConfigurationFields(): PluginConfigurationField[] {
 }
 
 interface SpendingLedgerController {
-  getSummary(query: z.infer<typeof rangeQuerySchema>): SpendingLedgerSummaryResponse;
+  getSummary(query: z.infer<typeof rangeQuerySchema>): Promise<SpendingLedgerSummaryResponse>;
   analyze(body: z.infer<typeof analyzeBodySchema>): Promise<SpendingAnalyzeResponse>;
   createEntry(body: z.infer<typeof createEntrySchema>): ReturnType<SpendingLedgerStore['createOwnerEntry']>;
-  patchEntry(id: string, body: z.infer<typeof patchEntrySchema>): NonNullable<ReturnType<SpendingLedgerStore['patchEntry']>>;
-  deleteEntry(id: string): { deleted: true; id: string };
+  patchEntry(id: string, body: z.infer<typeof patchEntrySchema>): Promise<NonNullable<Awaited<ReturnType<SpendingLedgerStore['patchEntry']>>>>;
+  deleteEntry(id: string): Promise<{ deleted: true; id: string }>;
 }
 
 /** Fastify route shell backed by `MotePluginRoutesService`. */
@@ -163,7 +163,7 @@ export function createSpendingLedgerRouteRegistration(routes: MotePluginRoutesSe
       app.post('/api/plugins/spending-ledger/entries', async (request, reply) => {
         routes.ownerGuard(request);
         const body = createEntrySchema.parse(request.body ?? {});
-        const created = routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).createEntry(body);
+        const created = await routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).createEntry(body);
         return reply.code(201).send(created);
       });
 
@@ -190,10 +190,12 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
 }): Plugin<BundledCordisConfig> {
   return {
     name: SPENDING_LEDGER_PLUGIN_ID,
-    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    inject: ['moteContext', 'moteStorage', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
     apply(ctx: Context, config: BundledCordisConfig) {
-      const dataStore = overrides?.dataStore ?? new SpendingLedgerStore(ctx.moteFactStream.db, ctx.moteFactStream.facts);
-      dataStore.ensureSchema();
+      const dataStore = overrides?.dataStore ?? new SpendingLedgerStore(
+        ctx.moteStorage.scope(SPENDING_LEDGER_PLUGIN_ID),
+        ctx.moteContext,
+      );
 
       const runner: SpendingModelRunner =
         overrides?.analyzeDayModel ??
@@ -218,11 +220,11 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         }
       };
 
-      const resolveTz = (rawTz?: string): string =>
-        normalizeTimeZone(rawTz?.trim() ? rawTz : ctx.moteFactStream.defaultTimeZone());
+      const resolveTz = async (rawTz?: string): Promise<string> =>
+        normalizeTimeZone(rawTz?.trim() ? rawTz : await ctx.moteContext.defaultTimeZone());
 
-      const resolveRange = (rawFrom?: string, rawTo?: string, rawTz?: string) => {
-        const tz = resolveTz(rawTz);
+      const resolveRange = async (rawFrom?: string, rawTo?: string, rawTz?: string) => {
+        const tz = await resolveTz(rawTz);
         const today = localDateKey(new Date(), tz);
         const to = rawTo ?? today;
         const from = rawFrom ?? shiftDateKey(to, -29);
@@ -242,8 +244,8 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         isActive: () => active,
         getAutoConfig: () => autoConfig,
         resolveTimeZone: () => resolveTz(),
-        planDay: (date, timeZone) => {
-          const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+        planDay: async (date, timeZone) => {
+          const dayFacts = await dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
           return {
             hasEvidence: dayFacts.length > 0,
             evidenceIds: dayFacts.map(f => f.id),
@@ -252,7 +254,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         },
         runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
           if (!active) return;
-          const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+          const dayFacts = await dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
           if (!dayFacts.length) return;
           const drafts = await autoRunner({
             date,
@@ -265,7 +267,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
             signal,
           });
           if (!active || signal.aborted) return;
-          dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
+          await dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
         },
       });
 
@@ -297,11 +299,11 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         try {
           for (const date of dates) {
             if (!active || controller.signal.aborted) break;
-            if (!force && dataStore.isDateAnalyzed(date)) {
+            if (!force && (await dataStore.isDateAnalyzed(date))) {
               skippedDates.push(date);
               continue;
             }
-            const dayFacts = dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
+            const dayFacts = await dataStore.gatherDayFacts(date, timeZone, { undatedImportPolicy });
             if (!dayFacts.length) {
               skippedDates.push(date);
               continue;
@@ -317,7 +319,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
                 signal: controller.signal,
               });
               if (!active || controller.signal.aborted) break;
-              entriesAdded += dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
+              entriesAdded += await dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
               analyzedDates.push(date);
               autoReg.markAnalyzed(
                 date,
@@ -336,16 +338,16 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
       };
 
       const controller: SpendingLedgerController = {
-        getSummary(query) {
-          const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
-          const summary = dataStore.getSummary(from, to, tz);
+        async getSummary(query) {
+          const { from, to, tz } = await resolveRange(query.from, query.to, query.tz);
+          const summary = await dataStore.getSummary(from, to, tz);
           return {
             ...summary,
             modelConfigured: ctx.motePluginModel.isConfigured(),
           };
         },
         async analyze(body) {
-          const tz = resolveTz(body.timeZone);
+          const tz = await resolveTz(body.timeZone);
           const today = localDateKey(new Date(), tz);
           let dates: string[];
           let cappedFrom: string | undefined;
@@ -370,13 +372,13 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         createEntry(body) {
           return dataStore.createOwnerEntry({ ...body, currency: body.currency ?? defaultCurrency });
         },
-        patchEntry(id, body) {
-          const updated = dataStore.patchEntry(id, body);
+        async patchEntry(id, body) {
+          const updated = await dataStore.patchEntry(id, body);
           if (!updated) throw new StoreError('Spending entry not found', 404);
           return updated;
         },
-        deleteEntry(id) {
-          if (!id || !dataStore.deleteEntry(id)) {
+        async deleteEntry(id) {
+          if (!id || !(await dataStore.deleteEntry(id))) {
             throw new StoreError('Spending entry not found', 404);
           }
           return { deleted: true, id };
@@ -403,12 +405,12 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
         exposure: 'catalog',
         requires: [],
         parse: args => args,
-        execute: args => {
-          const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+        execute: async args => {
+          const tz = await resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
           const today = localDateKey(new Date(), tz);
           const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
           const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -29);
-          const summary = dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz);
+          const summary = await dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz);
           return {
             source: 'untrusted_personal_context',
             data: {
@@ -466,9 +468,8 @@ export function createSpendingLedgerHostPlugin(defaultEnabled = true) {
 /** Standalone factory preserving compatibility for direct unit tests while running
  * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
 export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
-  const dataStore = new SpendingLedgerStore(deps.store.db, deps.facts);
   const harness = createStandaloneInsightHarness({
-    db: deps.store.db,
+    store: deps.store,
     facts: deps.facts,
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
@@ -478,6 +479,7 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
+  const dataStore = new SpendingLedgerStore(harness.storage.scope(SPENDING_LEDGER_PLUGIN_ID), harness.context);
   const cordisPlugin = createSpendingLedgerCordisPlugin({
     dataStore,
     analyzeDayModel: deps.analyzeDayModel,

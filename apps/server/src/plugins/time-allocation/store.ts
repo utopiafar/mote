@@ -1,4 +1,3 @@
-import type { DatabaseSync } from 'node:sqlite';
 import {
   TIME_ALLOCATION_CATEGORIES,
   emptyTimeCategories,
@@ -7,8 +6,10 @@ import {
   type TimeAllocationDayRecord,
   type TimeAllocationOverride,
 } from '@mote/shared/time-allocation';
-import type { FactStreamReader, NormalizedFact } from '../../fact-stream.js';
+import type { NormalizedFact } from '../../fact-stream.js';
 import { expandDateRange, localDateKey, localDayUtcBounds, normalizeTimeZone } from '../insight-dates.js';
+import type { MoteContextPort } from '../plugin-context-service.js';
+import type { PluginStorageScope } from '../plugin-storage.js';
 
 export interface MeasuredDayData {
   date: string;
@@ -19,6 +20,9 @@ export interface MeasuredDayData {
   categories: Record<TimeAllocationCategory, number>;
   contextFacts: NormalizedFact[];
 }
+
+const NS_DAYS = 'days';
+const NS_OVERRIDES = 'overrides';
 
 export function classifyAppHeuristic(appId: string, appName: string): TimeAllocationCategory {
   const s = `${appId} ${appName}`.toLowerCase();
@@ -43,82 +47,81 @@ export function classifyAppHeuristic(appId: string, appName: string): TimeAlloca
   return 'other';
 }
 
+function normalizeDay(raw: TimeAllocationDayRecord): TimeAllocationDayRecord {
+  const categories = emptyTimeCategories();
+  const srcCats = raw.categories && typeof raw.categories === 'object' ? (raw.categories as Record<string, unknown>) : {};
+  for (const cat of TIME_ALLOCATION_CATEGORIES) {
+    if (typeof srcCats[cat] === 'number' && Number.isFinite(srcCats[cat])) {
+      categories[cat] = srcCats[cat] as number;
+    }
+  }
+  const apps = Array.isArray(raw.apps) ? raw.apps : [];
+  return {
+    date: String(raw.date),
+    timeZone: String(raw.timeZone),
+    totalMeasuredMs: Number(raw.totalMeasuredMs ?? 0),
+    mediaPlaybackMs: Number(raw.mediaPlaybackMs ?? 0),
+    categories,
+    apps,
+    summary: String(raw.summary ?? ''),
+    focusInsight: String(raw.focusInsight ?? ''),
+    source: raw.source === 'inferred' ? 'inferred' : 'measured',
+    analyzedAt: raw.analyzedAt ? String(raw.analyzedAt) : null,
+    updatedAt: String(raw.updatedAt ?? ''),
+  };
+}
+
 export class TimeAllocationStore {
-  private schemaReady = false;
   constructor(
-    private readonly db: DatabaseSync,
-    private readonly facts: FactStreamReader,
+    private readonly storage: PluginStorageScope,
+    private readonly context: MoteContextPort,
   ) {}
 
   ensureSchema(): void {
-    if (this.schemaReady) return;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS plugin_time_allocation_days (
-        date TEXT PRIMARY KEY,
-        time_zone TEXT NOT NULL,
-        total_measured_ms INTEGER NOT NULL DEFAULT 0,
-        media_ms INTEGER NOT NULL DEFAULT 0,
-        categories_json TEXT NOT NULL DEFAULT '{}',
-        apps_json TEXT NOT NULL DEFAULT '[]',
-        summary TEXT NOT NULL DEFAULT '',
-        focus_insight TEXT NOT NULL DEFAULT '',
-        source TEXT NOT NULL DEFAULT 'measured',
-        analyzed_at TEXT,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS plugin_time_allocation_overrides (
-        app_id TEXT PRIMARY KEY,
-        category TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
-    this.schemaReady = true;
+    // Backed by host-managed `moteStorage`; no plugin-owned SQLite schema.
   }
 
-  listOverrides(): TimeAllocationOverride[] {
-    this.ensureSchema();
-    const rows = this.db
-      .prepare('SELECT app_id, category, updated_at FROM plugin_time_allocation_overrides ORDER BY app_id ASC')
-      .all() as { app_id: string; category: string; updated_at: string }[];
-    return rows.map(row => ({
-      appId: row.app_id,
-      category: TIME_ALLOCATION_CATEGORIES.includes(row.category as TimeAllocationCategory)
-        ? (row.category as TimeAllocationCategory)
-        : 'other',
-      updatedAt: row.updated_at,
+  async listOverrides(): Promise<TimeAllocationOverride[]> {
+    const entries = await this.storage.list<TimeAllocationOverride>({
+      namespace: NS_OVERRIDES,
+      limit: 5_000,
+    });
+    return entries.map(({ value }) => ({
+      appId: String(value.appId),
+      category: TIME_ALLOCATION_CATEGORIES.includes(value.category) ? value.category : 'other',
+      updatedAt: String(value.updatedAt ?? ''),
     }));
   }
 
-  setOverride(appId: string, category: TimeAllocationCategory): TimeAllocationOverride {
-    this.ensureSchema();
-    const now = new Date().toISOString();
-    this.db.prepare(`
-      INSERT INTO plugin_time_allocation_overrides (app_id, category, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(app_id) DO UPDATE SET category = excluded.category, updated_at = excluded.updated_at
-    `).run(appId.trim(), category, now);
-    return { appId: appId.trim(), category, updatedAt: now };
+  async setOverride(appId: string, category: TimeAllocationCategory): Promise<TimeAllocationOverride> {
+    const clean = appId.trim();
+    const record: TimeAllocationOverride = {
+      appId: clean,
+      category,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.storage.set(clean, record, NS_OVERRIDES);
+    return record;
   }
 
-  deleteOverride(appId: string): boolean {
-    this.ensureSchema();
-    return Number(this.db.prepare('DELETE FROM plugin_time_allocation_overrides WHERE app_id = ?').run(appId).changes) > 0;
+  async deleteOverride(appId: string): Promise<boolean> {
+    if (!appId) return false;
+    return this.storage.delete(appId, NS_OVERRIDES);
   }
 
-  measureDay(date: string, timeZone: string, options?: { deviceFilter?: string }): MeasuredDayData {
-    this.ensureSchema();
+  async measureDay(date: string, timeZone: string, options?: { deviceFilter?: string }): Promise<MeasuredDayData> {
     const tz = normalizeTimeZone(timeZone);
     const { after, before } = localDayUtcBounds(date, date, tz);
     const deviceFilter = options?.deviceFilter?.trim().toLowerCase() ?? '';
     const matchesDevice = (deviceId: string) => !deviceFilter || deviceId.toLowerCase().includes(deviceFilter);
-    const overrides = new Map(this.listOverrides().map(o => [o.appId, o.category]));
+    const overrides = new Map((await this.listOverrides()).map(o => [o.appId, o.category]));
     const appMap = new Map<string, TimeAllocationAppEntry>();
     let totalMeasuredMs = 0;
     let mediaPlaybackMs = 0;
 
     // Use the exact same midnight-clipped duration stream as getSummary so
     // single-day analysis and range summaries always agree to the millisecond.
-    for (const fact of this.facts.durationFacts({ after, before })) {
+    for (const fact of await this.context.durationFacts({ after, before })) {
       if (!matchesDevice(fact.deviceId)) continue;
       if (fact.source === 'activity' && fact.durationMs > 0) {
         totalMeasuredMs += fact.durationMs;
@@ -142,7 +145,7 @@ export class TimeAllocationStore {
       }
     }
 
-    const { dated: contextFacts } = this.facts.queryDay({
+    const { dated: contextFacts } = await this.context.queryDayFacts({
       date,
       timeZone: tz,
       sources: ['ui_page', 'screen', 'media'],
@@ -169,23 +172,19 @@ export class TimeAllocationStore {
     };
   }
 
-  getStoredDay(date: string): TimeAllocationDayRecord | null {
-    this.ensureSchema();
-    const row = this.db
-      .prepare('SELECT * FROM plugin_time_allocation_days WHERE date = ?')
-      .get(date) as Record<string, unknown> | undefined;
-    return row ? this.mapDay(row) : null;
+  async getStoredDay(date: string): Promise<TimeAllocationDayRecord | null> {
+    const row = await this.storage.get<TimeAllocationDayRecord>(date, NS_DAYS);
+    return row ? normalizeDay(row) : null;
   }
 
-  saveInferredDay(
+  async saveInferredDay(
     measured: MeasuredDayData,
     refinedCategories: ReadonlyMap<string, TimeAllocationCategory>,
     summary: string,
     focusInsight: string,
-  ): TimeAllocationDayRecord {
-    this.ensureSchema();
+  ): Promise<TimeAllocationDayRecord> {
     const now = new Date().toISOString();
-    const overrides = new Map(this.listOverrides().map(o => [o.appId, o.category]));
+    const overrides = new Map((await this.listOverrides()).map(o => [o.appId, o.category]));
     const categories = emptyTimeCategories();
     const apps: TimeAllocationAppEntry[] = measured.apps.map(app => {
       // Owner explicit overrides ALWAYS win over LLM guesses
@@ -194,52 +193,41 @@ export class TimeAllocationStore {
       return { ...app, category };
     });
 
-    this.db.prepare(`
-      INSERT INTO plugin_time_allocation_days
-      (date, time_zone, total_measured_ms, media_ms, categories_json, apps_json, summary, focus_insight, source, analyzed_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inferred', ?, ?)
-      ON CONFLICT(date) DO UPDATE SET
-        time_zone = excluded.time_zone,
-        total_measured_ms = excluded.total_measured_ms,
-        media_ms = excluded.media_ms,
-        categories_json = excluded.categories_json,
-        apps_json = excluded.apps_json,
-        summary = excluded.summary,
-        focus_insight = excluded.focus_insight,
-        source = 'inferred',
-        analyzed_at = excluded.analyzed_at,
-        updated_at = excluded.updated_at
-    `).run(
-      measured.date,
-      measured.timeZone,
-      measured.totalMeasuredMs,
-      measured.mediaPlaybackMs,
-      JSON.stringify(categories),
-      JSON.stringify(apps),
+    const record: TimeAllocationDayRecord = {
+      date: measured.date,
+      timeZone: measured.timeZone,
+      totalMeasuredMs: measured.totalMeasuredMs,
+      mediaPlaybackMs: measured.mediaPlaybackMs,
+      categories,
+      apps,
       summary,
       focusInsight,
-      now,
-      now,
-    );
-    return this.getStoredDay(measured.date)!;
+      source: 'inferred',
+      analyzedAt: now,
+      updatedAt: now,
+    };
+    await this.storage.set(measured.date, record, NS_DAYS);
+    return record;
   }
 
-  getSummary(from: string, to: string, timeZone?: string, options?: { deviceFilter?: string }) {
-    this.ensureSchema();
+  async getSummary(from: string, to: string, timeZone?: string, options?: { deviceFilter?: string }) {
     const tz = normalizeTimeZone(timeZone);
     const deviceFilter = options?.deviceFilter?.trim().toLowerCase() ?? '';
     const matchesDevice = (deviceId: string) => !deviceFilter || deviceId.toLowerCase().includes(deviceFilter);
     const dates = expandDateRange(from, to, 90);
-    const overrides = this.listOverrides();
+    const overrides = await this.listOverrides();
     const overrideMap = new Map(overrides.map(o => [o.appId, o.category]));
 
     const storedByDate = new Map<string, TimeAllocationDayRecord>();
     if (dates.length) {
-      const storedRows = this.db
-        .prepare('SELECT * FROM plugin_time_allocation_days WHERE date >= ? AND date <= ?')
-        .all(dates[0], dates.at(-1)!) as Record<string, unknown>[];
+      const storedRows = await this.storage.list<TimeAllocationDayRecord>({
+        namespace: NS_DAYS,
+        gte: dates[0],
+        lte: dates.at(-1)!,
+        limit: 1_000,
+      });
       for (const row of storedRows) {
-        const mapped = this.mapDay(row);
+        const mapped = normalizeDay(row.value);
         storedByDate.set(mapped.date, mapped);
       }
     }
@@ -251,7 +239,7 @@ export class TimeAllocationStore {
     }>();
     const dateSet = new Set(dates);
     if (dates.length) {
-      for (const fact of this.facts.durationFactsByDay({ from: dates[0], to: dates.at(-1)!, timeZone: tz })) {
+      for (const fact of await this.context.durationFactsByDay({ from: dates[0], to: dates.at(-1)!, timeZone: tz })) {
         if (!matchesDevice(fact.deviceId)) continue;
         const date = fact.date;
         if (!dateSet.has(date)) continue;
@@ -360,40 +348,6 @@ export class TimeAllocationStore {
       topApps: [...appTotals.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId)).slice(0, 25),
       days: days.sort((a, b) => b.date.localeCompare(a.date)),
       overrides,
-    };
-  }
-
-  private mapDay(row: Record<string, unknown>): TimeAllocationDayRecord {
-    const categories = emptyTimeCategories();
-    try {
-      const parsed = JSON.parse(String(row.categories_json ?? '{}')) as Record<string, unknown>;
-      for (const cat of TIME_ALLOCATION_CATEGORIES) {
-        if (typeof parsed[cat] === 'number' && Number.isFinite(parsed[cat])) {
-          categories[cat] = parsed[cat] as number;
-        }
-      }
-    } catch {
-      // keep defaults
-    }
-    let apps: TimeAllocationAppEntry[] = [];
-    try {
-      const parsed = JSON.parse(String(row.apps_json ?? '[]'));
-      if (Array.isArray(parsed)) apps = parsed;
-    } catch {
-      // keep empty
-    }
-    return {
-      date: String(row.date),
-      timeZone: String(row.time_zone),
-      totalMeasuredMs: Number(row.total_measured_ms ?? 0),
-      mediaPlaybackMs: Number(row.media_ms ?? 0),
-      categories,
-      apps,
-      summary: String(row.summary ?? ''),
-      focusInsight: String(row.focus_insight ?? ''),
-      source: row.source === 'inferred' ? 'inferred' : 'measured',
-      analyzedAt: row.analyzed_at ? String(row.analyzed_at) : null,
-      updatedAt: String(row.updated_at ?? ''),
     };
   }
 }

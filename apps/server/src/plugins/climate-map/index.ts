@@ -1,4 +1,3 @@
-import type { DatabaseSync } from 'node:sqlite';
 import type { Context, Plugin } from '@deepseek-ai/cordis';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -156,14 +155,14 @@ function climateConfigurationFields(): PluginConfigurationField[] {
 }
 
 interface ClimateMapController {
-  getMonth(query: z.infer<typeof monthQuerySchema>): ClimateMonthResponse;
-  getYear(query: z.infer<typeof yearQuerySchema>): ClimateYearResponse;
-  getDay(date: string, tz?: string): ClimateDayRecord;
-  upsertOwnerDay(date: string, body: z.infer<typeof dayPatchSchema>): ClimateDayRecord;
-  confirmDay(date: string, tz?: string): ClimateDayRecord;
+  getMonth(query: z.infer<typeof monthQuerySchema>): Promise<ClimateMonthResponse>;
+  getYear(query: z.infer<typeof yearQuerySchema>): Promise<ClimateYearResponse>;
+  getDay(date: string, tz?: string): Promise<ClimateDayRecord>;
+  upsertOwnerDay(date: string, body: z.infer<typeof dayPatchSchema>): Promise<ClimateDayRecord>;
+  confirmDay(date: string, tz?: string): Promise<ClimateDayRecord>;
   analyze(body: z.infer<typeof analyzeBodySchema>): Promise<ClimateAnalyzeResponse>;
-  getSettings(): ClimateMapSettings;
-  updateSettings(body: z.infer<typeof settingsPatchSchema>): ClimateMapSettings;
+  getSettings(): Promise<ClimateMapSettings>;
+  updateSettings(body: z.infer<typeof settingsPatchSchema>): Promise<ClimateMapSettings>;
 }
 
 function parseDateParam(params: unknown): string {
@@ -172,45 +171,6 @@ function parseDateParam(params: unknown): string {
     throw new StoreError('Invalid date format (expected YYYY-MM-DD)', 400);
   }
   return raw;
-}
-
-function applyClimateStoreConfiguration(
-  dataStore: ClimateMapStore,
-  config: Readonly<Record<string, string | number | boolean>>,
-): void {
-  const policy = config.undatedImportPolicy === 'include' || config.undatedImportPolicy === 'exclude'
-    ? config.undatedImportPolicy
-    : 'annotated';
-  dataStore.setUndatedImportPolicy(policy);
-  const current = dataStore.getSettings();
-  dataStore.updateSettings({
-    honestBlank: typeof config.honestBlank === 'boolean' ? config.honestBlank : current.honestBlank,
-    sources: {
-      notes: typeof config.sourceNotes === 'boolean' ? config.sourceNotes : current.sources.notes,
-      chat: typeof config.sourceChat === 'boolean' ? config.sourceChat : current.sources.chat,
-      calendar: typeof config.sourceCalendar === 'boolean' ? config.sourceCalendar : current.sources.calendar,
-      recordings: typeof config.sourceRecordings === 'boolean' ? config.sourceRecordings : current.sources.recordings,
-      captures: typeof config.sourceCaptures === 'boolean' ? config.sourceCaptures : current.sources.captures,
-      memories: typeof config.sourceMemories === 'boolean' ? config.sourceMemories : current.sources.memories,
-    },
-  });
-}
-
-function readClimateConfiguration(
-  dataStore: ClimateMapStore,
-  persisted: Readonly<Record<string, string | number | boolean>>,
-): Record<string, string | number | boolean> {
-  const current = dataStore.getSettings();
-  return {
-    ...persisted,
-    honestBlank: current.honestBlank,
-    sourceNotes: current.sources.notes,
-    sourceChat: current.sources.chat,
-    sourceCalendar: current.sources.calendar,
-    sourceRecordings: current.sources.recordings,
-    sourceCaptures: current.sources.captures,
-    sourceMemories: current.sources.memories,
-  };
 }
 
 /** Fastify route shell backed by `MotePluginRoutesService`. Disposing the Cordis plugin
@@ -282,14 +242,13 @@ export function createClimateMapCordisPlugin(overrides?: {
 }): Plugin<BundledCordisConfig> {
   return {
     name: CLIMATE_MAP_PLUGIN_ID,
-    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    inject: ['moteContext', 'moteStorage', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
     apply(ctx: Context, config: BundledCordisConfig) {
       const dataStore = overrides?.dataStore ?? new ClimateMapStore(
-        ctx.moteFactStream.db,
-        explicit => ctx.moteFactStream.defaultTimeZone(explicit),
-        () => ctx.moteFactStream.excludedSourceIds(),
+        ctx.moteStorage.scope(CLIMATE_MAP_PLUGIN_ID),
+        ctx.moteContext,
+        config.patchConfiguration,
       );
-      dataStore.ensureSchema();
 
       const runner: ClimateModelRunner =
         overrides?.analyzeDayModel ??
@@ -320,11 +279,11 @@ export function createClimateMapCordisPlugin(overrides?: {
         pluginId: CLIMATE_MAP_PLUGIN_ID,
         isActive: () => active,
         getAutoConfig: () => autoConfig,
-        resolveTimeZone: () => dataStore.getSettings().timeZone,
-        planDay: (date, timeZone) => {
-          const settings = dataStore.getSettings(timeZone);
-          const existing = dataStore.getStoredDay(date);
-          const dayCtx = dataStore.gatherDayContext(date, timeZone, settings.sources);
+        resolveTimeZone: async () => (await dataStore.getSettings()).timeZone,
+        planDay: async (date, timeZone) => {
+          const settings = await dataStore.getSettings(timeZone);
+          const existing = await dataStore.getStoredDay(date);
+          const dayCtx = await dataStore.gatherDayContext(date, timeZone, settings.sources);
           const evidenceIds = dayCtx.evidence
             .filter(ev => ev.ref.startsWith('capture:'))
             .map(ev => ev.ref.slice('capture:'.length));
@@ -342,10 +301,10 @@ export function createClimateMapCordisPlugin(overrides?: {
         },
         runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
           if (!active) return;
-          const settings = dataStore.getSettings(timeZone);
-          const existing = dataStore.getStoredDay(date);
+          const settings = await dataStore.getSettings(timeZone);
+          const existing = await dataStore.getStoredDay(date);
           if (existing?.source === 'owner') return;
-          const dayCtx = dataStore.gatherDayContext(date, timeZone, settings.sources);
+          const dayCtx = await dataStore.gatherDayContext(date, timeZone, settings.sources);
           if (dayCtx.promptLines.length === 0) return;
           const result = await autoRunner({
             date,
@@ -359,13 +318,13 @@ export function createClimateMapCordisPlugin(overrides?: {
             signal,
           });
           if (!active || signal.aborted) return;
-          dataStore.saveInferredDay(date, result, timeZone);
+          await dataStore.saveInferredDay(date, result, timeZone);
         },
       });
 
       const applyConfiguration = (next: Readonly<Record<string, string | number | boolean>>) => {
         autoConfig = parseCommonInsightConfig(next);
-        applyClimateStoreConfiguration(dataStore, next);
+        dataStore.applyPluginConfiguration(next);
         autoReg.notifyConfigured();
       };
 
@@ -382,7 +341,7 @@ export function createClimateMapCordisPlugin(overrides?: {
         const controller = new AbortController();
         activeRunController = controller;
 
-        const settings = dataStore.getSettings(timeZone);
+        const settings = await dataStore.getSettings(timeZone);
         const analyzed: ClimateDayRecord[] = [];
         const skipped: string[] = [];
         const failed: Array<{ date: string; reason: string }> = [];
@@ -390,17 +349,17 @@ export function createClimateMapCordisPlugin(overrides?: {
         try {
           for (const date of dates) {
             if (!active || controller.signal.aborted) break;
-            const existing = dataStore.getStoredDay(date);
+            const existing = await dataStore.getStoredDay(date);
             if (!force && existing && existing.source === 'owner') {
               skipped.push(date);
               continue;
             }
-            const dayCtx = dataStore.gatherDayContext(date, timeZone, settings.sources);
+            const dayCtx = await dataStore.gatherDayContext(date, timeZone, settings.sources);
             if (dayCtx.promptLines.length === 0) {
               if (settings.honestBlank) {
                 if (!existing) {
                   analyzed.push(
-                    dataStore.saveInferredDay(date, {
+                    await dataStore.saveInferredDay(date, {
                       weather: 'blank',
                       keyword: '',
                       energy: null,
@@ -435,7 +394,7 @@ export function createClimateMapCordisPlugin(overrides?: {
                 signal: controller.signal,
               });
               if (!active || controller.signal.aborted) break;
-              analyzed.push(dataStore.saveInferredDay(date, result, timeZone));
+              analyzed.push(await dataStore.saveInferredDay(date, result, timeZone));
               autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', dayCtx.promptLines]),
@@ -453,8 +412,8 @@ export function createClimateMapCordisPlugin(overrides?: {
       };
 
       const controller: ClimateMapController = {
-        getMonth(query) {
-          const data = dataStore.getMonth(query.year, query.month, query.tz);
+        async getMonth(query) {
+          const data = await dataStore.getMonth(query.year, query.month, query.tz);
           return {
             year: query.year,
             month: query.month,
@@ -473,8 +432,8 @@ export function createClimateMapCordisPlugin(overrides?: {
             },
           };
         },
-        getYear(query) {
-          const data = dataStore.getYear(query.year, query.tz);
+        async getYear(query) {
+          const data = await dataStore.getYear(query.year, query.tz);
           return {
             year: query.year,
             timeZone: data.timeZone,
@@ -493,8 +452,8 @@ export function createClimateMapCordisPlugin(overrides?: {
         getDay: (date, tz) => dataStore.getDay(date, tz),
         upsertOwnerDay: (date, body) => dataStore.upsertOwnerDay(date, body, body.timeZone),
         confirmDay: (date, tz) => dataStore.confirmDay(date, tz),
-        analyze(body) {
-          const settings = dataStore.getSettings(body.timeZone);
+        async analyze(body) {
+          const settings = await dataStore.getSettings(body.timeZone);
           const tz = normalizeTimeZone(body.timeZone ?? settings.timeZone);
           const today = localDateKey(new Date(), tz);
           let targets: string[];
@@ -509,8 +468,8 @@ export function createClimateMapCordisPlugin(overrides?: {
           return analyzeDates(targets, tz, Boolean(body.force));
         },
         getSettings: () => dataStore.getSettings(),
-        updateSettings(body) {
-          const current = dataStore.getSettings();
+        async updateSettings(body) {
+          const current = await dataStore.getSettings();
           return dataStore.updateSettings({
             ...(body.honestBlank !== undefined ? { honestBlank: body.honestBlank } : {}),
             ...(body.timeZone !== undefined ? { timeZone: body.timeZone } : {}),
@@ -539,12 +498,12 @@ export function createClimateMapCordisPlugin(overrides?: {
         exposure: 'catalog',
         requires: [],
         parse: args => args,
-        execute: args => {
-          const tz = normalizeTimeZone(typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone : dataStore.getSettings().timeZone);
+        execute: async args => {
+          const tz = normalizeTimeZone(typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone : (await dataStore.getSettings()).timeZone);
           const today = localDateKey(new Date(), tz);
           const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
           const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
-          const stored = dataStore.getStoredRange(from <= to ? from : to, from <= to ? to : from);
+          const stored = await dataStore.getStoredRange(from <= to ? from : to, from <= to ? to : from);
           const days = [...stored.values()].map(day => ({
             date: day.date,
             weather: day.weather,
@@ -565,14 +524,8 @@ export function createClimateMapCordisPlugin(overrides?: {
 }
 
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
-export function createClimateMapHostPlugin(
-  db: DatabaseSync,
-  defaultTimeZone?: (explicit?: string) => string,
-  defaultEnabled = true,
-  getExcludedSourceIds?: () => readonly string[],
-) {
-  const dataStore = new ClimateMapStore(db, defaultTimeZone, getExcludedSourceIds);
-  const cordisPlugin = createClimateMapCordisPlugin({ dataStore });
+export function createClimateMapHostPlugin(defaultEnabled = true) {
+  const cordisPlugin = createClimateMapCordisPlugin();
   const build: BundledPluginRegistration = {
     id: CLIMATE_MAP_BUILD_ID,
     packageId: CLIMATE_MAP_PLUGIN_ID,
@@ -588,23 +541,19 @@ export function createClimateMapHostPlugin(
     ],
     sourceConnector: false,
     cordisPlugin,
-    readConfiguration: persisted => readClimateConfiguration(dataStore, persisted),
-    onConfigure: config => applyClimateStoreConfiguration(dataStore, config),
   };
   return Object.freeze({
     id: CLIMATE_MAP_PLUGIN_ID,
     build,
     routeFor: createClimateMapRouteRegistration,
-    store: dataStore,
   });
 }
 
 /** Standalone factory preserving compatibility for direct unit tests while running
  * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
 export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
-  const dataStore = new ClimateMapStore(deps.store.db, deps.defaultTimeZone);
   const harness = createStandaloneInsightHarness({
-    db: deps.store.db,
+    store: deps.store,
     facts: new FactStreamReader(deps.store as EvidenceStore),
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
@@ -614,6 +563,11 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
+  const dataStore = new ClimateMapStore(
+    harness.storage.scope(CLIMATE_MAP_PLUGIN_ID),
+    harness.context,
+    harness.patchConfiguration,
+  );
   const cordisPlugin = createClimateMapCordisPlugin({
     dataStore,
     analyzeDayModel: deps.analyzeDayModel,
@@ -640,9 +594,8 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
       { id: 'agent.tools', state: 'verified' },
     ],
     sourceConnector: false,
-    readConfiguration: persisted => readClimateConfiguration(dataStore, persisted),
     onConfigure: async config => {
-      applyClimateStoreConfiguration(dataStore, config);
+      dataStore.applyPluginConfiguration(config);
       await harness.setConfiguration(config);
     },
     isActive: () => harness.isActive(),

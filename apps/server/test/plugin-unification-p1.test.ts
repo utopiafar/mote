@@ -328,7 +328,7 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
   //    and executing leaves it politely in 'waiting' with 'background_model_authorization_required' (0 model calls!).
   const authBefore = node.modelAuthorization.view();
   node.modelAuthorization.command({ revision: authBefore.revision, operationId: randomUUID(), action: 'off' });
-  const enqueuedCount = node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
+  const enqueuedCount = await node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
   assert.equal(enqueuedCount, 1, 'only the day inside the 30-day default backfill window is enqueued');
   await drainAuto();
   assert.equal(queries.length, 0, 'background model authorization OFF blocks automatic model calls');
@@ -349,12 +349,12 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
   assert.equal(jobsAfterOn[0]?.state, 'succeeded');
 
   // 3. Re-scanning unchanged day enqueues 0 steps (input-fingerprint dedup!)
-  const secondScan = node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
+  const secondScan = await node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
   assert.equal(secondScan, 0, 'unchanged day is skipped by input-fingerprint dedup');
 
   // 4. Adding a new note on that same day changes the input fingerprint and triggers re-analysis!
   insertNote(recentIso, 'Evening reflection: wrapped up the milestone.');
-  const thirdScan = node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
+  const thirdScan = await node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
   assert.equal(thirdScan, 1, 'changed input fingerprint triggers fresh background analysis');
   await drainAuto();
   assert.equal(queries.length, 2, 'second analysis ran for updated day');

@@ -851,6 +851,7 @@ export class PluginCenter {
         const fiber=this.cordisRoot().plugin(wrapped,{
           configuration:config,
           onReconfigure:(handler:(next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)=>{reconfigure=handler;},
+          patchConfiguration:(patch:Readonly<Record<string,string|number|boolean>>)=>this.patchBundledConfiguration(plugin.id,patch),
         });
         try{
           await fiber;
@@ -1124,6 +1125,41 @@ export class PluginCenter {
     }else if(!applied)await this.applying.get(id);
     return this.buildView(id);
   }
+  /** Persist a partial configuration update initiated by a bundled plugin itself
+   * (e.g. a legacy settings endpoint) directly into `PluginCenter` without re-triggering
+   * `onReconfigure` or requiring a dual-write SQLite settings table. */
+  async patchBundledConfiguration(id:string,patch:Readonly<Record<string,string|number|boolean>>):Promise<void>{
+    const bundledPlugin=this.bundledPlugins.get(id);
+    const record=this.control.build(id);
+    if(!bundledPlugin||!record)return;
+    const schema=this.bundledConfigurationSchema(bundledPlugin);
+    const allowed=new Set(schema.map(field=>field.id));
+    const filtered=Object.fromEntries(Object.entries(patch).filter(([key,value])=>allowed.has(key)&&value!==''));
+    if(!Object.keys(filtered).length)return;
+    record.configuration={...this.persistedBundledConfiguration(bundledPlugin,record),...filtered};
+    record.configurationRevision=(record.configurationRevision??0)+1;
+    record.revision++;
+    if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
+    this.control.saveBuild(record);
+  }
+  /** One-time host-side migration helper: seeds initial bundled plugin configuration
+   * only when the owner has not yet saved configuration for `id`. */
+  seedBundledConfigurationIfUnset(id:string,patch:Readonly<Record<string,string|number|boolean>>):boolean{
+    const bundledPlugin=this.bundledPlugins.get(id);
+    const record=this.control.build(id);
+    if(!bundledPlugin||!record)return false;
+    if((record.configurationRevision??0)>0)return false;
+    const schema=this.bundledConfigurationSchema(bundledPlugin);
+    const allowed=new Set(schema.map(field=>field.id));
+    const filtered=Object.fromEntries(Object.entries(patch).filter(([key,value])=>allowed.has(key)&&value!==''));
+    if(!Object.keys(filtered).length)return false;
+    record.configuration={...(bundledPlugin.defaultConfiguration??{}),...filtered};
+    record.configurationRevision=1;
+    record.revision++;
+    if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
+    this.control.saveBuild(record);
+    return true;
+  }
   /** Persist and hot-apply declarative configuration for a bundled host plugin
    * using the same field validation rules and revision concurrency as external packages. */
   async configureBuild(id:string,raw:unknown):Promise<PluginBuildView>{
@@ -1343,6 +1379,7 @@ export interface BundledPluginPage {
 export interface BundledCordisConfig {
   readonly configuration:Readonly<Record<string,string|number|boolean>>;
   readonly onReconfigure:(handler:(next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)=>void;
+  readonly patchConfiguration?:(patch:Readonly<Record<string,string|number|boolean>>)=>Promise<void>;
 }
 export interface BundledPluginRegistration {
   readonly id:string;

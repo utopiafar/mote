@@ -514,9 +514,11 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
 }
 
 export interface StandaloneInsightHarnessDeps {
-  readonly db: DatabaseSync;
+  readonly db?: DatabaseSync;
+  readonly store?: { readonly db: DatabaseSync };
   readonly facts: FactStreamReader;
   readonly defaultTimeZone?: (explicit?: string) => string;
+  readonly getExcludedSourceIds?: () => readonly string[];
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
@@ -529,18 +531,22 @@ export interface StandaloneInsightHarnessDeps {
  * `create*Plugin(deps)` directly without a full `buildHost()`. Drives the exact same
  * Cordis plugin `apply(ctx, config)` and `fiber.dispose()` lifecycle as production Central. */
 export function createStandaloneInsightHarness(deps: StandaloneInsightHarnessDeps) {
+  const db = deps.db ?? deps.store?.db;
+  if (!db) throw new Error('createStandaloneInsightHarness requires `db` or `store`');
   const ctx = new Context();
-  new MoteContextService(ctx, {
-    db: deps.db,
+  const context = new MoteContextService(ctx, {
+    db,
     facts: deps.facts,
     defaultTimeZone: deps.defaultTimeZone,
+    getExcludedSourceIds: deps.getExcludedSourceIds,
   });
-  new MotePluginStorageService(ctx, deps.db);
+  const storage = new MotePluginStorageService(ctx, db);
   new MotePluginIngestService(ctx);
   new MoteFactStreamService(ctx, {
-    db: deps.db,
+    db,
     facts: deps.facts,
     defaultTimeZone: deps.defaultTimeZone,
+    getExcludedSourceIds: deps.getExcludedSourceIds,
   });
   const missingQuery = async (): Promise<QueryResult> => {
     throw new StoreError('Model query agent is unavailable', 409);
@@ -581,8 +587,13 @@ export function createStandaloneInsightHarness(deps: StandaloneInsightHarnessDep
 
   return {
     ctx,
+    context,
+    storage,
     routes,
     isActive: () => activeFiber !== null,
+    patchConfiguration: async (patch: Readonly<Record<string, string | number | boolean>>) => {
+      currentConfig = { ...currentConfig, ...patch };
+    },
     setConfiguration: async (next: Readonly<Record<string, string | number | boolean>>) => {
       currentConfig = { ...next };
       if (reconfigureHandler) {
@@ -611,6 +622,9 @@ export function createStandaloneInsightHarness(deps: StandaloneInsightHarnessDep
         configuration: merged,
         onReconfigure: (fn: (next: Readonly<Record<string, string | number | boolean>>) => Promise<void> | void) => {
           reconfigureHandler = fn;
+        },
+        patchConfiguration: async (patch: Readonly<Record<string, string | number | boolean>>) => {
+          currentConfig = { ...currentConfig, ...patch };
         },
       });
       await fiber;
