@@ -10,6 +10,7 @@ import {stateOnly,stateSeriesSchema} from './state-series.js';
 export * from './state-series.js';
 import {recordMetadataSchema,ocrSchema,type OcrState,type MediaMetadata} from './metadata.js';
 export * from './sources.js';
+export * from './ingest.js';
 export * from './owner-identity.js';
 export * from './source-presentation.js';
 export * from './metadata.js';

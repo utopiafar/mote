@@ -13,7 +13,7 @@ import {ConnectorError,type ConnectorContext} from '../src/connectors/types.js';
 import {connectorReader} from './fixtures/connector-reader.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {FileObservationReader} from '../src/file-observations.js';
-import type {LarkSelection} from '@mote/shared';
+import type {LarkSelection} from '../src/connectors/lark-contract.js';
 const json=JSON.stringify;
 const url=(id:string)=>`https://fixture.feishu.cn/docx/${id}`;
 const selection:LarkSelection={documents:[],calendarIds:[],pastDays:30,futureDays:90,timeZone:'Asia/Shanghai',autoSync:true,documentDiscovery:{created:true,edited:true,opened:true,firstSyncDays:30}};

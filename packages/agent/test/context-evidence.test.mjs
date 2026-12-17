@@ -81,7 +81,7 @@ for(const format of [undefined,'tuple'])test(`a broader exact ${format??'object'
  assert.equal(envelope.evidenceContexts,undefined);
  const source=envelope.untrustedEvidence[0];
  assert.equal(source.attributionContext.importStatements[0].instruction,instruction);
- assert.equal(source.contentAt,record.provenance.document.recordedAt);
+ assert.equal(Date.parse(source.contentAt),Date.parse(record.provenance.document.recordedAt));
  assert.equal(bridge.records.has(continuationId),false);assert.deepEqual(bridge.deliveredRanges,[target]);
  assert.throws(()=>parseAnswer(JSON.stringify({answer:`Unread [${continuationId}]`,citationIds:[continuationId]}),bridge.records),/not retrieved/);
  assert.equal((await send(bridge,'evidence',{ids:[continuationId]})).body.toolError.code,'evidence_scope_denied');

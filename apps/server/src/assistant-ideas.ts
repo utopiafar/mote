@@ -8,7 +8,7 @@ import {z} from 'zod';
 import type {AssistantCards} from './assistant-cards.js';
 import {DEFAULT_ASSISTANT_SETTINGS,type AssistantSettings} from './assistant-configuration.js';
 import type {AssistantTasks} from './assistant-tasks.js';
-import {isHistoricalContentBackfill} from './content-time-fallback.js';
+import {isHistoricalContentBackfill} from '@mote/shared';
 import {listShadowedCaptureIds} from './cross-source-dedup.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {sha256,StoreError,type EvidenceStore} from './evidence-store.js';

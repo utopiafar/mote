@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 import type {FunasrSpeakerEmbedding} from './funasr-contract.js';
 
 export const VOICEPRINT_THRESHOLDS={

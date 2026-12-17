@@ -1,7 +1,8 @@
 import type { CodingProvider } from './contracts/sources';
 export type { CodingProvider } from './contracts/sources';
 import { moteText } from '@mote/shared/i18n';
-import {codingHostEnvelope,type CodingEvidence} from '@mote/shared';
+import type {CodingEvidence} from '@mote/shared';
+import {codingHostEnvelope} from './coding-envelopes.js';
 import {constants,lstatSync} from 'node:fs';
 import {lstat,open,readdir,realpath} from 'node:fs/promises';
 import {homedir} from 'node:os';

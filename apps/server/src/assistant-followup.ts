@@ -15,7 +15,7 @@ import {BATCH_CONTEXT_MAX_BYTES,BATCH_TASK_INPUT_MAX_BYTES,BatchProcessing,type 
 import {AssistantChangeFeed} from './assistant-change-feed.js';
 import {BackgroundModelAuthorization} from './background-model-authorization.js';
 import {extractMentionedRepoPaths,inspectCodingRepoGitStatus,type CodingRepoGitContext} from './coding-git-status.js';
-import {effectiveContentTimeMs,isHistoricalContentBackfill} from './content-time-fallback.js';
+import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import type {ContextRecallService,RelatedMaterialLead} from './context-recall.js';
 import {findShadowedMaterialDuplicate} from './cross-source-dedup.js';
 import {FileObservationReader,type FileObservation} from './file-observations.js';

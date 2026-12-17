@@ -9,7 +9,7 @@ import { ArchivedAudio } from './plugins/reader';
 import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw ,ArrowLeft,ChevronRight} from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
-import type { RecordingStatus, RecordingSelection } from '@mote/shared';
+import type { RecordingStatus, RecordingSelection } from './plugins/sources/recording-contract.js';
 import { type Api } from './api';
 import { useResource } from './useResource';
 import { useHashChoice } from './useHashChoice';

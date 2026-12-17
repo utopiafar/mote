@@ -16,6 +16,18 @@
       "require": "./dist/actions.js",
       "default": "./dist/actions.js"
     },
+    "./event-time": {
+      "types": "./dist/event-time.d.ts",
+      "import": "./dist/event-time.js",
+      "require": "./dist/event-time.js",
+      "default": "./dist/event-time.js"
+    },
+    "./ingest": {
+      "types": "./dist/ingest.d.ts",
+      "import": "./dist/ingest.js",
+      "require": "./dist/ingest.js",
+      "default": "./dist/ingest.js"
+    },
     "./environment": {
       "types": "./dist/environment.d.ts",
       "import": "./dist/environment.js",
@@ -327,6 +339,12 @@
       ],
       "web-shell": [
         "dist/web-shell.d.ts"
+      ],
+      "event-time": [
+        "dist/event-time.d.ts"
+      ],
+      "ingest": [
+        "dist/ingest.d.ts"
       ]
     }
   },

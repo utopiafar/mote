@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
-import type {LarkSelection,LarkDocumentSyncStatus,SourceItem,SourceItemRecord,SourceDocument} from '@mote/shared';
+import type {SourceItem,SourceItemRecord,SourceDocument} from '@mote/shared';
+import type {LarkSelection,LarkDocumentSyncStatus} from './lark-contract.js';
 import {ConnectorError} from './types.js';
 import type {LarkDocumentContext} from './lark-context.js';
 import type {LarkDocumentState} from './lark-state.js';

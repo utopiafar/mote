@@ -1,6 +1,6 @@
 import {randomUUID,createHash} from 'node:crypto';
 import {z} from 'zod';
-import type {RecordingAuthorizationStatus,RecordingEnvironment} from '@mote/shared';
+import type {RecordingAuthorizationStatus,RecordingEnvironment} from '../connectors/recording-contract.js';
 import {ConnectorError} from '../connectors/types.js';
 import type {RecordingConnector,RecordingBindingGrant} from '../connectors/recordings.js';
 

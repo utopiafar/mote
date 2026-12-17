@@ -1,4 +1,5 @@
-import type { PluginCenterView, RecordingStatus, SourceConnection } from '@mote/shared';
+import type { PluginCenterView, SourceConnection } from '@mote/shared';
+import type { RecordingStatus } from './recording-contract.js';
 import { moteText } from '@mote/shared/i18n';
 import type { LucideIcon } from 'lucide-react';
 import { CalendarDays, FileText, Link2, Mail } from 'lucide-react';

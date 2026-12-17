@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import React,{act} from 'react';
 import {JSDOM} from 'jsdom';
 import {configureLocale,getLocale} from '@mote/shared/i18n';
-import type {RecordingStatus} from '@mote/shared';
+import type {RecordingStatus} from '../src/plugins/sources/recording-contract.js';
 import type {Api} from '../src/api.js';
 import {Sources} from '../src/plugins/sources/Sources.js';
 import {RecordingsSettings} from '../src/RecordingsSettings.js';

@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
-import type {RecordingStatus} from '@mote/shared';
+import type {RecordingStatus} from './recording-contract.js';
 import {moteText} from '@mote/shared/i18n';
 import {type Api,errorMessage} from '../../api';
 import {useResource} from '../../useResource';

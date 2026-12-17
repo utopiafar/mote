@@ -4,6 +4,25 @@ import {z} from 'zod';
 import {sourceItemKinds} from './source-kinds.js';
 export {sourceItemKinds};
 import {sourceMetadataSchema} from './metadata.js';
+import {boundedJsonRecordSchema} from './event-time.js';
+export {
+  boundedJsonRecordSchema,
+  effectiveContentTimeMs,
+  eventTimeBases,
+  eventTimePrecisions,
+  isHistoricalContentBackfill,
+  MODIFIED_AT_EARLIER_THRESHOLD_MS,
+  parseCallRecordingFilename,
+  resolveCaptureEventTime,
+  resolveLocalTimestampToIso,
+  sourceContentTime,
+  type CallRecordingMetadata,
+  type ContentTimeFallbackInput,
+  type EventTimeBasis,
+  type EventTimePrecision,
+  type EventTimeRecordInput,
+  type ResolvedEventTime,
+} from './event-time.js';
 
 /** Positions are UTF-16 text offsets in the central parser's versioned output.
  * length/coverage describe that processed output extent and completeness, not
@@ -25,22 +44,11 @@ export const platformSchema=z.enum(['macos','windows','linux','android','ios','i
 const timestamp=z.string().max(64).datetime({offset:true});
 // Authored/document time is independent of the time a connector observed a revision.
 // Preserve provider metadata as bounded JSON evidence; it is never interpreted as instructions.
-const originalMetadataSchema=z.record(z.unknown()).superRefine((value,ctx)=>{
-  const stack:{value:unknown;depth:number}[]=[{value,depth:0}];let valid=true;
-  while(stack.length&&valid){const item=stack.pop()!;
-    if(item.depth>8){valid=false;break;}
-    if(item.value===null||typeof item.value==='boolean'||typeof item.value==='string')continue;
-    if(typeof item.value==='number'){valid=Number.isFinite(item.value);continue;}
-    if(typeof item.value!=='object'){valid=false;break;}
-    const entries=Object.entries(item.value);
-    if(entries.length>200||(!Array.isArray(item.value)&&Object.getPrototypeOf(item.value)!==Object.prototype&&Object.getPrototypeOf(item.value)!==null)){valid=false;break;}
-    for(const [key,child] of entries){if(['__proto__','prototype','constructor'].includes(key)){valid=false;break;}stack.push({value:child,depth:item.depth+1});}
-  }
-  if(!valid||JSON.stringify(value).length>32000)ctx.addIssue({code:'custom',message:'Original metadata must be bounded JSON (32,000 characters, depth 8)'});
-});
+const originalMetadataSchema=boundedJsonRecordSchema;
+const providerSlugSchema=z.string().min(1).max(64).regex(/^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/);
 const codingNativeId=z.string().min(1).max(200);
 export const codingEvidenceSchema=z.object({
-  version:z.literal(1),provider:z.enum(['claude','codex','kimi','opencode']),sessionId:z.string().min(1).max(500),
+  version:z.literal(1),provider:providerSlugSchema,sessionId:z.string().min(1).max(500),
   projectIdentity:z.enum(['workspace','session','unknown']).optional(),
   projectKey:z.string().min(1).max(200),cwd:z.string().max(4000).optional(),
   projectName:z.string().max(400).optional(),repositoryKey:z.string().regex(/^[a-f0-9]{64}$/).optional(),branch:z.string().max(500).optional(),
@@ -55,9 +63,10 @@ export const codingEvidenceSchema=z.object({
   turnId:codingNativeId.optional(),
   launch:z.object({childSessionId:z.string().uuid(),turnId:z.string().uuid()}).strict().optional(),
   part:z.number().int().min(0),parts:z.number().int().min(1),
-}).strict().refine(value=>!value.childSession||value.provider==='codex')
-  .refine(value=>value.parentBeforeEntry===undefined||value.provider==='codex'&&Boolean(value.parentSessionId))
-  .refine(value=>!value.launch||(value.provider==='codex'&&value.role==='tool_result'&&value.part===0&&value.parts===1&&value.launch.childSessionId!==value.sessionId));
+  providerMeta:originalMetadataSchema.optional(),
+}).strict()
+  .refine(value=>value.parentBeforeEntry===undefined||Boolean(value.parentSessionId))
+  .refine(value=>!value.launch||(value.role==='tool_result'&&value.part===0&&value.parts===1&&value.launch.childSessionId!==value.sessionId));
 export type CodingEvidence=z.infer<typeof codingEvidenceSchema>;
 export const codingMessageSpanSchema=z.object({
   start:z.number().int().nonnegative(),end:z.number().int().positive(),eventId:codingNativeId,
@@ -68,50 +77,16 @@ export type CodingMessageSpan=z.infer<typeof codingMessageSpanSchema>;
 /** Model-visible Coding evidence is a protocol-selected dialogue, never a raw
  * transcript. These bounds apply before indexing or any model invocation. */
 export const CODING_DIALOGUE_SCHEMA_VERSION=7;
-/** Recognize complete provider-owned envelopes only. Mentioning these names,
- * quoting an envelope, or appending a human request does not match. This is a
- * protocol parser; it never dispatches intent, topics or memory value. */
-export function codingHostEnvelope(provider:CodingEvidence['provider'],text:string):boolean {
-  if(provider!=='codex')return false;
-  const value=text.trim();
-  const envelope=(body:string,tag:string)=>body.startsWith(`<${tag}>`)&&body.endsWith(`</${tag}>`)&&body.indexOf(`</${tag}>`)===body.length-tag.length-3;
-  if(/^<external_codex_apps_open_page>\s*\{[\s\S]*\}\s*<\/external_codex_apps_open_page>$/.test(value)){
-    try{const body=JSON.parse(value.slice(value.indexOf('>')+1,value.lastIndexOf('</')));return body!==null&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).length===1&&('page_id' in body)&&(body.page_id===null||typeof body.page_id==='string');}catch{return false;}
-  }
-  if(['environment_context','browser_context','browser_ambient_context'].some(tag=>envelope(value,tag)))return true;
-  const agents=/^# AGENTS\.md instructions for [^\r\n]+\r?\n\s*<INSTRUCTIONS>/.exec(value);
-  if(!agents)return false;
-  const close=value.indexOf('</INSTRUCTIONS>',agents[0].length);if(close<0)return false;
-  const suffix=value.slice(close+'</INSTRUCTIONS>'.length).trim();
-  return !suffix||envelope(suffix,'environment_context');
-}
-/** Remove leading, explicitly delimited provider context envelopes from a
- * human message. Quoted examples and text following them remain literal data. */
-export function codingDialogueText(coding:CodingEvidence,text:string):string {
-  if(coding.role!=='user'||coding.provider!=='codex')return text;
-  let value=text;
-  for(;;){
-    const agents=/^\s*# AGENTS\.md instructions for [^\r\n]+\r?\n\s*<INSTRUCTIONS>/.exec(value);
-    if(agents){const end=value.indexOf('</INSTRUCTIONS>',agents[0].length);if(end<0)break;value=value.slice(end+'</INSTRUCTIONS>'.length).trimStart();continue;}
-    const match=/^\s*<(environment_context|browser_context|browser_ambient_context|in-app-browser-context|external_codex_apps_open_page)(?:\s[^>]*)?>/.exec(value);
-    if(!match)break;
-    const close=`</${match[1]}>`,end=value.indexOf(close,match[0].length);
-    if(end<0)break;
-    value=value.slice(end+close.length).trimStart();
-  }
-  return value;
-}
-/** The central conversation projection admits text roles only. Raw archive
- * retention is independent and never grants an agent access to tool bodies. */
-export function codingConversationEvidence(coding:CodingEvidence,text?:string):boolean {
-  const dialogue=coding.role==='user'&&coding.attribution==='human'||
+/** The central conversation projection admits verified human/agent text roles only.
+ * Provider-specific host envelope stripping stays in each collector driver. */
+export function codingConversationEvidence(coding:CodingEvidence,_text?:string):boolean {
+  return coding.role==='user'&&coding.attribution==='human'||
     coding.role==='assistant'&&coding.attribution==='agent'&&['final','commentary','partial_answer'].includes(coding.channel??'');
-  return dialogue&&!(coding.role==='user'&&text!==undefined&&codingHostEnvelope(coding.provider,text));
 }
 /** Provider activity evidence is a bounded observation, never proof of attention,
  * reading duration, endorsement, or of the revision a human saw. */
 export const documentActivitySchema=z.object({
-  version:z.literal(1),provider:z.literal('lark'),documentId:z.string().min(1).max(500),
+  version:z.literal(1),provider:providerSlugSchema,documentId:z.string().min(1).max(500),
   actor:z.object({accountId:z.string().regex(/^[a-f0-9]{64}$/)}).strict(),
   action:z.enum(['created','edited','opened']),
   evidenceBasis:z.enum(['provider-metadata','search-predicate']),
@@ -149,197 +124,13 @@ export const documentSchema=z.object({
   attachmentOf:z.object({captureId:z.string().uuid(),fileId:z.string().uuid()}).strict().optional(),
   attachments:z.array(z.object({id:z.string().min(1).max(200).optional(),name:z.string().max(1000).optional(),path:z.string().max(4000).optional(),uri:z.string().max(4000).optional(),mimeType:z.string().max(200).optional()}).strict()).max(100).optional(),
   originalMetadata:originalMetadataSchema.optional(),
+  providerMeta:originalMetadataSchema.optional(),
 }).strict();
 export type SourceDocument=z.infer<typeof documentSchema>;
-export const eventTimeBases=['occurred','recorded','scheduled','observed','inferred','unknown'] as const;
-export type EventTimeBasis=(typeof eventTimeBases)[number];
-export const eventTimePrecisions=['instant','day','month','year','range'] as const;
-export type EventTimePrecision=(typeof eventTimePrecisions)[number];
-export interface ResolvedEventTime {
-  /** Authoritative or inferred event start (UTC ISO), or null when `basis === 'unknown'`. */
-  readonly start:string|null;
-  /** Authoritative or inferred event end (UTC ISO), or null when `basis === 'unknown'`. */
-  readonly end:string|null;
-  /** Non-null chronological index timestamp (`start ?? capturedAt`). */
-  readonly effectiveAt:string;
-  /** Non-null chronological range end (`end ?? stateSeries last sample ?? effectiveAt`). */
-  readonly effectiveEnd:string;
-  readonly basis:EventTimeBasis;
-  readonly precision:EventTimePrecision;
-  readonly source:string;
-}
-export type EventTimeRecordInput={
-  capturedAt:string;
-  source?:string;
-  mime?:string|null;
-  windowTitle?:string;
-  durationMs?:number;
-  stateSeries?:{samples?:ReadonlyArray<{at?:string;durationMs?:number}>};
-  metadata?:{uiPage?:{observations?:{firstAt?:string;lastAt?:string}}};
-  provenance?:{
-    mimeType?:string;
-    calendar?:{start?:string;end?:string;allDay?:boolean;timeZone?:string};
-    metadata?:{file?:{deviceTimeZone?:string}};
-    document?:SourceDocument;
-  };
-};
-function isoOrNull(raw:string|undefined):string|null {
-  if(!raw)return null;
-  const ms=Date.parse(raw);
-  return Number.isFinite(ms)?new Date(ms).toISOString():null;
-}
-function extractMetadataInferredDate(meta:Record<string,unknown>|undefined):{iso:string;precision:EventTimePrecision;source:string}|null {
-  if(!meta||typeof meta!=='object')return null;
-  const candidates:Array<[unknown,string]>=[
-    [meta.inferredAt,'originalMetadata.inferredAt'],
-    [meta.inferredDate,'originalMetadata.inferredDate'],
-    [meta.filenameDate,'originalMetadata.filenameDate'],
-    [meta.inferred_date,'originalMetadata.inferred_date'],
-    [(meta.dateInference as Record<string,unknown>|undefined)?.date,'originalMetadata.dateInference'],
-    [(meta.filenameInference as Record<string,unknown>|undefined)?.date,'originalMetadata.filenameInference'],
-  ];
-  for(const [raw,source] of candidates){
-    if(typeof raw!=='string')continue;
-    const trimmed=raw.trim();
-    if(!trimmed)continue;
-    if(/^\d{4}-\d{2}-\d{2}$/.test(trimmed)){
-      // Noon UTC keeps civil date-only inferences on the exact date across UTC-11..UTC+12.
-      const iso=isoOrNull(`${trimmed}T12:00:00.000Z`);
-      if(iso)return {iso,precision:'day',source};
-    }
-    if(/^\d{4}-\d{2}$/.test(trimmed)){
-      const iso=isoOrNull(`${trimmed}-15T12:00:00.000Z`);
-      if(iso)return {iso,precision:'month',source};
-    }
-    if(/^\d{4}$/.test(trimmed)){
-      const iso=isoOrNull(`${trimmed}-07-01T12:00:00.000Z`);
-      if(iso)return {iso,precision:'year',source};
-    }
-    const exact=isoOrNull(trimmed);
-    if(exact)return {iso:exact,precision:'instant',source};
-  }
-  return null;
-}
-function extractCallRecordingFilenameDate(record:EventTimeRecordInput):{iso:string;precision:EventTimePrecision;source:string}|null {
-  const mime=record.mime??record.provenance?.mimeType??'';
-  const rawName=record.windowTitle||record.provenance?.document?.path||'';
-  if(!rawName)return null;
-  const isAudio=mime.startsWith('audio/')||/\.(?:mp3|m4a|wav|amr|aac|ogg|opus|flac|3gp|wma)$/i.test(rawName);
-  if(!isAudio)return null;
-  const stem=(rawName.split(/[\\/]/).pop()??rawName).replace(/\.[a-z0-9]{1,8}$/i,'').trim();
-  let y='',m='',d='',H='',M='',S='';
-  const p1=/^.+?\([+\d\s-]{3,20}\)_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:_\d+)?$/.exec(stem)
-    ??/^([+\d][\d\s-]{1,18}\d)_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:_\d+)?$/.exec(stem);
-  if(p1){
-    const offset=p1.length===8?2:1;
-    [y,m,d,H,M,S]=[p1[offset]!,p1[offset+1]!,p1[offset+2]!,p1[offset+3]!,p1[offset+4]!,p1[offset+5]!];
-  }else{
-    const p3=/^.+?[_-](\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(?:[_-]\d+)?$/.exec(stem)
-      ??/^.+?[_-](\d{4})-(\d{2})-(\d{2})[\s_T-](\d{2})[:-](\d{2})[:-](\d{2})(?:[_-]\d+)?$/.exec(stem)
-      ??/^(\d{4})-(\d{2})-(\d{2})[\s_T](\d{2})[:-](\d{2})[:-](\d{2})(?:[_-].+)?$/.exec(stem);
-    if(p3)[y,m,d,H,M,S]=[p3[1]!,p3[2]!,p3[3]!,p3[4]!,p3[5]!,p3[6]!];
-  }
-  if(!y)return null;
-  const year=Number(y),month=Number(m),day=Number(d),hour=Number(H),minute=Number(M),second=Number(S);
-  if(year<2000||year>2100||month<1||month>12||day<1||day>31||hour>23||minute>59||second>59)return null;
-  // Without an explicit device timezone we avoid fabricating a clock offset and keep civil-day precision (noon UTC).
-  const tz=record.provenance?.metadata?.file?.deviceTimeZone;
-  if(tz){
-    try{
-      const targetWall=Date.UTC(year,month-1,day,hour,minute,second);
-      let guess=targetWall;
-      const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
-      for(let i=0;i<2;i++){
-        const parts=fmt.formatToParts(new Date(guess));
-        const get=(t:string)=>Number(parts.find(p=>p.type===t)?.value??'0');
-        const wall=Date.UTC(get('year'),get('month')-1,get('day'),get('hour')===24?0:get('hour'),get('minute'),get('second'));
-        guess-=wall-targetWall;
-      }
-      return {iso:new Date(guess).toISOString(),precision:'instant',source:'filename.call_recording'};
-    }catch{/* fall through to day precision */}
-  }
-  const iso=isoOrNull(`${y}-${m}-${d}T12:00:00.000Z`);
-  return iso?{iso,precision:'day',source:'filename.call_recording'}:null;
-}
-/** Single source of truth for resolving a capture's event time and time-basis
- * provenance (`occurred`, `recorded`, `scheduled`, `observed`, `inferred`, `unknown`)
- * so undated imports are never silently confused with real event dates. */
-export function resolveCaptureEventTime(record:EventTimeRecordInput):ResolvedEventTime {
-  const capturedIso=isoOrNull(record.capturedAt)??record.capturedAt;
-  const stateLast=isoOrNull(record.stateSeries?.samples?.at(-1)?.at);
-  const calendar=record.provenance?.calendar;
-  const calStart=isoOrNull(calendar?.start);
-  if(calStart){
-    const calEnd=isoOrNull(calendar?.end)??calStart;
-    return {
-      start:calStart,end:calEnd,effectiveAt:calStart,effectiveEnd:calEnd,
-      basis:'scheduled',precision:calendar?.allDay?'day':'instant',source:'calendar',
-    };
-  }
-  const document=record.provenance?.document;
-  if(document?.timeBasis==='occurred'){
-    const occurred=isoOrNull(document.occurredAt);
-    if(occurred)return {start:occurred,end:occurred,effectiveAt:occurred,effectiveEnd:occurred,basis:'occurred',precision:'instant',source:'document.occurredAt'};
-  }
-  if(document?.timeBasis!=='unknown'){
-    const recorded=isoOrNull(document?.recordedAt);
-    if(recorded)return {start:recorded,end:recorded,effectiveAt:recorded,effectiveEnd:recorded,basis:'recorded',precision:'instant',source:'document.recordedAt'};
-  }
-  if(document?.coding?.role==='transcript'&&document.codingMessages?.length){
-    const times=document.codingMessages.map(span=>Date.parse(span.recordedAt??''));
-    if(times.every(Number.isFinite)){
-      const start=new Date(Math.min(...times)).toISOString(),end=new Date(Math.max(...times)).toISOString();
-      return {start,end,effectiveAt:start,effectiveEnd:end,basis:'recorded',precision:'instant',source:'coding.messages'};
-    }
-  }
-  const actStart=isoOrNull(document?.activity?.time?.start);
-  if(actStart){
-    const actEnd=isoOrNull(document?.activity?.time?.end)??actStart;
-    const rawPrec=document?.activity?.time?.precision;
-    const precision:EventTimePrecision=rawPrec==='day'?'day':rawPrec==='range'?'range':'instant';
-    return {start:actStart,end:actEnd,effectiveAt:actStart,effectiveEnd:actEnd,basis:'recorded',precision,source:'document.activity'};
-  }
-  const explicitInferred=isoOrNull(document?.inferredAt);
-  if(explicitInferred){
-    return {
-      start:explicitInferred,end:explicitInferred,effectiveAt:explicitInferred,effectiveEnd:explicitInferred,
-      basis:'inferred',precision:document?.inferredPrecision??'day',source:document?.inferredBasis??'document.inferredAt',
-    };
-  }
-  const metaInferred=extractMetadataInferredDate(document?.originalMetadata as Record<string,unknown>|undefined);
-  if(metaInferred){
-    return {
-      start:metaInferred.iso,end:metaInferred.iso,effectiveAt:metaInferred.iso,effectiveEnd:metaInferred.iso,
-      basis:'inferred',precision:metaInferred.precision,source:metaInferred.source,
-    };
-  }
-  if(record.source==='file'||document?.timeBasis==='unknown'){
-    const callInferred=extractCallRecordingFilenameDate(record);
-    if(callInferred){
-      return {
-        start:callInferred.iso,end:callInferred.iso,effectiveAt:callInferred.iso,effectiveEnd:callInferred.iso,
-        basis:'inferred',precision:callInferred.precision,source:callInferred.source,
-      };
-    }
-  }
-  if(document?.timeBasis==='unknown'||(record.source==='file'&&!document?.occurredAt&&!document?.recordedAt)){
-    const fallbackEnd=stateLast??capturedIso;
-    return {start:null,end:null,effectiveAt:capturedIso,effectiveEnd:fallbackEnd,basis:'unknown',precision:'instant',source:'added_fallback'};
-  }
-  const effectiveEnd=stateLast??capturedIso;
-  return {start:capturedIso,end:effectiveEnd,effectiveAt:capturedIso,effectiveEnd,basis:'observed',precision:'instant',source:'capture.live'};
-}
-/** A document's event/recording time, including calendar schedules and dated
- * Coding blocks. Keep its observation timestamp independent of content date. */
-export function sourceContentTime(record:EventTimeRecordInput):string {
-  return resolveCaptureEventTime(record).effectiveAt;
-}
 export const sourceIdSchema=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
-/** Built-in source kinds remain stable; deployment plugins use a bounded dotted namespace. */
-export const sourceKindSchema=z.union([
-  z.enum(['local-calendar','local-files','local-meeting-recording','coding-agent','google-calendar','gmail','lark-docs','lark-calendar','mcp','upload','custom']),
-  z.string().min(3).max(128).regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*)+$/),
-]);
+/** Open lowercase source kind slug (supports all built-in and dotted plugin namespaces
+ * without hardcoding vendor literals in `@mote/shared`). */
+export const sourceKindSchema=z.string().min(2).max(128).regex(/^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/);
 export const sourceConnectionSchema=z.object({
   id:sourceIdSchema,name:z.string().trim().min(1).max(200),
   kind:sourceKindSchema,
@@ -385,6 +176,7 @@ export const sourceItemSchema=z.object({
   deleted:z.boolean().default(false),
   metadata:sourceMetadataSchema.optional(),
   document:documentSchema.optional(),
+  providerMeta:originalMetadataSchema.optional(),
 }).strict().superRefine((v,ctx)=>{
   if(v.document?.fileIndex){const i=v.document.fileIndex;
     // A ready snapshot SourceItem with empty text is a processed-metadata
@@ -408,35 +200,4 @@ export const sourceItemSchema=z.object({
 });
 export type SourceItem=z.infer<typeof sourceItemSchema>;
 export type SourceItemRecord=SourceItem&{captureId:string;sourceId:string;receivedAt:string;current:boolean};
-export const provenanceSchema=z.object({sourceId:sourceIdSchema,externalId:z.string().max(1000),revision:z.string().max(200),mimeType:z.string().max(200).optional(),layer:z.enum(['snapshot','reference','original','derived']),uri:z.string().max(4000).optional(),modifiedAt:timestamp.optional(),calendar:calendarSchema.optional(),deleted:z.boolean().default(false),metadata:sourceMetadataSchema.optional(),document:documentSchema.optional()}).strict();
-
-/** Explicit pins are followed continuously. Discovery snapshots follow provider activity. */
-export interface LarkSelection {
-  documents:string[];calendarIds:string[];pastDays:number;futureDays:number;timeZone:string;autoSync:boolean;
-  /** Omitted on an existing selection means discovery was not authorized. */
-  documentDiscovery?:{created:boolean;edited:boolean;opened:boolean;firstSyncDays:number};
-  folders?:string[];wikiRoots?:string[];excludedDocuments?:string[];
-}
-export interface LarkDocumentSyncStatus {sourceId?:string;confirmed?:boolean;preview?:Array<{reference:string;title?:string}>;previewTotal?:number;previewAt?:string;documents:number;activities:number;failed:number;pending:number;errors:Array<{reference:string;code:string}>;lastAttemptAt?:string}
-export interface LarkJob {id:string;kind:'install'|'setup'|'configure'|'login'|'selection'|'preview'|'sync';state:'running'|'waiting'|'completed'|'failed'|'cancelled';authorizationUrl?:string;expiresAt?:string;error?:string;result?:{imported:number;duplicates:number;discovered?:number;activities?:number;documentFailures?:number}}
-export interface LarkStatus {installed:boolean;version?:string;configured:boolean;connected:boolean;accountName?:string;missingScopes:string[];calendarWriteAuthorized?:boolean;selection:LarkSelection;job?:LarkJob;lastSyncAt?:string;error?:string;documentSync?:LarkDocumentSyncStatus;syncIntervalSeconds?:number}
-export interface LarkCalendar {id:string;name:string;primary:boolean}
-
-export const recordingSelectionSchema=z.object({
- enabled:z.boolean(),start:z.string().datetime({offset:true}),end:z.string().datetime({offset:true}).optional(),
- autoSync:z.boolean(),backupAudio:z.literal(true).default(true),
-}).strict().refine(v=>!v.end||Date.parse(v.end)>=Date.parse(v.start),{message:'Invalid recording range'});
-export type RecordingSelection=z.infer<typeof recordingSelectionSchema>;
-export interface RecordingStatus {
- category?:'recordings';label?:string;setup?:{description?:string;command?:string;documentationUrl?:string};
- authorization?:RecordingAuthorizationStatus;
- provider:string;connected:boolean;accountName?:string;sourceId?:string;ownerRelation?:OwnerRelation;selection:RecordingSelection;
- steps:{id:string;phase:string;state:string;attempts:number;title?:string;availableAt?:number;error?:string}[];
- stepsTotal?:number;
- counts:{transcripts:number;audio:number;empty?:number;pending:number;failed:number};error?:string;
-}
-export interface RecordingEnvironment {installed:boolean;version?:string;configured:boolean;error?:string}
-export interface RecordingAuthorizationStatus {
- revision:string;environment?:RecordingEnvironment;
- task?:{id:string;kind:'setup'|'configure'|'login';state:'running'|'waiting'|'completed'|'failed'|'cancelled';authorizationUrl?:string;expiresAt?:string;error?:string};
-}
+export const provenanceSchema=z.object({sourceId:sourceIdSchema,externalId:z.string().max(1000),revision:z.string().max(200),mimeType:z.string().max(200).optional(),layer:z.enum(['snapshot','reference','original','derived']),uri:z.string().max(4000).optional(),modifiedAt:timestamp.optional(),calendar:calendarSchema.optional(),deleted:z.boolean().default(false),metadata:sourceMetadataSchema.optional(),document:documentSchema.optional(),providerMeta:originalMetadataSchema.optional()}).strict();

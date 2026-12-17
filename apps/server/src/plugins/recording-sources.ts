@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import type {RecordingStatus} from '@mote/shared';
+import type {RecordingStatus} from '../connectors/recording-contract.js';
 import type {ConnectorManifest} from '../connectors/registry.js';
 import type {ConnectorContext} from '../connectors/types.js';
 import type {MemoryStrategies} from '../memory-strategies.js';

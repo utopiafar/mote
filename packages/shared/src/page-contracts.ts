@@ -59,7 +59,7 @@ export const assistantEvidenceOriginSchema=z.object({
   id:z.string().uuid(),
   offset:z.number().int().nonnegative().optional(),
   sourceId:sourceIdSchema.optional(),
-  provider:z.enum(['codex','claude','kimi','opencode']).optional(),
+  provider:z.string().min(2).max(128).regex(/^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/).optional(),
   speaker:z.enum(['user','owner','agent']).optional(),
   recordedAt:timestamp.optional(),
   appName:z.string().min(1).max(200).optional(),

@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {effectiveContentTimeMs,isHistoricalContentBackfill} from '../src/content-time-fallback.js';
+import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {findCanonicalDuplicateCapture,findShadowedMaterialDuplicate,listShadowedCaptureIds} from '../src/cross-source-dedup.js';
 import {EvidenceStore} from '../src/evidence-store.js';
 
