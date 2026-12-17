@@ -13,6 +13,7 @@ import {
   type NormalizedFact,
 } from '../fact-stream.js';
 import { availableFileAttachmentSql, readableFileSql } from '../file-access.js';
+import { hydrateDerivedCaptureText, listAllShadowedIds } from '../ingest-adapters.js';
 
 export interface VisibleCaptureSummary {
   readonly id: string;
@@ -277,8 +278,11 @@ export class MoteContextService extends Service implements MoteContextPort {
       summary: string | null;
       json: string;
     }>;
+    const shadowed = listAllShadowedIds(this.db);
+    const emptyTextIds: string[] = [];
     const out: VisibleCaptureSummary[] = [];
     for (const row of rows) {
+      if (shadowed.has(row.id)) continue;
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(row.json) as Record<string, unknown>;
@@ -292,6 +296,8 @@ export class MoteContextService extends Service implements MoteContextPort {
       const provenance = parsed.provenance as { document?: { contentRole?: string } } | undefined;
       const contentRole = typeof provenance?.document?.contentRole === 'string' ? provenance.document.contentRole : null;
       const basis = (row.basis || resolveCaptureEventTime(parsed as { capturedAt: string }).basis) as EventTimeBasis;
+      const inlineText = typeof parsed.ocrText === 'string' ? parsed.ocrText : '';
+      if (!inlineText.trim()) emptyTextIds.push(row.id);
       out.push({
         id: row.id,
         timestamp: row.ts,
@@ -301,10 +307,14 @@ export class MoteContextService extends Service implements MoteContextPort {
         contentRole,
         appName: typeof parsed.appName === 'string' ? parsed.appName : '',
         windowTitle: typeof parsed.windowTitle === 'string' ? parsed.windowTitle : '',
-        ocrText: typeof parsed.ocrText === 'string' ? parsed.ocrText : '',
+        ocrText: inlineText,
         summary: row.summary,
         mood: typeof parsed.mood === 'string' ? parsed.mood : '',
       });
+    }
+    if (emptyTextIds.length) {
+      const hydrated = hydrateDerivedCaptureText(this.db, emptyTextIds);
+      return out.map(item => (!item.ocrText.trim() && hydrated.has(item.id) ? { ...item, ocrText: hydrated.get(item.id)! } : item));
     }
     return out;
   }

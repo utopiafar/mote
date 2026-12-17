@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { resolveCaptureEventTime, type CaptureInput, type CaptureRecord, type EventTimeBasis } from '@mote/shared';
 import type { EvidenceStore as Store } from './evidence-store.js';
 import { localDayUtcBounds, normalizeTimeZone, splitIntervalByLocalDay } from './plugins/insight-dates.js';
+import { hydrateDerivedCaptureText, listAllShadowedIds } from './ingest-adapters.js';
 
 /** Read currently excluded source IDs from persisted `background-model-authorization`
  * settings when no live authorization callback is provided. */
@@ -373,14 +374,20 @@ export class FactStreamReader {
       .all(...params, limit) as { id: string }[];
     if (!rows.length) return [];
     const current = this.store.currentEvidenceIds(rows.map(row => row.id));
-    const ids = rows.map(row => row.id).filter(id => current.has(id));
+    const shadowed = listAllShadowedIds(this.store.db, this.store);
+    const ids = rows.map(row => row.id).filter(id => current.has(id) && !shadowed.has(id));
     if (!ids.length) return [];
     const records = this.store.evidence(ids);
+    const emptyTextIds = records.filter(r => !(r.ocrText ?? '').trim()).map(r => r.id);
+    const hydrated = emptyTextIds.length ? hydrateDerivedCaptureText(this.store.db, emptyTextIds) : new Map<string, string>();
     const byId = new Map(records.map(record => [record.id, record]));
     const result: NormalizedFact[] = [];
     for (const id of ids) {
       const record = byId.get(id);
-      if (record) result.push(normalizeCaptureFact(record));
+      if (!record) continue;
+      const fact = normalizeCaptureFact(record);
+      const extra = !fact.text ? hydrated.get(id) : undefined;
+      result.push(extra ? { ...fact, text: extra } : fact);
     }
     return result;
   }
@@ -404,17 +411,22 @@ export class FactStreamReader {
     const lastSeenKey = new Map<string, number>();
     let totalMatched = 0;
 
+    const shadowed = listAllShadowedIds(this.store.db, this.store);
     const flushBatch = (batchIds: string[]) => {
       if (!batchIds.length) return;
       const current = this.store.currentEvidenceIds(batchIds);
-      const liveIds = batchIds.filter(id => current.has(id));
+      const liveIds = batchIds.filter(id => current.has(id) && !shadowed.has(id));
       if (!liveIds.length) return;
       const records = this.store.evidence(liveIds);
+      const emptyTextIds = records.filter(r => !(r.ocrText ?? '').trim()).map(r => r.id);
+      const hydrated = emptyTextIds.length ? hydrateDerivedCaptureText(this.store.db, emptyTextIds) : new Map<string, string>();
       const byId = new Map(records.map(r => [r.id, r]));
       for (const id of liveIds) {
         const record = byId.get(id);
         if (!record) continue;
-        const fact = normalizeCaptureFact(record);
+        const baseFact = normalizeCaptureFact(record);
+        const extra = !baseFact.text ? hydrated.get(id) : undefined;
+        const fact = extra ? { ...baseFact, text: extra } : baseFact;
         totalMatched++;
         if (dedupeWindowMs > 0 && fact.source !== 'notification' && fact.source !== 'note') {
           const ts = Date.parse(fact.occurredAt);

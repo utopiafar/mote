@@ -42,6 +42,8 @@ import type {ConfigService} from './config-service.js';
 import {processingConfigDomain} from './config.js';
 import {processingConfigurationSchema,defaultProcessingConfiguration,type ProcessingConfiguration} from './processing-configuration.js';
 import {isDeepStrictEqual} from 'node:util';
+import {extractTranscriptText,isCaptureShadowed,mapFileArtifactKindToOutputKind} from './ingest-adapters.js';
+import {IngestPipeline} from './ingest-pipeline.js';
 import {effectiveProcessorParameters} from './file-processors.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
 import {BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS,type ModelConnection} from './background-model-authorization.js';
@@ -852,7 +854,14 @@ export class FileProcessing {
     // A confirmed response can release a newer configuration that waited behind it.
     // Unknown calls retain their row, and user-cancelled jobs never match this transition.
     for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE error IN ('processor_still_running','processor_response_unknown') AND (state='blocked' OR summary_state='blocked')").all())if(!this.processorWaits(String(row.capture_id)).length)this.files.store.db.prepare("UPDATE file_jobs SET state=CASE WHEN state='blocked' THEN 'waiting' ELSE state END,summary_state=CASE WHEN summary_state='blocked' THEN 'waiting' ELSE summary_state END,error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);
-    const ordered=orderFileJobsDualLane(selectDualLaneFileJobs(this.files.store.db,Date.now()).filter(job=>!this.imageControl?.owns(job.captureId)));
+    const ordered=orderFileJobsDualLane(selectDualLaneFileJobs(this.files.store.db,Date.now()).filter(job=>{
+      if(this.imageControl?.owns(job.captureId))return false;
+      if(isCaptureShadowed(this.files.store,job.captureId)){
+        this.files.store.db.prepare("UPDATE file_jobs SET state='skipped',summary_state='skipped',error='shadowed_duplicate' WHERE capture_id=?").run(job.captureId);
+        return false;
+      }
+      return true;
+    }));
     return ordered.map(job=>this.enqueue(job.captureId,job.state==='succeeded'?'summary':'pipeline')).filter((id):id is string=>Boolean(id));
   }
   async tick(){await this.runtime.ready;if(this.stopping||this.closing)return;const revision=this.saved.revision,first=this.prepare();await this.imageControl?.tick();if(this.stopping||this.closing||revision!==this.saved.revision)return;await this.engine.drain([...new Set([...first,...this.prepare()])]);if(this.stopping||this.closing||revision!==this.saved.revision)return;const summaries=first.flatMap(id=>{const step=this.engine.get(id);return step?this.engine.list({operationId:step.operationId,kind:'files.summary',limit:100}).items.map(s=>s.id):[];});await this.engine.drain([...this.prepare(),...summaries]);}
@@ -899,6 +908,13 @@ export class FileProcessing {
         db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
           VALUES(?,'','file_coverage','1',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,updated_at=excluded.updated_at`)
           .run(`file_coverage:${id}`,coverage,now,now);
+      }
+    }
+    const outputKind=mapFileArtifactKindToOutputKind(kind);
+    if(outputKind&&db.prepare('SELECT 1 FROM items WHERE id=?').get(id)){
+      const text=extractTranscriptText(transcript,payload);
+      if(text){
+        try{new IngestPipeline(db,{skipOverlay:true}).recordOutput({itemId:id,kind:outputKind,revision,contentText:text,metadata:{sourceArtifactKind:kind,artifactId}});}catch{/* keep legacy artifact commit intact */}
       }
     }
     return artifactId;
