@@ -13,7 +13,7 @@ export const operationProjectionSchemaInstallation={
 export type OperationMembership={generation?:{slot:string;version:string};optional?:boolean};
 export type OperationProgressRow={
  id:string;created_at:number;updated_at:number;total:number;not_scheduled:number;
- waiting:number;running:number;blocked:number;succeeded:number;failed:number;cancelled:number;stale:number;
+ waiting:number;running:number;blocked:number;succeeded:number;failed:number;cancelled:number;superseded:number;
  state:OperationState;kind:string;
 };
 
@@ -195,7 +195,7 @@ export const OPERATION_PROGRESS_SELECT_SQL=`
   SUM(CASE WHEN m.state='succeeded' THEN 1 ELSE 0 END) AS succeeded,
   SUM(CASE WHEN m.state='failed' AND m.optional=0 THEN 1 ELSE 0 END) AS failed,
   SUM(CASE WHEN m.state='cancelled' AND m.optional=0 THEN 1 ELSE 0 END) AS cancelled,
-  SUM(CASE WHEN m.state='stale' AND m.optional=0 THEN 1 ELSE 0 END) AS stale`;
+  SUM(CASE WHEN m.state='superseded' AND m.optional=0 THEN 1 ELSE 0 END) AS superseded`;
 
 export const OPERATION_STATE_CASE_SQL=`CASE
   WHEN total=not_scheduled THEN 'skipped'
@@ -203,7 +203,7 @@ export const OPERATION_STATE_CASE_SQL=`CASE
   WHEN waiting>0 THEN 'waiting'
   WHEN failed>0 THEN 'failed'
   WHEN blocked>0 THEN 'blocked'
-  WHEN stale>0 THEN 'stale'
+  WHEN superseded>0 THEN 'superseded'
   WHEN cancelled>0 THEN 'cancelled'
   ELSE 'succeeded' END`;
 

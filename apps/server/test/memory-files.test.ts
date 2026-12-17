@@ -75,7 +75,7 @@ test('preferred corrected transcript supersedes old chunks and invalidates only 
   assert.throws(()=>memories.publish(memoryId),{statusCode:409});
   store.invalidateMemoryEvidence(a.id);
   assert.equal(memories.get(memoryId).status,'stale');assert.equal(memories.get(unrelated.id).status,'published');
-  assert.equal(pipeline.get(job.id).status,'failed');assert.equal(pipeline.get(job.id).batches[0].status,'invalidated');
+  assert.equal(pipeline.get(job.id).status,'superseded');assert.equal(pipeline.get(job.id).batches[0].status,'superseded');
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
   assert.equal(pipeline.create({evidenceIds:[corrected.chunkId]}).totalBatches,1);
   assert.throws(()=>pipeline.create({evidenceIds:[first.chunkId]}),{statusCode:409});
@@ -88,7 +88,7 @@ test('privacy removal of a parent file while extracting a chunk cannot resurrect
   const job=pipeline.create({evidenceIds:[first.chunkId]}),running=pipeline.run(job.id);await entered;
   files.forget(parent.id);assert.equal(files.evidence([first.chunkId]).length,0);assert.throws(()=>memories.get(prior.id),{statusCode:404});
   finish(result(first.chunkId));const done=await running;
-  assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');assert.equal(memories.list({includeStale:true}).length,0);
+  assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');assert.equal(memories.list({includeStale:true}).length,0);
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
 });
 

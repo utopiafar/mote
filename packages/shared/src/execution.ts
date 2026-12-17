@@ -7,13 +7,17 @@ import {z} from 'zod';
  * `execution` projects those current states into the shared scheduling vocabulary;
  * unsupported states are rejected.
  */
-export const runStatusSchema=z.enum(['waiting','queued','running','retry_wait','succeeded','failed','cancelled','skipped']);
+export const runStatusSchema=z.enum(['waiting','queued','running','retry_wait','succeeded','failed','cancelled','skipped','superseded']);
 export type RunStatus=z.infer<typeof runStatusSchema>;
+export const taskStateSchema=z.enum(['queued','running','waiting','superseded','succeeded','failed']);
+export type TaskState=z.infer<typeof taskStateSchema>;
+export const taskWaitReasonSchema=z.enum(['owner_question','model_config','dependency','paused_auth']);
+export type TaskWaitReason=z.infer<typeof taskWaitReasonSchema>;
 export const failureRecoverySchema=z.enum(['auto_retry','needs_action','permanent']);
 export type FailureRecovery=z.infer<typeof failureRecoverySchema>;
 export const failureScopeSchema=z.enum(['item','provider','system']);
 export type FailureScope=z.infer<typeof failureScopeSchema>;
-export const waitReasonSchema=z.enum(['dependency','provider_unavailable','user_confirmation','resource_limit','worker_offline','configuration','outcome_unknown']);
+export const waitReasonSchema=z.enum(['owner_question','model_config','dependency','paused_auth','provider_unavailable','user_confirmation','resource_limit','worker_offline','configuration','outcome_unknown']);
 export type WaitReason=z.infer<typeof waitReasonSchema>;
 export const executionActionSchema=z.enum(['continue','retry','reprocess','cancel']);
 export type ExecutionAction=z.infer<typeof executionActionSchema>;
@@ -66,6 +70,7 @@ export type DomainExecutionInput={
   errorCode?:unknown;
   error?:unknown;
   availableAt?:unknown;
+  waitReason?:unknown;
   inputVersion?:unknown;
   definitionVersion?:unknown;
   updatedAt?:unknown;
@@ -78,13 +83,14 @@ const numberValue=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger
 export function canonicalRunStatus(input:DomainExecutionInput):RunStatus {
   const value=stringValue(input.status??input.state);
   switch(value){
-    case 'waiting_for_model': case 'waiting_for_confirmation': case 'blocked': case 'waiting': return 'waiting';
+    case 'waiting_for_model': case 'waiting_for_input': case 'waiting_for_confirmation': case 'blocked': case 'waiting': case 'paused': return 'waiting';
     case 'pending': case 'queued': return 'queued';
-    case 'running': return 'running';
+    case 'running': case 'pausing': return 'running';
     case 'retry_wait': return 'retry_wait';
     case 'completed': case 'succeeded': return 'succeeded';
     case 'cancelled': return 'cancelled';
-    case 'skipped': case 'invalidated': case 'stale': return 'skipped';
+    case 'skipped': return 'skipped';
+    case 'superseded': case 'invalidated': case 'stale': return 'superseded';
     case 'failed': return 'failed';
     case 'interrupted': return 'queued';
     default: throw new Error('Unsupported domain execution state');
@@ -92,6 +98,7 @@ export function canonicalRunStatus(input:DomainExecutionInput):RunStatus {
 }
 
 function failureFor(input:DomainExecutionInput,status:RunStatus):TaskFailure|undefined {
+  if(status==='superseded')return undefined;
   const code=stringValue(input.errorCode)??(typeof input.error==='object'&&input.error&&'code' in input.error?stringValue((input.error as {code?:unknown}).code):undefined);
   if(!code)return undefined;
   const retryable=new Set(['provider_failed','model_failed','agent_response','timeout','network','rate_limited','worker_interrupted','provider_unavailable','provider_timeout','provider_network']);
@@ -114,10 +121,20 @@ function failureFor(input:DomainExecutionInput,status:RunStatus):TaskFailure|und
 function waitFor(input:DomainExecutionInput,status:RunStatus,failure?:TaskFailure):WaitCondition|undefined {
   if(status!=='waiting')return undefined;
   const code=failure?.code??stringValue(input.errorCode);
-  const reason:WaitReason=['rate_limited','processor_capacity','processor_still_running'].includes(code??'')?'resource_limit':['model_unconfigured','provider_unavailable','provider_authentication','provider_endpoint','provider_redirect'].includes(code??'')?'provider_unavailable':
-    code==='processor_response_unknown'?'outcome_unknown':['not_configured','processor_not_configured'].includes(code??'')?'configuration':code==='awaiting_confirmation'?'user_confirmation':code==='worker_offline'?'worker_offline':
-    code==='dependency'?'dependency':code==='configuration'?'configuration':'dependency';
-  return {reason,...(failure?.scope==='provider'?{resource:'configured-provider'}:{}),...(failure?.retryAfterMs!==undefined?{retryAfterMs:failure.retryAfterMs}:{}),...(reason==='outcome_unknown'?{requiredAction:'acknowledge_unknown_execution'}:{}),...(['model_unconfigured','provider_authentication','provider_endpoint','provider_redirect'].includes(code??'')?{requiredAction:'update_configuration'}:{})};
+  const explicit=waitReasonSchema.safeParse(input.waitReason);
+  const reason:WaitReason=explicit.success?explicit.data:
+    ['memory_owner_input_required','owner_question'].includes(code??'')?'owner_question':
+    ['configuration_changed','model_config'].includes(code??'')?'model_config':
+    ['paused','pausing','awaiting_activation','background_model_authorization_required','paused_auth'].includes(code??'')?'paused_auth':
+    ['rate_limited','processor_capacity','processor_still_running'].includes(code??'')?'resource_limit':
+    ['model_unconfigured','provider_unavailable','provider_authentication','provider_endpoint','provider_redirect'].includes(code??'')?'provider_unavailable':
+    code==='processor_response_unknown'?'outcome_unknown':
+    ['not_configured','processor_not_configured'].includes(code??'')?'configuration':
+    code==='awaiting_confirmation'?'user_confirmation':
+    code==='worker_offline'?'worker_offline':
+    code==='dependency'?'dependency':
+    code==='configuration'?'configuration':'dependency';
+  return {reason,...(failure?.scope==='provider'?{resource:'configured-provider'}:{}),...(failure?.retryAfterMs!==undefined?{retryAfterMs:failure.retryAfterMs}:{}),...(reason==='outcome_unknown'?{requiredAction:'acknowledge_unknown_execution'}:{}),...(['model_unconfigured','provider_authentication','provider_endpoint','provider_redirect','configuration_changed'].includes(code??'')?{requiredAction:'update_configuration'}:{})};
 }
 
 function actions(status:RunStatus, failure?:TaskFailure):ExecutionAction[] {
@@ -141,4 +158,14 @@ export function retryDelay(policy:RetryPolicy,attempt:number,random=Math.random)
   return Math.max(0,Math.round(Math.min(p.maxDelayMs,base-spread+spread*2*Math.min(1,Math.max(0,random())))));
 }
 
-export function isTerminal(status:RunStatus):boolean {return status==='succeeded'||status==='failed'||status==='cancelled'||status==='skipped';}
+/** Project any supported domain status into the canonical 6-state orthogonal task vocabulary. */
+export function canonicalTaskState(input:DomainExecutionInput):TaskState {
+  const status=canonicalRunStatus(input);
+  if(status==='retry_wait')return 'waiting';
+  if(status==='cancelled'||status==='skipped')return 'superseded';
+  return status;
+}
+
+export function isSupersededStatus(value:unknown):boolean {return value==='superseded';}
+
+export function isTerminal(status:RunStatus):boolean {return status==='succeeded'||status==='failed'||status==='cancelled'||status==='skipped'||status==='superseded';}

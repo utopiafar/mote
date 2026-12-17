@@ -73,8 +73,8 @@ test('HTTP composed personal policy reads context, reviews over 32 selected cand
  const verify=async()=>{
   const detailResponse=await api('GET','/api/memory-jobs/'+done.id);assert.equal(detailResponse.statusCode,200,detailResponse.body);const detail=detailResponse.json();
   const page=await api('GET','/api/memory-jobs');assert.equal(page.statusCode,200,page.body);const summary=page.json().items.find((row:{id:string})=>row.id===done.id);assert.ok(summary);
-  assert.equal(detail.outcome,'input_invalidated');assert.equal(detail.failedBatches,0);assert.equal(detail.invalidatedBatches,detail.totalBatches);assert.equal(detail.completedBatches,0);
-  assert.equal(summary.outcome,detail.outcome);assert.equal(summary.failedBatches,0);assert.equal(summary.invalidatedBatches,detail.invalidatedBatches);
+  assert.equal(detail.status,'superseded');assert.equal(detail.failedBatches,0);assert.equal(detail.supersededBatches,detail.totalBatches);assert.equal(detail.completedBatches,0);
+  assert.equal(summary.status,'superseded');assert.equal(summary.failedBatches,0);assert.equal(summary.supersededBatches,detail.supersededBatches);
   assert.equal(node.memories.list({limit:100}).length,0);assert.equal(calls.length,before,'a source correction must not authorize fresh model work');
   return detail;
  };

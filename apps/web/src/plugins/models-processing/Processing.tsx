@@ -13,7 +13,7 @@ import {WorkflowProcessing} from './WorkflowProcessing';
 import { Loading } from '../../Loading';
 
 const destinations:Record<string,Page>={'recording-sync':'connections','material-organizer':'library',image:'library',file:'files',capture:'timeline',memory:'assistantMemory',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library'};
-function Badge({state,reason}:{state:OperationState;reason?:string}){return <span className={'badge '+(['failed','blocked','stale'].includes(state)?'amber':state==='succeeded'?'green':'muted')}>{moteText(reason==='awaiting_confirmation'?'等待你确认':reason==='processor_response_unknown'?'处理结果未知':operationStateLabels[state])}</span>;}
+function Badge({state,reason}:{state:OperationState;reason?:string}){return <span className={'badge '+(['failed','blocked'].includes(state)?'amber':state==='succeeded'?'green':'muted')}>{moteText(reason==='awaiting_confirmation'?'等待你确认':reason==='processor_response_unknown'?'处理结果未知':operationStateLabels[state])}</span>;}
 function Progress({operation:o}:{operation:OperationSummary}){return <><p>{moteText('已完成 {0} / {1} 步',o.counts.succeeded,o.total-o.notScheduled-(o.optionalIssues??0))}{o.notScheduled>0&&' · '+moteText('{0} 步未安排',o.notScheduled)}{(o.optionalIssues??0)>0&&' · '+moteText('{0} 个可选步骤未完成',o.optionalIssues!)}</p><progress aria-label={moteText('处理进度')} value={o.counts.succeeded+o.notScheduled+(o.optionalIssues??0)} max={Math.max(1,o.total)}/></>;}
 
 function Detail({api,id,onClose,onNavigate,opener}:{api:Api;id:string;onClose:()=>void;onNavigate:(page:Page)=>void;opener:HTMLElement|null}){
@@ -64,7 +64,7 @@ function OperationsCentre({api,onNavigate}:{api:Api;onNavigate:(page:Page)=>void
   </section>}
   <section className="panel operations-panel">
    <div className="processing-filters">
-    <label>{moteText('任务状态')}<select aria-label={moteText('任务状态')} value={state} onChange={e=>{setGroup('');setState(e.target.value as OperationState|'');paging.reset();}}><option value="">{moteText('全部')}</option>{Object.entries(operationStateLabels).map(([value,label])=><option key={value} value={value}>{moteText(label)}</option>)}</select></label>
+    <label>{moteText('任务状态')}<select aria-label={moteText('任务状态')} value={state} onChange={e=>{setGroup('');setState(e.target.value as OperationState|'');paging.reset();}}><option value="">{moteText('全部')}</option>{Object.entries(operationStateLabels).filter(([value])=>value!=='stale').map(([value,label])=><option key={value} value={value}>{moteText(label)}</option>)}</select></label>
     <label>{moteText('任务类型')}<select aria-label={moteText('任务类型')} value={kind} onChange={e=>{setKind(e.target.value);paging.reset();}}><option value="">{moteText('全部')}</option>{Object.entries(operationKindLabels).map(([value,label])=><option key={value} value={value}>{moteText(label)}</option>)}</select></label>
     <button className="text-button" onClick={()=>onNavigate('settings')}>{moteText('模型与服务')}</button>
    </div>

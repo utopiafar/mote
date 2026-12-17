@@ -19,7 +19,7 @@ export type ImportMediaItem={fileId:string;format:{id:string;version:string;mime
 /** Archived media available for record attachment, with extraction owned by the host. */
 export type ImportHostMedia={path:string;relativePath:string;mimeType:string;contentAvailable:false;processing:'after_confirmation'};
 /** Counts original records, aggregating all receipt-selected recipes for each record. */
-export type ImportMemoryProgress={total:number;receipts:number;completed:number;pending:number;running:number;failed:number;waitingForModel:number;paused:number;cancelled:number;disabled:number;unavailable:number;jobIds:string[]};
+export type ImportMemoryProgress={total:number;receipts:number;completed:number;pending:number;running:number;failed:number;waitingForModel:number;paused:number;cancelled:number;disabled:number;unavailable:number;superseded:number;jobIds:string[]};
 export type ImportJob={
   imageProfileId?:string;
   id:string;operationId?:string;execution?:import('./execution.js').ExecutionEnvelope;name:string;instruction:string;sourceId:string;sourcePackId?:string;status:ImportStatus;

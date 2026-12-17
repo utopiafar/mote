@@ -124,7 +124,7 @@ test('MemoryPhaseOutputs.reconcileOrphans deactivates orphaned waiting memory.ph
   assert.equal(retired,1);
   assert.equal(ops.detail('memory:job-done').operation.state,'succeeded','after reconcile operation reflects completed state');
   const row=store.db.prepare('SELECT state,active FROM jobs WHERE id=?').get('memory-phase:orphan') as {state:string;active:number};
-  assert.equal(row.state,'stale');
+  assert.equal(row.state,'superseded');
   assert.equal(row.active,0);
 });
 

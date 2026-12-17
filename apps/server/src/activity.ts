@@ -13,17 +13,17 @@ type ActivityJob=MemoryJob;
 type JobMeta={id:string;createdAt:string;updatedAt:string;status:string;importId:string|null;continuationOf:string|null;directSources:string[];rootId:string;effectiveImportId:string|null;effectiveSources:string[];ancestors:Array<[string,number]>};
 type MemoryGroupEntry={id:string;sources:string[];jobIds:string[];ancestors:Array<[string,string,number]>;createdAt:string;updatedAt:string};
 
-const state=(value:string):WorkState=>({succeeded:'completed',completed:'completed',running:'running',importing:'running',preparing:'running',pausing:'running',waiting:'waiting',queued:'waiting',pending:'waiting',waiting_for_model:'needs_input',waiting_for_input:'needs_input',awaiting_confirmation:'needs_input',needs_configuration:'needs_input',blocked:'needs_input',paused:'needs_input',invalidated:'stale',stale:'stale',failed:'failed',unsupported:'failed',cancelled:'cancelled',skipped:'excluded'} as Record<string,WorkState>)[value]??'waiting';
-const terminal=new Set<WorkState>(['completed','excluded','cancelled']);
-const rankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'pausing' THEN 6 WHEN 'waiting_for_model' THEN 5 WHEN 'waiting_for_input' THEN 5 WHEN 'blocked' THEN 5 WHEN 'paused' THEN 5 WHEN 'invalidated' THEN 4 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'succeeded' THEN 0 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'skipped' THEN -2 ELSE 2 END`;
-const memoryRanks:Record<string,number>={running:6,pausing:6,waiting_for_model:5,waiting_for_input:5,paused:5,stale:4,invalidated:4,failed:3,queued:2,pending:2,waiting:2,completed:0,cancelled:-1};
+const state=(value:string):WorkState=>({succeeded:'completed',completed:'completed',running:'running',importing:'running',preparing:'running',pausing:'running',waiting:'waiting',queued:'waiting',pending:'waiting',waiting_for_model:'needs_input',waiting_for_input:'needs_input',awaiting_confirmation:'needs_input',needs_configuration:'needs_input',blocked:'needs_input',paused:'needs_input',superseded:'superseded',stale:'stale',failed:'failed',unsupported:'failed',cancelled:'cancelled',skipped:'excluded'} as Record<string,WorkState>)[value]??'waiting';
+const terminal=new Set<WorkState>(['completed','excluded','cancelled','superseded']);
+const rankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'pausing' THEN 6 WHEN 'waiting_for_model' THEN 5 WHEN 'waiting_for_input' THEN 5 WHEN 'blocked' THEN 5 WHEN 'paused' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'succeeded' THEN 0 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'skipped' THEN -2 WHEN 'superseded' THEN -3 ELSE 2 END`;
+const memoryRanks:Record<string,number>={running:6,pausing:6,waiting_for_model:5,waiting_for_input:5,paused:5,stale:4,failed:3,queued:2,pending:2,waiting:2,completed:0,cancelled:-1,superseded:-3};
 const memoryRankSql=(value:string)=>`CASE ${value} ${Object.entries(memoryRanks).map(([name,rank])=>`WHEN '${name}' THEN ${rank}`).join(' ')} ELSE 2 END`;
-const publicRankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'needs_input' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'waiting' THEN 2 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'excluded' THEN -2 ELSE CASE WHEN ${value} IS NULL THEN NULL ELSE 2 END END`;
+const publicRankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'needs_input' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'waiting' THEN 2 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'excluded' THEN -2 WHEN 'superseded' THEN -3 ELSE CASE WHEN ${value} IS NULL THEN NULL ELSE 2 END END`;
 const grantArraySql=(ref:string)=>`CASE WHEN json_type(${ref}.json,'$.automaticGrants')='array' THEN json_extract(${ref}.json,'$.automaticGrants') WHEN json_type(${ref}.json,'$.automaticGrant')='object' THEN json_array(json_extract(${ref}.json,'$.automaticGrant')) ELSE json('[]') END`;
-function aggregate(values:WorkState[]):WorkState {if(!values.length)return 'waiting';for(const candidate of ['running','needs_input','stale','failed','waiting'] as const)if(values.includes(candidate))return candidate;return values.includes('cancelled')?'cancelled':values.every(value=>value==='excluded')?'excluded':'completed';}
+function aggregate(values:WorkState[]):WorkState {if(!values.length)return 'waiting';for(const candidate of ['running','needs_input','stale','failed','waiting'] as const)if(values.includes(candidate))return candidate;return values.includes('cancelled')?'cancelled':values.every(value=>value==='superseded')?'superseded':values.every(value=>value==='excluded')?'excluded':'completed';}
 const goalKeys:Record<string,string>={image:moteText('理解图片'),file:moteText('整理文件'),capture:moteText('理解采集内容'),memory:moteText('整理记忆'),workflow:moteText('整理上下文'),import:moteText('导入资料'),query:moteText('回答问题'),insight:moteText('生成生活回顾'),embedding:moteText('准备检索资料'),'material-index':moteText('建立资料索引'),'recording-sync':moteText('同步录音'),'material-organizer':moteText('整理资料')};
 const destinations:Record<string,string>={image:'library',file:'files',capture:'timeline',memory:'memories',workflow:'timeline',import:'imports',query:'ask',insight:'insights',embedding:'ask','material-index':'library','recording-sync':'connections','material-organizer':'library'};
-function lifecycleEvents(id:string,value:WorkState,createdAt:string,updatedAt:string):WorkEvent[]{return [{id:id+':started',type:'work.started',at:createdAt},...(terminal.has(value)||value==='failed'? [{id:id+':ended',type:value==='completed'||value==='excluded'?'work.completed':value==='failed'?'work.failed':'work.cancelled',at:updatedAt} as WorkEvent]:value==='needs_input'?[{id:id+':needs-input',type:'work.needs_input',at:updatedAt} as WorkEvent]:[])];}
+function lifecycleEvents(id:string,value:WorkState,createdAt:string,updatedAt:string):WorkEvent[]{return [{id:id+':started',type:'work.started',at:createdAt},...(terminal.has(value)||value==='failed'? [{id:id+':ended',type:value==='completed'||value==='excluded'||value==='superseded'?'work.completed':value==='failed'?'work.failed':'work.cancelled',at:updatedAt} as WorkEvent]:value==='needs_input'?[{id:id+':needs-input',type:'work.needs_input',at:updatedAt} as WorkEvent]:[])];}
 
 // A material-specific authority loss can stop a pooled job while a sibling
 // still waits for an owner reply. Match the exact coverage row and question.
@@ -270,7 +270,7 @@ export class ActivityProjection {
      coalesce(json_array_length(b.json,'$.coverage'),0) cov_len,
      CASE WHEN coalesce(json_array_length(b.json,'$.coverage'),0)>0 THEN json_extract(b.json,'$.coverage') ELSE coalesce(json_extract(b.json,'$.evidenceRanges'),json('[]')) END cov_json
     FROM job_meta jm JOIN memory_batches b ON b.job_id=jm.id
-    WHERE jm.job_rank<5 AND jm.job_rank!=-1 AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
+    WHERE jm.job_rank<5 AND jm.job_rank NOT IN (-1,-3) AND coalesce(json_array_length(b.json,'$.supersededBy'),0)=0
    ),
    low_cov_rows AS MATERIALIZED (
     SELECT bf.id batch_id,bf.job_id,bf.fb_child,bf.cov_len,
@@ -285,17 +285,17 @@ export class ActivityProjection {
    ),
    batch_max AS (
     SELECT bf.job_id,
-     max(max(${memoryRankSql('bf.status')},CASE WHEN bf.status='invalidated' THEN 4 ELSE coalesce(cm.cov_rank,-1) END)) max_rank
+     max(CASE WHEN bf.status='superseded' THEN -3 ELSE max(${memoryRankSql('bf.status')},coalesce(cm.cov_rank,-3)) END) max_rank
     FROM low_batch_fields bf LEFT JOIN cov_max cm ON cm.batch_id=bf.id
     GROUP BY bf.job_id
    ),
    base_ranks AS MATERIALIZED (
     SELECT jm.id,jm.job_rank,jm.cancellation_cause,
-     CASE WHEN jm.job_rank=6 THEN 6 WHEN jm.job_rank=5 THEN CASE WHEN hr.job_id IS NOT NULL THEN 6 ELSE -2 END ELSE coalesce(bm.max_rank,-2) END batch_rank
+     CASE WHEN jm.job_rank=6 THEN 6 WHEN jm.job_rank=5 THEN CASE WHEN hr.job_id IS NOT NULL THEN 6 ELSE -3 END ELSE coalesce(bm.max_rank,-3) END batch_rank
     FROM job_meta jm LEFT JOIN high_running hr ON hr.job_id=jm.id LEFT JOIN batch_max bm ON bm.job_id=jm.id
    ),
    uncovered_candidates(id) AS MATERIALIZED (
-    SELECT id FROM base_ranks WHERE job_rank!=-1 AND max(job_rank,batch_rank)<2
+    SELECT id FROM base_ranks WHERE job_rank NOT IN (-1,-3) AND max(job_rank,batch_rank)<2
    ),
    required_ev(job_id,eid) AS (
     SELECT j.id,CAST(e.value AS TEXT)
@@ -313,8 +313,9 @@ export class ActivityProjection {
     CASE
      WHEN br.job_rank=-1 THEN
       CASE WHEN br.cancellation_cause='authority' AND EXISTS(SELECT 1 FROM memory_batches lb WHERE lb.job_id=br.id AND coalesce(json_array_length(lb.json,'$.supersededBy'),0)=0 AND ${pendingQuestion}) THEN 5 ELSE -1 END
+     WHEN br.job_rank=-3 THEN -3
      ELSE
-      max(br.job_rank,br.batch_rank,CASE WHEN uj.job_id IS NOT NULL THEN 2 ELSE -2 END)
+      max(br.job_rank,br.batch_rank,CASE WHEN uj.job_id IS NOT NULL THEN 2 ELSE -3 END)
     END rank
    FROM base_ranks br LEFT JOIN uncovered_jobs uj ON uj.job_id=br.id`).all(JSON.stringify(candidateJobIds)) as Array<{id:string;rank:number}>;
   for(const row of rankRows)jobRanks.set(row.id,Number(row.rank));
@@ -329,7 +330,7 @@ export class ActivityProjection {
 
   const summaries:Array<{id:string;updatedAt:string;rank:number}>=[];
   for(const group of groups.values()){
-   let rank=-2;
+   let rank=-3;
    for(const jobId of group.jobIds){
     const value=jobRanks.get(jobId)??2;
     if(value>rank)rank=value;
@@ -521,9 +522,9 @@ export class ActivityProjection {
    ),
    coverage AS MATERIALIZED (
     SELECT batch_id,job_id,idx,ref,
-     CASE WHEN batch_status='invalidated' THEN 'stale'
+     CASE WHEN batch_status='superseded' THEN 'superseded'
       WHEN cov_len>0 THEN CASE cstate WHEN 'checked' THEN 'completed' WHEN 'no_candidates' THEN 'completed' WHEN 'needs_context' THEN 'needs_input' WHEN 'needs_owner_input' THEN 'needs_input' WHEN 'pending' THEN 'waiting' ELSE coalesce(cstate,'waiting') END
-      ELSE CASE batch_status WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' WHEN 'running' THEN 'running' WHEN 'cancelled' THEN 'cancelled' ELSE 'waiting' END END state
+      ELSE CASE batch_status WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed' WHEN 'running' THEN 'running' WHEN 'cancelled' THEN 'cancelled' WHEN 'superseded' THEN 'superseded' ELSE 'waiting' END END state
     FROM raw_coverage
     WHERE NOT (fb_child IS NOT NULL AND coalesce(cstate,'')='needs_context')
    ),
@@ -537,15 +538,15 @@ export class ActivityProjection {
     UNION ALL ${sourceManifest} UNION ALL ${requestManifest} UNION ALL ${imported} UNION ALL ${plans}
    ),
    items AS (
-    SELECT item_key,CASE WHEN max(${publicRankSql('state')})>0 THEN max(${publicRankSql('state')}) WHEN count(state)=0 THEN 2 WHEN sum(${publicRankSql('state')}=-1)>0 THEN -1 WHEN min(${publicRankSql('state')})=-2 AND max(${publicRankSql('state')})=-2 THEN -2 ELSE 0 END rank
+    SELECT item_key,CASE WHEN max(${publicRankSql('state')})>0 THEN max(${publicRankSql('state')}) WHEN count(state)=0 THEN 2 WHEN sum(${publicRankSql('state')}=-1)>0 THEN -1 WHEN min(${publicRankSql('state')})=-3 AND max(${publicRankSql('state')})=-3 THEN -3 WHEN min(${publicRankSql('state')})=-2 AND max(${publicRankSql('state')})=-2 THEN -2 ELSE 0 END rank
     FROM records GROUP BY item_key
    ),
    states AS (
     SELECT rank FROM items UNION ALL SELECT ${memoryRankSql('status')} FROM selected WHERE status!='completed'
    )
    SELECT (SELECT min(created_at) FROM selected) created_at,(SELECT max(updated_at) FROM selected) updated_at,
-    (SELECT count(*) FROM items) total,(SELECT count(*) FROM items WHERE rank=0) completed,(SELECT count(*) FROM items WHERE rank IN (3,4)) failed,(SELECT count(*) FROM items WHERE rank=5) needs_input,(SELECT count(*) FROM items WHERE rank=-2) excluded,
-    (SELECT CASE WHEN max(rank)>0 THEN max(rank) WHEN sum(rank=-1)>0 THEN -1 WHEN min(rank)=-2 AND max(rank)=-2 THEN -2 ELSE 0 END FROM states) rank,
+    (SELECT count(*) FROM items) total,(SELECT count(*) FROM items WHERE rank=0) completed,(SELECT count(*) FROM items WHERE rank=3) failed,(SELECT count(*) FROM items WHERE rank=5) needs_input,(SELECT count(*) FROM items WHERE rank=-2) excluded,
+    (SELECT CASE WHEN max(rank)>0 THEN max(rank) WHEN sum(rank=-1)>0 THEN -1 WHEN min(rank)=-3 AND max(rank)=-3 THEN -3 WHEN min(rank)=-2 AND max(rank)=-2 THEN -2 ELSE 0 END FROM states) rank,
     (SELECT count(DISTINCT ref) FROM job_items) evidence,
     (SELECT count(DISTINCT o.memory_id) FROM all_outputs o JOIN memories m ON m.id=o.memory_id) memories,
     (SELECT count(*) FROM leaf_batches) branches,
@@ -605,11 +606,11 @@ export class ActivityProjection {
     const coverage=batch.coverage?.length?batch.coverage.flatMap((entry,ordinal)=>{
       if(entry.state==='needs_context'&&batch.contextFeedbackChildId)return [];
       const awaiting=job.status==='cancelled'&&job.cancellationCause==='authority'&&entry.state==='needs_owner_input'&&entry.questionId&&pendingQuestion(job.id,batch.id,ordinal);
-      return [{ref:entry.id,inputKey:entry.inputKey,state:awaiting?'needs_input' as WorkState:job.status==='cancelled'&&!['checked','no_candidates'].includes(entry.state)?'cancelled' as WorkState:batch.status==='invalidated'?'stale' as WorkState:entry.state==='checked'||entry.state==='no_candidates'?'completed' as WorkState:entry.state==='needs_context'||entry.state==='needs_owner_input'?'needs_input' as WorkState:state(entry.state)}];
+      return [{ref:entry.id,inputKey:entry.inputKey,state:awaiting?'needs_input' as WorkState:job.status==='cancelled'&&!['checked','no_candidates'].includes(entry.state)?'cancelled' as WorkState:batch.status==='superseded'?'superseded' as WorkState:entry.state==='checked'||entry.state==='no_candidates'?'completed' as WorkState:entry.state==='needs_context'||entry.state==='needs_owner_input'?'needs_input' as WorkState:state(entry.state)}];
     }):batch.evidenceRanges.map(range=>({ref:range.id,inputKey:undefined,state:job.status==='cancelled'&&batch.status!=='completed'?'cancelled' as WorkState:state(batch.status)}));
     for(const entry of coverage){const key=identity(entry.ref,entry.inputKey),values=items.get(key)??[];values.push(entry.state);items.set(key,values);}
     const unique=[...new Set(coverage.map(entry=>identity(entry.ref,entry.inputKey)))],resolved=unique.map(key=>aggregate(coverage.filter(entry=>identity(entry.ref,entry.inputKey)===key).map(entry=>entry.state)));
-    branches.push({id:batch.id,title:batch.workerGoal??job.workPackage?.goal??moteText('整理第 {0} 组资料',batch.index+1),state:job.status==='cancelled'&&job.cancellationCause==='authority'&&resolved.includes('needs_input')?'needs_input':job.status==='cancelled'&&(batch.status!=='completed'||resolved.includes('cancelled'))?'cancelled':state(batch.status)==='completed'&&resolved.includes('needs_input')?'needs_input':state(batch.status),progress:{mode:'determinate',unit:'records',total:unique.length,completed:resolved.filter(value=>value==='completed').length,failed:resolved.filter(value=>value==='failed'||value==='stale').length,needsInput:resolved.filter(value=>value==='needs_input').length,excluded:resolved.filter(value=>value==='excluded').length},artifactIds:batch.memoryIds.filter(memoryId=>Boolean(this.store.db.prepare('SELECT 1 FROM memories WHERE id=?').get(memoryId))),operationId:'memory:'+job.id});
+    branches.push({id:batch.id,title:batch.workerGoal??job.workPackage?.goal??moteText('整理第 {0} 组资料',batch.index+1),state:job.status==='cancelled'&&job.cancellationCause==='authority'&&resolved.includes('needs_input')?'needs_input':job.status==='cancelled'&&(batch.status!=='completed'||resolved.includes('cancelled'))?'cancelled':state(batch.status)==='completed'&&resolved.includes('needs_input')?'needs_input':state(batch.status),progress:{mode:'determinate',unit:'records',total:unique.length,completed:resolved.filter(value=>value==='completed').length,failed:resolved.filter(value=>value==='failed').length,needsInput:resolved.filter(value=>value==='needs_input').length,excluded:resolved.filter(value=>value==='excluded').length},artifactIds:batch.memoryIds.filter(memoryId=>Boolean(this.store.db.prepare('SELECT 1 FROM memories WHERE id=?').get(memoryId))),operationId:'memory:'+job.id});
    }
    // A queued input plan or an input without ranges must not count as completed.
    if(!batches.length)for(const ref of job.evidenceIds)items.get(identity(ref))!.push(state(job.status)==='completed'?'waiting':state(job.status));
@@ -627,7 +628,7 @@ export class ActivityProjection {
   }
   for(const key of pending){const values=items.get(key)??[];values.push('waiting');items.set(key,values);}
   const resolved=[...items.values()].map(values=>aggregate(values)),completed=resolved.filter(value=>value==='completed').length;
-  const progress:WorkProgress={mode:'determinate',unit:'records',total:items.size,completed,failed:resolved.filter(value=>value==='failed'||value==='stale').length,needsInput:resolved.filter(value=>value==='needs_input').length,excluded:resolved.filter(value=>value==='excluded').length};
+  const progress:WorkProgress={mode:'determinate',unit:'records',total:items.size,completed,failed:resolved.filter(value=>value==='failed').length,needsInput:resolved.filter(value=>value==='needs_input').length,excluded:resolved.filter(value=>value==='excluded').length};
   const status=aggregate([...resolved,...jobs.filter(job=>state(job.status)!=='completed').map(job=>state(job.status))]),createdAt=jobs[0].createdAt,updatedAt=jobs.reduce((latest,job)=>latest>job.updatedAt?latest:job.updatedAt,createdAt);
   for(const memoryId of memories)if(!this.store.db.prepare('SELECT 1 FROM memories WHERE id=?').get(memoryId))memories.delete(memoryId);
   const artifacts:WorkArtifact[]=memories.size?[{id:id+':memories',kind:'memory',title:moteText('已保存 {0} 条记忆',memories.size),count:memories.size,ref:'memories'}]:[];
@@ -637,7 +638,7 @@ export class ActivityProjection {
  private memoryList(group:MemoryGroupEntry):WorkActivity {
   const id=group.id,sources=group.sources;
   const imported=id.startsWith('memory-import:')?this.json<ImportJob>('import_jobs',id.slice('memory-import:'.length)):undefined;
-  const summary=this.cardStats(group,imported?.captureIds),status=({6:'running',5:'needs_input',4:'stale',3:'failed',2:'waiting',0:'completed','-1':'cancelled','-2':'excluded'} as Record<string,WorkState>)[summary.rank]??'waiting';
+  const summary=this.cardStats(group,imported?.captureIds),status=({6:'running',5:'needs_input',4:'stale',3:'failed',2:'waiting',0:'completed','-1':'cancelled','-2':'excluded','-3':'superseded'} as Record<string,WorkState>)[summary.rank]??'waiting';
   return {id,kind:'memory',goal:imported?moteText('整理 {0} 的记忆',imported.name):sources.length?moteText('整理 {0} 的记忆',sources.map(source=>this.sourceName(source)).join(' · ')):moteText('整理所选资料的记忆'),state:status,createdAt:summary.createdAt,updatedAt:summary.updatedAt,
    progress:{mode:'determinate',unit:'records',total:summary.total,completed:summary.completed,failed:summary.failed,needsInput:summary.needsInput,excluded:summary.excluded},branches:[],branchCounts:{total:summary.branches,running:summary.runningBranches,completed:summary.completedBranches},
    artifacts:summary.memories?[{id:id+':memories',kind:'memory',title:moteText('已保存 {0} 条记忆',summary.memories),count:summary.memories,ref:'memories'}]:[],evidence:{count:summary.evidence,refs:[]},events:[],destination:'memories',technical:{operationIds:summary.operations}};
@@ -665,7 +666,7 @@ export class ActivityProjection {
   }else if(operation.total>0){
    const scheduled=Math.max(0,operation.total-operation.notScheduled);
    if(scheduled>0){
-    progress={mode:'determinate',unit:'steps',total:scheduled,completed:operation.counts.succeeded,failed:operation.counts.failed+operation.counts.stale,needsInput:operation.counts.blocked,excluded:operation.notScheduled};
+    progress={mode:'determinate',unit:'steps',total:scheduled,completed:operation.counts.succeeded,failed:operation.counts.failed,needsInput:operation.counts.blocked,excluded:operation.notScheduled};
    }
   }
   return {id,kind:operation.kind,goal,state:status,...(operation.waitingReason?{waitingReason:operation.waitingReason}:{}),createdAt,updatedAt,progress,branches:[],artifacts,evidence:{count:refs.length,refs:refs.slice(0,50),...(runId?{runId}:{})},events,destination:id.startsWith('workflow:actions:')?'actions':destinations[operation.kind]??'timeline',technical:{operationIds:[id],...(runId?{runId}:{})}};
@@ -755,11 +756,11 @@ export class ActivityProjection {
     (SELECT coalesce(json_group_array(json_object(
       'id',id,'lookup_id',lookup_id,'category',category,
       'op_created_at',op_created_at,'op_updated_at',op_updated_at,'total',total,'not_scheduled',not_scheduled,
-      'waiting',waiting,'running',running,'blocked',blocked,'succeeded',succeeded,'failed',failed,'cancelled',cancelled,'stale',stale,
+      'waiting',waiting,'running',running,'blocked',blocked,'succeeded',succeeded,'failed',failed,'cancelled',cancelled,'superseded',superseded,
       'op_state',op_state,'op_kind',op_kind
     )),'[]') FROM (
       SELECT r.id,r.lookup_id,r.category,
-       p.created_at AS op_created_at,p.updated_at AS op_updated_at,p.total,p.not_scheduled,p.waiting,p.running,p.blocked,p.succeeded,p.failed,p.cancelled,p.stale,p.state AS op_state,p.kind AS op_kind
+       p.created_at AS op_created_at,p.updated_at AS op_updated_at,p.total,p.not_scheduled,p.waiting,p.running,p.blocked,p.succeeded,p.failed,p.cancelled,p.superseded,p.state AS op_state,p.kind AS op_kind
       FROM page_rows r LEFT JOIN operation_projected p ON r.category='operation' AND p.id=r.id
       ORDER BY ${pageOrderBy}
     )) AS page_json`).get(...baseParams,limit+1,start) as Record<string,unknown>|undefined;
@@ -769,7 +770,7 @@ export class ActivityProjection {
    let work:WorkActivity;
    if(row.category==='memory')return this.memoryList(groups.get(String(row.id))!);
    else if(row.category==='query')work=this.queryRun(String(row.lookup_id));
-   else work=this.operation(this.operations.summaryFromRow({id:row.id,kind:row.op_kind,state:row.op_state,total:row.total,not_scheduled:row.not_scheduled,waiting:row.waiting,running:row.running,blocked:row.blocked,succeeded:row.succeeded,failed:row.failed,cancelled:row.cancelled,stale:row.stale,created_at:row.op_created_at,updated_at:row.op_updated_at}));
+   else work=this.operation(this.operations.summaryFromRow({id:row.id,kind:row.op_kind,state:row.op_state,total:row.total,not_scheduled:row.not_scheduled,waiting:row.waiting,running:row.running,blocked:row.blocked,succeeded:row.succeeded,failed:row.failed,cancelled:row.cancelled,superseded:row.superseded,created_at:row.op_created_at,updated_at:row.op_updated_at}));
    return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:[],evidence:{...work.evidence,refs:[]},events:[]};
   });
   return {items,nextCursor:rows.length>limit?start+limit:null,counts,...(related?{relation:{coverage:'partial' as const,...(args.materialId?{materialId:args.materialId}:{}),...(args.sourceId?{sourceId:args.sourceId}:{})}}:{})};
@@ -856,7 +857,7 @@ export class ActivityProjection {
   const blocked=ordered.find(s=>s.state==='blocked'||s.state==='failed');
   return {
    subjectItemId,
-   overallState:blocked?blocked.state:ordered.some(s=>s.state==='running')?'running':ordered.some(s=>s.state==='waiting'||s.state==='queued')?'waiting':ordered.some(s=>s.state==='succeeded'||s.state==='completed')?'completed':'not_started',
+   overallState:blocked?blocked.state:ordered.some(s=>s.state==='running')?'running':ordered.some(s=>s.state==='waiting'||s.state==='queued')?'waiting':ordered.some(s=>s.state==='succeeded'||s.state==='completed')?'completed':ordered.some(s=>s.state==='superseded')?'superseded':'not_started',
    blockedReason:blocked?.blockedReason??null,
    nextRunAt:ordered.find(s=>s.nextRunAt)?.nextRunAt??null,
    stages:ordered,

@@ -68,7 +68,7 @@ test('a queued coding batch from an older profile cannot checkpoint the new extr
  const row=store.db.prepare('SELECT json FROM memory_batches WHERE job_id=?').get(job.id) as {json:string};
  const batch=JSON.parse(row.json);batch.chunks[0].profileVersion='coding-memory@0';
  store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(JSON.stringify(batch),batch.id);
- const failed=await pipeline.run(job.id);assert.equal(failed.status,'failed');assert.equal(failed.errorCode,'skill_changed');assert.equal(calls,0);
+ const failed=await pipeline.run(job.id);assert.equal(failed.status,'superseded');assert.equal(failed.errorCode,'skill_changed');assert.equal(calls,0);
  const current=pipeline.create({evidenceIds:[ack.id]});assert.equal(current.totalBatches,1);assert.equal((await pipeline.run(current.id)).status,'completed');assert.equal(calls,1);await pipeline.close();
 });
 test('host addresses unique exact coding quotes only inside authorized ranges, without repairing supplied offsets',async t=>{

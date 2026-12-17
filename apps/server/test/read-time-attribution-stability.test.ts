@@ -19,7 +19,6 @@ import {buildApp} from '../src/app.js';
 import {identityConfigSchema,type ConfigurationPlatformOptions} from '../src/config.js';
 import {importMemoryProgress} from '../src/import-memory-progress.js';
 import {materialId} from '../src/materials.js';
-import {isMemoryJobInputInvalidated} from '../src/memory-pipeline.js';
 import {DEFAULT_MEMORY_INPUT_SCOPE} from '../src/memory-input-authorization.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 
@@ -228,7 +227,7 @@ test('confirming OwnerIdentity preserves MaterialStore.input, conflict digest, c
   assert.notEqual(node.materials.input(declared.ref,['material'])!.fingerprint,inputAfter.fingerprint);
 });
 
-test('input_invalidated jobs project outcome consistently across state(), material-memory-work, memoryControl, and importMemoryProgress',async t=>{
+test('superseded jobs persist superseded directly across DB, state(), material-memory-work, memoryControl, and importMemoryProgress',async t=>{
   const node=await createNode(t,async()=>{throw Error('Unexpected model call');});
   node.sources.register({id:'generated-src',name:'Generated src',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
   const cap=await node.sources.upsert('generated-src',{
@@ -243,30 +242,36 @@ test('input_invalidated jobs project outcome consistently across state(), materi
   // Simulate formal source correction that invalidates the queued batch before execution.
   node.materials.correctContext(mat.id,mat.revision,'owner');
   const done=await node.memoryPipeline.run(job.id);
-  assert.equal(done.status,'failed');
-  assert.equal(done.outcome,'input_invalidated');
-  assert.equal(node.memoryPipeline.state(job.id).outcome,'input_invalidated');
-  assert.equal(isMemoryJobInputInvalidated(node.store.db,job.id),true);
+  assert.equal(done.status,'superseded');
+  assert.equal('outcome' in done,false);
+  assert.equal(done.execution?.status,'superseded');
+  assert.equal(done.execution?.failure,undefined);
+  assert.equal(JSON.parse(String(node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json)).status,'superseded');
+  assert.equal(node.memoryPipeline.state(job.id).status,'superseded');
 
-  // Terminal input_invalidated job stays tracked in memoryControl (un-cancelled claimed receipt contract)
-  // while importMemoryProgress classifies it under unavailable, not failed.
-  assert.equal(node.memoryBindingControl.port.pendingTail(),1);
+  // Terminal superseded job is excluded from pendingTail and counted under superseded (not failed).
+  assert.equal(node.memoryBindingControl.port.pendingTail(),0);
 
-  // importMemoryProgress classifies invalidated non-workPackage jobs under unavailable, not failed.
+  // importMemoryProgress classifies superseded non-workPackage jobs under superseded, not failed.
   node.store.db.prepare('INSERT OR REPLACE INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json,revoked_at) VALUES(?,?,?,?,1,?,?,NULL,NULL)')
     .run('generated-src',cap.id,DEFAULT_MEMORY_INPUT_SCOPE,cap.id,Date.now(),job.id);
+  const progressWithPending=importMemoryProgress(node.store,[cap.id])!;
+  assert.equal(progressWithPending.failed,0);
+  assert.equal(progressWithPending.pending,1);
+  // Once no newer pending authorization remains, the superseded job reports under superseded, not failed.
+  node.store.db.prepare('DELETE FROM memory_input_authorizations WHERE capture_id=? AND scope!=?').run(cap.id,DEFAULT_MEMORY_INPUT_SCOPE);
   const progress=importMemoryProgress(node.store,[cap.id])!;
   assert.equal(progress.failed,0);
-  assert.equal(progress.unavailable,1);
+  assert.equal(progress.superseded,1);
 
-  // MaterialMemoryWork parks input_invalidated under memory_job_input_invalidated (not memory_job_failed).
+  // MaterialMemoryWork parks superseded under memory_job_superseded (not memory_job_failed).
   node.store.db.prepare(`INSERT OR REPLACE INTO material_memory_requests(material_id,scope,revision,required_json,ready_at,job_id,error,input_key,auto_authorized,binding_json,context_time,source_required_json,input_fingerprint)
     VALUES(?,?,?,'["material"]',0,?,NULL,?,1,NULL,?, '["material"]',NULL)`)
     .run(mat.id,DEFAULT_MEMORY_INPUT_SCOPE,node.materials.get(mat.id)!.revision,job.id,cap.id,new Date().toISOString());
   await node.materialMemoryWork.drainBounded(node.memoryPipeline,true,10);
   const req=node.store.db.prepare('SELECT ready_at,error FROM material_memory_requests WHERE material_id=? AND scope=?').get(mat.id,DEFAULT_MEMORY_INPUT_SCOPE) as {ready_at:number;error:string};
   assert.equal(req.ready_at,Number.MAX_SAFE_INTEGER);
-  assert.equal(req.error,'memory_job_input_invalidated');
+  assert.equal(req.error,'memory_job_superseded');
 });
 
 test('ignoring or obsoleting memory owner questions unblocks waiting_for_input without masking remaining active questions',async t=>{

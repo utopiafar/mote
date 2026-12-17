@@ -91,9 +91,9 @@ test('a manual composition retains default dependencies without blocking an inde
     const revised=materials.publish({...initial,coverage:{state:'partial'},artifacts:[initial.artifacts[0],{...initial.artifacts[1],state:'failed',reason:'Generated failure'}]},{expectedRevision:first.revision});
     assert.equal(materials.input(revised.ref,['body'])!.fingerprint,body.fingerprint);
     const done=await pipeline.retry(job.id);
-    assert.equal(done.status,'failed');
+    assert.equal(done.status,'superseded');
     assert.equal(done.batches.find(batch=>batch.strategy?.recipe.id===recipe.id)?.status,'completed');
-    assert.equal(done.batches.find(batch=>batch.strategy?.recipe.id==='mote.personal-memory')?.status,'invalidated');
+    assert.equal(done.batches.find(batch=>batch.strategy?.recipe.id==='mote.personal-memory')?.status,'superseded');
     assert.deepEqual(calls,[['body']],'only the independently ready recipe may call the model');
     assert.equal(pipeline.get(job.id).memoryIds.length,0);
   }finally{await pipeline.close();}
@@ -127,9 +127,9 @@ test('body feedback retains its recipe pin when the same originals also belong t
     const revised=materials.publish({...initial,coverage:{state:'partial'},artifacts:[initial.artifacts[0],{...initial.artifacts[1],state:'failed',reason:'Generated unavailable summary'}]},{expectedRevision:first.revision});
     assert.equal(materials.input(revised.ref,['body'])!.fingerprint,body.fingerprint);
     const done=await pipeline.run(job.id);
-    assert.equal(done.status,'failed','the unavailable whole-material recipe remains visible as a failed composition');
+    assert.equal(done.status,'superseded','the unavailable whole-material recipe settles as superseded rather than failed');
     assert.equal(store.db.prepare("SELECT json_extract(json,'$.privateRetired') retired FROM memory_jobs WHERE id=?").get(job.id)!.retired,1,'invalidating the whole-material sibling retires shared package prose');
-    assert.ok(done.batches.filter(batch=>batch.strategy?.recipe.id==='mote.personal-memory').every(batch=>batch.status==='invalidated'));
+    assert.ok(done.batches.filter(batch=>batch.strategy?.recipe.id==='mote.personal-memory').every(batch=>batch.status==='superseded'));
     const parent=done.batches.find(batch=>batch.strategy?.recipe.id===recipe.id&&batch.supersededBy)!;assert.ok(parent);
     const child=done.batches.find(batch=>batch.replanRound===1)!;assert.ok(child);
     assert.deepEqual(parent.supersededBy,[child.id]);assert.equal(child.strategy?.recipe.id,recipe.id);assert.equal(child.status,'completed');

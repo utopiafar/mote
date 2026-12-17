@@ -310,7 +310,7 @@ test('speaker correction during Memory extraction fences the late response and c
  const pipeline=fixtureMemoryPipeline({store:f.store,memories,models:{configured:()=>true,model:()=> 'fixture'},phases:{query:async()=>{enter();await release;return {answer:JSON.stringify({memories:[{title:'Old attribution',statement:`Old speaker [${record.id}]`,uncertainty:'Generated',evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}],trace:[],runId:'generated-old-attribution'};}}});
  t.after(()=>pipeline.close());const job=pipeline.create({evidenceIds:[record.id]}),running=pipeline.run(job.id);await entered;
  reviews.nameSpeakers(f.id,{artifactId:record.fileEvidence!.artifactId,names:{SPEAKER_0:'Generated Carol'}});finish();
- const done=await running;assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');assert.equal(memories.list({includeStale:true}).length,0);
+ const done=await running;assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');assert.equal(memories.list({includeStale:true}).length,0);
  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_phase_outputs').get()!.n,0);
  assert.equal(pipeline.create({evidenceIds:[record.id]}).totalBatches,1,'corrected attribution remains eligible for fresh extraction');
 });
@@ -384,7 +384,7 @@ for(const correction of ['speaker','text'] as const)test(`formal ${correction} c
   if(proposal)reviews.confirm(f.id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
   else reviews.nameSpeakers(f.id,{artifactId,names:{SPEAKER_0:'Generated Carol'}});
   finish();
-  const done=await running;assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');
+  const done=await running;assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');
   assert.equal(memories.list({includeStale:true}).length,0);
   assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
   assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_phase_outputs').get()!.n,0);

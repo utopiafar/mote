@@ -163,7 +163,7 @@ function MemoryPageOwner({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     if(totalPages!==undefined&&page>totalPages)setPage(totalPages);
     else if(totalPages===undefined&&page>1&&activeLoaded&&!activeLoading&&activeError===undefined&&activeItems.length===0)setPage(current=>Math.max(1,current-1));
   },[activeError,activeItems.length,activeLoaded,activeLoading,page,totalPages]);
-  useEffect(()=>{if(!quick?.noteId||!job)return;if(job.status==='completed'){setManualMemoryIds(ids=>[...new Set([...ids,...job.memoryIds])]);setQuick(value=>value?{...value,state:'saved'}:value);refreshMemoryResources(api);}else if(job.status==='failed'||job.status==='cancelled'){setQuick(value=>value?{...value,state:'failed'}:value);}},[api,quick?.noteId,job?.id,job?.status]);
+  useEffect(()=>{if(!quick?.noteId||!job)return;if(job.status==='completed'){setManualMemoryIds(ids=>[...new Set([...ids,...job.memoryIds])]);setQuick(value=>value?{...value,state:'saved'}:value);refreshMemoryResources(api);}else if(job.status==='superseded'){setQuick(undefined);refreshMemoryResources(api);}else if(job.status==='failed'||job.status==='cancelled'){setQuick(value=>value?{...value,state:'failed'}:value);}},[api,quick?.noteId,job?.id,job?.status]);
   useEffect(()=>{if(quick?.state!=='saved')return;const timer=setTimeout(()=>setQuick(undefined),1200);return()=>clearTimeout(timer);},[quick?.state]);
   useEffect(()=>{if(selectedId&&!routeSelected&&activeLoaded&&!activeLoading&&!activeItems.some(item=>item.id===selectedId))setSelectedId(null);},[activeItems,activeLoaded,activeLoading,routeSelected,selectedId]);
 

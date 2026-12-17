@@ -886,7 +886,6 @@
   "厂商转写格式尚不支持": "The vendor transcript format is not supported.",
   "说话人数下限": "Minimum speakers",
   "说话人数上限": "Maximum speakers",
-  "资料已更新，本次结果失效": "The source changed; this result is no longer valid.",
   "预览文档范围": "Preview document scope",
   "我创建的": "Created by me",
   "我编辑过的": "Edited by me",
@@ -1276,5 +1275,6 @@
   "日历日程": "Calendar events",
   "长期记忆": "Long-term memories",
   "跟随系统默认": "Use system default",
-  "保存后立即生效，无需重启插件。": "Takes effect immediately after saving without restarting the plugin."
+  "保存后立即生效，无需重启插件。": "Takes effect immediately after saving without restarting the plugin.",
+  "已更新至新版本": "Superseded"
 }

@@ -4,7 +4,7 @@ import type {DesktopApi,Status} from './contracts';
 import type {DesktopPage} from './navigation';
 import {showSkeleton,showLoadingLine} from './loading-ui';
 
-const stateNames:Record<WorkState,string>={waiting:'等待开始',running:'正在进行',needs_input:'需要处理',completed:'已完成',failed:'未能完成',cancelled:'已停止',stale:'资料变化，需要重新检查',excluded:'按设置跳过'};
+const stateNames:Record<WorkState,string>={waiting:'等待开始',running:'正在进行',needs_input:'需要处理',completed:'已完成',failed:'未能完成',cancelled:'已停止',stale:'资料变化，需要重新检查',superseded:'已更新至新版本',excluded:'按设置跳过'};
 const stageNames={preparing:'准备资料',planning:'组织工作',searching:'查找资料',checking:'交叉核对',organizing:'整理结果',saving:'保存成果',finished:'工作完成'};
 export function workProgressText(work:WorkActivity):string{
   const progress=work.progress;

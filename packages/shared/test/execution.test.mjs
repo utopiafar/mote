@@ -6,7 +6,12 @@ test('current domain states have explicit execution projections',()=>{
   assert.equal(canonicalRunStatus({state:'completed'}),'succeeded');
   assert.equal(canonicalRunStatus({status:'waiting_for_model',errorCode:'model_unconfigured'}),'waiting');
   assert.equal(canonicalRunStatus({state:'interrupted'}),'queued');
-  assert.equal(canonicalRunStatus({state:'stale'}),'skipped');
+  assert.equal(canonicalRunStatus({state:'stale'}),'superseded');
+  assert.equal(canonicalRunStatus({state:'superseded'}),'superseded');
+  const sup=executionEnvelope({status:'superseded',errorCode:'evidence_changed',attempts:1});
+  assert.equal(sup.status,'superseded');assert.equal(sup.failure,undefined);assert.deepEqual(sup.allowedActions,[]);
+  const ownerWait=executionEnvelope({status:'waiting_for_input',errorCode:'memory_owner_input_required',waitReason:'owner_question',attempts:1});
+  assert.equal(ownerWait.status,'waiting');assert.equal(ownerWait.waiting?.reason,'owner_question');
   const value=executionEnvelope({status:'waiting_for_model',attempts:2,errorCode:'model_unconfigured'});
   assert.equal(value.status,'waiting');
   assert.equal(value.waiting?.reason,'provider_unavailable');

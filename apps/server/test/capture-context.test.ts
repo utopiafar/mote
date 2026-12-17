@@ -100,7 +100,7 @@ test('a running interpretation cannot publish after its channel context changes 
   const runtime=new ProcessingRuntime(f.store,[],{},Date.now,undefined,f.materials,testScope(t));t.after(()=>runtime.close());let calls=0;
   runtime.registry.register({id:'fixture.channel-context',version:'1',lane:'semantic',async process(value){calls++;assert.deepEqual(value.observations[0].attributionContext?.sourceContexts?.[0].captureIds,[input.id]);updateCaptureContext(f.store,f.sources,input.deviceId,'activity',{expectedVersion:1,description:'Generated second scope'});return [{kind:'generated',text:'Generated stale interpretation',metadata:{}}];}});
   const id=runtime.enqueue([{name:'channel',processor:'fixture.channel-context',inputs:[input.id]}]).channel;await runtime.tick();
-  const job=runtime.view().jobs.find(job=>job.id===id)!;assert.equal(calls,1);assert.equal(job.state,'stale');assert.deepEqual(job.outputs,[]);
+  const job=runtime.view().jobs.find(job=>job.id===id)!;assert.equal(calls,1);assert.equal(job.state,'superseded');assert.deepEqual(job.outputs,[]);
   assert.equal(captureSchema.safeParse({...capture('screen'),metadata:{version:1,observedAt:at,sourceContext:{sourceId:'generated-other-device',description:'Forged'}}}).success,false);
 });
 

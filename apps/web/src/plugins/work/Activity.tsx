@@ -62,7 +62,7 @@ function OperationStepsPanel({api,operationId,onRetried}:{api:Api;operationId:st
    {data.operation.kind==='material-index'&&data.operation.state==='failed'&&<div className="processing-actions"><button className="button subtle" disabled={retryBusy} onClick={()=>void retryIndex()}>{moteText('仅重试检索索引')}</button></div>}
    {data.steps.length?<div className="activity-steps-list">{data.steps.map(step=>{
     const badgeState=step.notScheduled?'skipped':step.state;
-    const tone=['failed','blocked','stale'].includes(badgeState)?'amber':badgeState==='succeeded'?'green':'muted';
+    const tone=['failed','blocked'].includes(badgeState)?'amber':badgeState==='succeeded'?'green':'muted';
     const badgeLabel=step.reason==='awaiting_confirmation'?'等待你确认':step.reason==='processor_response_unknown'?'处理结果未知':operationStateLabels[badgeState];
     const nextRun=step.state==='waiting'?formatNextAvailableAt(step.availableAt):undefined;
     return <article key={step.id} className="activity-step-row">

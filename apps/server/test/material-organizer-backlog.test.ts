@@ -47,7 +47,7 @@ for(const change of ['revision','delete','attachment'] as const)test(`a source-i
  else await new FileAttachments(files).prepare(parent.id,original.id,{mimeType:'text/plain'},()=>{});
  release();await running;
  const id=materialId('generated','parent');assert.equal(materials.get(id),undefined,'the old in-flight snapshot must not publish');
- assert.ok(store.db.prepare("SELECT 1 FROM jobs WHERE kind='material.organizer' AND state='stale'").get());
+ assert.ok(store.db.prepare("SELECT 1 FROM jobs WHERE kind='material.organizer' AND state='superseded'").get());
  await organizers.tick(200);
  if(change==='revision')assert.match(materials.read(id).text,/Generated current revision/);
  else if(change==='attachment')assert.equal(materials.get(id)!.memberCount,2);
@@ -56,7 +56,7 @@ for(const change of ['revision','delete','attachment'] as const)test(`a source-i
  assert.equal(operation.state,'succeeded','the current replacement, not its stale predecessor, defines task status');
  const detail=operations.detail(operation.id);
  assert.equal(detail.steps.filter(step=>step.current).length,1);
- assert.ok(detail.steps.some(step=>!step.current&&step.state==='stale'),'obsolete work remains in history');
+ assert.ok(detail.steps.some(step=>!step.current&&step.state==='superseded'),'obsolete work remains in history');
 });
 
 test('restart repairs legacy organizer membership without rerunning successful or stale steps',async t=>{
@@ -69,9 +69,9 @@ test('restart repairs legacy organizer membership without rerunning successful o
  await organizers.close();await organizers.executor.close();
  // Reproduce the old read model: every generation was counted as current.
  const old=store.db.prepare('SELECT id FROM jobs WHERE operation_id=? ORDER BY created_at,id LIMIT 1').get(operation.id)!;
- store.db.prepare("UPDATE jobs SET state='stale',error='input_changed' WHERE id=?").run(old.id);
+ store.db.prepare("UPDATE jobs SET state='superseded',error='input_changed' WHERE id=?").run(old.id);
  store.db.prepare("UPDATE jobs SET slot='',generation='',active=1 WHERE operation_id=?").run(operation.id);
- assert.equal(new Operations(store).detail(operation.id).operation.state,'stale');
+ assert.equal(new Operations(store).detail(operation.id).operation.state,'superseded');
  const receipts=store.db.prepare('SELECT id,state,attempts,input FROM jobs ORDER BY id').all(),revision=materials.get(materialId('generated','legacy'))!.revision;
  const reopened=new Store(store.directory),currentMaterials=new MaterialStore(reopened),restarted=new MaterialOrganizerRuntime(reopened,currentMaterials);
  try{

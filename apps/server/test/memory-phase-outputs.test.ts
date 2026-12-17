@@ -106,7 +106,7 @@ test('retiring a sibling original preserves an independently authorized successf
  const run=()=>outputs.run({batchId:kept.id,jobId:job.id,phase:'extract' as const,inputHash:'generated-independent',generation:'frozen',signal:new AbortController().signal,validate:()=>store.isCurrentEvidence(originals[0].id),assertCommit:()=>assert.ok(store.isCurrentEvidence(originals[0].id)),execute:async()=>{calls++;return payload;}});
  assert.deepEqual(await run(),payload);const stepId=outputs.id(kept.id,'extract','generated-independent'),before=store.db.prepare('SELECT input_hash,output_hash,json FROM memory_phase_outputs WHERE step_id=?').get(stepId);
  store.invalidateMemoryEvidence(originals[1].id);
- assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(retired.id)!.json)).status,'invalidated');
+ assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(retired.id)!.json)).status,'superseded');
  assert.equal(store.db.prepare("SELECT json_extract(json,'$.privateRetired') retired FROM memory_jobs WHERE id=?").get(job.id)!.retired,1);
  assert.deepEqual(outputs.read(stepId,'generated-independent'),payload,'shared package prose retirement does not revoke independent batch output');
  await pipeline.close();store.close();open();

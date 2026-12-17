@@ -724,7 +724,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(step.state==='waiting'||step.state==='running')throw new ExecutionFailure('waiting',step.error??'semantic_processing_pending',step.availableAt>Date.now()?Math.max(1000,step.availableAt-Date.now()):60000);
     if(step.state!=='succeeded'){
       const receipt=executor.failure(step.id);
-      throw retainFailureContext(new ExecutionFailure(step.state==='stale'?'stale':step.state==='failed'?'permanent':'blocked',step.state==='blocked'?'semantic_processing_blocked':step.error??'semantic_processing_failed'),
+      throw retainFailureContext(new ExecutionFailure(step.state==='superseded'?'stale':step.state==='failed'?'permanent':'blocked',step.state==='blocked'?'semantic_processing_blocked':step.error??'semantic_processing_failed'),
         {...receipt,jobId:input.job.id,batchId:input.parentGrant.stepId,phase:'understanding',causeStepId:step.id,causeCode:receipt?.causeCode??step.error??'semantic_processing_failed',causeState:step.state});
     }
     const row=store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=?').get(jobs.conversation)!;

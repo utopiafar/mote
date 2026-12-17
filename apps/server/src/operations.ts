@@ -14,8 +14,8 @@ const summary=(row:Record<string,unknown>,title?:string):OperationSummary=>({id:
 
 function groupClause(group?:'active'|'attention'|'completed'){
  if(group==='active')return "state IN ('running','waiting')";
- if(group==='attention')return "state IN ('blocked','failed','stale')";
- if(group==='completed')return "state IN ('succeeded','cancelled','skipped')";
+ if(group==='attention')return "state IN ('blocked','failed')";
+ if(group==='completed')return "state IN ('succeeded','cancelled','skipped','superseded')";
  return '';
 }
 
@@ -62,8 +62,8 @@ export class Operations {
    SELECT
     COALESCE(SUM(CASE WHEN state='running' THEN 1 ELSE 0 END),0) AS running,
     COALESCE(SUM(CASE WHEN state='waiting' THEN 1 ELSE 0 END),0) AS waiting,
-    COALESCE(SUM(CASE WHEN state IN ('blocked','failed','stale') THEN 1 ELSE 0 END),0) AS attention,
-    COALESCE(SUM(CASE WHEN state IN ('succeeded','cancelled','skipped') THEN 1 ELSE 0 END),0) AS completed
+    COALESCE(SUM(CASE WHEN state IN ('blocked','failed') THEN 1 ELSE 0 END),0) AS attention,
+    COALESCE(SUM(CASE WHEN state IN ('succeeded','cancelled','skipped','superseded') THEN 1 ELSE 0 END),0) AS completed
    FROM projected`).get(...innerValues) as Record<string,unknown>|undefined;
   const counts:OperationStateCounts={running:Number(countRow?.running??0),waiting:Number(countRow?.waiting??0),attention:Number(countRow?.attention??0),completed:Number(countRow?.completed??0)};
   const rows=this.store.db.prepare(`${baseCte}

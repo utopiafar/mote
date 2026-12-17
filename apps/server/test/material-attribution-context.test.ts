@@ -274,7 +274,7 @@ test('Material correction stales raw, chunk and linked-excerpt semantic claims w
   assert.ok(materials.evidenceIds(corrected.ref).every(id=>materials.isCurrentEvidence(id)));assert.equal(files.isCurrentEvidence(chunkId),true);assert.equal(store.isCurrentEvidence(receipt.id),true);assert.equal(store.isCurrentEvidence(excerpt.id),true);
   assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),artifacts);assert.deepEqual(store.db.prepare('SELECT * FROM file_chunks').all(),chunks);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM file_evidence_links WHERE parent_id=?').get(audio.id)!.n,1);
   assert.equal(memories.readEvidence([excerpt.id])[0].attributionContext?.ownerRelation,'third_party');assert.notEqual(memoryEvidenceFingerprint(memories.readEvidence([receipt.id])[0]),oldFingerprint);assert.throws(()=>semanticClaim(memories,raw,'late raw result','memory',false,{[raw.id]:oldFingerprint}),{statusCode:409});
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batchId)!.json)).status,'invalidated');assert.equal(store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,changes);
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batchId)!.json)).status,'superseded');assert.equal(store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,changes);
 });
 
 test('source default change preserves existing raw semantic claims while fencing in-flight extraction',async t=>{

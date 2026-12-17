@@ -39,7 +39,7 @@ test('a capacity admission wait retires an old elapsed recovery deadline and rev
  f.engine.register({...base,validate:()=>current,admit:()=>available?undefined:new ExecutionFailure('waiting','rate_limited',2000),execute:async()=>{calls++;}});
  const id=f.engine.enqueue('generated:old-deadline','generated',{});f.store.db.prepare('UPDATE jobs SET recovery_deadline=1 WHERE id=?').run(id);
  await f.engine.drain([id]);assert.equal(f.engine.get(id)!.attempts,0);f.advance(100*86400000);await f.restart();
- f.engine.register({...base,validate:()=>current,execute:async()=>{calls++;}});current=false;await f.engine.drain([id]);assert.equal(f.engine.get(id)!.state,'stale');assert.equal(calls,0);
+ f.engine.register({...base,validate:()=>current,execute:async()=>{calls++;}});current=false;await f.engine.drain([id]);assert.equal(f.engine.get(id)!.state,'superseded');assert.equal(calls,0);
  current=true;const cancelled=f.engine.enqueue('generated:cancelled','generated',{});f.engine.cancel(cancelled);available=true;await f.engine.drain([cancelled]);assert.equal(f.engine.get(cancelled)!.state,'cancelled');assert.equal(calls,0);
 });
 

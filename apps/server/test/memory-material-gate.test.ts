@@ -88,9 +88,9 @@ test('a ready named source body admits partial Material anchor, then supersessio
   const next=f.publish(body+' New revision.','ready');f.work.observe(next.id,['source-body'],{inputKey:'generated-raw-input',change:'rebuild'});
   assert.equal(f.work.readyForMemory(partial.ref),false);
   release();const finished=await running;
-  assert.equal(finished.status,'failed');assert.equal(finished.batches[0].status,'invalidated');
+  assert.equal(finished.status,'superseded');assert.equal(finished.batches[0].status,'superseded');
   assert.equal(f.memories.list({includeStale:true}).length,0);
-  const retried=await f.pipeline.retry(job.id);assert.equal(retried.status,'failed');assert.equal(retried.batches[0].status,'invalidated');assert.equal(f.memories.list().length,0);
+  await assert.rejects(()=>f.pipeline.retry(job.id),{statusCode:409});assert.equal(f.memories.list().length,0);
   const currentAnchor=f.materials.evidenceIds(next.ref)[0];
   const fresh=f.pipeline.create({evidenceIds:[currentAnchor]});
   assert.equal((await f.pipeline.run(fresh.id)).status,'completed');

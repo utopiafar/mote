@@ -292,7 +292,7 @@ test('a new original revision fences a late extraction and a late Memory result 
   const next=await f.upload('2','1','2026-11-14T01:00:00Z');
   hold.release();await first;await f.settle(f.id);
   const stale=f.files.detail(f.id);
-  assert.equal(stale.job.state,'stale');assert.equal(stale.job.error,'input_changed');
+  assert.equal(stale.job.state,'superseded');assert.equal(stale.job.error,'input_changed');
   assert.equal(stale.artifacts.length,0);assert.equal(f.files.chunks(f.id).length,0,'a late extraction cannot publish into the superseded revision');
   assert.equal(f.files.readableFile(f.id),undefined,'the retired revision is not a current Ask file');
   const found=f.files.searchPage({query:'使用扣迪斯',limit:100}).items;
@@ -308,7 +308,7 @@ test('a new original revision fences a late extraction and a late Memory result 
   const job=pipeline.create({evidenceIds:[current[0].id]}),running=pipeline.run(job.id);await entered;
   const third=await f.upload('3','2','2026-11-14T02:00:00Z');
   finish(resultFor(current[0].id,current[0].ocrText));const done=await running;
-  assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');
+  assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');
   assert.equal(f.memories.list({includeStale:true}).length,0);
   assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);
   assert.equal(f.files.isCurrentEvidence(current[0].id),false);

@@ -66,5 +66,5 @@ export function BackgroundStatus({api}:{api:Api}){
 }
 export const matterLabel=(state:'active'|'paused'|'archived')=>moteText(state==='active'?'事项已启用':state==='paused'?'事项已暂停':'已归档');
 export function taskLabel(state:string){
- return moteText(state==='running'?'正在进行':state==='waiting'?'排队中':state==='succeeded'||state==='completed'?'已完成':state==='stale'?'已失效':state==='cancelled'?'已取消':state==='blocked'||state==='needs_input'?'需要你补充':state==='failed'?'失败':'未完成');
+ return moteText(state==='running'?'正在进行':state==='waiting'?'排队中':state==='succeeded'||state==='completed'?'已完成':state==='superseded'?'已更新至新版本':state==='stale'?'已失效':state==='cancelled'?'已取消':state==='blocked'||state==='needs_input'?'需要你补充':state==='failed'?'失败':'未完成');
 }

@@ -435,7 +435,7 @@ test('privacy deletion during a model run cannot resurrect memory or create a co
   let enter!:()=>void,finish!:(value:ReturnType<typeof result>)=>void;const entered=new Promise<void>(resolve=>enter=resolve);
   const pipeline=fixtureMemoryPipeline({store,memories,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>{enter();return new Promise(resolve=>finish=resolve);}}});t.after(()=>pipeline.close());
   const job=pipeline.create({evidenceIds:[a.id]}),running=pipeline.run(job.id);await entered;store.delete(a.id);finish(result(a.id));
-  const done=await running;assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');assert.equal(memories.list({includeStale:true}).length,0);assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM memory_checkpoints').get()!.n,0);
+  const done=await running;assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');assert.equal(memories.list({includeStale:true}).length,0);assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM memory_checkpoints').get()!.n,0);
 });
 
 test('recovery retries interrupted batches and commits memory with its checkpoint atomically',async t=>{
@@ -462,8 +462,9 @@ test('new revisions are queued and completed old batches become visibly invalida
   const pipeline=fixtureMemoryPipeline({store,memories,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>empty()}});t.after(()=>pipeline.close());
   const job=pipeline.create({evidenceIds:[a.id]});await pipeline.run(job.id);
   const b=await sources.upsert('generated',item('a','新的合成版本','2','2026-09-15T02:00:00Z'));
-  const invalid=pipeline.get(job.id);assert.equal(invalid.status,'failed');assert.equal(invalid.outcome,'input_invalidated');assert.equal(invalid.failedBatches,0);assert.equal(invalid.invalidatedBatches,1);assert.equal(invalid.execution?.status,'skipped');
-  const summary=pipeline.page().items.find(row=>row.id===job.id)!;assert.equal(summary.outcome,invalid.outcome);assert.equal(summary.failedBatches,0);assert.equal(summary.invalidatedBatches,1);assert.equal(summary.execution?.status,'skipped');assert.equal(summary.errorCode,'evidence_changed');
+  const invalid=pipeline.get(job.id);assert.equal(invalid.status,'superseded');assert.equal(invalid.failedBatches,0);assert.equal(invalid.supersededBatches,1);assert.equal(invalid.execution?.status,'superseded');assert.equal(invalid.execution?.failure,undefined);
+  assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json)).status,'superseded');
+  const summary=pipeline.page().items.find(row=>row.id===job.id)!;assert.equal(summary.status,'superseded');assert.equal(summary.failedBatches,0);assert.equal(summary.supersededBatches,1);assert.equal(summary.execution?.status,'superseded');assert.equal(summary.errorCode,'evidence_changed');
   assert.equal(pipeline.create({evidenceIds:[b.id]}).totalBatches,1);
   assert.throws(()=>memories.extract(fixtureMemoryResult(memories,result(a.id)),'fixture',{expectedFingerprints:{[a.id]:memoryEvidenceFingerprint(store.evidence([a.id])[0])}}),{statusCode:409});
 });
@@ -512,7 +513,7 @@ test('source changes prevent a second model call even when the first inner outpu
   const pipeline=fixtureMemoryPipeline({store,memories,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>{
     calls++;await sources.upsert('generated',item('a','已变更的合成资料','2','2026-09-15T02:00:00Z'));return {...empty(),answer:'malformed output'};
   }}});t.after(()=>pipeline.close());
-  const done=await pipeline.run(pipeline.create({evidenceIds:[a.id]}).id);assert.equal(done.status,'failed');assert.equal(done.batches[0].status,'invalidated');assert.equal(done.batches[0].errorCode,'evidence_changed');assert.equal(done.batches[0].attempts,1);assert.equal(calls,1);assert.equal(memories.list().length,0);
+  const done=await pipeline.run(pipeline.create({evidenceIds:[a.id]}).id);assert.equal(done.status,'superseded');assert.equal(done.batches[0].status,'superseded');assert.equal(done.batches[0].errorCode,'evidence_changed');assert.equal(done.batches[0].attempts,1);assert.equal(calls,1);assert.equal(memories.list().length,0);
 });
 
 test('quote diagnostics distinguish exact failure modes without retaining source or model text',async t=>{
@@ -795,15 +796,15 @@ test('Memory count triggers stay singular across restarts and match batch transi
  singleTriggers();countsMatch();requiredFields(job.id);
  for(let open=2;open<=3;open++){await pipeline.close();store.close();store=new Store(f.directory);memories=new MemoryStore(store);pipeline=fixtureMemoryPipeline(options());singleTriggers();countsMatch();requiredFields(job.id);}
  const mixed=pipeline.get(job.id),summary=pipeline.page().items.find(row=>row.id===job.id)!;
- assert.equal(mixed.status,'failed');assert.equal(mixed.outcome,'processing_failed');assert.equal(mixed.failedBatches,1);assert.equal(mixed.invalidatedBatches,1);assert.equal(mixed.errorCode,'memory_evaluation_incomplete');assert.equal(mixed.execution?.status,'failed');
- assert.equal(summary.failedBatches,1);assert.equal(summary.invalidatedBatches,1);assert.equal(summary.outcome,mixed.outcome);assert.equal(summary.execution?.status,'failed');assert.equal(summary.errorCode,mixed.errorCode);
+ assert.equal(mixed.status,'failed');assert.equal(mixed.failedBatches,1);assert.equal(mixed.supersededBatches,1);assert.equal(mixed.errorCode,'memory_evaluation_incomplete');assert.equal(mixed.execution?.status,'failed');
+ assert.equal(summary.failedBatches,1);assert.equal(summary.supersededBatches,1);assert.equal(summary.status,'failed');assert.equal(summary.execution?.status,'failed');assert.equal(summary.errorCode,mixed.errorCode);
  assert.deepEqual(batchRows(),before);assert.deepEqual(JSON.parse(String(store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json)),jobBefore);assert.equal(calls,1);
- await pipeline.close();pipeline=fixtureMemoryPipeline(options());assert.equal(pipeline.get(job.id).invalidatedBatches,1);assert.equal(calls,1,'repeat restart does not replay');
+ await pipeline.close();pipeline=fixtureMemoryPipeline(options());assert.equal(pipeline.get(job.id).supersededBatches,1);assert.equal(calls,1,'repeat restart does not replay');
  // Counters stay transactional for subsequent state transitions and deletion.
  store.db.exec('BEGIN');store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=?").run(clone.id);store.db.exec('ROLLBACK');assert.equal(pipeline.get(job.id).failedBatches,1);countsMatch();
- store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=?").run(clone.id);assert.equal(pipeline.get(job.id).failedBatches,0);assert.equal(pipeline.get(job.id).outcome,'input_invalidated');countsMatch();
+ store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=?").run(clone.id);pipeline.refreshOwnerInputWait(job.id);assert.equal(pipeline.get(job.id).failedBatches,0);assert.equal(pipeline.get(job.id).status,'superseded');countsMatch();
  store.db.prepare('DELETE FROM memory_batches WHERE id=?').run(clone.id);assert.equal(pipeline.get(job.id).totalBatches,1);countsMatch();
- for(const status of ['paused','cancelled']){store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status',?) WHERE id=?").run(status,job.id);assert.equal(pipeline.get(job.id).status,status);assert.equal(pipeline.get(job.id).outcome,undefined);countsMatch();}
+ for(const status of ['paused','cancelled']){store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status',?) WHERE id=?").run(status,job.id);assert.equal(pipeline.get(job.id).status,status);countsMatch();}
  // Deleting the job removes its batches and count row without leaving a stale aggregate.
  store.db.prepare('DELETE FROM memory_jobs WHERE id=?').run(job.id);assert.equal(store.db.prepare('SELECT 1 FROM memory_job_counts WHERE job_id=?').get(job.id),undefined);countsMatch();
  assert.throws(()=>pipeline.state(job.id),error=>error instanceof Error&&'statusCode' in error&&error.statusCode===404);

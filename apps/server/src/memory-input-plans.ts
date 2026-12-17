@@ -11,7 +11,7 @@ export const manualMemoryInputPlanSchema=z.object({materialId:z.string().regex(/
 export type ManualMemoryInputPlanRequest=z.infer<typeof manualMemoryInputPlanSchema>;
 export type ManualMemoryInputPlan=ManualMemoryInputPlanRequest&{id:string;jobId:string;resolvedInput?:MaterialInputPin;batchIds?:string[];coveredByBatchId?:string};
 export type MemoryPlanSummary={total:number;waiting:number;blocked:number;stale:number;completed:number};
-export type MemoryRecipeProgress={recipe:MemoryStrategyRef;inputs:MemoryPlanSummary;completedBatches:number;failedBatches:number;invalidatedBatches?:number;reasons:{code:string;required?:string[];materialRef?:string}[]};
+export type MemoryRecipeProgress={recipe:MemoryStrategyRef;inputs:MemoryPlanSummary;completedBatches:number;failedBatches:number;supersededBatches?:number;reasons:{code:string;required?:string[];materialRef?:string}[]};
 export class MemoryInputPlans {
  constructor(private store:Store){installSchemaPlan(store.db,[memoryInputPlansSchemaInstallation]);}
  list(jobId:string):ManualMemoryInputPlan[]{return this.store.db.prepare('SELECT json FROM memory_input_plans WHERE job_id=? ORDER BY rowid').all(jobId).map(row=>JSON.parse(String(row.json)));}

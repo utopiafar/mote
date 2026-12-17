@@ -22,7 +22,7 @@ function memoryPhaseOutputsSchema(db:DatabaseSync){
    CREATE TRIGGER IF NOT EXISTS memory_phase_batch_deleted AFTER DELETE ON memory_batches BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=old.id; END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_batch_retired AFTER UPDATE OF json ON memory_batches
-   WHEN json_extract(new.json,'$.status')='invalidated' OR coalesce(json_extract(new.json,'$.privateRetired'),0)=1 BEGIN
+   WHEN json_extract(new.json,'$.status')='superseded' OR coalesce(json_extract(new.json,'$.privateRetired'),0)=1 BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=new.id; END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_batch_completed AFTER UPDATE OF json ON memory_batches
    WHEN json_extract(new.json,'$.status')='completed' BEGIN
@@ -32,14 +32,14 @@ function memoryPhaseOutputsSchema(db:DatabaseSync){
      AND NOT EXISTS(SELECT 1 FROM memory_batches s WHERE s.job_id=new.job_id AND json_extract(s.json,'$.status') IN ('pending','running','failed'));
    END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_job_retired AFTER UPDATE OF json ON memory_jobs
-   WHEN json_extract(new.json,'$.status') IN ('cancelled','completed') BEGIN
+   WHEN json_extract(new.json,'$.status') IN ('cancelled','completed','superseded') BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id IN (SELECT id FROM memory_batches WHERE job_id=new.id); END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_dependency_removed AFTER DELETE ON memory_batch_dependencies BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=old.batch_id; END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_late_insert BEFORE INSERT ON item_artifacts
    WHEN new.kind='memory_phase_output' AND NOT EXISTS(SELECT 1 FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE b.id=new.item_id
-    AND json_extract(b.json,'$.status') NOT IN ('invalidated','completed') AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0
-    AND json_extract(j.json,'$.status') NOT IN ('cancelled','paused'))
+    AND json_extract(b.json,'$.status') NOT IN ('superseded','completed') AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0
+    AND json_extract(j.json,'$.status') NOT IN ('cancelled','paused','superseded'))
    BEGIN SELECT RAISE(ABORT,'Memory phase authority retired'); END;`);
 }
 
@@ -51,7 +51,7 @@ export function pruneCompletedMemoryPhaseOutputs(db:DatabaseSync){
   let removed=0;
   removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output'
     AND item_id IN (SELECT b.id FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id
-      WHERE json_extract(j.json,'$.status') IN ('completed','cancelled'))`).run().changes);
+      WHERE json_extract(j.json,'$.status') IN ('completed','cancelled','superseded'))`).run().changes);
   removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND revision='review'
     AND item_id IN (SELECT id FROM memory_batches WHERE json_extract(json,'$.status')='completed')`).run().changes);
   removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output'
@@ -72,9 +72,9 @@ export class MemoryPhaseOutputs {
   for(const row of this.store.db.prepare(`SELECT p.metadata_json AS json FROM item_artifacts p
    JOIN memory_batches b ON b.id=p.item_id JOIN memory_jobs j ON j.id=b.job_id
    WHERE p.kind='memory_phase_output' AND p.revision='extract' AND p.content_text=?
-    AND json_extract(b.json,'$.status')!='invalidated'
+    AND json_extract(b.json,'$.status')!='superseded'
     AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0
-    AND json_extract(j.json,'$.status')!='cancelled'
+    AND json_extract(j.json,'$.status') NOT IN ('cancelled','superseded')
    ORDER BY p.rowid DESC LIMIT 8`).all(inputHash) as {json:string}[]){
    try{
     const parsed=JSON.parse(row.json) as {output_hash:string;private:string};
@@ -134,9 +134,9 @@ export class MemoryPhaseOutputs {
    }catch{orphanIds.push(row.id);continue;}
    if(!jobId||!batchId){orphanIds.push(row.id);continue;}
    const jobStatus=db.prepare("SELECT json_extract(json,'$.status') status FROM memory_jobs WHERE id=?").get(jobId)?.status;
-   if(!jobStatus||['completed','failed','cancelled','waiting_for_input'].includes(String(jobStatus))){orphanIds.push(row.id);continue;}
+   if(!jobStatus||['completed','failed','cancelled','superseded','waiting_for_input'].includes(String(jobStatus))){orphanIds.push(row.id);continue;}
    const batchStep=db.prepare('SELECT state FROM jobs WHERE id=?').get(batchId) as {state?:string}|undefined;
-   if(!batchStep||['succeeded','failed','blocked','stale','cancelled'].includes(String(batchStep.state))){orphanIds.push(row.id);continue;}
+   if(!batchStep||['succeeded','failed','blocked','superseded','cancelled'].includes(String(batchStep.state))){orphanIds.push(row.id);continue;}
   }
   return this.engine.retireWaitingSteps(orphanIds,'orphaned');
  }

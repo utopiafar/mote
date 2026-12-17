@@ -76,6 +76,7 @@ const taskStatus={
  failed:()=>moteText('失败'),
  cancelled:()=>moteText('已取消'),
  skipped:()=>moteText('已跳过'),
+ superseded:()=>moteText('已更新至新版本'),
 } satisfies Record<Exclude<OperationState,'stale'>,()=>string>;
 
 /** The owner projection reads existing card, question and task state. Card

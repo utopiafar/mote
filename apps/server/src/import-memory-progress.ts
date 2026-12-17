@@ -1,10 +1,9 @@
 import type {ImportMemoryProgress} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
-import {isMemoryJobInputInvalidated} from './memory-pipeline.js';
 import type {MemoryWorkMember} from './memory-work-contract.js';
 
 type State=Exclude<keyof ImportMemoryProgress,'total'|'receipts'|'jobIds'>;
-const priority:State[]=['unavailable','failed','waitingForModel','running','pending','paused','cancelled','disabled','completed'];
+const priority:State[]=['unavailable','failed','waitingForModel','running','pending','paused','cancelled','disabled','completed','superseded'];
 const inputWaitErrors=new Set(['memory_context_required','memory_owner_material_required','image_disclosure_disabled']);
 type Chunk={id:string;key:string;offset:number;length:number;fingerprint:string};
 type Job={status:string;workPackage?:{inputs?:{ref:string;sourceId:string;inputKey:string;scope:string}[]};authorizedChunks:Chunk[];materialRefs:Record<string,string>};
@@ -32,7 +31,7 @@ function memberProgress(job:Job,batches:Batch[],checkpoints:Set<string>,sourceId
   if(complete)return 'completed';
   if(['cancelled','paused','pausing','waiting_for_model'].includes(job.status))return;
   if(leaves.some(batch=>batch.status==='failed'&&!inputWaitErrors.has(batch.errorCode??'')))return 'failed';
-  if(leaves.some(batch=>batch.status==='invalidated'&&!inputWaitErrors.has(batch.errorCode??'')))return 'unavailable';
+  if(leaves.some(batch=>batch.status==='superseded'&&!inputWaitErrors.has(batch.errorCode??'')))return 'superseded';
   if(leaves.some(batch=>batch.status==='running'))return 'running';
   if(leaves.some(batch=>batch.status==='pending'||inputWaitErrors.has(batch.errorCode??'')))return 'pending';
 }
@@ -40,7 +39,7 @@ function memberProgress(job:Job,batches:Batch[],checkpoints:Set<string>,sourceId
 /** Read-only projection of the original receipt queue. Never authorizes or creates work. */
 export function importMemoryProgress(store:Store,captureIds:readonly string[]):ImportMemoryProgress|undefined {
   if(!captureIds.length||!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_input_authorizations'").get())return;
-  const progress:ImportMemoryProgress={total:new Set(captureIds).size,receipts:0,completed:0,pending:0,running:0,failed:0,waitingForModel:0,paused:0,cancelled:0,disabled:0,unavailable:0,jobIds:[]};
+  const progress:ImportMemoryProgress={total:new Set(captureIds).size,receipts:0,completed:0,pending:0,running:0,failed:0,waitingForModel:0,paused:0,cancelled:0,disabled:0,unavailable:0,superseded:0,jobIds:[]};
   const records=new Map<string,State[]>(),jobs=new Set<string>(),receipts=new Set<string>(),jobValues=new Map<string,Job>();
   // json_each keeps large imports within SQLite's bound-parameter limit.
   const rows=store.db.prepare(`SELECT DISTINCT original.value AS id,c.id AS present,h.capture_id AS current_id,
@@ -73,12 +72,13 @@ export function importMemoryProgress(store:Store,captureIds:readonly string[]):I
       if(member==='completed'||status==='completed'&&!job?.workPackage)state='completed';
       else if(!row.authorized||row.revoked_at!==null&&row.revoked_at!==undefined)state='disabled';
       else if(member)state=member;
-      else if(status==='failed')state=row.job_id&&isMemoryJobInputInvalidated(store.db,String(row.job_id))?'unavailable':'failed';
+      else if(status==='superseded')state='superseded';
+      else if(status==='failed')state='failed';
       else if(status==='waiting_for_model')state='waitingForModel';
       else if(status==='running'||status==='pausing')state='running';
       else if(status==='paused')state='paused';
       else if(status==='cancelled')state='cancelled';
-      else if(row.error==='memory_job_input_invalidated')state='unavailable';
+      else if(row.error==='memory_job_superseded'||row.error==='shadowed_duplicate')state='superseded';
       else if(row.error)state='failed';
       else state='pending';
     }

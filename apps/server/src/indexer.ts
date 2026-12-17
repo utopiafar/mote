@@ -41,7 +41,7 @@ export class Indexer {
   private inputText(step:ExecutionStep){const id=String(step.input.evidenceId);if(step.kind==='embedding.file')return this.fileInput(id)!.text;const item=this.store.evidence([id])[0];if(item.source==='notification')return [item.appName,notificationEmbeddingText(item)].filter(Boolean).join('\n');return [item.appName,item.windowTitle,item.ocrText,...(item.mood===undefined?[]:[`User-provided mood: ${item.mood}`])].join('\n');}
   private project(step:ExecutionStep){
     if(!this.valid(step))return;
-    const id=String(step.input.evidenceId),retry=step.state==='waiting',failed=['failed','blocked','cancelled','stale'].includes(step.state)||retry&&!!step.error&&step.error!=='interrupted';
+    const id=String(step.input.evidenceId),retry=step.state==='waiting',failed=['failed','blocked','cancelled'].includes(step.state)||retry&&!!step.error&&step.error!=='interrupted';
     if(step.kind==='embedding.capture'){
       if(failed)this.store.db.prepare("UPDATE captures SET index_status='failed',index_error=?,attempts=? WHERE id=?").run(step.error??'embedding_failed',step.attempts,id);
       else if(retry)this.store.db.prepare("UPDATE captures SET index_status='pending',index_error=NULL WHERE id=?").run(id);

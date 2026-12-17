@@ -214,7 +214,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
             continue;
           }
         }
-        if(['paused','pausing','cancelled'].includes(job.status)){recordSkip(job.status);continue;}
+        if(['paused','pausing','cancelled','superseded'].includes(job.status)){recordSkip(job.status);continue;}
         if(job.status==='running'){recordSkip('already_running');continue;}
         if(!retryableBatches.length&&!hasRetryableInputPlan&&!isRetryableModelWait){
           if(failedBatches.length>0&&failedBatches.every(batch=>batch.errorCode==='memory_context_required')){
@@ -255,6 +255,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       if(batchId&&(target!==undefined||modelProfileId!==undefined))throw new StoreError('A batch retry requires the current model profile',400);
       if(quotaOnly&&modelProfileId===undefined)throw new StoreError('Select a replacement model profile for quota-waiting Memory work',400);
       const job=pipeline.get(id);
+      if(job.status==='superseded')throw new StoreError('Superseded memory job cannot be retried',409);
       if(target==='topics'||job.status==='completed'){
         if(batchId)throw new StoreError('Selected Memory batch is not available for retry',409);
         if(modelProfileId!==undefined)throw new StoreError('A model profile can only be selected for unfinished Memory extraction',409);

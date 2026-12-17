@@ -345,7 +345,7 @@ export class Actions {
   private job(key:string){return this.store.db.prepare('SELECT key,id,offset,length,fingerprint FROM action_jobs WHERE key=?').get(key) as Job|undefined;}
   private validJob(key:string){const job=this.job(key),record=job?this.read([job.id])[0]:undefined;if(!job||!record||!this.current(job.id)||fingerprint(record)!==job.fingerprint)return false;return true;}
   private admit(key:string,status='pending',attempts=0){
-    const state=({pending:'waiting',running:'running',completed:'succeeded',failed:'failed',stale:'stale',cancelled:'cancelled',blocked:'blocked'} as Record<string,ExecutionState>)[status]??'waiting';
+    const state=({pending:'waiting',running:'running',completed:'succeeded',failed:'failed',stale:'superseded',superseded:'superseded',cancelled:'cancelled',blocked:'blocked'} as Record<string,ExecutionState>)[status]??'waiting';
     const id=this.engine.enqueue('workflow:actions:'+key,'actions.extract',{jobKey:key},{id:'actions:'+key,initial:{state,attempts,availableAt:0}}),job=this.job(key);
     if(job){const record=this.read([job.id])[0],fileId=(record as CaptureRecord & {fileEvidence?:{captureId:string}}|undefined)?.fileEvidence?.captureId;linkOperationParent(this.store,(fileId?'file:'+fileId:'capture:'+job.id),'workflow:actions:'+key);}return id;
   }

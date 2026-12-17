@@ -1,6 +1,7 @@
 import {installSchemaPlan} from './schema-installation.js';
 import {evidenceDependenciesWithoutMaterialsInstallation,evidenceDependenciesWithMaterialsInstallation} from './asset-evidence-schema.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import {reconcileSupersededMemoryJobs} from './memory-evidence-revocation.js';
 export type EvidenceNode={kind:'capture'|'context_artifact'|'file_artifact'|'file_chunk'|'material_evidence'|'memory'|'memory_batch';id:string};
 function materialEvidenceInstalled(store:Store){
  return Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get());
@@ -41,6 +42,8 @@ export function invalidateRetiredFileEvidence(store:Store,captureId:string){
   WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='stale'`).run(new Date().toISOString(),JSON.stringify(ids.memory));
  db.prepare(`DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?))
   OR evidence_id IN (SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id IN (SELECT value FROM json_each(?)))`).run(JSON.stringify(ids.file_chunk),batches);
- db.prepare(`UPDATE memory_batches SET json=json_set(json,'$.status','invalidated','$.errorCode','evidence_changed')
-  WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='invalidated'`).run(batches);
+ const updatedBatches=db.prepare(`UPDATE memory_batches SET json=json_set(json,'$.status','superseded','$.errorCode','evidence_changed')
+  WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='superseded'
+  RETURNING id`).all(batches) as {id:string}[];
+ if(updatedBatches.length)reconcileSupersededMemoryJobs(db,updatedBatches.map(row=>String(row.id)),'evidence_changed');
 }

@@ -11,8 +11,8 @@ export const evidenceDependenciesSchema=z.object({
 }).strict();
 export type EvidenceDependencies=z.infer<typeof evidenceDependenciesSchema>;
 
-export const operationStepStateSchema=z.enum(['waiting','running','blocked','succeeded','failed','cancelled','stale']);
-export const operationStateSchema=z.enum([...operationStepStateSchema.options,'skipped']);
+export const operationStepStateSchema=z.enum(['waiting','running','blocked','succeeded','failed','cancelled','superseded']);
+export const operationStateSchema=z.enum([...operationStepStateSchema.options,'skipped','stale']);
 export type OperationState=z.infer<typeof operationStateSchema>;
 export type OperationCounts=Record<z.infer<typeof operationStepStateSchema>,number>;
 export type OperationStateCounts={running:number;waiting:number;attention:number;completed:number};
@@ -40,7 +40,7 @@ export const queryScopeSchema=z.discriminatedUnion('kind',[
 export type QueryScope=z.infer<typeof queryScopeSchema>;
 
 /** Product work is a read-only projection of host receipts, never inferred from log text. */
-export const workStateSchema=z.enum(['waiting','running','needs_input','completed','failed','cancelled','stale','excluded']);
+export const workStateSchema=z.enum(['waiting','running','needs_input','completed','failed','cancelled','stale','excluded','superseded']);
 export type WorkState=z.infer<typeof workStateSchema>;
 export type WorkStage='preparing'|'planning'|'searching'|'checking'|'organizing'|'saving'|'finished';
 export type WorkProgress=

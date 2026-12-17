@@ -171,7 +171,7 @@ test('T3-3-02 FactStreamReader & MoteContextPort hydrate derived PDF/transcript 
   store.db.prepare("UPDATE file_jobs SET auto_eligible=1,state='waiting',available_at=0 WHERE capture_id IN (?,?)").run(primaryAck.id, shadowAck.id);
   processing.prepare();
   const shadowJob = store.db.prepare('SELECT state,error FROM file_jobs WHERE capture_id=?').get(shadowAck.id) as { state: string; error: string };
-  assert.equal(shadowJob.state, 'skipped');
+  assert.equal(shadowJob.state, 'superseded');
   assert.equal(shadowJob.error, 'shadowed_duplicate');
 
   // Simulate derived transcript/document_text stored in file_artifacts (inline captures.json ocrText remains '')

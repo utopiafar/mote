@@ -434,7 +434,8 @@ export class FileStore {
     if(reference)extraction={status:'unsupported',reason:'Reference retention does not collect the file body.'};
     else if(transcript?.extraction)extraction=transcript.extraction;
     else if(transcript)extraction={status:transcript.coverage==='partial'?'partial':transcript.coverage==='none'?'unsupported':'ready',...(transcript.warnings?.length?{reason:transcript.warnings.join(' ').slice(0,1000)}:{})};
-    else if(job&&['failed','cancelled','stale'].includes(job.state))extraction={status:job.error==='unsupported_format'?'unsupported':'failed',reason:job.error??'File extraction failed.'};
+    else if(job&&job.state==='superseded')extraction={status:'unsupported',reason:job.error??'Superseded by a newer revision.'};
+    else if(job&&['failed','cancelled'].includes(job.state))extraction={status:job.error==='unsupported_format'?'unsupported':'failed',reason:job.error??'File extraction failed.'};
     else if(job&&['blocked','skipped'].includes(job.state)&&['unsupported_format','archive_only'].includes(job.error??''))extraction={status:'unsupported',reason:job.error??'File extraction is unavailable.'};
     else if(job?.state==='succeeded')extraction={status:'failed',reason:'Processing completed without an extracted body.'};
     else extraction={status:'pending',...(job?.error?{reason:job.error}:{})};
@@ -442,8 +443,8 @@ export class FileStore {
     if(reference)semantic={status:'unsupported',reason:'Reference retention does not collect the file body.'};
     else if(extraction.status==='unsupported'||extraction.status==='failed')semantic={status:extraction.status,reason:'Semantic processing requires an extracted body.'};
     else if(job?.summary_state==='succeeded')semantic={status:'partial',reason:'A summary was generated; complete semantic understanding is not established.'};
-    else if(job&&['failed','cancelled','stale'].includes(job.summary_state))semantic={status:'failed',reason:job.error??'Semantic processing did not complete.'};
-    else if(job&&['blocked','skipped'].includes(job.summary_state))semantic={status:'unsupported',reason:job.error??'File summary processing is unavailable.'};
+    else if(job&&['blocked','skipped','superseded'].includes(job.summary_state))semantic={status:'unsupported',reason:job.error??'File summary processing is unavailable.'};
+    else if(job&&['failed','cancelled'].includes(job.summary_state))semantic={status:'failed',reason:job.error??'Semantic processing did not complete.'};
     else semantic={status:'pending',reason:'Extraction does not establish semantic understanding.'};
     const configuration=this.embeddingConfiguration?.(),counts=db.prepare(`SELECT count(*) total,COALESCE(sum(CASE WHEN c.embedding IS NOT NULL AND c.embedding_model=? THEN 1 ELSE 0 END),0) completed,COALESCE(sum(CASE WHEN c.index_error IS NOT NULL THEN 1 ELSE 0 END),0) failed FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND ${activeChunks}`).get(configuration?.model??'',id)!;
     const total=Number(counts.total),completed=Number(counts.completed),failed=Number(counts.failed);let embedding:FileCoverage;

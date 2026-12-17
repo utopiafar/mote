@@ -960,7 +960,7 @@ export class AssistantFollowup {
    if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);this.pruneSettledAutomaticFollowup(task.operationId);await yieldTurn();active();continue;}
    const progress=this.batch.progress(batchId);
    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
-    const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='stale')?'stale':'blocked';
+    const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='superseded')?'stale':'blocked';
     const released=state==='blocked'?changes.releaseForSplit(batchId):[];
     if(state==='blocked')this.diagnostics?.record('agent.followup_rejected',{jobId:task.id,batchId,rejectReason:'batch_failed',
      sizes:{workItems:Number(row.work_count),released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
