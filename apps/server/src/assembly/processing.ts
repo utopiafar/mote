@@ -105,7 +105,7 @@ export function assembleLocalImages({plugins,mediaAssets,mediaPreparation,proces
       quiesce(){},async stop(){await mediaPreparation.stop('local-image');},dispose(){},
     }),
   });
-  plugins.registerBuild(local.build);
+  plugins.registerPlugin(local.registration);
   if(!plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))plugins.control.saveBuild({id:LOCAL_IMAGE_PROCESSING_INSTANCE,packageId:localImageProcessingSelection.packageId,
     installationId:randomUUID(),revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:'builtin-local-image'});
   imageProcessingServiceForAssembly(processing).bindLocalImages({selection:local.selection,media,usage});

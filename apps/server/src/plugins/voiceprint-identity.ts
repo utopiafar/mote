@@ -1,7 +1,5 @@
-import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type ServiceContract,type StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
-import type {TrustedPluginBuild} from '../plugin-center.js';
+import type {Context,Plugin} from '@deepseek-ai/cordis';
+import type {BundledCordisConfig,MotePluginRegistration} from '../plugin-center.js';
 import type {BuildSelection} from './plugin-control-store.js';
 import type {VoiceprintService} from '../voiceprints.js';
 
@@ -15,14 +13,8 @@ export interface VoiceprintIdentityPort {
   readonly service:VoiceprintService;
 }
 
-export const voiceprintIdentityContract:ServiceContract<VoiceprintIdentityPort>=serviceContract<VoiceprintIdentityPort>('mote.voiceprint-identity','1');
-export const voiceprintIdentityContribution={
-  id:'voiceprint-identity',version:voiceprintIdentitySelection.version,surface:'processing',runtime:'host',
-  provides:[{kind:'service',id:voiceprintIdentityContract.id,apiVersion:voiceprintIdentityContract.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
-
-/** Optional trusted plugin build wrapping VoiceprintService with Mote's standard
- * PluginCenter lifecycle & HostScope fencing (parallel to local-image-processing). */
+/** Optional local processing plugin wrapping `VoiceprintService` with Mote's
+ * unified Cordis `MotePluginRegistration` lifecycle. */
 export function createVoiceprintIdentityPlugin(service:VoiceprintService){
   let active=true;
   const port:VoiceprintIdentityPort=Object.freeze({
@@ -34,34 +26,25 @@ export function createVoiceprintIdentityPlugin(service:VoiceprintService){
     service,
   });
 
-  const factory=(context:HostPluginContext):PluginLifecycle=>{
-    let disposed=false;
-    const scope=context.scope;
-    const stop=(_reason?:StopReason)=>{active=false;};
-    const dispose=()=>{if(disposed)return;disposed=true;active=false;};
-    scope.defer(dispose);
-    return {
-      prepare(){scope.assertCurrent();},
-      start(){
-        scope.assertCurrent();
-        if(!disposed){
-          context.provide(voiceprintIdentityContribution.id,voiceprintIdentityContract,port);
-          active=true;
-        }
-      },
-      quiesce(){active=false;},
-      stop,
-      dispose,
-    };
-  };
+  const cordisPlugin:Plugin<BundledCordisConfig>={
+    name:voiceprintIdentitySelection.packageId,
+    apply(ctx:Context){
+      active=true;
+      ctx.effect(()=>()=>{active=false;},`${VOICEPRINT_IDENTITY_INSTANCE}:lifecycle`);
+    },
+  } as Plugin<BundledCordisConfig>;
 
-  const build:TrustedPluginBuild=Object.freeze({
+  const registration:MotePluginRegistration=Object.freeze<MotePluginRegistration>({
+    id:VOICEPRINT_IDENTITY_INSTANCE,
     packageId:voiceprintIdentitySelection.packageId,
+    name:'Voiceprint Identity',
     version:voiceprintIdentitySelection.version,
-    replacement:'hot',
-    contribution:voiceprintIdentityContribution,
-    factory,
+    defaultEnabled:false,
+    seedBuild:false,
+    capabilities:[{id:'processing.voiceprint',state:'verified'}],
+    cordisPlugin,
+    isActive:()=>active,
   });
 
-  return Object.freeze({build,port,factory,selection:voiceprintIdentitySelection,contract:voiceprintIdentityContract,contribution:voiceprintIdentityContribution});
+  return Object.freeze({registration,cordisPlugin,port,selection:voiceprintIdentitySelection});
 }

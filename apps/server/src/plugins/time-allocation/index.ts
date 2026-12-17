@@ -16,7 +16,7 @@ import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, MotePluginPage, MotePluginRegistration } from '../../plugin-center.js';
 import {
   createStandaloneInsightHarness,
   type CordisPluginRouteRegistration,
@@ -74,7 +74,7 @@ const TIME_ALLOCATION_DEFAULT_CONFIG: Readonly<Record<string, string | number | 
   workHoursEnd: 18,
 });
 
-const TIME_ALLOCATION_PAGE: BundledPluginPage = Object.freeze({
+const TIME_ALLOCATION_PAGE: MotePluginPage = Object.freeze({
   pageId: TIME_ALLOCATION_PAGE_ID,
   route: `#/${TIME_ALLOCATION_ROUTE}`,
   label: () => moteText('时间分配'),
@@ -381,7 +381,7 @@ export function createTimeAllocationCordisPlugin(overrides?: {
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
 export function createTimeAllocationHostPlugin(defaultEnabled = true) {
   const cordisPlugin = createTimeAllocationCordisPlugin();
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: TIME_ALLOCATION_BUILD_ID,
     packageId: TIME_ALLOCATION_PLUGIN_ID,
     name: () => moteText('时间分配'),
@@ -431,7 +431,7 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
     mount: routeRegistration.mount,
   });
 
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: TIME_ALLOCATION_BUILD_ID,
     packageId: TIME_ALLOCATION_PLUGIN_ID,
     name: () => moteText('时间分配'),

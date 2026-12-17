@@ -26,7 +26,6 @@ import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import type {ConnectorActivation} from './connectors/types.js';
 import type {ConnectorManifest} from './connectors/registry.js';
 import type {OutboundExportStatus} from './plugins/outbound-export-host.js';
-import {bundledConnector,bundledConnectorSelection} from './bundled-connectors.js';
 
 /** Hot connector host used by service-runtime ingress packages. */
 export type PluginConnectorHost={
@@ -65,18 +64,15 @@ type StoredBuild=BuildInstance&{package?:StoredPackage;instance?:StoredInstance}
 const healthSchema=z.object({capabilities:z.array(z.object({id:z.string(),state:z.enum(['verified','unsupported','unknown']),reason:z.string().optional()}).strict()),issues:z.array(z.string()).default([])}).strict();
 
 const sameScope=(a:ScopeIdentity,b:ScopeIdentity)=>a.packageId===b.packageId&&a.installationId===b.installationId&&a.instanceId===b.instanceId&&a.activationId===b.activationId&&a.host.id===b.host.id&&a.host.kind===b.host.kind;
-const sameBinding=(a:ServiceBinding,b:ServiceBinding)=>a.revision===b.revision&&a.service.id===b.service.id&&a.service.apiVersion===b.service.apiVersion&&a.provider.contributionId===b.provider.contributionId&&sameScope(a.provider.scope,b.provider.scope);
 
-/** One durable build/instance model owns downloaded worker packages, their
- * configured instances and trusted native builds. Installation, configuration
- * and runtime admission stay separate facts; all work uses the host
- * ExecutionEngine and survives a host restart. */
+/** One durable build/instance model owns installed service packages, their
+ * configured instances, and compiled-in Cordis plugins (insights, bundled
+ * connectors, local processors). Installation, configuration, and runtime
+ * admission stay separate facts; all async work uses `ExecutionEngine`. */
 export class PluginCenter {
   private accepting=true;
   private closed=false;
-  private readonly builds=new Map<string,TrustedPluginBuild>();
-  private readonly bundledPlugins=new Map<string,BundledPluginRegistration>();
-  private readonly buildHandles=new Map<string,{handle:PluginHandle;selection:BuildSelection;bindings:ServiceBinding[]}>();
+  private readonly plugins=new Map<string,MotePluginRegistration>();
   private readonly applying=new Map<string,Promise<void>>();
   private restored=false;
   private closing?:Promise<void>;
@@ -99,7 +95,9 @@ export class PluginCenter {
   agentContext?:Context;
   private fallbackCordisContext?:Context;
   private readonly serviceFibers=new Map<string,MountedCordisService>();
-  private readonly bundledFibers=new Map<string,{fiber:{dispose():Promise<void>};reconfigure?:(config:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void}>();
+  private readonly pluginFibers=new Map<string,{fiber:{dispose():Promise<void>};selection:BuildSelection;reconfigure?:(config:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void}>();
+  private readonly pendingPluginFibers=new Map<string,{dispose():Promise<void>}>();
+  private readonly pendingPluginAborts=new Map<string,AbortController>();
   private readonly processingInstances=new Map<string,{controller:AbortController;handle?:PluginHandle}>();
   private readonly serviceEpochs=new Map<string,number>();
   /** Bound after built-in connectors start. Selecting or authorizing one never
@@ -127,10 +125,10 @@ export class PluginCenter {
           }
           return;
         }
-        const bundled=this.bundledPlugins.get(pluginId)??[...this.bundledPlugins.values()].find(p=>p.packageId===pluginId);
-        if(bundled){
-          await this.disableBundledPlugin(bundled).catch(()=>{});
-          const record=this.control.build(bundled.id);
+        const matched=this.plugins.get(pluginId)??[...this.plugins.values()].find(p=>p.packageId===pluginId);
+        if(matched){
+          await this.disablePlugin(matched.id,matched).catch(()=>{});
+          const record=this.control.build(matched.id);
           if(record){
             record.desired=null;
             record.observed='blocked';
@@ -800,22 +798,26 @@ export class PluginCenter {
     const results=await Promise.allSettled(tasks),errors=results.flatMap(value=>value.status==='rejected'?[value.reason]:[]);
     if(errors.length){const instance=this.instance(instanceId);instance.view.observed='blocked';instance.view.issues=['service_stop_failed'];this.saveInstance(instance);throw new AggregateError(errors,'Service instance disposal failed');}
   }
-  /** Fixed build registry only: never accept executable definitions from HTTP,
-   * an installed archive or a normal plugin. No synthetic package/digest record. */
-  registerBuild(build:TrustedPluginBuild){
-    if(this.restored||!this.accepting||!this.hostOwner)throw new StoreError('Build registry is sealed or unavailable',409);
-    const key=build.packageId+'@'+build.version;
-    if(this.builds.has(key)||build.contribution.runtime!=='host'||!build.contribution.id||!build.packageId||!build.version)throw new StoreError('Invalid or duplicate trusted build',409);
-    const contribution=structuredClone(build.contribution),apis=new Set(contribution.provides?.length?contribution.provides.map(port=>port.apiVersion):['1']);
-    if(new Set(contribution.provides?.map(port=>port.id)).size!==contribution.provides?.length&&contribution.provides)throw new StoreError('Duplicate declared build port',409);
-    if(apis.size!==1)throw new StoreError('A host contribution must use one declared API version',409);
-    this.builds.set(key,Object.freeze({...build,contribution,requires:structuredClone(build.requires??[]),optional:structuredClone(build.optional??[])}));
+  private findPlugin(id:string,selection?:BuildSelection|null,prior?:BuildInstance):MotePluginRegistration|undefined{
+    const direct=this.plugins.get(id);
+    if(direct&&(!selection||selection.packageId===direct.packageId)&&(!selection||!direct.strictVersion||selection.version===direct.version)){
+      return direct;
+    }
+    if(selection){
+      const byExact=[...this.plugins.values()].find(p=>p.packageId===selection.packageId&&p.version===selection.version);
+      if(byExact)return byExact;
+    }
+    if(direct)return direct;
+    if(prior){
+      return [...this.plugins.values()].find(p=>p.packageId===prior.packageId&&(!prior.version||p.version===prior.version));
+    }
+    return undefined;
   }
-  private bundledConfigurationSchema(plugin:BundledPluginRegistration):PluginConfigurationField[]{
+  private pluginConfigurationSchema(plugin:MotePluginRegistration):PluginConfigurationField[]{
     const raw=typeof plugin.configurationSchema==='function'?plugin.configurationSchema():(plugin.configurationSchema??[]);
     return raw.map(field=>({...field,...(field.options?{options:field.options.map(option=>({...option}))}:{})}));
   }
-  private persistedBundledConfiguration(plugin:BundledPluginRegistration,record:BuildInstance|undefined):Record<string,string|number|boolean>{
+  private persistedPluginConfiguration(plugin:MotePluginRegistration,record:BuildInstance|undefined):Record<string,string|number|boolean>{
     const merged:Record<string,string|number|boolean>={...(plugin.defaultConfiguration??{})};
     for(const [key,value] of Object.entries(record?.configuration??{})){
       if(value==='')delete merged[key];
@@ -823,74 +825,100 @@ export class PluginCenter {
     }
     return merged;
   }
-  private effectiveBundledConfiguration(plugin:BundledPluginRegistration,record:BuildInstance|undefined):Record<string,string|number|boolean>{
-    const merged=this.persistedBundledConfiguration(plugin,record);
+  private effectivePluginConfiguration(plugin:MotePluginRegistration,record:BuildInstance|undefined):Record<string,string|number|boolean>{
+    const merged=this.persistedPluginConfiguration(plugin,record);
     return plugin.readConfiguration?plugin.readConfiguration(merged):merged;
   }
-  private isBundledActive(plugin:BundledPluginRegistration):boolean{
+  private isPluginActive(buildId:string,plugin:MotePluginRegistration):boolean{
     if(plugin.cordisPlugin){
-      const mounted=this.bundledFibers.has(plugin.id);
+      const mounted=this.pluginFibers.has(buildId);
+      if(plugin.skipStartRestore&&!mounted)return Boolean(plugin.isActive?.());
       return plugin.isActive?mounted&&plugin.isActive():mounted;
     }
     return Boolean(plugin.isActive?.());
   }
-  private async enableBundledPlugin(plugin:BundledPluginRegistration,config:Record<string,string|number|boolean>){
-    this.crashGuard.beginBoot(plugin.id);
+  private async enablePlugin(buildId:string,plugin:MotePluginRegistration,config:Record<string,string|number|boolean>,selection:BuildSelection){
+    if(plugin.reuseActiveOnReenable&&this.pluginFibers.has(buildId)&&this.isPluginActive(buildId,plugin)){
+      await this.configurePlugin(buildId,plugin,config);
+      return;
+    }
+    this.crashGuard.beginBoot(buildId);
     try{
       if(plugin.cordisPlugin){
-        await this.disableBundledPlugin(plugin);
+        await this.disablePlugin(buildId,plugin);
+        if(!this.accepting)throw new StoreError('Plugin control is shutting down',503);
         const rawPlugin=plugin.cordisPlugin as unknown as {name?:string;inject?:unknown;apply?:(ctx:Context,cfg:BundledCordisConfig)=>unknown};
         const applyFn=typeof plugin.cordisPlugin==='function'?(plugin.cordisPlugin as unknown as (ctx:Context,cfg:BundledCordisConfig)=>unknown):rawPlugin.apply!;
         let reconfigure:((next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)|undefined;
-        // Unique apply wrapper prevents Cordis registry deduplication across restarts.
+        // Unique apply wrapper prevents Cordis registry deduplication across restarts/instances.
         const wrapped={
-          ...(rawPlugin.name?{name:rawPlugin.name}:{name:plugin.packageId}),
+          ...(rawPlugin.name?{name:rawPlugin.name}:{name:`${plugin.packageId}:${buildId}`}),
           ...(rawPlugin.inject?{inject:rawPlugin.inject}:{}),
           apply:(ctx:Context,cfg:BundledCordisConfig)=>applyFn(ctx,cfg),
         } as Plugin<BundledCordisConfig>;
+        const activationAbort=new AbortController();
+        this.pendingPluginAborts.set(buildId,activationAbort);
         const fiber=this.cordisRoot().plugin(wrapped,{
           configuration:config,
           onReconfigure:(handler:(next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)=>{reconfigure=handler;},
-          patchConfiguration:(patch:Readonly<Record<string,string|number|boolean>>)=>this.patchBundledConfiguration(plugin.id,patch),
+          patchConfiguration:(patch:Readonly<Record<string,string|number|boolean>>)=>this.patchBundledConfiguration(buildId,patch),
+          signal:activationAbort.signal,
         });
+        this.pendingPluginFibers.set(buildId,fiber);
         try{
           await fiber;
         }catch(error){
           try{await fiber.dispose();}catch{}
           throw error;
+        }finally{
+          if(this.pendingPluginFibers.get(buildId)===fiber)this.pendingPluginFibers.delete(buildId);
+          if(this.pendingPluginAborts.get(buildId)===activationAbort)this.pendingPluginAborts.delete(buildId);
         }
-        this.bundledFibers.set(plugin.id,{fiber,reconfigure});
+        if(!this.accepting){
+          try{await fiber.dispose();}catch{}
+          throw new StoreError('Plugin control is shutting down',503);
+        }
+        this.pluginFibers.set(buildId,{fiber,selection,reconfigure});
       }else{
         await plugin.onConfigure?.(config);
         await plugin.enable?.();
       }
-      this.crashGuard.finishBoot(plugin.id);
+      this.crashGuard.finishBoot(buildId);
     }catch(error){
-      if(!this.crashGuard.isDisabled(plugin.id))this.crashGuard.abortBoot(plugin.id);
+      if(!this.crashGuard.isDisabled(buildId))this.crashGuard.abortBoot(buildId);
       throw error;
     }
   }
-  private async configureBundledPlugin(plugin:BundledPluginRegistration,config:Record<string,string|number|boolean>){
-    const mounted=this.bundledFibers.get(plugin.id);
+  private async configurePlugin(buildId:string,plugin:MotePluginRegistration,config:Record<string,string|number|boolean>){
+    const mounted=this.pluginFibers.get(buildId);
     if(mounted?.reconfigure){
       await mounted.reconfigure(config);
       return;
     }
     await plugin.onConfigure?.(config);
   }
-  private async disableBundledPlugin(plugin:BundledPluginRegistration){
-    const mounted=this.bundledFibers.get(plugin.id);
+  private async disablePlugin(buildId:string,plugin:MotePluginRegistration){
+    const pending=this.pendingPluginFibers.get(buildId);
+    if(pending){
+      this.pendingPluginFibers.delete(buildId);
+      await pending.dispose();
+    }
+    const mounted=this.pluginFibers.get(buildId);
     if(mounted){
-      this.bundledFibers.delete(plugin.id);
+      this.pluginFibers.delete(buildId);
       await mounted.fiber.dispose();
+      await plugin.verifyStopped?.();
+      return;
     }
-    if(!plugin.cordisPlugin){
-      await plugin.disable?.();
-    }
+    await plugin.disable?.();
+    await plugin.verifyStopped?.();
   }
-  /** Register an optional bundled feature plugin that can be toggled on/off and configured at runtime without touching core routes. */
-  registerBundledPlugin(plugin:BundledPluginRegistration){
-    this.bundledPlugins.set(plugin.id,plugin);
+  /** Register an optional compiled-in Cordis plugin (insight, bundled connector,
+   * or local processor) onto the single unified `PluginCenter` lifecycle. */
+  registerPlugin(plugin:MotePluginRegistration){
+    if(this.plugins.has(plugin.id))throw new StoreError('Duplicate plugin registration',409);
+    this.plugins.set(plugin.id,plugin);
+    if(plugin.seedBuild===false)return;
     const existing=this.control.build(plugin.id);
     if(!existing){
       const selection:BuildSelection={packageId:plugin.packageId,version:plugin.version,configurationRevision:0};
@@ -905,44 +933,35 @@ export class PluginCenter {
   buildView(id:string){return this.unifiedBuildView(this.control.build(id),id);}
   private unifiedBuildView(value:BuildInstance|undefined,id:string):PluginBuildView{
     if(!value)throw new StoreError('Build instance not found',404);
-    const bundled=bundledConnector(id);
-    if(bundled){
-      const live=this.connectorHost?.inventory().some(entry=>entry.id===bundled.id&&entry.active)??false;
-      const selection=bundledConnectorSelection(bundled.id);
-      const observed=value.observed==='active'&&!live?'blocked':value.observed;
-      return {...value,observed,active:live?selection:null,blockers:value.observed==='active'&&!live?['connector_unavailable']:value.blockers,
-        restartRequired:false,name:bundled.name,version:selection.version,runtime:'host',source:null,configuration:{},configurationSchema:[],
-        capabilities:[{id:'source.connector',state:live?'verified':'unknown'}],allowedActions:['enable','disable'],package:false,sourceConnector:true};
-    }
-    const bundledPlugin=this.bundledPlugins.get(id);
-    if(bundledPlugin){
-      const live=this.isBundledActive(bundledPlugin);
+    const plugin=this.findPlugin(id,value.desired,value);
+    if(plugin){
+      const live=this.isPluginActive(id,plugin);
       const configRevision=value.configurationRevision??0;
-      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:configRevision};
+      const selection:BuildSelection={packageId:plugin.packageId,version:plugin.version,configurationRevision:configRevision};
       const observed=value.observed==='active'&&!live?'blocked':value.observed;
-      const schema=this.bundledConfigurationSchema(bundledPlugin);
-      const configuration=this.effectiveBundledConfiguration(bundledPlugin,value);
-      return {...value,observed,active:live?selection:null,blockers:value.observed==='active'&&!live?['plugin_unavailable']:value.blockers,
-        restartRequired:false,name:typeof bundledPlugin.name==='function'?bundledPlugin.name():bundledPlugin.name,version:bundledPlugin.version,runtime:'host',source:null,
-        configuration,configurationSchema:schema,
-        capabilities:[...(bundledPlugin.capabilities??[])],
-        allowedActions:[...(schema.length?['configure' as const]:[]),'enable','disable'],
-        package:false,sourceConnector:Boolean(bundledPlugin.sourceConnector)};
+      const schema=this.pluginConfigurationSchema(plugin);
+      const configuration=this.effectivePluginConfiguration(plugin,value);
+      const capabilities=typeof plugin.capabilities==='function'?[...plugin.capabilities()]:[...(plugin.capabilities??[])];
+      const blockers=value.observed==='active'&&!live?[plugin.unavailableBlocker??'plugin_unavailable']:value.blockers;
+      const mounted=this.pluginFibers.get(id);
+      return {id:value.id,packageId:value.packageId,installationId:value.installationId,revision:value.revision,desired:value.desired,retired:value.retired,
+        observed,blockers,operationId:value.operationId,active:live?(mounted?.selection??selection):null,
+        restartRequired:value.observed==='restart_required',name:typeof plugin.name==='function'?plugin.name():plugin.name,version:plugin.version,runtime:'host',source:null,
+        configuration,configurationSchema:schema,capabilities,issues:blockers,
+        allowedActions:plugin.restartRequired?[]:[...(schema.length?['configure' as const]:[]),'enable','disable'],
+        package:false,sourceConnector:Boolean(plugin.sourceConnector)};
     }
     const record=value as StoredBuild,worker=record.kind==='package'||record.kind==='instance',pkg=record.package??(worker?this.packageBuild(record.packageId)?.package:undefined),
-      instance=record.instance?.view,native=!record.kind||record.kind==='native';
-    const owned=this.buildHandles.get(id),live=owned&&!owned.handle.signal.aborted&&Boolean(this.hostOwner)&&this.hostOwner!.host.snapshot().contributions.some(entry=>
-      sameScope(entry.identity.scope,owned.handle.identity)&&entry.availability.state==='active');
-    const matches=Boolean(live&&JSON.stringify(owned!.selection)===JSON.stringify(record.desired));
+      instance=record.instance?.view;
     const workerActive=Boolean(worker&&record.activeSelection);
-    const active=native?(live?{...owned!.selection,identity:owned!.handle.identity}:null):workerActive?{...record.activeSelection!,identity:this.instanceIdentity(id)}:null;
-    const observed=native?(matches?'active':record.observed==='active'?'blocked':record.observed):record.observed;
+    const active=workerActive?{...record.activeSelection!,identity:this.instanceIdentity(id)}:null;
     return {id:record.id,packageId:record.packageId,installationId:record.installationId,revision:record.revision,desired:record.desired,retired:record.retired,
-      observed,blockers:native&&record.observed==='active'&&!live?['activation_unavailable']:record.blockers,operationId:record.operationId,active,
-      restartRequired:record.observed==='restart_required',version:record.version??pkg?.manifest.version??this.builds.get(record.packageId+'@'+(record.version??'1.0.0'))?.version??'',
+      observed:record.observed,blockers:record.blockers,operationId:record.operationId,active,
+      restartRequired:record.observed==='restart_required',version:record.version??pkg?.manifest.version??'',
       name:instance?.name??pkg?.manifest.name??id,runtime:worker?(pkg?.manifest.runtime??'service'):'host',source:pkg?.view.source??null,
       configuration:instance?.configuration??{},configurationSchema:pkg?this.normalizedConfigurationSchema(pkg):(instance?.configurationSchema??[]),
-      capabilities:instance?.capabilities??[],issues:instance?.issues??record.blockers,allowedActions:instance?.allowedActions??[],package:record.kind==='package'};
+      capabilities:instance?.capabilities??[],issues:instance?.issues??record.blockers,allowedActions:instance?.allowedActions??[],package:record.kind==='package',
+      sourceConnector:Boolean(pkg?.manifest.sourceCatalog?.length||pkg?.manifest.contributions?.some(c=>c.surface==='ingress'))};
   }
   buildViews(){return this.control.builds().map(value=>this.unifiedBuildView(value,value.id));}
   uiPages(){
@@ -951,9 +970,9 @@ export class PluginCenter {
     const liveService=this.agentContext?.get('motePluginPages');
     const liveMap=new Map((liveService?.listActive()??[]).map(page=>[page.pageId,page]));
     const seen=new Set<string>();
-    for(const plugin of this.bundledPlugins.values()){
+    for(const plugin of this.plugins.values()){
       if(!plugin.pages?.length)continue;
-      const pluginActive=this.isBundledActive(plugin);
+      const pluginActive=this.isPluginActive(plugin.id,plugin);
       for(const page of plugin.pages){
         const live=liveMap.get(page.pageId);
         const source=live??page;
@@ -994,78 +1013,6 @@ export class PluginCenter {
   async selectBuild(id:string,raw:unknown){
     const input=memoryControlCommandSchema.extend({selection:z.object({packageId:z.string().min(1),version:z.string().min(1),configurationRevision:z.number().int().nonnegative()}).strict().nullable()}).strict().parse(raw);
     const prior=this.control.build(id) as StoredBuild|undefined;
-    const bundled=bundledConnector(id);
-    if(bundled){
-      if(!prior||!this.connectorHost)throw new StoreError('Bundled connector is unavailable',503);
-      const selection=bundledConnectorSelection(bundled.id);
-      if(input.selection&&JSON.stringify(input.selection)!==JSON.stringify(selection))throw new StoreError('Choose the bundled connector build',409);
-      const applied=this.command('build:'+id,input,()=>this.control.build(id)!.revision,()=>{
-        const record=this.control.build(id)!;
-        record.desired=input.selection;record.revision++;record.operationId=input.operationId;
-        record.observed=input.selection?'starting':'draining';record.blockers=[];this.control.saveBuild(record);
-      });
-      if(applied){
-        const before=this.applying.get(id)??Promise.resolve();
-        const task=before.catch(()=>{}).then(async()=>{
-          if(this.control.build(id)?.operationId!==input.operationId||!this.accepting)return;
-          try{
-            const active=this.connectorHost!.inventory().some(entry=>entry.id===bundled.id&&entry.active);
-            if(input.selection&&!active)await this.connectorHost!.restart(bundled.id);
-            else if(!input.selection)await this.connectorHost!.stop(bundled.id);
-            const record=this.control.build(id)!;
-            if(record.operationId!==input.operationId||!this.accepting)return;
-            const live=this.connectorHost!.inventory().some(entry=>entry.id===bundled.id&&entry.active);
-            record.observed=input.selection?(live?'active':'blocked'):(live?'blocked':'stopped');
-            record.blockers=Boolean(input.selection)===live?[]:['connector_unavailable'];this.control.saveBuild(record);
-          }catch{
-            const record=this.control.build(id)!;
-            if(record.operationId===input.operationId&&this.accepting){record.observed='blocked';record.blockers=['connector_activation_failed'];this.control.saveBuild(record);}
-          }
-        });
-        this.applying.set(id,task);
-        try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
-      }else await this.applying.get(id);
-      return this.buildView(id);
-    }
-    const bundledPlugin=this.bundledPlugins.get(id);
-    if(bundledPlugin){
-      if(!prior)throw new StoreError('Bundled plugin is unavailable',503);
-      const selection:BuildSelection={packageId:bundledPlugin.packageId,version:bundledPlugin.version,configurationRevision:prior.configurationRevision??0};
-      if(input.selection&&input.selection.packageId!==selection.packageId)throw new StoreError('Choose the bundled plugin build',409);
-      const applied=this.command('build:'+id,input,()=>this.control.build(id)!.revision,()=>{
-        const record=this.control.build(id)!;
-        record.desired=input.selection?{...selection,configurationRevision:record.configurationRevision??0}:null;record.revision++;record.operationId=input.operationId;
-        record.observed=input.selection?'starting':'draining';record.blockers=[];this.control.saveBuild(record);
-      });
-      if(applied){
-        const before=this.applying.get(id)??Promise.resolve();
-        const task=before.catch(()=>{}).then(async()=>{
-          if(this.control.build(id)?.operationId!==input.operationId||!this.accepting)return;
-          try{
-            const latest=this.control.build(id)!;
-            if(input.selection){
-              this.crashGuard.reset(bundledPlugin.id);
-              this.circuitBreaker.reset(bundledPlugin.id);
-              this.circuitBreaker.reset(bundledPlugin.packageId);
-              await this.enableBundledPlugin(bundledPlugin,this.persistedBundledConfiguration(bundledPlugin,latest));
-            }else await this.disableBundledPlugin(bundledPlugin);
-            const record=this.control.build(id)!;
-            if(record.operationId!==input.operationId||!this.accepting)return;
-            const live=this.isBundledActive(bundledPlugin);
-            record.observed=input.selection?(live?'active':'blocked'):(live?'blocked':'stopped');
-            record.blockers=Boolean(input.selection)===live?[]:['plugin_unavailable'];
-            this.control.saveBuild(record);
-          }catch{
-            try{await this.disableBundledPlugin(bundledPlugin);}catch{}
-            const record=this.control.build(id)!;
-            if(record.operationId===input.operationId&&this.accepting){record.observed='blocked';record.blockers=['plugin_activation_failed'];this.control.saveBuild(record);}
-          }
-        });
-        this.applying.set(id,task);
-        try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
-      }else await this.applying.get(id);
-      return this.buildView(id);
-    }
     if(prior?.kind==='instance'){
       const selection=input.selection,command=input.expectedRevision!==prior.revision&&input.expectedRevision===this.revision()?{...input,expectedRevision:prior.revision}:input;
       if(selection&&(selection.packageId!==prior.packageId||selection.version!==prior.version))throw new StoreError('Choose the installed build version for this instance',409);
@@ -1103,79 +1050,130 @@ export class PluginCenter {
       return this.buildView(id);
     }
     if(prior?.kind==='package')throw new StoreError('Choose a configured instance build',409);
-    if(!this.hostOwner)throw new StoreError('Trusted build host is unavailable',503);
-    const build=input.selection?this.builds.get(input.selection.packageId+'@'+input.selection.version):undefined;
-    if(input.selection&&!build)throw new StoreError('Trusted build is not registered',409);
-    const running=this.buildHandles.get(id)?.selection;
-    const installed=running&&this.builds.get(running.packageId+'@'+running.version);
-    const restart=build?.replacement==='restart'||installed?.replacement==='restart';
+    const plugin=this.findPlugin(id,input.selection,prior);
+    if(!plugin)throw new StoreError(input.selection?'Plugin build is not registered':'Build instance not found',input.selection?409:404);
+    if(plugin.requireExistingBuild&&!prior)throw new StoreError('Plugin build is unavailable',503);
+    if(input.selection&&(input.selection.packageId!==plugin.packageId||(plugin.strictVersion&&input.selection.version!==plugin.version))){
+      throw new StoreError('Choose the registered plugin build',409);
+    }
+    const mountedSelection=this.pluginFibers.get(id)?.selection;
+    const runningPlugin=mountedSelection?this.findPlugin(id,mountedSelection,prior):(prior?this.findPlugin(id,prior.desired,prior):undefined);
+    const runningLive=Boolean(mountedSelection&&runningPlugin&&this.isPluginActive(id,runningPlugin));
+    const restart=Boolean((plugin.restartRequired&&input.selection)||(runningPlugin?.restartRequired&&runningLive));
     const applied=this.command('build:'+id,input,()=>this.control.build(id)?.revision??this.revision(),()=>{
-      const previous=this.control.build(id);if(!previous&&!input.selection)throw new StoreError('Build instance not found',404);if(previous?.retired)throw new StoreError('Build instance is retired',409);
-      const retained=this.references(id).length>0;if(retained&&input.selection)throw new StoreError('Release retained references before replacement',409);
-      const record:BuildInstance={id,packageId:previous?.packageId??input.selection!.packageId,version:input.selection?.version??previous?.version,installationId:previous?.installationId??randomUUID(),revision:(previous?.revision??0)+1,
-        desired:input.selection,retired:false,observed:retained?'draining':restart?'restart_required':'queued',blockers:[],operationId:input.operationId};
-      // An instance cannot silently change its package/data namespace.
+      const previous=this.control.build(id);
+      if(!previous&&!input.selection)throw new StoreError('Build instance not found',404);
+      if(previous?.retired)throw new StoreError('Build instance is retired',409);
       if(previous&&input.selection&&previous.packageId!==input.selection.packageId)throw new StoreError('Choose a new instance for another package',409);
+      const retained=this.references(id).length>0;
+      if(retained&&input.selection)throw new StoreError('Release retained references before replacement',409);
+      const configRevision=previous?.configurationRevision??0;
+      const desiredSelection:BuildSelection|null=input.selection?{packageId:plugin.packageId,version:plugin.version,configurationRevision:configRevision}:null;
+      const record:BuildInstance={
+        ...(previous??{}),
+        id,
+        packageId:previous?.packageId??plugin.packageId,
+        version:input.selection?.version??previous?.version??plugin.version,
+        installationId:previous?.installationId??randomUUID(),
+        kind:'native',
+        revision:(previous?.revision??0)+1,
+        desired:desiredSelection,
+        retired:false,
+        observed:retained?'draining':restart?'restart_required':input.selection?'starting':'draining',
+        blockers:[],
+        operationId:input.operationId,
+      };
       this.control.saveBuild(record);
     });
-    if(applied&&!restart&&this.control.build(id)!.observed!=='draining'){
+    if(applied&&!restart&&this.references(id).length===0){
       const before=this.applying.get(id)??Promise.resolve();
-      const task=before.catch(()=>{}).then(()=>this.applyBuild(id,input.operationId));this.applying.set(id,task);
+      const task=before.catch(()=>{}).then(async()=>{
+        if(this.control.build(id)?.operationId!==input.operationId||!this.accepting)return;
+        try{
+          const latest=this.control.build(id)!;
+          if(input.selection){
+            this.crashGuard.reset(id);
+            this.circuitBreaker.reset(id);
+            this.circuitBreaker.reset(plugin.packageId);
+            await this.enablePlugin(id,plugin,this.persistedPluginConfiguration(plugin,latest),latest.desired!);
+          }else{
+            await this.disablePlugin(id,plugin);
+          }
+          const record=this.control.build(id)!;
+          if(record.operationId!==input.operationId||!this.accepting)return;
+          const live=this.isPluginActive(id,plugin);
+          record.observed=input.selection?(live?'active':'blocked'):(live?'blocked':'stopped');
+          record.blockers=Boolean(input.selection)===live?[]:[plugin.unavailableBlocker??'plugin_unavailable'];
+          this.control.saveBuild(record);
+        }catch{
+          try{if(input.selection)await this.disablePlugin(id,plugin);}catch{}
+          const record=this.control.build(id)!;
+          if(record.operationId===input.operationId&&this.accepting){
+            record.observed='blocked';
+            record.blockers=[plugin.activationFailedBlocker??'plugin_activation_failed'];
+            this.control.saveBuild(record);
+          }
+        }
+      });
+      this.applying.set(id,task);
       try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
-    }else if(!applied)await this.applying.get(id);
+    }else if(!applied){
+      await this.applying.get(id);
+    }
+    if(!this.accepting)throw new StoreError('Plugin control is shutting down',503);
     return this.buildView(id);
   }
   /** Persist a partial configuration update initiated by a bundled plugin itself
    * (e.g. a legacy settings endpoint) directly into `PluginCenter` without re-triggering
    * `onReconfigure` or requiring a dual-write SQLite settings table. */
   async patchBundledConfiguration(id:string,patch:Readonly<Record<string,string|number|boolean>>):Promise<void>{
-    const bundledPlugin=this.bundledPlugins.get(id);
     const record=this.control.build(id);
-    if(!bundledPlugin||!record)return;
-    const schema=this.bundledConfigurationSchema(bundledPlugin);
+    const plugin=this.findPlugin(id,record?.desired,record);
+    if(!plugin||!record)return;
+    const schema=this.pluginConfigurationSchema(plugin);
     const allowed=new Set(schema.map(field=>field.id));
     const filtered=Object.fromEntries(Object.entries(patch).filter(([key,value])=>allowed.has(key)&&value!==''));
     if(!Object.keys(filtered).length)return;
-    record.configuration={...this.persistedBundledConfiguration(bundledPlugin,record),...filtered};
+    record.configuration={...this.persistedPluginConfiguration(plugin,record),...filtered};
     record.configurationRevision=(record.configurationRevision??0)+1;
     record.revision++;
     if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
     this.control.saveBuild(record);
   }
-  /** One-time host-side migration helper: seeds initial bundled plugin configuration
+  /** One-time host-side migration helper: seeds initial plugin configuration
    * only when the owner has not yet saved configuration for `id`. */
   seedBundledConfigurationIfUnset(id:string,patch:Readonly<Record<string,string|number|boolean>>):boolean{
-    const bundledPlugin=this.bundledPlugins.get(id);
     const record=this.control.build(id);
-    if(!bundledPlugin||!record)return false;
+    const plugin=this.findPlugin(id,record?.desired,record);
+    if(!plugin||!record)return false;
     if((record.configurationRevision??0)>0)return false;
-    const schema=this.bundledConfigurationSchema(bundledPlugin);
+    const schema=this.pluginConfigurationSchema(plugin);
     const allowed=new Set(schema.map(field=>field.id));
     const filtered=Object.fromEntries(Object.entries(patch).filter(([key,value])=>allowed.has(key)&&value!==''));
     if(!Object.keys(filtered).length)return false;
-    record.configuration={...(bundledPlugin.defaultConfiguration??{}),...filtered};
+    record.configuration={...(plugin.defaultConfiguration??{}),...filtered};
     record.configurationRevision=1;
     record.revision++;
     if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
     this.control.saveBuild(record);
     return true;
   }
-  /** Persist and hot-apply declarative configuration for a bundled host plugin
+  /** Persist and hot-apply declarative configuration for a registered plugin
    * using the same field validation rules and revision concurrency as external packages. */
   async configureBuild(id:string,raw:unknown):Promise<PluginBuildView>{
     const input=memoryControlCommandSchema.extend({configuration:configurationSchema}).strict().parse(raw);
-    const bundledPlugin=this.bundledPlugins.get(id);
-    if(!bundledPlugin)throw new StoreError('Configurable host build not found',404);
-    const schema=this.bundledConfigurationSchema(bundledPlugin);
-    if(!schema.length)throw new StoreError('This host build has no configurable settings',409);
     const prior=this.control.build(id);
+    const plugin=this.findPlugin(id,prior?.desired,prior);
+    if(!plugin)throw new StoreError('Configurable host build not found',404);
+    const schema=this.pluginConfigurationSchema(plugin);
+    if(!schema.length)throw new StoreError('This host build has no configurable settings',409);
     if(!prior)throw new StoreError('Build instance not found',404);
     let nextEffective:Record<string,string|number|boolean>|undefined;
     const applied=this.command('configure-build:'+id,input,()=>this.control.build(id)!.revision,()=>{
       const record=this.control.build(id)!;
       this.validateConfigurationFields(schema,input.configuration,{complete:true});
       const sanitized=Object.fromEntries(Object.entries(input.configuration).filter(([,value])=>value!==''));
-      const nextConfig:Record<string,string|number|boolean>={...(bundledPlugin.defaultConfiguration??{}),...sanitized};
+      const nextConfig:Record<string,string|number|boolean>={...(plugin.defaultConfiguration??{}),...sanitized};
       for(const field of schema){
         if(input.configuration[field.id]===''||!(field.id in input.configuration)){
           if(field.type==='model-profile'||field.type==='text'||field.type==='secret-reference')delete nextConfig[field.id];
@@ -1187,45 +1185,47 @@ export class PluginCenter {
       record.operationId=input.operationId;
       if(record.desired)record.desired={...record.desired,configurationRevision:record.configurationRevision};
       this.control.saveBuild(record);
-      nextEffective=this.persistedBundledConfiguration(bundledPlugin,record);
+      nextEffective=this.persistedPluginConfiguration(plugin,record);
     });
     if(applied&&nextEffective){
       const before=this.applying.get(id)??Promise.resolve();
       const task=before.catch(()=>{}).then(async()=>{
         if(!this.accepting)return;
-        await this.configureBundledPlugin(bundledPlugin,nextEffective!);
+        await this.configurePlugin(id,plugin,nextEffective!);
       });
       this.applying.set(id,task);
       try{await task;}finally{if(this.applying.get(id)===task)this.applying.delete(id);}
     }else await this.applying.get(id);
     return this.buildView(id);
   }
-  /** Trusted next-start assembly calls this once. Online restart-only commands
-   * never invoke it, and receipt replay never retries a failed factory. */
+  /** Restore persisted plugin selections once during startup. */
   async startBuilds(){
     if(this.restored)throw new StoreError('Build startup selection is already consumed',409);
     this.restored=true;
     for(const record of this.control.builds())if(!record.retired){
-      if(bundledConnector(record.id))continue; // The connector assembly restores these before provider initialization.
-      const bundledPlugin=this.bundledPlugins.get(record.id);
-      if(bundledPlugin){
+      const plugin=this.findPlugin(record.id,record.desired,record);
+      if(plugin){
+        if(plugin.skipStartRestore)continue;
+        if(record.desired&&plugin.skipInterruptedStart&&record.operationId!=='bootstrap:'+record.id&&['starting','queued','blocked','draining'].includes(record.observed)){
+          continue;
+        }
         try{
-          const persisted=this.persistedBundledConfiguration(bundledPlugin,record);
+          const persisted=this.persistedPluginConfiguration(plugin,record);
           if(record.desired){
-            await this.enableBundledPlugin(bundledPlugin,persisted);
+            await this.enablePlugin(record.id,plugin,persisted,record.desired);
           }else{
-            await this.configureBundledPlugin(bundledPlugin,persisted);
-            await this.disableBundledPlugin(bundledPlugin);
+            await this.configurePlugin(record.id,plugin,persisted);
+            await this.disablePlugin(record.id,plugin);
           }
-          const live=this.isBundledActive(bundledPlugin);
+          const live=this.isPluginActive(record.id,plugin);
           record.observed=record.desired?(live?'active':'blocked'):'stopped';
-          record.blockers=Boolean(record.desired)===live?[]:['plugin_unavailable'];
+          record.blockers=Boolean(record.desired)===live?[]:[plugin.unavailableBlocker??'plugin_unavailable'];
           this.control.saveBuild(record);
         }catch{
-          try{await this.disableBundledPlugin(bundledPlugin);}catch{}
-          const crashDisabled=this.crashGuard.isDisabled(bundledPlugin.id);
+          try{await this.disablePlugin(record.id,plugin);}catch{}
+          const crashDisabled=this.crashGuard.isDisabled(record.id);
           if(crashDisabled)record.desired=null;
-          record.observed='blocked';record.blockers=[crashDisabled?'crash_loop_disabled':'plugin_activation_failed'];this.control.saveBuild(record);
+          record.observed='blocked';record.blockers=[crashDisabled?'crash_loop_disabled':(plugin.activationFailedBlocker??'plugin_activation_failed')];this.control.saveBuild(record);
         }
         continue;
       }
@@ -1235,127 +1235,69 @@ export class PluginCenter {
         const service=pkg?.manifest.runtime==='service';
         if(record.instance&&pkg&&this.blockUnsupportedInstance(record.instance,pkg.manifest))continue;
         if(!record.desired){if(record.observed==='restart_required'){record.observed='stopped';record.blockers=[];this.control.saveBuild(record);}continue;}
-        // Worker package instances resume their persisted desired selection
-        // without a second lazy installation path. Service connectors reattach
-        // through the live connector host after inventory is available.
         const ready=record.instance&&this.instanceChecked(record.instance);
         record.observed=ready?(service?'starting':'active'):'blocked';record.blockers=ready?[]:['capability_unverified'];if(service&&record.instance){record.instance.view.observed=ready?'checking':'blocked';record.activeSelection=null;}this.control.saveBuild(record);
         if(record.instance&&service&&ready)void this.activateServiceInstance(record.instance.view.id).catch(()=>{});
         continue;
       }
-      if(!record.desired){if(record.observed==='restart_required'){record.observed='stopped';record.blockers=[];this.control.saveBuild(record);}continue;}
-      // Interrupted/failed activation needs an explicit new command. Boot must
-      // not turn the persisted acknowledgement into an automatic retry.
-      if(['starting','queued','blocked','draining'].includes(record.observed))continue;
-      const task=this.applyBuild(record.id,record.operationId);this.applying.set(record.id,task);
-      try{await task;}finally{if(this.applying.get(record.id)===task)this.applying.delete(record.id);}
-    }
-  }
-  private async applyBuild(id:string,operationId:string){
-    let record=this.control.build(id)!;
-    if(record.operationId!==operationId||!this.accepting)return;
-    const current=this.buildHandles.get(id);
-    try{
-      // A replacement installs its activation next to the running one; only a
-      // completed candidate is registered active and retires the prior handle.
-      if(!record.desired){
-        this.buildHandles.delete(id);
-        await current?.handle.close('disabled');
-        record=this.control.build(id)!;if(record.operationId!==operationId||!this.accepting)return;
-        record.observed='stopped';this.control.saveBuild(record);return;
+      if(!record.desired&&record.observed==='restart_required'){
+        record.observed='stopped';record.blockers=[];this.control.saveBuild(record);
       }
-      const selection=record.desired,build=this.builds.get(selection.packageId+'@'+selection.version);
-      if(!build)throw new StoreError('Build dependency is unavailable',409);
-      record.observed='starting';this.control.saveBuild(record);
-      const host=this.hostOwner!.host,identity:ScopeIdentity={host:host.identity,packageId:selection.packageId,installationId:record.installationId,instanceId:id,activationId:randomUUID()};
-      // Every dependency has an exact executable pin; descriptor/catalog
-      // membership alone cannot satisfy a requirement or choose a provider.
-      for(const dependency of build.contribution.requires??[]){
-        if(dependency.required===false)continue;
-        const pinned=(build.requires??[]).some(pin=>{
-          if(dependency.kind==='service')return pin.service.id===dependency.id&&pin.service.apiVersion===dependency.version;
-          if(dependency.kind==='host')return this.hostOwner!.hostDependencies?.some(fact=>fact.id===dependency.id&&fact.version===dependency.version&&sameBinding(fact.binding,pin));
-          return [...this.buildHandles.values()].some(owned=>{
-            if(owned===current||!sameScope(owned.handle.identity,pin.provider.scope))return false;
-            const provider=this.builds.get(owned.selection.packageId+'@'+owned.selection.version);
-            return dependency.kind==='package'?owned.selection.packageId===dependency.id&&owned.selection.version===dependency.version:
-              provider?.contribution.id===dependency.id&&provider.contribution.version===dependency.version;
-          });
-        });
-        if(!pinned)throw new PluginHostError('dependency_unavailable');
-      }
-      const apiVersion=build.contribution.provides?.[0]?.apiVersion??'1',bindings:ServiceBinding[]=[];
-      const handle=await host.install({identity,contributions:[{id:build.contribution.id,apiVersion}],requires:[this.hostOwner!.binding(),...(build.requires??[])],optional:build.optional,
-        restartRequired:build.replacement==='restart',factory:async context=>{
-          const published=new Set<string>();
-          const lifecycle=await build.factory(Object.freeze({...context,provide:<T>(id:string,contract:import('@mote/plugin-api/contracts').ServiceContract<T>,value:T,revision=0)=>{
-            if(id!==build.contribution.id||!build.contribution.provides?.some(port=>port.id===contract.id&&port.apiVersion===contract.apiVersion))throw new PluginHostError('invalid_contract');
-            const binding=context.provide(id,contract,value,revision);published.add(contract.id);bindings.push(binding);return binding;
-          }}),selection.configurationRevision);
-          // Adopt before cancellation/publication checks, preserving the H04
-          // cleanup contract and every original lifecycle receiver.
-          return {prepare:()=>lifecycle.prepare(),start:async()=>{await lifecycle.start();if(build.contribution.provides?.some(port=>!published.has(port.id)))throw new PluginHostError('dependency_unavailable');},
-            quiesce:reason=>lifecycle.quiesce(reason),stop:reason=>lifecycle.stop(reason),dispose:()=>lifecycle.dispose()};
-        }});
-      const latest=this.control.build(id)!;
-      if(!this.accepting||latest.operationId!==operationId){await handle.close('revoked');return;}
-      this.buildHandles.set(id,{handle,selection,bindings});latest.observed='active';latest.blockers=[];this.control.saveBuild(latest);
-      await current?.handle.close('upgrade');
-    }catch(error){
-      const latest=this.control.build(id)!;if(latest.operationId!==operationId)return;
-      // A failed candidate never kills the surviving activation; its reason is
-      // a blocker on the desired selection, not a loss of the observed one.
-      const surviving=this.buildHandles.get(id);
-      latest.observed=surviving&&!surviving.handle.signal.aborted?'active':'blocked';
-      latest.blockers=[error instanceof PluginHostError?error.code:'activation_requires_attention'];this.control.saveBuild(latest);
     }
   }
   async retireBuild(id:string,raw:unknown){
-    if(bundledConnector(id)||this.bundledPlugins.has(id))throw new StoreError('Bundled plugins can be disabled but are removed only with Central',409);
-    const input=memoryControlCommandSchema.parse(raw),prior=this.control.build(id) as StoredBuild|undefined;
+    const prior=this.control.build(id) as StoredBuild|undefined;
+    const plugin=this.findPlugin(id,prior?.desired,prior);
+    if(plugin&&!plugin.retirable)throw new StoreError('Bundled plugins can be disabled but are removed only with Central',409);
+    const input=memoryControlCommandSchema.parse(raw);
     if(prior?.kind==='package'||prior?.kind==='instance'){
       const packageId=prior.packageId,command=input.expectedRevision!==prior.revision&&input.expectedRevision===this.revision()?{...input,expectedRevision:prior.revision}:input;
       this.command('retire-build:'+id,command,()=>this.control.build(id)?.revision??prior.revision,()=>{
         const records=this.buildRecords(),record=records.find(value=>value.id===id);if(!record||record.retired)throw new StoreError('Build instance not found',404);
         const scoped=records.filter(value=>!value.retired&&(value.id===record.id||record.kind==='package'&&value.kind==='instance'&&value.packageId===packageId));
-        if(scoped.some(value=>value.desired||value.kind==='instance'&&this.references(value.id).length)||this.buildHandles.has(id))throw new StoreError('Disable and release references before uninstalling',409);
+        if(scoped.some(value=>value.desired||value.kind==='instance'&&this.references(value.id).length))throw new StoreError('Disable and release references before uninstalling',409);
         for(const value of scoped)this.saveBuild({...value,retired:true,activeSelection:null,revision:value.revision+1});
       });
       return this.buildView(id);
     }
     this.command('retire-build:'+id,input,()=>this.control.build(id)?.revision??0,()=>{
-      const record=this.control.build(id);if(!record||record.desired||this.buildHandles.has(id)||this.references(id).length)throw new StoreError('Disable and release references before uninstalling',409);
+      const record=this.control.build(id);if(!record||record.desired||this.pluginFibers.has(id)||this.references(id).length)throw new StoreError('Disable and release references before uninstalling',409);
       record.retired=true;record.revision++;this.control.saveBuild(record);
       // Data deletion is a separate domain command. Installation identity stays.
     });return this.buildView(id);
   }
-  quiesce(){this.accepting=false;}
+  quiesce(){
+    this.accepting=false;
+    for(const controller of this.pendingPluginAborts.values())controller.abort(new StoreError('Plugin control is shutting down',503));
+  }
   close(){if(this.closing)return this.closing;this.closed=true;this.quiesce();
     // Removing handlers aborts local calls before resources are released. Never
     // interpret this as rollback of an already submitted provider mutation.
     return this.closing=(async()=>{
       const errors:unknown[]=[];
       const collect=(results:PromiseSettledResult<unknown>[])=>{for(const result of results)if(result.status==='rejected')errors.push(result.reason);};
-      // Wait for in-flight lifecycle transitions and dispose Cordis fibers before closing underlying hosts.
-      const fiberTasks:Promise<unknown>[]=[...this.applying.values()];
+      // Dispose pending & live Cordis fibers first so in-flight activations abort promptly,
+      // then wait for any applying transitions before closing underlying hosts.
+      const fiberTasks:Promise<unknown>[]=[];
+      for(const pending of this.pendingPluginFibers.values())fiberTasks.push(pending.dispose());
+      this.pendingPluginFibers.clear();
       for(const mounted of this.serviceFibers.values())fiberTasks.push(mounted.dispose());
       this.serviceFibers.clear();
-      for(const mounted of this.bundledFibers.values())fiberTasks.push(mounted.fiber.dispose());
-      this.bundledFibers.clear();
-      collect(await Promise.allSettled(fiberTasks));
+      for(const mounted of this.pluginFibers.values())fiberTasks.push(mounted.fiber.dispose());
+      this.pluginFibers.clear();
+      await Promise.allSettled([...fiberTasks,...this.applying.values()]);
 
       const hostTasks:Promise<unknown>[]=[...this.disposeHandlers.map(dispose=>dispose())];
       if(this.outboundHost)hostTasks.push(this.outboundHost.close());
       if(this.cliRuntimeHost)hostTasks.push(this.cliRuntimeHost.close());
       for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)hostTasks.push(owned.handle.close('shutdown'));}
-      for(const plugin of this.bundledPlugins.values()){
+      for(const plugin of this.plugins.values()){
         if(!plugin.cordisPlugin)hostTasks.push(Promise.resolve(plugin.close?plugin.close():plugin.disable?.()));
       }
-      for(const owned of this.buildHandles.values())hostTasks.push(owned.handle.close('shutdown'));
       if(this.fallbackCordisContext){const ctx=this.fallbackCordisContext;this.fallbackCordisContext=undefined;hostTasks.push(ctx.fiber.dispose());}
       collect(await Promise.allSettled(hostTasks));
 
-      this.buildHandles.clear();this.processingInstances.clear();
+      this.processingInstances.clear();
       if(errors.length)throw new AggregateError(errors,'Plugin control disposal failed');
     })();
   }
@@ -1365,7 +1307,7 @@ export class PluginCenter {
 /** Compiled distribution fact with the successful activation's exact lease
  * binding, never a configuration claim or a not-yet-loaded provider. H04 still
  * validates the binding's actual availability at each installation. */
-export interface BundledPluginPage {
+export interface MotePluginPage {
   readonly pageId:string;
   readonly route:string;
   readonly label:string|(()=>string);
@@ -1380,34 +1322,43 @@ export interface BundledCordisConfig {
   readonly configuration:Readonly<Record<string,string|number|boolean>>;
   readonly onReconfigure:(handler:(next:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void)=>void;
   readonly patchConfiguration?:(patch:Readonly<Record<string,string|number|boolean>>)=>Promise<void>;
+  readonly signal?:AbortSignal;
 }
-export interface BundledPluginRegistration {
+/** Unified registration descriptor for every compiled-in optional plugin
+ * (insight apps, bundled connectors, and local processors). Mounted onto the
+ * shared Cordis `Context` with the exact same `{ configuration, onReconfigure }`
+ * contract and guardrails as installed external service packages. */
+export interface MotePluginRegistration {
   readonly id:string;
   readonly packageId:string;
   readonly name:string|(()=>string);
   readonly version:string;
   readonly defaultEnabled:boolean;
-  readonly pages?:readonly BundledPluginPage[];
+  readonly seedBuild?:boolean;
+  readonly requireExistingBuild?:boolean;
+  readonly skipStartRestore?:boolean;
+  readonly strictVersion?:boolean;
+  readonly reuseActiveOnReenable?:boolean;
+  readonly skipInterruptedStart?:boolean;
+  readonly restartRequired?:boolean;
+  readonly retirable?:boolean;
+  readonly unavailableBlocker?:string;
+  readonly activationFailedBlocker?:string;
+  readonly pages?:readonly MotePluginPage[];
   readonly configurationSchema?:readonly PluginConfigurationField[]|(()=>readonly PluginConfigurationField[]);
   readonly defaultConfiguration?:Readonly<Record<string,string|number|boolean>>;
-  readonly capabilities?:readonly PluginCapability[];
+  readonly capabilities?:readonly PluginCapability[]|(()=>readonly PluginCapability[]);
   readonly sourceConnector?:boolean;
-  /** Standard Cordis plugin mounted onto `backendContext` by PluginCenter.
-   * Enabling mounts a Cordis fiber; disabling/closing disposes the fiber via `fiber.dispose()`. */
   readonly cordisPlugin?:Plugin<BundledCordisConfig>;
   readConfiguration?(persisted:Readonly<Record<string,string|number|boolean>>):Record<string,string|number|boolean>;
   onConfigure?(configuration:Readonly<Record<string,string|number|boolean>>):Promise<void>|void;
   isActive?():boolean;
   enable?():Promise<void>|void;
   disable?():Promise<void>|void;
+  verifyStopped?():Promise<void>|void;
   close?():Promise<void>|void;
 }
 export interface TrustedHostDependency {readonly id:string;readonly version:string;readonly binding:ServiceBinding}
-export interface TrustedPluginBuild {
-  readonly packageId:string;readonly version:string;readonly replacement:'hot'|'restart';
-  readonly contribution:ManifestContribution;readonly requires?:readonly ServiceBinding[];readonly optional?:readonly ServiceBinding[];
-  readonly factory:(context:HostPluginContext,configurationRevision:number)=>PluginLifecycle|Promise<PluginLifecycle>;
-}
 export const pluginControlDeclaration=Object.freeze({id:'mote.plugin-control',apiVersion:'1'});
 /** Trusted root seam only: the control plane and its release resolver are
  * plugin-domain objects, never constructed by the application shell. */
@@ -1419,14 +1370,14 @@ export function openPluginControlRoot(dependencies:{readonly store:Store;readonl
 export const pluginControlContribution:ManifestContribution=Object.freeze<ManifestContribution>({id:pluginControlDeclaration.id,version:'1.0.0',surface:'data',runtime:'host',provides:[{kind:'service',id:centralServices.pluginControlRead.id,apiVersion:'1',cardinality:'single'}]});
 /** Borrowed host/store/executor/release resolver. Only the read port is published;
  * commands and the executable build registry stay in trusted assembly (C08). */
-export function createPluginControlPlatform(deps:{store:Store;executor:ExecutionEngine;releases:GitHubPluginReleases;host:PluginHost;controlForScope:(scope:HostScope)=>PluginControlStore;hostDependencies?:readonly TrustedHostDependency[]},builds:readonly TrustedPluginBuild[]=[]){
+export function createPluginControlPlatform(deps:{store:Store;executor:ExecutionEngine;releases:GitHubPluginReleases;host:PluginHost;controlForScope:(scope:HostScope)=>PluginControlStore;hostDependencies?:readonly TrustedHostDependency[]},plugins:readonly MotePluginRegistration[]=[]){
   let center:PluginCenter|undefined,binding:ServiceBinding|undefined,claimed=false;
   const current=()=>{if(!center)throw new StoreError('Plugin control is unavailable',503);return center;};
   return Object.freeze({
     factory:(context:HostPluginContext):PluginLifecycle=>{
       if(claimed||context.scope.identity.host.id!==deps.host.identity.id||context.scope.identity.host.kind!==deps.host.identity.kind)throw new StoreError('Plugin control factory is already owned or belongs to another host',409);claimed=true;
       return {
-      prepare(){const control=deps.controlForScope(context.scope);center=new PluginCenter(deps.store,deps.executor,deps.releases,control,{host:deps.host,assertCurrent:context.scope.assertCurrent,hostDependencies:structuredClone(deps.hostDependencies??[]),binding:()=>{if(!binding)throw new StoreError('Control binding unavailable',503);return binding;}});context.scope.defer(()=>center!.close());for(const build of builds)center.registerBuild(build);},
+      prepare(){const control=deps.controlForScope(context.scope);center=new PluginCenter(deps.store,deps.executor,deps.releases,control,{host:deps.host,assertCurrent:context.scope.assertCurrent,hostDependencies:structuredClone(deps.hostDependencies??[]),binding:()=>{if(!binding)throw new StoreError('Control binding unavailable',503);return binding;}});context.scope.defer(()=>center!.close());for(const plugin of plugins)center.registerPlugin(plugin);},
       start(){binding=context.provide(pluginControlDeclaration.id,centralServices.pluginControlRead,{view:()=>current().view(),instanceView:id=>current().instanceView(id)});},
       quiesce(){current().quiesce();},stop(){return current().close();},dispose(){return center?.close();},
     };},

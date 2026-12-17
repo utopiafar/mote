@@ -176,16 +176,14 @@ test('Owner-dominant named call before owner confirmation never enrolls owner as
   assert.ok(attrs.some(a=>a.speakerLabel==='SPEAKER_0'&&a.role==='owner'));
   assert.ok(attrs.some(a=>a.speakerLabel==='SPEAKER_1'&&a.name==='ContactGamma'));
 
-  // Verify TrustedPluginBuild lifecycle disables port state when quiesced/stopped
+  // Verify unified Cordis MotePluginRegistration lifecycle toggles port state cleanly
+  const {Context}=await import('@deepseek-ai/cordis');
   const plugin=createVoiceprintIdentityPlugin(vp);
   assert.equal(plugin.port.state().enabled,true);
-  const deferred:Array<()=>void>=[];
-  const lifecycle=plugin.factory({
-    scope:{assertCurrent(){},defer(fn:()=>void){deferred.push(fn);}},
-    provide(){},
-  } as any);
-  lifecycle.start();
+  const ctx=new Context();
+  const fiber=ctx.plugin(plugin.cordisPlugin as any,{configuration:{},onReconfigure:()=>{}});
+  await fiber;
   assert.equal(plugin.port.state().enabled,true);
-  lifecycle.quiesce?.('shutdown' as any);
+  await fiber.dispose();
   assert.equal(plugin.port.state().enabled,false);
 });

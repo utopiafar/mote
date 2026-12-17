@@ -7,32 +7,33 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Fastify, {type FastifyRequest} from 'fastify';
 import {PluginHost} from '@mote/plugin-host';
-import {serviceContract, type ScopeIdentity} from '@mote/plugin-api/contracts';
+import {type ScopeIdentity} from '@mote/plugin-api/contracts';
 import {EvidenceStore as Store, StoreError, sha256} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {GitHubPluginReleases} from '../src/plugin-release.js';
-import {createPluginControlPlatform, pluginControlDeclaration, type TrustedPluginBuild} from '../src/plugin-center.js';
+import {createPluginControlPlatform, pluginControlDeclaration, type MotePluginRegistration} from '../src/plugin-center.js';
 import {registerPluginControlHttp} from '../src/plugins/plugin-control-http.js';
 import {featureInventory} from '../src/feature-inventory.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {packageStateLabel} from '../../../apps/web/src/plugins/plugin-center/plugin-center-presentation.js';
 
-const read = serviceContract<{read(): number}>('fixture.read', '1');
 const selection = (packageId: string) => ({packageId, version: '1.0.0', configurationRevision: 0});
 
-function trustedBuild(packageId: string, replacement: 'hot' | 'restart', broken = false): TrustedPluginBuild {
+function testPlugin(packageId: string, replacement: 'hot' | 'restart', broken = false): MotePluginRegistration {
   return {
-    packageId, version: '1.0.0', replacement,
-    contribution: {
-      id: packageId + '.port', version: '1.0.0', surface: 'data', runtime: 'host',
-      provides: [{kind: 'service', id: read.id, apiVersion: '1', cardinality: 'single'}],
+    id: packageId,
+    packageId,
+    name: packageId,
+    version: '1.0.0',
+    defaultEnabled: false,
+    seedBuild: false,
+    retirable: true,
+    restartRequired: replacement === 'restart',
+    cordisPlugin: {
+      name: packageId,
+      apply() { if (broken) throw Error('generated start failure'); },
     },
-    factory: () => ({
-      prepare() {},
-      start() { if (broken) throw Error('generated start failure'); },
-      quiesce() {}, stop() {}, dispose() {},
-    }),
   };
 }
 
@@ -47,7 +48,7 @@ async function platform(t: TestContext) {
   const store = new Store(directory), executor = new ExecutionEngine(store), host = new PluginHost({kind: 'central', id: randomUUID()});
   const control = createPluginControlPlatform({
     store, executor, host, releases: new GitHubPluginReleases(join(directory, 'packages')),
-  controlForScope:testPluginStorage(store).controlForScope}, [trustedBuild('fixture.restart', 'restart'), trustedBuild('fixture.broken', 'hot', true)]);
+  controlForScope:testPluginStorage(store).controlForScope}, [testPlugin('fixture.restart', 'restart'), testPlugin('fixture.broken', 'hot', true)]);
   const identity: ScopeIdentity = {
     host: host.identity, packageId: 'mote.control', installationId: 'control-install', instanceId: 'control-instance', activationId: randomUUID(),
   };

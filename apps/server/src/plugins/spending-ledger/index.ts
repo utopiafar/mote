@@ -17,7 +17,7 @@ import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, MotePluginPage, MotePluginRegistration } from '../../plugin-center.js';
 import {
   createStandaloneInsightHarness,
   type CordisPluginRouteRegistration,
@@ -94,7 +94,7 @@ const SPENDING_DEFAULT_CONFIG: Readonly<Record<string, string | number | boolean
   undatedImportPolicy: 'annotated',
 });
 
-const SPENDING_LEDGER_PAGE: BundledPluginPage = Object.freeze({
+const SPENDING_LEDGER_PAGE: MotePluginPage = Object.freeze({
   pageId: SPENDING_LEDGER_PAGE_ID,
   route: `#/${SPENDING_LEDGER_ROUTE}`,
   label: () => moteText('消费账本'),
@@ -442,7 +442,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
 export function createSpendingLedgerHostPlugin(defaultEnabled = true) {
   const cordisPlugin = createSpendingLedgerCordisPlugin();
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: SPENDING_LEDGER_BUILD_ID,
     packageId: SPENDING_LEDGER_PLUGIN_ID,
     name: () => moteText('消费账本'),
@@ -492,7 +492,7 @@ export function createSpendingLedgerPlugin(deps: SpendingLedgerPluginDeps) {
     mount: routeRegistration.mount,
   });
 
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: SPENDING_LEDGER_BUILD_ID,
     packageId: SPENDING_LEDGER_PLUGIN_ID,
     name: () => moteText('消费账本'),

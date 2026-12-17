@@ -1,9 +1,7 @@
 import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {ManifestContribution} from '@mote/plugin-api';
-import {serviceContract,type PluginLifecycle,type ServiceContract,type StopReason} from '@mote/plugin-api/contracts';
-import type {HostPluginContext} from '@mote/plugin-host';
-import type {TrustedPluginBuild} from '../plugin-center.js';
+import type {Context,Plugin} from '@deepseek-ai/cordis';
+import type {BundledCordisConfig,MotePluginRegistration} from '../plugin-center.js';
 import type {BuildSelection} from './plugin-control-store.js';
 import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 
@@ -37,12 +35,6 @@ export interface AuxiliaryAsrPort {
   configure(patch:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string|null}):AuxiliaryAsrConfig;
   transcribe(input:AuxiliaryAsrTranscribeInput):Promise<AuxiliaryAsrTranscript|null>;
 }
-
-export const auxiliaryAsrContract:ServiceContract<AuxiliaryAsrPort>=serviceContract<AuxiliaryAsrPort>('mote.audio-auxiliary-asr','1');
-export const auxiliaryAsrContribution={
-  id:'audio-auxiliary-asr',version:auxiliaryAsrSelection.version,surface:'processing',runtime:'host',
-  provides:[{kind:'service',id:auxiliaryAsrContract.id,apiVersion:auxiliaryAsrContract.apiVersion,cardinality:'single'}],
-} as const satisfies ManifestContribution;
 
 const auxResponseSchema=z.object({
   text:z.string().max(4*1024*1024).optional(),
@@ -160,36 +152,27 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
   };
 
   const port:AuxiliaryAsrPort=Object.freeze({state,configure,transcribe});
-  const factory=(context:HostPluginContext):PluginLifecycle=>{
-    let disposed=false;
-    const scope=context.scope;
-    const stop=(_reason?:StopReason)=>{active=false;};
-    const dispose=()=>{if(disposed)return;disposed=true;active=false;};
-    scope.defer(dispose);
-    return {
-      prepare(){scope.assertCurrent();},
-      start(){
-        scope.assertCurrent();
-        if(!disposed){
-          context.provide(auxiliaryAsrContribution.id,auxiliaryAsrContract,port);
-          active=true;
-        }
-      },
-      quiesce(){active=false;},
-      stop,
-      dispose,
-    };
-  };
+  const cordisPlugin:Plugin<BundledCordisConfig>={
+    name:auxiliaryAsrSelection.packageId,
+    apply(ctx:Context){
+      active=true;
+      ctx.effect(()=>()=>{active=false;},`${AUXILIARY_ASR_INSTANCE}:lifecycle`);
+    },
+  } as Plugin<BundledCordisConfig>;
 
-  const build:TrustedPluginBuild=Object.freeze({
+  const registration:MotePluginRegistration=Object.freeze<MotePluginRegistration>({
+    id:AUXILIARY_ASR_INSTANCE,
     packageId:auxiliaryAsrSelection.packageId,
+    name:'Auxiliary ASR',
     version:auxiliaryAsrSelection.version,
-    replacement:'hot',
-    contribution:auxiliaryAsrContribution,
-    factory,
+    defaultEnabled:false,
+    seedBuild:false,
+    capabilities:[{id:'processing.auxiliary-asr',state:'verified'}],
+    cordisPlugin,
+    isActive:()=>active,
   });
 
-  return Object.freeze({build,port,factory,selection:auxiliaryAsrSelection,contract:auxiliaryAsrContract,contribution:auxiliaryAsrContribution});
+  return Object.freeze({registration,cordisPlugin,port,selection:auxiliaryAsrSelection});
 }
 
 export function registerAuxiliaryAsrRoutes(app:FastifyInstance,port:AuxiliaryAsrPort,authorizeOwner:(req:FastifyRequest)=>void){

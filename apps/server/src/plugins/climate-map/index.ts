@@ -19,7 +19,7 @@ import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, MotePluginPage, MotePluginRegistration } from '../../plugin-center.js';
 import {
   createStandaloneInsightHarness,
   type CordisPluginRouteRegistration,
@@ -112,7 +112,7 @@ const CLIMATE_DEFAULT_CONFIG: Readonly<Record<string, string | number | boolean>
   weekStartsOn: 'monday',
 });
 
-const CLIMATE_MAP_PAGE: BundledPluginPage = Object.freeze({
+const CLIMATE_MAP_PAGE: MotePluginPage = Object.freeze({
   pageId: CLIMATE_MAP_PAGE_ID,
   route: `#/${CLIMATE_MAP_ROUTE}`,
   label: () => moteText('气候地图'),
@@ -526,7 +526,7 @@ export function createClimateMapCordisPlugin(overrides?: {
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
 export function createClimateMapHostPlugin(defaultEnabled = true) {
   const cordisPlugin = createClimateMapCordisPlugin();
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: CLIMATE_MAP_BUILD_ID,
     packageId: CLIMATE_MAP_PLUGIN_ID,
     name: () => moteText('气候地图'),
@@ -580,7 +580,7 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     mount: routeRegistration.mount,
   });
 
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: CLIMATE_MAP_BUILD_ID,
     packageId: CLIMATE_MAP_PLUGIN_ID,
     name: () => moteText('气候地图'),
