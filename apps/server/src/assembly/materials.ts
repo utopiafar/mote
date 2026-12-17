@@ -107,7 +107,6 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
     materialOrganizer.setAfterTick(undefined);
     await materialOrganizer.stop();
   });
-  backendContext.provide('moteMaterialOrganizers',materialOrganizer.registry);
 
   const sourceContexts=sources.contexts;
   const evidenceReader=createEvidenceReaderForAssembly({store,sources,files,indexer,fileEvidence,materials,sourcePipelines,
@@ -142,7 +141,6 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
     });
   });
   resources.beforeClose(()=>dependencies.disableCatalogChanges());
-  backendContext.provide('moteContextTrees',contextTrees);
   const createMaterialWorkPage=(policy:EvidenceExposurePolicy):NonNullable<EvidenceReaderAgentOptions['materialWorkPage']>=>{
     const work=new AssistantUnderstandingReader(store,materials,evidenceReader,policy);
     return (material,scope,ranges)=>{

@@ -5,7 +5,7 @@ import { pluginNavIcon, type PluginNavIcon, type QueryResult } from '@mote/share
 import type { FastifyRequest } from 'fastify';
 import type { ConnectorManifest } from '../connectors/registry.js';
 import { StoreError } from '../evidence-store.js';
-import { readExcludedSourceIds, type FactStreamReader } from '../fact-stream.js';
+import type { FactStreamReader } from '../fact-stream.js';
 import type { FeatureRoute } from '../features/index.js';
 import type { ServerRouteRegistry } from '../foundation.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
@@ -111,8 +111,6 @@ declare module '@deepseek-ai/cordis' {
     moteContext: MoteContextService;
     moteStorage: MotePluginStorageService;
     moteIngest: MotePluginIngestService;
-    /** Legacy service retained temporarily until T2-2 migrates the 4 bundled insight plugins to `moteContext` + `moteStorage`. */
-    moteFactStream: MoteFactStreamService;
     motePluginModel: MotePluginModelService;
     motePluginJobs: MotePluginJobsService;
     motePluginPages: MotePluginPagesService;
@@ -234,31 +232,6 @@ export class MoteOutboundExportService extends Service {
 
   list(): readonly OutboundExportDescriptor[] {
     return Object.freeze([...this.descriptors.values()]);
-  }
-}
-
-/** Cordis host service exposing read-only FactStream, plugin DB access, and owner timezone resolution.
- * Never exposed to untrusted external service packages unless explicitly declared and authorized. */
-export class MoteFactStreamService extends Service {
-  readonly db: DatabaseSync;
-  readonly facts: FactStreamReader;
-  private readonly resolveTz: (explicit?: string) => string;
-  private readonly getExcluded?: () => readonly string[];
-
-  constructor(ctx: Context, deps: CordisFactStreamDeps) {
-    super(ctx, 'moteFactStream');
-    this.db = deps.db;
-    this.facts = deps.facts;
-    this.resolveTz = deps.defaultTimeZone ?? (explicit => explicit?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
-    this.getExcluded = deps.getExcludedSourceIds;
-  }
-
-  defaultTimeZone(explicit?: string): string {
-    return this.resolveTz(explicit);
-  }
-
-  excludedSourceIds(): readonly string[] {
-    return this.getExcluded ? this.getExcluded() : readExcludedSourceIds(this.db);
   }
 }
 
@@ -487,12 +460,11 @@ export interface InsightCordisServiceDeps {
   readonly circuitBreaker?: PluginCircuitBreaker;
 }
 
-/** Stage 2: install bundled-plugin Cordis services (Context, Storage, Ingest, FactStream, Model, Jobs, Pages, Routes). */
+/** Stage 2: install bundled-plugin Cordis services (Context, Storage, Ingest, Model, Jobs, Pages, Routes). */
 export async function installInsightCordisHostServices(ctx: Context, deps: InsightCordisServiceDeps) {
   let context!: MoteContextService;
   let storage!: MotePluginStorageService;
   let ingest!: MotePluginIngestService;
-  let factStream!: MoteFactStreamService;
   let model!: MotePluginModelService;
   let jobs!: MotePluginJobsService;
   let pages!: MotePluginPagesService;
@@ -503,14 +475,13 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
       context = new MoteContextService(child, deps.factStream);
       storage = new MotePluginStorageService(child, deps.factStream.db);
       ingest = new MotePluginIngestService(child, deps.ingest);
-      factStream = new MoteFactStreamService(child, deps.factStream);
       model = new MotePluginModelService(child, deps.model);
       jobs = new MotePluginJobsService(child, deps.autoAnalyzer, deps.circuitBreaker);
       pages = new MotePluginPagesService(child);
       routes = new MotePluginRoutesService(child, { ...deps.routes, circuitBreaker: deps.circuitBreaker ?? deps.routes.circuitBreaker });
     },
   });
-  return Object.freeze({ context, storage, ingest, factStream, model, jobs, pages, routes });
+  return Object.freeze({ context, storage, ingest, model, jobs, pages, routes });
 }
 
 export interface StandaloneInsightHarnessDeps {
@@ -542,12 +513,6 @@ export function createStandaloneInsightHarness(deps: StandaloneInsightHarnessDep
   });
   const storage = new MotePluginStorageService(ctx, db);
   new MotePluginIngestService(ctx);
-  new MoteFactStreamService(ctx, {
-    db,
-    facts: deps.facts,
-    defaultTimeZone: deps.defaultTimeZone,
-    getExcludedSourceIds: deps.getExcludedSourceIds,
-  });
   const missingQuery = async (): Promise<QueryResult> => {
     throw new StoreError('Model query agent is unavailable', 409);
   };

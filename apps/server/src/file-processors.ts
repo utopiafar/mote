@@ -117,7 +117,6 @@ export class ProcessorRegistry {
     return {...metadata,name:moteText(metadata.name),...(metadata.parameters?{parameters:metadata.parameters.map(parameter=>({...parameter,label:moteText(parameter.label),...(parameter.description!==undefined?{description:moteText(parameter.description)}:{})}))}:{})};
   });}
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteFileProcessors:ProcessorRegistry;}}
 function builtin(processor:FileProcessor){builtinProcessors.add(processor);return processor;}
 /** Host-authored processors are one declarative contribution, not constructor
  * side effects. Duplicate IDs reject the complete set without replacing an
@@ -184,24 +183,23 @@ export class FileProcessorRuntime {
   readonly hotwords=new HotwordRegistry();
   private removeContributions:(()=>void)|undefined;
   private removeImageRecipes:(()=>void)|undefined;
-  constructor(private readonly provider:TranscriptionProvider=new HttpTranscriptionProvider(),plugins:Plugin[]=[],modules:string[]=[],contextProcessors:import('./processing-runtime.js').ContextProcessorRegistry|undefined,scope:HostScope,private readonly options:{builtinContributions?:boolean;dialogueCleanup?:FileDialogueCleanup}={}){
+  constructor(private readonly provider:TranscriptionProvider=new HttpTranscriptionProvider(),plugins:Plugin[]=[],modules:string[]=[],contextProcessors:import('./processing-runtime.js').ContextProcessorRegistry|undefined,scope:HostScope,private readonly options:{builtinContributions?:boolean;dialogueCleanup?:FileDialogueCleanup;extraPorts?:Record<string,unknown>}={}){
     scope.assertCurrent();
     scope.defer(()=>this.resources.close());
     this.registry=new ProcessorRegistry(scope);this.recipes=new FileRecipeRegistry(scope);
     const services=scope.cordis.plugin((context:Context)=>{
-      context.provide('moteFileProcessors',this.registry);
-      context.provide('moteImportIntake',this.intake);
-      context.provide('moteFileRecipes',this.recipes);
-      context.provide('moteFileOutputs',this.outputs);
-      context.provide('moteImageRecipes',this.imageRecipes);
-      context.provide('moteImageInputs',this.imageInputs);
       context.provide('moteHotwordProviders',this.hotwords);
       if(contextProcessors&&context.get('moteContextProcessors',false)===undefined)context.provide('moteContextProcessors',contextProcessors);
     });
     this.context=services.ctx;
     this.resources.retire(()=>services.dispose());
+    const localPorts={...options.extraPorts,moteFileProcessors:this.registry,moteImportIntake:this.intake,moteFileRecipes:this.recipes,moteFileOutputs:this.outputs,moteImageRecipes:this.imageRecipes,moteImageInputs:this.imageInputs};
+    const localDescriptors=Object.fromEntries(Object.entries(localPorts).map(([k,value])=>[k,{value,enumerable:true}]));
     const install=async(plugin:Plugin)=>{
-      const fiber=this.context.plugin(plugin);
+      const raw=plugin as {name?:string;inject?:unknown;apply?:Function};
+      const applyFn=typeof plugin==='function'?plugin:raw.apply!;
+      const wrapped={...(typeof plugin==='object'&&plugin?raw:{}),inject:Array.isArray(raw.inject)?raw.inject.filter(k=>!Object.hasOwn(localPorts,String(k))):raw.inject,apply:(c:Context,cfg:unknown)=>Reflect.apply(applyFn,plugin,[Object.create(c,localDescriptors),cfg])} as Plugin;
+      const fiber=this.context.plugin(wrapped);
       this.resources.defer(()=>fiber.dispose());
       await this.resources.join((async()=>{try{await fiber;}catch(error){try{await fiber.dispose();}catch(cleanup){throw new AggregateError([error,cleanup],'File processor plugin initialization and disposal failed',{cause:error});}throw error;}})());
     };

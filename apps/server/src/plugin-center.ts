@@ -18,10 +18,9 @@ import {PluginHostError,type PluginHost,type PluginHandle,type HostPluginContext
 import {centralServices} from './plugins/central-contracts.js';
 import {officialPluginCatalog} from './official-plugin-catalog.js';
 import {Context,type Plugin} from '@deepseek-ai/cordis';
-import {assertServicePackageSupported,isAgentRuntimeCapability,isAgentToolsCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,mountScopedCordisService,probeScopedCordisService,processingPluginFromModule,servicePackageSurfaces,SUPPORTED_SERVICE_SURFACES,unsupportedServiceContributions,type MountedCordisService,type OutboundExportDescriptor} from './plugins/service-plugin-loader.js';
+import {assertServicePackageSupported,isAgentRuntimeCapability,isAgentToolsCapability,isOutboundExportCapability,isProcessingCapability,loadServicePackageModule,mountScopedCordisService,probeScopedCordisService,processingPluginFromModule,servicePackageSurfaces,SUPPORTED_SERVICE_SURFACES,unsupportedServiceContributions,type MountedCordisService,type MountedProcessingPackage,type OutboundExportDescriptor,type ProcessingPackageHost} from './plugins/service-plugin-loader.js';
 import {PluginCircuitBreaker,PluginCrashLoopGuard} from './plugins/plugin-guardrails.js';
 import {MAX_CLI_CONCURRENCY,type PluginCliRuntimeHost} from './plugins/cli-runtime-host.js';
-import type {ProcessingPluginHost} from './plugins/processing-plugin-host.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
 import type {ConnectorActivation} from './connectors/types.js';
 import type {ConnectorManifest} from './connectors/registry.js';
@@ -88,7 +87,7 @@ export class PluginCenter {
    * checked and enabled outbound instances reach this seam. */
   outboundHost?:PluginOutboundHost;
   /** Registration-only bridge into the existing processing owners. */
-  processingHost?:ProcessingPluginHost;
+  processingHost?:ProcessingPackageHost;
   /** Central-owned local Coding Agent CLI runtime host. */
   cliRuntimeHost?:PluginCliRuntimeHost;
   /** Shared live Cordis Context carrying host services (`moteAgent`, `moteConnectors`, etc.). */
@@ -98,7 +97,7 @@ export class PluginCenter {
   private readonly pluginFibers=new Map<string,{fiber:{dispose():Promise<void>};selection:BuildSelection;reconfigure?:(config:Readonly<Record<string,string|number|boolean>>)=>Promise<void>|void}>();
   private readonly pendingPluginFibers=new Map<string,{dispose():Promise<void>}>();
   private readonly pendingPluginAborts=new Map<string,AbortController>();
-  private readonly processingInstances=new Map<string,{controller:AbortController;handle?:PluginHandle}>();
+  private readonly processingInstances=new Map<string,{controller:AbortController;handle?:MountedProcessingPackage}>();
   private readonly serviceEpochs=new Map<string,number>();
   /** Bound after built-in connectors start. Selecting or authorizing one never
    * executes; the same host dispatcher revalidates it on every action. */
@@ -666,18 +665,18 @@ export class PluginCenter {
   }
   private fenceProcessing(instanceId:string){const epoch=(this.serviceEpochs.get(instanceId)??0)+1;this.serviceEpochs.set(instanceId,epoch);this.processingInstances.get(instanceId)?.controller.abort();return epoch;}
   private async installProcessing(instanceId:string,module:Record<string,unknown>,publish:boolean,signal:AbortSignal,epoch?:number){
-    if(!this.hostOwner||!this.processingHost)throw new StoreError('Processing host is unavailable',503);
-    const plugin=processingPluginFromModule(module),configuration=this.configurationIdentity(instanceId),pkg=this.packageForInstance(instanceId),host=this.hostOwner.host;
-    const owned={controller:new AbortController(),handle:undefined as PluginHandle|undefined};
-    if(publish){const previous=this.processingInstances.get(instanceId);if(previous?.handle)await previous.handle.close('disabled');this.processingInstances.set(instanceId,owned);}
+    if(!this.processingHost)throw new StoreError('Processing host is unavailable',503);
+    const plugin=processingPluginFromModule(module),configuration=this.configurationIdentity(instanceId);
+    const owned={controller:new AbortController(),handle:undefined as MountedProcessingPackage|undefined};
+    if(publish){const previous=this.processingInstances.get(instanceId);if(previous?.handle)await previous.handle.close();this.processingInstances.set(instanceId,owned);}
     const current=()=>{signal.throwIfAborted();owned.controller.signal.throwIfAborted();if(!this.accepting||this.configurationIdentity(instanceId)!==configuration||this.instanceBuild(instanceId)?.retired||publish&&(!this.instance(instanceId).view.desired||this.serviceEpochs.get(instanceId)!==epoch))throw new PluginHostError('stale_scope');};
-    const activation=this.connectorActivation(instanceId),contributions=pkg.manifest.contributions!.filter(value=>value.surface==='processing').map(value=>({id:value.id,apiVersion:'1'}));
-    let handle:PluginHandle|undefined;
+    const activation=this.connectorActivation(instanceId);
+    let handle:MountedProcessingPackage|undefined;
     try{
-      current();handle=await host.install({identity:{...this.instanceIdentity(instanceId),host:host.identity,activationId:randomUUID()},contributions,requires:[this.hostOwner.binding()],
-        factory:context=>this.processingHost!.create(context,plugin,{...activation.configuration,...activation.secrets},{publish,signal:AbortSignal.any([signal,owned.controller.signal]),assertCurrent:current})});
-      current();if(publish)owned.handle=handle;else await handle.close('disabled');
-    }catch(error){if(handle)await handle.close('disabled');if(publish&&this.processingInstances.get(instanceId)===owned)this.processingInstances.delete(instanceId);throw error;}
+      current();
+      handle=await this.processingHost.mount(this.cordisRoot(),plugin,{...activation.configuration,...activation.secrets},{publish,signal:AbortSignal.any([signal,owned.controller.signal]),assertCurrent:current});
+      current();if(publish)owned.handle=handle;else await handle.close();
+    }catch(error){if(handle)await handle.close();if(publish&&this.processingInstances.get(instanceId)===owned)this.processingInstances.delete(instanceId);throw error;}
   }
   private async startServiceInstance(instanceId:string,epoch:number){
     const pkg=this.packageForInstance(instanceId),surfaces=servicePackageSurfaces(pkg.manifest);
@@ -747,7 +746,7 @@ export class PluginCenter {
       this.serviceFibers.delete(instanceId);
       this.activeConnectors.delete(instanceId);
       if(activeFiber)try{await activeFiber.dispose();}catch{/* The blocked state below remains the visible fact. */}
-      const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);processing?.controller.abort();if(processing?.handle)await processing.handle.close('disabled');
+      const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);processing?.controller.abort();if(processing?.handle)await processing.handle.close();
       const instance=this.instance(instanceId);
       // Quiesce/shutdown revokes work, not the persisted owner selection.
       // A still-admitting host records genuine startup/dependency failures.
@@ -794,7 +793,7 @@ export class PluginCenter {
       if(this.outboundHost)tasks.push(this.outboundHost.deactivate(instanceId));
       if(this.cliRuntimeHost)tasks.push(this.cliRuntimeHost.deactivate(instanceId));
     }
-    const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);if(processing?.handle)tasks.push(processing.handle.close('disabled'));
+    const processing=this.processingInstances.get(instanceId);this.processingInstances.delete(instanceId);if(processing?.handle)tasks.push(processing.handle.close());
     const results=await Promise.allSettled(tasks),errors=results.flatMap(value=>value.status==='rejected'?[value.reason]:[]);
     if(errors.length){const instance=this.instance(instanceId);instance.view.observed='blocked';instance.view.issues=['service_stop_failed'];this.saveInstance(instance);throw new AggregateError(errors,'Service instance disposal failed');}
   }
@@ -1290,7 +1289,7 @@ export class PluginCenter {
       const hostTasks:Promise<unknown>[]=[...this.disposeHandlers.map(dispose=>dispose())];
       if(this.outboundHost)hostTasks.push(this.outboundHost.close());
       if(this.cliRuntimeHost)hostTasks.push(this.cliRuntimeHost.close());
-      for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)hostTasks.push(owned.handle.close('shutdown'));}
+      for(const owned of this.processingInstances.values()){owned.controller.abort();if(owned.handle)hostTasks.push(owned.handle.close());}
       for(const plugin of this.plugins.values()){
         if(!plugin.cordisPlugin)hostTasks.push(Promise.resolve(plugin.close?plugin.close():plugin.disable?.()));
       }

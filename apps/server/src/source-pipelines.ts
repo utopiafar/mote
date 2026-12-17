@@ -87,7 +87,7 @@ export class SourcePipelineRuntime {
     this.archive=new SourceArchive(store);
     // Ready children publish ports while the owning domain is still preparing.
     const services=scope.cordis.plugin((context:Context)=>{
-      context.provide('moteSourcePipelines',this.registry);context.provide('moteSourceRecipes',this.recipes);context.provide('moteMaterialCatalog',materials.catalog.registry);
+      context.provide('moteSourcePipelines',this.registry);context.provide('moteSourceRecipes',this.recipes);
     });
     this.context=services.ctx;
     this.resources.retire(()=>services.dispose());
@@ -99,7 +99,10 @@ export class SourcePipelineRuntime {
       execute:(step,signal)=>{const task=this.organizeGroup(step,signal);this.tasks.add(task);void task.finally(()=>this.tasks.delete(task)).catch(()=>{});return task;},commit:(step,result)=>this.publishGroup(step,result as PreparedGroup),
       project:step=>this.projectWork(step),classify:()=>new ExecutionFailure('permanent','organization_failed')});
     const install=async(plugin:Plugin)=>{
-      const fiber=this.context.plugin(plugin);
+      const raw=plugin as {name?:string;inject?:unknown;apply?:Function};
+      const applyFn=typeof plugin==='function'?plugin:raw.apply!;
+      const wrapped={...(typeof plugin==='object'&&plugin?raw:{}),inject:Array.isArray(raw.inject)?raw.inject.filter(k=>k!=='moteMaterialCatalog'):raw.inject,apply:(c:Context,cfg:unknown)=>Reflect.apply(applyFn,plugin,[Object.create(c,{moteMaterialCatalog:{value:materials.catalog.registry,enumerable:true}}),cfg])} as Plugin;
+      const fiber=this.context.plugin(wrapped);
       this.resources.defer(()=>fiber.dispose());
       await this.resources.join((async()=>{try{await fiber;}catch(error){try{await fiber.dispose();}catch(cleanup){throw new AggregateError([error,cleanup],'Source pipeline plugin initialization and disposal failed',{cause:error});}throw error;}})());
     };

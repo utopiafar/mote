@@ -167,4 +167,3 @@ export function registerContextTreeRoutes(app:FastifyInstance,reader:TreeMemoryR
   app.get('/api/context-trees',async req=>trees.catalog(reader,req.query));
   app.get('/api/context-trees/:treeId/nodes/:nodeId',async req=>{const {treeId,nodeId}=z.object({treeId:identity,nodeId:identity}).parse(req.params);return trees.page(reader,treeId,nodeId,req.query);});
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteContextTrees:ContextTreeRegistry;}}

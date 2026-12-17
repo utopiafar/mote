@@ -191,11 +191,11 @@ const organizeAppend=(source:SourceConnection,identity:string,snapshot:RecipeSna
 };
 
 /** The recipe selects trusted, versioned capabilities; its data never carries code. */
-type CodingSourceRegistries=Pick<Context,'moteMaterialCatalog'|'moteSourceRecipes'|'moteSourcePipelines'>;
+type CodingSourceRegistries=Pick<Context,'moteSourceRecipes'|'moteSourcePipelines'>&{moteMaterialCatalog?:import('./material-catalog.js').MaterialCatalogRegistry};
 export function installCodingSource(registries:CodingSourceRegistries,options:{accepting?:boolean}={}){
   const dispose:Array<()=>void>=[],keep=(stop:()=>void)=>{dispose.push(stop);};
   try{
-    keep(registries.moteMaterialCatalog.register({id:'mote.coding-session',kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,label:moteText('Coding Agent 会话')}));
+    if(registries.moteMaterialCatalog)keep(registries.moteMaterialCatalog.register({id:'mote.coding-session',kind:'mote.coding-session',schemaVersion:CODING_DIALOGUE_SCHEMA_VERSION,label:moteText('Coding Agent 会话')}));
     keep(registries.moteSourceRecipes.registerRawWriter({id:'mote.source-archive-writer',version:'1',kind:'raw-writer'},(archive,source,items,groups)=>archive.receive(source.id,items,groups)));
     keep(registries.moteSourceRecipes.registerRawReader({id:'mote.source-archive-reader',version:'1',kind:'raw-reader'},readCodingSnapshot));
     keep(registries.moteSourceRecipes.registerPolicy({id:'mote.retain-source-archive',version:'1',kind:'raw-retention'}));
@@ -230,7 +230,7 @@ export function installCodingSource(registries:CodingSourceRegistries,options:{a
   if(options.accepting===false)registries.moteSourcePipelines.quiesce('mote.coding');
   return ()=>dispose.reverse().forEach(stop=>{try{stop();}catch{}});
 }
-export function codingSourcePlugin(ctx:Context,options:{accepting?:boolean}={}){
+export function codingSourcePlugin(ctx:Context&{moteMaterialCatalog?:import('./material-catalog.js').MaterialCatalogRegistry},options:{accepting?:boolean}={}){
   const uninstall=installCodingSource(ctx,options);
   ctx.effect(()=>uninstall);
 }

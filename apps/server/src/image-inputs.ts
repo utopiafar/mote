@@ -108,4 +108,3 @@ export class ImageAttachmentIntake {
  }
  async close(){this.closed=true;await this.active;}
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteImageInputs:ImageInputRegistry;}}

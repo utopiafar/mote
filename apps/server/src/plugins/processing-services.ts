@@ -162,7 +162,7 @@ export function createProcessingServices(dependencies:ProcessingServicesDependen
         workflows.consumerAllowed=(sourceId,bindingId)=>dependencies.sourcePipelines.options(sourceId).consumers.includes(bindingId);
         processing=new FileProcessing(scope,dependencies.files,dependencies.transcriptionProvider,undefined,{
           modelAuthority:dependencies.modelAuthority,configService:dependencies.configService,executor:dependencies.executor,
-          ...(dependencies.plugins?.length?{plugins:[...dependencies.plugins]}:{}),builtinContributions:false,analyze:dependencies.analyze,analysisSnapshot:dependencies.analysisSnapshot,
+          ...(dependencies.plugins?.length?{plugins:[...dependencies.plugins],extraPorts:{moteMaterialCatalog:dependencies.materials.catalog.registry,moteMaterialConsumers:workflows.consumers}}:{}),builtinContributions:false,analyze:dependencies.analyze,analysisSnapshot:dependencies.analysisSnapshot,
           analysisRevision:dependencies.analysisRevision,diagnostics:dependencies.diagnostics,contextProcessors:workflows.registry,
           mediaAssets:dependencies.mediaAssets,mediaPreparation:dependencies.mediaPreparation,media:dependencies.media,
           contextForEvidence:record=>dependencies.materials.contextForEvidence(record),

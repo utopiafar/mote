@@ -113,4 +113,3 @@ export function installFileRecipes(recipes:FileRecipeRegistry,outputs:FileOutput
   }
   return ()=>dispose.reverse().forEach(stop=>stop());
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteFileRecipes:FileRecipeRegistry;moteFileOutputs:FileOutputRegistry;}}
