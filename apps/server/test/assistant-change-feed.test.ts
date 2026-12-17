@@ -14,7 +14,6 @@ import {BatchProcessing} from '../src/batch-processing.js';
 import {TaskRecords} from '../src/task-records.js';
 import {materialId,MaterialStore} from '../src/materials.js';
 import {sha256,EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
-import {SourceArchive} from '../src/source-archive.js';
 import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
@@ -280,8 +279,7 @@ test('archive checkpoint intake reaches K4 through the current Material evidence
  const at='2026-10-01T00:00:00Z';
  await f.node.sources.upsert('generated-coding',{externalId:'generated-event',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Generated coding requirement',
   document:{recordedAt:at,timeBasis:'recorded',contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-project',sessionId:'generated-session',eventId:'generated-event',role:'user',attribution:'human',part:0,parts:1}}});
- f.feed.tick();f.advance(11);assert.equal(f.feed.ready().length,0);
- await f.node.sourcePipelines.tick();f.feed.tick();const ready=f.feed.ready();assert.equal(ready.length,1);
+ f.feed.tick();f.advance(11);const ready=f.feed.ready();assert.equal(ready.length,1);
  assert.ok(ready[0].input.root.startsWith('source:'));assert.ok(ready[0].input.material);assert.ok(ready[0].input.evidenceIds.length);
  assert.match(f.node.materials.read(ready[0].input.material!.ref).text,/Generated coding requirement/);
  await f.node.batchProcessing.close();let calls=0;
@@ -396,7 +394,7 @@ test('initial retained history records coverage silently without manufacturing r
    members:[{id,kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated old note',memberIds:[id]}],
    coverage:{state},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  }
- const engine=new ExecutionEngine(store);new SourceArchive(store);
+ const engine=new ExecutionEngine(store);
  const authority=new BackgroundModelAuthorization(store,()=>[]),feed=new AssistantChangeFeed(store,materials,authority,()=>{},()=>1000,0,0);
  t.after(async()=>{authority.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
  authority.command({action:'on',revision:authority.view().revision,operationId:randomUUID()});feed.tick();

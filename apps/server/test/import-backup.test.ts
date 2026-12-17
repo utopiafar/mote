@@ -12,7 +12,7 @@ import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
 import {FileStore} from '../src/files.js';
 import {SourceStore} from '../src/sources.js';
-import {SourceArchive,archiveHash} from '../src/source-archive.js';
+import {hashValue} from '../src/coding-conversation.js';
 import {ImportStore,type ImportPreparation} from '../src/imports.js';
 import {restoreProfile,verifiedBackup,repository} from '../../../scripts/profile-lib.mjs';
 
@@ -143,15 +143,16 @@ test('epoch 7 backup rejects retired asset formats and does not adopt bare chunk
  assert.throws(()=>takeBackup(source,snapshot),/referenced content is missing/);assert.equal(existsSync(snapshot),false);assert.deepEqual(readFileSync(join(store.assets.directory,file.hash,'0')),bytes);
 });
 
-test('current source archive batches round trip with their transactional index',async t=>{
- const root=realpathSync(mkdtempSync(join(tmpdir(),'mote-backup-source-archive-'))),source=join(root,'source'),snapshot=join(root,'snapshot'),target=join(root,'restored'),original=new Store(source),archive=new SourceArchive(original);
+test('legacy source archive batches round trip through backup and restore',async t=>{
+ const root=realpathSync(mkdtempSync(join(tmpdir(),'mote-backup-source-archive-'))),source=join(root,'source'),snapshot=join(root,'snapshot'),target=join(root,'restored'),original=new Store(source);
  let restored:Store|undefined;t.after(()=>{original.close();restored?.close();rmSync(root,{recursive:true,force:true});});
- const sourceId='generated-coding-source',group='generated-session',items=[{externalId:'generated-message',revision:'v1',observedAt:'2026-10-01T00:00:00Z',title:'Generated archive message',kind:'message' as const,layer:'original' as const,text:'Generated retained source content'}];
- original.db.exec('BEGIN IMMEDIATE');archive.receive(sourceId,items,[group]);original.db.exec('COMMIT');
- takeBackup(source,snapshot);const manifest=JSON.parse(readFileSync(join(snapshot,'backup-manifest.json'),'utf8')),name=`source-archive/${archiveHash(sourceId)}/${archiveHash(items)}.plain`;
- assert.equal(manifest.storageEpoch,7);assert.ok(Object.hasOwn(manifest.checksums,name));assert.deepEqual(readFileSync(join(snapshot,name)),readFileSync(join(source,name)));
+ const sourceId='generated-coding-source',items=[{externalId:'generated-message',revision:'v1',observedAt:'2026-10-01T00:00:00Z',title:'Generated archive message',kind:'message' as const,layer:'original' as const,text:'Generated retained source content'}];
+ const rel=`source-archive/${hashValue(sourceId)}/${hashValue(items)}.plain`,abs=join(source,rel);
+ mkdirSync(join(source,'source-archive',hashValue(sourceId)),{recursive:true});writeFileSync(abs,JSON.stringify(items));
+ takeBackup(source,snapshot);const manifest=JSON.parse(readFileSync(join(snapshot,'backup-manifest.json'),'utf8'));
+ assert.equal(manifest.storageEpoch,7);assert.ok(Object.hasOwn(manifest.checksums,rel));assert.deepEqual(readFileSync(join(snapshot,rel)),readFileSync(abs));
  await restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(root,'none')},snapshot);restored=new Store(target);
- assert.deepEqual(new SourceArchive(restored).currentSnapshot(sourceId,group),archive.currentSnapshot(sourceId,group));
+ assert.deepEqual(readFileSync(join(target,rel)),readFileSync(abs));
 });
 
 test('backup rejects retired source archive manifests and restores reject a missing or old backup epoch',async t=>{

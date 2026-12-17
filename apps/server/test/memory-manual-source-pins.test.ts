@@ -9,14 +9,13 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {MemoryPipeline,type MemoryPipelineQuery} from '../src/memory-pipeline.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';
 import {reviewMemory} from '../src/memory-review.js';
 
 for(const phase of ['queued','running'] as const)test(`manual archive selection rejects a new original before organization while ${phase}`,{timeout:10000},async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-manual-source-pin-')),store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));
+ const directory=mkdtempSync(join(tmpdir(),'mote-manual-source-pin-')),store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
  let pipeline:MemoryPipeline|undefined,release!:()=>void,entered!:()=>void;
  const held=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{entered=resolve;});
  t.after(async()=>{release();await pipeline?.close();await runtime.close();store.close();rmSync(directory,{recursive:true,force:true});});
@@ -31,8 +30,7 @@ for(const phase of ['queued','running'] as const)test(`manual archive selection 
  const job=pipeline.create({recipes:[recipe],evidenceIds:selected.evidenceIds,manualPlans:selected.manualPlans});
  if(phase==='queued')pipeline.pause(job.id);else {void pipeline.run(job.id);await started;}
  await sources.upsert('generated-coding',event(2));
- assert.equal(materials.get(material.id)!.ref,material.ref,'organizer has not updated the Material');
- assert.equal(materials.input(material.ref,['conversation'])!.ready,true,'old derived input remains readable');
+ assert.notEqual(materials.get(material.id)!.ref,material.ref,'new coding event published updated Material immediately');
  assert.equal(reader.materialSourceCurrent(selected.manualPlans[0].sourcePin,material.id),false,'original archive group changed');
  if(phase==='queued')pipeline.resume(job.id);else release();
  const result=await pipeline.run(job.id);assert.equal(result.status,'failed');assert.equal(result.batches[0].status,'invalidated');assert.equal(result.batches[0].errorCode,'evidence_changed');assert.equal(calls.length,phase==='queued'?0:1);

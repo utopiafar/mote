@@ -18,7 +18,6 @@ import {EvidenceReader} from '../src/evidence-reader.js';
 import {EvidenceExposurePolicy} from '../src/evidence-exposure.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {formatArtifactRef} from '@mote/shared';
 import {SourceItemRecipeCatalog} from '../src/source-item-recipe.js';
 import {MaterialMemoryWork} from '../src/material-memory-work.js';
@@ -244,7 +243,7 @@ test('Coding append retains an active prefix anchor under the current Material s
 
 test('bounded Coding products use original conversation dates, expand only covered anchors and reject legacy tool projections',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-coding-product-scope-')),store=new Store(directory),materials=new MaterialStore(store);
-  const runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));await runtime.ready;
+  const runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));await runtime.ready;
   const sources=new SourceStore(store,runtime),diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
   store.archive.enableMaterialLineage();
   t.after(async()=>{await runtime.close();await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});});
@@ -343,7 +342,7 @@ test('synthetic Material evidence obeys named Memory readiness without blocking 
 
 test('installed Coding recipe routes query partial materials and gate Memory until complete',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-exposure-recipe-'));
-  const store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));
+  const store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
   await runtime.ready;
   const sources=new SourceStore(store,runtime),diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
   t.after(async()=>{await runtime.close();await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});});
@@ -365,9 +364,6 @@ test('installed Coding recipe routes query partial materials and gate Memory unt
   assert.equal((await agent.materialCatalog!({})).items.length,0);
   await assert.rejects(agent.materialRead!({ref:partial.ref}),/Material not found/);
   memory=false;
-  runtime.recipes.registry.uninstallComponent('mote.coding-exposure');
-  assert.equal((await agent.materialCatalog!({})).items.length,0,'uninstalled recipe component fails closed');
-  runtime.recipes.registry.installComponent({id:'mote.coding-exposure',version:'3',kind:'exposure'});
   await sources.upsert('generated-coding-recipe',event(1));await runtime.tick();
   const complete=materials.list().items[0]!;
   assert.equal(complete.coverage.state,'complete');

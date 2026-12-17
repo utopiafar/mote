@@ -3,7 +3,7 @@ import {evidenceRefId} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {MaterialRecord,MaterialStore} from './materials.js';
 import {fileAttachmentParent} from './file-attachments.js';
-import type {SourceArchive} from './source-archive.js';
+import type {CodingCheckpointLookup} from './coding-conversation.js';
 
 /** Original input identity, independent of later OCR/transcript versions. */
 export const materialSourcePinSchema=z.discriminatedUnion('kind',[
@@ -29,22 +29,20 @@ function sourceHead(store:Store,materials:MaterialStore,material:MaterialRecord)
   return found?head.capture_id:undefined;
 }
 
-export function materialSourcePin(store:Store,materials:MaterialStore,material:MaterialRecord,archive?:SourceArchive):MaterialSourcePin {
+export function materialSourcePin(store:Store,materials:MaterialStore,material:MaterialRecord,checkpoints?:CodingCheckpointLookup):MaterialSourcePin {
   const captureId=sourceHead(store,materials,material);
   if(captureId)return {kind:'source-item',sourceId:material.origin.sourceId,externalId:material.origin.externalId,captureId};
-  const rawWork=archive?store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='source_pipeline_work' AND content_text=? AND revision='complete' LIMIT 1")
-    .get(material.ref) as {metadata_json:string}|undefined:undefined;
-  const work=rawWork?JSON.parse(rawWork.metadata_json) as {source_id:string;group_key:string;archive_checkpoint:string|null}:undefined;
-  if(work?.archive_checkpoint&&archive!.groupCheckpoint(work.source_id,work.group_key)===work.archive_checkpoint)
-    return {kind:'archive-group',sourceId:work.source_id,group:work.group_key,checkpoint:work.archive_checkpoint};
+  if(checkpoints&&material.kind==='mote.coding-session'){
+    const checkpoint=checkpoints.groupCheckpoint(material.origin.sourceId,material.origin.externalId);
+    if(checkpoint)return {kind:'archive-group',sourceId:material.origin.sourceId,group:material.origin.externalId,checkpoint};
+  }
   // Unknown organizers must not silently widen a pending selection on revision changes.
   return {kind:'material-revision',ref:material.ref};
 }
-
-export function materialSourceCurrent(store:Store,materials:MaterialStore,pin:MaterialSourcePin,materialId:string,archive?:SourceArchive):boolean {
+export function materialSourceCurrent(store:Store,materials:MaterialStore,pin:MaterialSourcePin,materialId:string,checkpoints?:CodingCheckpointLookup):boolean {
   const material=materials.get(materialId);if(!material)return false;
   if(pin.kind==='material-revision')return material.ref===pin.ref;
   if(material.origin.sourceId!==pin.sourceId)return false;
   if(pin.kind==='source-item')return material.origin.externalId===pin.externalId&&sourceHead(store,materials,material)===pin.captureId;
-  return material.origin.externalId===pin.group&&archive?.groupCheckpoint(pin.sourceId,pin.group)===pin.checkpoint;
+  return material.origin.externalId===pin.group&&checkpoints?.groupCheckpoint(pin.sourceId,pin.group)===pin.checkpoint;
 }

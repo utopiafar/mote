@@ -16,7 +16,6 @@ import {modelConnection} from '../src/background-model-authorization.js';
 import {MaterialStore} from '../src/materials.js';
 import {SourceStore} from '../src/sources.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {ImportStore} from '../src/imports.js';
 import {ArchivedFileStore} from '../src/archived-files.js';
 import {FileStore} from '../src/files.js';
@@ -122,13 +121,13 @@ test('leaf provider gate consumes configuration and durable provider cooldowns s
 });
 
 test('the actual SourcePipeline serializes work into the owned engine and publishes retained Coding material',async t=>{
-  const f=await fixture(t),materials=new MaterialStore(f.store),runtime=new SourcePipelineRuntime(f.store,materials,[codingSourcePlugin],testScope(t),f.platform.trusted().executor);await runtime.ready;
+  const f=await fixture(t),materials=new MaterialStore(f.store),runtime=new SourcePipelineRuntime(f.store,materials,[],testScope(t),f.platform.trusted().executor);await runtime.ready;
   f.beforeClose(async()=>{await runtime.close();await materials.index?.close();});
   const sources=new SourceStore(f.store,runtime);sources.register({id:'generated-coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});
   const event={externalId:'generated-event',revision:'1',observedAt:'2026-11-03T01:00:00Z',kind:'message',layer:'snapshot',text:'Generated durable source requirement and result.',document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:'000001',role:'user',attribution:'human',part:0,parts:1}}};
   const receipt=await sources.upsert('generated-coding',event);await runtime.tick();const published=materials.list().items[0];assert.ok(published);assert.match(materials.read(published.ref,{length:12000}).text,/Generated durable source requirement/);
-  const steps=f.platform.trusted().executor.list({kind:'source.archive-group'}).items;assert.equal(steps.length,1);assert.equal(steps[0].state,'succeeded');assert.equal(steps[0].input.sourceId,'generated-coding');assert.ok(steps[0].input.checkpoint);
-  const repeated=await sources.upsert('generated-coding',event);assert.equal(repeated.id,receipt.id);assert.equal(repeated.duplicate,true);await runtime.tick();assert.equal(materials.list().items[0].ref,published.ref);assert.equal(f.platform.trusted().executor.list({kind:'source.archive-group'}).items.length,1);
+  const convCount=Number((f.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='generated-coding' AND modality='conversation'").get() as {n:number}).n);assert.equal(convCount,1);
+  const repeated=await sources.upsert('generated-coding',event);assert.equal(repeated.id,receipt.id);assert.equal(repeated.duplicate,true);await runtime.tick();assert.equal(materials.list().items[0].ref,published.ref);
   await runtime.close();assert.equal(f.platform.trusted().executor.closed,false);await materials.index?.close();
 });
 

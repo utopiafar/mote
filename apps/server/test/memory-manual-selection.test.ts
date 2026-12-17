@@ -14,7 +14,6 @@ import {EvidenceReader} from '../src/evidence-reader.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';
 import {materialSourcePin,materialSourceCurrent} from '../src/material-source-pin.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
 import {fixtureMemoryWorkResult} from './fixtures/memory-planning.js';
@@ -80,18 +79,16 @@ test('a manual selection freezes current range offsets and checkpoint keys',asyn
 });
 
 test('archive-backed selection pins original group contents before a late event is organized',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-manual-archive-')),store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));
+  const directory=mkdtempSync(join(tmpdir(),'mote-manual-archive-')),store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
   await runtime.ready;const sources=new SourceStore(store,runtime);
   t.after(async()=>{await runtime.close();store.close();rmSync(directory,{recursive:true,force:true});});
   sources.register({id:'coding',name:'Generated Coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});
   const event=(i:number)=>({externalId:'event-'+i,revision:'1',observedAt:'2026-09-20T00:00:00Z',kind:'message',layer:'snapshot',text:'Generated engineering observation '+i,document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:String(i),role:'user',part:0,parts:1}}});
   await sources.upsert('coding',event(1));await runtime.tick();
-  const material=materials.list().items[0],pin=materialSourcePin(store,materials,material,runtime.archive);
-  assert.equal(pin.kind,'archive-group');assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime.archive),true);
+  const material=materials.list().items[0],pin=materialSourcePin(store,materials,material,runtime);
+  assert.equal(pin.kind,'archive-group');assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime),true);
   await sources.upsert('coding',event(2));
-  assert.equal(materials.get(material.id)!.ref,material.ref,'new event has not been organized yet');
-  assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime.archive),false);
-  await runtime.tick();assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime.archive),false);
+  assert.equal(materialSourceCurrent(store,materials,pin,material.id,runtime),false);
 });
 
 test('the owner can extract a missed date range from one source without restarting automatic Memory',async t=>{

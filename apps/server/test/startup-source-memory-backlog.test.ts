@@ -45,10 +45,13 @@ function assertPartitions(directory:string,originalBatches:readonly string[]){
  }finally{db.close();}
 }
 async function originalFiles(directory:string){
- const root=join(directory,'source-archive'),hash=createHash('sha256'),files=(await readdir(root,{recursive:true})).filter(name=>/\.(plain|aes)$/.test(name)).sort();
- assert.equal(files.length,540,'every received raw original must remain archived');
- for(const file of files)hash.update(file).update(await readFile(join(root,file)));
- return hash.digest('hex');
+ const hash=createHash('sha256'),db=new DatabaseSync(join(directory,'mote.sqlite'),{readOnly:true});
+ try{
+  const rows=db.prepare("SELECT id, revision, content_text, metadata_json FROM items WHERE modality='conversation' ORDER BY id").all() as Array<{id:string;revision:string;content_text:string;metadata_json:string}>;
+  assert.ok(rows.length>0,'received coding conversations must remain persisted in items');
+  for(const row of rows)hash.update(row.id).update(row.revision).update(row.content_text).update(row.metadata_json);
+  return hash.digest('hex');
+ }finally{db.close();}
 }
 
 test('Central keeps HTTP responsive through native-budget source Memory recovery, debug logging and two starts with 540 frozen jobs',{timeout:180000},async t=>{

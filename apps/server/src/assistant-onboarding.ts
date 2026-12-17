@@ -14,7 +14,7 @@ import {EvidenceReader} from './evidence-reader.js';
 import {materialSourcePin,type MaterialSourcePin} from './material-source-pin.js';
 import type {MaterialStore} from './materials.js';
 import type {MemoryPipeline,MemoryJobDetail} from './memory-pipeline.js';
-import type {SourceArchive} from './source-archive.js';
+import type {CodingCheckpointLookup} from './coding-conversation.js';
 import {scopeContainsHistory} from './query-scope.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
@@ -75,7 +75,7 @@ export class AssistantOnboarding {
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
   private readonly control:BackgroundModelAuthorization,private readonly memory:MemoryPipeline,
   private readonly connections:()=>ModelConnection[],private readonly assertCurrent:AssertTaskCurrent,
-  private readonly requirements:(ref:string)=>readonly string[]|undefined=()=>undefined,private readonly archive?:SourceArchive,
+  private readonly requirements:(ref:string)=>readonly string[]|undefined=()=>undefined,private readonly archive?:CodingCheckpointLookup,
   private readonly questions?:Pick<OwnerQuestionsPort,'page'>,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>){
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);
   store.db.exec(`DROP TABLE IF EXISTS assistant_onboarding_items;

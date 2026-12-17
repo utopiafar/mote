@@ -12,7 +12,7 @@ import {closeSourcePlatforms} from '../platform-close-order.js';
 import {registerFileRoutes} from '../file-routes.js';
 import {bindSourceFilesForControl,createC10AuthorizationPort,createSourceRuntimeOwner} from '../source-runtime-storage.js';
 import {createCaptureOwner} from '../capture-storage.js';
-import {createCodingSource,createCodingSourceRoutes} from '../coding-source-plugin.js';
+import {mountCodingRoutes} from '../coding-conversation.js';
 import {createFilesSource} from '../plugins/files-source.js';
 import {createCaptureIntake} from '../plugins/capture-intake.js';
 import {createDevicesSource} from '../plugins/devices-source.js';
@@ -47,12 +47,7 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   const sourcePipelines=sourceRuntimeStorage.ownerRuntime();
   const sources=sourceRuntimeStorage.sourceStoreForAssembly();
   const sourceControl=sourceRuntimeStorage.sourceControlForAssembly(),sourceIdentity=sourceRuntimeStorage.sourceIdentityForAssembly();
-  const codingRoutes=createCodingSourceRoutes(sourcePipelines);
-  routes.add('mote.coding',app=>codingRoutes.mount(app));
-  const codingSource=createCodingSource({runtime:sourcePipelines,sources,store},codingRoutes,foundation.hostScope);
-  resources.defer(()=>codingSource.close());
-  await codingSource.prepare();
-  codingSource.start();
+  routes.add('mote.coding',app=>mountCodingRoutes(app,{runtime:sourcePipelines,sources,store,isAvailable:()=>sourcePipelines.isAccepting()}));
   let filesForAccess:FileStore|undefined;
   const filesPlatform=createFilesSource({store,sources,archivedFiles:foundation.vault.archivedFiles,registerRoutes:registerFileRoutes,rawAccess:{
     mayReadFileVersion:(_sourceId,id)=>{try{const current=filesForAccess;if(!current)return false;const version=current.version(id);return Boolean(version.object_hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&!store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(version.source_id,version.external_id)?.deleted);}catch{return false;}},

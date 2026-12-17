@@ -13,7 +13,6 @@ import {memoryEvidenceFingerprint} from '../src/memory.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {testScope} from './fixtures/plugin-scope.js';
 
 function seedMemory(
@@ -64,7 +63,7 @@ function seedMemory(
 test('memories event-time ordering, layer=all pagination and /context/overview stratify active sources with coding roll-ups',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-weekly-review-'));
   const store=new Store(directory),materials=new MaterialStore(store);
-  const runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));
+  const runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
   await runtime.ready;
   const sources=new SourceStore(store,runtime);
   const diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});

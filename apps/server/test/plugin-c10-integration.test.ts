@@ -35,7 +35,6 @@ import {createAuthorizationPlatform} from '../src/plugins/authorization-platform
 import {createExecutionPlatform} from '../src/plugins/execution-platform.js';
 import {createSourceRuntimeOwner,createC10AuthorizationPort} from '../src/source-runtime-storage.js';
 import {createCaptureOwner} from '../src/capture-storage.js';
-import {createCodingSource,createCodingSourceRoutes} from '../src/coding-source-plugin.js';
 import {createCaptureIntake} from '../src/plugins/capture-intake.js';
 import {createC10Integration} from '../src/plugins/c10-integration.js';
 import type {RequestAuthority} from '../src/plugins/central-contracts.js';
@@ -55,12 +54,6 @@ async function fixture(t:TestContext){
   await sourceOwner.port.open(sourceRuntimeScope);
   sourceOwner.port.start();
   const runtime=sourceOwner.ownerRuntime();sources=sourceOwner.sourceStoreForAssembly();
-  const codingRoutes=createCodingSourceRoutes(runtime);
-  await host.install({identity:identity(),contributions:[{id:'coding-source',apiVersion:'1'}],factory:context=>{
-    const source=createCodingSource({runtime,sources,store},codingRoutes,context.scope);
-    context.scope.defer(()=>source.close());
-    return {prepare:source.prepare,start:source.start,quiesce:source.quiesce,stop:async()=>{source.quiesce();await runtime.drainPipeline('mote.coding');await source.close();},dispose:source.close};
-  }});
   const files=new FileStore(store,sources);
   const captureOwner=createCaptureOwner({store,sources,files,materials,memoryInputs:memoryWork.inputs,memoryWork}),capture=createCaptureIntake({},{port:captureOwner.port});await capture.prepare();captureOwner.bindRepositories(authorization);await authorization.start();const captureC04=captureOwner.c04Port(authorization);capture.bindAuthorization(captureC04);capture.start();
   const reader=new EvidenceReader(store,sources,files,undefined,undefined,materials,runtime),diagnostics=new ServerDiagnostics({directory:join(directory,'logs'),enabled:false});await diagnostics.init();
