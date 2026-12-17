@@ -3357,5 +3357,10 @@
   " · {0} 批已更新至新版本": " · {0} batches superseded",
   " · {0} 项已更新至新版本": " · {0} inputs superseded",
   "已忽略此问题，关联任务将按客观观察继续并结束等待。": "Question ignored. The linked task continues as an objective observation and exits waiting.",
-  "已根据确认的本人身份自动解决此问题。": "Automatically resolved using your confirmed owner identity."
+  "已根据确认的本人身份自动解决此问题。": "Automatically resolved using your confirmed owner identity.",
+  "发现 {0} 条早期归属存疑的录音/资料，可按最新身份重新梳理": "Found {0} earlier recordings/items with uncertain attribution that can be refreshed with your latest identity",
+  "按新身份重新梳理": "Refresh with new identity",
+  "预计 {0} 批": "Est. {0} batches",
+  "已为 {0} 条早期存疑资料排队重新梳理，可在处理动态查看进度。": "Queued {0} earlier doubtful items for reprocessing. Check Activity for progress.",
+  "当前没有需要重新梳理的存疑资料。": "No doubtful earlier items currently need reprocessing."
 }

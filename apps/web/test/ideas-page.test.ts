@@ -82,6 +82,9 @@ function fakeApi(state:{view:IdeasView;card?:{taskScope:unknown};tasks?:Record<s
         state.view={...state.view,mine:[],yours:[],questionWatermark:0};
         return {ignored:2,revision:'generated-ideas-2'};
       }
+      if(method==='GET'&&path==='/api/owner-identity/reprocess-candidates'){
+        return {count:0,bySource:[],estimatedBatches:0,identityFingerprint:'0'.repeat(64),identityConfirmed:true};
+      }
       throw new Error('Unexpected fixture request: '+method+' '+path);
     },
   } as unknown as Api;

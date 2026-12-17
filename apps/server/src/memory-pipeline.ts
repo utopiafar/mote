@@ -10,6 +10,7 @@ import {automaticMemoryGrantSchema,type AutomaticMemoryGrant} from './memory-inp
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionStep} from './execution-engine.js';
 import {publishStepOperationChanges} from './operation-projection.js';
 import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {finalizeIdentityReprocessBatch} from './owner-identity-reprocess.js';
 import {failureContext,isProviderQuotaWait,recoverableProviderFailure,retainFailureContext} from './execution-failures.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {moteText,requestLocale} from './i18n.js';
@@ -1837,6 +1838,7 @@ export class MemoryPipeline {
       const nowIso=new Date().toISOString();
       for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_artifact_dep',?,'','{}',1,?,?)").run(`mem_art_dep:${item.id}:${ref.id}`,ref.id,item.id,nowIso,nowIso);
       this.options.onPublished?.(step,items,job);
+      finalizeIdentityReprocessBatch(this.store.db,items,chunks.map(c=>c.id),job.originKey);
       batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=items.map(m=>m.id);
       if(output.coverage)batch.coverage=this.workMembers(job,batch,chunks).map(member=>{const row=output.coverage!.find(row=>row.key===member.anchorKey)!;return {...member,state:row.state,memoryIds:row.candidateIndexes.map(index=>items[index]?.id).filter((id):id is string=>Boolean(id)),reason:row.reason,contextRefs:row.contextRefs,...(row.question?{question:row.question}:{})};});
       this.saveBatch(batch);

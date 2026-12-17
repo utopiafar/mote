@@ -7,6 +7,7 @@ import {AssistantFollowup} from './assistant-followup.js';
 import {ContextRecallService} from './context-recall.js';
 import {listShadowedCaptureIds} from './cross-source-dedup.js';
 import {OwnerIdentityService,registerOwnerIdentityRoutes} from './owner-identity.js';
+import {IDENTITY_REPROCESS_CANDIDATES_PER_BATCH,IDENTITY_REPROCESS_ORIGIN_PREFIX,scanIdentityReprocessCandidates} from './owner-identity-reprocess.js';
 import {registerContextAnnotationRoutes} from './context-annotations.js';
 import {schedulePeriodicTask} from './periodic-poller.js';
 import {resolveDefaultTimeZone} from './timezone-resolution.js';
@@ -1002,7 +1003,46 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   await pluginControl.startBuilds();
   registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,uiPagesConfig:()=>({revision:configService.view().revision,pinnedPages:configService.current(uiConfigDomain).pinnedPages}),owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
-  registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard);
+  registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard,{
+    preview:()=>scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id)).summary,
+    reprocess:async()=>{
+      const scan=scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id));
+      const fp=scan.summary.identityFingerprint;
+      if(!scan.candidates.length)return {queued:0,jobIds:[],supersededMemoryIds:[],identityFingerprint:fp};
+      const allEvidenceIds=[...new Set(scan.candidates.flatMap(candidate=>candidate.evidenceIds))];
+      if(allEvidenceIds.length&&store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_checkpoints'").get()){
+        store.db.exec('BEGIN IMMEDIATE');
+        try{
+          store.db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(allEvidenceIds));
+          store.db.exec('COMMIT');
+        }catch(error){if(store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
+      }
+      const profile=modelSettings.select('memory');
+      const runAutomatically=agent.configuredFor(profile.id);
+      const jobIds:string[]=[];
+      let queued=0;
+      const runTag=randomUUID().slice(0,8);
+      for(let offset=0;offset<scan.candidates.length;offset+=IDENTITY_REPROCESS_CANDIDATES_PER_BATCH){
+        const slice=scan.candidates.slice(offset,offset+IDENTITY_REPROCESS_CANDIDATES_PER_BATCH);
+        const batchEvidence=[...new Set(slice.flatMap(candidate=>candidate.evidenceIds))];
+        if(!batchEvidence.length)continue;
+        const originKey=`${IDENTITY_REPROCESS_ORIGIN_PREFIX}${fp}:${offset/IDENTITY_REPROCESS_CANDIDATES_PER_BATCH}:${runTag}`;
+        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),async()=>{
+          const job=memoryPipeline.create({
+            evidenceIds:batchEvidence,
+            originKey,
+            modelProfileId:profile.id,
+            modelOverride:modelSettings.view().defaultModels?.memory,
+          });
+          if(runAutomatically)void memoryPipeline.run(job.id).catch(()=>{});
+          return job;
+        });
+        jobIds.push(created.id);
+        queued+=slice.length;
+      }
+      return {queued,jobIds,supersededMemoryIds:[],identityFingerprint:fp};
+    },
+  });
   registerContextAnnotationRoutes(app,{
     store,
     annotations:materials.annotations,

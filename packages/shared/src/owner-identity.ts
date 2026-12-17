@@ -83,3 +83,27 @@ export const ownerIdentityViewSchema=z.object({
   inference:ownerIdentityInferenceSchema,
 }).strict();
 export type OwnerIdentityView=z.infer<typeof ownerIdentityViewSchema>;
+
+export const ownerIdentityReprocessSourceSummarySchema=z.object({
+  sourceId:z.string(),
+  sourceName:z.string(),
+  count:z.number().int().nonnegative(),
+}).strict();
+export type OwnerIdentityReprocessSourceSummary=z.infer<typeof ownerIdentityReprocessSourceSummarySchema>;
+
+export const ownerIdentityReprocessCandidatesSchema=z.object({
+  count:z.number().int().nonnegative(),
+  bySource:z.array(ownerIdentityReprocessSourceSummarySchema),
+  estimatedBatches:z.number().int().nonnegative(),
+  identityFingerprint:z.string().regex(/^[a-f0-9]{64}$/),
+  identityConfirmed:z.boolean(),
+}).strict();
+export type OwnerIdentityReprocessCandidates=z.infer<typeof ownerIdentityReprocessCandidatesSchema>;
+
+export const ownerIdentityReprocessResultSchema=z.object({
+  queued:z.number().int().nonnegative(),
+  jobIds:z.array(z.string().uuid()),
+  supersededMemoryIds:z.array(z.string()).default([]),
+  identityFingerprint:z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+export type OwnerIdentityReprocessResult=z.infer<typeof ownerIdentityReprocessResultSchema>;
