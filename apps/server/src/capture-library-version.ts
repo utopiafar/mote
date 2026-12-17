@@ -16,7 +16,7 @@ export function captureLibraryVersion(original:Record<string,any>,blobHash:strin
   return createHash('sha256').update(canonical(value)).digest('hex');
 }
 export function storedCaptureLibraryVersion(store:Store,id:string):string|undefined {
-  const row=store.db.prepare('SELECT json,blob_hash FROM captures WHERE id=?').get(id);
+  const row=store.db.prepare('SELECT payload_json AS json,asset_hash AS blob_hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(id);
   return row?captureLibraryVersion(JSON.parse(String(row.json)),row.blob_hash===null?null:String(row.blob_hash)):undefined;
 }
 

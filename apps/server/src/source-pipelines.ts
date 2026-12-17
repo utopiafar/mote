@@ -474,11 +474,11 @@ export class SourcePipelineRuntime {
           hasLinks
             ? `SELECT id FROM memory_deletions WHERE id IN (
                 SELECT d.owner_id FROM evidence_links d
-                LEFT JOIN captures c ON c.id=d.target_id
+                LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
                 LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence'
                 LEFT JOIN material_state m ON m.id='mh:'||e.item_id AND m.kind='material_head'
                 WHERE d.owner_type='memory_deletion' AND d.target_type='item'
-                  AND (json_extract(c.json,'$.provenance.sourceId')=? OR m.content_text=?))
+                  AND (json_extract(c.payload_json,'$.provenance.sourceId')=? OR m.content_text=?))
                 OR EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`
             : `SELECT id FROM memory_deletions WHERE EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`,
         ).all(...(hasLinks ? [sourceId, sourceId, sourceId] : [sourceId])).map(r => String(r.id));

@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import sharp from 'sharp';
 import {formatEvidenceRef} from '@mote/shared';
 import {buildApp} from '../src/app.js';
-import {RETIRED_DEPENDENCY_TABLES,RETIRED_U4_1_TABLES,RETIRED_U4_2_TABLES} from '../src/unified-storage.js';
+import {RETIRED_DEPENDENCY_TABLES,RETIRED_U4_1_TABLES,RETIRED_U4_2_TABLES,RETIRED_U4_3_TABLES} from '../src/unified-storage.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {parse} from 'yaml';
@@ -21,7 +21,7 @@ test('fresh epoch 7 installs final schema and refuses an old epoch without chang
  assert.equal(node.store.db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()!.value,'7');
  assert.equal(node.store.db.prepare('PRAGMA user_version').get()!.user_version,7);
  for(const [table,column] of [['jobs','recovery_deadline'],['material_state','metadata_json'],['file_control_state','metadata_json'],['item_chunks','metadata_json'],['item_outputs','metadata_json'],['pipeline_work_queue','metadata_json'],['evidence_links','metadata_json'],['sources','config_json'],['runtime_state','value']])assert.ok(node.store.db.prepare(`PRAGMA table_info(${table})`).all().some(row=>row.name===column),table+'.'+column);
- for(const retired of [...RETIRED_DEPENDENCY_TABLES,'item_artifacts','ctx_artifact_edges',...RETIRED_U4_1_TABLES,...RETIRED_U4_2_TABLES])assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(retired),undefined,retired);
+ for(const retired of [...RETIRED_DEPENDENCY_TABLES,'item_artifacts','ctx_artifact_edges',...RETIRED_U4_1_TABLES,...RETIRED_U4_2_TABLES,...RETIRED_U4_3_TABLES])assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(retired),undefined,retired);
  const triggers=(node.store.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all() as {name:string}[]).map(r=>r.name);
  assert.deepEqual(triggers.filter(name=>!/_fts_/.test(name)),[],'no non-FTS business triggers may remain on a fresh vault');
  node.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('generated-preserved','yes')").run();node.store.db.prepare("UPDATE runtime_state SET value='2' WHERE key='backend_epoch'").run();

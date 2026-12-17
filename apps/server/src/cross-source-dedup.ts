@@ -38,20 +38,20 @@ export function findCanonicalDuplicateCapture(store:Store,captureId:string):Cano
   const db=store.db;
   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get())return undefined;
   const current=db.prepare(`
-    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.occurred_at,'') AS created_at
     FROM file_control_state v
     JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head'
-    JOIN captures c ON c.id=v.item_id
+    JOIN items c ON c.id=v.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE v.id=? AND v.kind='file_version' AND v.content_text!=''
   `).get('fv:'+captureId) as SiblingRow|undefined;
   if(!current?.object_hash)return undefined;
 
   const siblings=db.prepare(`
-    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.occurred_at,'') AS created_at
     FROM file_control_state v
     JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head'
-    JOIN captures c ON c.id=v.item_id
+    JOIN items c ON c.id=v.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE v.kind='file_version' AND v.content_text=? AND json_extract(v.metadata_json,'$.source_id')!=?
   `).all(current.object_hash,current.source_id) as SiblingRow[];
@@ -71,10 +71,10 @@ export function listShadowedCaptureIds(store:Store):Set<string> {
   const db=store.db;
   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get())return shadowed;
   const rows=db.prepare(`
-    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.occurred_at,'') AS created_at
     FROM file_control_state v
     JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head'
-    JOIN captures c ON c.id=v.item_id
+    JOIN items c ON c.id=v.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE v.kind='file_version' AND v.content_text!='' AND v.content_text IN (
       SELECT fv.content_text

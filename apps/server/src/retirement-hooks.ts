@@ -306,9 +306,9 @@ export function recordSupersedeChange(db:DatabaseSync,ids:string|readonly string
   const list=[...new Set((typeof ids==='string'?[ids]:ids).filter(Boolean))];
   if(!list.length)return;
   deleteContextArtifactsForCaptures(db,list);
-  if(hasTable(db,'captures')&&hasColumn(db,'captures','observation_key')){
+  if(hasTable(db,'items')&&hasColumn(db,'items','observation_key')){
     const keys=db.prepare(
-      'SELECT COALESCE(observation_key,mote_observation_key(json)) AS k FROM captures WHERE id IN (SELECT value FROM json_each(?))',
+      'SELECT COALESCE(observation_key,mote_observation_key(payload_json)) AS k FROM items WHERE fingerprint IS NOT NULL AND id IN (SELECT value FROM json_each(?))',
     ).all(JSON.stringify(list)).map(r=>(r.k==null?null:String(r.k)));
     markContextGroupDirty(db,keys);
   }
@@ -321,18 +321,18 @@ export function recordSupersedeChange(db:DatabaseSync,ids:string|readonly string
 /** Explicit replacement for `captures_context_insert`, `context_observation_insert`,
  * `perception_ingest`, and `image_capture_intake` triggers. */
 export function onCaptureInserted(db:DatabaseSync,captureId:string):void{
-  if(!hasTable(db,'captures'))return;
-  const hasObs=hasColumn(db,'captures','observation_key');
-  const hasCtx=hasColumn(db,'captures','context_at')&&hasColumn(db,'captures','context_end')&&hasColumn(db,'captures','event_time_basis');
+  if(!hasTable(db,'items'))return;
+  const hasObs=hasColumn(db,'items','observation_key');
+  const hasCtx=hasColumn(db,'items','context_at')&&hasColumn(db,'items','context_end')&&hasColumn(db,'items','event_time_basis');
   if(hasCtx&&hasObs){
-    db.prepare('UPDATE captures SET context_at=mote_context_time(json),context_end=mote_context_end(json),event_time_basis=mote_event_time_basis(json),observation_key=mote_observation_key(json) WHERE id=?').run(captureId);
+    db.prepare('UPDATE items SET context_at=mote_context_time(payload_json),context_end=mote_context_end(payload_json),event_time_basis=mote_event_time_basis(payload_json),observation_key=mote_observation_key(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
   }else if(hasCtx){
-    db.prepare('UPDATE captures SET context_at=mote_context_time(json),context_end=mote_context_end(json),event_time_basis=mote_event_time_basis(json) WHERE id=?').run(captureId);
+    db.prepare('UPDATE items SET context_at=mote_context_time(payload_json),context_end=mote_context_end(payload_json),event_time_basis=mote_event_time_basis(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
   }else if(hasObs){
-    db.prepare('UPDATE captures SET observation_key=mote_observation_key(json) WHERE id=?').run(captureId);
+    db.prepare('UPDATE items SET observation_key=mote_observation_key(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
   }
   const row=db.prepare(
-    `SELECT id,device_id,blob_hash,mime,fingerprint,json,${hasObs?'observation_key':'NULL AS observation_key'} FROM captures WHERE id=?`,
+    `SELECT id,device_id,asset_hash AS blob_hash,mime,fingerprint,payload_json AS json,${hasObs?'observation_key':'NULL AS observation_key'} FROM items WHERE id=? AND fingerprint IS NOT NULL`,
   ).get(captureId) as {id:string;device_id:string;blob_hash:string|null;mime:string|null;fingerprint:string;json:string;observation_key:string|null}|undefined;
   if(!row)return;
   if(row.observation_key){
@@ -385,18 +385,18 @@ export function onCaptureInserted(db:DatabaseSync,captureId:string):void{
 /** Explicit replacement for `captures_context_update`, `context_observation_update`,
  * and `material_capture_json_change` triggers. */
 export function onCaptureJsonUpdated(db:DatabaseSync,captureId:string,previousObservationKey?:string|null):void{
-  if(!hasTable(db,'captures'))return;
-  const hasObs=hasColumn(db,'captures','observation_key');
-  const hasCtx=hasColumn(db,'captures','context_at')&&hasColumn(db,'captures','context_end')&&hasColumn(db,'captures','event_time_basis');
+  if(!hasTable(db,'items'))return;
+  const hasObs=hasColumn(db,'items','observation_key');
+  const hasCtx=hasColumn(db,'items','context_at')&&hasColumn(db,'items','context_end')&&hasColumn(db,'items','event_time_basis');
   if(hasCtx&&hasObs){
-    db.prepare('UPDATE captures SET context_at=mote_context_time(json),context_end=mote_context_end(json),event_time_basis=mote_event_time_basis(json),observation_key=mote_observation_key(json) WHERE id=?').run(captureId);
+    db.prepare('UPDATE items SET context_at=mote_context_time(payload_json),context_end=mote_context_end(payload_json),event_time_basis=mote_event_time_basis(payload_json),observation_key=mote_observation_key(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
   }else if(hasCtx){
-    db.prepare('UPDATE captures SET context_at=mote_context_time(json),context_end=mote_context_end(json),event_time_basis=mote_event_time_basis(json) WHERE id=?').run(captureId);
+    db.prepare('UPDATE items SET context_at=mote_context_time(payload_json),context_end=mote_context_end(payload_json),event_time_basis=mote_event_time_basis(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
   }else if(hasObs){
-    db.prepare('UPDATE captures SET observation_key=mote_observation_key(json) WHERE id=?').run(captureId);
+    db.prepare('UPDATE items SET observation_key=mote_observation_key(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
   }
   const nextObs=hasObs
-    ?((db.prepare('SELECT observation_key FROM captures WHERE id=?').get(captureId) as {observation_key?:string|null}|undefined)?.observation_key??null)
+    ?((db.prepare('SELECT observation_key FROM items WHERE id=?').get(captureId) as {observation_key?:string|null}|undefined)?.observation_key??null)
     :null;
   deleteContextArtifactsForCaptures(db,[captureId]);
   markContextGroupDirty(db,[previousObservationKey,nextObs]);
@@ -794,7 +794,7 @@ export interface PreparedCaptureDeletion {
   readonly observationKeys:string[];
 }
 
-/** Run explicit pre-delete hooks before executing `DELETE FROM captures` inside
+/** Run explicit pre-delete hooks before executing `DELETE FROM items` inside
  * the caller's transaction. */
 export function prepareCaptureDeletion(
   db:DatabaseSync,
@@ -805,8 +805,8 @@ export function prepareCaptureDeletion(
   const emptyMat:PreparedMaterialDeletion={materialIds:[],pendingChangeTasks:[],blockVersionIds:[],payloadHashes:[]};
   if(!unique.length)return {captureIds:[],chunkIds:[],fileArtifactIds:[],materialPlan:emptyMat,anchorIds:[],observationKeys:[]};
   const encoded=JSON.stringify(unique);
-  const observationKeys=hasTable(db,'captures')&&hasColumn(db,'captures','observation_key')
-    ?db.prepare('SELECT COALESCE(observation_key,mote_observation_key(json)) AS k FROM captures WHERE id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>r.k==null?'':String(r.k)).filter(Boolean)
+  const observationKeys=hasTable(db,'items')&&hasColumn(db,'items','observation_key')
+    ?db.prepare('SELECT COALESCE(observation_key,mote_observation_key(payload_json)) AS k FROM items WHERE fingerprint IS NOT NULL AND id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>r.k==null?'':String(r.k)).filter(Boolean)
     :[];
   const chunkIds=hasTable(db,'item_chunks')
     ?db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.id))
@@ -882,7 +882,7 @@ export function prepareCaptureDeletion(
   return {captureIds:unique,chunkIds,fileArtifactIds,materialPlan,anchorIds,observationKeys};
 }
 
-/** Run post-delete cleanup and reconciliation after `DELETE FROM captures` inside
+/** Run post-delete cleanup and reconciliation after `DELETE FROM items` inside
  * the same transaction. */
 export function finishCaptureDeletion(db:DatabaseSync,prepared:PreparedCaptureDeletion):void{
   if(!prepared.captureIds.length)return;

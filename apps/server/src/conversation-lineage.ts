@@ -57,7 +57,7 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
 export function historyEvidenceDependencies(store:Store,value:EvidenceDependencies|undefined,inherited:readonly {result?:{evidenceDependencies?:EvidenceDependencies};historyEvidenceDependencies?:EvidenceDependencies}[]=[],originals?:EvidenceDependencies):EvidenceDependencies|undefined {
   if(!value)return;
   const encoded=JSON.stringify(value.ids),exists=(name:string)=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-  const roots=new Set(store.db.prepare(`SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?))
+  const roots=new Set(store.db.prepare(`SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))
     ${exists('material_state')?"UNION SELECT content_text FROM material_state WHERE kind='material_evidence' AND content_text IN (SELECT value FROM json_each(?))":''}`)
     .all(...(exists('material_state')?[encoded,encoded]:[encoded])).map(row=>String(row.id)));
   const known=new Set(roots),selected=new Set(value.ids);

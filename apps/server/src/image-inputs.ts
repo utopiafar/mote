@@ -16,7 +16,7 @@ export class ImageInputRegistry {
 export function screenImageSource(deviceId:string,hash:(text:string)=>string){return 'screen:'+hash(JSON.stringify(deviceId));}
 export function installImageInputs(store:Store,files:FileStore,registry:ImageInputRegistry){
  const disposers=[registry.register({id:'mote.capture-image',version:'1',resolve:row=>{
-  const image=store.db.prepare('SELECT blob_hash,mime FROM captures WHERE id=?').get(row.capture_id);
+  const image=store.db.prepare('SELECT asset_hash AS blob_hash,mime FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(row.capture_id);
   if(image?.blob_hash!==row.hash||!store.isCurrentEvidence(row.capture_id))return;
   const bytes=store.assets.get(row.hash!).bytes;return {hash:row.hash!,mimeType:String(image.mime),sizeBytes:bytes,read:async function*(){yield store.image(row.capture_id).bytes;}};
  }}),registry.register({id:'mote.file-image',version:'1',resolve:row=>{

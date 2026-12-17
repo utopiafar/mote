@@ -5,13 +5,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
-import {installUnifiedStorageSchema,RETIRED_U4_1_TABLES,RETIRED_U4_2_TABLES} from '../src/unified-storage.js';
+import {installUnifiedStorageSchema,RETIRED_U4_1_TABLES,RETIRED_U4_2_TABLES,RETIRED_U4_3_TABLES} from '../src/unified-storage.js';
 import {initializeSourceCatalog} from '../src/source-catalog.js';
 
 test('fresh and current Store initialization retires legacy source/settings/sub-queue tables and preserves identities on repetition',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-source-schema-owner-'));let store=new Store(directory);
  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- for(const table of [...RETIRED_U4_1_TABLES,...RETIRED_U4_2_TABLES]){
+ for(const table of [...RETIRED_U4_1_TABLES,...RETIRED_U4_2_TABLES,...RETIRED_U4_3_TABLES]){
   assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table),undefined,`retired table ${table} must not exist`);
  }
  const sources=new SourceStore(store);sources.register({id:'generated-source',name:'Generated',kind:'custom',deviceId:'generated',platform:'import'});

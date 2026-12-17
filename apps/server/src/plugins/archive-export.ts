@@ -10,12 +10,12 @@ import {exportTar} from '../file-export.js';
 export function registerArchiveExport(app:FastifyInstance,store:Store,files:FileStore,archivedFiles:ArchivedFileStore,maxBytes:number){
   app.get('/api/export-bundle',async(req,reply)=>{
     const {mode}=z.object({mode:z.enum(['metadata','data']).default('metadata')}).strict().parse(req.query);
-    const jsonTables=['captures','devices','memories','insights','conversations','todos'] as const;
-    const estimate=jsonTables.reduce((total,table)=>total+Number(store.db.prepare(`SELECT COALESCE(SUM(length(CAST(json AS BLOB))),0) AS n FROM ${table}`).get()!.n),0)+Number(store.db.prepare("SELECT COALESCE(SUM(length(CAST(config_json AS BLOB))),0) AS n FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get()!.n)+Number(store.db.prepare("SELECT COALESCE(SUM(length(CAST(metadata_json AS BLOB))),0) AS n FROM items WHERE kind='archived_file'").get()!.n);
+    const jsonTables=['devices','memories','insights','conversations','todos'] as const;
+    const estimate=jsonTables.reduce((total,table)=>total+Number(store.db.prepare(`SELECT COALESCE(SUM(length(CAST(json AS BLOB))),0) AS n FROM ${table}`).get()!.n),0)+Number(store.db.prepare('SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) AS n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n)+Number(store.db.prepare("SELECT COALESCE(SUM(length(CAST(config_json AS BLOB))),0) AS n FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get()!.n)+Number(store.db.prepare("SELECT COALESCE(SUM(length(CAST(metadata_json AS BLOB))),0) AS n FROM items WHERE kind='archived_file'").get()!.n);
     if(estimate>maxBytes)throw new StoreError('Metadata exceeds HTTP export limit; use offline backup',413);
     const entries:{name:string;bytes:Buffer}[]=[];let total=0;
     function add(name:string,bytes:Buffer){total+=bytes.length;if(total>maxBytes)throw new StoreError('Export exceeds HTTP limit; use the offline backup command',413);entries.push({name,bytes});}
-    const captures=(store.db.prepare('SELECT json,blob_hash FROM captures ORDER BY captured_at,id').all() as {json:string;blob_hash:string|null}[]).map(r=>({...JSON.parse(r.json),blobHash:r.blob_hash}));
+    const captures=(store.db.prepare('SELECT payload_json AS json,asset_hash AS blob_hash FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY occurred_at,id').all() as {json:string;blob_hash:string|null}[]).map(r=>({...JSON.parse(r.json),blobHash:r.blob_hash}));
     const versions=store.db.prepare("SELECT item_id AS capture_id,json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE kind='file_version' ORDER BY item_id").all() as {capture_id:string;manifest:string}[];
     const sources=(store.db.prepare("SELECT config_json AS json FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL ORDER BY id").all() as {json:string}[]).map(r=>JSON.parse(r.json));
     const imported=(store.db.prepare("SELECT metadata_json AS json FROM items WHERE kind='archived_file' ORDER BY id").all() as {json:string}[]).map(r=>JSON.parse(r.json));

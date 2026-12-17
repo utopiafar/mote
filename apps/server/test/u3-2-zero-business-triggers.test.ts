@@ -83,9 +83,9 @@ test('U3-2: fresh vault drops item_artifacts/ctx_artifact_edges, enforces CHECK 
     db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name").all() as { name: string }[]
   ).map(r => r.name);
   assert.deepEqual(triggers, [
-    'captures_fts_delete',
-    'captures_fts_insert',
-    'captures_fts_update',
+    'items_v2_fts_ad',
+    'items_v2_fts_ai',
+    'items_v2_fts_au',
     'memories_fts_unified_delete',
     'memories_fts_unified_insert',
     'memories_fts_unified_update',
@@ -216,7 +216,7 @@ test('U3-2: migrated stores and explicit lifecycle hooks preserve trigger semant
     imageMime: 'image/png',
     imageBase64: imgBytes.toString('base64'),
   });
-  const capRow = db.prepare('SELECT context_at, event_time_basis, observation_key FROM captures WHERE id=?').get(capId) as {
+  const capRow = db.prepare('SELECT context_at, event_time_basis, observation_key FROM items WHERE id=?').get(capId) as {
     context_at: string | null;
     event_time_basis: string | null;
     observation_key: string | null;

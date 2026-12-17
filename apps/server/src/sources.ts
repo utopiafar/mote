@@ -181,7 +181,7 @@ export class SourceStore {
       const prior=this.store.db.prepare("SELECT content_text AS capture_id,json_extract(metadata_json,'$.hash') AS hash FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(sourceId,item.externalId,item.revision) as Version|undefined;
       if(prior&&prior.hash!==hash)throw new StoreError('Revision already has different content',409);
       const id=prior?.capture_id??uuid(JSON.stringify([sourceId,item.externalId,item.revision]));
-      const existing=prior?this.store.db.prepare('SELECT json FROM captures WHERE id=?').get(id):undefined;
+      const existing=prior?this.store.db.prepare('SELECT payload_json AS json FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(id):undefined;
       if(prior&&!existing)throw new StoreError('This revision was removed from the archive',410);
       const provenance={sourceId,externalId:item.externalId,revision:item.revision,layer:item.layer,mimeType:item.mimeType,uri:item.uri,modifiedAt:item.modifiedAt,calendar:item.calendar,deleted:item.deleted,metadata:item.metadata,document:item.document};
       return {item,hash,id,prior,capture:existing?JSON.parse(String(existing.json)):{id,deviceId:source.deviceId,deviceName:source.name,platform:source.platform,capturedAt:observedAt,durationMs:0,appId:`mote.source.${source.kind}`,appName:source.name,windowTitle:item.title,ocrText:item.deleted||item.layer==='reference'?'':item.text,source:item.kind,provenance,privacy:{excluded:false,redacted:false,mode:'none'}}};
@@ -204,7 +204,7 @@ export class SourceStore {
     return {receipts:receipts.map((ack,index)=>({id:ack.id,sourceId,externalId:items[index].externalId,revision:items[index].revision,duplicate:ack.duplicate}))};
   }
   listItems(args:{sourceIds?:readonly string[];sourceId?:string;deviceId?:string;kind?:string;after?:string;before?:string;limit?:number;cursor?:string;includeDeleted?:boolean;collectedOrder?:boolean}={}) {
-    const clauses=["h.kind='source_head'",'c.id=h.content_text'],values:(string|number)[]=[];
+    const clauses=["h.kind='source_head'",'c.id=h.content_text','c.fingerprint IS NOT NULL','c.deleted_at IS NULL'],values:(string|number)[]=[];
     clauses.push("(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id='fv:'||c.id AND own.kind='file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id='fv:'||l.owner_id AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=c.id AND l.role='file_evidence'))");
     clauses.push(`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||c.id AND v.kind='file_version') OR ${readableFileSql('c.id')})`);
     clauses.push(availableFileAttachmentSql(this.store.db,'c.id'));
@@ -212,9 +212,9 @@ export class SourceStore {
     if(args.sourceIds!==undefined){clauses.push('h.item_id IN (SELECT value FROM json_each(?))');values.push(JSON.stringify(args.sourceIds));}
     if(args.deviceId){clauses.push('c.device_id=?');values.push(args.deviceId);}
     if(!args.includeDeleted)clauses.push('h.current=1');
-    if(args.kind){clauses.push("json_extract(c.json,'$.source')=?");values.push(args.kind);}
+    if(args.kind){clauses.push("json_extract(c.payload_json,'$.source')=?");values.push(args.kind);}
     // context_at / context_end are resolved centrally via resolveCaptureEventTime (including calendar schedules and inferred dates).
-    const sort=args.collectedOrder?"c.captured_at":"c.context_at";
+    const sort=args.collectedOrder?"c.occurred_at":"c.context_at";
     const start=args.collectedOrder?sort:"c.context_at",end=args.collectedOrder?sort:"COALESCE(c.context_end,c.context_at)";
     if(args.after){clauses.push(`julianday(${end})>=julianday(?)`);values.push(args.after);}
     if(args.before){clauses.push(`julianday(${start})<julianday(?)`);values.push(args.before);}
@@ -222,12 +222,12 @@ export class SourceStore {
     if(args.cursor){try{position=z.object({at:z.string().datetime(),id:z.string().uuid()}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid source cursor');}clauses.push(`(${sort}<? OR (${sort}=? AND c.id>?))`);values.push(position.at,position.at,position.id);}
     const limit=Math.max(1,Math.min(args.limit??50,200));
     const rows:{id:string;context_at:string;deleted:number}[]=[];
-    for(const value of this.store.db.prepare(`SELECT c.id,${sort} AS context_at,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') AS attachment FROM captures c JOIN connector_sync_state h ON c.id=h.content_text AND h.kind='source_head' LEFT JOIN file_control_state v ON v.id='fv:'||c.id AND v.kind='file_version' WHERE ${clauses.join(' AND ')} ORDER BY ${sort} DESC,c.id`).iterate(...values)){
+    for(const value of this.store.db.prepare(`SELECT c.id,${sort} AS context_at,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') AS attachment FROM items c JOIN connector_sync_state h ON c.id=h.content_text AND h.kind='source_head' LEFT JOIN file_control_state v ON v.id='fv:'||c.id AND v.kind='file_version' WHERE ${clauses.join(' AND ')} ORDER BY ${sort} DESC,c.id`).iterate(...values)){
       if(value.attachment&&!fileAttachmentAvailable(this.store,String(value.id)))continue;
       rows.push({id:String(value.id),context_at:String(value.context_at),deleted:Number(value.deleted)});if(rows.length>limit)break;
     }
     const items=rows.slice(0,limit).flatMap(r=>this.store.evidence([r.id]).map(c=>({...this.item(c,true),deleted:Boolean(r.deleted)})));
     const last=rows.slice(0,limit).at(-1);return {items,nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({at:last.context_at,id:last.id})).toString('base64url'):null};
   }
-  summary(){const layers=this.store.db.prepare("SELECT COALESCE(json_extract(json,'$.provenance.layer'),'original') AS layer,COUNT(*) AS count FROM captures GROUP BY layer").all();return {sources:this.listSources().length,layers,originals:'Authored text and source snapshots are retained in SQLite; referenced remote originals are never fetched implicitly.',index:'FTS5 plus optional embeddings',history:'Immutable revisions with a current pointer; original source deletion is recorded separately.'};}
+  summary(){const layers=this.store.db.prepare("SELECT COALESCE(json_extract(payload_json,'$.provenance.layer'),'original') AS layer,COUNT(*) AS count FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL GROUP BY layer").all();return {sources:this.listSources().length,layers,originals:'Authored text and source snapshots are retained in SQLite; referenced remote originals are never fetched implicitly.',index:'FTS5 plus optional embeddings',history:'Immutable revisions with a current pointer; original source deletion is recorded separately.'};}
 }

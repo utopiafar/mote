@@ -83,8 +83,8 @@ test('a capture payload changed outside its pinned SourceItem revision is unavai
   const accepted=await sources.upsert('generated-source',item('event-1'));
   const ref=captureRawRef(accepted.id);
   assert.equal((await reader.read(ref,{offset:0,length:100})).status,'available');
-  const row=store.db.prepare('SELECT json FROM captures WHERE id=?').get(accepted.id) as {json:string};
-  store.db.prepare('UPDATE captures SET json=? WHERE id=?').run(JSON.stringify({...JSON.parse(row.json),ocrText:'Changed without a source revision'}),accepted.id);
+  const row=store.db.prepare('SELECT payload_json AS json FROM items WHERE id=?').get(accepted.id) as {json:string};
+  store.db.prepare('UPDATE items SET payload_json=? WHERE id=?').run(JSON.stringify({...JSON.parse(row.json),ocrText:'Changed without a source revision'}),accepted.id);
   assert.equal(reader.refForItem('generated-source','event-1'),undefined);
   assert.equal((await reader.read(ref,{offset:0,length:100})).status,'unavailable');
 });

@@ -7,8 +7,7 @@ import type {SchemaInstallation} from './schema-installation.js';
 export const memorySearchSchemaInstallation={
  owner:'memory-search',requires:[],
  prerequisites:[
-  {owner:'capture',objects:[{type:'table',name:'captures'}]},
-  {owner:'unified-storage',objects:[{type:'table',name:'evidence_links'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'items'},{type:'table',name:'evidence_links'}]},
   {owner:'memory',objects:[{type:'table',name:'memories'},{type:'table',name:'memory_provider_evidence_revocations'}]},
  ],
  install(db:DatabaseSync){memoryIndex(db);memoryCatalog(db);},

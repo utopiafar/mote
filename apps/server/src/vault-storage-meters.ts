@@ -18,7 +18,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     owner_questions:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+length(CAST(identity AS BLOB))+256',
   }),
   'capture-intake':Object.freeze({
-    captures:'length(CAST(json AS BLOB))',
     sources:'length(CAST(config_json AS BLOB))',
   }),
   'conversations':Object.freeze({
@@ -57,7 +56,7 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     connector_sync_state:'length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128',
     evidence_links:'length(CAST(owner_type AS BLOB))+length(CAST(owner_id AS BLOB))+length(CAST(target_type AS BLOB))+length(CAST(target_id AS BLOB))+length(CAST(role AS BLOB))+length(CAST(metadata_json AS BLOB))+64',
     file_control_state:'length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128',
-    items:'length(CAST(title AS BLOB))+length(CAST(body_text AS BLOB))+length(CAST(metadata_json AS BLOB))+COALESCE(length(embedding),0)+128',
+    items:'length(CAST(title AS BLOB))+length(CAST(body_text AS BLOB))+length(CAST(payload_json AS BLOB))+length(CAST(metadata_json AS BLOB))+COALESCE(length(embedding),0)+128',
     item_outputs:'length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128',
     item_chunks:'length(CAST(text AS BLOB))+COALESCE(length(embedding),0)+length(CAST(metadata_json AS BLOB))+96',
     material_state:'length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128',

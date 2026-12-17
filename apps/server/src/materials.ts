@@ -276,7 +276,7 @@ export class MaterialStore {
     const inputs=new Map<string,EvidenceContextInput[]>();
     if(anchors.size){
       const rows=(this.contextDependenciesStatement??=db.prepare(`SELECT d.owner_id AS anchor_id,d.target_id AS evidence_id,f.item_id AS chunk_capture_id,
-        EXISTS(SELECT 1 FROM captures c WHERE c.id=d.target_id) OR
+        EXISTS(SELECT 1 FROM items c WHERE c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL) OR
         EXISTS(SELECT 1 FROM evidence_links l WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=d.target_id AND l.role='file_evidence') declaration_seed
         FROM json_each(?) wanted JOIN evidence_links d ON d.owner_type='${MATERIAL_ANCHOR_OWNER}' AND d.owner_id=wanted.value AND d.target_type='item' AND d.role='${MATERIAL_ANCHOR_ROLE}'
         LEFT JOIN item_chunks f ON f.id=d.target_id`)).all(JSON.stringify([...anchors.keys()])) as EvidenceContextInput[];
@@ -974,7 +974,7 @@ export class MaterialStore {
         for(const member of draft.members)if(member.kind==='capture'){
           if(!member.ref.startsWith('capture:'))throw new StoreError('Material capture members require a typed reference',400);
           const captureId=z.string().uuid().parse(member.ref.slice('capture:'.length));
-          if(!db.prepare('SELECT 1 FROM captures WHERE id=?').get(captureId))throw new StoreError('Material source capture is missing',409);
+          if(!db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(captureId))throw new StoreError('Material source capture is missing',409);
         }
         const now=new Date().toISOString(),sequence=(head?.sequence??0)+1;
         const {blocks:_,members:__,...manifest}=draft;

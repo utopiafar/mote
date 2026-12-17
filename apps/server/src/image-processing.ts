@@ -383,7 +383,7 @@ export class ImageProcessing {
     for(const obsolete of db.prepare("SELECT revision AS kind FROM pipeline_work_queue WHERE item_id=? AND kind='perception_job'").all(row.capture_id))if(!plan.steps.some(s=>s.name===obsolete.kind))db.prepare("UPDATE pipeline_work_queue SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','not_scheduled') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${String(obsolete.kind)}`);
     for(const stage of plan.steps){
      if(stage.kind==='ocr'&&row.adapter==='mote.capture-image'&&row.generation===0){
-      const captureRow=db.prepare('SELECT json FROM captures WHERE id=?').get(row.capture_id);
+      const captureRow=db.prepare('SELECT payload_json AS json FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(row.capture_id);
       const captureJson=captureRow?JSON.parse(String(captureRow.json)):undefined;
       if(captureJson&&captureOcrState(captureJson).status==='completed'){
        const rawText=typeof captureJson.ocrText==='string'?captureJson.ocrText.trim().slice(0,100000):'';
@@ -567,16 +567,16 @@ export class ImageProcessing {
  }
  previewHistoricalOcr(raw:unknown={}){
   const query=historicalSchema.parse(raw),now=Date.now();for(const [token,entry] of this.previews)if(entry.expires<now)this.previews.delete(token);if(this.previews.size>=20)this.previews.delete(this.previews.keys().next().value!);
-  const watermark=Number(this.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM pipeline_work_queue WHERE kind='image_input'").get()!.n),filter=this.historicalFilter(query),count=Number(this.store.db.prepare(`SELECT count(*) n FROM pipeline_work_queue i JOIN captures c ON c.id=i.item_id WHERE i.kind='image_input' AND i.rowid<=? ${filter.sql}`).get(watermark,...filter.values)!.n),token=randomUUID();
+  const watermark=Number(this.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM pipeline_work_queue WHERE kind='image_input'").get()!.n),filter=this.historicalFilter(query),count=Number(this.store.db.prepare(`SELECT count(*) n FROM pipeline_work_queue i JOIN items c ON c.id=i.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE i.kind='image_input' AND i.rowid<=? ${filter.sql}`).get(watermark,...filter.values)!.n),token=randomUUID();
   this.previews.set(token,{query,watermark,expires:now+600000});return {token,count,bounded:false,mode:query.mode};
  }
- private historicalFilter(query:z.infer<typeof historicalSchema>){const values:(string|number)[]=[],clauses:string[]=[];if(query.after){clauses.push('c.captured_at>=?');values.push(query.after);}if(query.before){clauses.push('c.captured_at<?');values.push(query.before);}if(query.sourceId){clauses.push('i.revision=?');values.push(query.sourceId);}if(query.mode==='complete')clauses.push("(i.current=0 OR NOT EXISTS(SELECT 1 FROM pipeline_work_queue j WHERE j.item_id=i.item_id AND j.kind='perception_job') OR EXISTS(SELECT 1 FROM pipeline_work_queue j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text!='succeeded'))");return {sql:clauses.length?'AND '+clauses.join(' AND '):'',values};}
+ private historicalFilter(query:z.infer<typeof historicalSchema>){const values:(string|number)[]=[],clauses:string[]=[];if(query.after){clauses.push('c.occurred_at>=?');values.push(query.after);}if(query.before){clauses.push('c.occurred_at<?');values.push(query.before);}if(query.sourceId){clauses.push('i.revision=?');values.push(query.sourceId);}if(query.mode==='complete')clauses.push("(i.current=0 OR NOT EXISTS(SELECT 1 FROM pipeline_work_queue j WHERE j.item_id=i.item_id AND j.kind='perception_job') OR EXISTS(SELECT 1 FROM pipeline_work_queue j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text!='succeeded'))");return {sql:clauses.length?'AND '+clauses.join(' AND '):'',values};}
  /** Freeze the confirmation's targets before the host opens its manual scope.
   * This returns IDs, never authority; background work cannot call it to grant work. */
  historicalOcrTargets(raw:unknown):readonly string[]{
   const {token}=z.object({token:z.string().uuid()}).strict().parse(raw),preview=this.previews.get(token);
   if(!preview||preview.expires<Date.now())throw new StoreError('Image preview expired; refresh before processing',409);
-  if(!preview.captureIds){const filter=this.historicalFilter(preview.query);preview.captureIds=this.store.db.prepare(`SELECT i.item_id AS capture_id FROM pipeline_work_queue i JOIN captures c ON c.id=i.item_id WHERE i.kind='image_input' AND i.rowid<=? ${filter.sql} ORDER BY i.rowid`).all(preview.watermark,...filter.values).map(row=>String(row.capture_id));}
+  if(!preview.captureIds){const filter=this.historicalFilter(preview.query);preview.captureIds=this.store.db.prepare(`SELECT i.item_id AS capture_id FROM pipeline_work_queue i JOIN items c ON c.id=i.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE i.kind='image_input' AND i.rowid<=? ${filter.sql} ORDER BY i.rowid`).all(preview.watermark,...filter.values).map(row=>String(row.capture_id));}
   return [...preview.captureIds];
  }
  processHistoricalOcr(raw:unknown){

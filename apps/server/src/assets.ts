@@ -213,7 +213,6 @@ export class AssetStore {
  private liveReferencedHashes():Set<string>{
   const db=this.store.db,tables=new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
   const queries:string[]=[];
-  if(tables.has('captures'))queries.push('SELECT blob_hash AS h FROM captures WHERE blob_hash IS NOT NULL');
   if(tables.has('items'))queries.push('SELECT asset_hash AS h FROM items WHERE asset_hash IS NOT NULL');
   if(tables.has('file_control_state'))queries.push("SELECT json_extract(metadata_json,'$.objectHash') AS h FROM file_control_state WHERE kind='file_asset' AND json_extract(metadata_json,'$.objectHash') IS NOT NULL");
   if(tables.has('file_control_state'))queries.push("SELECT content_text AS h FROM file_control_state WHERE kind='file_version' AND content_text!=''");

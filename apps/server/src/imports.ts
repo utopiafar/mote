@@ -224,7 +224,7 @@ export class ImportStore {
     }
     job.sourceId=`import.${sha256(JSON.stringify(job.files.map(f=>[f.relativePath,f.hash]).sort())).slice(0,32)}`;
     // An explicit new upload may be reviewed again after deletion; old queued revisions remain tombstoned.
-    if(this.store.db.prepare("SELECT 1 FROM connector_sync_state v LEFT JOIN captures c ON c.id=v.content_text WHERE v.kind='source_version' AND v.item_id=? AND c.id IS NULL LIMIT 1").get(job.sourceId))job.sourceId+=`.${id.slice(0,8)}`;
+    if(this.store.db.prepare("SELECT 1 FROM connector_sync_state v LEFT JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=? AND c.id IS NULL LIMIT 1").get(job.sourceId))job.sourceId+=`.${id.slice(0,8)}`;
     job.expansion={originalIds:job.files.map(file=>file.id),completedIds:[]};this.save(job);
     await this.expand(job,undefined,this.lifetime.signal);this.lifetime.signal.throwIfAborted();this.restoreOperation(job);return this.public(this.load(job.id));
   }

@@ -154,7 +154,7 @@ export class ContextAnnotationStore {
   /** Bind or update a capture's owner description during ingress (duplicates allowed; no 409). */
   bindCaptureDescription(captureId:string,description:string|undefined):boolean {
     if(description===undefined)return false;
-    const exists=this.store.db.prepare('SELECT 1 FROM captures WHERE id=?').get(captureId);
+    const exists=this.store.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(captureId);
     if(!exists)throw new StoreError('Record description has no original capture',409);
     const text=z.string().max(12000).parse(description);
     if(!text&&!this.get('item',captureId))return false;
@@ -313,7 +313,7 @@ function resolveItemTarget(store:Store,itemId:string):{kind:'material'|'capture'
     return {kind:'material',sourceId:String(row.source_id)};
   }
   if(uuidPattern.test(itemId)){
-    const row=store.db.prepare("SELECT json_extract(json,'$.provenance.sourceId') AS source_id FROM captures WHERE id=?").get(itemId) as {source_id:string|null}|undefined;
+    const row=store.db.prepare("SELECT json_extract(payload_json,'$.provenance.sourceId') AS source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(itemId) as {source_id:string|null}|undefined;
     if(!row)throw new StoreError('Capture not found',404);
     return {kind:'capture',sourceId:row.source_id??undefined};
   }

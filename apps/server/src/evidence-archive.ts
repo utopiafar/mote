@@ -35,8 +35,6 @@ export class EvidenceArchive {
     const own=!db.isTransaction;
     if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      const captureCols=db.prepare('PRAGMA table_info(captures)').all() as {name:string}[];
-      if(!captureCols.some(col=>col.name==='observation_key'))db.exec('ALTER TABLE captures ADD COLUMN observation_key TEXT');
       db.exec(`
         DROP TRIGGER IF EXISTS dirty_created;
         DROP TRIGGER IF EXISTS dirty_changed;
@@ -61,10 +59,10 @@ export class EvidenceArchive {
         DROP TABLE IF EXISTS context_observations;
         DROP TABLE IF EXISTS context_contents;
 
-        CREATE INDEX IF NOT EXISTS captures_observation_key ON captures(observation_key,captured_at,id);
+        CREATE INDEX IF NOT EXISTS items_cap_observation_key ON items(observation_key,occurred_at,id) WHERE observation_key IS NOT NULL;
       `);
-      if(db.prepare('SELECT 1 FROM captures WHERE observation_key IS NULL LIMIT 1').get()){
-        db.exec('UPDATE captures SET observation_key=mote_observation_key(json) WHERE observation_key IS NULL');
+      if(db.prepare('SELECT 1 FROM items WHERE fingerprint IS NOT NULL AND observation_key IS NULL LIMIT 1').get()){
+        db.exec('UPDATE items SET observation_key=mote_observation_key(payload_json) WHERE fingerprint IS NOT NULL AND observation_key IS NULL');
       }
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
@@ -74,7 +72,7 @@ export class EvidenceArchive {
   /** Installed after MaterialStore creates its tables. Revision changes invalidate
    * derived artifacts and their descendants through the existing archive graph. */
   enableMaterialLineage(){installSchemaPlan(this.store.db,[evidenceMaterialLineageSchemaInstallation]);}
-  fingerprint(id:string){const row=this.store.db.prepare("SELECT fingerprint,json_extract(json,'$.source') source FROM captures WHERE id=?").get(id);if(!row||!this.store.isCurrentEvidence(id))return null;return hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),this.store.db.prepare("SELECT revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id=? AND kind='perception_result' AND current=1 ORDER BY revision").all(id)]);}
+  fingerprint(id:string){const row=this.store.db.prepare("SELECT fingerprint,json_extract(payload_json,'$.source') source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(id);if(!row||!this.store.isCurrentEvidence(id))return null;return hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),this.store.db.prepare("SELECT revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id=? AND kind='perception_result' AND current=1 ORDER BY revision").all(id)]);}
   fingerprints(ids:readonly string[]):Map<string,string>{
     const out=new Map<string,string>(),unique=[...new Set(ids)];
     if(!unique.length)return out;
@@ -82,7 +80,7 @@ export class EvidenceArchive {
     const currentIds=unique.filter(id=>currentSet.has(id));
     if(!currentIds.length)return out;
     const encoded=JSON.stringify(currentIds),db=this.store.db;
-    const rows=db.prepare("SELECT id,fingerprint,json_extract(json,'$.source') source FROM captures WHERE id IN (SELECT value FROM json_each(?))").all(encoded) as {id:string;fingerprint:string;source:string|null}[];
+    const rows=db.prepare("SELECT id,fingerprint,json_extract(payload_json,'$.source') source FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))").all(encoded) as {id:string;fingerprint:string;source:string|null}[];
     const perceptions=new Map<string,{kind:string;text:unknown}[]>();
     for(const p of db.prepare("SELECT item_id,revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_result' AND current=1 ORDER BY item_id,revision").all(encoded) as {item_id:string;kind:string;text:unknown}[]){
       const list=perceptions.get(p.item_id)??[];list.push({kind:p.kind,text:p.text});perceptions.set(p.item_id,list);
@@ -97,7 +95,7 @@ export class EvidenceArchive {
     const db=this.store.db,groups=db.prepare("SELECT item_id AS group_key,CAST(revision AS INTEGER) AS generation FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text='' AND (? IS NULL OR CAST(updated_at AS INTEGER)<=?) LIMIT ?").all(settledBefore??null,settledBefore??null,Math.min(100,Math.max(1,limit))) as {group_key:string;generation:number}[];
     for(const group of groups){
       // A 5-minute bucket may contain a replay burst: page on identity, bound every artifact.
-      const ids=db.prepare('SELECT id FROM captures WHERE observation_key=? ORDER BY captured_at,id LIMIT 1001').all(group.group_key);
+      const ids=db.prepare('SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=? ORDER BY occurred_at,id LIMIT 1001').all(group.group_key);
       if(ids.length>1000){db.prepare("UPDATE pipeline_work_queue SET content_text='group_member_limit' WHERE id=? AND kind='ctx_dirty' AND revision=?").run(`ctx_dirty:${group.group_key}`,String(group.generation));continue;}
       const currentSet=this.store.currentEvidenceIds(ids.map(row=>String(row.id)));
       const orderedIds=ids.map(row=>String(row.id)).filter(id=>currentSet.has(id));
@@ -120,7 +118,7 @@ export class EvidenceArchive {
         // concurrent intake, correction or deletion must keep this group dirty
         // instead of publishing a stale subset (and waking downstream models).
         const current=db.prepare("SELECT CAST(revision AS INTEGER) AS generation,content_text AS error FROM pipeline_work_queue WHERE id=? AND kind='ctx_dirty'").get(`ctx_dirty:${group.group_key}`) as {generation:number;error:string}|undefined;
-        const currentIds=db.prepare('SELECT id FROM captures WHERE observation_key=? ORDER BY captured_at,id LIMIT 1001').all(group.group_key);
+        const currentIds=db.prepare('SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=? ORDER BY occurred_at,id LIMIT 1001').all(group.group_key);
         if(!current||current.generation!==group.generation||current.error!==''||
           ids.length!==currentIds.length||ids.some((row,index)=>row.id!==currentIds[index].id)){
           db.exec('ROLLBACK');continue;
@@ -151,7 +149,7 @@ export class EvidenceArchive {
     return groups.length;
   }
   save(id:string,group:string,revision:string,output:ArtifactOutput,inputs:{id:string;fingerprint:string}[],processor:string,version:string,configFingerprint:string,representatives=inputs.map(i=>i.id),parents:{id:string;revision:string}[]=[],materialInputs:ArtifactMaterialInput[]=[]){
-    const db=this.store.db,records=inputs.map(i=>db.prepare("SELECT captured_at AS capturedAt,device_id AS deviceId,json_extract(json,'$.appId') AS appId,json_extract(json,'$.source') AS source FROM captures WHERE id=?").get(i.id)).filter(Boolean) as {capturedAt:string;deviceId:string;appId:string;source:string}[],upstream=parents.map(ref=>this.get(ref.id));
+    const db=this.store.db,records=inputs.map(i=>db.prepare("SELECT occurred_at AS capturedAt,device_id AS deviceId,json_extract(payload_json,'$.appId') AS appId,json_extract(payload_json,'$.source') AS source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(i.id)).filter(Boolean) as {capturedAt:string;deviceId:string;appId:string;source:string}[],upstream=parents.map(ref=>this.get(ref.id));
     if(materialInputs.length>32)throw new Error('material_input_limit');
     const materialHeads=materialInputs.map(ref=>{const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(ref.ref);if(!match||!Number.isSafeInteger(ref.offset)||ref.offset<0||!Number.isSafeInteger(ref.length)||ref.length<1||ref.length>12000)throw new Error('evidence_changed');
       const head=db.prepare("SELECT item_id AS id,json_extract(metadata_json,'$.first_at') AS first_at,json_extract(metadata_json,'$.last_at') AS last_at,created_at FROM material_state WHERE id='mh:'||? AND kind='material_head' AND revision=? AND current=1").get(match[1],match[2]) as {id:string;first_at:string|null;last_at:string|null;created_at:string}|undefined;
@@ -162,9 +160,9 @@ export class EvidenceArchive {
       const summary=db.prepare(`SELECT COUNT(*) AS members,
         SUM(CASE WHEN m.target_type='capture' AND c.id IS NOT NULL THEN 1 ELSE 0 END) AS captures,
         MIN(c.device_id) AS min_device,MAX(c.device_id) AS max_device,
-        MIN(COALESCE(json_extract(c.json,'$.appId'),'')) AS min_app,MAX(COALESCE(json_extract(c.json,'$.appId'),'')) AS max_app,
-        MIN(COALESCE(json_extract(c.json,'$.source'),'')) AS min_source,MAX(COALESCE(json_extract(c.json,'$.source'),'')) AS max_source
-        FROM evidence_links m LEFT JOIN captures c ON c.id=CASE WHEN m.target_type='capture' AND substr(m.target_id,1,8)='capture:' THEN substr(m.target_id,9) WHEN m.target_type='capture' THEN m.target_id END
+        MIN(COALESCE(json_extract(c.payload_json,'$.appId'),'')) AS min_app,MAX(COALESCE(json_extract(c.payload_json,'$.appId'),'')) AS max_app,
+        MIN(COALESCE(json_extract(c.payload_json,'$.source'),'')) AS min_source,MAX(COALESCE(json_extract(c.payload_json,'$.source'),'')) AS max_source
+        FROM evidence_links m LEFT JOIN items c ON c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND c.id=CASE WHEN m.target_type='capture' AND substr(m.target_id,1,8)='capture:' THEN substr(m.target_id,9) WHEN m.target_type='capture' THEN m.target_id END
         WHERE m.owner_type='material_rev' AND m.owner_id=?||'@'||?`).get(head.id,match[2]) as {members:number;captures:number|null;min_device:string|null;max_device:string|null;min_app:string|null;max_app:string|null;min_source:string|null;max_source:string|null};
       const verified=summary.members>0&&summary.members===summary.captures;
       const only=(min:string|null,max:string|null)=>verified&&min!==null&&min===max?min:'';
@@ -209,7 +207,7 @@ export class EvidenceArchive {
       where.push(`(WITH RECURSIVE lineage(id) AS (
         SELECT a.id UNION SELECT json_extract(p.value,'$.id') FROM item_outputs parent,json_each(parent.metadata_json,'$.parents') p JOIN lineage l ON parent.id=l.id WHERE parent.kind='ctx_artifact'
       ), origins(source_id) AS (
-        SELECT COALESCE(json_extract(c.json,'$.provenance.sourceId'),'') FROM item_outputs ia,json_each(ia.metadata_json,'$._inputs') i JOIN lineage l ON ia.id=l.id LEFT JOIN captures c ON c.id=json_extract(i.value,'$.id') WHERE ia.kind='ctx_artifact'
+        SELECT COALESCE(json_extract(c.payload_json,'$.provenance.sourceId'),'') FROM item_outputs ia,json_each(ia.metadata_json,'$._inputs') i JOIN lineage l ON ia.id=l.id LEFT JOIN items c ON c.id=json_extract(i.value,'$.id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE ia.kind='ctx_artifact'
         ${materials?"UNION ALL SELECT h.content_text FROM item_outputs ia,json_each(ia.metadata_json,'$._materialDeps') m JOIN lineage l ON ia.id=l.id LEFT JOIN material_state h ON h.id='mh:'||json_extract(m.value,'$.materialId') AND h.kind='material_head' WHERE ia.kind='ctx_artifact'":''}
       ) SELECT COUNT(*)>0 AND MIN(COALESCE(source_id,'') IN (SELECT value FROM json_each(?))) FROM origins)`);
       values.push(JSON.stringify(args.sourceIds));
@@ -238,6 +236,6 @@ export class EvidenceArchive {
     return {items,nextCursor:truncated&&last?Buffer.from(JSON.stringify({at:last.lastAt,id:last.id,scope:scopeHash})).toString('base64url'):null,truncated,characters:used,budget,coverage:{...(args.sourceIds===undefined?{pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)}:{}),scope:'processed_segments_only',fallback:'search_context',originalsPreserved:true}};
   }
   artifactCount(){return Number(this.store.db.prepare("SELECT COUNT(*) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n);}
-  stats(){const db=this.store.db;return {observations:Number(db.prepare('SELECT COUNT(*) AS n FROM captures').get()!.n),contents:Number(db.prepare("SELECT COUNT(DISTINCT json_extract(metadata_json,'$.contentHash')) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n),artifacts:Number(db.prepare("SELECT COUNT(*) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n),pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)};}
+  stats(){const db=this.store.db;return {observations:Number(db.prepare('SELECT COUNT(*) AS n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n),contents:Number(db.prepare("SELECT COUNT(DISTINCT json_extract(metadata_json,'$.contentHash')) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n),artifacts:Number(db.prepare("SELECT COUNT(*) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n),pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)};}
   collect(){}
 }

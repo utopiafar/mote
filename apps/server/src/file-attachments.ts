@@ -25,13 +25,13 @@ export function fileAttachmentParent(store:Store,id:string,metadataOnly=false):{
  let statement=parentStatements.get(store);
  if(!statement){statement=store.db.prepare(`SELECT p.id,a.id file_id FROM file_control_state v
   JOIN evidence_links l ON l.owner_type='file' AND l.target_type='item' AND l.target_id=v.item_id AND l.role='file_evidence'
-  JOIN captures p ON p.id=l.owner_id
+  JOIN items p ON p.id=l.owner_id AND p.fingerprint IS NOT NULL AND p.deleted_at IS NULL
   JOIN file_control_state f ON f.item_id=p.id AND f.kind='capture_file'
   JOIN items a ON a.id=f.content_text AND a.kind='archived_file' AND a.asset_hash=NULLIF(v.content_text,'')
   WHERE v.id='fv:'||? AND v.kind='file_version' AND json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf.captureId')=p.id
    AND json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf.fileId')=a.id
-   AND json_extract(v.metadata_json,'$.source_id')=json_extract(p.json,'$.provenance.sourceId')
-   AND EXISTS(SELECT 1 FROM json_each(p.json,'$.provenance.document.attachments') d WHERE json_extract(d.value,'$.id')=a.id)
+   AND json_extract(v.metadata_json,'$.source_id')=json_extract(p.payload_json,'$.provenance.sourceId')
+   AND EXISTS(SELECT 1 FROM json_each(p.payload_json,'$.provenance.document.attachments') d WHERE json_extract(d.value,'$.id')=a.id)
   LIMIT 1`);parentStatements.set(store,statement);}
  const row=statement.get(id) as {id:string;file_id:string}|undefined;
  if(!row||!store.isCurrentEvidence(row.id)||!store.isCurrentEvidence(id))return;

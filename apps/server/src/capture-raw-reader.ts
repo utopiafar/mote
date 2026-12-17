@@ -50,15 +50,15 @@ export class CaptureRawReader implements RawReader {
     return Boolean(this.store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId));
   }
   private currentByItem(sourceId:string,externalId:string):CurrentRow|undefined {
-    return this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.json,c.received_at
+    return this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.payload_json AS json,c.created_at AS received_at
       FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
-      JOIN captures c ON c.id=h.content_text
+      JOIN items c ON c.id=h.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
       WHERE h.kind='source_head' AND h.item_id=? AND h.revision=? AND h.current=1`).get(sourceId,externalId) as CurrentRow|undefined;
   }
   private currentByCapture(captureId:string):CurrentRow|undefined {
-    return this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.json,c.received_at
+    return this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.payload_json AS json,c.created_at AS received_at
       FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
-      JOIN captures c ON c.id=h.content_text
+      JOIN items c ON c.id=h.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
       WHERE h.kind='source_head' AND h.content_text=? AND h.current=1`).get(captureId) as CurrentRow|undefined;
   }
   private authorized(row:CurrentRow):boolean {
@@ -119,9 +119,9 @@ export class CaptureRawReader implements RawReader {
     const cursor=request.cursor?parseRawPageCursor(request.cursor):undefined;
     if(request.cursor&&!cursor||cursor&&cursor.collectionRef!==request.collectionRef)return {status:'invalid_cursor'};
     const offset=cursor?.offset??0,items:{ref:RawRef;observedAt:string}[]=[],hash=createHash('sha256').update(request.collectionRef);let total=0;
-    const rows=this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.json,c.received_at
+    const rows=this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.payload_json AS json,c.created_at AS received_at
       FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
-      JOIN captures c ON c.id=h.content_text WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 AND json_extract(c.json,'$.source')=? ORDER BY h.revision`).iterate(collection.sourceId,collection.kind);
+      JOIN items c ON c.id=h.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 AND json_extract(c.payload_json,'$.source')=? ORDER BY h.revision`).iterate(collection.sourceId,collection.kind);
     for(const raw of rows){const row=raw as unknown as CurrentRow;
       if(!this.permitted(()=>this.access.mayReadGroup(row.source_id,row.external_id))||!this.record(row))continue;
       hash.update(JSON.stringify([row.external_id,row.capture_id,row.observed_at]));

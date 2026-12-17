@@ -31,23 +31,24 @@ export class CaptureTimeline {
   // Complete membership and original inputs, including records after the
   // current page. Derived OCR participates only when its status filters members.
   const ocrInputs=range.ocrStatus?`,
-   (SELECT content_text FROM item_outputs p WHERE p.item_id=captures.id AND p.kind='perception_result' AND p.revision='ocr' AND p.current=1) ocr_result,
-   (SELECT json_array(content_text,json_extract(metadata_json,'$.error')) FROM pipeline_work_queue p WHERE p.item_id=captures.id AND p.kind='perception_job' AND p.revision='ocr') ocr_job`:'';
-  const metadata=this.store.db.prepare(`SELECT id,fingerprint,json_extract(json,'$.stateSeries') series${ocrInputs}
-   FROM captures${filter.where} ORDER BY id`);
+   (SELECT content_text FROM item_outputs p WHERE p.item_id=items.id AND p.kind='perception_result' AND p.revision='ocr' AND p.current=1) ocr_result,
+   (SELECT json_array(content_text,json_extract(metadata_json,'$.error')) FROM pipeline_work_queue p WHERE p.item_id=items.id AND p.kind='perception_job' AND p.revision='ocr') ocr_job`:'';
+  const liveFilter=`${filter.where}${filter.where?' AND ':' WHERE '}items.fingerprint IS NOT NULL AND items.deleted_at IS NULL`;
+  const metadata=this.store.db.prepare(`SELECT id,fingerprint,json_extract(payload_json,'$.stateSeries') series${ocrInputs}
+   FROM items${liveFilter} ORDER BY id`);
   for(const row of metadata.iterate(...filter.values))digest.update(JSON.stringify(row));
   digest.update(String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled??''));
   // An excluded app can still be a real A → B → A session boundary.
   const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
-  for(const row of this.store.db.prepare(`SELECT id,captured_at,COALESCE(json_extract(json,'$.appId'),'') AS app_id FROM captures WHERE json_extract(json,'$.source')='screen' AND captured_at>=? AND captured_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id`).iterate(...screenArgs))digest.update(JSON.stringify(row));
+  for(const row of this.store.db.prepare(`SELECT id,occurred_at AS captured_at,COALESCE(json_extract(payload_json,'$.appId'),'') AS app_id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.source')='screen' AND occurred_at>=? AND occurred_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id`).iterate(...screenArgs))digest.update(JSON.stringify(row));
   const revision=digest.digest('hex'),days=dayBuckets(range.after,range.before,timeZone),dayValues=days.flatMap(day=>[day.day,day.after,day.before]);
   const sql=captureSessionMembersSql(range.deviceId)+`, dates(day,first_at,last_at) AS (VALUES ${days.map(()=>'(?,?,?)').join(',')}), scope_records AS (
-   SELECT id,device_id,captured_at,blob_hash,json_extract(json,'$.source') source,
-    json_extract(json,'$.stateSeries.samples') series FROM captures${filter.where}
+   SELECT id,device_id,occurred_at,asset_hash,json_extract(payload_json,'$.source') source,
+    json_extract(payload_json,'$.stateSeries.samples') series FROM items${liveFilter}
   ), observations AS (
    SELECT scope_records.*,strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(observation.value,'$.at')) observation_at,1 has_series
    FROM scope_records JOIN json_each(scope_records.series) observation
-   UNION ALL SELECT *,captured_at observation_at,0 has_series FROM scope_records WHERE COALESCE(json_array_length(series),0)=0
+   UNION ALL SELECT *,occurred_at observation_at,0 has_series FROM scope_records WHERE COALESCE(json_array_length(series),0)=0
   ), filtered AS (
    SELECT observations.*,dates.day,members.session_id
    FROM observations JOIN dates ON observations.observation_at>=dates.first_at AND observations.observation_at<dates.last_at
@@ -62,7 +63,7 @@ export class CaptureTimeline {
    SELECT *,ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY observation_at DESC,id DESC) rn FROM identified
   ), grouped AS (
    SELECT group_key,kind,source,device_id,day,MIN(observation_at) first_at,MAX(observation_at) last_at,COUNT(DISTINCT id) record_count,
-    COUNT(DISTINCT CASE WHEN blob_hash IS NOT NULL THEN id END) image_count,
+    COUNT(DISTINCT CASE WHEN asset_hash IS NOT NULL THEN id END) image_count,
     CASE WHEN SUM(has_series)=COUNT(*) THEN COUNT(*) ELSE NULL END sample_count,
     MAX(CASE WHEN rn=1 THEN id END) representative FROM ranked GROUP BY group_key
   ), member_rows AS (

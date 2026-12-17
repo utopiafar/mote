@@ -36,3 +36,64 @@ test('dev dependency check reports missing packages and accepts hoisted, types-o
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('architecture gates reject business triggers, ambient fields in persistence, and retired v1 tables while allowing pure FTS5 triggers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mote-arch-gate-'));
+  const script = fileURLToPath(new URL('./check-dependencies.mjs', import.meta.url));
+  const run = () => spawnSync(process.execPath, [script, '--architecture', `--root=${root}`], { encoding: 'utf8' });
+  try {
+    await mkdir(join(root, 'apps/server/src'), { recursive: true });
+    await mkdir(join(root, 'packages/shared/src'), { recursive: true });
+    await writeFile(join(root, 'apps/server/src/unified-storage.ts'), `
+      // comment mentioning ownerIdentity and captures is ignored
+      export const sql = \`
+        DROP TRIGGER IF EXISTS captures_fts_insert;
+        DROP TABLE IF EXISTS captures;
+        DROP TABLE IF EXISTS settings;
+        CREATE TRIGGER IF NOT EXISTS items_v2_fts_ai AFTER INSERT ON items BEGIN SELECT 1; END;
+        CREATE TRIGGER IF NOT EXISTS memories_fts_unified_insert AFTER INSERT ON memories BEGIN SELECT 1; END;
+        SELECT * FROM material_state WHERE kind='material_evidence';
+      \`;
+    `);
+    await writeFile(join(root, 'apps/server/src/context-annotations.ts'), 'export const ok = 1;\n');
+    await writeFile(join(root, 'packages/shared/src/material-context.ts'), 'export const attributionContextSchema = z.object({ ownerRelation: z.string() });\n');
+    await writeFile(join(root, 'packages/shared/src/fingerprints.ts'), `
+      export interface ContentHashInput { text?: string; }
+      export function computeContentHash(input: ContentHashInput) { return input.text ?? ''; }
+      export interface InputStampInput { contentHash: string; }
+      export function computeInputStamp(input: InputStampInput) { return input.contentHash; }
+      export interface AmbientContextSlice { ownerIdentity?: unknown; }
+    `);
+    const clean = run();
+    assert.equal(clean.status, 0, clean.stderr);
+
+    await writeFile(join(root, 'apps/server/src/bad.ts'), `
+      const a = "CREATE TRIGGER biz_cascade AFTER DELETE ON items BEGIN DELETE FROM memories; END;";
+      const b = "SELECT id FROM captures WHERE id=?";
+      const c = "UPDATE settings SET value='x' WHERE key='k'";
+      const d = "CREATE TABLE file_versions(capture_id TEXT)";
+      const e = "SELECT * FROM material_heads JOIN item_artifacts ON 1=1";
+      const f = hasTable(db, 'memory_dependencies');
+    `);
+    await writeFile(join(root, 'apps/server/src/context-annotations.ts'), 'export const bad = { voiceprintSpeakers: [] };\n');
+    await writeFile(join(root, 'packages/shared/src/fingerprints.ts'), `
+      export interface ContentHashInput { text?: string; callParticipantContext?: unknown; }
+      export function computeContentHash(input: ContentHashInput) { return input.text ?? ''; }
+      export interface InputStampInput { contentHash: string; }
+      export function computeInputStamp(input: InputStampInput) { return input.contentHash; }
+    `);
+    const bad = run();
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /gate-1:zero-business-triggers.*biz_cascade/);
+    assert.match(bad.stderr, /gate-2:ambient-isolation.*voiceprintSpeakers/);
+    assert.match(bad.stderr, /gate-2:ambient-isolation.*callParticipantContext/);
+    assert.match(bad.stderr, /gate-3:single-track-v2.*"captures"/);
+    assert.match(bad.stderr, /gate-3:single-track-v2.*"settings"/);
+    assert.match(bad.stderr, /gate-3:single-track-v2.*"file_versions"/);
+    assert.match(bad.stderr, /gate-3:single-track-v2.*"material_heads"/);
+    assert.match(bad.stderr, /gate-3:single-track-v2.*"item_artifacts"/);
+    assert.match(bad.stderr, /gate-3:single-track-v2.*"memory_dependencies"/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

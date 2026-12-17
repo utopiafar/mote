@@ -12,7 +12,6 @@ import {
   type FactWindow,
   type NormalizedFact,
 } from '../fact-stream.js';
-import { ContextReadService } from '../context-read-service.js';
 import { availableFileAttachmentSql, readableFileSql } from '../file-access.js';
 import { hydrateDerivedCaptureText, listAllShadowedIds } from '../ingest-adapters.js';
 
@@ -156,17 +155,21 @@ export class MoteContextService extends Service implements MoteContextPort {
   }
 
   private visibleCaptureClauses(excludeActivityAndDeviceEvents: boolean): string[] {
-    const clauses = ["COALESCE(json_extract(captures.json, '$.privacy.excluded'), 0) = 0"];
+    const clauses = [
+      'items.fingerprint IS NOT NULL',
+      'items.deleted_at IS NULL',
+      "COALESCE(json_extract(items.payload_json, '$.privacy.excluded'), 0) = 0",
+    ];
     if (excludeActivityAndDeviceEvents) {
-      clauses.push("COALESCE(json_extract(captures.json, '$.privacy.collection'), 'content') != 'activity'");
-      clauses.push("COALESCE(json_extract(captures.json, '$.source'), 'screen') NOT IN ('activity', 'device_event')");
+      clauses.push("COALESCE(json_extract(items.payload_json, '$.privacy.collection'), 'content') != 'activity'");
+      clauses.push("COALESCE(json_extract(items.payload_json, '$.source'), 'screen') NOT IN ('activity', 'device_event')");
     }
     if (this.hasTable('connector_sync_state')) {
       const fileHeadsBranch = this.hasTable('file_control_state')
-        ? " OR captures.id IN (SELECT item_id FROM file_control_state WHERE kind = 'file_head')"
+        ? " OR items.id IN (SELECT item_id FROM file_control_state WHERE kind = 'file_head')"
         : '';
       clauses.push(
-        `(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = captures.id) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = captures.id AND h.current = 1)${fileHeadsBranch})`,
+        `(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = items.id) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = items.id AND h.current = 1)${fileHeadsBranch})`,
       );
     }
     if (
@@ -174,11 +177,11 @@ export class MoteContextService extends Service implements MoteContextPort {
       this.hasTable('sources') &&
       this.hasTable('connector_sync_state')
     ) {
-      clauses.push(`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id = 'fv:' || captures.id AND v.kind = 'file_version') OR ${readableFileSql('captures.id')})`);
-      clauses.push(availableFileAttachmentSql(this.db, 'captures.id'));
+      clauses.push(`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id = 'fv:' || items.id AND v.kind = 'file_version') OR ${readableFileSql('items.id')})`);
+      clauses.push(availableFileAttachmentSql(this.db, 'items.id'));
       if (this.hasTable('evidence_links')) {
         clauses.push(
-          "(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id = 'fv:' || captures.id AND own.kind = 'file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id = 'fv:' || l.owner_id AND parent.kind = 'file_version' WHERE l.owner_type = 'file' AND l.target_type = 'item' AND l.target_id = captures.id AND l.role = 'file_evidence'))",
+          "(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id = 'fv:' || items.id AND own.kind = 'file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id = 'fv:' || l.owner_id AND parent.kind = 'file_version' WHERE l.owner_type = 'file' AND l.target_type = 'item' AND l.target_id = items.id AND l.role = 'file_evidence'))",
         );
       }
     }
@@ -224,59 +227,28 @@ export class MoteContextService extends Service implements MoteContextPort {
     readonly includeText?: boolean;
     readonly limit?: number;
   }): Promise<VisibleCaptureSummary[]> {
-    if (!this.hasTable('captures')) {
-      if (!this.hasTable('items')) return [];
-      const reader = new ContextReadService(this.db, { getExcludedSourceIds: () => this.readExcluded() });
-      const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
-      const includeText = args.includeText !== false;
-      const items = reader.query({
-        after: args.after,
-        before: args.before,
-        includeText,
-        limit: Math.max(1, Math.min(100_000, args.limit ?? 10_000)),
-      });
-      const out: VisibleCaptureSummary[] = [];
-      for (const item of items) {
-        const payload = item.payload as { kind?: string; contentRole?: string; appName?: string };
-        const source = payload.kind ?? (item.modality === 'blob' ? 'file' : item.sourceKind === 'note' ? 'note' : 'screen');
-        if (excludeActivity && (source === 'activity' || source === 'device_event')) continue;
-        out.push({
-          id: item.id,
-          timestamp: item.occurredAt,
-          eventTimeBasis: normalizeBasis(item.timeBasis, 'observed'),
-          source,
-          mime: item.mime,
-          contentRole: typeof payload.contentRole === 'string' ? payload.contentRole : null,
-          appName: typeof payload.appName === 'string' ? payload.appName : '',
-          windowTitle: item.title,
-          ocrText: includeText ? item.contentText : '',
-          summary: item.summary,
-          mood: '',
-        });
-      }
-      return out.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-    }
+    if (!this.hasTable('items')) return [];
     const excluded = this.readExcluded();
     const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
     const includeText = args.includeText !== false;
     const clauses = this.visibleCaptureClauses(excludeActivity);
     const params: (string | number)[] = [args.after, args.before];
     if (excluded.length) {
-      clauses.push(`COALESCE(json_extract(captures.json, '$.provenance.sourceId'), 'device:' || captures.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
+      clauses.push(`COALESCE(json_extract(items.payload_json, '$.provenance.sourceId'), 'device:' || items.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
       params.push(...excluded);
     }
     const limit = Math.max(1, Math.min(100_000, args.limit ?? 10_000));
     params.push(limit);
     if (!includeText) {
       const rows = this.db.prepare(`
-        SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis,
-          json_extract(json, '$.source') AS src, mime,
-          json_extract(json, '$.provenance.document.contentRole') AS content_role
-        FROM captures
-        WHERE COALESCE(context_end, context_at, captured_at) >= ?
-          AND COALESCE(context_at, captured_at) < ?
+        SELECT id, COALESCE(context_at, occurred_at) AS ts, event_time_basis AS basis,
+          json_extract(payload_json, '$.source') AS src, mime,
+          json_extract(payload_json, '$.provenance.document.contentRole') AS content_role
+        FROM items
+        WHERE COALESCE(context_end, context_at, occurred_at) >= ?
+          AND COALESCE(context_at, occurred_at) < ?
           AND ${clauses.join(' AND ')}
-        ORDER BY COALESCE(context_at, captured_at) ASC
+        ORDER BY COALESCE(context_at, occurred_at) ASC
         LIMIT ?
       `).all(...params) as Array<{
         id: string;
@@ -301,12 +273,12 @@ export class MoteContextService extends Service implements MoteContextPort {
       }));
     }
     const stmt = this.db.prepare(`
-      SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, mime, summary, json
-      FROM captures
-      WHERE COALESCE(context_end, context_at, captured_at) >= ?
-        AND COALESCE(context_at, captured_at) < ?
+      SELECT id, COALESCE(context_at, occurred_at) AS ts, event_time_basis AS basis, mime, summary, payload_json AS json
+      FROM items
+      WHERE COALESCE(context_end, context_at, occurred_at) >= ?
+        AND COALESCE(context_at, occurred_at) < ?
         AND ${clauses.join(' AND ')}
-      ORDER BY COALESCE(context_at, captured_at) ASC
+      ORDER BY COALESCE(context_at, occurred_at) ASC
       LIMIT ?
     `);
     const rows = stmt.all(...params) as Array<{
@@ -403,13 +375,9 @@ export class MoteContextService extends Service implements MoteContextPort {
     const excluded = this.readExcluded();
     const excludedSet = new Set(excluded);
     const eventStartCol = this.hasColumn('memories', 'event_time_start') ? 'event_time_start' : 'event_start';
-    const depExclude = excluded.length && this.hasTable('evidence_links') && this.hasTable('captures') && this.hasTable('items')
-      ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el LEFT JOIN captures c ON c.id = el.target_id LEFT JOIN items i ON i.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), CASE WHEN c.id IS NOT NULL THEN 'device:' || c.device_id END, i.source_id) IN (${excluded.map(() => '?').join(',')}))`
-      : excluded.length && this.hasTable('evidence_links') && this.hasTable('captures')
-        ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el JOIN captures c ON c.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
-        : excluded.length && this.hasTable('evidence_links') && this.hasTable('items')
-          ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el JOIN items i ON i.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND i.source_id IN (${excluded.map(() => '?').join(',')}))`
-          : '';
+    const depExclude = excluded.length && this.hasTable('evidence_links') && this.hasTable('items')
+      ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el LEFT JOIN items i ON i.id = el.target_id AND i.deleted_at IS NULL WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND COALESCE(json_extract(i.payload_json, '$.provenance.sourceId'), CASE WHEN i.fingerprint IS NOT NULL THEN 'device:' || i.device_id END, i.source_id) IN (${excluded.map(() => '?').join(',')}))`
+      : '';
     const depParams = depExclude ? excluded : [];
     const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
     const rows = this.db.prepare(`

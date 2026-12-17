@@ -784,7 +784,7 @@ export class AssistantCards {
  private *feedRows(before:number,batch:number,scope?:QueryScope,selection?:ReadonlySet<string>){
   const filters:string[]=[],values:string[]=[];
   if(scope?.kind==='selection'&&scope.sourceIds){
-   filters.push("coalesce(json_extract(c.json,'$.provenance.sourceId'),'') NOT IN (SELECT value FROM json_each(?))");
+   filters.push("coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),'') NOT IN (SELECT value FROM json_each(?))");
    values.push(JSON.stringify(scope.sourceIds));
   }
   if(selection){filters.push('c.id NOT IN (SELECT value FROM json_each(?))');values.push(JSON.stringify([...selection]));}
@@ -793,7 +793,7 @@ export class AssistantCards {
   // and request-time disclosure still go through the shared visibility check.
   const rowsBefore=this.store.db.prepare(`SELECT a.* FROM assistant_cards a WHERE a.seq<? AND a.state!='stale'
    AND EXISTS(SELECT 1 FROM assistant_card_versions v WHERE v.card_id=a.id AND v.version=a.current_version AND v.stale=0 AND v.private_json IS NOT NULL)
-   ${filters.length?`AND NOT EXISTS(SELECT 1 FROM evidence_links e JOIN captures c ON c.id=e.target_id
+   ${filters.length?`AND NOT EXISTS(SELECT 1 FROM evidence_links e JOIN items c ON c.id=e.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     WHERE e.owner_type='assistant_card' AND e.owner_id=a.id AND e.role='evidence:'||a.current_version AND e.target_type IN ('item','capture') AND (${filters.join(' OR ')}))`:''}
    ORDER BY a.seq DESC LIMIT ?`);
   for(;;){
@@ -861,7 +861,7 @@ export class AssistantCards {
   const sourceHeads=hasTable('connector_sync_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS d FROM connector_sync_state WHERE kind='source_head'").get() as {c:number;d:number}:{c:0,d:0};
   const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
   const contexts=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
-  const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
+  const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.privacy.excluded')=1").get() as {c:number;m:string};
   const materials=hasTable('material_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_state WHERE kind='material_head'").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
   const files=hasTable('file_control_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_control_state WHERE kind='file_version'").get() as {c:number;r:number}:{c:0,r:0};
   const accepted=hasTable('task_records')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r FROM task_records WHERE id IN (SELECT accepted_task_id FROM assistant_cards WHERE accepted_task_id IS NOT NULL)').get() as {c:number;r:number}:{c:0,r:0};

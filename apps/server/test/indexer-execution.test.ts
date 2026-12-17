@@ -24,7 +24,7 @@ test('indexed file chunks share the real file Operation and persistent inputs co
 });
 
 test('another host cancellation forbids a late vector and discovery cannot automatically replay it',async t=>{
- const entered=deferred(),release=deferred();let calls=0;const f=fixture(t,async()=>{calls++;entered.resolve();await release.promise;return vector();}),other=new ExecutionEngine(f.store);f.extra.push(()=>other.close());const record=await f.add(),running=f.indexer.tick();await entered.promise;const step=f.store.db.prepare("SELECT id FROM jobs WHERE kind='embedding.capture'").get()!;other.cancel(String(step.id));release.resolve();await running;assert.equal(f.store.db.prepare('SELECT embedding FROM captures WHERE id=?').get(record.id)!.embedding,null);assert.equal(f.store.evidence([record.id])[0].indexingStatus,'failed');await f.indexer.tick();assert.equal(calls,1);f.indexer.retry();await f.indexer.tick();assert.equal(calls,2);assert.equal(f.store.evidence([record.id])[0].indexingStatus,'indexed');
+ const entered=deferred(),release=deferred();let calls=0;const f=fixture(t,async()=>{calls++;entered.resolve();await release.promise;return vector();}),other=new ExecutionEngine(f.store);f.extra.push(()=>other.close());const record=await f.add(),running=f.indexer.tick();await entered.promise;const step=f.store.db.prepare("SELECT id FROM jobs WHERE kind='embedding.capture'").get()!;other.cancel(String(step.id));release.resolve();await running;assert.equal(f.store.db.prepare('SELECT embedding FROM items WHERE id=?').get(record.id)!.embedding,null);assert.equal(f.store.evidence([record.id])[0].indexingStatus,'failed');await f.indexer.tick();assert.equal(calls,1);f.indexer.retry();await f.indexer.tick();assert.equal(calls,2);assert.equal(f.store.evidence([record.id])[0].indexingStatus,'indexed');
 });
 
 test('embedding Retry-After persists while authentication waits for explicit retry',async t=>{
@@ -65,7 +65,7 @@ test('a module-only Indexer close drains real HTTP requests and leaves sibling e
  sources.register({id:'fixture-http',name:'Generated HTTP',kind:'custom',deviceId:'fixture',platform:'import'});
  const record=await sources.upsert('fixture-http',{externalId:'one',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'message',layer:'original',text:'Generated real HTTP embedding fixture'});
  const running=indexer.tick(),query=assert.rejects(indexer.embed('Generated active query cancellation'));await entered.promise;const closing=indexer.close();assert.equal(indexer.close(),closing);await closing;await Promise.all([running,query]);await disconnected.promise;
- respond();assert.equal(store.db.prepare('SELECT embedding FROM captures WHERE id=?').get(record.id)!.embedding,null);
+ respond();assert.equal(store.db.prepare('SELECT embedding FROM items WHERE id=?').get(record.id)!.embedding,null);
  let result=0;engine.register({kind:'fixture.indexer-sibling',pool:'fixture.indexer-sibling',concurrency:()=>1,validate:()=>true,execute:async()=>7,commit:(_step,value)=>{result=Number(value);}});
  const id=engine.enqueue('fixture:indexer-sibling','fixture.indexer-sibling',{});await engine.drain([id]);assert.equal(result,7);
  await assert.rejects(indexer.embed('Generated closed request'),/Indexer is closed/);

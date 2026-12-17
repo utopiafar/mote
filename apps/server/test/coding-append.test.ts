@@ -183,7 +183,7 @@ test('one thousand generated Coding events form one complete searchable Material
   const initial=reader.materialCatalog({query:'Generated Coding event 999'}).items;
   assert.equal(initial.length,1);
   assert.equal(materials.list({sourceId:'coding'}).items.length,1);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n,0);
   const readAll=(ref:string)=>{let text='',offset=0;
     for(;;){const page=reader.materialRead({ref,offset,length:12000});text+=page.text;
       if(page.textRange.nextOffset===null)return text;offset=page.textRange.nextOffset;}
@@ -202,7 +202,7 @@ test('one thousand generated Coding events form one complete searchable Material
   assert.ok(currentText.startsWith(initialText));
   for(let i=0;i<50;i++)assert.ok(currentText.includes(`Added final marker ${i}`));
   assert.equal(materials.list({sourceId:'coding'}).items.length,1);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n,0);
   const prefix=reader.materialRead({ref:current[0]!.ref,offset:0,length:4000});
   assert.ok(prefix.originalRefs.length>0);
   const originalId=evidenceRefId(prefix.originalRefs[0]!,'capture');assert.ok(originalId,'material originals carry an explicit capture namespace');

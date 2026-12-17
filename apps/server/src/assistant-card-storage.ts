@@ -43,14 +43,14 @@ export function isSourceAccessRevoked(previous:Record<string,unknown>|undefined,
  * item_chunks, and optional material evidence anchors). */
 function sourceEvidenceIds(db:DatabaseSync,sourceId:string):string[]{
  const ids=new Set<string>();
- if(hasTable(db,'captures')&&hasEvidenceLinksTable(db)){
+ if(hasTable(db,'items')&&hasEvidenceLinksTable(db)){
   const hasFb=hasTable(db,'assistant_card_feedback_evidence');
   const rows=db.prepare(
-   `SELECT c.id FROM captures c JOIN (
+   `SELECT c.id FROM items c JOIN (
       SELECT target_id AS evidence_id FROM evidence_links
         WHERE owner_type='assistant_card' AND target_type='item' AND role GLOB 'evidence:*'
       ${hasFb?'UNION SELECT evidence_id FROM assistant_card_feedback_evidence':''}
-    ) d ON d.evidence_id=c.id WHERE json_extract(c.json,'$.provenance.sourceId')=?`,
+    ) d ON d.evidence_id=c.id WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND json_extract(c.payload_json,'$.provenance.sourceId')=?`,
   ).all(sourceId) as Array<{id:string}>;
   for(const row of rows)ids.add(row.id);
  }

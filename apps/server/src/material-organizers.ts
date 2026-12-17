@@ -154,31 +154,31 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   };
   const codingSession=()=>{
     if(!group.sourceId||!group.provider||!group.projectKey||!group.sessionId)return {records:[]};
-    const rows=store.db.prepare(`SELECT c.id FROM captures c JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=c.id
-      WHERE h.item_id=? AND h.current=1 AND json_extract(c.json,'$.provenance.document.coding.provider')=?
-      AND json_extract(c.json,'$.provenance.document.coding.projectKey')=?
-      AND json_extract(c.json,'$.provenance.document.coding.sessionId')=?
-      ORDER BY c.captured_at DESC,c.id DESC`).all(group.sourceId,group.provider,group.projectKey,group.sessionId) as {id:string}[];
+    const rows=store.db.prepare(`SELECT c.id FROM items c JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=c.id
+      WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND h.item_id=? AND h.current=1 AND json_extract(c.payload_json,'$.provenance.document.coding.provider')=?
+      AND json_extract(c.payload_json,'$.provenance.document.coding.projectKey')=?
+      AND json_extract(c.payload_json,'$.provenance.document.coding.sessionId')=?
+      ORDER BY c.occurred_at DESC,c.id DESC`).all(group.sourceId,group.provider,group.projectKey,group.sessionId) as {id:string}[];
     return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};
   };
   const screenGroup=()=>{
     if(!group.groupKey||!group.deviceId)return {records:[]};
-    const rows=store.db.prepare(`SELECT c.id FROM captures c
-      WHERE c.observation_key=? AND c.device_id=?
-      AND (json_extract(c.json,'$.source')='screen' OR (json_extract(c.json,'$.source')='ui_page' AND json_extract(c.json,'$.metadata.uiPage.version')=1))
-      ORDER BY c.captured_at,c.id`).all(group.groupKey,group.deviceId) as {id:string}[];
+    const rows=store.db.prepare(`SELECT c.id FROM items c
+      WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND c.observation_key=? AND c.device_id=?
+      AND (json_extract(c.payload_json,'$.source')='screen' OR (json_extract(c.payload_json,'$.source')='ui_page' AND json_extract(c.payload_json,'$.metadata.uiPage.version')=1))
+      ORDER BY c.occurred_at,c.id`).all(group.groupKey,group.deviceId) as {id:string}[];
     return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};
   };
   const uiPageGroup=()=>{
     if(group.captureId)return {records:[permit(capture(store,group.captureId))].filter((r):r is CaptureRecord=>Boolean(r))};
     if(!group.deviceId||!group.appId||!group.kind||!group.identityType||!group.identityValue)return {records:[]};
-    const rows=store.db.prepare(`SELECT id FROM captures WHERE device_id=?
-      AND json_extract(json,'$.source')='ui_page' AND json_extract(json,'$.metadata.uiPage.version')=3
-      AND json_extract(json,'$.appId')=? AND json_extract(json,'$.metadata.uiPage.objects[0].kind')=?
-      AND EXISTS(SELECT 1 FROM json_each(captures.json,'$.metadata.uiPage.objects[0].fields') field
+    const rows=store.db.prepare(`SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=?
+      AND json_extract(payload_json,'$.source')='ui_page' AND json_extract(payload_json,'$.metadata.uiPage.version')=3
+      AND json_extract(payload_json,'$.appId')=? AND json_extract(payload_json,'$.metadata.uiPage.objects[0].kind')=?
+      AND EXISTS(SELECT 1 FROM json_each(items.payload_json,'$.metadata.uiPage.objects[0].fields') field
         WHERE json_extract(field.value,'$.name')=? AND json_array_length(field.value,'$.values')=1
           AND json_extract(field.value,'$.values[0].text')=?)
-      ORDER BY captured_at DESC,id DESC`).iterate(group.deviceId,group.appId,group.kind,group.identityType,group.identityValue);
+      ORDER BY occurred_at DESC,id DESC`).iterate(group.deviceId,group.appId,group.kind,group.identityType,group.identityValue);
     const records:CaptureRecord[]=[];
     // Parse newest originals one at a time; the complete group remains available.
     for(const row of rows){
@@ -247,7 +247,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   };
   const mediaIntervals=()=>{
     if(!group.deviceId||group.appId===undefined||!group.mediaKey)return {records:[]};
-    const rows=store.db.prepare("SELECT id,json FROM captures WHERE device_id=? AND json_extract(json,'$.source')='media' AND json_extract(json,'$.appId')=? ORDER BY captured_at DESC,id DESC").iterate(group.deviceId,group.appId);
+    const rows=store.db.prepare("SELECT id,payload_json AS json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND json_extract(payload_json,'$.source')='media' AND json_extract(payload_json,'$.appId')=? ORDER BY occurred_at DESC,id DESC").iterate(group.deviceId,group.appId);
     const records:CaptureRecord[]=[];
     for(const row of rows){if(mediaIntervalIdentity(JSON.parse(String(row.json)) as CaptureRecord)!==group.mediaKey)continue;
       const record=permit(capture(store,String(row.id)));if(record)records.push(record);
@@ -256,10 +256,10 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   };
   const activityWindow=()=>{
     if(!group.deviceId||!group.windowStart||!group.windowEnd)return {records:[]};
-    const rows=store.db.prepare(`SELECT id FROM captures
-      WHERE device_id=? AND captured_at>=? AND captured_at<?
-      AND json_extract(json,'$.source') IN ('notification','activity','media','device_event','ui_page','screen')
-      ORDER BY captured_at ASC,id ASC LIMIT 256`).all(group.deviceId,group.windowStart,group.windowEnd) as {id:string}[];
+    const rows=store.db.prepare(`SELECT id FROM items
+      WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND occurred_at>=? AND occurred_at<?
+      AND json_extract(payload_json,'$.source') IN ('notification','activity','media','device_event','ui_page','screen')
+      ORDER BY occurred_at ASC,id ASC LIMIT 256`).all(group.deviceId,group.windowStart,group.windowEnd) as {id:string}[];
     return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};
   };
   return Object.freeze({capture:()=>group.captureId?permit(capture(store,group.captureId)):undefined,sourceHead,codingSession,screenGroup,uiPageGroup,mediaIntervals,activityWindow,file});
@@ -1058,8 +1058,8 @@ export class MaterialOrganizerRuntime {
     // Reject only changes that could alter this group; unrelated writes proceed.
     if(db.prepare(`SELECT 1 FROM changes c JOIN pipeline_work_queue m ON m.item_id=c.id AND m.kind='mo_input'
       WHERE c.seq>? AND m.revision=? AND m.content_text=? LIMIT 1`).get(input.checkpoint,input.organizerId,row.group_json))return false;
-    if(input.organizerId===authored.id&&db.prepare(`SELECT 1 FROM changes c JOIN captures parent ON parent.id=?
-      WHERE c.seq>? AND EXISTS(SELECT 1 FROM json_each(parent.json,'$.metadata.attachments') a WHERE a.value=c.id) LIMIT 1`)
+    if(input.organizerId===authored.id&&db.prepare(`SELECT 1 FROM changes c JOIN items parent ON parent.id=? AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL
+      WHERE c.seq>? AND EXISTS(SELECT 1 FROM json_each(parent.payload_json,'$.metadata.attachments') a WHERE a.value=c.id) LIMIT 1`)
       .get(input.group.captureId,input.checkpoint))return false;
     // The built-in source item has an exact declared identity. Unrelated source
     // backlog cannot join that group; do not run every organizer selector for
@@ -1067,11 +1067,11 @@ export class MaterialOrganizerRuntime {
     // parent's group, so retain their host lineage as a conservative candidate.
     // Plugins retain the general selector path rather than inheriting this rule.
     const pendingIds=organizer===sourceItem
-      ?(db.prepare(`SELECT c.id FROM captures original JOIN changes c ON c.id=original.id
-          WHERE c.seq>? AND json_extract(original.json,'$.provenance.sourceId')=? AND json_extract(original.json,'$.provenance.externalId')=?
+      ?(db.prepare(`SELECT c.id FROM items original JOIN changes c ON c.id=original.id
+          WHERE original.fingerprint IS NOT NULL AND original.deleted_at IS NULL AND c.seq>? AND json_extract(original.payload_json,'$.provenance.sourceId')=? AND json_extract(original.payload_json,'$.provenance.externalId')=?
         UNION
-        SELECT c.id FROM captures parent JOIN evidence_links l ON l.owner_type='file' AND l.owner_id=parent.id AND l.target_type='item' AND l.role='file_evidence' JOIN changes c ON c.id=l.target_id
-          WHERE c.seq>? AND json_extract(parent.json,'$.provenance.sourceId')=? AND json_extract(parent.json,'$.provenance.externalId')=?`)
+        SELECT c.id FROM items parent JOIN evidence_links l ON l.owner_type='file' AND l.owner_id=parent.id AND l.target_type='item' AND l.role='file_evidence' JOIN changes c ON c.id=l.target_id
+          WHERE parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL AND c.seq>? AND json_extract(parent.payload_json,'$.provenance.sourceId')=? AND json_extract(parent.payload_json,'$.provenance.externalId')=?`)
         .all(input.checkpoint,input.group.sourceId,input.group.externalId,input.checkpoint,input.group.sourceId,input.group.externalId) as {id:string}[]).map(row=>row.id)
       :[...new Set((db.prepare('SELECT id FROM changes WHERE seq>?').all(input.checkpoint) as {id:string}[]).map(row=>row.id))];
     for(const id of pendingIds){
@@ -1101,15 +1101,15 @@ export class MaterialOrganizerRuntime {
     try{
       const rows=changes.all(this.cursor(),batchSize) as {seq:number;id:string}[];
       const backfill=nextBackfill();
-      const backfillRows=backfill?db.prepare('SELECT rowid,id FROM captures WHERE rowid>? ORDER BY rowid LIMIT ?').all(backfill.cursorRowid,batchSize) as {rowid:number;id:string}[]:[];
+      const backfillRows=backfill?db.prepare('SELECT rowid,id FROM items WHERE rowid>? AND fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY rowid LIMIT ?').all(backfill.cursorRowid,batchSize) as {rowid:number;id:string}[]:[];
       let changedIds=[...new Set([...rows.map(row=>row.id),...backfillRows.map(row=>row.id)])];
       // Note attachments keep their own file processing identity. Rebuild each
       // exact referring note on completion, failure or withdrawal of that file.
       if(changedIds.length){
-        const noteParents=db.prepare(`SELECT note.id FROM captures note
-          JOIN json_each(note.json,'$.metadata.attachments') attached
+        const noteParents=db.prepare(`SELECT note.id FROM items note
+          JOIN json_each(note.payload_json,'$.metadata.attachments') attached
           JOIN json_each(?) changed ON attached.value=changed.value
-          WHERE json_extract(note.json,'$.source')='note' ORDER BY changed.key,note.rowid`).all(JSON.stringify(changedIds));
+          WHERE note.fingerprint IS NOT NULL AND note.deleted_at IS NULL AND json_extract(note.payload_json,'$.source')='note' ORDER BY changed.key,note.rowid`).all(JSON.stringify(changedIds));
         changedIds=[...new Set([...changedIds,...noteParents.map(row=>String(row.id))])];
       }
       const changedSourceIds=new Set(rows.map(row=>row.id));

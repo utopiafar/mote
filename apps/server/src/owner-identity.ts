@@ -236,8 +236,8 @@ export class OwnerIdentityService {
 
     // Collect top recurring named contacts from call-recording filenames
     const contactCounts=new Map<string,{name:string;phones:Set<string>;count:number}>();
-    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'").get()){
-      const rows=db.prepare("SELECT json_extract(json,'$.windowTitle') AS title FROM captures WHERE json_extract(json,'$.windowTitle') IS NOT NULL ORDER BY captured_at DESC LIMIT 1200").all() as {title:string|null}[];
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").get()){
+      const rows=db.prepare("SELECT json_extract(payload_json,'$.windowTitle') AS title FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.windowTitle') IS NOT NULL ORDER BY occurred_at DESC LIMIT 1200").all() as {title:string|null}[];
       for(const row of rows){
         if(!row.title)continue;
         const meta=parseCallRecordingFilename(row.title);

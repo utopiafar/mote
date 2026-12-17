@@ -51,11 +51,11 @@ async function fixture(t:TestContext){
 test('real gzip bundle keeps per-item receipts, rejects duplicate ids and never re-archives',async t=>{
   const f=await fixture(t);
   const fileId=await f.upload('generated-source','generated-attachment.txt',Buffer.from('Generated attachment bytes'));
-  const before=f.store.db.prepare('SELECT count(*) n FROM captures').get() as {n:number};
+  const before=f.store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get() as {n:number};
   const duplicated=capture();
   const rejected=await f.post('/api/captures/bundle',ownerToken,f.bundleBody([duplicated,duplicated]),'application/gzip');
   assert.equal(rejected.statusCode,400,rejected.body);
-  assert.equal((f.store.db.prepare('SELECT count(*) n FROM captures').get() as {n:number}).n,before.n);
+  assert.equal((f.store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get() as {n:number}).n,before.n);
 
   const attached=inputsAttachment(capture(),fileId);
   const inputs=[capture(),attached];

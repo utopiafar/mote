@@ -59,7 +59,7 @@ export class FileStore {
   /** A removed capture still has an immutable synchronization predecessor.
    * This pointer grants no read access to the deleted evidence. */
   private syncPointer(sourceId:string,externalId:string){
-    return this.store.db.prepare("SELECT json_extract(v.metadata_json,'$.revision') AS revision,v.content_text AS capture_id,c.id AS archived_id FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text LEFT JOIN captures c ON c.id=v.content_text WHERE h.kind='source_head' AND h.item_id=? AND h.revision=?").get(sourceId,externalId) as {revision:string;capture_id:string;archived_id:string|null}|undefined;
+    return this.store.db.prepare("SELECT json_extract(v.metadata_json,'$.revision') AS revision,v.content_text AS capture_id,c.id AS archived_id FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text LEFT JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE h.kind='source_head' AND h.item_id=? AND h.revision=?").get(sourceId,externalId) as {revision:string;capture_id:string;archived_id:string|null}|undefined;
   }
   private syncRevision(sourceId:string,externalId:string):string|null {return this.syncPointer(sourceId,externalId)?.revision??null;}
   /** A producer with no readable prior file may start after deleted history.
@@ -192,8 +192,8 @@ export class FileStore {
       JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND ${sourceRegisteredSql('s')}
       JOIN file_control_state f ON f.item_id=v.item_id AND f.kind='file_head' AND f.current=1
       JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=v.item_id AND h.current=1
-      JOIN captures c ON c.id=v.item_id
-      WHERE (? IS NULL OR v.item_id=?) AND json_extract(c.json,'$.privacy.excluded')=0
+      JOIN items c ON c.id=v.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+      WHERE (? IS NULL OR v.item_id=?) AND json_extract(c.payload_json,'$.privacy.excluded')=0
         AND json_extract(v.metadata_json,'$.manifest.sha256')=? AND json_extract(v.metadata_json,'$.manifest.sizeBytes')=?
         AND json_extract(v.metadata_json,'$.manifest.item.layer')=?
         AND (v.content_text=? OR EXISTS(SELECT 1 FROM file_control_state s WHERE s.id='fsi:'||v.item_id AND s.kind='file_snapshot_input' AND s.content_text=?))`)
@@ -490,19 +490,19 @@ export class FileStore {
   }
 
   list(args:Range&{query?:string;mimePrefix?:string}={}){
-    const clauses=["v.kind='file_version'","h.kind='file_head'",'h.item_id=v.item_id','c.id=v.item_id',readableFileSql('v.item_id'),availableFileAttachmentSql(this.store.db,'v.item_id')],values:(string|number)[]=[];
+    const clauses=["v.kind='file_version'","h.kind='file_head'",'h.item_id=v.item_id','c.id=v.item_id','c.fingerprint IS NOT NULL','c.deleted_at IS NULL',readableFileSql('v.item_id'),availableFileAttachmentSql(this.store.db,'v.item_id')],values:(string|number)[]=[];
     if(args.sourceIds!==undefined){clauses.push("json_extract(v.metadata_json,'$.source_id') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
-    for(const [key,column] of [['sourceId',"json_extract(v.metadata_json,'$.source_id')"],['deviceId','c.device_id'],['after','c.context_at'],['before','c.context_at'],['appId',"json_extract(c.json,'$.appId')"],['source',"json_extract(c.json,'$.source')"],['projectKey',"json_extract(c.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(c.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(c.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(c.json,'$.provenance.document.coding.sessionId')"]] as const){if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}}
-    if(args.collection==='activity')clauses.push("json_extract(c.json,'$.privacy.collection')='activity'");
-    if(args.collection==='content')clauses.push("COALESCE(json_extract(c.json,'$.privacy.collection'),'content')='content'");
+    for(const [key,column] of [['sourceId',"json_extract(v.metadata_json,'$.source_id')"],['deviceId','c.device_id'],['after','c.context_at'],['before','c.context_at'],['appId',"json_extract(c.payload_json,'$.appId')"],['source',"json_extract(c.payload_json,'$.source')"],['projectKey',"json_extract(c.payload_json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(c.payload_json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(c.payload_json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(c.payload_json,'$.provenance.document.coding.sessionId')"]] as const){if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}}
+    if(args.collection==='activity')clauses.push("json_extract(c.payload_json,'$.privacy.collection')='activity'");
+    if(args.collection==='content')clauses.push("COALESCE(json_extract(c.payload_json,'$.privacy.collection'),'content')='content'");
     for(const term of (args.query?.trim().slice(0,1000).split(/\s+/u).filter(Boolean)??[]).slice(0,12)){
-      clauses.push("(instr(lower(json_extract(c.json,'$.windowTitle')),lower(?))>0 OR instr(lower(COALESCE(json_extract(v.metadata_json,'$.manifest.relativePath'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.json,'$.provenance.uri'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.json,'$.provenance.document.path'),'')),lower(?))>0)");values.push(term,term,term,term);
+      clauses.push("(instr(lower(json_extract(c.payload_json,'$.windowTitle')),lower(?))>0 OR instr(lower(COALESCE(json_extract(v.metadata_json,'$.manifest.relativePath'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.payload_json,'$.provenance.uri'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.payload_json,'$.provenance.document.path'),'')),lower(?))>0)");values.push(term,term,term,term);
     }
     if(args.mimePrefix){clauses.push("instr(json_extract(v.metadata_json,'$.manifest.item.mimeType'),?)=1");values.push(args.mimePrefix);}
     const signature=fileListSignature(args);
     if(args.cursor){let cursor:{signature:string;at:string;id:string};try{cursor=z.object({signature:z.literal(signature),at:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid file cursor');}clauses.push('(c.context_at<? OR (c.context_at=? AND c.id<?))');values.push(cursor.at,cursor.at,cursor.id);}
     const limit=Math.min(200,Math.max(1,args.limit??50)),selected:{id:string;at:string}[]=[];
-    for(const row of this.store.db.prepare(`SELECT v.item_id AS capture_id,c.context_at FROM file_control_state v,file_control_state h,captures c WHERE ${clauses.join(' AND ')} ORDER BY c.context_at DESC,c.id DESC`).iterate(...values)){
+    for(const row of this.store.db.prepare(`SELECT v.item_id AS capture_id,c.context_at FROM file_control_state v,file_control_state h,items c WHERE ${clauses.join(' AND ')} ORDER BY c.context_at DESC,c.id DESC`).iterate(...values)){
       const id=String(row.capture_id);if(!fileAttachmentAvailable(this.store,id))continue;
       selected.push({id,at:String(row.context_at)});if(selected.length>limit)break;
     }
@@ -640,13 +640,13 @@ export class FileStore {
   searchPage(args:Range&{query?:string}){
     const empty={items:[] as (CaptureRecord & ContextRecord)[],nextCursor:null as string|null};
     if(args.source&&args.source!=='file'||args.collection==='activity'||!args.query?.trim())return empty;
-    const clauses=["h.kind='file_head'",'h.item_id=c.item_id',"a.kind='file_artifact'","a.id=json_extract(c.metadata_json,'$.artifact_id')",activeChunks,'r.id=c.item_id',readableFileSql('c.item_id'),availableFileAttachmentSql(this.store.db,'c.item_id')],values:(string|number)[]=[];
-    if(args.sourceIds!==undefined){clauses.push("json_extract(r.json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
-    for(const [key,column] of [['appId',"json_extract(r.json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_at'],['before','r.context_at'],['sourceId',"json_extract(r.json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
+    const clauses=["h.kind='file_head'",'h.item_id=c.item_id',"a.kind='file_artifact'","a.id=json_extract(c.metadata_json,'$.artifact_id')",activeChunks,'r.id=c.item_id','r.fingerprint IS NOT NULL','r.deleted_at IS NULL',readableFileSql('c.item_id'),availableFileAttachmentSql(this.store.db,'c.item_id')],values:(string|number)[]=[];
+    if(args.sourceIds!==undefined){clauses.push("json_extract(r.payload_json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
+    for(const [key,column] of [['appId',"json_extract(r.payload_json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_at'],['before','r.context_at'],['sourceId',"json_extract(r.payload_json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.payload_json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.payload_json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.payload_json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.payload_json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
     if(args.cursor){let p:{t:string;id:string};try{p=z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid file search cursor');}clauses.push('(r.context_at<? OR (r.context_at=? AND c.id<?))');values.push(p.t,p.t,p.id);}
     const lexical=textSearch(args.query!,{id:'c.id',text:'c.text',trigrams:'items_fts',kind:'file_chunk'}),limit=Math.max(1,Math.min(args.limit??30,200));
     const rows:(Chunk & {context_at:string})[]=[];
-    for(const value of this.store.db.prepare(`SELECT ${FC_COLS},r.context_at AS context_at FROM item_chunks c,item_outputs a,file_control_state h,captures r WHERE ${clauses.join(' AND ')} AND ${lexical.sql} ORDER BY r.context_at DESC,c.id DESC`).iterate(...values,...lexical.values)){
+    for(const value of this.store.db.prepare(`SELECT ${FC_COLS},r.context_at AS context_at FROM item_chunks c,item_outputs a,file_control_state h,items r WHERE ${clauses.join(' AND ')} AND ${lexical.sql} ORDER BY r.context_at DESC,c.id DESC`).iterate(...values,...lexical.values)){
       const row=value as unknown as Chunk & {context_at:string};if(!fileAttachmentAvailable(this.store,row.capture_id))continue;rows.push(row);if(rows.length>limit)break;
     }
     const selected=rows.slice(0,limit),last=selected.at(-1);
@@ -661,10 +661,10 @@ export class FileStore {
   indexFailed(id:string){this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error','provider_failed') WHERE id=?").run(id);}
   vectorQuery(model:string,args:Range){
     if(args.source&&args.source!=='file'||args.collection==='activity')return;
-    const clauses=["h.kind='file_head'",'h.item_id=c.item_id',"a.kind='file_artifact'","a.id=json_extract(c.metadata_json,'$.artifact_id')",activeChunks,'r.id=c.item_id',readableFileSql('c.item_id'),availableFileAttachmentSql(this.store.db,'c.item_id'),"json_extract(c.metadata_json,'$.embedding_model')=?",'c.embedding IS NOT NULL'],values:(string|number)[]=[model];
-    if(args.sourceIds!==undefined){clauses.push("json_extract(r.json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
-    for(const [key,column] of [['appId',"json_extract(r.json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_end'],['before','r.context_at'],['sourceId',"json_extract(r.json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
-    return {sql:`SELECT c.id,c.embedding FROM item_chunks c,item_outputs a,file_control_state h,captures r WHERE ${clauses.join(' AND ')}`,values};
+    const clauses=["h.kind='file_head'",'h.item_id=c.item_id',"a.kind='file_artifact'","a.id=json_extract(c.metadata_json,'$.artifact_id')",activeChunks,'r.id=c.item_id','r.fingerprint IS NOT NULL','r.deleted_at IS NULL',readableFileSql('c.item_id'),availableFileAttachmentSql(this.store.db,'c.item_id'),"json_extract(c.metadata_json,'$.embedding_model')=?",'c.embedding IS NOT NULL'],values:(string|number)[]=[model];
+    if(args.sourceIds!==undefined){clauses.push("json_extract(r.payload_json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
+    for(const [key,column] of [['appId',"json_extract(r.payload_json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_end'],['before','r.context_at'],['sourceId',"json_extract(r.payload_json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.payload_json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.payload_json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.payload_json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.payload_json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
+    return {sql:`SELECT c.id,c.embedding FROM item_chunks c,item_outputs a,file_control_state h,items r WHERE ${clauses.join(' AND ')}`,values};
   }
 
   /** Resolve only file-owned evidence identities; ordinary capture IDs stay with their owner. */

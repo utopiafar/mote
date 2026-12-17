@@ -189,7 +189,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
     durationMs: 0,
     ocrText: 'Generated tier 2 original note',
   });
-  db.prepare("INSERT INTO items(id,kind,source_id,title,body_text,occurred_at,metadata_json,created_at,updated_at) VALUES(?,'note','s2','Note 2','Generated tier 2 original note',?,'{}',?,?)").run(cap2, at, at, at);
+  db.prepare("UPDATE items SET source_id='s2' WHERE id=?").run(cap2);
   const memories = node.featureServices.evidenceReader.memories;
   const mem2 = memories.publish(
     memories.extract(
@@ -276,7 +276,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
     durationMs: 0,
     ocrText: 'PRIVATE_FORGET_SECRET',
   });
-  db.prepare("INSERT INTO items(id,kind,source_id,title,body_text,asset_hash,occurred_at,metadata_json,created_at,updated_at) VALUES(?,'note','s3','Secret','PRIVATE_FORGET_SECRET',?,?,'{}',?,?)").run(cap3, assetHash3, at, at, at);
+  db.prepare("UPDATE items SET source_id='s3',asset_hash=? WHERE id=?").run(assetHash3, cap3);
   const mem3 = memories.publish(
     memories.extract(
       fixtureMemoryResult(memories, {
@@ -316,7 +316,6 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   assert.equal(forgottenEvents.length, 0);
   assert.ok(db.prepare('SELECT 1 FROM memories WHERE id=?').get(mem3.id), 'rollback preserves memory');
   assert.ok(db.prepare('SELECT 1 FROM items WHERE id=?').get(cap3), 'rollback preserves item');
-  assert.ok(db.prepare('SELECT 1 FROM captures WHERE id=?').get(cap3), 'rollback preserves capture');
   assert.ok(db.prepare("SELECT 1 FROM outbound_exports WHERE id=?").get('exp:' + cap3), 'rollback preserves export');
   db.exec('DROP TRIGGER temp.u3_1_fail_forget');
 
@@ -328,7 +327,6 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   assert.ok(forgetRes.freedAssetHashes.includes(assetHash3));
   assert.ok(forgetRes.removedExports >= 1);
   assert.equal(db.prepare('SELECT 1 FROM items WHERE id=?').get(cap3), undefined);
-  assert.equal(db.prepare('SELECT 1 FROM captures WHERE id=?').get(cap3), undefined);
   assert.equal(db.prepare('SELECT 1 FROM memories WHERE id=?').get(mem3.id), undefined);
   assert.equal(db.prepare('SELECT 1 FROM assets WHERE hash=?').get(assetHash3), undefined);
   assert.equal(db.prepare('SELECT private_json FROM assistant_card_versions WHERE card_id=?').get(card3)!.private_json, null);

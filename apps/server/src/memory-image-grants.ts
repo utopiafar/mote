@@ -51,7 +51,7 @@ export function memoryImageOriginal(store:Store,grant:MemoryImageGrant):string|u
   JOIN material_state b ON b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision AND json_extract(b.metadata_json,'$.anchor_id')=+e.content_text WHERE b.item_id=? AND e.id='me:'||? AND e.kind='material_evidence' AND e.current=1 AND h.current=1`).get(grant.materialId,grant.id);
  const locator=row&&memoryImageLocator(store,grant.id);
  if(!locator||locator.sha256!==grant.originalSha256||typeof locator.captureId!=='string'||!store.isCurrentEvidence(locator.captureId)||!fileAttachmentAvailable(store,locator.captureId))return;
- const capture=store.db.prepare('SELECT blob_hash FROM captures WHERE id=?').get(locator.captureId),file=store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash,json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(locator.captureId);
+ const capture=store.db.prepare('SELECT asset_hash AS blob_hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(locator.captureId),file=store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash,json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(locator.captureId);
  const identity=file?.object_hash??(file?JSON.parse(String(file.manifest)).sha256:undefined)??capture?.blob_hash;
  if(identity!==grant.originalSha256)return;
  return locator.captureId;

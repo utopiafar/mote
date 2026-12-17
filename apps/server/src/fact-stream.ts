@@ -346,7 +346,8 @@ export class FactStreamReader {
   }
 
   private hasLegacyCaptures(): boolean {
-    return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'").get());
+    if (!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").get()) return false;
+    return (this.store.db.prepare('PRAGMA table_info(items)').all() as Array<{ name: string }>).some(c => c.name === 'fingerprint');
   }
 
   private excludedSourceIds(): string[] {
@@ -359,21 +360,21 @@ export class FactStreamReader {
 
   private buildWhere(args: FactStreamQuery): { where: string; params: (string | number)[]; orderBy: string } {
     const mode: FactTimeMode = args.timeMode ?? 'event_or_added';
-    const clauses: string[] = ["COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0"];
+    const clauses: string[] = ['c.fingerprint IS NOT NULL', 'c.deleted_at IS NULL', "COALESCE(json_extract(c.payload_json, '$.privacy.excluded'), 0) = 0"];
     const params: (string | number)[] = [];
     const excluded = this.excludedSourceIds();
     if (excluded.length) {
       const placeholders = excluded.map(() => '?').join(',');
-      clauses.push(`COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${placeholders})`);
+      clauses.push(`COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${placeholders})`);
       params.push(...excluded);
     }
     if (mode === 'added') {
       if (args.after) {
-        clauses.push('c.captured_at >= ?');
+        clauses.push('c.occurred_at >= ?');
         params.push(args.after);
       }
       if (args.before) {
-        clauses.push('c.captured_at < ?');
+        clauses.push('c.occurred_at < ?');
         params.push(args.before);
       }
     } else {
@@ -381,11 +382,11 @@ export class FactStreamReader {
         clauses.push("COALESCE(c.event_time_basis, 'observed') != 'unknown'");
       }
       if (args.after) {
-        clauses.push('COALESCE(c.context_end, c.context_at, c.captured_at) >= ?');
+        clauses.push('COALESCE(c.context_end, c.context_at, c.occurred_at) >= ?');
         params.push(args.after);
       }
       if (args.before) {
-        clauses.push('COALESCE(c.context_at, c.captured_at) < ?');
+        clauses.push('COALESCE(c.context_at, c.occurred_at) < ?');
         params.push(args.before);
       }
     }
@@ -394,23 +395,23 @@ export class FactStreamReader {
       params.push(args.deviceId);
     }
     if (args.platform) {
-      clauses.push("json_extract(c.json, '$.platform') = ?");
+      clauses.push("json_extract(c.payload_json, '$.platform') = ?");
       params.push(args.platform);
     }
     if (args.sources?.length) {
       const placeholders = args.sources.map(() => '?').join(',');
-      clauses.push(`json_extract(c.json, '$.source') IN (${placeholders})`);
+      clauses.push(`json_extract(c.payload_json, '$.source') IN (${placeholders})`);
       params.push(...args.sources);
     }
     if (args.appIds?.length) {
       const placeholders = args.appIds.map(() => '?').join(',');
-      clauses.push(`json_extract(c.json, '$.appId') IN (${placeholders})`);
+      clauses.push(`json_extract(c.payload_json, '$.appId') IN (${placeholders})`);
       params.push(...args.appIds);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const orderBy = mode === 'added'
-      ? 'c.captured_at ASC, c.id ASC'
-      : 'COALESCE(c.context_at, c.captured_at) ASC, c.id ASC';
+      ? 'c.occurred_at ASC, c.id ASC'
+      : 'COALESCE(c.context_at, c.occurred_at) ASC, c.id ASC';
     return { where, params, orderBy };
   }
 
@@ -438,7 +439,7 @@ export class FactStreamReader {
     const { where, params, orderBy } = this.buildWhere(args);
     const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
     const rows = this.store.db
-      .prepare(`SELECT c.id FROM captures c ${where} ORDER BY ${orderBy} LIMIT ?`)
+      .prepare(`SELECT c.id FROM items c ${where} ORDER BY ${orderBy} LIMIT ?`)
       .all(...params, limit) as { id: string }[];
     if (!rows.length) return [];
     const current = this.store.currentEvidenceIds(rows.map(row => row.id));
@@ -483,7 +484,7 @@ export class FactStreamReader {
       timeMode: args.timeMode ?? 'event_or_added',
     });
     const dedupeWindowMs = args.dedupeWindowMs ?? 5 * 60_000;
-    const stmt = this.store.db.prepare(`SELECT c.id FROM captures c ${where} ORDER BY ${orderBy}`);
+    const stmt = this.store.db.prepare(`SELECT c.id FROM items c ${where} ORDER BY ${orderBy}`);
     const datedAll: NormalizedFact[] = [];
     const undatedAll: NormalizedFact[] = [];
     const lastSeenKey = new Map<string, number>();
@@ -566,25 +567,26 @@ export class FactStreamReader {
     const scanBefore = new Date(beforeMs + 300_000).toISOString();
     const excluded = this.excludedSourceIds();
     const excludeClause = excluded.length
-      ? ` AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
+      ? ` AND COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
       : '';
     const stmt = this.store.db.prepare(`
       SELECT
-        c.captured_at,
+        c.occurred_at AS captured_at,
         c.device_id,
-        json_extract(c.json, '$.source') AS source,
-        json_extract(c.json, '$.platform') AS platform,
-        json_extract(c.json, '$.appId') AS app_id,
-        json_extract(c.json, '$.appName') AS app_name,
-        json_extract(c.json, '$.durationMs') AS duration_ms,
-        json_extract(c.json, '$.stateSeries.samples') AS samples_json
-      FROM captures c
-      WHERE c.captured_at >= ? AND c.captured_at < ?
-        AND COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0
-        AND json_extract(c.json, '$.source') IN ('activity', 'media')${excludeClause}
+        json_extract(c.payload_json, '$.source') AS source,
+        json_extract(c.payload_json, '$.platform') AS platform,
+        json_extract(c.payload_json, '$.appId') AS app_id,
+        json_extract(c.payload_json, '$.appName') AS app_name,
+        json_extract(c.payload_json, '$.durationMs') AS duration_ms,
+        json_extract(c.payload_json, '$.stateSeries.samples') AS samples_json
+      FROM items c
+      WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+        AND c.occurred_at >= ? AND c.occurred_at < ?
+        AND COALESCE(json_extract(c.payload_json, '$.privacy.excluded'), 0) = 0
+        AND json_extract(c.payload_json, '$.source') IN ('activity', 'media')${excludeClause}
         AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = c.id)
           OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = c.id AND h.current = 1))
-      ORDER BY c.captured_at ASC, c.id ASC
+      ORDER BY c.occurred_at ASC, c.id ASC
     `);
     for (const raw of stmt.iterate(scanAfter, scanBefore, ...excluded)) {
       const row = raw as {

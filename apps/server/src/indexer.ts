@@ -43,8 +43,8 @@ export class Indexer {
     if(!this.valid(step))return;
     const id=String(step.input.evidenceId),retry=step.state==='waiting',failed=['failed','blocked','cancelled'].includes(step.state)||retry&&!!step.error&&step.error!=='interrupted';
     if(step.kind==='embedding.capture'){
-      if(failed)this.store.db.prepare("UPDATE captures SET index_status='failed',index_error=?,attempts=? WHERE id=?").run(step.error??'embedding_failed',step.attempts,id);
-      else if(retry)this.store.db.prepare("UPDATE captures SET index_status='pending',index_error=NULL WHERE id=?").run(id);
+      if(failed)this.store.db.prepare("UPDATE items SET index_status='failed',index_error=?,attempts=? WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(step.error??'embedding_failed',step.attempts,id);
+      else if(retry)this.store.db.prepare("UPDATE items SET index_status='pending',index_error=NULL WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(id);
     }else if(failed)this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error',?) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL").run(step.error??'embedding_failed',id);
   }
   private enqueue(kind:'capture'|'file',id:string,captureId:string,fingerprint:string){

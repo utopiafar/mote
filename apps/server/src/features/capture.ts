@@ -121,7 +121,13 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
       const raw=req.query as Record<string,string>;const args=rangeSchema.parse(raw);
       return diagnostics.measure('source','timeline',()=>store.list({...args,cursor:raw.cursor}),page=>({count:page.items.length}));
     });
-    app.delete('/api/captures/:id',async req=>deletion.delete((req.params as {id:string}).id));
+    app.delete('/api/captures/:id',async req=>{
+      const id=(req.params as {id:string}).id;
+      const mode=(req.query as Record<string,string>|undefined)?.mode;
+      if(mode==='forget')return store.forget(id);
+      if(mode==='normal')return store.normalDelete(id);
+      return deletion.delete(id);
+    });
     app.get('/api/activity',async req=>store.activity(rangeSchema.parse(req.query)));
     const factReader=new FactStreamReader(store);
     app.get('/api/facts/stream',async req=>{

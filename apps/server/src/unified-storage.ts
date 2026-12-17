@@ -200,6 +200,31 @@ export const RETIRED_U4_2_TABLES_DROP_SQL=`
   ${RETIRED_U4_2_TABLES.map(table=>`DROP TABLE IF EXISTS ${table};`).join('\n  ')}
 `;
 
+export const RETIRED_U4_3_TABLES=[
+  'captures_fts',
+  'captures',
+] as const;
+
+export const RETIRED_U4_3_TABLES_DROP_SQL=`
+  DROP TRIGGER IF EXISTS captures_fts_insert;
+  DROP TRIGGER IF EXISTS captures_fts_delete;
+  DROP TRIGGER IF EXISTS captures_fts_update;
+  DROP TRIGGER IF EXISTS captures_words_delete;
+  DROP TRIGGER IF EXISTS captures_trigram_insert;
+  DROP TRIGGER IF EXISTS captures_trigram_delete;
+  DROP TRIGGER IF EXISTS captures_trigram_update;
+  DROP TRIGGER IF EXISTS gallery_insert;
+  DROP TRIGGER IF EXISTS file_chunk_fts_insert;
+  DROP TRIGGER IF EXISTS file_chunk_fts_delete;
+  DROP TABLE IF EXISTS captures_trigram;
+  DROP TABLE IF EXISTS capture_gallery;
+  DROP TABLE IF EXISTS blobs;
+  DROP TABLE IF EXISTS capture_ocr_receipts;
+  DROP TABLE IF EXISTS file_chunks_fts;
+  DROP TABLE IF EXISTS file_usage;
+  ${RETIRED_U4_3_TABLES.map(table=>`DROP TABLE IF EXISTS ${table};`).join('\n  ')}
+`;
+
 export const RUNTIME_STATE_DDL=`
   CREATE TABLE IF NOT EXISTS runtime_state(
     key TEXT PRIMARY KEY,
@@ -421,8 +446,52 @@ const CONTROL_AND_QUEUE_TABLES_DDL=`
   `)}
 `;
 
+const ITEMS_OVERLAY_COLUMNS:ReadonlyArray<readonly [string,string]>=[
+  ['modality',"TEXT NOT NULL DEFAULT 'document'"],
+  ['source_kind',"TEXT NOT NULL DEFAULT 'unknown'"],
+  ['canonical_item_id','TEXT'],
+  ['semantic_fingerprint','TEXT'],
+  ['device_name',"TEXT NOT NULL DEFAULT ''"],
+  ['platform',"TEXT NOT NULL DEFAULT 'other'"],
+  ['observed_at',"TEXT NOT NULL DEFAULT ''"],
+  ['modified_at','TEXT'],
+  ['occurred_end','TEXT'],
+  ['time_basis',"TEXT NOT NULL DEFAULT 'unknown'"],
+  ['time_precision',"TEXT NOT NULL DEFAULT 'instant'"],
+  ['time_source',"TEXT NOT NULL DEFAULT 'legacy'"],
+  ['participants_json',"TEXT NOT NULL DEFAULT '[]'"],
+  ['owner_role',"TEXT NOT NULL DEFAULT 'unknown'"],
+  ['summary','TEXT'],
+  ['uri','TEXT'],
+  ['content_text',"TEXT NOT NULL DEFAULT ''"],
+  ['payload_json',"TEXT NOT NULL DEFAULT '{}'"],
+  ['provider_meta_json',"TEXT NOT NULL DEFAULT '{}'"],
+  ['privacy_excluded','INTEGER NOT NULL DEFAULT 0'],
+  ['fingerprint','TEXT'],
+  ['original_fingerprint','TEXT'],
+  ['context_at','TEXT'],
+  ['context_end','TEXT'],
+  ['event_time_basis','TEXT'],
+  ['observation_key','TEXT'],
+  ['embedding_model','TEXT'],
+  ['index_error','TEXT'],
+  ['attempts','INTEGER NOT NULL DEFAULT 0'],
+];
+
+/** Predicate selecting live capture-origin rows in single-track `items` (excludes `archived_file` and soft-deleted rows). */
+export const CAPTURE_ITEM_SQL='fingerprint IS NOT NULL AND deleted_at IS NULL';
+export const captureItemSql=(alias?:string)=>alias?`${alias}.fingerprint IS NOT NULL AND ${alias}.deleted_at IS NULL`:CAPTURE_ITEM_SQL;
+export const CAPTURE_ROW_COLS='id,device_id,occurred_at AS captured_at,created_at AS received_at,payload_json AS json,fingerprint,original_fingerprint,asset_hash AS blob_hash,mime,index_status,context_at,context_end,summary,embedding,embedding_model,index_error,attempts,observation_key,event_time_basis';
+export const captureRowCols=(alias:string)=>`${alias}.id,${alias}.device_id,${alias}.occurred_at AS captured_at,${alias}.created_at AS received_at,${alias}.payload_json AS json,${alias}.fingerprint,${alias}.original_fingerprint,${alias}.asset_hash AS blob_hash,${alias}.mime,${alias}.index_status,${alias}.context_at,${alias}.context_end,${alias}.summary,${alias}.embedding,${alias}.embedding_model,${alias}.index_error,${alias}.attempts,${alias}.observation_key,${alias}.event_time_basis`;
+
 export function installUnifiedStorageSchema(db:DatabaseSync){
   db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_meta(
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+
     ${SOURCES_DDL}
     CREATE TABLE IF NOT EXISTS assets(
       hash TEXT PRIMARY KEY,
@@ -437,27 +506,94 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE TABLE IF NOT EXISTS items(
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
+      modality TEXT NOT NULL DEFAULT 'document',
       source_id TEXT,
+      source_kind TEXT NOT NULL DEFAULT 'unknown',
       device_id TEXT,
+      device_name TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'other',
       external_id TEXT,
       revision TEXT NOT NULL DEFAULT '1',
+      canonical_item_id TEXT,
+      semantic_fingerprint TEXT,
+      fingerprint TEXT,
+      original_fingerprint TEXT,
       title TEXT NOT NULL DEFAULT '',
       body_text TEXT NOT NULL DEFAULT '',
+      content_text TEXT NOT NULL DEFAULT '',
+      summary TEXT,
+      uri TEXT,
       asset_hash TEXT,
       mime TEXT,
+      observed_at TEXT NOT NULL DEFAULT '',
+      modified_at TEXT,
       occurred_at TEXT NOT NULL,
+      occurred_end TEXT,
+      context_at TEXT,
+      context_end TEXT,
+      time_basis TEXT NOT NULL DEFAULT 'unknown',
+      time_precision TEXT NOT NULL DEFAULT 'instant',
+      time_source TEXT NOT NULL DEFAULT 'legacy',
+      event_time_basis TEXT,
+      observation_key TEXT,
+      participants_json TEXT NOT NULL DEFAULT '[]',
+      owner_role TEXT NOT NULL DEFAULT 'unknown',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      provider_meta_json TEXT NOT NULL DEFAULT '{}',
       metadata_json TEXT NOT NULL DEFAULT '{}',
       embedding BLOB,
+      embedding_model TEXT,
       index_status TEXT NOT NULL DEFAULT 'pending',
+      index_error TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      privacy_excluded INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       deleted_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, operation TEXT NOT NULL, changed_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS changes_entity_operation ON changes(id,operation);
+    CREATE INDEX IF NOT EXISTS changes_operation_seq ON changes(operation,seq DESC);
+  `);
+  for(const [col,def] of ITEMS_OVERLAY_COLUMNS){
+    if(!hasColumn(db,'items',col))db.exec(`ALTER TABLE items ADD COLUMN ${col} ${def}`);
+  }
+  db.exec(`
     CREATE INDEX IF NOT EXISTS items_occurred ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
     CREATE INDEX IF NOT EXISTS items_kind_occurred ON items(kind,occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
     CREATE INDEX IF NOT EXISTS items_source_ext ON items(source_id,external_id) WHERE source_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_asset ON items(asset_hash) WHERE asset_hash IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_kind_source ON items(kind,source_id,revision);
+    CREATE INDEX IF NOT EXISTS items_canonical ON items(canonical_item_id) WHERE canonical_item_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_semantic_fp ON items(semantic_fingerprint) WHERE semantic_fingerprint IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_modality_occurred ON items(modality,occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL;
+    CREATE INDEX IF NOT EXISTS items_active_canonical ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL AND privacy_excluded=0;
+    CREATE INDEX IF NOT EXISTS items_context ON items(context_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_context_device ON items(device_id,context_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_vectors ON items(embedding_model,occurred_at DESC,id) WHERE embedding IS NOT NULL AND fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_time ON items(occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_effective_time ON items(COALESCE(context_at,occurred_at) DESC,id DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_context_basis ON items(event_time_basis,context_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_observation_key ON items(observation_key,occurred_at,id) WHERE observation_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_state_series ON items(id) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.stateSeries.samples') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_privacy_excluded ON items(id) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.privacy.excluded')=1;
+    CREATE INDEX IF NOT EXISTS items_cap_device ON items(device_id,occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_device_source_time ON items(device_id,json_extract(payload_json,'$.source'),occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_app ON items(json_extract(payload_json,'$.appId'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_source ON items(json_extract(payload_json,'$.source'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_ios_notification_key ON items(device_id,json_extract(payload_json,'$.metadata.notification.notificationKey')) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.platform')='ios' AND json_extract(payload_json,'$.source')='notification';
+    CREATE INDEX IF NOT EXISTS items_cap_collection ON items(COALESCE(json_extract(payload_json,'$.privacy.collection'),'content'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_ui_page_scope ON items(device_id,json_extract(payload_json,'$.appId'),json_extract(payload_json,'$.metadata.uiPage.objects[0].kind'),occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.source')='ui_page' AND json_extract(payload_json,'$.metadata.uiPage.version')=3;
+    CREATE INDEX IF NOT EXISTS items_cap_coding_repository ON items(json_extract(payload_json,'$.provenance.document.coding.repositoryKey'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_coding_project ON items(json_extract(payload_json,'$.provenance.document.coding.projectKey'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_coding_session ON items(json_extract(payload_json,'$.provenance.document.coding.sessionId'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_coding_provider ON items(json_extract(payload_json,'$.provenance.document.coding.provider'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_pending_received ON items(created_at,id) WHERE index_status='pending' AND fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_index_status ON items(index_status);
+    CREATE INDEX IF NOT EXISTS items_cap_source_id ON items(json_extract(payload_json,'$.provenance.sourceId')) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.provenance.sourceId') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_source_external ON items(json_extract(payload_json,'$.provenance.sourceId'),json_extract(payload_json,'$.provenance.externalId')) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.provenance.sourceId') IS NOT NULL;
 
     ${ITEM_OUTPUTS_UNIFIED_DDL}
     ${CONTROL_AND_QUEUE_TABLES_DDL}
@@ -505,10 +641,38 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     ${RETIRED_ARTIFACT_TABLES_DROP_SQL}
     ${RETIRED_U4_1_TABLES_DROP_SQL}
     ${RETIRED_U4_2_TABLES_DROP_SQL}
+    ${RETIRED_U4_3_TABLES_DROP_SQL}
   `);
-  // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
-  if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){
-    db.exec('INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) SELECT kind,item_id,rowid FROM items_fts');
+  if(!isV2ExternalContentFts(db)){
+    const hasSearchUdf=Boolean(db.prepare("SELECT 1 FROM pragma_function_list WHERE name='mote_search_text' LIMIT 1").get());
+    if(!hasSearchUdf){
+      db.function('mote_search_text',{deterministic:true},raw=>{
+        try{
+          const r=JSON.parse(String(raw??'{}')) as Record<string,unknown>;
+          return [r.appId,r.appName,r.windowTitle,r.ocrText,r.mood].filter((v):v is string=>typeof v==='string'&&v.length>0).join('\n');
+        }catch{return '';}
+      });
+    }
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS items_v2_fts_ai AFTER INSERT ON items WHEN new.fingerprint IS NOT NULL AND new.deleted_at IS NULL BEGIN
+        INSERT INTO items_fts(item_id,kind,title,body) VALUES(new.id,'capture','',mote_search_text(new.payload_json));
+        INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('capture',new.id,last_insert_rowid());
+      END;
+      CREATE TRIGGER IF NOT EXISTS items_v2_fts_ad AFTER DELETE ON items WHEN old.fingerprint IS NOT NULL BEGIN
+        DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='capture' AND item_id=old.id);
+        DELETE FROM items_fts_keys WHERE kind='capture' AND item_id=old.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS items_v2_fts_au AFTER UPDATE OF payload_json,deleted_at ON items WHEN (old.fingerprint IS NOT NULL OR new.fingerprint IS NOT NULL) AND (new.payload_json!=old.payload_json OR COALESCE(new.deleted_at,'')!=COALESCE(old.deleted_at,'')) BEGIN
+        DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='capture' AND item_id=old.id);
+        DELETE FROM items_fts_keys WHERE kind='capture' AND item_id=old.id;
+        INSERT INTO items_fts(item_id,kind,title,body) SELECT new.id,'capture','',mote_search_text(new.payload_json) WHERE new.fingerprint IS NOT NULL AND new.deleted_at IS NULL;
+        INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) SELECT 'capture',new.id,last_insert_rowid() WHERE new.fingerprint IS NOT NULL AND new.deleted_at IS NULL;
+      END;
+    `);
+    // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
+    if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){
+      db.exec('INSERT OR IGNORE INTO items_fts_keys(kind,item_id,fts_rowid) SELECT kind,item_id,rowid FROM items_fts');
+    }
   }
 }
 
@@ -712,67 +876,9 @@ export function isV2ExternalContentFts(db:DatabaseSync):boolean{
   return Boolean(row?.sql&&/content\s*=\s*'?items'?/i.test(row.sql));
 }
 
-/** Idempotently attach v2 tables and `items` columns onto an existing v1 database
- * without dropping legacy tables or triggers (used during T4-1/T3-3 coexistence). */
+/** Idempotently install the unified single-track Clean v2 schema on a database. */
 export function installV2CoreOverlay(db:DatabaseSync){
   installUnifiedStorageSchema(db);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_meta(
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    ) WITHOUT ROWID;
-
-    ${SOURCES_DDL}
-
-    CREATE TABLE IF NOT EXISTS item_outputs(
-      id TEXT PRIMARY KEY,
-      item_id TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK(kind IN (${OUTPUT_KINDS_SQL})),
-      revision TEXT NOT NULL DEFAULT '1',
-      content_text TEXT NOT NULL DEFAULT '',
-      metadata_json TEXT NOT NULL DEFAULT '{}',
-      current INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS item_outputs_item ON item_outputs(item_id,kind,current);
-    CREATE INDEX IF NOT EXISTS item_outputs_kind ON item_outputs(kind,updated_at DESC);
-
-    ${EVIDENCE_LINKS_DDL}
-  `);
-
-  const additions:Array<[string,string]>=[
-    ['modality',"TEXT NOT NULL DEFAULT 'document'"],
-    ['source_kind',"TEXT NOT NULL DEFAULT 'unknown'"],
-    ['canonical_item_id','TEXT'],
-    ['semantic_fingerprint','TEXT'],
-    ['device_name',"TEXT NOT NULL DEFAULT ''"],
-    ['platform',"TEXT NOT NULL DEFAULT 'other'"],
-    ['observed_at',"TEXT NOT NULL DEFAULT ''"],
-    ['modified_at','TEXT'],
-    ['occurred_end','TEXT'],
-    ['time_basis',"TEXT NOT NULL DEFAULT 'unknown'"],
-    ['time_precision',"TEXT NOT NULL DEFAULT 'instant'"],
-    ['time_source',"TEXT NOT NULL DEFAULT 'legacy'"],
-    ['participants_json',"TEXT NOT NULL DEFAULT '[]'"],
-    ['owner_role',"TEXT NOT NULL DEFAULT 'unknown'"],
-    ['summary','TEXT'],
-    ['uri','TEXT'],
-    ['content_text',"TEXT NOT NULL DEFAULT ''"],
-    ['payload_json',"TEXT NOT NULL DEFAULT '{}'"],
-    ['provider_meta_json',"TEXT NOT NULL DEFAULT '{}'"],
-    ['privacy_excluded','INTEGER NOT NULL DEFAULT 0'],
-  ];
-  for(const [col,def] of additions){
-    if(!hasColumn(db,'items',col))db.exec(`ALTER TABLE items ADD COLUMN ${col} ${def}`);
-  }
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS items_canonical ON items(canonical_item_id) WHERE canonical_item_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_semantic_fp ON items(semantic_fingerprint) WHERE semantic_fingerprint IS NOT NULL AND deleted_at IS NULL;
-    CREATE INDEX IF NOT EXISTS items_modality_occurred ON items(modality,occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL;
-    CREATE INDEX IF NOT EXISTS items_active_canonical ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL AND privacy_excluded=0;
-  `);
 }
 
 /** Install the pristine v2 clean storage schema on a brand-new SQLite database

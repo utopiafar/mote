@@ -148,8 +148,8 @@ export class BackgroundModelAuthorization {
     if(root.startsWith('conversation-turn:'))return moteConversationSourceId;
     if(root.startsWith('routine:'))return 'mote.routines';
     const captureId=root.startsWith('capture:')?root.slice(8):UUID_RE.test(root)?root:undefined;
-    if(captureId&&this.hasTable('captures')){
-      const row=this.store.db.prepare("SELECT coalesce(json_extract(json,'$.provenance.sourceId'),'device:'||device_id) AS source_id FROM captures WHERE id=?").get(captureId);
+    if(captureId&&this.hasTable('items')){
+      const row=this.store.db.prepare("SELECT coalesce(json_extract(payload_json,'$.provenance.sourceId'),'device:'||device_id) AS source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(captureId);
       if(row?.source_id)return String(row.source_id);
     }
     return undefined;
@@ -206,9 +206,9 @@ export class BackgroundModelAuthorization {
   }
   private batchSourceIds(batchId:string):Set<string>{
     const sources=new Set<string>();
-    if(!batchId||!this.hasTable('evidence_links')||!this.hasTable('captures'))return sources;
-    const rows=this.store.db.prepare(`SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id
-      FROM evidence_links t JOIN captures c ON c.id=t.target_id WHERE t.owner_type='task' AND t.target_type IN ('item','capture') AND t.role='evidence' AND t.owner_id=?`).all(batchId);
+    if(!batchId||!this.hasTable('evidence_links')||!this.hasTable('items'))return sources;
+    const rows=this.store.db.prepare(`SELECT DISTINCT coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id
+      FROM evidence_links t JOIN items c ON c.id=t.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE t.owner_type='task' AND t.target_type IN ('item','capture') AND t.role='evidence' AND t.owner_id=?`).all(batchId);
     for(const row of rows)if(row.source_id)sources.add(String(row.source_id));
     return sources;
   }

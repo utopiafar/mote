@@ -51,11 +51,11 @@ test('lazy catalog indexes install on first use and recover after rollback',t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-material-catalog-rollback-')),store=new Store(directory),materials=new MaterialStore(store);
  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
  const before=schema(store.db);assert.equal(exists(store.db,'material_catalog_order'),false);
- store.db.exec('BEGIN');assert.equal(materials.catalog.generation(),'0::0:0');assert.equal(store.db.isTransaction,true);
+ store.db.exec('BEGIN');assert.equal(materials.catalog.generation(),'0::0:0:0');assert.equal(store.db.isTransaction,true);
  store.db.exec('ROLLBACK');assert.deepEqual(schema(store.db),before);
- assert.equal(materials.catalog.generation(),'0::0:0');assert.ok(exists(store.db,'material_catalog_order'));
+ assert.equal(materials.catalog.generation(),'0::0:0:0');assert.ok(exists(store.db,'material_catalog_order'));
  assert.equal(exists(store.db,'material_catalog_generation'),false);
- const installed=schema(store.db);assert.equal(materials.catalog.generation(),'0::0:0');assert.deepEqual(schema(store.db),installed);
+ const installed=schema(store.db);assert.equal(materials.catalog.generation(),'0::0:0:0');assert.deepEqual(schema(store.db),installed);
 });
 
 test('default Host produces current Material evidence from a real source revision and preserves exact reads after restart',async t=>{

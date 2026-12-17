@@ -501,9 +501,9 @@ export function registerBuiltinHotwordProviders(registry:HotwordRegistry,store:S
     defaultTier:'T1',
     collect(){
       const rows=store.db.prepare(`
-        SELECT window_title, json_extract(json,'$.provenance.document.coding.repository') AS repo
-        FROM captures
-        WHERE json_extract(json,'$.provenance.document.coding') IS NOT NULL
+        SELECT json_extract(payload_json,'$.windowTitle') AS window_title, json_extract(payload_json,'$.provenance.document.coding.repository') AS repo
+        FROM items
+        WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.provenance.document.coding') IS NOT NULL
         ORDER BY rowid DESC LIMIT 300
       `).all() as {window_title:string|null;repo:string|null}[];
       const freq=new Map<string,number>();
