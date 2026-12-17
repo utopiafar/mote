@@ -73,7 +73,9 @@ export interface RuntimeProfileReferenceInput {
 export function resolveRuntimeProfileReference(input: RuntimeProfileReferenceInput) {
   const profile = parse(() => runtimeProfileSchema.parse(input.profile));
   const providers = parse(() => input.providers.map(value => runtimeProviderDescriptorSchema.parse(value)));
-  const candidates = providers.filter(value => value.id === profile.runtimeProviderId);
+  const normalizeProviderId = (id: string) => (id === 'mote.runtime.dsh' ? 'mote.runtime.http' : id);
+  const requestedId = normalizeProviderId(profile.runtimeProviderId);
+  const candidates = providers.filter(value => normalizeProviderId(value.id) === requestedId);
   if (!candidates.length) throw new RuntimeSelectionError('runtime_provider_missing');
   const matches = candidates.filter(value => {
     const {packageId, installationId, instanceId} = value.binding.provider.scope;

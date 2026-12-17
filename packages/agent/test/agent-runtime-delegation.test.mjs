@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDshRuntimeProvider} from '../dist/runtime/dsh/provider.js';
+import {createHttpRuntimeProvider} from '../dist/runtime/http/provider.js';
 import {createCodexRuntimeProvider} from '../dist/runtime/codex/provider.js';
 import {CODEX_NATIVE_DELEGATION_FEATURES, codexAppServerConfig} from '../dist/runtime/codex/launch.js';
 
-test('HTTP (DSH) and Codex descriptors disable native delegation and keep only the Host channel', async () => {
-  for (const provider of [createDshRuntimeProvider(), createCodexRuntimeProvider()]) {
+test('HTTP and Codex descriptors disable native delegation and keep only the Host channel', async () => {
+  for (const provider of [createHttpRuntimeProvider(), createCodexRuntimeProvider()]) {
     try {
       assert.equal(provider.capabilities.nativeDelegation, false);
       assert.equal(provider.capabilities.hostDelegation, true);
