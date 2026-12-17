@@ -1,0 +1,345 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { Context, Service } from '@deepseek-ai/cordis';
+import { moteConversationSourceId, resolveCaptureEventTime, type EventTimeBasis } from '@mote/shared';
+import {
+  readExcludedSourceIds,
+  type DurationFact,
+  type FactDayQuery,
+  type FactDayResult,
+  type FactRangeSummary,
+  type FactStreamQuery,
+  type FactStreamReader,
+  type FactWindow,
+  type NormalizedFact,
+} from '../fact-stream.js';
+import { availableFileAttachmentSql, readableFileSql } from '../file-access.js';
+
+export interface VisibleCaptureSummary {
+  readonly id: string;
+  readonly timestamp: string;
+  readonly eventTimeBasis: EventTimeBasis;
+  readonly source: string;
+  readonly mime: string | null;
+  readonly contentRole: string | null;
+  readonly appName: string;
+  readonly windowTitle: string;
+  readonly ocrText: string;
+  readonly summary: string | null;
+  readonly mood: string;
+}
+
+export interface ConversationTurnSummary {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly question: string;
+}
+
+export interface HistoricalMemorySummary {
+  readonly id: string;
+  readonly eventIso: string;
+  readonly eventTimeBasis: EventTimeBasis;
+  readonly title: string;
+  readonly statement: string;
+}
+
+export interface MoteContextServiceDeps {
+  readonly db: DatabaseSync;
+  readonly facts: FactStreamReader;
+  readonly defaultTimeZone?: (explicit?: string) => string;
+  readonly getExcludedSourceIds?: () => readonly string[];
+}
+
+function normalizeBasis(raw: string | null | undefined, fallback: EventTimeBasis = 'occurred'): EventTimeBasis {
+  if (raw === 'occurred' || raw === 'recorded' || raw === 'scheduled' || raw === 'observed' || raw === 'inferred' || raw === 'unknown') {
+    return raw;
+  }
+  return fallback;
+}
+
+function resolveMemoryIso(row: { event_time_start?: string | null; sort_at?: number | null; created_at: string; valid_from?: string | null }): string {
+  if (row.event_time_start && Number.isFinite(Date.parse(row.event_time_start))) {
+    return new Date(Date.parse(row.event_time_start)).toISOString();
+  }
+  if (row.valid_from && Number.isFinite(Date.parse(row.valid_from))) {
+    return new Date(Date.parse(row.valid_from)).toISOString();
+  }
+  if (typeof row.sort_at === 'number' && Number.isFinite(row.sort_at) && row.sort_at > 0) {
+    return new Date(row.sort_at).toISOString();
+  }
+  return row.created_at;
+}
+
+function memoryTouchesExcluded(memoryJson: string, excluded: ReadonlySet<string>): boolean {
+  if (!excluded.size) return false;
+  try {
+    const parsed = JSON.parse(memoryJson) as { evidence?: Array<{ sourceId?: unknown; deviceId?: unknown }> };
+    if (!Array.isArray(parsed.evidence)) return false;
+    for (const item of parsed.evidence) {
+      if (!item || typeof item !== 'object') continue;
+      const sourceId = typeof item.sourceId === 'string' && item.sourceId
+        ? item.sourceId
+        : typeof item.deviceId === 'string' && item.deviceId
+          ? `device:${item.deviceId}`
+          : undefined;
+      if (sourceId && excluded.has(sourceId)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** Pure async, JSON-serializable, policy-enforcing read-only context facade for
+ * Cordis plugins. Enforces `excludedSourceIds`, privacy flags, and currentness
+ * without ever exposing a raw SQLite handle. In Phase 2 (T4-2), its internals
+ * switch directly to `ContextReadService` with zero plugin API changes. */
+export class MoteContextService extends Service {
+  private readonly db: DatabaseSync;
+  private readonly facts: FactStreamReader;
+  private readonly resolveTz: (explicit?: string) => string;
+  private readonly getExcluded?: () => readonly string[];
+
+  constructor(ctx: Context, deps: MoteContextServiceDeps) {
+    super(ctx, 'moteContext');
+    this.db = deps.db;
+    this.facts = deps.facts;
+    this.resolveTz = deps.defaultTimeZone ?? (explicit => explicit?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    this.getExcluded = deps.getExcludedSourceIds;
+  }
+
+  private hasTable(name: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  }
+
+  private readExcluded(): string[] {
+    const raw = this.getExcluded ? this.getExcluded() : readExcludedSourceIds(this.db);
+    if (!raw.length) return [];
+    return [...new Set(raw.filter(id => typeof id === 'string' && id.length > 0))];
+  }
+
+  private visibleCaptureClauses(excludeActivityAndDeviceEvents: boolean): string[] {
+    const clauses = ["COALESCE(json_extract(captures.json, '$.privacy.excluded'), 0) = 0"];
+    if (excludeActivityAndDeviceEvents) {
+      clauses.push("COALESCE(json_extract(captures.json, '$.privacy.collection'), 'content') != 'activity'");
+      clauses.push("COALESCE(json_extract(captures.json, '$.source'), 'screen') NOT IN ('activity', 'device_event')");
+    }
+    if (this.hasTable('source_versions') && this.hasTable('source_heads')) {
+      const fileHeadsBranch = this.hasTable('file_heads')
+        ? ' OR captures.id IN (SELECT capture_id FROM file_heads)'
+        : '';
+      clauses.push(
+        `(NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id = captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id = captures.id AND h.deleted = 0)${fileHeadsBranch})`,
+      );
+    }
+    if (
+      this.hasTable('file_versions') &&
+      this.hasTable('file_heads') &&
+      this.hasTable('source_connections') &&
+      this.hasTable('source_heads')
+    ) {
+      clauses.push(`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id = captures.id) OR ${readableFileSql('captures.id')})`);
+      clauses.push(availableFileAttachmentSql(this.db, 'captures.id'));
+      if (this.hasTable('file_evidence_links')) {
+        clauses.push(
+          '(EXISTS(SELECT 1 FROM file_versions own WHERE own.capture_id = captures.id) OR NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions parent ON parent.capture_id = l.parent_id WHERE l.capture_id = captures.id))',
+        );
+      }
+    }
+    return clauses;
+  }
+
+  async defaultTimeZone(explicit?: string): Promise<string> {
+    return this.resolveTz(explicit);
+  }
+
+  async excludedSourceIds(): Promise<readonly string[]> {
+    return this.readExcluded();
+  }
+
+  async queryFacts(query: FactStreamQuery = {}): Promise<NormalizedFact[]> {
+    return this.facts.query(query);
+  }
+
+  async queryDayFacts(query: FactDayQuery): Promise<FactDayResult> {
+    return this.facts.queryDay(query);
+  }
+
+  async durationFacts(args: { after: string; before: string }): Promise<DurationFact[]> {
+    return [...this.facts.durationFacts(args)];
+  }
+
+  async durationFactsByDay(args: { from: string; to: string; timeZone: string }): Promise<Array<DurationFact & { date: string }>> {
+    return [...this.facts.durationFactsByDay(args)];
+  }
+
+  async factWindows(args: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number } = {}): Promise<FactWindow[]> {
+    return this.facts.windows(args);
+  }
+
+  async summarizeFactRange(args: { after: string; before: string; deviceId?: string; windowMinutes?: number }): Promise<FactRangeSummary> {
+    return this.facts.summarizeRange(args);
+  }
+
+  async queryVisibleCaptures(args: {
+    readonly after: string;
+    readonly before: string;
+    readonly excludeActivityAndDeviceEvents?: boolean;
+    readonly limit?: number;
+  }): Promise<VisibleCaptureSummary[]> {
+    if (!this.hasTable('captures')) return [];
+    const excluded = this.readExcluded();
+    const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
+    const clauses = this.visibleCaptureClauses(excludeActivity);
+    const params: (string | number)[] = [args.after, args.before];
+    if (excluded.length) {
+      clauses.push(`COALESCE(json_extract(captures.json, '$.provenance.sourceId'), 'device:' || captures.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
+      params.push(...excluded);
+    }
+    const limit = Math.max(1, Math.min(20000, args.limit ?? 10000));
+    params.push(limit);
+    const stmt = this.db.prepare(`
+      SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, mime, summary, json
+      FROM captures
+      WHERE COALESCE(context_end, context_at, captured_at) >= ?
+        AND COALESCE(context_at, captured_at) < ?
+        AND ${clauses.join(' AND ')}
+      ORDER BY COALESCE(context_at, captured_at) ASC
+      LIMIT ?
+    `);
+    const rows = stmt.all(...params) as Array<{
+      id: string;
+      ts: string;
+      basis: string | null;
+      mime: string | null;
+      summary: string | null;
+      json: string;
+    }>;
+    const out: VisibleCaptureSummary[] = [];
+    for (const row of rows) {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(row.json) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const source = String(parsed.source ?? 'screen');
+      const privacy = parsed.privacy as { collection?: string; excluded?: boolean } | undefined;
+      if (privacy?.excluded) continue;
+      if (excludeActivity && (privacy?.collection === 'activity' || source === 'activity' || source === 'device_event')) continue;
+      const provenance = parsed.provenance as { document?: { contentRole?: string } } | undefined;
+      const contentRole = typeof provenance?.document?.contentRole === 'string' ? provenance.document.contentRole : null;
+      const basis = (row.basis || resolveCaptureEventTime(parsed as { capturedAt: string }).basis) as EventTimeBasis;
+      out.push({
+        id: row.id,
+        timestamp: row.ts,
+        eventTimeBasis: normalizeBasis(basis, 'observed'),
+        source,
+        mime: row.mime,
+        contentRole,
+        appName: typeof parsed.appName === 'string' ? parsed.appName : '',
+        windowTitle: typeof parsed.windowTitle === 'string' ? parsed.windowTitle : '',
+        ocrText: typeof parsed.ocrText === 'string' ? parsed.ocrText : '',
+        summary: row.summary,
+        mood: typeof parsed.mood === 'string' ? parsed.mood : '',
+      });
+    }
+    return out;
+  }
+
+  async queryConversationTurns(args: {
+    readonly after: string;
+    readonly before: string;
+    readonly limit?: number;
+  }): Promise<ConversationTurnSummary[]> {
+    const excluded = new Set(this.readExcluded());
+    if (excluded.has(moteConversationSourceId) || !this.hasTable('conversation_turns')) return [];
+    const limit = Math.max(1, Math.min(5000, args.limit ?? 2000));
+    const rows = this.db.prepare(`
+      SELECT id, json_extract(json, '$.createdAt') AS ts, json
+      FROM conversation_turns
+      WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ?
+      ORDER BY ts ASC
+      LIMIT ?
+    `).all(args.after, args.before, limit) as Array<{ id: string; ts: string | null; json: string }>;
+    const out: ConversationTurnSummary[] = [];
+    for (const row of rows) {
+      if (!row.ts) continue;
+      let parsed: { question?: string; supersededBy?: unknown[] } | undefined;
+      try {
+        parsed = JSON.parse(row.json) as { question?: string; supersededBy?: unknown[] };
+      } catch {
+        continue;
+      }
+      if (Array.isArray(parsed?.supersededBy) && parsed.supersededBy.length > 0) continue;
+      out.push({
+        id: row.id,
+        createdAt: row.ts,
+        question: typeof parsed?.question === 'string' ? parsed.question : '',
+      });
+    }
+    return out;
+  }
+
+  async queryHistoricalMemories(args: {
+    readonly after: string;
+    readonly before: string;
+    readonly limit?: number;
+  }): Promise<HistoricalMemorySummary[]> {
+    if (!this.hasTable('memories')) return [];
+    const afterMs = Date.parse(args.after);
+    const beforeMs = Date.parse(args.before);
+    const excluded = this.readExcluded();
+    const excludedSet = new Set(excluded);
+    const depExclude = excluded.length && this.hasTable('memory_dependencies') && this.hasTable('captures')
+      ? ` AND NOT EXISTS (SELECT 1 FROM memory_dependencies md JOIN captures c ON c.id = md.evidence_id WHERE md.memory_id = memories.id AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
+      : '';
+    const depParams = depExclude ? excluded : [];
+    const limit = Math.max(1, Math.min(5000, args.limit ?? 2000));
+    const rows = this.db.prepare(`
+      SELECT id, created_at, sort_at, event_start, event_time_basis,
+        json_extract(json, '$.eventTime.start') AS event_time_start,
+        json_extract(json, '$.validFrom') AS valid_from,
+        json
+      FROM memories
+      WHERE json_extract(json, '$.status') = 'published'
+        AND json_extract(json, '$.supersededBy') IS NULL
+        AND (json_extract(json, '$.validUntil') IS NULL OR julianday(json_extract(json, '$.validUntil')) > julianday(?))
+        AND (
+          (event_start IS NOT NULL AND event_start >= ? AND event_start < ?)
+          OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?)
+          OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?)
+          OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?)
+        )${depExclude}
+      ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC
+      LIMIT ?
+    `).all(args.after, args.after, args.before, afterMs, beforeMs, args.after, args.before, args.after, args.before, ...depParams, limit) as Array<{
+      id: string;
+      created_at: string;
+      sort_at: number | null;
+      event_start: string | null;
+      event_time_basis: string | null;
+      event_time_start: string | null;
+      valid_from: string | null;
+      json: string;
+    }>;
+    const out: HistoricalMemorySummary[] = [];
+    for (const row of rows) {
+      if (memoryTouchesExcluded(row.json, excludedSet)) continue;
+      let parsed: { title?: string; statement?: string; status?: string; supersededBy?: string } | undefined;
+      try {
+        parsed = JSON.parse(row.json) as { title?: string; statement?: string; status?: string; supersededBy?: string };
+      } catch {
+        continue;
+      }
+      if (parsed?.status !== 'published' || parsed?.supersededBy) continue;
+      out.push({
+        id: row.id,
+        eventIso: resolveMemoryIso(row),
+        eventTimeBasis: normalizeBasis(row.event_time_basis, 'occurred'),
+        title: typeof parsed.title === 'string' ? parsed.title : '',
+        statement: typeof parsed.statement === 'string' ? parsed.statement : '',
+      });
+    }
+    return out;
+  }
+}
