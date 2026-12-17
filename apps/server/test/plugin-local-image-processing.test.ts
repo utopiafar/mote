@@ -14,7 +14,7 @@ import {ExecutionEngine} from '../src/execution-engine.js';
 import {GitHubPluginReleases} from '../src/plugin-release.js';
 import {createPluginControlPlatform,pluginControlDeclaration,type PluginCenter} from '../src/plugin-center.js';
 import {registerPluginControlHttp} from '../src/plugins/plugin-control-http.js';
-import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImageProcessingSelection,localImageProcessingDeclaration,localImageProcessingService} from '../src/plugins/local-image-processing.js';
+import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImageProcessingSelection} from '../src/plugins/local-image-processing.js';
 import {localImagePluginStateSchema,LOCAL_IMAGE_PROTOCOL,LOCAL_IMAGE_ERRORS,localImageRequestSchema,parseLocalImageResponse} from '../src/local-image-contract.js';
 import {imageOutput} from '../src/evidence-image.js';
 import {requestLocalJson} from '../src/local-http.js';
@@ -87,7 +87,7 @@ async function fixture(t:TestContext,options:{installed?:boolean;prepareFailure?
     const store=new Store(join(directory,'control')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
     let plugins:PluginCenter|undefined;
     const local=createLocalImageProcessing({desired:()=>plugins?.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,modelStatus:status,createWorker});
-    const control=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(store).controlForScope},[local.build]);
+    const control=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
     const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-control-build',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:control.factory});
     plugins=control.assembly;await control.startBuilds();
     const app=Fastify();
@@ -139,14 +139,13 @@ test('a bundled registration stays off; owner enable/disable and response replay
   assert.equal(f.runtime.local.selection(),undefined);assert.deepEqual(f.runtime.local.port.state(),{enabled:false,state:'stopped'});assert.equal(f.counts.created,0);
   assert.equal((await f.runtime.app.inject({url:'/api/plugin-builds'})).statusCode,401);
   assert.equal((await f.runtime.app.inject({url:'/api/plugin-builds',headers:{authorization:'Bearer generated-owner'}})).body,'[]');
-  const first=await f.request(true),lease=await f.runtime.host.acquire(localImageProcessingService,{service:localImageProcessingService,provider:{scope:first.body.active!.identity as never,contributionId:'local-image-processing'},revision:0});
-  const enabledState=localImagePluginStateSchema.parse(JSON.parse(JSON.stringify(lease.value.state())));assert.deepEqual(enabledState,{enabled:true,state:'ready'});
-  const response=await lease.value.run(signal=>f.send(signal),new AbortController().signal);
+  const first=await f.request(true);
+  const enabledState=localImagePluginStateSchema.parse(JSON.parse(JSON.stringify(f.runtime.local.port.state())));assert.deepEqual(enabledState,{enabled:true,state:'ready'});
+  const response=await f.runtime.local.port.run(signal=>f.send(signal),new AbortController().signal);
   assert.equal(response.model.id,'InternVL3-14B-4bit');assert.equal(response.result.text,f.images[1].interpretation.text);
   await f.request(true,first.input);assert.equal(f.counts.created,1,'replayed control acknowledgement does not repeat prepare');
   await f.request(true);assert.equal(f.counts.created,1,'a fresh repeated enable adopts the running worker');
-  assert.equal(f.runtime.host.snapshot().contributions.filter(entry=>entry.identity.scope.instanceId===LOCAL_IMAGE_PROCESSING_INSTANCE).length,1);
-  await lease.release();
+  assert.equal(f.counts.maxLive,1);
   const stopped=await f.request(false);await f.request(false,stopped.input);await f.request(false);
   const disabledState=localImagePluginStateSchema.parse(JSON.parse(JSON.stringify(f.runtime.local.port.state())));
   assert.equal(f.runtime.local.selection(),undefined);assert.equal(f.counts.live,0);assert.equal(f.counts.stopped,1);assert.equal(f.counts.disposed,1);assert.equal(f.counts.resources,0);
@@ -217,15 +216,11 @@ test('a task ignoring cancellation drains before worker disposal and its late va
 });
 
 test('graceful replacement withdraws admission and drains accepted HTTP work before releasing the worker',async t=>{
-  const f=await fixture(t,{installed:true}),{control}=f.runtime.plugins;
-  // Seed the same real control record, then retain the actual PluginHandle for
-  // the host's graceful restart API (the public disable route cancels instead).
-  const installationId=randomUUID(),input=command(control.revision());
-  control.command('generated-graceful-selection',input,()=>control.revision(),()=>control.saveBuild({id:LOCAL_IMAGE_PROCESSING_INSTANCE,packageId:localImageProcessingSelection.packageId,installationId,revision:1,desired:localImageProcessingSelection,retired:false,observed:'active',blockers:[],operationId:input.operationId}));
-  const handle=await f.runtime.host.install({identity:{host:f.runtime.host.identity,packageId:localImageProcessingSelection.packageId,installationId,instanceId:LOCAL_IMAGE_PROCESSING_INSTANCE,activationId:randomUUID()},contributions:[localImageProcessingDeclaration],factory:f.runtime.local.factory});
+  const f=await fixture(t,{installed:true});
+  await f.request(true);
   const held=f.worker.transport!.holdNext();t.after(()=>held.release());const accepted=call(f);await held.started;
-  await handle.quiesce('upgrade');await assert.rejects(call(f),localFailure('image_worker_unavailable'));
-  let closed=false;const closing=handle.close('upgrade').then(()=>{closed=true;});
+  let closed=false;const closing=f.runtime.local.quiesce('upgrade').then(()=>{closed=true;});
+  await assert.rejects(call(f),localFailure('image_worker_unavailable'));
   assert.equal(f.counts.live,1);assert.equal(f.counts.stopped,0);assert.equal(closed,false);
   held.release();assert.equal((await accepted).status,'ok');await closing;
   assert.equal(f.counts.live,0);assert.equal(f.counts.stopped,1);assert.equal(f.counts.disposed,1);

@@ -233,7 +233,7 @@ test('T2-1-03 guardrails: crash-loop auto-disable, .node binary rejection, circu
   center.agentContext = new Context();
   center.crashGuard.beginBoot('build.crashy');
   center.crashGuard.beginBoot('build.crashy');
-  center.registerBundledPlugin({
+  center.registerPlugin({
     id: 'build.crashy',
     packageId: 'pkg.crashy',
     name: 'Crashy',

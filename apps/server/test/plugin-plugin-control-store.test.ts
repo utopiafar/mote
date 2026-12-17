@@ -9,21 +9,37 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {zipSync,strToU8} from 'fflate';
 import {PluginHost} from '@mote/plugin-host';
-import {serviceContract,type ScopeIdentity,type ServiceBinding} from '@mote/plugin-api/contracts';
+import {type ScopeIdentity} from '@mote/plugin-api/contracts';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {GitHubPluginReleases,type PluginManifest} from '../src/plugin-release.js';
-import {createPluginControlPlatform,pluginControlDeclaration,type TrustedPluginBuild} from '../src/plugin-center.js';
+import {createPluginControlPlatform,pluginControlDeclaration,type MotePluginRegistration} from '../src/plugin-center.js';
 
 const command=(expectedRevision:number)=>({operationId:randomUUID(),expectedRevision});
 function directory(t:TestContext){const path=mkdtempSync(join(tmpdir(),'mote-c07-'));t.after(()=>rmSync(path,{recursive:true,force:true}));return path;}
-const read=serviceContract<{read():number}>('fixture.read','1');
-function build(options:{replacement?:'hot'|'restart';requires?:ServiceBinding[];entered?:()=>void}={}):TrustedPluginBuild{
-  return {packageId:'fixture.build',version:'1.0.0',replacement:options.replacement??'hot',requires:options.requires,
-    contribution:{id:'fixture.build.port',version:'1.0.0',surface:'data',runtime:'host',provides:[{kind:'service',id:read.id,apiVersion:'1',cardinality:'single'}]},
-    factory:context=>({prepare(){options.entered?.();},start(){context.provide('fixture.build.port',read,{read:()=>7});},quiesce(){},stop(){},dispose(){}})};
+function build(options:{id?:string;version?:string;replacement?:'hot'|'restart';entered?:()=>void;disposed?:()=>void;broken?:boolean}={}):MotePluginRegistration{
+  const version=options.version??'1.0.0';
+  return {
+    id:options.id??`fixture.build@${version}`,
+    packageId:'fixture.build',
+    name:'Fixture build',
+    version,
+    defaultEnabled:false,
+    seedBuild:false,
+    retirable:true,
+    skipInterruptedStart:true,
+    restartRequired:options.replacement==='restart',
+    cordisPlugin:{
+      name:`fixture.build@${version}`,
+      apply(ctx){
+        options.entered?.();
+        ctx.effect(()=>()=>{options.disposed?.();});
+        if(options.broken)throw Error('generated activation failure');
+      },
+    },
+  };
 }
-async function platform(path:string,builds:TrustedPluginBuild[]=[],releases?:GitHubPluginReleases){
+async function platform(path:string,builds:MotePluginRegistration[]=[],releases?:GitHubPluginReleases){
   const store=new Store(path),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
   const control=createPluginControlPlatform({store,executor,host,releases:releases??new GitHubPluginReleases(join(path,'packages')),controlForScope:testPluginStorage(store).controlForScope},builds);
   const identity:ScopeIdentity={host:host.identity,packageId:'mote.control',installationId:'control-install',instanceId:'control-instance',activationId:randomUUID()};
@@ -32,7 +48,6 @@ async function platform(path:string,builds:TrustedPluginBuild[]=[],releases?:Git
   return {store,executor,host,control,handle,plugins:control.assembly,async close(){await handle.close('shutdown');await host.close();await executor.close();store.close();}};
 }
 const selection={packageId:'fixture.build',version:'1.0.0',configurationRevision:0};
-function binding(identity:ScopeIdentity):ServiceBinding{return {service:read,provider:{scope:identity,contributionId:'fixture.build.port'},revision:0};}
 
 // User failure: a lost response or two stale editors must not duplicate effects
 // or lose the acknowledgement after reopening the same private vault.
@@ -52,19 +67,18 @@ test('control intent and receipt commit atomically; replay and CAS survive resta
   assert.equal(results.filter(value=>value.status==='fulfilled').length,1);assert.equal(results.filter(value=>value.status==='rejected'&&value.reason.statusCode===409).length,1);
 });
 
-test('two actual host instances isolate leases; disable retains identity and retirement preserves state ownership',async t=>{
-  const f=await platform(directory(t),[build()]);t.after(()=>f.close());
+test('two actual host instances isolate lifecycles; disable retains identity and retirement preserves state ownership',async t=>{
+  let starts=0,disposes=0;
+  const f=await platform(directory(t),[build({entered:()=>starts++,disposed:()=>disposes++})]);t.after(()=>f.close());
   const a=await f.plugins.selectBuild('one',{...command(f.plugins.revision()),selection});
   const b=await f.plugins.selectBuild('two',{...command(f.plugins.revision()),selection});
   assert.equal(a.observed,'active');assert.equal(b.observed,'active');assert.notEqual(a.installationId,b.installationId);
-  assert.equal(f.host.snapshot().contributions.length,3,'control and both builds share the same real host');
-  const leaseA=await f.host.acquire(read,binding(a.active!.identity)),leaseB=await f.host.acquire(read,binding(b.active!.identity));
-  assert.equal(leaseA.value.read(),7);assert.equal(leaseB.value.read(),7);
+  assert.equal(starts,2);
   const disabled=await f.plugins.selectBuild('one',{...command(a.revision),selection:null});
-  assert.equal(disabled.observed,'stopped');assert.equal(disabled.installationId,a.installationId);
-  assert.throws(()=>leaseA.value.read());assert.equal(leaseB.value.read(),7);
+  assert.equal(disabled.observed,'stopped');assert.equal(disabled.installationId,a.installationId);assert.equal(disposes,1);
+  assert.equal(f.plugins.buildView('two').observed,'active');
   const next=await f.plugins.selectBuild('one',{...command(disabled.revision),selection});
-  assert.equal(next.installationId,a.installationId);assert.notEqual(next.active!.identity.activationId,a.active!.identity.activationId);
+  assert.equal(next.installationId,a.installationId);assert.equal(starts,3);
   f.plugins.references=id=>id==='one'?['submitted memory operation']:[];
   const draining=await f.plugins.selectBuild('one',{...command(next.revision),selection:null});assert.equal(draining.observed,'draining');assert.ok(draining.active);
   await assert.rejects(f.plugins.retireBuild('one',command(draining.revision)),{statusCode:409});
@@ -72,7 +86,6 @@ test('two actual host instances isolate leases; disable retains identity and ret
   const stopped=await f.plugins.selectBuild('one',{...command(draining.revision),selection:null});
   const retired=await f.plugins.retireBuild('one',command(stopped.revision));assert.equal(retired.retired,true);assert.equal(retired.installationId,a.installationId);
   await assert.rejects(f.plugins.selectBuild('one',{...command(retired.revision),selection}),{statusCode:409});
-  await leaseA.release();await leaseB.release();
 });
 
 test('restart-only selection saves intent without activation and applies only in a new host startup',async t=>{
@@ -93,13 +106,12 @@ test('restart-only selection saves intent without activation and applies only in
   assert.equal(f.plugins.buildView('foundation').observed,'stopped');assert.equal(f.plugins.buildView('foundation').restartRequired,false);assert.equal(starts,1);
 });
 
-test('missing exact dependency is blocked and receipt replay never retries a factory',async t=>{
+test('unregistered plugin build is rejected cleanly and never starts a fiber',async t=>{
   let calls=0;
-  const missing:ServiceBinding={service:read,provider:{scope:{host:{kind:'central',id:'missing-host'},packageId:'missing',installationId:'missing',instanceId:'missing',activationId:'missing'},contributionId:'missing'},revision:0};
-  const f=await platform(directory(t),[build({requires:[missing],entered:()=>calls++})]);t.after(()=>f.close());
-  const input={...command(f.plugins.revision()),selection};const result=await f.plugins.selectBuild('one',input);
-  assert.equal(result.desired!.packageId,selection.packageId);assert.equal(result.observed,'blocked');assert.equal(result.active,null);assert.deepEqual(result.blockers,['dependency_unavailable']);assert.equal(calls,0);
-  await f.plugins.selectBuild('one',input);assert.equal(calls,0);
+  const f=await platform(directory(t),[build({entered:()=>calls++})]);t.after(()=>f.close());
+  const input={...command(f.plugins.revision()),selection:{packageId:'fixture.missing',version:'1.0.0',configurationRevision:0}};
+  await assert.rejects(f.plugins.selectBuild('one',input),{statusCode:409});
+  assert.equal(calls,0);
 });
 
 function releaseFixture(path:string,hold?:{entered:()=>void;wait:Promise<void>}){
@@ -155,7 +167,7 @@ test('control JSON rows are counted and a SQLite receipt failure rolls intent, s
 // Descriptive metadata cannot make an unpublished implementation ready.
 test('missing publication cleans its lifecycle and a failed receipt is not retried on restart',async t=>{
   const path=directory(t);let starts=0,disposed=0;
-  const broken:TrustedPluginBuild={...build(),factory:()=>({prepare(){},start(){starts++;},quiesce(){},stop(){},dispose(){disposed++;}})};
+  const broken:MotePluginRegistration=build({broken:true,entered:()=>starts++,disposed:()=>disposed++});
   let f=await platform(path,[broken]);
   const result=await f.plugins.selectBuild('broken',{...command(f.plugins.revision()),selection});
   assert.equal(result.observed,'blocked');assert.equal(result.active,null);assert.equal(starts,1);assert.equal(disposed,1);
@@ -175,7 +187,7 @@ test('a release resolve returning after owner shutdown cannot persist a late pre
 });
 
 test('an unstarted restart selection does not prevent hot activation while a live restart provider is preserved',async t=>{
-  const path=directory(t),restart=build({replacement:'restart'}),hot:TrustedPluginBuild={...build(),version:'1.1.0',contribution:{...build().contribution,version:'1.1.0'}};
+  const path=directory(t),restart=build({replacement:'restart'}),hot:MotePluginRegistration=build({version:'1.1.0'});
   let f=await platform(path,[restart,hot]);t.after(()=>f.close());
   const pending=await f.plugins.selectBuild('foundation',{...command(f.plugins.revision()),selection});assert.equal(pending.active,null);
   const active=await f.plugins.selectBuild('foundation',{...command(pending.revision),selection:{...selection,version:'1.1.0'}});

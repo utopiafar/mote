@@ -17,7 +17,7 @@ import { StoreError, type EvidenceStore } from '../../evidence-store.js';
 import type { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
-import type { BundledCordisConfig, BundledPluginPage, BundledPluginRegistration } from '../../plugin-center.js';
+import type { BundledCordisConfig, MotePluginPage, MotePluginRegistration } from '../../plugin-center.js';
 import {
   createStandaloneInsightHarness,
   type CordisPluginRouteRegistration,
@@ -77,7 +77,7 @@ const BROWSING_DEFAULT_CONFIG: Readonly<Record<string, string | number | boolean
   retentionDays: 365,
 });
 
-const BROWSING_FOOTPRINT_PAGE: BundledPluginPage = Object.freeze({
+const BROWSING_FOOTPRINT_PAGE: MotePluginPage = Object.freeze({
   pageId: BROWSING_FOOTPRINT_PAGE_ID,
   route: `#/${BROWSING_FOOTPRINT_ROUTE}`,
   label: () => moteText('浏览足迹'),
@@ -406,7 +406,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
 export function createBrowsingFootprintHostPlugin(defaultEnabled = true) {
   const cordisPlugin = createBrowsingFootprintCordisPlugin();
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: BROWSING_FOOTPRINT_BUILD_ID,
     packageId: BROWSING_FOOTPRINT_PLUGIN_ID,
     name: () => moteText('浏览足迹'),
@@ -456,7 +456,7 @@ export function createBrowsingFootprintPlugin(deps: BrowsingFootprintPluginDeps)
     mount: routeRegistration.mount,
   });
 
-  const build: BundledPluginRegistration = {
+  const build: MotePluginRegistration = {
     id: BROWSING_FOOTPRINT_BUILD_ID,
     packageId: BROWSING_FOOTPRINT_PLUGIN_ID,
     name: () => moteText('浏览足迹'),

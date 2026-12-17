@@ -90,6 +90,7 @@ import {installCaptureMemoryIntake} from './capture-memory-intake.js';
 import type {LifecycleExtension,LifecycleSettings } from './memory-lifecycle.js';
 import type {WorkingMemory} from './working-memory.js';
 import {createPluginControlPlatform,pluginControlContribution,pluginControlDeclaration} from './plugin-center.js';
+import {createBundledConnectorPlugins} from './bundled-connectors.js';
 import {GitHubPluginReleases,type OfficialPluginCatalogEntry} from './plugin-release.js';
 import {OutboundExportHost} from './plugins/outbound-export-host.js';
 import {CliRuntimeHost} from './plugins/cli-runtime-host.js';
@@ -530,8 +531,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   goalsAndIdeasRef=goalsAndIdeas;
   const contextRecall=new ContextRecallService(store,evidenceReader,{ownerIdentity,cards:assistantCards,commitments:assistantCommitments});
   pluginCenter.processingHost=createProcessingPluginHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
-  pluginCenter.registerBuild(voiceprintPlugin.build);
-  pluginCenter.registerBuild(auxiliaryAsr.build);
+  pluginCenter.registerPlugin(voiceprintPlugin.registration);
+  pluginCenter.registerPlugin(auxiliaryAsr.registration);
   const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
   const memoryConfiguration=(id?:string,model?:string)=>{const selected=modelSettings.select('memory',id);return modelConfiguration(selected.id,{...selected.settings,...(model?{model}:{})},modelSettings.view().revision);};
   const disposeCaptureMemoryIntake=installCaptureMemoryIntake(store,materialMemoryWork,input=>modelAuthorizationHost.capture(input));
@@ -673,6 +674,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {connectors}=await assembleConnectors({app,resources,pluginStorage:foundation.pluginStorage,backendContext,memoryRecipeSettings,diagnostics,memoryStrategies,files,sources,store,evidenceReader,materials,sourcePipelines,materialOrganizers:materialOrganizer,processing:workflows,bootstrap:facts,configService,validOwnerBearer:header=>validBearer({headers:{authorization:header}}),connections,authorizationPlatform,externalCalendar:workDomains.externalCalendar,connectorTesting:dependencies?.connectorTesting,additionalManifests:dependencies?.connectorManifests});
   // Official connector packages install through Plugin Center into this live host.
   pluginCenter.connectorHost=connectors;
+  for(const connectorPlugin of createBundledConnectorPlugins(()=>pluginCenter.connectorHost)){
+    pluginCenter.registerPlugin(connectorPlugin);
+  }
   earlyCordisServices.connectors.bindHost(connectors);
   // Built-in Google/Lark calendar writes stay deployment connectors: they reuse
   // the same Central target, host dispatch and receipt path, and never appear in
@@ -976,7 +980,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     createSpendingLedgerHostPlugin(),
     createTimeAllocationHostPlugin(),
   ]){
-    pluginCenter.registerBundledPlugin(insightPlugin.build);
+    pluginCenter.registerPlugin(insightPlugin.build);
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));
   }
   migrateLegacyInsightTables(store.db,pluginCenter);

@@ -251,9 +251,9 @@ for(const action of ['cancel','stop','invalidate'] as const)test(`${action} fenc
 });
 
 test('local-image asset repair leaves selection unchanged and the existing plugin refresh reloads verified bytes into an owned worker',async t=>{
- const {readFile}=await import('node:fs/promises'),{PluginHost}=await import('@mote/plugin-host'),Fastify=(await import('fastify')).default;
+ const {readFile}=await import('node:fs/promises'),{Context}=await import('@deepseek-ai/cordis'),Fastify=(await import('fastify')).default;
  const {mediaModelsFeature}=await import('../src/features/media.js');
- const {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImageProcessingSelection,localImageProcessingDeclaration}=await import('../src/plugins/local-image-processing.js');
+ const {createLocalImageProcessing,localImageProcessingSelection}=await import('../src/plugins/local-image-processing.js');
  const f=await lifecycle(t);if(!f.supported.includes('local-image')){t.skip('local image workers require Apple Silicon');return;}
  const installed=await installedAssets(t,f,'local-image'),preparation=f.make({assets:installed.assets}),script=join(f.scripts,'vlm-server.py');
  // Only inference/dependency loading is generated. The physical child runs the
@@ -262,10 +262,10 @@ test('local-image asset repair leaves selection unchanged and the existing plugi
  await writeFile(script,`import sys\nsys.path.insert(0,${JSON.stringify(scripts)})\nfrom mote_vlm import verify_assets\nverify_assets(sys.argv[sys.argv.index('--model-root')+1],${JSON.stringify([[installed.file.name,installed.file.size,installed.file.sha256]])})\n`+original);
  await f.prepare({repository:f.repository,directory:f.runtimeRoot,role:'local-image',signal:new AbortController().signal});
  await writeFile(installed.path,Buffer.alloc(installed.bytes.length,1));assert.equal(installed.assets.ready('local-image'),true);
- const host=new PluginHost({kind:'central',id:'generated-image-repair'});t.after(()=>host.close());
+ const ctx=new Context();t.after(()=>ctx.fiber.dispose());
  const desired=localImageProcessingSelection;
  const local=createLocalImageProcessing({desired:()=>desired,modelStatus:async()=>({...installed.assets.status('local-image'),runtimeReady:(await preparation.status('local-image')).runtimeReady}),createWorker:()=>({prepare(){},async start(){await preparation.start('local-image',false);const status=await settled(preparation,'local-image');if(!status.runtimeReady)throw Error('Generated worker rejected corrupt bytes');},quiesce(){},stop:async()=>{await preparation.stop('local-image');},dispose(){}})});
- await host.install({identity:{host:host.identity,packageId:desired.packageId,installationId:'generated-image-repair',instanceId:LOCAL_IMAGE_PROCESSING_INSTANCE,activationId:'generated-first'},contributions:[localImageProcessingDeclaration],factory:local.factory});
+ await ctx.plugin(local.cordisPlugin as any,{configuration:{},onReconfigure:()=>{}});
  assert.deepEqual(local.port.state(),{enabled:true,state:'failed',reason:'worker_unavailable'});
  assert.equal((await preparation.status('local-image')).runtimeReady,false);
  const app=Fastify();mediaModelsFeature({mediaAssets:installed.assets,runtimeStatus:async()=>({runtimeReady:false})}).mount(app,{} as never);t.after(()=>app.close());
@@ -276,7 +276,7 @@ test('local-image asset repair leaves selection unchanged and the existing plugi
  assert.equal((await preparation.status('local-image')).runtimeReady,false);
  assert.deepEqual(await local.port.refresh(),{enabled:true,state:'ready'},'the existing explicit plugin retry starts a freshly verified child');
  assert.equal((await preparation.status('local-image')).runtimeReady,true);
- const pid=Number(await f.waitFile('local-image.pid'));await host.close();assert.equal(gone(pid),true);
+ const pid=Number(await f.waitFile('local-image.pid'));await ctx.fiber.dispose();assert.equal(gone(pid),true);
 });
 
 test('stopping during explicit model verification cancels it before a late result can restart the owned worker',async t=>{
