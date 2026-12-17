@@ -3,14 +3,14 @@ import {hasMemoryImageProof,memoryImageReadReceipts} from './memory-image-proof.
 import {AgentResponseError} from '@mote/agent';
 import {MemoryOutputValidationError} from './memory.js';
 import {validationLocation,validationProblem,withAuthorityKeyGuard,type MemoryCoverageLinkChange,type MemoryValidationDetails} from './memory-validation.js';
-import type {AmbientContext,AttributionContext,QueryResult} from '@mote/shared';
+import type {AmbientContext,AttributionContext,ContentHash,DraftCacheKey,QueryResult} from '@mote/shared';
 
 const optionalNullish=<T extends z.ZodTypeAny>(schema:T)=>z.preprocess(value=>value===null?undefined:value,schema.optional());
 export const memoryWorkPackageSchema=z.object({id:z.string().min(1).max(200),goal:z.string().min(1).max(2000),instruction:z.string().min(1).max(4000),inputs:z.array(z.object({materialId:z.string().max(128),ref:z.string().max(256),sourceId:z.string().max(256),inputKey:z.string().max(256),scope:z.string().max(128),contextTime:z.string().datetime({offset:true}),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).max(8).optional()}).strict();
 export type MemoryWorkPackage=z.infer<typeof memoryWorkPackageSchema>;
 export const memoryOwnerQuestionSchema=withAuthorityKeyGuard(z.object({prompt:z.string().trim().min(1).max(2000),choices:z.array(withAuthorityKeyGuard(z.object({id:z.string().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),label:z.string().trim().min(1).max(300),answer:z.string().trim().min(1).max(1000)}))).max(8).default([]),evidence:z.array(withAuthorityKeyGuard(z.object({id:z.string().min(1).max(256),quote:z.string().min(1).max(2000),offset:optionalNullish(z.number().int().min(0).safe())}))).min(1).max(8),reason:optionalNullish(z.string().max(2000))}));
 export type MemoryOwnerQuestion=z.infer<typeof memoryOwnerQuestionSchema>;
-export type MemoryWorkMember={key:string;anchor?:string;id:string;offset:number;length:number;fingerprint:string;imageTarget?:{originalSha256:string};materialRef?:string;inputKey?:string;scope?:string;contextTime?:string;sourceId?:string;attributionContext?:AttributionContext;ambientContext?:AmbientContext;state:'pending'|'checked'|'no_candidates'|'failed'|'stale'|'needs_context'|'needs_owner_input'|'incomplete';memoryIds:string[];reason?:string;contextRefs?:string[];question?:MemoryOwnerQuestion;questionId?:string;continuationBatchIds?:string[]};
+export type MemoryWorkMember={key:string;anchorKey:ContentHash;draftCacheKey?:DraftCacheKey;anchor?:string;id:string;offset:number;length:number;fingerprint:string;imageTarget?:{originalSha256:string};materialRef?:string;inputKey?:string;scope?:string;contextTime?:string;sourceId?:string;attributionContext?:AttributionContext;ambientContext?:AmbientContext;state:'pending'|'checked'|'no_candidates'|'failed'|'stale'|'needs_context'|'needs_owner_input'|'incomplete';memoryIds:string[];reason?:string;contextRefs?:string[];question?:MemoryOwnerQuestion;questionId?:string;continuationBatchIds?:string[]};
 export type MemoryWorkInspection={batchId:string;reviewRunId?:string;targets:MemoryWorkMember[];contextMembers:MemoryWorkMember[]};
 export function memoryTargetAnchor(index:number):string{return 'T'+String(index+1).padStart(2,'0');}
 export const memoryCoverageKeySchema=z.string().regex(/^(?:[a-f0-9]{64}|T(?:0[1-9]|[1-9]\d{1,3})|member_(?:0|[1-9]\d*))$/);
@@ -43,6 +43,7 @@ export function readMemoryWorkCoverage(result:QueryResult,members:MemoryWorkMemb
  const memberLookup=new Map<string,MemoryWorkMember>();
  for(const [index,member] of members.entries()){
   memberLookup.set(member.key,member);
+  if(member.anchorKey&&member.anchorKey!==member.key)memberLookup.set(member.anchorKey,member);
   const anchor=member.anchor??memoryTargetAnchor(index);
   if(!memberLookup.has(anchor))memberLookup.set(anchor,member);
   const wireAlias='member_'+index;

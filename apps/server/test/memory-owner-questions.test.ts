@@ -3,10 +3,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readMemoryWorkCoverage,memoryWorkInstruction,type MemoryWorkMember,type MemoryOwnerQuestion} from '../src/memory-work-contract.js';
 import {reviewMemory} from '../src/memory-review.js';
-import {onboardingViewSchema,type QueryResult} from '@mote/shared';
+import {onboardingViewSchema,type ContentHash,type QueryResult} from '@mote/shared';
 
 const original='Speaker A: I felt pressured at work. Speaker A: Could you describe what happened? Participant: My name is Rowan.';
-const member:MemoryWorkMember={key:'a'.repeat(64),id:'generated-evidence',offset:0,length:original.length,fingerprint:'b'.repeat(64),state:'pending',memoryIds:[]};
+const member:MemoryWorkMember={key:'a'.repeat(64),anchorKey:'a'.repeat(64) as ContentHash,id:'generated-evidence',offset:0,length:original.length,fingerprint:'b'.repeat(64),state:'pending',memoryIds:[]};
 const question:MemoryOwnerQuestion={prompt:'Are you the person describing pressure at work, the person responding, or neither?',choices:[{id:'describing',label:'Describing the pressure',answer:'I am the person describing the pressure.'},{id:'responding',label:'Responding',answer:'I am the person responding.'},{id:'neither',label:'Neither',answer:'I did not participate.'}],evidence:[{id:member.id,quote:'I felt pressured at work.'}],reason:'The transcript mixes both roles under one label and does not establish owner correspondence.'};
 const output=(coverage:unknown,memories:unknown[]=[]):QueryResult=>({runId:'generated-run',answer:JSON.stringify({memories,coverage,capacity:{saturated:false}}),citations:[],trace:[]});
 const ownerRow=(changes:Record<string,unknown>={})=>({key:member.key,state:'needs_owner_input',candidateIndexes:[],question,...changes});

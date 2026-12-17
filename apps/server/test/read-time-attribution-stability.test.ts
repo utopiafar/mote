@@ -8,13 +8,13 @@ import {
   ambientContextSchema,
   attributionContextSchema,
   formatEvidenceRef,
-  hasMeaningfulAttribution,
   ownerIdentityConfigSchema,
   type AmbientContext,
   type AttributionContext,
   type QueryInput,
   type QueryResult,
 } from '@mote/shared';
+import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {buildApp} from '../src/app.js';
 import {identityConfigSchema,type ConfigurationPlatformOptions} from '../src/config.js';
 import {importMemoryProgress} from '../src/import-memory-progress.js';

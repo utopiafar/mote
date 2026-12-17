@@ -15,6 +15,12 @@ type PrivatePayload={title:string;prompt:string;reason?:string;evidence:OwnerQue
 type StoredQuestion=Omit<OwnerQuestion,'title'|'prompt'|'reason'|'evidence'|'choices'|'messages'|'outcome'>&{installationEpoch:string;private?:string};
 type Row={id:string;identity:string;json:string;updated_at?:string};
 const providerKey=(ref:OwnerQuestionProviderRef)=>JSON.stringify([ref.id,ref.version]);
+/** In-memory obsolete projection for strictly read-only GET/page inspection.
+ * Never mutates SQLite or triggers retirement of stored declarations on read. */
+function projectObsoleteQuestion(question:OwnerQuestion):OwnerQuestion {
+ const {reason:_reason,outcome:_outcome,continuationId:_continuationId,...rest}=question;
+ return {...rest,state:'obsolete',title:'',prompt:'',evidence:[],choices:[],messages:[]};
+}
 
 /** Durable owner questions never occupy an executor/model slot while awaiting a reply.
  * Semantic decisions and continuation writes belong to exact installed providers. */
@@ -60,11 +66,22 @@ export class OwnerQuestions {
   const json=this.encode(record,installationEpoch);
   this.store.db.prepare('UPDATE owner_questions SET json=?,updated_at=? WHERE id=?').run(json,record.question.updatedAt,record.question.id);
  }
- private current(id:string):{record:OwnerQuestionRecord;stored:StoredQuestion;provider?:OwnerQuestionProvider}{
+ /** Strictly read-only inspection: never writes `obsolete` to SQLite or fires
+  * declaration-retirement triggers. Callers mutating state use `currentForWrite`. */
+ private inspect(id:string):{record:OwnerQuestionRecord;stored:StoredQuestion;provider?:OwnerQuestionProvider}{
   const value=this.decode(this.row(id)),provider=this.providers.get(providerKey(value.record.question.provider));
   if(value.record.question.state==='obsolete')return {...value};
   // An absent plugin is temporarily unavailable. A replaced install cannot accept old questions.
-  if(provider&&(provider.installationEpoch!==value.stored.installationEpoch||!provider.validate(value.record))){this.obsolete(id);return this.current(id);}
+  if(provider&&(provider.installationEpoch!==value.stored.installationEpoch||!provider.validate(value.record))){
+   return {record:{question:projectObsoleteQuestion(value.record.question),context:undefined},stored:value.stored};
+  }
+  return {...value,provider};
+ }
+ /** Write-path validation used by `reply()`. Persists `obsolete` when invalid. */
+ private currentForWrite(id:string):{record:OwnerQuestionRecord;stored:StoredQuestion;provider?:OwnerQuestionProvider}{
+  const value=this.decode(this.row(id)),provider=this.providers.get(providerKey(value.record.question.provider));
+  if(value.record.question.state==='obsolete')return {...value};
+  if(provider&&(provider.installationEpoch!==value.stored.installationEpoch||!provider.validate(value.record))){this.obsolete(id);return this.inspect(id);}
   return {...value,provider};
  }
  create(ref:OwnerQuestionProviderRef,input:OwnerQuestionCreate):OwnerQuestion {
@@ -83,7 +100,7 @@ export class OwnerQuestions {
    return question;
   });
  }
- get(id:string):OwnerQuestion {return structuredClone(this.current(id).record.question);}
+ get(id:string):OwnerQuestion {return structuredClone(this.inspect(id).record.question);}
  page(args:{state?:OwnerQuestion['state']|OwnerQuestion['state'][];operationId?:string;operationIds?:string[];workId?:string;materialId?:string;limit?:number;cursor?:string}={}):OwnerQuestionPage {
   const selected=z.object({state:z.union([ownerQuestionStateSchema,z.array(ownerQuestionStateSchema).min(1).max(5)]).optional(),operationId:z.string().max(512).optional(),operationIds:z.array(z.string().min(1).max(512)).min(1).max(100).optional(),workId:z.string().max(512).optional(),materialId:z.string().max(256).optional(),limit:z.number().int().min(1).max(100).default(30),cursor:z.string().max(1000).optional()}).strict().parse(args);
   const conditions:string[]=[],parameters:(string|number)[]=[];
@@ -127,8 +144,10 @@ export class OwnerQuestions {
      let question:OwnerQuestion;
      if(entry.provider){
       const ok=entry.provider.validateMany?entry.valid:(entry.valid&&entry.provider.validate(entry.decoded.record));
-      if(!ok){this.obsolete(cursor.id);question=structuredClone(this.current(cursor.id).record.question);}
-      else question=structuredClone(entry.decoded.record.question);
+      // Read paths must stay strictly read-only: project invalid questions as
+      // obsolete in memory without calling `this.obsolete(id)` or retiring
+      // associated declarations in SQLite.
+      question=ok?structuredClone(entry.decoded.record.question):projectObsoleteQuestion(entry.decoded.record.question);
      }else{
       question=structuredClone(entry.decoded.record.question);
      }
@@ -240,7 +259,7 @@ export class OwnerQuestions {
  }
  private async performReply(id:string,reply:OwnerQuestionReply,hash:string):Promise<OwnerQuestion>{
   if(this.receipt(id,reply,hash))return this.get(id);
-  const initial=this.current(id),record=structuredClone(initial.record),provider=initial.provider;
+  const initial=this.currentForWrite(id),record=structuredClone(initial.record),provider=initial.provider;
   if(record.question.state==='obsolete')throw new StoreError('Owner question is obsolete',409);
   if(!provider)throw new StoreError('Owner question provider unavailable',409);
   if(record.question.state==='answered'||record.question.revision!==reply.expectedRevision)throw new StoreError('Owner question changed; reload before answering',409);
@@ -248,10 +267,10 @@ export class OwnerQuestions {
   if(reply.choiceId){const choice=record.question.choices.find(choice=>choice.id===reply.choiceId);if(!choice)throw new StoreError('Owner question choice is no longer available',409);resolved.answer=choice.answer;}
   const prepared:OwnerQuestionAnswer|undefined=reply.action==='defer'?undefined:ownerQuestionAnswerSchema.parse(await provider.answer(record,resolved));
   // Preparation may await a model; recheck before entering the transaction and again before writes.
-  this.current(id);
+  this.currentForWrite(id);
   return this.transaction(()=>{
    if(this.receipt(id,reply,hash))return this.get(id);
-   const current=this.current(id);
+   const current=this.currentForWrite(id);
    if(current.record.question.state==='obsolete'||current.record.question.revision!==reply.expectedRevision||current.provider!==provider||current.stored.installationEpoch!==provider.installationEpoch)throw new StoreError('Owner question changed while interpreting the answer',409);
    const value=structuredClone(current.record),question=value.question,at=this.now();
    let outcome=prepared;

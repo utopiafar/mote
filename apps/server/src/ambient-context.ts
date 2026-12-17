@@ -7,13 +7,14 @@ import {
   type AmbientOwnerIdentity,
   type AmbientVoiceprintSpeaker,
 } from '@mote/shared';
+import {selectMatchedKnownPeople,type MatchedKnownPerson} from '@mote/shared/fingerprints';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {OwnerIdentityService} from './owner-identity.js';
 import type {VoiceprintService} from './voiceprints.js';
 
 export interface AmbientContextResolverOptions {
   readonly store:Pick<Store,'db'>;
-  readonly ownerIdentity?:Pick<OwnerIdentityService,'attributionSnapshot'|'resolveCallContext'>;
+  readonly ownerIdentity?:Pick<OwnerIdentityService,'attributionSnapshot'|'resolveCallContext'>&Partial<Pick<OwnerIdentityService,'get'>>;
   readonly voiceprints?:Pick<VoiceprintService,'getCallAttributions'>;
 }
 
@@ -194,6 +195,43 @@ export class AmbientContextResolver {
       this.captureIdsForEvidence(evidenceId),
       fallbackTitle?[fallbackTitle]:undefined,
     );
+  }
+
+  /** Return only `knownPeople` referenced by this evidence's call context,
+   * voiceprint labels, title, or text so unrelated contact edits do not churn
+   * unrelated extract -> review draft cache keys. */
+  resolveMatchedKnownPeople(
+    evidenceId:string,
+    ambient?:AmbientContext,
+    text?:string,
+    fallbackTitle?:string,
+  ):MatchedKnownPerson[] {
+    const knownPeople=this.options.ownerIdentity?.get?.().knownPeople;
+    if(!knownPeople?.length)return [];
+    const titles:string[]=[];
+    if(fallbackTitle)titles.push(fallbackTitle);
+    const captureIds=[...new Set(this.captureIdsForEvidence(evidenceId))].slice(0,MAX_CAPTURE_IDS);
+    if(captureIds.length&&this.hasTable('captures')){
+      const titleStmt=(this.captureTitleStmt??=this.options.store.db.prepare(
+        "SELECT json_extract(json,'$.windowTitle') AS title FROM captures WHERE id=?",
+      ));
+      for(const captureId of captureIds){
+        const row=titleStmt.get(captureId) as {title?:string|null}|undefined;
+        if(typeof row?.title==='string'&&row.title)titles.push(row.title);
+      }
+    }
+    const call=ambient?.callParticipantContext;
+    const contactNames=[
+      call?.contactName,
+      call?.knownPersonName,
+      ...(ambient?.voiceprintSpeakers??[]).filter(speaker=>speaker.role==='contact').map(speaker=>speaker.name),
+    ];
+    return selectMatchedKnownPeople(knownPeople,{
+      contactNames,
+      phoneNumbers:call?.phoneNumber?[call.phoneNumber]:[],
+      titles,
+      text,
+    });
   }
 
   /** Resolve a per-ID map of ambient contexts sharing one `ownerIdentity` snapshot. */

@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import type {QueryInput} from '@mote/agent';
-import type {QueryResult} from '@mote/shared';
+import type {ContentHash,QueryResult} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {materialId} from '../src/materials.js';
@@ -15,7 +15,7 @@ import {resolveMemoryFeedbackPlan,validMemoryFeedbackGroup,validMemoryFeedbackPl
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
 
 const at='2026-10-13T00:00:00Z';
-const member=(index:number):MemoryWorkMember=>({key:sha256('generated-range-'+index),id:randomUUID(),offset:0,length:30,fingerprint:sha256('generated-original-'+index),state:'pending',memoryIds:[]});
+const member=(index:number):MemoryWorkMember=>{const key=sha256('generated-range-'+index);return {key,anchorKey:key as ContentHash,id:randomUUID(),offset:0,length:30,fingerprint:sha256('generated-original-'+index),state:'pending',memoryIds:[]};};
 test('feedback keeps large exact target/context sets and partitions without a group-count quota',()=>{
  const targets=Array.from({length:80},(_,index)=>member(index)),context=Array.from({length:80},(_,index)=>member(index+80));
  const request:MemoryFeedbackRequest={jobId:'generated-job',batchId:'generated-batch',round:1,contextTime:at,targets,authorized:[...targets,...context],coverage:targets.map(target=>({key:target.key,state:'needs_context',candidateIndexes:[],contextRefs:[context.at(-1)!.key]})),requireNewContext:true};

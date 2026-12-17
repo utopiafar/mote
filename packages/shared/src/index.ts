@@ -228,6 +228,18 @@ export * from './page-contracts.js';
 export * from './workspace-template.js';
 
 export * from './material-context.js';
+export type {
+  ContentHash,
+  InputStamp,
+  DraftCacheKey,
+  ContentHashInput,
+  InputStampInput,
+  DraftCacheKeyInput,
+  RecipePin,
+  MatchedKnownPerson,
+  AmbientContextSlice,
+  SelfProfileInput,
+} from './fingerprints.js';
 export type {PluginAction,CapabilityState,PluginCapability,PluginSource,PluginConfigurationField,PluginCatalogGroup,PluginCatalogEntry,PluginSourceContribution,PluginPackageView,PluginInstanceView,PluginReleasePreview,PluginCenterView,PluginBuildSelection,PluginBuildObserved,PluginBuildView,MemoryControlAction,MemoryModuleBinding,MemoryPlanView,MemoryPreparationView,MemoryBindingView,PluginCommand} from './plugin-center.js';
 export {pluginInstanceActionSchema,pluginInstanceCommandSchema} from './plugin-center.js';
 export type {PluginPresentationInventory,PluginPresentationInstance} from './plugin-center.js';

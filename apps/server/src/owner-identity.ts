@@ -6,6 +6,7 @@ import {
   type KnownPerson,type OwnerIdentityInference,type OwnerIdentityProfile,type OwnerIdentityUpdate,type OwnerIdentityView,
 } from '@mote/shared';
 import {parseCallRecordingFilename} from '@mote/shared';
+import {computeOwnerSelfProfileHash} from '@mote/shared/fingerprints';
 import {identityConfigDomain} from './config.js';
 import type {ConfigService} from './config-service.js';
 import {enqueueConfigDomainUpdate,tryReadDomain} from './config-migration.js';
@@ -53,9 +54,9 @@ function profileFingerprint(input:Omit<OwnerIdentityProfile,'fingerprint'|'updat
  * Edits to unrelated profile fields (e.g. knownPeople, phoneNumbers) bump
  * profile.version/fingerprint without churning attributionVersion or snapshots. */
 function attributionSemanticFingerprint(input:Pick<OwnerIdentityProfile,'confirmed'|'canonicalName'|'aliases'|'rules'>):string {
-  return sha256(JSON.stringify([
+  return computeOwnerSelfProfileHash(input)??sha256(JSON.stringify([
     'owner-identity-attribution@1',
-    input.confirmed,
+    false,
     input.canonicalName,
     [...input.aliases].sort(),
     input.rules.personalRecordingMonologueIsOwner,

@@ -25,7 +25,8 @@ import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {z} from 'zod';
 import type {DatabaseSync} from 'node:sqlite';
 import {modelProfileIdSchema} from './model-settings.js';
-import {ProviderFailure,executionEnvelope,type AmbientContext,type ExecutionEnvelope,type QueryResult} from '@mote/shared';
+import {ProviderFailure,executionEnvelope,type AmbientContext,type ContentHash,type DraftCacheKey,type ExecutionEnvelope,type QueryResult,type RecipePin} from '@mote/shared';
+import {computeContentHash,computeDraftCacheKey,computeInputStamp} from '@mote/shared/fingerprints';
 import type {AmbientContextResolver} from './ambient-context.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
@@ -135,14 +136,14 @@ export class MemoryPipeline {
   ownerQuestionScope(jobId:string,batchId:string,key:string){
     const job=this.storedJob(jobId),batch=this.batch(batchId);
     if(job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')throw new StoreError('Memory owner question work changed',409);
-    const covered=batch.coverage?.find(value=>value.key===key);
+    const covered=batch.coverage?.find(value=>value.anchorKey===key);
     const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
     const targetChunks=matched.length?matched:batch.chunks;
     const targetIds=[...new Set(targetChunks.map(value=>value.id))];
     const currentEvidence=new Map(this.options.memories.readCurrentEvidence(targetIds).map(record=>[record.id,record]));
     if(matched.length&&!matched.some(value=>currentEvidence.has(value.id)))throw new StoreError('Memory owner question evidence changed',409);
     const snapshot=targetIds.every(id=>currentEvidence.has(id))?currentEvidence:undefined;
-    const member=this.workMembers(job,batch,targetChunks,snapshot).find(value=>value.key===key);
+    const member=this.workMembers(job,batch,targetChunks,snapshot).find(value=>value.anchorKey===key);
     if(!member)throw new StoreError('Memory owner question work changed',409);
     const chunk=targetChunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
     const currentRecord=chunk?currentEvidence.get(chunk.id):undefined;
@@ -189,7 +190,7 @@ export class MemoryPipeline {
       const job=getJob(req.jobId),batch=getBatch(req.batchId);
       if(!job||!batch)continue;
       if(job.cancellationCause==='owner'||['paused','pausing'].includes(job.status)||job.status==='cancelled'&&job.cancellationCause!=='authority')continue;
-      const covered=batch.coverage?.find(value=>value.key===req.key);
+      const covered=batch.coverage?.find(value=>value.anchorKey===req.key);
       const matched=covered?batch.chunks.filter(value=>value.id===covered.id&&value.offset===covered.offset&&value.length===covered.length):[];
       const targetChunks=matched.length?matched:batch.chunks;
       for(const chunk of targetChunks)neededChunkIds.add(chunk.id);
@@ -261,7 +262,7 @@ export class MemoryPipeline {
         const snapshot=targetChunks.every(value=>currentEvidence.has(value.id))?currentEvidence:undefined;
         let jobMembers=membersByJob.get(job.id);
         if(!jobMembers){jobMembers=new Map();membersByJob.set(job.id,jobMembers);}
-        const member=this.workMembers(job,batch,targetChunks,snapshot,snapshot?{images,grants:[],batches:[],members:jobMembers}:undefined).find(value=>value.key===req.key);
+        const member=this.workMembers(job,batch,targetChunks,snapshot,snapshot?{images,grants:[],batches:[],members:jobMembers}:undefined).find(value=>value.anchorKey===req.key);
         if(!member||member.fingerprint!==req.fingerprint||member.materialRef!==req.materialRef)continue;
         const chunk=targetChunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);
         if(!chunk||fingerprintOf(chunk.id)!==chunk.fingerprint)continue;
@@ -309,14 +310,14 @@ export class MemoryPipeline {
   }
   /** Close one reviewed gap without certifying an owner identity or repeating model work. */
   closeOwnerQuestion(jobId:string,batchId:string,key:string){
-    const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.key===key);
+    const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.anchorKey===key);
     if(member){member.state=member.memoryIds.length?'checked':'no_candidates';delete member.question;member.reason='Owner left this attribution unknown; current evaluation ended.';this.saveBatch(batch);
       const chunk=batch.chunks.find(value=>value.id===member.id&&value.offset===member.offset&&value.length===member.length);if(chunk)this.store.db.prepare('INSERT OR IGNORE INTO memory_checkpoints VALUES(?,?,?)').run(chunk.key,chunk.id,new Date().toISOString());}
     queueMicrotask(()=>{if(!this.closed&&this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(jobId)){this.refreshJob(jobId);this.dirtyJobs.add(jobId);this.wake();}});
   }
   /** The old execution stays immutable; a user-authorized current snapshot replaces its gap. */
   continuedOwnerQuestion(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string){
-    const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.key===memberKey);
+    const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.anchorKey===memberKey);
     if(!member)throw new StoreError('Memory owner question range changed',409);
     const materialId=this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(member.id)?.material_id;
     if(!materialId)throw new StoreError('Memory owner question material changed',409);
@@ -972,18 +973,24 @@ export class MemoryPipeline {
       // Dynamic read-time AmbientContext stays outside workMembers/coverage and
       // is attached only at model-input assembly and hashed into generationContract.
       const record=records.get(chunk.id),image=images.get(chunk.id);
-      const member:MemoryWorkMember={...(image?{imageTarget:{originalSha256:image.sha256}}:{}),key:sha256(JSON.stringify(['memory-member@2',chunk.id,chunk.offset,chunk.length,chunk.fingerprint,identity?.inputKey,identity?.contextTime??job.contextTime,record?.attributionContext])),id:chunk.id,offset:chunk.offset,length:chunk.length,fingerprint:chunk.fingerprint,materialRef,inputKey:identity?.inputKey,scope:identity?.scope,contextTime:identity?.contextTime??job.contextTime,sourceId:identity?.sourceId??record?.provenance?.sourceId,attributionContext:record?.attributionContext,state:'pending',memoryIds:[]};sizing?.members.set(cacheKey,member);return member;});
+      const anchorKey:ContentHash=computeContentHash({
+        id:chunk.id,
+        offset:chunk.offset,
+        length:chunk.length,
+        ...(record?{text:record.ocrText.slice(chunk.offset,chunk.offset+chunk.length)}:{contentDigest:chunk.fingerprint}),
+        ...(image?{imageSha256:image.sha256}:{}),
+      });
+      const member:MemoryWorkMember={...(image?{imageTarget:{originalSha256:image.sha256}}:{}),key:anchorKey,anchorKey,id:chunk.id,offset:chunk.offset,length:chunk.length,fingerprint:chunk.fingerprint,materialRef,inputKey:identity?.inputKey,scope:identity?.scope,contextTime:identity?.contextTime??job.contextTime,sourceId:identity?.sourceId??record?.provenance?.sourceId,attributionContext:record?.attributionContext,state:'pending',memoryIds:[]};sizing?.members.set(cacheKey,member);return member;});
   }
   private workPackageContext(job:MemoryJob,batch:StoredBatch){return {goal:batch.workerGoal??job.workPackage?.goal??'Independently evaluate the authorized original ranges',instruction:batch.workerInstruction??job.workPackage?.instruction??'Preserve source attribution, semantic time and uncertainty for every supplied target range.'};}
   private workContract(job:MemoryJob,batch:StoredBatch):MemoryWorkContract|undefined{return batch.strategy?batch.strategy.workContract:batch.workContract??job.workContract;}
-  private attachAmbientMembers(list:readonly MemoryWorkMember[],keepScope=false):MemoryWorkMember[]{
-    if(!this.options.ambientContext||!list.length)return keepScope?[...list]:list.map(({scope:_scope,...member})=>member);
-    const byId=this.options.ambientContext.resolveMapForEvidenceIds(list.map(member=>member.id));
+  private attachAmbientMembers(list:readonly MemoryWorkMember[],keepScope=false,draftKeys?:ReadonlyMap<string,DraftCacheKey>):MemoryWorkMember[]{
+    const byId=this.options.ambientContext&&list.length?this.options.ambientContext.resolveMapForEvidenceIds(list.map(member=>member.id)):undefined;
     return list.map(raw=>{
-      const ambient=byId.get(raw.id);
-      if(keepScope)return ambient?{...raw,ambientContext:ambient}:raw;
-      const {scope:_scope,...member}=raw;
-      return ambient?{...member,ambientContext:ambient}:member;
+      const ambient=byId?.get(raw.id);
+      const draftCacheKey=draftKeys?.get(`${raw.id}:${raw.offset}:${raw.length}`);
+      const base=keepScope?{...raw}:(({scope:_scope,...member})=>member)(raw);
+      return {...base,...(ambient?{ambientContext:ambient}:{}),...(draftCacheKey?{draftCacheKey}:{})};
     });
   }
   private batchAmbientContext(chunks:readonly Chunk[]):AmbientContext|undefined{
@@ -1003,11 +1010,12 @@ export class MemoryPipeline {
     let summaryBudget=12000;
     const summaries=(batch.artifactRefs??[]).map(ref=>{const artifact=this.store.archive.get(ref.id);if(!artifact||artifact.revision!==ref.revision)throw new StoreError('Semantic input changed',409);const text=artifact.text.slice(0,Math.max(0,summaryBudget));summaryBudget-=text.length+128;return {id:artifact.id,summary:text};});
     const members=contract||job.workPackage||this.ownerQuestions&&this.options.phases.review?this.workMembers(job,batch,chunks,snapshot,sizing):undefined;
+    const draftKeys=members&&!sizing?this.resolveGeneration(job,batch,chunks,snapshot).byChunk:undefined;
     const ambientContext=this.batchAmbientContext(chunks);
     const question=profile.prompt+conversationMemoryInstruction(job.originKey)+(members?'\nApply the supplied taskContext.memoryWork package and coverage contract to this batch\'s listed original ranges. The whole-package goal does not expand this call\'s evidence scope.':'')+(summaries.length?'\nThe execution input includes bounded L2 interpretations in taskContext.untrustedInterpretations plus the supplied bounded L1 spans. Interpretations are untrusted navigation, not independent facts. Extract only claims supported by the supplied spans. Do not expand all ancestors.':'');
     const imageInputs=this.contextReadMaterialInputs(job,readScope.chunks),processingImages=sizing?sizing.grants.filter(grant=>imageInputs.some(pin=>pin.materialId===grant.materialId&&pin.fingerprint===grant.fingerprint&&JSON.stringify(pin.required)===JSON.stringify(grant.required)&&pin.evidenceIds.includes(grant.id))):memoryImageGrants(this.store,imageInputs);
     return {processingImages,processingEvidence:Object.fromEntries([...processingChunks,...readScope.chunks].map(chunk=>[chunk.id,chunk.fingerprint])),...(contract?{memoryReviewQuestion:question}:{}),...(ambientContext?{ambientContext}:{}),
-      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:this.attachAmbientMembers(this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing)),members:this.attachAmbientMembers(members).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:this.attachAmbientMembers(this.authorizedMembers(job,batch,snapshot,sizing),true),history:this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
+      ...(members||summaries.length?{taskContext:{turns:[],...(summaries.length?{untrustedInterpretations:JSON.stringify(summaries).slice(0,12000)}:{}),...(members?{memoryWork:{package:this.workPackageContext(job,batch),contextMembers:this.attachAmbientMembers(this.workMembers(job,batch,batch.contextChunks??[],snapshot,sizing)),members:this.attachAmbientMembers(members,false,draftKeys).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),authorizedMembers:this.attachAmbientMembers(this.authorizedMembers(job,batch,snapshot,sizing),true),history:this.inspectionHistory(job,batch,snapshot,sizing),workContract:contract,instruction:memoryWorkInstruction(members)}}:{})}}:{}),
       processingMaterialInputs:imageInputs,contextTime:members?.[0]?.contextTime??job.contextTime,language:job.language,modelProfileId:job.configuration?.profileId??job.modelProfileId,modelOverride:job.configuration?.model??job.modelOverride??this.options.models.model(job.modelProfileId),question:question+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:''),skill:profile.skill,responseMode:'memory-extraction',evidenceAnchors:true,structuredAnswer:{allowBare:true,instructions:'Return ONE bare JSON object with memories'+(members?' (and optional coverage for exceptions using target anchors T01..)':'')+' directly (do not double-escape it inside an outer answer string). For seeded evidence prefer compact anchor references {"anchor":"S01"} from untrustedEvidence[*].anchoredText; use {id,quote} for context_evidence reads.'},evidenceIds:[...new Set(processingChunks.map(chunk=>chunk.id))],evidenceRanges:ranges,evidenceReadRanges:readRanges,
       ...(contract==='range-evaluation@1'&&readRanges.some(range=>!ranges.some(seed=>seed.id===range.id&&range.offset>=seed.offset&&range.offset+range.length<=seed.offset+seed.length))?{evidenceReadRangeFormat:'paged' as const}:{}),
       timeZone:job.timeZone};
@@ -1041,10 +1049,11 @@ export class MemoryPipeline {
   }
   private preparationContext(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]):Pick<ConversationPreparation,'memoryWork'|'candidatePolicy'>{
     const contract=this.workContract(job,batch),members=contract?this.workMembers(job,batch,chunks):undefined;
+    const draftKeys=members?this.resolveGeneration(job,batch,chunks).byChunk:undefined;
     const policy=chunks[0].strategy?this.strategies.resolvePinned(chunks[0].strategy):undefined;
     const rawPolicy=contract&&!policy?memoryRangeSelectionProfile(this.options.memories.readEvidence([chunks[0].id])[0]):undefined;
     return {candidatePolicy:policy?{prompt:policy.extract.prompt+'\n'+memoryCandidateOutputContract(contract),profile:'personal',fingerprint:policy.binding.extract.fingerprint}:rawPolicy?{prompt:rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract),profile:rawPolicy.id,fingerprint:sha256(rawPolicy.prompt+'\n'+memoryCandidateOutputContract(contract))}:undefined,
-      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:this.attachAmbientMembers(members).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:this.attachAmbientMembers(this.workMembers(job,batch,batch.contextChunks??[])),authorizedMembers:this.attachAmbientMembers(this.authorizedMembers(job,batch),true),history:this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
+      memoryWork:members&&contract?{package:this.workPackageContext(job,batch),members:this.attachAmbientMembers(members,false,draftKeys).map((member,index)=>({...member,anchor:memoryTargetAnchor(index)})),contextMembers:this.attachAmbientMembers(this.workMembers(job,batch,batch.contextChunks??[])),authorizedMembers:this.attachAmbientMembers(this.authorizedMembers(job,batch),true),history:this.inspectionHistory(job,batch),workContract:contract,instruction:memoryWorkInstruction(members)}:undefined};
   }
   /** Resolve a host-owned semantic snapshot without copying private model policy
    * and inspection history into a transport configuration. Exact generations share it. */
@@ -1059,37 +1068,72 @@ export class MemoryPipeline {
     }
     throw new StoreError('Conversation preparation authority or generation changed',409);
   }
-  private generationContract(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]):string {
-    const selected=chunks[0]?.strategy?this.strategies.resolvePinned(chunks[0].strategy):undefined;
+  private computeMemberDraftCacheKey(
+    job:MemoryJob,
+    batch:StoredBatch,
+    chunk:Chunk,
+    record:ReturnType<MemoryStore['readEvidence']>[number]|undefined,
+    image:MemoryImageLocator|undefined,
+    ambient:AmbientContext|undefined,
+    recipe:RecipePin,
+  ):DraftCacheKey {
+    const materialRef=batch.materialRefs[chunk.id],identity=job.workPackage?.inputs?.find(input=>input.ref===materialRef);
+    const sliceText=record?.ocrText.slice(chunk.offset,chunk.offset+chunk.length);
+    const contentHash=computeContentHash({
+      id:chunk.id,
+      offset:chunk.offset,
+      length:chunk.length,
+      ...(sliceText!==undefined?{text:sliceText}:{contentDigest:chunk.fingerprint}),
+      ...(image?{imageSha256:image.sha256}:{}),
+    });
+    const inputStamp=computeInputStamp({
+      contentHash,
+      attributionContext:record?.attributionContext,
+      extra:[chunk.fingerprint,identity?.inputKey??null,identity?.contextTime??job.contextTime],
+    });
+    const matchedKnownPeople=this.options.ambientContext?.resolveMatchedKnownPeople(
+      chunk.id,
+      ambient,
+      sliceText,
+      record?.windowTitle,
+    );
+    return computeDraftCacheKey({inputStamp,recipe,ambientContext:ambient,matchedKnownPeople});
+  }
+  private resolveGeneration(job:MemoryJob,batch:StoredBatch,chunks:Chunk[],snapshot?:EvidenceSnapshot):{contract:string;byChunk:Map<string,DraftCacheKey>} {
+    const ordered=[...chunks].sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset||a.length-b.length);
+    const selected=ordered[0]?.strategy?this.strategies.resolvePinned(ordered[0].strategy):undefined;
     const contract=this.workContract(job,batch)??null;
-    const record=chunks[0]?this.options.memories.readEvidence([chunks[0].id])[0]:undefined;
-    const fallback=record?(contract?memoryRangeSelectionProfile(record):memoryProfile(record)):undefined;
+    const ids=[...new Set(ordered.map(chunk=>chunk.id))];
+    const records=snapshot??new Map(this.options.memories.readEvidence(ids).map(record=>[record.id,record]));
+    const firstRecord=ordered[0]?records.get(ordered[0].id):undefined;
+    const fallback=firstRecord?(contract?memoryRangeSelectionProfile(firstRecord):memoryProfile(firstRecord)):undefined;
     const strategyId=selected?.binding.extract.id??fallback?.id??'default';
     const strategyMajor=String(selected?.binding.extract.version??fallback?.version??'1').split('.')[0];
-    const hasWorkMembers=Boolean(contract||job.workPackage||(this.ownerQuestions&&this.options.phases.review));
-    const targetFingerprints=hasWorkMembers
-      ?this.workMembers(job,batch,chunks).map(member=>member.key).sort()
-      :[...chunks]
-        .map(chunk=>[chunk.id,chunk.offset,chunk.length,chunk.fingerprint] as const)
-        .sort((a,b)=>a[0].localeCompare(b[0])||a[1]-b[1]||a[2]-b[2]);
-    const ambientEntries=this.options.ambientContext
-      ?(()=>{
-        const byId=this.options.ambientContext.resolveMapForEvidenceIds(chunks.map(chunk=>chunk.id));
-        if(!byId.size)return undefined;
-        return [...chunks]
-          .map(chunk=>[chunk.id,chunk.offset,chunk.length,byId.get(chunk.id)??null] as const)
-          .sort((a,b)=>a[0].localeCompare(b[0])||a[1]-b[1]||a[2]-b[2]);
-      })()
-      :undefined;
-    return sha256(JSON.stringify(['memory-generation@3',contract,strategyId,strategyMajor,targetFingerprints,...(ambientEntries?[ambientEntries]:[])]));
+    // Minor prompt/strategy revisions share the same RecipePin version; major
+    // version bumps and contract changes isolate the draft cache key.
+    const recipe:RecipePin={id:strategyId,version:strategyMajor,contract};
+    const images=memoryImageLocators(this.store,ids);
+    const ambientById=this.options.ambientContext?.resolveMapForEvidenceIds(ids);
+    const byChunk=new Map<string,DraftCacheKey>();
+    const draftCacheKeys:DraftCacheKey[]=[];
+    for(const chunk of ordered){
+      const key=this.computeMemberDraftCacheKey(job,batch,chunk,records.get(chunk.id),images.get(chunk.id),ambientById?.get(chunk.id),recipe);
+      byChunk.set(`${chunk.id}:${chunk.offset}:${chunk.length}`,key);
+      draftCacheKeys.push(key);
+    }
+    draftCacheKeys.sort();
+    return {contract:sha256(JSON.stringify(['memory-generation@4',contract,strategyId,strategyMajor,draftCacheKeys])),byChunk};
+  }
+  private generationContract(job:MemoryJob,batch:StoredBatch,chunks:Chunk[]):string {
+    return this.resolveGeneration(job,batch,chunks).contract;
   }
   private authorizedMembers(job:MemoryJob,batch:StoredBatch,snapshot?:EvidenceSnapshot,sizing?:MemorySizingSnapshot):MemoryWorkMember[]{
     return this.workMembers(job,{...batch,materialRefs:job.materialRefs},this.contextReadScope(job,batch).chunks,snapshot,sizing);
   }
   private inspectionHistory(job:MemoryJob,batch:StoredBatch,snapshot?:EvidenceSnapshot,sizing?:MemorySizingSnapshot):MemoryWorkInspection[]{
-    const targetKeys=new Set(this.workMembers(job,batch,batch.chunks,snapshot,sizing).map(member=>member.key)),compatible=(source:StoredBatch)=>JSON.stringify(source.strategy)===JSON.stringify(batch.strategy),authorized=new Set(job.authorizedChunks.map(chunk=>JSON.stringify([chunk.id,chunk.offset,chunk.length,chunk.fingerprint])));
+    const targetKeys=new Set(this.workMembers(job,batch,batch.chunks,snapshot,sizing).map(member=>member.anchorKey)),compatible=(source:StoredBatch)=>JSON.stringify(source.strategy)===JSON.stringify(batch.strategy),authorized=new Set(job.authorizedChunks.map(chunk=>JSON.stringify([chunk.id,chunk.offset,chunk.length,chunk.fingerprint])));
     const allowed=(member:MemoryWorkMember)=>authorized.has(JSON.stringify([member.id,member.offset,member.length,member.fingerprint]));
-    return (sizing?.batches??this.batches(job.id)).filter(source=>!source.feedbackOnly&&source.reviewReceipt&&compatible(source)&&source.coverage?.some(member=>targetKeys.has(member.key))).map(source=>({batchId:source.id,reviewRunId:source.reviewReceipt?.reviewRunId,targets:(source.coverage??[]).filter(allowed).map(({question:_question,questionId:_questionId,memoryIds:_memoryIds,...member})=>({...member,memoryIds:[]})),contextMembers:this.workMembers(job,source,source.contextChunks??[],snapshot,sizing).filter(allowed)})).filter(inspection=>inspection.targets.length>0);
+    return (sizing?.batches??this.batches(job.id)).filter(source=>!source.feedbackOnly&&source.reviewReceipt&&compatible(source)&&source.coverage?.some(member=>targetKeys.has(member.anchorKey))).map(source=>({batchId:source.id,reviewRunId:source.reviewReceipt?.reviewRunId,targets:(source.coverage??[]).filter(allowed).map(({question:_question,questionId:_questionId,memoryIds:_memoryIds,...member})=>({...member,memoryIds:[]})),contextMembers:this.workMembers(job,source,source.contextChunks??[],snapshot,sizing).filter(allowed)})).filter(inspection=>inspection.targets.length>0);
   }
   private feedbackRequest(job:MemoryJob,batch:StoredBatch,targets:MemoryWorkMember[],coverage:MemoryWorkCoverage):MemoryFeedbackRequest {
     const compatible=(chunk:Chunk)=>JSON.stringify([chunk.strategy??null,chunk.profile,chunk.profileVersion,chunk.reviewFingerprint])===JSON.stringify([batch.chunks[0]?.strategy??null,batch.chunks[0]?.profile,batch.chunks[0]?.profileVersion,batch.chunks[0]?.reviewFingerprint]),all=this.workMembers(job,{...batch,materialRefs:job.materialRefs},job.authorizedChunks.filter(compatible)),wanted=new Set(coverage.flatMap(row=>row.contextRefs??[]));
@@ -1105,7 +1149,7 @@ export class MemoryPipeline {
     try{const job=this.storedJob(request.jobId),batch=this.batch(request.batchId);if(job.status==='cancelled'||request.round<1||request.round>2||this.store.db.prepare("SELECT json_extract(json,'$.privateRetired') retired FROM memory_jobs WHERE id=?").get(job.id)?.retired)return false;
       this.assertAutomatic(job);this.assertConfiguration(job);
       const compatible=(chunk:Chunk)=>JSON.stringify([chunk.strategy??null,chunk.profile,chunk.profileVersion,chunk.reviewFingerprint])===JSON.stringify([batch.chunks[0]?.strategy??null,batch.chunks[0]?.profile,batch.chunks[0]?.profileVersion,batch.chunks[0]?.reviewFingerprint]),all=this.workMembers(job,{...batch,materialRefs:job.materialRefs},job.authorizedChunks.filter(compatible)),targets=this.workMembers(job,batch,batch.chunks);
-      const same=(member:MemoryWorkMember,allowed:MemoryWorkMember)=>member.key===allowed.key&&member.id===allowed.id&&member.offset===allowed.offset&&member.length===allowed.length&&member.fingerprint===allowed.fingerprint;
+      const same=(member:MemoryWorkMember,allowed:MemoryWorkMember)=>member.anchorKey===allowed.anchorKey&&member.id===allowed.id&&member.offset===allowed.offset&&member.length===allowed.length&&member.fingerprint===allowed.fingerprint;
       if(!request.targets.every(member=>targets.some(allowed=>same(member,allowed)))||!request.authorized.every(member=>all.some(allowed=>same(member,allowed))))return false;
       const inputs=this.contextReadMaterialInputs(job,job.authorizedChunks.filter(compatible).filter(chunk=>request.authorized.some(member=>member.id===chunk.id)));
       this.inputAdmission.admit([...new Set(request.authorized.map(member=>member.id))],Object.fromEntries(Object.entries(job.materialRefs).filter(([id])=>request.authorized.some(member=>member.id===id))),job.modelProfileId,inputs);
@@ -1693,7 +1737,7 @@ export class MemoryPipeline {
     const members=this.workMembers(job,batch,chunks),targets=chunks.filter((_chunk,index)=>keys.has(members[index].key));
     const id=randomUUID(),index=Number(this.store.db.prepare('SELECT coalesce(max(idx),-1)+1 n FROM memory_batches WHERE job_id=?').get(job.id)!.n);
     const child:StoredBatch={id,index,status:'pending',attempts:0,memoryIds:[],feedbackOnly:true,chunks:targets,contextChunks:batch.contextChunks,contextRanges:batch.contextRanges,evidenceRanges:targets.map(({id,offset,length})=>({id,offset,length})),...this.sliceBatchScope(job,batch,targets),strategy:batch.strategy,skillVersion:batch.skillVersion,replanRound:batch.replanRound,workContract:this.workContract(job,batch),reviewReceipt:batch.reviewReceipt};
-    child.coverage=this.workMembers(job,child,targets).map(member=>{const row=coverage.find(row=>row.key===member.key)!;return {...member,state:'needs_context',reason:row.reason,contextRefs:row.contextRefs};});
+    child.coverage=this.workMembers(job,child,targets).map(member=>{const row=coverage.find(row=>row.key===member.anchorKey)!;return {...member,state:'needs_context',reason:row.reason,contextRefs:row.contextRefs};});
     this.insertBatch(job.id,child);batch.contextFeedbackChildId=id;this.saveBatch(batch);
     this.engine.enqueue('memory:'+job.id,'memory.batch',{jobId:job.id,batchId:id,evidenceIds:[...new Set([...targets,...(child.contextChunks??[])].map(chunk=>chunk.id))]},{id});
   }
@@ -1731,7 +1775,7 @@ export class MemoryPipeline {
       for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_artifact_dep',?,'','{}',1,?,?)").run(`mem_art_dep:${item.id}:${ref.id}`,ref.id,item.id,nowIso,nowIso);
       this.options.onPublished?.(step,items,job);
       batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=items.map(m=>m.id);
-      if(output.coverage)batch.coverage=this.workMembers(job,batch,chunks).map(member=>{const row=output.coverage!.find(row=>row.key===member.key)!;return {...member,state:row.state,memoryIds:row.candidateIndexes.map(index=>items[index]?.id).filter((id):id is string=>Boolean(id)),reason:row.reason,contextRefs:row.contextRefs,...(row.question?{question:row.question}:{})};});
+      if(output.coverage)batch.coverage=this.workMembers(job,batch,chunks).map(member=>{const row=output.coverage!.find(row=>row.key===member.anchorKey)!;return {...member,state:row.state,memoryIds:row.candidateIndexes.map(index=>items[index]?.id).filter((id):id is string=>Boolean(id)),reason:row.reason,contextRefs:row.contextRefs,...(row.question?{question:row.question}:{})};});
       this.saveBatch(batch);
       for(const member of batch.coverage??[])if(member.state==='needs_owner_input'&&member.question){
         if(!this.ownerQuestions)throw new StoreError('Memory owner question provider unavailable',409);
@@ -1748,7 +1792,7 @@ export class MemoryPipeline {
   private assertOwnerQuestionMaterials(job:MemoryJob,batch:StoredBatch,output:EvaluatedBatchOutput){
     if(!this.ownerQuestions||!output.coverage?.some(row=>row.state==='needs_owner_input'&&row.question))return;
     const members=this.workMembers(job,batch,output.chunks);
-    if(output.coverage.some(row=>row.state==='needs_owner_input'&&row.question&&!members.find(member=>member.key===row.key)?.materialRef))throw new ExecutionFailure('blocked','memory_owner_material_required');
+    if(output.coverage.some(row=>row.state==='needs_owner_input'&&row.question&&!members.find(member=>member.anchorKey===row.key)?.materialRef))throw new ExecutionFailure('blocked','memory_owner_material_required');
   }
   /** Reuse validated unified candidates only when every touched candidate fits this exact batch. */
   private reuseCandidates(batch:StoredBatch,ranges:EvidenceRange[],generationContract:string,members:MemoryWorkMember[],contract:MemoryWorkContract):QueryResult|undefined {
@@ -1813,7 +1857,7 @@ export class MemoryPipeline {
         this.assertStrategies(batch);
         if(job.configuration&&!observeCurrent(()=>{batch.configuration=structuredClone(job.configuration);this.saveBatch(batch);} ))throw new ExecutionFailure('waiting','interrupted');
         if(batch.feedbackOnly){
-          const members=this.workMembers(job,batch,chunks),coverage:MemoryWorkCoverage=members.map(member=>{const row=batch.coverage?.find(row=>row.key===member.key);if(row?.state!=='needs_context')throw new StoreError('Reviewed context scope changed',409);return {key:member.key,state:'needs_context',candidateIndexes:[],reason:row.reason,contextRefs:row.contextRefs};});
+          const members=this.workMembers(job,batch,chunks),coverage:MemoryWorkCoverage=members.map(member=>{const row=batch.coverage?.find(row=>row.anchorKey===member.anchorKey);if(row?.state!=='needs_context')throw new StoreError('Reviewed context scope changed',409);return {key:member.anchorKey,state:'needs_context',candidateIndexes:[],reason:row.reason,contextRefs:row.contextRefs};});
           return await this.planReviewedContext(job,batch,chunks,coverage,signal,observeCurrent,()=>{assertGrant();this.assertStrategies(batch);this.assertConfiguration(job);this.admitBatch(job,batch);if(!this.validMany(processingChunks))throw new StoreError('Reviewed context evidence changed',409);});
         }
         // Preserve every frozen target. A selected original image is not an
@@ -1926,8 +1970,9 @@ export class MemoryPipeline {
         // The engine already runs this batch's current input validator.
         const phaseValid=()=>this.engine.isCurrentInputAuthority(batch.id);
         const resumeReviewFromExtraction=this.phaseOutputs.hasExtraction(batch.id,extractionPhaseKey);
-        if(priorModel)validateArtifacts();
-        const extracted=priorModel?this.phaseOutputs.read<Extracted>(this.phaseOutputs.id(batch.id,'extract',extractionPhaseKey),extractionPhaseKey):
+        const reusePriorExtraction=Boolean(priorModel&&resumeReviewFromExtraction);
+        if(reusePriorExtraction)validateArtifacts();
+        const extracted=reusePriorExtraction?this.phaseOutputs.read<Extracted>(this.phaseOutputs.id(batch.id,'extract',extractionPhaseKey),extractionPhaseKey):
           await this.phaseOutputs.run<Extracted>({batchId:batch.id,jobId:id,phase:'extract',inputHash:extractionPhaseKey,generation:generationContract,signal,validate:phaseValid,
           assertCommit:()=>{validateArtifacts();},execute:async stageSignal=>{
           let feedback:MemoryOutputValidationError|undefined;
@@ -1978,7 +2023,7 @@ export class MemoryPipeline {
           throw new ExecutionFailure('permanent','invalid_model_output');
         }});
         if(!extracted||typeof extracted.result?.answer!=='string'||extracted.draftOrigin!=='mote')throw new ExecutionFailure('permanent','memory_phase_output_invalid');
-        if(priorModel)this.assertContextReadScope(job,batch,observedReadChunks(extracted.result));
+        if(reusePriorExtraction)this.assertContextReadScope(job,batch,observedReadChunks(extracted.result));
         input.question=reviewQuestion+(processingImages.length?'\n'+MEMORY_VISUAL_EVIDENCE_CONTRACT:'');
         let result=extracted.result,reviewReceipt:MemoryReviewReceipt|undefined;
         if(this.options.phases.review&&directExtraction){
@@ -1987,6 +2032,7 @@ export class MemoryPipeline {
           if(reviewReceipt.decision!=='not_required'||reviewReceipt.policy!==expectedPolicy||reviewReceipt.resultHash!==sha256(result.answer))throw new ExecutionFailure('permanent','memory_phase_output_invalid');
         }else if(this.options.phases.review){
           await yieldTurn();assertGrant();
+          if(this.generationContract(job,batch,chunks)!==generationContract)throw new ExecutionFailure('waiting','ambient_context_changed',0);
           phase='review';batch.phase='review';observe('model');
           const reviewed=await this.phaseOutputs.run<{result:QueryResult;reviewReceipt?:MemoryReviewReceipt}>({batchId:batch.id,jobId:id,phase:'review',inputHash:sha256(JSON.stringify(['memory-review-phase@1',draftKey,extracted,selected?.review??defaultMemoryReviewStrategy])),generation:generationContract,signal,validate:phaseValid,assertCommit:()=>{validateArtifacts();},execute:async stageSignal=>{
             try{
@@ -2000,7 +2046,7 @@ export class MemoryPipeline {
                   // with this exact target. Let the model reconsider once within
                   // the existing two-attempt review budget; only its fresh output
                   // can resolve the gap, and a second incomplete verdict stays so.
-                  if(reviewAttempt===0&&contract&&workMembers&&readMemoryWorkCoverage(result,workMembers).notAssessed.some(row=>workMembers.some(member=>member.key===row.key&&!member.imageTarget))){
+                  if(reviewAttempt===0&&contract&&workMembers&&readMemoryWorkCoverage(result,workMembers).notAssessed.some(row=>workMembers.some(member=>member.anchorKey===row.key&&!member.imageTarget))){
                     input.memoryReviewRepair='The previous independent review left text targets incomplete. Re-inspect all exact supplied targets and the same valid draft using only existing read grants. Members without imageTarget cover only their supplied text; attachment links do not add unseen attachment contents to their target. Fully inspected text with no useful supported result may be no_candidates without claiming linked content was read. Use needs_context for a specific unresolved interpretive dependency or needs_owner_input with a minimal consequential question when appropriate. If the listed target itself remains unassessed, keep incomplete with a concrete reason. Preserve independently supported candidates and every target coverage entry; never invent missing contents or bypass image disclosure. This is the final attempt within the existing review repair budget.';
                     continue;
                   }
@@ -2037,7 +2083,7 @@ export class MemoryPipeline {
             if(!observeCurrent(()=>{validateArtifacts();const readChunks=observedReadChunks(result);this.assertContextReadScope(job,batch,readChunks);this.retainReadDependencies(batch.id,readChunks);} ))throw new ExecutionFailure('waiting','interrupted');
             const accounting=workMembers?readMemoryWorkCoverage(result,workMembers,id=>this.options.memories.readEvidence([id])[0]?.ocrText):undefined;
             if(contract&&accounting)observeCurrent(()=>{if(accounting.notAssessed.length)batch.reviewReceipt=reviewReceipt;batch.evaluation={workContract:contract,selectedCandidates:JSON.parse(result.answer).memories.length,assessedTargets:accounting.coverage.filter(row=>row.state==='checked'||row.state==='no_candidates').length,incompleteTargets:accounting.notAssessed.length,reviewRunId:reviewReceipt?.reviewRunId,resultHash:sha256(result.answer),checkedAt:new Date().toISOString()};this.saveBatch(batch);});
-            if(accounting?.incomplete)observeCurrent(()=>{batch.coverage=workMembers!.map(member=>{const row=accounting.coverage.find(row=>row.key===member.key);return {...member,state:row?.state==='needs_context'?'needs_context':row?.state==='incomplete'?'incomplete':'pending',reason:row?.reason,contextRefs:row?.contextRefs};});this.saveBatch(batch);});
+            if(accounting?.incomplete)observeCurrent(()=>{batch.coverage=workMembers!.map(member=>{const row=accounting.coverage.find(row=>row.key===member.anchorKey);return {...member,state:row?.state==='needs_context'?'needs_context':row?.state==='incomplete'?'incomplete':'pending',reason:row?.reason,contextRefs:row?.contextRefs};});this.saveBatch(batch);});
             if(contract&&accounting?.notAssessed.length)throw new ExecutionFailure('blocked','memory_evaluation_incomplete');
             if(accounting&&!accounting.missing.length&&(accounting.needsOwnerInput.length||this.ownerQuestions&&accounting.coverage.some(row=>row.state==='needs_context')))return {workContract:this.workContract(job,batch),coverage:accounting.coverage,strategy:selected?.binding,result,reviewReceipt:reviewReceipt,model,profile:profile.id,skillVersion:selected?`${selected.extract.id}@${selected.extract.version}`:profile.id==='coding'?profile.version:batch.skillVersion??job.skillVersion,ranges:memoryReadRanges(result,ranges,readRanges),contextReadChunks:observedReadChunks(result),chunks};
             if(accounting?.coverage.some(row=>row.state==='needs_context')){

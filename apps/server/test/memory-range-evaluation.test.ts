@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {AgentProviderError,AgentResponseError,type QueryInput} from '@mote/agent';
-import {ProviderFailure,type QueryResult} from '@mote/shared';
+import {ProviderFailure,type ContentHash,type QueryResult} from '@mote/shared';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryStore,MemoryOutputValidationError,queryWithMemoryValidationFeedback} from '../src/memory.js';
@@ -190,7 +190,7 @@ test('one repair identifies all four incorrect coverage links and the remaining 
 });
 
 test('ownership repair stays scoped to a single affected row and bounds diagnostics for many rows',()=>{
- const targets:MemoryWorkMember[]=facts(40).map((_,index)=>({key:index.toString(16).padStart(64,'0'),id:randomUUID(),offset:0,length:5,fingerprint:'a'.repeat(64),state:'pending',memoryIds:[]}));
+ const targets:MemoryWorkMember[]=facts(40).map((_,index)=>{const key=index.toString(16).padStart(64,'0');return {key,anchorKey:key as ContentHash,id:randomUUID(),offset:0,length:5,fingerprint:'a'.repeat(64),state:'pending',memoryIds:[]};});
  const proof={evidenceIds:[targets[0].id],evidence:[{id:targets[0].id,quote:'proof'}]};
  const validate=(badRows:number[])=>{
   const coverage=targets.map((m,i)=>({key:m.key,state:i===0||badRows.includes(i)?'checked':'no_candidates',candidateIndexes:i===0||badRows.includes(i)?[0,1]:[]}));

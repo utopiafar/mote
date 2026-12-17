@@ -1,7 +1,8 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {MaterialConsumerRegistry} from './material-consumers.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep,type ExecutionState} from './execution-engine.js';
-import {hasMeaningfulAttribution,type ProcessingJobView} from '@mote/shared';
+import type {ProcessingJobView} from '@mote/shared';
+import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {createHash} from 'node:crypto';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import {z} from 'zod';

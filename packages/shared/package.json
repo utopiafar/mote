@@ -28,6 +28,12 @@
       "require": "./dist/ingest.js",
       "default": "./dist/ingest.js"
     },
+    "./fingerprints": {
+      "types": "./dist/fingerprints.d.ts",
+      "import": "./dist/fingerprints.js",
+      "require": "./dist/fingerprints.js",
+      "default": "./dist/fingerprints.js"
+    },
     "./environment": {
       "types": "./dist/environment.d.ts",
       "import": "./dist/environment.js",
@@ -351,6 +357,9 @@
       ],
       "ingest": [
         "dist/ingest.d.ts"
+      ],
+      "fingerprints": [
+        "dist/fingerprints.d.ts"
       ],
       "plugin-contracts": [
         "dist/plugin-contracts/index.d.ts"
