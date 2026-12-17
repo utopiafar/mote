@@ -1,6 +1,25 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 
+export const V2_SCHEMA_VERSION = 2;
+
+/** Strict allow-list of derived output kinds allowed in `item_outputs`.
+ * Queues, dirty flags, and GC leases are forbidden here (use `jobs` / `runtime_state`). */
+export const ALLOWED_ITEM_OUTPUT_KINDS = [
+  'ocr',
+  'asr',
+  'transcript',
+  'summary',
+  'visual',
+  'document_text',
+  'translation',
+  'refinement',
+  'extracted_fields',
+  'chunk_summary',
+] as const;
+export type ItemOutputKind = (typeof ALLOWED_ITEM_OUTPUT_KINDS)[number];
+const OUTPUT_KINDS_SQL = ALLOWED_ITEM_OUTPUT_KINDS.map(k => `'${k}'`).join(',');
+
 /**
  * Unified MVP Storage Schema (Option C — Storage Grand Unification).
  *
@@ -181,4 +200,377 @@ export function deleteItemFts(db:DatabaseSync,itemId:string,kind?:string){
     db.prepare('DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE item_id=?)').run(itemId);
     db.prepare('DELETE FROM items_fts_keys WHERE item_id=?').run(itemId);
   }
+}
+
+function hasColumn(db:DatabaseSync,table:string,column:string):boolean{
+  const cols=db.prepare(`PRAGMA table_info(${table})`).all() as Array<{name:string}>;
+  return cols.some(c=>c.name===column);
+}
+
+/** True when `items_fts` is the clean v2 external-content FTS5 table managed by SQLite triggers. */
+export function isV2ExternalContentFts(db:DatabaseSync):boolean{
+  const row=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='items_fts'").get() as {sql?:string}|undefined;
+  return Boolean(row?.sql&&/content\s*=\s*'?items'?/i.test(row.sql));
+}
+
+/** Idempotently attach v2 tables and `items` columns onto an existing v1 database
+ * without dropping legacy tables or triggers (used during T4-1/T3-3 coexistence). */
+export function installV2CoreOverlay(db:DatabaseSync){
+  installUnifiedStorageSchema(db);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_meta(
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS sources(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      device_id TEXT,
+      platform TEXT NOT NULL DEFAULT 'other',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      excluded INTEGER NOT NULL DEFAULT 0,
+      owner_account_json TEXT,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS sources_kind ON sources(kind);
+
+    CREATE TABLE IF NOT EXISTS item_outputs(
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN (${OUTPUT_KINDS_SQL})),
+      revision TEXT NOT NULL DEFAULT '1',
+      content_text TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      current INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS item_outputs_item ON item_outputs(item_id,kind,current);
+    CREATE INDEX IF NOT EXISTS item_outputs_kind ON item_outputs(kind,updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS evidence_links(
+      owner_type TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'evidence',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(owner_type,owner_id,target_type,target_id,role)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS evidence_links_target ON evidence_links(target_type,target_id,owner_type,owner_id);
+  `);
+
+  const additions:Array<[string,string]>=[
+    ['modality',"TEXT NOT NULL DEFAULT 'document'"],
+    ['source_kind',"TEXT NOT NULL DEFAULT 'unknown'"],
+    ['canonical_item_id','TEXT'],
+    ['semantic_fingerprint','TEXT'],
+    ['device_name',"TEXT NOT NULL DEFAULT ''"],
+    ['platform',"TEXT NOT NULL DEFAULT 'other'"],
+    ['observed_at',"TEXT NOT NULL DEFAULT ''"],
+    ['modified_at','TEXT'],
+    ['occurred_end','TEXT'],
+    ['time_basis',"TEXT NOT NULL DEFAULT 'unknown'"],
+    ['time_precision',"TEXT NOT NULL DEFAULT 'instant'"],
+    ['time_source',"TEXT NOT NULL DEFAULT 'legacy'"],
+    ['participants_json',"TEXT NOT NULL DEFAULT '[]'"],
+    ['owner_role',"TEXT NOT NULL DEFAULT 'unknown'"],
+    ['summary','TEXT'],
+    ['uri','TEXT'],
+    ['content_text',"TEXT NOT NULL DEFAULT ''"],
+    ['payload_json',"TEXT NOT NULL DEFAULT '{}'"],
+    ['provider_meta_json',"TEXT NOT NULL DEFAULT '{}'"],
+    ['privacy_excluded','INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for(const [col,def] of additions){
+    if(!hasColumn(db,'items',col))db.exec(`ALTER TABLE items ADD COLUMN ${col} ${def}`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS items_canonical ON items(canonical_item_id) WHERE canonical_item_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_semantic_fp ON items(semantic_fingerprint) WHERE semantic_fingerprint IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_modality_occurred ON items(modality,occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL;
+    CREATE INDEX IF NOT EXISTS items_active_canonical ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL AND privacy_excluded=0;
+  `);
+}
+
+/** Install the pristine v2 clean storage schema on a brand-new SQLite database
+ * (core domain tables + unified `evidence_links` + 3 FTS5 sync triggers only;
+ * zero legacy tables, zero EAV artifact dumps, zero implicit cascade triggers). */
+export function installV2StorageSchema(db:DatabaseSync){
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    PRAGMA foreign_keys=ON;
+
+    CREATE TABLE IF NOT EXISTS schema_meta(
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS runtime_state(
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT ''
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS assets(
+      hash TEXT PRIMARY KEY,
+      bytes INTEGER NOT NULL,
+      parts INTEGER NOT NULL DEFAULT 1,
+      format TEXT NOT NULL DEFAULT 'chunks',
+      mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS sources(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      device_id TEXT,
+      platform TEXT NOT NULL DEFAULT 'other',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      excluded INTEGER NOT NULL DEFAULT 0,
+      owner_account_json TEXT,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS sources_kind ON sources(kind);
+
+    CREATE TABLE IF NOT EXISTS items(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT '',
+      modality TEXT NOT NULL CHECK(modality IN ('event','document','conversation','blob')),
+      source_id TEXT NOT NULL,
+      source_kind TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      revision TEXT NOT NULL DEFAULT '1',
+      canonical_item_id TEXT,
+      semantic_fingerprint TEXT,
+      device_id TEXT NOT NULL DEFAULT '',
+      device_name TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'other',
+      observed_at TEXT NOT NULL,
+      modified_at TEXT,
+      occurred_at TEXT NOT NULL,
+      occurred_end TEXT,
+      time_basis TEXT NOT NULL DEFAULT 'unknown',
+      time_precision TEXT NOT NULL DEFAULT 'instant',
+      time_source TEXT NOT NULL DEFAULT 'added_fallback',
+      participants_json TEXT NOT NULL DEFAULT '[]',
+      owner_role TEXT NOT NULL DEFAULT 'unknown',
+      title TEXT NOT NULL DEFAULT '',
+      body_text TEXT NOT NULL DEFAULT '',
+      content_text TEXT NOT NULL DEFAULT '',
+      summary TEXT,
+      uri TEXT,
+      mime TEXT,
+      asset_hash TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      provider_meta_json TEXT NOT NULL DEFAULT '{}',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      embedding BLOB,
+      index_status TEXT NOT NULL DEFAULT 'ready',
+      privacy_excluded INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT,
+      UNIQUE(source_id,external_id)
+    );
+    CREATE INDEX IF NOT EXISTS items_active_canonical ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL AND privacy_excluded=0;
+    CREATE INDEX IF NOT EXISTS items_modality_occurred ON items(modality,occurred_at DESC,id DESC) WHERE deleted_at IS NULL AND canonical_item_id IS NULL;
+    CREATE INDEX IF NOT EXISTS items_source_occurred ON items(source_id,occurred_at DESC) WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_asset ON items(asset_hash) WHERE asset_hash IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_canonical ON items(canonical_item_id) WHERE canonical_item_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_semantic_fp ON items(semantic_fingerprint) WHERE semantic_fingerprint IS NOT NULL AND deleted_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS item_outputs(
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN (${OUTPUT_KINDS_SQL})),
+      revision TEXT NOT NULL DEFAULT '1',
+      content_text TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      current INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS item_outputs_item ON item_outputs(item_id,kind,current);
+    CREATE INDEX IF NOT EXISTS item_outputs_kind ON item_outputs(kind,updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS item_chunks(
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL,
+      start_offset INTEGER,
+      end_offset INTEGER,
+      text TEXT NOT NULL,
+      embedding BLOB,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS item_chunks_item ON item_chunks(item_id,seq);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+      title,
+      content_text,
+      content='items',
+      content_rowid='rowid',
+      tokenize='trigram'
+    );
+    CREATE TRIGGER IF NOT EXISTS items_v2_fts_ai AFTER INSERT ON items WHEN new.deleted_at IS NULL BEGIN
+      INSERT INTO items_fts(rowid,title,content_text) VALUES(new.rowid,new.title,new.content_text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS items_v2_fts_ad AFTER DELETE ON items WHEN old.deleted_at IS NULL BEGIN
+      INSERT INTO items_fts(items_fts,rowid,title,content_text) VALUES('delete',old.rowid,old.title,old.content_text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS items_v2_fts_au AFTER UPDATE OF title,content_text,deleted_at ON items BEGIN
+      INSERT INTO items_fts(items_fts,rowid,title,content_text) SELECT 'delete',old.rowid,old.title,old.content_text WHERE old.deleted_at IS NULL;
+      INSERT INTO items_fts(rowid,title,content_text) SELECT new.rowid,new.title,new.content_text WHERE new.deleted_at IS NULL;
+    END;
+
+    CREATE TABLE IF NOT EXISTS evidence_links(
+      owner_type TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'evidence',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(owner_type,owner_id,target_type,target_id,role)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS evidence_links_target ON evidence_links(target_type,target_id,owner_type,owner_id);
+
+    CREATE TABLE IF NOT EXISTS jobs(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      subject_item_id TEXT,
+      lane TEXT NOT NULL DEFAULT 'default',
+      pool TEXT NOT NULL DEFAULT 'default',
+      state TEXT NOT NULL DEFAULT 'queued',
+      priority INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      blocked_reason TEXT,
+      last_error TEXT,
+      next_run_at TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      result_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS jobs_dispatch ON jobs(state,next_run_at,priority DESC,created_at ASC);
+    CREATE INDEX IF NOT EXISTS jobs_subject ON jobs(subject_item_id) WHERE subject_item_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs(kind,state);
+
+    CREATE TABLE IF NOT EXISTS memories(
+      id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL DEFAULT 'personal',
+      kind TEXT NOT NULL DEFAULT 'fact',
+      status TEXT NOT NULL DEFAULT 'active',
+      title TEXT NOT NULL DEFAULT '',
+      statement TEXT NOT NULL DEFAULT '',
+      event_time_start TEXT,
+      event_time_end TEXT,
+      event_time_basis TEXT NOT NULL DEFAULT 'occurred',
+      sort_at INTEGER NOT NULL DEFAULT 0,
+      json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS memories_status_sort ON memories(status,sort_at DESC);
+
+    CREATE TABLE IF NOT EXISTS conversations(
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS assistant_cards(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open',
+      json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS assistant_commitments(
+      id TEXT PRIMARY KEY,
+      status TEXT NOT NULL DEFAULT 'open',
+      json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS plugin_kv(
+      plugin_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(plugin_id,key)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS plugin_center(
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS devices(
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'other',
+      json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS changes(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      op TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hotword_entries(
+      id TEXT PRIMARY KEY,
+      term TEXT NOT NULL,
+      json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hotword_aliases(
+      alias TEXT PRIMARY KEY,
+      entry_id TEXT NOT NULL REFERENCES hotword_entries(id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS voiceprints(
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL DEFAULT '',
+      is_owner INTEGER NOT NULL DEFAULT 0,
+      embedding BLOB,
+      json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS connections(
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      json TEXT NOT NULL DEFAULT '{}',
+      revoked_at TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+  const now=new Date().toISOString();
+  db.prepare("INSERT OR REPLACE INTO schema_meta(key,value,updated_at) VALUES('schema_version',?,?)").run(String(V2_SCHEMA_VERSION),now);
 }
