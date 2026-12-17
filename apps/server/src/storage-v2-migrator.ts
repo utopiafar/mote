@@ -928,13 +928,7 @@ export async function migrateVaultV1ToV2(
       'INSERT OR IGNORE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES(?,?,?,?,?,?,?)',
     );
     const linkSpecs: Array<{ table: string; sql: string; ownerType: string; targetType: string; role: string }> = [
-      { table: 'memory_dependencies', sql: 'SELECT memory_id AS o, evidence_id AS t FROM memory_dependencies', ownerType: 'memory', targetType: 'item', role: 'evidence' },
-      { table: 'assistant_card_evidence', sql: 'SELECT card_id AS o, evidence_id AS t FROM assistant_card_evidence', ownerType: 'assistant_card', targetType: 'item', role: 'evidence' },
-      { table: 'assistant_card_context', sql: 'SELECT card_id AS o, source_id AS t FROM assistant_card_context', ownerType: 'assistant_card', targetType: 'source', role: 'context' },
-      { table: 'assistant_commitment_evidence', sql: 'SELECT event_id AS o, evidence_id AS t FROM assistant_commitment_evidence', ownerType: 'assistant_commitment_event', targetType: 'item', role: 'evidence' },
-      { table: 'assistant_commitment_context', sql: 'SELECT event_id AS o, source_id AS t FROM assistant_commitment_context', ownerType: 'assistant_commitment_event', targetType: 'source', role: 'context' },
       { table: 'file_evidence_links', sql: 'SELECT parent_id AS o, capture_id AS t FROM file_evidence_links', ownerType: 'item', targetType: 'item', role: 'attachment' },
-      { table: 'task_evidence', sql: 'SELECT task_id AS o, evidence_id AS t FROM task_evidence', ownerType: 'task', targetType: 'item', role: 'evidence' },
     ];
     dst.exec('BEGIN IMMEDIATE');
     try {

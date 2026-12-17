@@ -14,7 +14,7 @@ function seedMemory(node:Awaited<ReturnType<typeof buildApp>>,title:string,ids:s
  const records=node.store.evidence(ids),id=randomUUID(),createdAt='2026-10-02T00:00:00Z';assert.equal(records.length,ids.length);
  const value=memorySchema.parse({version:1,id,domain:'personal',tier:'episode',kind:'episodic',title,statement:title+' generated statement',uncertainty:'Generated fixture',status:'published',createdAt,evidenceIds:ids,model:'generated',runId:randomUUID(),skillVersion:'generated@1',admission:{layer:'memory',reason:'Generated fixture',scope:'Generated fixture',attribution:'observed'},fingerprint:memoryEvidenceFingerprint(records[0]),evidence:records.map(record=>({id:record.id,deviceId:record.deviceId,sourceId:record.provenance?.sourceId,externalId:record.provenance?.externalId,revision:record.provenance?.revision,capturedAt:record.capturedAt,receivedAt:record.receivedAt,offset:0,length:record.ocrText.length,quote:record.ocrText,contentHash:memoryEvidenceFingerprint(record)})),scopeRefs:[]});
  node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,createdAt,JSON.stringify(value));
- for(const evidenceId of ids)node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,evidenceId);
+ for(const evidenceId of ids)node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidenceId);
 }
 
 for(const restriction of ['device','time','withdrawal','source','source-device','source-time','source-withdrawal'] as const)test(`actual query tools restrict source metadata and originals by ${restriction}`,async t=>{

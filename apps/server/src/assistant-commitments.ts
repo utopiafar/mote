@@ -8,6 +8,7 @@ import {canonicalRecipeJson} from './recipe-contract.js';
 import {combineSourceContextDependencies,sourceContextDependenciesCurrent,assertSourceContextDependencies} from './source-context-lineage.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,listEvidenceLinkTargets} from './evidence-links.js';
 import type {AssertTaskCurrent} from './task-records.js';
 import {schemaObjectsExist} from './schema-installation.js';
 import {TodoStore} from './todos.js';
@@ -69,7 +70,7 @@ export class AssistantCommitments {
   if(!row)throw new StoreError('Commitment not found',404);return row;
  }
  private event(id:string):EventRow|undefined{return this.store.db.prepare('SELECT * FROM assistant_commitment_events WHERE event_id=?').get(id) as EventRow|undefined;}
- private ids(id:string){return this.store.db.prepare('SELECT evidence_id FROM assistant_commitment_evidence WHERE event_id=? ORDER BY evidence_id').all(id).map(row=>String(row.evidence_id));}
+ private ids(id:string){return listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.assistantCommitmentEvent,id,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);}
  private body(row:EventRow):Body{
   if(!row.private_json)throw new StoreError('Commitment event is unavailable',409);
   const raw=parseStoredJson<Body>(row.private_json);
@@ -243,8 +244,8 @@ export class AssistantCommitments {
    else this.store.db.prepare('INSERT INTO assistant_commitments(id,cursor_key,revision,created_at,updated_at) VALUES(?,?,1,?,?)').run(input.commitmentId,randomBytes(32).toString('hex'),at,at);
    this.store.db.prepare('INSERT INTO assistant_commitment_events(event_id,commitment_id,target_event_id,request_hash,private_json,created_at) VALUES(?,?,?,?,?,?)')
     .run(input.eventId,input.commitmentId,target?.event_id??null,hash,JSON.stringify({...input,origin,...(historical.length?{historicalEvidenceIds:historical}:{})}),at);
-   const insert=this.store.db.prepare('INSERT INTO assistant_commitment_evidence(event_id,evidence_id) VALUES(?,?)');for(const id of ids)insert.run(input.eventId,id);
-   const insertContext=this.store.db.prepare('INSERT INTO assistant_commitment_context(event_id,source_id) VALUES(?,?)');for(const id of new Set(pins.map(pin=>pin.sourceId)))insertContext.run(input.eventId,id);
+   addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.assistantCommitmentEvent,input.eventId,EVIDENCE_LINK_TARGET.item,ids,EVIDENCE_LINK_ROLE.evidence,{ignore:false,createdAt:at});
+   addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.assistantCommitmentEvent,input.eventId,EVIDENCE_LINK_TARGET.source,[...new Set(pins.map(pin=>pin.sourceId))],EVIDENCE_LINK_ROLE.context,{ignore:false,createdAt:at});
    return this.view(this.row(input.commitmentId),scope);
   });
  }

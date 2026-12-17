@@ -10,6 +10,7 @@ import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import {invalidateRetiredFileEvidence} from './evidence-dependencies.js';
 import {invalidateFileSummary} from './file-summary-lineage.js';
 import {readDialogueCleanup} from './file-dialogue.js';
+import {collectContextArtifactsForCaptures,onContextArtifactsDeleted} from './retirement-hooks.js';
 
 export function latestFileTranscript(files:FileStore,id:string){
   files.version(id);
@@ -164,6 +165,7 @@ export class FileReviews {
         invalidateRetiredFileEvidence(this.files.store,id);
         this.files.store.invalidateConversationAnswers(priorChunks.filter(chunkId=>db.prepare('SELECT artifact_id FROM file_chunks WHERE id=?').get(chunkId)?.artifact_id!==artifactId));
       }
+      const ctxArtifacts=collectContextArtifactsForCaptures(db,[id]);if(ctxArtifacts.length)onContextArtifactsDeleted(db,ctxArtifacts);
       db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());db.exec('COMMIT');
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
     if(transcript)this.processing.refreshSummaryReceipt(id);
@@ -183,7 +185,9 @@ export class FileReviews {
       db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(confirmationId,id,'speaker-names',confirmedAt,'user-confirmed',json);
       invalidateFileSummary(this.files.store,id);
       const affected=db.prepare("SELECT id FROM file_chunks WHERE artifact_id=? AND json_extract(metadata,'$.speaker') IN (SELECT value FROM json_each(?))").all(current.artifactId,JSON.stringify(changed));
-      for(const chunk of affected){const chunkId=String(chunk.id);this.files.store.invalidateMemoryEvidence(chunkId);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(chunkId,confirmedAt);}
+      const chunkIds=affected.map(chunk=>String(chunk.id));
+      const ctxArtifacts=collectContextArtifactsForCaptures(db,chunkIds);if(ctxArtifacts.length)onContextArtifactsDeleted(db,ctxArtifacts);
+      for(const chunkId of chunkIds){this.files.store.invalidateMemoryEvidence(chunkId);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(chunkId,confirmedAt);}
       db.exec('COMMIT');
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
     this.processing.refreshSummaryReceipt(id);

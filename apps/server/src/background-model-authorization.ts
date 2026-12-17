@@ -206,9 +206,9 @@ export class BackgroundModelAuthorization {
   }
   private batchSourceIds(batchId:string):Set<string>{
     const sources=new Set<string>();
-    if(!batchId||!this.hasTable('task_evidence')||!this.hasTable('captures'))return sources;
+    if(!batchId||!this.hasTable('evidence_links')||!this.hasTable('captures'))return sources;
     const rows=this.store.db.prepare(`SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id
-      FROM task_evidence t JOIN captures c ON c.id=t.evidence_id WHERE t.task_id=?`).all(batchId);
+      FROM evidence_links t JOIN captures c ON c.id=t.target_id WHERE t.owner_type='task' AND t.target_type IN ('item','capture') AND t.role='evidence' AND t.owner_id=?`).all(batchId);
     for(const row of rows)if(row.source_id)sources.add(String(row.source_id));
     return sources;
   }

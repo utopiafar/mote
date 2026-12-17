@@ -64,7 +64,7 @@ async function fixture(t:TestContext,providerId:'feishu'|'dingtalk',mode:Mode){
  await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);await Promise.all(node.memoryPipeline.list().filter(job=>['queued','running'].includes(job.status)).map(job=>node.memoryPipeline.run(job.id)));
  const source=await api('GET',`/api/connectors/${providerId}-recordings`);rawId=node.sources.getItem(source.sourceId,'generated-recording')!.captureId;
  const cards=node.memories.list().map(card=>node.memories.get(card.id)).filter(card=>card.status==='published'&&card.admission?.layer==='memory');assert.equal(cards.length,1);assert.deepEqual(seedDeliveries,[1,1]);
- const originalDependencies=node.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(cards[0].id).map(row=>String(row.evidence_id));assert.ok(originalDependencies.includes(rawId));
+ const originalDependencies=node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND owner_id=? AND role='evidence'").all(cards[0].id).map(row=>String(row.evidence_id));assert.ok(originalDependencies.includes(rawId));
  if(mode==='late-audio'){
   const anchor=cards[0].evidenceIds[0],pin=node.store.db.prepare('SELECT material_id,revision FROM material_evidence WHERE id=?').get(anchor)!;
   assert.equal(source.counts.audio,0);audioAvailable=true;
@@ -127,7 +127,7 @@ test('revocation after actual card disclosure blocks the next send and final con
 test('a readable same-source Material cannot authorize an unrelated raw ancestor',async t=>{
  const f=await fixture(t,'feishu','read'),reader=f.node.featureServices.evidenceReader;
  const other=await f.node.sources.upsert(f.sourceId,{externalId:'unrelated',revision:'1',observedAt:'2026-09-20T00:00:00Z',kind:'file',layer:'original',text:'Generated unrelated raw recording export'});
- f.node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(f.cards[0].id,other.id);
+ f.node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(f.cards[0].id,other.id);
  assert.throws(()=>reader.assertMemoryReadable(f.cards),{statusCode:409});
  assert.deepEqual((await reader.memoryPageAsync({id:'memory:'+f.cards[0].id,includeStale:true,level:'detail'},false,{policy:new EvidenceExposurePolicy(),operation:'memory'})).items,[]);
 });

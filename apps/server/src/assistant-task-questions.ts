@@ -25,15 +25,8 @@ export class AssistantTaskQuestions {
  constructor(store:Store,private readonly questions:OwnerQuestionsPort,private readonly contexts:SourceContextStore,
   private readonly work:(id:string)=>Work,private readonly resume:(work:Work,questionId:string,requestId:string,input:Pick<BatchQuery,'taskContext'|'contextSourceContextDependencies'>)=>void){
   this.tasks=new TaskRecords(store);
-  // Cancellation/retirement must erase dependent question prose even when no
-  // owner-question view or running worker is present.
-  store.db.exec(`DROP TRIGGER IF EXISTS assistant_task_question_retired;
-   CREATE TRIGGER assistant_task_question_retired AFTER UPDATE OF state ON task_records
-   WHEN new.kind='assistant.task' AND new.state IN ('stale','cancelled') BEGIN
-    UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId','$.ignoredAt'),'$.state','superseded','$.revision',json_extract(json,'$.revision')+1),
-     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-    WHERE json_extract(json,'$.provider.id')='${provider.id}' AND json_extract(json,'$.operationId')=new.operation_id AND json_extract(json,'$.state')!='superseded';
-   END;`);
+  // Cancellation/retirement cleanup now runs explicitly via `onTaskRecordsRetired`.
+  store.db.exec('DROP TRIGGER IF EXISTS assistant_task_question_retired;');
   this.unregister=questions.register({...provider,installationEpoch:'mote.assistant-task-question@1',
    validate:record=>{
     try{

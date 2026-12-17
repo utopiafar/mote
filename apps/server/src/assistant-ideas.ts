@@ -161,7 +161,7 @@ export class AssistantIdeas{
    const settings=this.extras?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
    const maxBackfillMs=settings.backfillDays*86_400_000;
    const timeZone=this.extras?.defaultTimeZone?.();
-   const batchDepsStmt=db.prepare('SELECT question_id,evidence_id FROM owner_question_dependencies WHERE question_id IN (SELECT value FROM json_each(?))');
+   const batchDepsStmt=db.prepare("SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?))");
    const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
    const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
    const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_members'").get());

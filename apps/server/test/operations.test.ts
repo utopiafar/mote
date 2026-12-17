@@ -104,7 +104,7 @@ test('205-step detail batches dependency reads without changing per-step limits 
 test('real memory mutations publish memory change ids through the operations endpoint',async t=>{
  const {store,operations}=fixture(t),memories=new MemoryStore(store),at='2026-10-12T00:00:00Z';
  const evidenceId=randomUUID();await store.ingest({id:evidenceId,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'message',capturedAt:at,durationMs:0,appId:'generated',appName:'Generated',ocrText:'Generated topic input original.',privacy:{excluded:false,redacted:false,mode:'none'}});
- const seed=(title:string)=>{const memory=memorySchema.parse({id:randomUUID(),version:1,title,statement:'Generated topic input body.',uncertainty:'Generated only',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(store.evidence([evidenceId])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated fixture',attribution:'observed'}});store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memory.id,at,JSON.stringify(memory));store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memory.id,evidenceId);return memory;};
+ const seed=(title:string)=>{const memory=memorySchema.parse({id:randomUUID(),version:1,title,statement:'Generated topic input body.',uncertainty:'Generated only',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(store.evidence([evidenceId])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated fixture',attribution:'observed'}});store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memory.id,at,JSON.stringify(memory));store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',?)").run(memory.id,evidenceId,at);return memory;};
  const app=Fastify();t.after(()=>app.close());
  // Only delete/correct reach the memory store; the owner port supplies the
  // same store-backed operations the publication plugin exposes.
@@ -263,7 +263,7 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(matMemory2.id,at,JSON.stringify(matMemory2));
  store.db.prepare('INSERT INTO memory_artifact_dependencies(memory_id,artifact_id) VALUES(?,?)').run(matMemory2.id,matArtifact2);
  const beforeMatRemove=operations.page().changeCursor;
- store.db.prepare('DELETE FROM material_heads WHERE id=?').run(matId);
+ materials.forget(matId);
  assert.equal(memories.get(matMemory2.id).status,'stale');
  assert.ok(operations.changes(beforeMatRemove).ids.includes('memory:'+matMemory2.id),'artifact_material_removed trigger invalidation emits memory change id');
 

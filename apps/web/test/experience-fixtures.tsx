@@ -130,7 +130,7 @@ export function seedMemory(node: ExperienceNode, input: {id?: string; title: str
         admission: input.admission ?? {layer: 'memory', reason: 'Generated onboarding observation', scope: 'Generated fixture', attribution: 'observed'},
     };
     node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id, now, JSON.stringify(value));
-    node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id, input.noteId);
+    node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id, input.noteId);
     return value;
 }
 

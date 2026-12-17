@@ -2,6 +2,8 @@ import type {StoreDatabase} from './sqlite-database.js';
 import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {publishStepOperationChanges} from './operation-projection.js';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE} from './evidence-links.js';
+import {onMemoriesDeleted,onMemoriesUpdated} from './retirement-hooks.js';
 
 /** Persist terminal `superseded` (or `failed` when another batch genuinely failed)
  * directly onto affected `memory_jobs` and non-running `jobs` rows in the same transaction,
@@ -67,7 +69,7 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
   // callback or remote request can stand in for this durable outbox.
   const priorRevocation=db.prepare('SELECT generation,json,state FROM memory_provider_evidence_revocations WHERE id=?');
   const writeRevocation=db.prepare("INSERT INTO memory_provider_evidence_revocations VALUES(?,?,?,'submitted') ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,json=excluded.json,state='submitted'");
-  const deletedMemories=deleted?db.prepare('SELECT memory_id FROM memory_dependencies WHERE evidence_id=?'):undefined;
+  const deletedMemories=deleted?db.prepare(`SELECT owner_id AS memory_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memory}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id=?`):undefined;
   const keep=Object.keys(releasedOriginal?.memoryFingerprints??{});
   // A revision makes cards stale through the existing Memory state. Preserve
   // their exact past publication identity for owner history and later forget;
@@ -82,9 +84,17 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
   // A file can retire thousands of anchors in one commit. Evaluate their
   // shared Memory and checkpoint dependencies once for the whole revision.
   const selected=JSON.stringify(ids),reason=deleted?'evidence_deleted':'evidence_changed';
-  if(deleted)db.prepare('DELETE FROM memories WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?))').run(selected,JSON.stringify(keep));
-  else db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND (json_extract(json,'$.status')!='stale' OR coalesce(json_extract(json,'$.staleReason'),'')!='evidence_changed')").run(new Date().toISOString(),selected);
-  db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?)) OR evidence_id IN (SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))))').run(selected,selected);
+  const memDepSub=`SELECT owner_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memory}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id IN (SELECT value FROM json_each(?))`;
+  const batchDepSub=`SELECT owner_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memoryBatch}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id IN (SELECT value FROM json_each(?))`;
+  const jobDepSub=`SELECT owner_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memoryJob}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND target_id IN (SELECT value FROM json_each(?))`;
+  if(deleted){
+    const removed=db.prepare(`DELETE FROM memories WHERE id IN (${memDepSub}) AND id NOT IN (SELECT value FROM json_each(?)) RETURNING id`).all(selected,JSON.stringify(keep)).map(r=>String(r.id));
+    if(removed.length)onMemoriesDeleted(db,removed);
+  }else{
+    const updated=db.prepare(`UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (${memDepSub}) AND (json_extract(json,'$.status')!='stale' OR coalesce(json_extract(json,'$.staleReason'),'')!='evidence_changed') RETURNING id,json_extract(json,'$.tier') AS tier`).all(new Date().toISOString(),selected) as Array<{id:string;tier:string|null}>;
+    if(updated.length)onMemoriesUpdated(db,updated);
+  }
+  db.prepare(`DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?)) OR evidence_id IN (SELECT target_id FROM evidence_links WHERE owner_type='${EVIDENCE_LINK_OWNER.memoryBatch}' AND target_type IN ('item','capture') AND role='${EVIDENCE_LINK_ROLE.evidence}' AND owner_id IN (${batchDepSub}))`).run(selected,selected);
   const updatedBatches=db.prepare(`UPDATE memory_batches
     SET json=CASE WHEN json_type(json,'$.coverage')='array'
       THEN json_set(
@@ -100,18 +110,17 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
         '$.errorCode',?,
         '$.privateRetired',json('true')
       ) END
-    WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))
+    WHERE id IN (${batchDepSub})
       AND (json_extract(json,'$.status')!='superseded' OR coalesce(json_extract(json,'$.errorCode'),'')!=? OR coalesce(json_extract(json,'$.privateRetired'),0)!=1)
     RETURNING id`).all(reason,reason,selected,reason) as {id:string}[];
   if(updatedBatches.length){
     reconcileSupersededMemoryJobs(db,updatedBatches.map(row=>String(row.id)),reason);
   }
   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_jobs'").get()){
-    const hasJobDeps=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_job_dependencies'").get());
     db.prepare(`UPDATE memory_jobs
       SET json=json_set(json_remove(json,'$.private','$.workPackage.goal','$.workPackage.instruction'),'$.privateRetired',json('true'))
       WHERE coalesce(json_extract(json,'$.privateRetired'),0)!=1
-        AND (id IN (SELECT job_id FROM memory_batches WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))))
-          ${hasJobDeps?'OR id IN (SELECT job_id FROM memory_job_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))':''})`).run(...(hasJobDeps?[selected,selected]:[selected]));
+        AND (id IN (SELECT job_id FROM memory_batches WHERE id IN (${batchDepSub}))
+          OR id IN (${jobDepSub}))`).run(selected,selected);
   }
 }

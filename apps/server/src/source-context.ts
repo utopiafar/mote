@@ -11,6 +11,7 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {ContextAnnotationStore,sourceAnnotationFingerprint} from './context-annotations.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {sourceContextSchemaInstallation} from './source-state-schema.js';
+import {onSourceConnectionChanged} from './retirement-hooks.js';
 import {sourceContextArchiveDeclarationSchema as declarationSchema,portableSourceContextSchema,type PortableSourceContext} from './source-context-contract.js';
 export {portableSourceContextSchema,type PortableSourceContext} from './source-context-contract.js';
 
@@ -116,6 +117,7 @@ export class SourceContextStore {
       next.ownerRelationVersion=(Number(source.ownerRelationVersion??0))+1;
     }
     this.store.db.prepare('UPDATE source_connections SET json=? WHERE id=?').run(JSON.stringify(next),sourceId);
+    onSourceConnectionChanged(this.store.db,sourceId,source as unknown as Record<string,unknown>,next);
   }
   /** Caller owns the surrounding transaction. Repeating an acknowledged value is
    * harmless; a lost response can retry one version. */

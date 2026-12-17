@@ -32,22 +32,6 @@ function memoryLifecycleSchema(db:DatabaseSync){
       DROP TRIGGER IF EXISTS conversation_event_insert;
       DROP TRIGGER IF EXISTS conversation_event_update;
       DROP TABLE IF EXISTS memory_events;
-      CREATE TRIGGER memory_event_insert AFTER INSERT ON memories WHEN json_extract(new.json,'$.tier')='episode' BEGIN
-        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','memory','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER memory_event_update AFTER UPDATE ON memories WHEN new.json!=old.json AND json_extract(new.json,'$.tier')='episode' BEGIN
-        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','memory','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER conversation_event_insert AFTER INSERT ON conversations BEGIN
-        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','conversation','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER conversation_event_update AFTER UPDATE ON conversations WHEN new.json!=old.json BEGIN
-        INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-        VALUES('mev:'||lower(hex(randomblob(16))),new.id,'memory_event','conversation','','{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
     `);
 }
 

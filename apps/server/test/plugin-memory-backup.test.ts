@@ -50,7 +50,7 @@ test('stopped-host CLI backup and fresh restore preserve memories, invalidation 
  await store.ingest({id:originalId,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'message',capturedAt:at,durationMs:0,appId:'generated',appName:'Generated',ocrText:'Generated original telescope preference',privacy:{excluded:false,redacted:false,mode:'none'}});
  const saved:Memory=memorySchema.parse({id:randomUUID(),version:2,title:'Corrected generated telescope',statement:'The fixture uses an amber telescope.',uncertainty:'Generated only',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[originalId],evidence:[],model:'fixture',runId:'fixture',fingerprint:hash('generated-correction'),admission:{layer:'memory',reason:'Generated fixture',scope:'Generated only',attribution:'observed'}});
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(saved.id,at,JSON.stringify(saved));
- store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(saved.id,originalId);
+ store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(saved.id,originalId);
  store.invalidateMemoryEvidence(originalId);
  const projected=memories.get(saved.id);
  assert.equal(projected.status,'stale');assert.ok(projected.updatedAt);assert.equal(projected.version,saved.version);

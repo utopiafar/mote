@@ -227,7 +227,7 @@ test('assistant cards retain scoped versions and feedback, resolve safely, and r
   const original=await node.sources.upsert(sourceId,{externalId:'generated-document',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated referenced source'});
   const attachedId=randomUUID(),attached=publish({...item(attachedId,'attached',[original.id],'Generated attached card'),evidence:[{id:original.id,quote:'Generated referenced source'}],sourceContextDependencies:[pin]},undefined,all);
   node.store.delete(original.id);assert.throws(()=>cards.get(attached.id,all),{statusCode:404});
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM assistant_card_context WHERE card_id=?').get(attachedId)!.n,0,'deleting evidence also removes the retired version source references');
+  assert.equal(node.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND role LIKE 'context:%'").get(attachedId)!.n,0,'deleting evidence also removes the retired version source references');
   const first={...item(id,'context-1',[],'GENERATED_SOURCE_CONTEXT'),sourceContextDependencies:[pin]};
   assert.throws(()=>publish(first,undefined,{kind:'selection',sourceIds:['different-source']}),conflict);
   const card=publish(first,undefined,all);
@@ -251,11 +251,11 @@ test('assistant cards retain scoped versions and feedback, resolve safely, and r
   const contextCard=publish({...first,id:randomUUID(),version:'description',sourceContextDependencies:[descriptionPin]},undefined,all);
   node.sources.updateContext(sourceId,{expectedVersion:1,description:'Generated corrected description'});
   assert.equal(cards.get(contextCard.id,all).state,'stale');
-  node.store.db.prepare('DELETE FROM source_connections WHERE id=?').run(sourceId);
+  node.sources.deleteSource(sourceId);
   assert.throws(()=>cards.get(id,all),{statusCode:404});
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL').get(id)!.n,0);
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM assistant_card_feedback WHERE card_id=?').get(id)!.n,0);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM assistant_card_context WHERE card_id=?').get(id)!.n,0);
+  assert.equal(node.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND role LIKE 'context:%'").get(id)!.n,0);
  });
 
  await t.test('an owner Memory correction invalidates a dependent card without a new source file',async()=>{
@@ -295,7 +295,7 @@ test('assistant cards retain scoped versions and feedback, resolve safely, and r
   assert.deepEqual(cards.history(id,{scope:all}).items.map(v=>v.version),['b']);
   const versions=node.store.db.prepare('SELECT version,private_json FROM assistant_card_versions WHERE card_id=? ORDER BY seq').all(id);
   assert.equal(versions[0].private_json,null);assert.ok(versions[1].private_json);
-  assert.equal(node.store.db.prepare('SELECT count(*) n FROM assistant_card_evidence WHERE evidence_id=?').get(originalA)!.n,0);
+  assert.equal(node.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_card' AND target_id=? AND role LIKE 'evidence:%'").get(originalA)!.n,0);
   const dump=JSON.stringify({current,history:cards.history(id,{scope:all}),versions,feedback:node.store.db.prepare('SELECT * FROM assistant_card_feedback WHERE card_id=?').all(id)});
   assert.doesNotMatch(dump,/GENERATED_SECRET_A/);
   assert.throws(()=>publish(item(id,'a',[originalA],'GENERATED_SECRET_A'),undefined,all),conflict);
@@ -387,7 +387,7 @@ test('PF2-03 a page checks at most its size plus one among ten thousand cards',a
  const original=await sources.upsert(sourceId,{externalId:'document',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Generated card page original'});
  const saveCard=store.db.prepare("INSERT INTO assistant_cards(id,cursor_key,kind,revision,current_version,state,created_at,updated_at) VALUES(?,hex(randomblob(32)),'activity',1,'1','open',?,?)");
  const saveVersion=store.db.prepare("INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at) VALUES(?,'1','generated','open',?,?)");
- const saveEvidence=store.db.prepare("INSERT INTO assistant_card_evidence(card_id,version,evidence_id) VALUES(?,'1',?)");
+ const saveEvidence=store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('assistant_card',?,'item',?,'evidence:1','{}','2026-10-01T00:00:00.000Z')");
  const live:string[]=[],size=25;
  store.db.exec('BEGIN IMMEDIATE');
  for(let i=0;i<10000;i++){
@@ -423,7 +423,7 @@ test('encrypted card bodies and feedback survive restart and maintenance deletio
   maintenance.delete(original);
   assert.equal(maintenance.db.prepare('SELECT private_json FROM assistant_card_versions WHERE card_id=?').get(id)!.private_json,null);
   assert.equal(maintenance.db.prepare('SELECT count(*) n FROM assistant_card_feedback WHERE card_id=?').get(id)!.n,0);
-  assert.equal(maintenance.db.prepare('SELECT count(*) n FROM assistant_card_evidence WHERE card_id=?').get(id)!.n,0);
+  assert.equal(maintenance.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND role LIKE 'evidence:%'").get(id)!.n,0);
  }finally{maintenance.close();}
 });
 
@@ -439,7 +439,7 @@ test('a card version write failure rolls back a card and its evidence inside the
  store.db.exec('COMMIT');
  assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_cards WHERE id=?').get(id)!.n,0);
  assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_card_versions WHERE card_id=?').get(id)!.n,0);
- assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_card_evidence WHERE card_id=?').get(id)!.n,0);recover();
+ assert.equal(store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND role LIKE 'evidence:%'").get(id)!.n,0);recover();
 });
 
 for(const failure of ['full','rollback'] as const)test(`SQLite ${failure} inside a card savepoint preserves its original error, old evidence and pending upload across recovery`,async t=>{

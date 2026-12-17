@@ -55,8 +55,8 @@ test('creating a Memory job resolves shared Material lineage together and pins e
   assert.ok(job.batches.length>1);
   assert.ok(read.mock.calls.some(call=>anchors.every(id=>call.arguments[0].includes(id))));
   assert.ok(!read.mock.calls.some(call=>call.arguments[0].length===1&&anchors.includes(call.arguments[0][0])),'job and batch receipts share the canonical lookup');
-  const jobLinks=f.store.db.prepare('SELECT evidence_id FROM memory_job_dependencies WHERE job_id=?');
-  const batchLinks=f.store.db.prepare('SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id=?');
+  const jobLinks=f.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory_job' AND owner_id=? AND role='evidence'");
+  const batchLinks=f.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=? AND role='evidence'");
   assert.deepEqual(new Set(jobLinks.all(job.id).map(row=>row.evidence_id)),new Set([...anchors,f.raw]));
   for(const batch of job.batches)assert.deepEqual(new Set(batchLinks.all(batch.id).map(row=>row.evidence_id)),new Set([...batch.evidenceRanges.map(range=>range.id),f.raw]));
 });

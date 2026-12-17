@@ -43,6 +43,7 @@ import {processingConfigDomain} from './config.js';
 import {processingConfigurationSchema,defaultProcessingConfiguration,type ProcessingConfiguration} from './processing-configuration.js';
 import {isDeepStrictEqual} from 'node:util';
 import {extractTranscriptText,isCaptureShadowed,mapFileArtifactKindToOutputKind} from './ingest-adapters.js';
+import {collectContextArtifactsForCaptures,onContextArtifactsDeleted} from './retirement-hooks.js';
 import {IngestPipeline} from './ingest-pipeline.js';
 import {effectiveProcessorParameters} from './file-processors.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
@@ -707,7 +708,7 @@ export class FileProcessing {
       // Publishing new extraction results invalidates the task's private input and
       // result along with other dependent products. The non-content receipt is
       // still a deduplication fact, provided every original remains readable.
-      const ids=this.files.store.db.prepare('SELECT evidence_id FROM task_evidence WHERE task_id=?').all(row.id).map(value=>String(value.evidence_id));
+      const ids=this.files.store.db.prepare("SELECT target_id FROM evidence_links WHERE owner_type='task' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(row.id).map(value=>String(value.target_id));
       this.assertMaintenanceDependencies(ids,access);
       for(const id of ids)if(this.files.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))this.assertMaintenanceCurrent([id],{kind:'all'},access);
       const count=/^file-reprocess:[0-9a-f-]{36}:(\d{1,3})$/.exec(String(row.operation_id));
@@ -1228,7 +1229,7 @@ export class FileProcessing {
         }
         signal.throwIfAborted();if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');this.log('file.step.completed',id,{operation:'summary',durationMs:performance.now()-summaryStarted});return {sections:summaries,complete:true,inputFingerprint:step.input.inputFingerprint,transcriptFingerprint:fileSummaryTranscriptFingerprint(this.files,id)};
       }catch(error){this.assertOpen();if(this.cancellation(id).wait==='unknown')throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}  }
-  private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());}
+  private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);const ctxArtifacts=collectContextArtifactsForCaptures(db,[id]);if(ctxArtifacts.length)onContextArtifactsDeleted(db,ctxArtifacts);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());}
   private analysisHost(id:string){const step=this.execution.getStore()?.step;return {operationId:step?.operationId??'file:'+id,jobId:id,requestId:randomUUID()};}
   async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode']}){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id);const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id),options?.validateOutput,options?.responseMode?{responseMode:options.responseMode}:undefined);}
   close(){return this.closing??=(async()=>{

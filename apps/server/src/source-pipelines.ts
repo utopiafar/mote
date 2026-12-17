@@ -13,6 +13,7 @@ import { forgetRetiredConversationRoots } from './conversation-retention.js';
 import { StoreError, type EvidenceStore as Store } from './evidence-store.js';
 import { ExecutionEngine } from './execution-engine.js';
 import { IngestPipeline } from './ingest-pipeline.js';
+import { deleteMemoryDeletionsByIds, onSourceConnectionChanged } from './retirement-hooks.js';
 import { MaterialMemoryWork, type MaterialMemoryRunner, type MemoryWorkCandidate } from './material-memory-work.js';
 import type { MaterialStore } from './materials.js';
 import { PluginEpochs, PluginResourceScope, type HostScope } from './runtime-scope.js';
@@ -459,19 +460,29 @@ export class SourcePipelineRuntime {
     }
     db.exec('BEGIN IMMEDIATE');
     try {
+      const priorSource = db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as { json?: string } | undefined;
       db.prepare("UPDATE source_connections SET json=json_set(json,'$.enabled',json('false')) WHERE id=?").run(sourceId);
+      if (priorSource?.json) {
+        const nextSource = db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as { json?: string } | undefined;
+        onSourceConnectionChanged(db, sourceId, priorSource.json, nextSource?.json);
+      }
       forgetRetiredConversationRoots(this.store, { sourceId });
       this.store.revokeReleasedMemory({ sourceId });
-      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletion_dependencies'").get()) {
-        db.prepare(
-          `DELETE FROM memory_deletions WHERE id IN (
-            SELECT d.deletion_id FROM memory_deletion_dependencies d
-            LEFT JOIN captures c ON c.id=d.evidence_id
-            LEFT JOIN material_evidence e ON e.id=d.evidence_id
-            LEFT JOIN material_heads m ON m.id=e.material_id
-            WHERE json_extract(c.json,'$.provenance.sourceId')=? OR m.source_id=?)
-            OR EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`,
-        ).run(sourceId, sourceId, sourceId);
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletions'").get()) {
+        const hasLinks = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get());
+        const deletionIds = db.prepare(
+          hasLinks
+            ? `SELECT id FROM memory_deletions WHERE id IN (
+                SELECT d.owner_id FROM evidence_links d
+                LEFT JOIN captures c ON c.id=d.target_id
+                LEFT JOIN material_evidence e ON e.id=d.target_id
+                LEFT JOIN material_heads m ON m.id=e.material_id
+                WHERE d.owner_type='memory_deletion' AND d.target_type='item'
+                  AND (json_extract(c.json,'$.provenance.sourceId')=? OR m.source_id=?))
+                OR EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`
+            : `SELECT id FROM memory_deletions WHERE EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`,
+        ).all(...(hasLinks ? [sourceId, sourceId, sourceId] : [sourceId])).map(r => String(r.id));
+        if (deletionIds.length) deleteMemoryDeletionsByIds(db, deletionIds);
       }
       for (const row of db.prepare('SELECT id FROM material_heads WHERE source_id=?').all(sourceId) as Array<{ id: string }>) {
         this.memoryWork.withdraw(String(row.id));
@@ -485,6 +496,7 @@ export class SourcePipelineRuntime {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw error;
     }
+    this.store.invalidation.onItemsForgotten({ sourceId });
     return { erased: true, sourcePaused: true };
   }
 

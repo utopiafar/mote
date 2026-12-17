@@ -1,28 +1,156 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
+import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
 
 export const MEMORY_CHANGE_TABLE='_mote_op_memory_changes';
 const memoryHooked=new WeakSet<DatabaseSync>();
 export const isMemoryOperationChangeHookInstalled=(db:DatabaseSync)=>memoryHooked.has(db);
 
-/** Session-local TEMP table/triggers capture every committed UPDATE/DELETE on
- * `memories` — including SQLite trigger-driven cascades from captures,
- * context_artifacts, and material_heads — without persistent schema objects or
- * disk WAL writes, while automatically respecting SQLite statement, savepoint,
- * and transaction rollbacks. */
+/** Session-local TEMP table capturing committed UPDATE/DELETE on `memories` via
+ * explicit application-layer writes (`recordMemoryOperationChange`), without
+ * SQLite triggers or disk WAL writes, while respecting savepoints and rollbacks. */
 export function ensureMemoryOperationChangeHook(db:DatabaseSync):boolean{
  if(!db.isOpen)return false;
  if(memoryHooked.has(db))return true;
  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get())return false;
  db.exec(`CREATE TEMP TABLE IF NOT EXISTS ${MEMORY_CHANGE_TABLE}(id TEXT PRIMARY KEY);
-  CREATE TEMP TRIGGER IF NOT EXISTS _mote_op_memory_updated AFTER UPDATE OF id,created_at,json ON main.memories BEGIN
-   INSERT OR IGNORE INTO temp.${MEMORY_CHANGE_TABLE}(id) VALUES(new.id);
-  END;
-  CREATE TEMP TRIGGER IF NOT EXISTS _mote_op_memory_deleted AFTER DELETE ON main.memories BEGIN
-   INSERT OR IGNORE INTO temp.${MEMORY_CHANGE_TABLE}(id) VALUES(old.id);
-  END;`);
+  DROP TRIGGER IF EXISTS temp._mote_op_memory_updated;
+  DROP TRIGGER IF EXISTS temp._mote_op_memory_deleted;`);
  if(!db.isTransaction)memoryHooked.add(db);
  return true;
+}
+
+/** Record modified or deleted memory IDs for `OperationChangeLog` drain on commit. */
+export function recordMemoryOperationChange(db:DatabaseSync,ids:string|readonly string[]):void{
+ if(!db.isOpen)return;
+ const list=typeof ids==='string'?[ids]:ids;
+ if(!list.length)return;
+ if(!memoryHooked.has(db)){
+  const exists=db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?").get(MEMORY_CHANGE_TABLE);
+  if(!exists)return;
+ }
+ const stmt=db.prepare(`INSERT OR IGNORE INTO temp.${MEMORY_CHANGE_TABLE}(id) VALUES(?)`);
+ for(const id of list)stmt.run(id);
+}
+
+type MemoryEvidenceLike={
+ timeBasis?:string|null;
+ occurredAt?:string|null;
+ recordedAt?:string|null;
+ inferredAt?:string|null;
+ capturedAt?:string|null;
+};
+type MemoryTemporalLike={
+ tier?:string|null;
+ eventTime?:{start?:string|null;end?:string|null;basis?:string|null}|null;
+ evidence?:readonly MemoryEvidenceLike[]|null;
+};
+
+function parseSqliteTimestampMs(value:unknown):number|null{
+ if(typeof value!=='string'||!value)return null;
+ let normalized=value.trim();
+ if(!normalized)return null;
+ if(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(normalized))normalized=normalized.replace(' ','T');
+ if(/^\d{4}-\d{2}-\d{2}$/.test(normalized))normalized+='T00:00:00.000Z';
+ else if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(normalized))normalized+='Z';
+ const ms=Date.parse(normalized);
+ return Number.isFinite(ms)?Math.round(ms):null;
+}
+
+function firstNonEmptyString(...values:unknown[]):string|null{
+ for(const value of values)if(typeof value==='string'&&value.length>0)return value;
+ return null;
+}
+
+function memoryEvidenceScopeAt(entry:MemoryEvidenceLike):string|null{
+ if(entry.timeBasis==='occurred')return firstNonEmptyString(entry.occurredAt,entry.recordedAt,entry.inferredAt,entry.capturedAt);
+ return firstNonEmptyString(entry.recordedAt,entry.inferredAt,entry.capturedAt);
+}
+
+export interface MemoryTemporalColumns {
+ readonly sortAt:number|null;
+ readonly eventStart:string;
+ readonly eventEnd:string;
+ readonly eventTimeBasis:string;
+ readonly tier:string|null;
+}
+
+/** Compute the denormalized `memories` temporal ordering columns in application code,
+ * replacing the legacy `memories_sort_at_insert` / `memories_sort_at_update` triggers. */
+export function computeMemoryTemporalColumns(createdAt:string,memoryOrJson:string|MemoryTemporalLike):MemoryTemporalColumns{
+ let parsed:MemoryTemporalLike={};
+ if(typeof memoryOrJson==='string'){
+  try{
+   const raw=JSON.parse(memoryOrJson);
+   if(raw&&typeof raw==='object')parsed=raw as MemoryTemporalLike;
+  }catch{/* keep empty fallback */}
+ }else if(memoryOrJson&&typeof memoryOrJson==='object'){
+  parsed=memoryOrJson;
+ }
+ const createdMs=parseSqliteTimestampMs(createdAt);
+ const createdIso=createdMs!==null?new Date(createdMs).toISOString():createdAt;
+ const startMs=parseSqliteTimestampMs(parsed.eventTime?.start);
+ const endMs=parseSqliteTimestampMs(parsed.eventTime?.end);
+ let minEvidenceMs:number|null=null;
+ let maxEvidenceMs:number|null=null;
+ let hasOccurred=false;
+ let hasRecorded=false;
+ let hasInferred=false;
+ let hasUnknown=false;
+ if(Array.isArray(parsed.evidence)){
+  for(const entry of parsed.evidence){
+   if(!entry||typeof entry!=='object')continue;
+   const ms=parseSqliteTimestampMs(memoryEvidenceScopeAt(entry));
+   if(ms!==null){
+    if(minEvidenceMs===null||ms<minEvidenceMs)minEvidenceMs=ms;
+    if(maxEvidenceMs===null||ms>maxEvidenceMs)maxEvidenceMs=ms;
+   }
+   if(entry.timeBasis==='occurred'&&entry.occurredAt!=null)hasOccurred=true;
+   if(entry.recordedAt!=null)hasRecorded=true;
+   if(entry.inferredAt!=null)hasInferred=true;
+   if((entry.timeBasis??'')==='unknown')hasUnknown=true;
+  }
+ }
+ const sortAt=startMs??maxEvidenceMs??createdMs;
+ const eventStart=startMs!==null?new Date(startMs).toISOString():minEvidenceMs!==null?new Date(minEvidenceMs).toISOString():createdIso;
+ const eventEnd=endMs!==null?new Date(endMs).toISOString():startMs!==null?new Date(startMs).toISOString():maxEvidenceMs!==null?new Date(maxEvidenceMs).toISOString():createdIso;
+ const explicitBasis=typeof parsed.eventTime?.basis==='string'?parsed.eventTime.basis:null;
+ const eventTimeBasis=explicitBasis??(hasOccurred?'occurred':hasRecorded?'recorded':hasInferred?'inferred':hasUnknown?'unknown':'observed');
+ const tier=typeof parsed.tier==='string'?parsed.tier:null;
+ return {sortAt,eventStart,eventEnd,eventTimeBasis,tier};
+}
+
+/** Insert a row into `memories` with precomputed temporal ordering columns. */
+export function insertMemoryRow(
+ db:DatabaseSync,
+ id:string,
+ createdAt:string,
+ memoryOrJson:string|MemoryTemporalLike,
+ options:{ignore?:boolean;replace?:boolean}={},
+):{changes:number;tier:string|null}{
+ const json=typeof memoryOrJson==='string'?memoryOrJson:JSON.stringify(memoryOrJson);
+ const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(createdAt,typeof memoryOrJson==='string'?json:memoryOrJson);
+ const verb=options.replace?'INSERT OR REPLACE':options.ignore?'INSERT OR IGNORE':'INSERT';
+ const res=db.prepare(
+  `${verb} INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis) VALUES(?,?,?,?,?,?,?)`,
+ ).run(id,createdAt,json,sortAt,eventStart,eventEnd,eventTimeBasis);
+ return {changes:Number(res.changes??0),tier};
+}
+
+/** Update a row's JSON in `memories` and recompute temporal ordering columns in one statement. */
+export function updateMemoryRowJson(
+ db:DatabaseSync,
+ id:string,
+ memoryOrJson:string|MemoryTemporalLike,
+ createdAt?:string,
+):{changes:number;tier:string|null}{
+ const json=typeof memoryOrJson==='string'?memoryOrJson:JSON.stringify(memoryOrJson);
+ const resolvedCreatedAt=createdAt??String((db.prepare('SELECT created_at FROM memories WHERE id=?').get(id) as {created_at?:string}|undefined)?.created_at??'');
+ const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(resolvedCreatedAt,typeof memoryOrJson==='string'?json:memoryOrJson);
+ const res=db.prepare(
+  'UPDATE memories SET json=?,sort_at=?,event_start=?,event_end=?,event_time_basis=? WHERE id=?',
+ ).run(json,sortAt,eventStart,eventEnd,eventTimeBasis,id);
+ return {changes:Number(res.changes??0),tier};
 }
 
 const memoryScopeAtSql=`CASE json_extract(e.value,'$.timeBasis') WHEN 'occurred' THEN coalesce(json_extract(e.value,'$.occurredAt'),json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.inferredAt'),json_extract(e.value,'$.capturedAt')) ELSE coalesce(json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.inferredAt'),json_extract(e.value,'$.capturedAt')) END`;
@@ -33,42 +161,36 @@ const memoryEventBasisExpr=(row:string)=>`coalesce(json_extract(${row}.json,'$.e
 
 export const memoryStorageSchemaInstallation={owner:'memory',requires:[],install:memoryStorageSchema} as const satisfies SchemaInstallation;
 
-/** Memory owns native cards, work/checkpoints, evidence dependencies and durable provider revocations. */
+/** Memory owns native cards, work/checkpoints and durable provider revocations.
+ * Evidence dependencies reside in unified `evidence_links`. */
 export function memoryStorageSchema(db:DatabaseSync){
  db.exec(`
+ ${EVIDENCE_LINKS_DDL}
  CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL,sort_at INTEGER,event_start TEXT,event_end TEXT,event_time_basis TEXT);`);
  const memoryCols=db.prepare('PRAGMA table_info(memories)').all() as {name:string}[];
  if(!memoryCols.some(col=>col.name==='sort_at'))db.exec('ALTER TABLE memories ADD COLUMN sort_at INTEGER');
  if(!memoryCols.some(col=>col.name==='event_start'))db.exec('ALTER TABLE memories ADD COLUMN event_start TEXT');
  if(!memoryCols.some(col=>col.name==='event_end'))db.exec('ALTER TABLE memories ADD COLUMN event_end TEXT');
  if(!memoryCols.some(col=>col.name==='event_time_basis'))db.exec('ALTER TABLE memories ADD COLUMN event_time_basis TEXT');
- const existingSortTrigger=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_sort_at_insert'").get() as {sql?:string}|undefined;
- if(existingSortTrigger?.sql&&!existingSortTrigger.sql.includes('event_start')){
-  db.exec('DROP TRIGGER IF EXISTS memories_sort_at_insert; DROP TRIGGER IF EXISTS memories_sort_at_update;');
- }
  db.exec(`
+ DROP TRIGGER IF EXISTS memories_sort_at_insert;
+ DROP TRIGGER IF EXISTS memories_sort_at_update;
+ DROP TRIGGER IF EXISTS memory_phase_dependency_removed;
+ DROP TABLE IF EXISTS memory_dependencies;
+ DROP TABLE IF EXISTS memory_batch_dependencies;
+ DROP TABLE IF EXISTS memory_job_dependencies;
  CREATE INDEX IF NOT EXISTS memories_version ON memories(json_extract(json,'$.version'));
  CREATE INDEX IF NOT EXISTS memories_sort_order ON memories(sort_at DESC,created_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS memories_status_sort_order ON memories(json_extract(json,'$.status'),sort_at DESC,created_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS memories_event_window ON memories(event_start DESC,event_end DESC,id DESC);
  CREATE INDEX IF NOT EXISTS memories_fingerprint ON memories(json_extract(json,'$.fingerprint')) WHERE json_extract(json,'$.fingerprint') IS NOT NULL;
- CREATE TRIGGER IF NOT EXISTS memories_sort_at_insert AFTER INSERT ON memories BEGIN
-  UPDATE memories SET sort_at=${memorySortAtExpr('new')},event_start=${memoryEventStartExpr('new')},event_end=${memoryEventEndExpr('new')},event_time_basis=${memoryEventBasisExpr('new')} WHERE id=new.id;
- END;
- CREATE TRIGGER IF NOT EXISTS memories_sort_at_update AFTER UPDATE OF created_at,json ON memories WHEN new.json!=old.json OR new.created_at!=old.created_at BEGIN
-  UPDATE memories SET sort_at=${memorySortAtExpr('new')},event_start=${memoryEventStartExpr('new')},event_end=${memoryEventEndExpr('new')},event_time_basis=${memoryEventBasisExpr('new')} WHERE id=new.id;
- END;
  CREATE TABLE IF NOT EXISTS memory_provider_evidence_revocations(id TEXT PRIMARY KEY,generation INTEGER NOT NULL,json TEXT NOT NULL,state TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS memory_dependencies (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(memory_id,evidence_id));
- CREATE INDEX IF NOT EXISTS memory_dependencies_evidence ON memory_dependencies(evidence_id);
  CREATE TABLE IF NOT EXISTS memory_jobs (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS memory_jobs_automatic ON memory_jobs(id) WHERE json_extract(json,'$.automatic')=1;
  CREATE INDEX IF NOT EXISTS memory_jobs_origin_key ON memory_jobs(json_extract(json,'$.originKey')) WHERE json_extract(json,'$.originKey') IS NOT NULL;
  CREATE INDEX IF NOT EXISTS memory_jobs_import_job_id ON memory_jobs(json_extract(json,'$.importJobId')) WHERE json_extract(json,'$.importJobId') IS NOT NULL;
  CREATE INDEX IF NOT EXISTS memory_jobs_created ON memory_jobs(created_at DESC,id DESC);
  CREATE TABLE IF NOT EXISTS memory_batches (id TEXT PRIMARY KEY,job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,idx INTEGER NOT NULL,json TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS memory_batch_dependencies (batch_id TEXT NOT NULL REFERENCES memory_batches(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(batch_id,evidence_id));
- CREATE INDEX IF NOT EXISTS memory_batch_dependencies_evidence ON memory_batch_dependencies(evidence_id);
  CREATE TABLE IF NOT EXISTS memory_checkpoints (key TEXT PRIMARY KEY,evidence_id TEXT NOT NULL,completed_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS memory_checkpoints_evidence ON memory_checkpoints(evidence_id);
  CREATE INDEX IF NOT EXISTS memory_batches_job ON memory_batches(job_id,idx);

@@ -8,6 +8,7 @@ import type {MemoryInputAuthorization} from './memory-input-authorization.js';
 import {SourceContextStore} from './source-context.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
+import {collectContextArtifactsForCaptures,deleteSourceConnectionInTransaction,onContextArtifactsDeleted,onSourceConnectionChanged} from './retirement-hooks.js';
 
 const uuid=(text:string)=>{const h=createHash('sha256').update(text).digest('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;};
 type Head={capture_id:string;observed_at:string;deleted:number};
@@ -96,9 +97,18 @@ export class SourceStore {
     this.authorizationListeners.add(listener);
     return ()=>{this.authorizationListeners.delete(listener);};
   }
+  /** Explicitly delete a registered source connection and retire dependent card/commitment context. */
+  deleteSource(id:string):boolean{
+    return this.control(()=>{
+      const deleted=deleteSourceConnectionInTransaction(this.store.db,id)>0;
+      if(deleted)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+      return deleted;
+    });
+  }
   private save(value:SourceConnection,previous?:SourceConnection){
     const {capabilities,...persisted}=value;
     this.store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(value.id,JSON.stringify(persisted));
+    if(previous)onSourceConnectionChanged(this.store.db,value.id,previous,persisted);
     bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     if(previous&&(previous.enabled!==value.enabled||previous.retention!==value.retention||previous.syncScopeVersion!==value.syncScopeVersion||
       (previous.status?.state==='permission_required')!==(value.status?.state==='permission_required'))){
@@ -183,7 +193,7 @@ export class SourceStore {
         if(!ack.duplicate)this.memoryInputs?.receive({sourceId,inputKey:id,captureId:id},!item.deleted);
         if(!head||Date.parse(item.observedAt)>=Date.parse(head.observed_at)){
           this.store.db.prepare('INSERT INTO source_heads(source_id,external_id,capture_id,observed_at,deleted) VALUES(?,?,?,?,?) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,observed_at=excluded.observed_at,deleted=excluded.deleted').run(sourceId,item.externalId,id,new Date(item.observedAt).toISOString(),Number(item.deleted));
-          if(head){this.store.invalidateMemoryEvidence(head.capture_id);if(item.deleted)this.store.invalidateConversationAnswers(this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=?').all(sourceId,item.externalId).map(row=>String(row.capture_id)),'retired');this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(head.capture_id,new Date().toISOString());}
+          if(head){this.store.invalidateMemoryEvidence(head.capture_id);if(item.deleted)this.store.invalidateConversationAnswers(this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=?').all(sourceId,item.externalId).map(row=>String(row.capture_id)),'retired');const ctxArtifacts=collectContextArtifactsForCaptures(this.store.db,[head.capture_id]);if(ctxArtifacts.length)onContextArtifactsDeleted(this.store.db,ctxArtifacts);this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(head.capture_id,new Date().toISOString());}
         }
         bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       }

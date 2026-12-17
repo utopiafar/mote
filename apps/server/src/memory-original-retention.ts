@@ -20,8 +20,8 @@ export function releasedMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:string)
 export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string):ReleasedMemoryOriginal|undefined {
  if(!store.db.isTransaction)throw Error('Memory original release requires a transaction');
  const existing=releasedMemoryOriginal(store,id);if(existing)return existing;
- const db=store.db,rows=db.prepare("SELECT m.json FROM memories m JOIN memory_dependencies d ON d.memory_id=m.id WHERE d.evidence_id=? AND json_extract(m.json,'$.status')='published'").all(id),cards=rows.map(row=>JSON.parse(String(row.json)) as Memory);
- const rejection=table(store,'memory_deletion_dependencies')&&db.prepare('SELECT 1 FROM memory_deletion_dependencies WHERE evidence_id=? LIMIT 1').get(id);
+ const db=store.db,rows=db.prepare("SELECT m.json FROM memories m JOIN evidence_links d ON d.owner_id=m.id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.target_id=? AND json_extract(m.json,'$.status')='published'").all(id),cards=rows.map(row=>JSON.parse(String(row.json)) as Memory);
+ const rejection=table(store,'evidence_links')&&db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=? LIMIT 1").get(id);
  if(!cards.length&&!rejection)return;
  const proof=cards.flatMap(card=>card.evidence).find(e=>e.id===id),chunk=db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id),raw=scopeRecord(store,chunk?String(chunk.capture_id):id);
  const formal=table(store,'material_evidence')?db.prepare(`SELECT e.material_id,e.invalidated,h.source_id,h.external_id,h.kind,h.device_id,h.retired,h.min_visible_sequence,r.sequence,r.manifest,r.created_at FROM material_evidence e JOIN material_heads h ON h.id=e.material_id JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE e.id=?`).get(id):undefined;
@@ -41,7 +41,7 @@ export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string):Rele
  const sourceKind=source?String(source.kind):formal?formal.kind==='mote.screen-segment'?'screen':formal.kind==='mote.coding-session'?'coding-agent':'material':record.source==='screen'||record.source==='ui_page'?'screen':record.provenance?.document?.coding?'coding-agent':record.source;
  const file=db.prepare('SELECT source_id,external_id FROM file_versions WHERE capture_id=?').get(chunk?String(chunk.capture_id):id);
  const identity=openMemoryDeletions(store,{records:{read:ids=>store.evidence([...ids])}}).originalIdentity(id);
- if(table(store,'memory_deletion_dependencies'))db.prepare("UPDATE memory_deletions SET json=json_set(json,'$.originalTexts',json('[]')) WHERE id IN (SELECT deletion_id FROM memory_deletion_dependencies WHERE evidence_id=?)").run(id);
+ if(table(store,'memory_deletions')&&table(store,'evidence_links'))db.prepare("UPDATE memory_deletions SET json=json_set(json,'$.originalTexts',json('[]')) WHERE id IN (SELECT owner_id FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=?)").run(id);
  return releasedMemoryOriginalSchema.parse({version:1,releasedAt:new Date().toISOString(),memoryFingerprints:Object.fromEntries(cards.map(card=>[card.id,card.fingerprint])),record,sourceKind,sourceRegistered:Boolean(source),representation:formal?'material':'capture',phase:formal?(manifest.coverage?.state??'pending'):raw?.ocr?.status==='pending'?'pending':raw?.ocr?.status==='failed'?'partial':'complete',...(formal?{materialId:String(formal.material_id)}:{}),...(file?{file:{sourceId:String(file.source_id),externalId:String(file.external_id)}}:{}),identity}) as unknown as ReleasedMemoryOriginal;
 }
 

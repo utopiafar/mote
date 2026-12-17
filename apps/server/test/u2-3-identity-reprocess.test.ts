@@ -119,7 +119,7 @@ test('GET/POST /api/owner-identity/reprocess-candidates: 0 auto-rerun, read-only
       createdAt,model:'old-model',runId:'old-run',skillVersion:'1',fingerprint:sha256(id),
     };
     node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,createdAt,JSON.stringify(mem));
-    node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,anchorId);
+    node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,anchorId);
     node.store.db.prepare('INSERT OR IGNORE INTO memory_checkpoints(key,evidence_id,completed_at) VALUES(?,?,?)').run('old-ck:'+id,anchorId,createdAt);
     return id;
   };

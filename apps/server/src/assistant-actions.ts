@@ -8,6 +8,7 @@ import type {TodoStore} from './todos.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,listEvidenceLinkTargets} from './evidence-links.js';
 
 /** This constructor only installs links and their storage meter. Keep its
  * dynamic retirement SQL intact inside the domain installation boundary. */
@@ -27,28 +28,9 @@ export function createAssistantActions(...args:ConstructorParameters<typeof Assi
 export class AssistantActions {
  constructor(private store:Store,private tasks:Pick<AssistantTasks,'actionSource'|'actionCurrent'>,
   private actions:Actions,private todos:TodoStore,private managed:ManagedCalendar){
-  const retireProposals=(taskId:string)=>`UPDATE action_proposals SET json=CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale')
-     THEN json_remove(json_set(json,'$.evidence',json('[]'),'$.uncertainty','',
-       '$.event',json('{"title":"来源已删除的日程建议","start":null,"end":null,"timeZone":null,"allDay":false,"location":"","description":""}'),
-       '$.version',json_extract(json,'$.version')+1,
-       '$.status',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed') THEN 'stale' ELSE json_extract(json,'$.status') END),'$.message')
-     ELSE json_set(json,'$.evidence',json('[]'),'$.uncertainty','','$.version',json_extract(json,'$.version')+1)
-     END
-    WHERE id IN (SELECT content_text FROM item_artifacts WHERE kind='assistant_action_link' AND item_id=${taskId} AND json_extract(metadata_json,'$.kind')!='todo.create');`;
-  const retireTodos=(taskId:string)=>`UPDATE todos SET version=version+1,json=json_set(json,'$.title','待办','$.description','','$.dueAt',NULL,'$.evidenceIds',json('[]'),'$.version',version+1)
-    WHERE id IN (SELECT content_text FROM item_artifacts WHERE kind='assistant_action_link' AND item_id=${taskId} AND json_extract(metadata_json,'$.kind')='todo.create');`;
   store.db.exec(`DROP TABLE IF EXISTS assistant_action_links;
    DROP TRIGGER IF EXISTS assistant_action_task_retired;
-   CREATE TRIGGER assistant_action_task_retired AFTER UPDATE OF state ON task_records
-   WHEN new.state IN ('stale','cancelled') AND old.state!=new.state BEGIN
-    ${retireProposals('new.id')}
-   END;
-   DROP TRIGGER IF EXISTS assistant_action_task_deleted;
-   CREATE TRIGGER assistant_action_task_deleted BEFORE DELETE ON task_records BEGIN
-    ${retireProposals('old.id')}
-    ${retireTodos('old.id')}
-    DELETE FROM item_artifacts WHERE kind='assistant_action_link' AND item_id=old.id;
-   END;`);
+   DROP TRIGGER IF EXISTS assistant_action_task_deleted;`);
  }
  current(id:string){
   const link=this.store.db.prepare("SELECT item_id AS task_id FROM item_artifacts WHERE kind='assistant_action_link' AND content_text=? AND json_extract(metadata_json,'$.kind')!='todo.create'").get(id);
@@ -58,7 +40,7 @@ export class AssistantActions {
   const action=JSON.parse(String(row.json)) as ReturnType<Actions['get']>;
   if(!['proposed','approved'].includes(action.status))return true;
   const taskId=String(link.task_id);if(!this.tasks.actionCurrent(taskId))return false;
-  const ids=this.store.db.prepare('SELECT evidence_id FROM task_evidence WHERE task_id=?').all(taskId).map(row=>String(row.evidence_id));
+  const ids=listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.task,taskId,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);
   const records=this.actions.read(ids).filter(record=>record.provenance?.layer!=='derived');
   return Boolean(action.target&&this.managed.proposalGranted(action.kind,action.target,records));
  }

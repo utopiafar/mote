@@ -344,7 +344,7 @@ export class AssistantFollowup {
    }else if(head.state!=='succeeded'){
     db.prepare('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=? AND (input_json IS NOT NULL OR result_json IS NOT NULL)').run(head.id);
    }
-   db.prepare("DELETE FROM task_evidence WHERE task_id IN (SELECT id FROM task_records WHERE operation_id=? AND kind IN ('assistant.followup','batch','batch.item'))").run(operationId);
+   db.prepare("DELETE FROM evidence_links WHERE owner_type='task' AND owner_id IN (SELECT id FROM task_records WHERE operation_id=? AND kind IN ('assistant.followup','batch','batch.item'))").run(operationId);
    if(own)db.exec('COMMIT');
   }catch(error){
    if(own&&db.isTransaction)db.exec('ROLLBACK');

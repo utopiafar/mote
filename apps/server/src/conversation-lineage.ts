@@ -34,7 +34,7 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
   if(!parents){
     parents=store.db.prepare(`WITH selected(id) AS (SELECT value FROM json_each(?))
     ${graph?'SELECT parent_id id FROM evidence_dependency_edges WHERE child_id IN (SELECT id FROM selected) UNION ':''}
-    SELECT evidence_id id FROM memory_dependencies WHERE memory_id IN (SELECT id FROM selected)
+    SELECT target_id id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT id FROM selected)
     UNION SELECT parent_id FROM file_evidence_links WHERE capture_id IN (SELECT id FROM selected)
     UNION SELECT capture_id FROM file_chunks WHERE id IN (SELECT id FROM selected)
     ${materialEvidence?'UNION SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id IN (SELECT id FROM selected)':''}

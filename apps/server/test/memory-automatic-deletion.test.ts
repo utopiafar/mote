@@ -198,7 +198,7 @@ test('deletion invalidates dependent consolidation cards and raw retention remov
  const derived=f.memories.extract(fixtureMemoryResult(f.memories,reviewedParent.result),'fixture',{tier:'consolidated',relatedMemoryIds:[old.id],reviewReceipt:reviewedParent.receipt}).items[0];
  f.memories.delete(old.id);assert.equal(f.memories.get(derived.id).staleReason,'memory_deleted');assert.equal(f.memories.list().length,0);
  assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),1);
- f.store.prune('2027-01-01T00:00:00Z');assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),0);assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletion_dependencies').get()!.n),0);
+ f.store.prune('2027-01-01T00:00:00Z');assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM memory_deletions').get()!.n),0);assert.equal(Number(f.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='memory_deletion'").get()!.n),0);
 });
 
 test('reopening never publishes proposed drafts or removes checkpoints; explicit fresh review activates them',async t=>{
@@ -307,20 +307,20 @@ test('incomplete lineage archives are refused atomically and current lineage can
 });
 
 test('deletion rules and provenance dependencies have exact byte accounting and release it on explicit privacy deletion',async t=>{
- const f=await fixture(t),id=await f.add('Generated quota evidence 中文'),[memory]=await save(f,output(f,[id])),before=f.store.logicalBytes(),memoryBytes=Buffer.byteLength(String(f.store.db.prepare('SELECT json FROM memories WHERE id=?').get(memory.id)!.json));
+ const f=await fixture(t),id=await f.add('Generated quota evidence 中文'),[memory]=await save(f,output(f,[id])),before=f.store.logicalBytes(),memoryBytes=Buffer.byteLength(String(f.store.db.prepare('SELECT json FROM memories WHERE id=?').get(memory.id)!.json)),memoryLinkBytes=f.store.tableBytes('evidence_links');
  f.memories.delete(memory.id);
- const intent=f.memories.deletions.export()[0],jsonBytes=Buffer.byteLength(JSON.stringify(intent)),rows=f.store.db.prepare('SELECT * FROM memory_deletion_dependencies').all(),dependencyBytes=rows.reduce((total,row)=>total+['deletion_id','evidence_id','origin_keys','lineage_keys'].reduce((n,key)=>n+Buffer.byteLength(String(row[key])),0)+128,0),ruleBytes=jsonBytes+dependencyBytes;
- assert.equal(f.store.logicalBytes(),before-memoryBytes+ruleBytes);
+ const intent=f.memories.deletions.export()[0],jsonBytes=Buffer.byteLength(JSON.stringify(intent)),rows=f.store.db.prepare("SELECT * FROM evidence_links WHERE owner_type='memory_deletion'").all(),dependencyBytes=rows.reduce((total,row)=>total+['owner_type','owner_id','target_type','target_id','role','metadata_json'].reduce((n,key)=>n+Buffer.byteLength(String(row[key])),0)+64,0),ruleBytes=jsonBytes+dependencyBytes;
+ assert.equal(f.store.logicalBytes(),before-memoryBytes-memoryLinkBytes+ruleBytes);
  assert.equal(f.store.tableBytes('memory_deletions'),jsonBytes);
- assert.equal(f.store.tableBytes('memory_deletion_dependencies'),dependencyBytes);
+ assert.equal(f.store.tableBytes('evidence_links'),dependencyBytes);
  const persisted=f.store.logicalBytes(),second={...intent,id:randomUUID()};f.restart({});
- assert.equal(f.store.stats().logicalBytes,persisted);const recover=rejectSqliteWrites(f.store,'memory_deletion_dependencies');f.store.db.exec('BEGIN IMMEDIATE');assert.throws(()=>f.memories.deletions.restore([second]),/Generated SQLite write failure/);assert.equal(f.memories.deletions.export().length,1);assert.equal(f.store.logicalBytes(),persisted);assert.equal(f.store.db.isTransaction,true);f.store.db.exec('COMMIT');recover();
+ assert.equal(f.store.stats().logicalBytes,persisted);const recover=rejectSqliteWrites(f.store,'evidence_links');f.store.db.exec('BEGIN IMMEDIATE');assert.throws(()=>f.memories.deletions.restore([second]),/Generated SQLite write failure/);assert.equal(f.memories.deletions.export().length,1);assert.equal(f.store.logicalBytes(),persisted);assert.equal(f.store.db.isTransaction,true);f.store.db.exec('COMMIT');recover();
  f.restart({});f.memories.deletions.restore([second]);assert.equal(f.store.logicalBytes(),persisted+ruleBytes);f.memories.deletions.restore([second]);assert.equal(f.store.logicalBytes(),persisted+ruleBytes,'Idempotent restore counts no extra bytes');
- eraseOriginal(f,id);assert.deepEqual(f.memories.deletions.export(),[]);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('memory_deletion_dependencies'),0);
+ eraseOriginal(f,id);assert.deepEqual(f.memories.deletions.export(),[]);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('evidence_links'),0);
 });
 
 test('current deletion ledgers reopen with exact accounting and dependency identities',async t=>{
  const f=await fixture(t),id=await f.add('Generated accounting evidence'),[memory]=await save(f,output(f,[id]));f.memories.delete(memory.id);const expected=f.store.logicalBytes(),intent=f.memories.deletions.export()[0];
- f.restart();assert.equal(f.store.logicalBytes(),expected);assert.deepEqual(f.memories.deletions.export(),[intent]);assert.notEqual(f.store.db.prepare('SELECT origin_keys FROM memory_deletion_dependencies').get()!.origin_keys,'[]');
- eraseOriginal(f,id);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('memory_deletion_dependencies'),0);
+ f.restart();assert.equal(f.store.logicalBytes(),expected);assert.deepEqual(f.memories.deletions.export(),[intent]);assert.notEqual(f.store.db.prepare("SELECT json_extract(metadata_json,'$.originKeys') AS origin_keys FROM evidence_links WHERE owner_type='memory_deletion'").get()!.origin_keys,'[]');
+ eraseOriginal(f,id);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('evidence_links'),0);
 });

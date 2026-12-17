@@ -9,6 +9,7 @@ import {EvidenceStore as Store,StoreError} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
 import {openEvidenceMemoryRecords,memoryEvidenceFingerprint} from '../src/memory.js';
+import {computeMemoryTemporalColumns,insertMemoryRow} from '../src/memory-storage-schema.js';
 import {registerEvidenceRoutes} from '../src/evidence-routes.js';
 import {createContextTrees} from '../src/context-trees.js';
 import {memorySchema,type Memory} from '../src/memory-schema.js';
@@ -23,8 +24,8 @@ async function fixture(t:any,count=200){
   const evidenceId=randomUUID(),now=new Date(Date.parse('2026-10-12T00:00:00Z')+index*1000).toISOString();
   await store.ingest({id:evidenceId,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'message',capturedAt:now,durationMs:0,appId:'generated.notes',appName:'Generated Notes',ocrText:`Generated telescope observation ${index}.`,provenance:{sourceId:'generated-notes',externalId:evidenceId,revision:'1',layer:'original'},privacy:{excluded:false,redacted:false,mode:'none'}});
   const original=store.evidence([evidenceId])[0]!,memory=memorySchema.parse({id:randomUUID(),version:1,domain:'personal',tier:'episode',kind:'episodic',title:`Generated memory ${index}`,statement:`Generated telescope observation ${index} stays exact.`,uncertainty:'Generated fixture only',status:'published',createdAt:now,evidenceIds:[evidenceId],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(original),admission:{layer:'memory',reason:'Generated fixture',scope:'Generated fixture only',attribution:'observed'},evidence:[{id:evidenceId,deviceId:original.deviceId,sourceId:'generated-notes',capturedAt:now,receivedAt:original.receivedAt,offset:0,length:original.ocrText.length,quote:original.ocrText,contentHash:memoryEvidenceFingerprint(original)}]});
-  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memory.id,now,JSON.stringify(memory));
-  store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memory.id,evidenceId);
+  insertMemoryRow(store.db,memory.id,now,memory);
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memory.id,evidenceId);
   const entry={memory,evidenceId};added.push(entry);return entry;
  };
  for(let index=0;index<count;index++)await add(index);
@@ -66,12 +67,13 @@ test('a selected current-memory page reads only its requested body',async t=>{
 
 test('PF2-04 tree traversal executes a linear number of statements over ten thousand memories',async t=>{
  const f=await fixture(t,1),trees=createContextTrees(),[seed]=f.added;
- const insert=f.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)');
- const dependency=f.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)');
+ const insert=f.store.db.prepare('INSERT INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis) VALUES(?,?,?,?,?,?,?)');
+ const temporal=computeMemoryTemporalColumns(seed!.memory.createdAt,seed!.memory);
+ const dependency=f.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))");
  const add=(count:number)=>{
   f.store.db.exec('BEGIN IMMEDIATE');
   for(let i=0;i<count;i++){
-   const id=randomUUID();insert.run(id,seed!.memory.createdAt,JSON.stringify({...seed!.memory,id,title:'Generated tree memory '+id}));
+   const id=randomUUID();insert.run(id,seed!.memory.createdAt,JSON.stringify({...seed!.memory,id,title:'Generated tree memory '+id}),temporal.sortAt,temporal.eventStart,temporal.eventEnd,temporal.eventTimeBasis);
    dependency.run(id,seed!.evidenceId);
   }
   f.store.db.exec('COMMIT');

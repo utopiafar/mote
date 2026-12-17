@@ -247,7 +247,7 @@ test('a reviewer-only context read gains durable dependencies; ordinary deletion
  assert.ok(!middle[0].readRanges.some(range=>range.id===f.otherId));assert.ok(middle[1].readRanges.some(range=>range.id===f.otherId));
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges.length===1&&batch.evidenceRanges[0].offset===256&&batch.evidenceRanges[0].length===256);
  const draft=f.node.store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(leaf.id)!;assert.ok(!String(draft.json).includes(otherText),'extraction did not preserve a body it never read');
- assert.ok(f.node.store.db.prepare('SELECT 1 FROM memory_batch_dependencies WHERE batch_id=? AND evidence_id=?').get(leaf.id,f.otherId),'review-only disclosure becomes a durable batch dependency');
+ assert.ok(f.node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=? AND target_id=? AND role='evidence'").get(leaf.id,f.otherId),'review-only disclosure becomes a durable batch dependency');
  const dependent=f.done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;assert.ok(dependent);
  const deleted=await f.api('DELETE','/api/captures/'+f.otherCaptureId);assert.equal(deleted.statusCode,200,deleted.body);
  assert.equal(f.node.store.db.prepare('SELECT json FROM memory_phase_outputs WHERE batch_id=?').get(leaf.id),undefined);

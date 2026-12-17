@@ -5,7 +5,8 @@ import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js
 import {parseStoredJson} from './private-storage.js';
 import {ASSISTANT_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
-import {addTaskEvidence,taskEvidenceSchemaInstallation,retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
+import {addTaskEvidence,deleteTaskEvidence,onTaskRecordsRetired,retireTaskRecordsByIds,taskEvidenceIds,taskEvidenceSchemaInstallation,validateTaskDependencies} from './task-evidence.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,listEvidenceLinkTargets} from './evidence-links.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 
@@ -49,7 +50,6 @@ export function installTaskRecords(store:Store){
   installSchemaPlan(store.db,taskRecordsSchemaInstallations);
   store.registerStorage('task-records',{
     task_records:'length(CAST(id AS BLOB))+length(CAST(operation_id AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(request_id AS BLOB))+length(CAST(request_hash AS BLOB))+coalesce(length(CAST(input_json AS BLOB)),0)+coalesce(length(CAST(result_json AS BLOB)),0)+256',
-    task_evidence:'length(CAST(task_id AS BLOB))+length(CAST(evidence_id AS BLOB))+64',
   });
 }
 
@@ -87,7 +87,7 @@ export class TaskRecords {
     if(Buffer.byteLength(plain)>maxBytes)throw new StoreError('Task payload is too large',413);
     return JSON.parse(plain) as unknown;
   }
-  private dependencies(id:string){return this.store.db.prepare('SELECT evidence_id FROM task_evidence WHERE task_id=? ORDER BY evidence_id').all(id).map(row=>String(row.evidence_id));}
+  private dependencies(id:string){return listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.task,id,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);}
 
   create(input:{operationId:string;kind:string;requestId:string;input:unknown;evidenceDependencies:EvidenceDependencies},assertCurrent:AssertTaskCurrent,
     {maxInputBytes=defaultPayloadMaxBytes}:{maxInputBytes?:number}={}):TaskRecord{
@@ -120,7 +120,7 @@ export class TaskRecords {
       checkCurrent(assertCurrent,ids);this.current(id,expectedRevision);
       const encoded=JSON.stringify(payload),hash=sha256(canonicalRecipeJson({operationId:row.operation_id,kind:row.kind,input:payload,evidenceDependencies:dependencies}));
       this.store.db.prepare('UPDATE task_records SET input_json=?,request_hash=?,revision=revision+1,updated_at=? WHERE id=?').run(encoded,hash,this.now(),id);
-      this.store.db.prepare('DELETE FROM task_evidence WHERE task_id=?').run(id);addTaskEvidence(this.store,id,ids);
+      deleteTaskEvidence(this.store.db,[id]);addTaskEvidence(this.store,id,ids);
       bumpProjectionRevision(this.store.db,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
       return this.get(id);
     });
@@ -143,7 +143,7 @@ export class TaskRecords {
     return {items:page.map(metadata),nextCursor:rows.length>selected.limit&&last?Buffer.from(JSON.stringify({at:last.created_at,id:last.id})).toString('base64url'):null};
   }
   byEvidence(id:string):TaskRecord[]{
-    return (this.store.db.prepare('SELECT t.* FROM task_records t JOIN task_evidence e ON e.task_id=t.id WHERE e.evidence_id=? ORDER BY t.created_at DESC,t.id DESC').all(id) as Row[]).map(metadata);
+    return (this.store.db.prepare("SELECT t.* FROM task_records t JOIN evidence_links e ON e.owner_type='task' AND e.owner_id=t.id AND e.target_type IN ('item','capture') AND e.role='evidence' WHERE e.target_id=? ORDER BY t.created_at DESC,t.id DESC").all(id) as Row[]).map(metadata);
   }
   /** Carry the original disclosure lineage into a later aggregate; a task ID
    * itself is never a new original or a permission grant. */
@@ -172,8 +172,11 @@ export class TaskRecords {
       const row=this.current(id,expectedRevision);
       if(terminal(row.state))throw new StoreError('Task record is already finished',409);
       if(state==='succeeded')throw new StoreError('Write a task result before marking success',409);
-      if(state==='stale')this.store.db.prepare(retireTaskRecordsSql('SELECT id FROM task_records WHERE id=?')).run(id);
-      else this.store.db.prepare('UPDATE task_records SET state=?,revision=revision+1,updated_at=? WHERE id=?').run(state,this.now(),id);
+      if(state==='stale')retireTaskRecordsByIds(this.store.db,[id]);
+      else{
+        this.store.db.prepare('UPDATE task_records SET state=?,revision=revision+1,updated_at=? WHERE id=?').run(state,this.now(),id);
+        if(state==='cancelled'&&row.state!=='cancelled')onTaskRecordsRetired(this.store.db,[{id,kind:row.kind,operation_id:row.operation_id,state:'cancelled'}]);
+      }
       bumpProjectionRevision(this.store.db,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
       return this.get(id);
     });

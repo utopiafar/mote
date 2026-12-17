@@ -7,6 +7,9 @@ import {StoreError,sha256} from '../evidence-store.js';
 
 import {memoryRelationSchema,type Memory} from '../memory-schema.js';
 import {releasedMemoryOriginal} from '../memory-original-retention.js';
+import {EVIDENCE_LINKS_DDL} from '../unified-storage.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,insertEvidenceLink} from '../evidence-links.js';
+import {onMemoriesDeleted,onMemoriesUpdated} from '../retirement-hooks.js';
 
 export const memoryDeletionSchema=z.object({id:z.string().uuid(),memoryId:z.string().uuid(),title:z.string(),statement:z.string(),uncertainty:z.string(),deletedAt:z.string().datetime({offset:true}),originKeys:z.array(z.string().regex(/^(bytes|event|source):[a-f0-9]{64}$/)).min(1).max(60000),lineageKeys:z.array(z.string().regex(/^source:[a-f0-9]{64}$/)).max(20000),originalTexts:z.array(z.string().max(12000)).max(100),dependencies:z.array(z.string().uuid()).min(1).max(20000),derivationSourceIds:z.array(sourceIdSchema).max(40000),sourceLineageComplete:z.boolean()}).strict();
 type Rejection=z.infer<typeof memoryDeletionSchema>;
@@ -32,19 +35,11 @@ export class MemoryDeletions {
   private readonly read:(ids:string[])=>CaptureRecord[];
   constructor(private store:MemoryDeletionStore,ports:MemoryDeletionPorts){
     this.read=ids=>ports.records.read(ids);
-    store.db.exec(`CREATE TABLE IF NOT EXISTS memory_deletions(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS memory_deletion_dependencies(deletion_id TEXT NOT NULL REFERENCES memory_deletions(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,origin_keys TEXT NOT NULL DEFAULT '[]',lineage_keys TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(deletion_id,evidence_id));
-      CREATE INDEX IF NOT EXISTS memory_deletion_evidence ON memory_deletion_dependencies(evidence_id);`);
-    const cleanup=`UPDATE memory_deletions SET json=json_set(json,
-      '$.dependencies',json((SELECT coalesce(json_group_array(evidence_id),'[]') FROM memory_deletion_dependencies d WHERE d.deletion_id=memory_deletions.id AND d.evidence_id!=old.id)),
-      '$.originKeys',json((SELECT coalesce(json_group_array(DISTINCT k.value),'[]') FROM memory_deletion_dependencies d,json_each(d.origin_keys) k WHERE d.deletion_id=memory_deletions.id AND d.evidence_id!=old.id)),
-      '$.lineageKeys',json((SELECT coalesce(json_group_array(DISTINCT k.value),'[]') FROM memory_deletion_dependencies d,json_each(d.lineage_keys) k WHERE d.deletion_id=memory_deletions.id AND d.evidence_id!=old.id)),
-      '$.originalTexts',json('[]')) WHERE id IN (SELECT deletion_id FROM memory_deletion_dependencies WHERE evidence_id=old.id);
-      DELETE FROM memory_deletion_dependencies WHERE evidence_id=old.id;
-      DELETE FROM memory_deletions WHERE json_array_length(json,'$.dependencies')=0;`;
-    const unreleased="NOT EXISTS(SELECT 1 FROM memory_provider_evidence_revocations WHERE id=old.id AND json_type(json,'$.releasedOriginal')='object')";
-    store.db.exec(`DROP TRIGGER IF EXISTS memory_deletion_original_removed;CREATE TRIGGER memory_deletion_original_removed BEFORE DELETE ON captures WHEN ${unreleased} BEGIN ${cleanup} END;`);
-    if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get())store.db.exec(`DROP TRIGGER IF EXISTS memory_deletion_anchor_removed;CREATE TRIGGER memory_deletion_anchor_removed BEFORE DELETE ON material_evidence WHEN ${unreleased} BEGIN ${cleanup} END;`);
+    store.db.exec(`${EVIDENCE_LINKS_DDL}
+      CREATE TABLE IF NOT EXISTS memory_deletions(id TEXT PRIMARY KEY,json TEXT NOT NULL);
+      DROP TRIGGER IF EXISTS memory_deletion_original_removed;
+      DROP TRIGGER IF EXISTS memory_deletion_anchor_removed;
+      DROP TABLE IF EXISTS memory_deletion_dependencies;`);
   }
   export(){return this.store.db.prepare('SELECT json FROM memory_deletions ORDER BY id').all().map(row=>memoryDeletionSchema.parse(JSON.parse(String(row.json))));}
   restore(raw:unknown){
@@ -71,9 +66,9 @@ export class MemoryDeletions {
       if(value.originalTexts.some(text=>text&&!originals.some(original=>original.includes(text))))throw new StoreError('Memory deletion archive original text mismatch');
       const prior=this.store.db.prepare('SELECT json FROM memory_deletions WHERE id=?').get(value.id),json=JSON.stringify(value);
       if(prior&&prior.json!==json)throw new StoreError('Memory deletion archive conflicts with an existing intent',409);
-      const rows=value.dependencies.map(id=>[value.id,id,JSON.stringify(this.keys(id)),JSON.stringify(this.lineage(id))] as const);
+      const rows=value.dependencies.map(id=>[value.id,id,JSON.stringify({originKeys:this.keys(id),lineageKeys:this.lineage(id)})] as const);
       this.store.db.prepare('INSERT OR IGNORE INTO memory_deletions VALUES(?,?)').run(value.id,json);
-      for(const row of rows)this.store.db.prepare('INSERT OR IGNORE INTO memory_deletion_dependencies VALUES(?,?,?,?)').run(...row);
+      for(const [deletionId,evidenceId,metadataJson] of rows)insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memoryDeletion,deletionId,EVIDENCE_LINK_TARGET.item,evidenceId,EVIDENCE_LINK_ROLE.evidence,metadataJson,value.deletedAt,{ignore:true});
       this.revoke(value.memoryId);
     }db.exec(own?'COMMIT':'RELEASE memory_deletions_restore');
     }catch(error){
@@ -82,9 +77,13 @@ export class MemoryDeletions {
     }
   }
   revoke(memoryId:string){
-    this.store.db.prepare(`WITH RECURSIVE affected(id) AS (SELECT ? UNION SELECT m.id FROM memories m,affected a,json_each(m.json,'$.relatedMemoryIds') p WHERE p.value=a.id)
-      UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','memory_deleted') WHERE id IN (SELECT id FROM affected) AND id!=?`).run(memoryId,memoryId);
-    return Number(this.store.db.prepare('DELETE FROM memories WHERE id=?').run(memoryId).changes);
+    const updated=this.store.db.prepare(`WITH RECURSIVE affected(id) AS (SELECT ? UNION SELECT m.id FROM memories m,affected a,json_each(m.json,'$.relatedMemoryIds') p WHERE p.value=a.id)
+      UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','memory_deleted') WHERE id IN (SELECT id FROM affected) AND id!=?
+      RETURNING id,json_extract(json,'$.tier') AS tier`).all(memoryId,memoryId) as Array<{id:string;tier:string|null}>;
+    if(updated.length)onMemoriesUpdated(this.store.db,updated);
+    const changes=Number(this.store.db.prepare('DELETE FROM memories WHERE id=?').run(memoryId).changes);
+    if(changes>0)onMemoriesDeleted(this.store.db,[memoryId]);
+    return changes;
   }
   snapshot(){return sha256(JSON.stringify({deletions:this.store.db.prepare('SELECT id,json FROM memory_deletions ORDER BY id').all()}));}
   private origins(id:string,seen=new Set<string>()):string[]{
@@ -180,9 +179,9 @@ export class MemoryDeletions {
     const value:Rejection={id:randomUUID(),memoryId:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,deletedAt:new Date().toISOString(),originKeys:[...new Set(routedEvidence.flatMap(id=>this.keys(id)))],lineageKeys:[...new Set(routedEvidence.flatMap(id=>this.lineage(id)))],originalTexts:[...new Set((memory.evidence??[]).flatMap(e=>e.quote&&!releasedMemoryOriginal(this.store,e.id)?[e.quote]:[]))],dependencies,derivationSourceIds:this.sourceIds([...routedEvidence,...dependencies]),sourceLineageComplete:true};
     if(!value.originKeys.length)throw new StoreError('Deletion evidence identity is unavailable',409);
     memoryDeletionSchema.parse(value);
-    const json=JSON.stringify(value),rows=dependencies.map(id=>[value.id,id,JSON.stringify(this.keys(id)),JSON.stringify(this.lineage(id))] as const);
+    const json=JSON.stringify(value),rows=dependencies.map(id=>[value.id,id,JSON.stringify({originKeys:this.keys(id),lineageKeys:this.lineage(id)})] as const);
     this.store.db.prepare('INSERT INTO memory_deletions VALUES(?,?)').run(value.id,json);
-    for(const row of rows)this.store.db.prepare('INSERT INTO memory_deletion_dependencies VALUES(?,?,?,?)').run(...row);
+    for(const [deletionId,evidenceId,metadataJson] of rows)insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memoryDeletion,deletionId,EVIDENCE_LINK_TARGET.item,evidenceId,EVIDENCE_LINK_ROLE.evidence,metadataJson,value.deletedAt,{ignore:false});
   }
   /** Deterministic deletion tombstone check (no extra LLM judge). Rejects
    * regenerated candidates that rely solely on already-deleted original evidence,

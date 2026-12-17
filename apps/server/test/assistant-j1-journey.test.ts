@@ -138,7 +138,7 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
  const completed=await until(async()=>{const page=await request(readPath),item=page.items[0];return item?.task.state==='completed'?item:item?.task.state==='failed'?Promise.reject(Error(JSON.stringify(item))):undefined;},'resumed durable task');
  assert.equal(completed.task.id,taskId);assert.equal(completed.task.requestId,turn.result.draft.requestId);
  assert.equal(completed.result.answer,'Generated reviewer result');assert.deepEqual(completed.result.citations.map((item:any)=>item.id),[evidenceId]);
- assert.ok(node.store.db.prepare('SELECT 1 FROM task_evidence WHERE task_id=? AND evidence_id=?').get(taskId,fileId));
+ assert.ok(node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(taskId,fileId));
  assert.equal(node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,1);
  assert.equal((await request(`/api/conversations/${conversation.id}`)).turns.length,1);
  assert.equal(taskCalls,2,'only the interrupted queue item is retried');

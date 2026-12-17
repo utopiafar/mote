@@ -87,7 +87,7 @@ test('a concurrent defer revision prevents a previously prepared continuation fr
 });
 
 test('a provider effect cannot restore personal prose after it deletes the original dependency',async t=>{
- const {store,id,questions,provider,input}=await fixture(t);provider.answer=()=>({kind:'continued',continuationId:'invalidated-effect'});provider.commit=()=>{store.db.prepare('DELETE FROM captures WHERE id=?').run(id);};questions.register(provider);const question=questions.create(provider,input);
+ const {store,id,questions,provider,input}=await fixture(t);provider.answer=()=>({kind:'continued',continuationId:'invalidated-effect'});provider.commit=()=>{store.deleteInTransaction(id);};questions.register(provider);const question=questions.create(provider,input);
  await assert.rejects(questions.reply(question.id,answer(1)),/evidence changed/);assert.equal(questions.get(question.id).state,'open','failed effect and retirement are rolled back together');assert.equal(store.evidence([id]).length,1);assert.equal(store.db.prepare('SELECT count(*) n FROM owner_question_replies').get()!.n,0);
 });
 
@@ -137,7 +137,7 @@ test('question payloads, dependencies, reply receipts and material declarations 
  const {store,id,questions,provider,input}=await fixture(t);questions.register(provider);const question=questions.create(provider,input);await questions.reply(question.id,answer(1));
  const materials=new MaterialStore(store),material=materials.publish({id:materialId('generated','ledger'),kind:'mote.file',schemaVersion:1,title:'Generated ledger material',origin:{sourceId:'generated',externalId:'ledger'},members:[{id:'original',kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated original without person identifiers.',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  materials.declareContext(material.id,material.revision,{id:question.id,question:'Generated source question',answer:'Generated owner declaration'});store.logicalBytes();
- for(const table of ['owner_questions','owner_question_dependencies','owner_question_replies','context_annotations'])assert.ok(store.tableBytes(table)>0,table);
+ for(const table of ['owner_questions','evidence_links','owner_question_replies','context_annotations'])assert.ok(store.tableBytes(table)>0,table);
  const before=store.tableBytes('owner_questions');store.delete(id);assert.ok(store.tableBytes('owner_questions')<before,'private retirement updates ledger immediately');assert.equal(store.tableBytes('context_annotations'),0,'forgotten material declaration is accounted on cascade');
 });
 

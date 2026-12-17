@@ -6,6 +6,7 @@ import {z} from 'zod';
 import type {CaptureRecord} from '@mote/shared';
 import type {EvidenceStore as Store,Range} from './evidence-store.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
+import {onContextArtifactsDeleted} from './retirement-hooks.js';
 
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const ARTIFACT_OUTPUT_TEXT_MAX_CHARS=12000;
@@ -113,8 +114,9 @@ export class EvidenceArchive {
             FROM captures c WHERE c.id=new.id
             ON CONFLICT(id) DO UPDATE SET revision=CAST(CAST(revision AS INTEGER)+1 AS TEXT),content_text='',updated_at=excluded.updated_at;
         END;
-        CREATE TRIGGER IF NOT EXISTS artifact_memory_invalidation BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
-          DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT evidence_id FROM memory_dependencies WHERE memory_id IN (SELECT revision FROM item_artifacts WHERE kind='mem_artifact_dep' AND item_id=old.id));
+        DROP TRIGGER IF EXISTS artifact_memory_invalidation;
+        CREATE TRIGGER artifact_memory_invalidation BEFORE DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
+          DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT target_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT revision FROM item_artifacts WHERE kind='mem_artifact_dep' AND item_id=old.id));
           UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT revision FROM item_artifacts WHERE kind='mem_artifact_dep' AND item_id=old.id);
           DELETE FROM item_artifacts WHERE kind='mem_artifact_dep' AND item_id=old.id;
         END;
@@ -209,7 +211,11 @@ export class EvidenceArchive {
           if(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='ctx_artifact' AND revision=?").get(id,revision))continue;
           this.save(id,String(group.group_key),revision,{kind:'segment',text,metadata},inputs,'mote.exact-segment','1',hash({windowMs:300000,maxCharacters:12000,maxMembers:100}),[...entries.values()].map(e=>e.ids[0]));
         }
-        for(const row of db.prepare("SELECT id FROM item_artifacts WHERE kind='ctx_artifact' AND item_id=? AND json_extract(metadata_json,'$.kind')='segment'").all(group.group_key))if(!retained.has(String(row.id)))db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(row.id);
+        const staleArtifacts=db.prepare("SELECT id FROM item_artifacts WHERE kind='ctx_artifact' AND item_id=? AND json_extract(metadata_json,'$.kind')='segment'").all(group.group_key).map(row=>String(row.id)).filter(id=>!retained.has(id));
+        if(staleArtifacts.length){
+          onContextArtifactsDeleted(db,staleArtifacts);
+          for(const id of staleArtifacts)db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(id);
+        }
         db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_dirty' AND revision=?").run(`ctx_dirty:${group.group_key}`,String(group.generation));
         db.exec('COMMIT');
       }catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
@@ -252,6 +258,7 @@ export class EvidenceArchive {
     }
     const dedupMaterialDeps=[...new Map(materialHeads.map(m=>[m.head.id,{materialId:m.head.id,revision:m.revision}])).values()];
     const stored:StoredArtifactPayload={...artifact,_inputs:inputs,...(dedupMaterialDeps.length?{_materialDeps:dedupMaterialDeps}:{})};
+    onContextArtifactsDeleted(db,[id]);
     db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(id);
     db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'ctx_artifact',?,?,?,1,?,?)")
       .run(id,group,revision,output.text,JSON.stringify(stored),artifact.firstAt,artifact.lastAt);
