@@ -8,6 +8,7 @@ import {memoryWorkPackageSchema,type MemoryWorkPackage} from './memory-work-cont
 import type {MemoryRecipeSettings} from './memory-recipe-settings.js';
 import {memoryRecipeBindingSchema,type MemoryStrategyRef} from './memory-strategy-contract.js';
 import type {MemoryInputSelection} from './evidence-read-ports.js';
+import {findShadowedMaterialDuplicate} from './cross-source-dedup.js';
 
 const requiredSchema=materialRequirementsSchema;
 type WorkRow={material_id:string;scope:string;revision:string;required_json:string;source_required_json:string;input_fingerprint:string|null;ready_at:number;job_id:string|null;error:string|null;input_key:string;auto_authorized:number;binding_json:string|null;context_time:string|null};
@@ -228,6 +229,7 @@ export class MaterialMemoryWork {
       ORDER BY row_number() OVER (PARTITION BY m.source_id ORDER BY r.ready_at,r.material_id,r.scope),r.ready_at,r.material_id,r.scope LIMIT ?`).all(this.now(),limit) as WorkRow[]){
       const material=this.materials.get(row.material_id),selection=this.selection(row);
       if(!material||material.revision!==row.revision||!selection?.ready||selection.fingerprint!==row.input_fingerprint||!allowed(material.id)||!this.available(row,material.origin.sourceId)){this.update(row,'ready_at=?',[this.now()+RETRY_DELAY_MS]);continue;}
+      if(selection.evidenceIds.length&&findShadowedMaterialDuplicate(this.store,selection.evidenceIds)){this.update(row,"ready_at=?,auto_authorized=0,error='shadowed_duplicate'",[TERMINAL_AT]);continue;}
       const binding=row.binding_json?memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json)):undefined;
       const candidate:MemoryWorkCandidate={key:sha256(JSON.stringify([material.ref,row.scope,row.input_key,selection.fingerprint])),materialId:material.id,ref:material.ref,title:material.title.slice(0,200),sourceId:material.origin.sourceId,inputKey:row.input_key,scope:row.scope,contextTime:row.context_time??new Date(this.now()).toISOString(),fingerprint:selection.fingerprint,characters:material.textLength,evidenceCount:selection.evidenceIds.length,evidenceIds:selection.evidenceIds.slice(0,8),recipe:binding?{id:binding.recipe.id,version:binding.recipe.version}:undefined};
       if(!allowCandidate(candidate)){this.update(row,'ready_at=?',[this.now()+RETRY_DELAY_MS]);continue;}catalog.push(candidate);
@@ -324,6 +326,7 @@ export class MaterialMemoryWork {
       }
       if(!existing){
         const selection=this.selection(row),evidenceIds=selection?.evidenceIds??[];if(!selection?.ready||!evidenceIds.length){this.update(row,'ready_at=?',[this.now()+RETRY_DELAY_MS]);continue;}
+        if(findShadowedMaterialDuplicate(this.store,evidenceIds)){this.update(row,"ready_at=?,auto_authorized=0,error='shadowed_duplicate'",[TERMINAL_AT]);continue;}
         try{
           const binding=row.binding_json?memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json)):undefined;
           if(binding&&!this.recipes?.available(binding))throw Error('recipe unavailable');

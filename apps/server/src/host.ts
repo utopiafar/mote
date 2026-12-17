@@ -965,6 +965,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const factStream=new FactStreamReader(store,{getExcludedSourceIds});
   const insightCordisServices=await installInsightCordisHostServices(backendContext,{
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
+    ingest:{
+      submitCapture:async input=>{
+        const res=ingress.pipeline.ingest(input as unknown as import('@mote/shared').CanonicalIngestEnvelopeInput);
+        return {id:res.id,duplicate:res.deduplicated||res.shadowed};
+      },
+    },
     model:{
       isConfigured:()=>agent.configured,
       queryInteractive:pluginQueryInteractive,
