@@ -113,7 +113,7 @@ export class AssistantOnboarding {
   return this.tasks.input<Plan>(plan.id,plan.revision,this.assertCurrent);
  }
  private items(id:string){
-  const rows=(this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='assistant_onboarding_item' AND item_id=? ORDER BY CAST(revision AS INTEGER)").all(id) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as Omit<Item,'source_id'>);
+  const rows=(this.store.db.prepare("SELECT metadata_json FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=? ORDER BY CAST(revision AS INTEGER)").all(id) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as Omit<Item,'source_id'>);
   return this.materials.withReadMetadata(()=>rows.flatMap(item=>{
    const material=this.materials.get(item.material_id);
    return material?[{...item,source_id:material.origin.sourceId}]:[];
@@ -225,7 +225,7 @@ export class AssistantOnboarding {
      evidenceDependencies:deps(value.ids)},this.assertCurrent);
     const nowIso=new Date().toISOString();
     const row:Omit<Item,'source_id'>={onboarding_id:task.id,position,material_id:value.material.id,selection_id:selection.id,memory_job_id:null,processing_ref:null,followup_id:null,completed_ref:null,error_code:null};
-    this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_onboarding_item',?,?,?,1,?,?)")
+    this.store.db.prepare("INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_onboarding_item',?,?,?,1,?,?)")
      .run(`aoi:${task.id}:${position}`,task.id,String(position),value.material.id,JSON.stringify(row),nowIso,nowIso);
    }
    return this.tasks.setState(task.id,task.revision,'running');
@@ -349,7 +349,7 @@ export class AssistantOnboarding {
  private update(item:Item,values:Partial<Pick<Item,'memory_job_id'|'processing_ref'|'followup_id'|'completed_ref'|'error_code'>>){
   Object.assign(item,values);
   const {source_id:_,...stored}=item;
-  this.transaction(()=>this.store.db.prepare("UPDATE item_artifacts SET metadata_json=?,updated_at=? WHERE id=? AND kind='assistant_onboarding_item'")
+  this.transaction(()=>this.store.db.prepare("UPDATE assistant_control_state SET metadata_json=?,updated_at=? WHERE id=? AND kind='assistant_onboarding_item'")
    .run(JSON.stringify(stored),new Date().toISOString(),`aoi:${item.onboarding_id}:${item.position}`));
  }
  private effectiveScope(id:string,plan:Plan){

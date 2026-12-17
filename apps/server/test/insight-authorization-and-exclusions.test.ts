@@ -12,6 +12,7 @@ import { TIME_ALLOCATION_BUILD_ID } from '@mote/shared/time-allocation';
 import { BROWSING_FOOTPRINT_BUILD_ID } from '@mote/shared/browsing-footprint';
 import { buildApp } from '../src/app.js';
 import { EvidenceStore } from '../src/evidence-store.js';
+import { onCaptureInserted } from '../src/retirement-hooks.js';
 import { FactStreamReader } from '../src/fact-stream.js';
 import { ExecutionEngine } from '../src/execution-engine.js';
 import { InsightAutoAnalyzer } from '../src/plugins/insight-auto-analyzer.js';
@@ -49,6 +50,7 @@ function insertCapture(
     null,
     'indexed',
   );
+  onCaptureInserted(store.db, id);
   return id;
 }
 

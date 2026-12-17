@@ -282,7 +282,7 @@ test('Ideas & Nav cache security matrix: compensating privacy, source disable, s
   const autoStepUpdate=store.db.prepare("UPDATE settings SET value=json_set(value,'$.automaticStepIds',json('[\"step-1\"]')) WHERE key='background-model-authorization'").run();
   assert.equal(autoStepUpdate.changes,1,'background-model-authorization row exists and updated');
   store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.updatedAt','2026-11-20T02:00:00.000Z','$.completedBatches',99) WHERE id=?").run(qMem.jobId);
-  store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('rc:1','1','recording_cursor','1','','{}',1,?,?)").run(nowIso,nowIso);
+  store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('rc:1','1','recording_cursor','1','','{}',1,?,?)").run(nowIso,nowIso);
   const baseAfterNoop=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_BASE_REVISION) as {value:number}).value);
   assert.equal(baseAfterNoop,baseBefore,'non-semantic high-churn writes must not bump ideas-base');
   const r304=await app.inject({url:ideasUrl(),headers:{...headers,'if-none-match':etag1}});

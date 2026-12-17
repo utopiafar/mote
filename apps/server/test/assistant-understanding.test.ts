@@ -99,9 +99,9 @@ test('equivalent source-time offsets survive real product publication and assist
  const read=f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref});
  assert.equal(read.events[0].sourceTime,reported);assert.equal(read.workRecords[0].requirements[0].sourceTime,reported);
  assert.deepEqual(read.sourceEvidence.map(item=>item.quote),[pieces[0]]);assert.equal(f.memories.list().length,0);
- const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!,data=JSON.parse(String(saved.json));
+ const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!,data=JSON.parse(String(saved.json));
  data.metadata.events[0].sourceTime='2001-01-01T10:00:00.000000001Z';
- f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
+ f.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
  assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
 });
 
@@ -119,10 +119,10 @@ test('pending and partial extraction are independent of semantic coverage, and a
 
 test('persisted Coding reports with contradictory confirmation are rejected again before assistant disclosure',async t=>{
   const f=await fixture(t),offset=pieces[0].length+pieces[1].length,product=await f.produce(offset,pieces[2].length);
-  const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!;
+  const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!;
   for(const change of [{status:'confirmed_outcome'},{basis:'user_confirmed'}]){
     const data=JSON.parse(String(saved.json));Object.assign(data.metadata.workRecords[0].results[0],change);
-    f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
+    f.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
     assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
   }
 });
@@ -198,15 +198,15 @@ test('malformed, wrong-version, out-of-lineage and out-of-range references are r
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:formatArtifactRef(product.artifact.id,'wrong')}),{statusCode:404});
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:'not-an-artifact'}),{statusCode:404});
   assert.throws(()=>f.adapter.readOriginal({ref:f.material.ref,scope,id:f.anchor,offset:f.body.length-1,length:2}),{statusCode:416});
-  const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!;
+  const saved=f.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(product.artifact.id)!;
   const data=JSON.parse(String(saved.json));data.metadata.events[0].evidence[0].offset=pieces[0].length;
-  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
+  f.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(data),product.artifact.id);
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
   const forged=JSON.parse(String(saved.json));forged.metadata.events[0].evidence[0].id=f.b.id;
-  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(forged),product.artifact.id);
+  f.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(forged),product.artifact.id);
   assert.throws(()=>f.adapter.read({ref:f.material.ref,scope}),{statusCode:409});
   const incorrectCoverage=JSON.parse(String(saved.json));incorrectCoverage.metadata.coverage.ranges[0].length++;
-  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(incorrectCoverage),product.artifact.id);
+  f.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(incorrectCoverage),product.artifact.id);
   assert.throws(()=>f.adapter.readProduct({ref:f.material.ref,scope,artifactRef:product.ref}),{statusCode:409});
 });
 
@@ -247,10 +247,10 @@ test('a mixed-source interpretation retains uncited dependencies and cannot disc
   f.store.delete(f.b.id);assert.equal(f.adapter.read({ref:f.material.ref,scope}).products.length,0);
 });
 
-test('candidates query uses PK index lookup on item_artifacts without full-table scan',async t=>{
+test('candidates query uses PK index lookup on item_outputs without full-table scan',async t=>{
   const f=await fixture(t);
   await f.produce(0,pieces[0].length);
-  const insertUnrelated=f.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_archive_version','1','unrelated','{}',1,?,?)");
+  const insertUnrelated=f.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_result','1','unrelated','{}',1,?,?)");
   f.store.db.exec('BEGIN IMMEDIATE');
   for(let i=0;i<500;i++)insertUnrelated.run(`unrelated:${i}`,`item:${i}`,recordedAt,recordedAt);
   f.store.db.exec('COMMIT');
@@ -260,12 +260,12 @@ test('candidates query uses PK index lookup on item_artifacts without full-table
   const view=f.adapter.read({ref:f.material.ref,scope});
   spy.mock.restore();
   assert.equal(view.products.length,1);
-  const candidatesSql=seenSql.find(sql=>sql.includes('WITH RECURSIVE related(id)')&&sql.includes('item_artifacts a'));
+  const candidatesSql=seenSql.find(sql=>sql.includes('WITH RECURSIVE related(id)')&&sql.includes('item_outputs a'));
   assert.ok(candidatesSql,'expected candidates CTE query to execute');
   const plan=(f.store.db.prepare(`EXPLAIN QUERY PLAN ${candidatesSql}`).all(JSON.stringify([f.a.id]),f.material.id,f.material.revision) as {detail:string}[]).map(row=>row.detail);
-  assert.ok(plan.some(line=>/SEARCH a USING INDEX .* \(id=\?\)/.test(line)),`expected indexed PK lookup on item_artifacts, got:\n${plan.join('\n')}`);
-  assert.ok(!plan.some(line=>/\bSCAN a\b|\bSCAN item_artifacts\b/.test(line)),`unexpected full scan on item_artifacts:\n${plan.join('\n')}`);
-  assert.ok(plan.some(line=>/SEARCH e USING COVERING INDEX ctx_artifact_edges_target \(edge_kind=\? AND target_id=\?\)/.test(line)),`expected targeted edge index lookup, got:\n${plan.join('\n')}`);
+  assert.ok(plan.some(line=>/SEARCH a USING INDEX .* \(id=\?\)/.test(line)),`expected indexed PK lookup on item_outputs, got:\n${plan.join('\n')}`);
+  assert.ok(!plan.some(line=>/\bSCAN a\b|\bSCAN item_outputs\b/.test(line)),`unexpected full scan on item_outputs:\n${plan.join('\n')}`);
+  assert.ok(plan.some(line=>/SEARCH e USING (COVERING )?INDEX evidence_links_target /.test(line)),`expected targeted edge index lookup, got:\n${plan.join('\n')}`);
 });
 
 test('persisted anchor-expanded conversation products exceeding 64 KB remain readable within the 256 KB expanded budget',async t=>{
@@ -343,9 +343,9 @@ test('persisted anchor-expanded conversation products exceeding 64 KB remain rea
   assert.equal(single.events.length,6);
 
   // An artifact tampered beyond MAX_EXPANDED_SEMANTIC_BYTES must still be rejected with 409.
-  const rawRow=f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(outputId)!;
+  const rawRow=f.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(outputId)!;
   const tampered=JSON.parse(String(rawRow.json));
   tampered.metadata.summary='x'.repeat(MAX_EXPANDED_SEMANTIC_BYTES+1024);
-  f.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(tampered),outputId);
+  f.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(tampered),outputId);
   assert.throws(()=>f.adapter.readProduct({ref:longMaterial.ref,scope,artifactRef:formatArtifactRef(savedArtifact.id,savedArtifact.revision)}),{statusCode:409});
 });

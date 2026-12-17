@@ -23,7 +23,7 @@ export const ASSET_BUFFER_MAX_BYTES=512*1024*1024;
 const activeReadPins=new Map<string,Map<string,number>>();
 
 /** Single unified content-addressed binary store backed by the unified `assets` table
- * and durable `item_artifacts` GC pins (no asset_parts / asset_pins / asset_references shadow tables). */
+ * and durable `file_control_state` GC pins (no asset_parts / asset_pins / asset_references shadow tables). */
 export class AssetStore {
  readonly directory:string;
  private readonly pinScope:string;
@@ -53,8 +53,8 @@ export class AssetStore {
  }
  hold(hash:string){
   const id='apin:'+randomUUID(),now=new Date().toISOString(),expires=String(Date.now()+86400000);
-  this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'asset_pin',?,'','{}',1,?,?)").run(id,hash,expires,now,now);
-  return ()=>{try{if(this.store.db.isOpen)this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='asset_pin'").run(id);}catch{}};
+  this.store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'asset_pin',?,'','{}',1,?,?)").run(id,hash,expires,now,now);
+  return ()=>{try{if(this.store.db.isOpen)this.store.db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='asset_pin'").run(id);}catch{}};
  }
  private holdRead(hash:string){
   let scoped=activeReadPins.get(this.pinScope);
@@ -74,7 +74,7 @@ export class AssetStore {
  }
  private isPinned(hash:string,now=Date.now()):boolean{
   if((activeReadPins.get(this.pinScope)?.get(hash)??0)>0)return true;
-  return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(hash,now));
+  return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(hash,now));
  }
  put(bytes:Buffer){return this.putParts([bytes],bytes.length);}
  async putUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal):Promise<Asset & {release:()=>void}>{
@@ -215,9 +215,10 @@ export class AssetStore {
   const queries:string[]=[];
   if(tables.has('captures'))queries.push('SELECT blob_hash AS h FROM captures WHERE blob_hash IS NOT NULL');
   if(tables.has('items'))queries.push('SELECT asset_hash AS h FROM items WHERE asset_hash IS NOT NULL');
-  if(tables.has('item_artifacts'))queries.push("SELECT json_extract(metadata_json,'$.objectHash') AS h FROM item_artifacts WHERE kind='file_asset' AND json_extract(metadata_json,'$.objectHash') IS NOT NULL");
+  if(tables.has('file_control_state'))queries.push("SELECT json_extract(metadata_json,'$.objectHash') AS h FROM file_control_state WHERE kind='file_asset' AND json_extract(metadata_json,'$.objectHash') IS NOT NULL");
   if(tables.has('file_versions'))queries.push('SELECT object_hash AS h FROM file_versions WHERE object_hash IS NOT NULL');
-  if(tables.has('item_artifacts'))queries.push("SELECT content_text AS h FROM item_artifacts WHERE kind IN ('file_snapshot_input','file_snapshot_text') AND content_text!=''");
+  if(tables.has('file_control_state'))queries.push("SELECT content_text AS h FROM file_control_state WHERE kind='file_snapshot_input' AND content_text!=''");
+  if(tables.has('item_outputs'))queries.push("SELECT content_text AS h FROM item_outputs WHERE kind='file_snapshot_text' AND content_text!=''");
   if(tables.has('material_blocks'))queries.push('SELECT asset_hash AS h FROM material_blocks WHERE asset_hash IS NOT NULL');
   const live=new Set<string>();
   if(!queries.length)return live;
@@ -235,7 +236,7 @@ export class AssetStore {
   let removed=0;
   if(own)db.exec('BEGIN IMMEDIATE');
   try{
-   db.prepare("DELETE FROM item_artifacts WHERE kind='asset_pin' AND CAST(revision AS INTEGER)<=?").run(now);
+   db.prepare("DELETE FROM file_control_state WHERE kind='asset_pin' AND CAST(revision AS INTEGER)<=?").run(now);
    const referenced=this.liveReferencedHashes();
    for(const row of this.store.db.prepare('SELECT hash,bytes,parts,format,metadata_json FROM assets').all() as Asset[]){
     if(referenced.has(row.hash)||this.isPinned(row.hash,now))continue;

@@ -3,7 +3,7 @@ import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {publishStepOperationChanges} from './operation-projection.js';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE} from './evidence-links.js';
-import {onMemoriesDeleted,onMemoriesUpdated} from './retirement-hooks.js';
+import {onMemoriesDeleted,onMemoriesUpdated,onMemoryBatchChanged,onMemoryJobChanged} from './retirement-hooks.js';
 
 /** Persist terminal `superseded` (or `failed` when another batch genuinely failed)
  * directly onto affected `memory_jobs` and non-running `jobs` rows in the same transaction,
@@ -55,6 +55,7 @@ export function reconcileSupersededMemoryJobs(db:StoreDatabase,batchIds:readonly
       const nextError=jobRow.error_code&&jobRow.error_code.length?jobRow.error_code:reason;
       if(jobRow.status!=='superseded'||jobRow.error_code!==nextError){
         db.prepare("UPDATE memory_jobs SET json=json_set(json_remove(json,'$.waitReason'),'$.status','superseded','$.errorCode',?,'$.updatedAt',?) WHERE id=?").run(nextError,nowIso,jobId);
+        onMemoryJobChanged(db,jobId,'superseded');
         bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
       }
     }
@@ -112,8 +113,9 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
       ) END
     WHERE id IN (${batchDepSub})
       AND (json_extract(json,'$.status')!='superseded' OR coalesce(json_extract(json,'$.errorCode'),'')!=? OR coalesce(json_extract(json,'$.privateRetired'),0)!=1)
-    RETURNING id`).all(reason,reason,selected,reason) as {id:string}[];
+    RETURNING id,job_id`).all(reason,reason,selected,reason) as {id:string;job_id:string}[];
   if(updatedBatches.length){
+    for(const row of updatedBatches)onMemoryBatchChanged(db,String(row.id),String(row.job_id),'superseded',true);
     reconcileSupersededMemoryJobs(db,updatedBatches.map(row=>String(row.id)),reason);
   }
   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_jobs'").get()){

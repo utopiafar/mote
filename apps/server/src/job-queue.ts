@@ -10,7 +10,7 @@ import {withExecutionCancellation} from './execution-cancellation.js';
 import {failureContext,retainFailureContext,safeFailureContext,type FailureContext} from './execution-failures.js';
 import {EXECUTION_POLICIES,type ExecutionPolicy} from './execution-policy.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
-import {linkOperation,operationProjectionSchemaInstallation,publishOperationChangeDb,publishStepOperationChanges,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
+import {linkOperation,operationProjectionSchemaInstallation,publishOperationChangeDb,publishStepOperationChanges,syncActionJobForStep,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
 
 export type ExecutionState='waiting'|'running'|'blocked'|'succeeded'|'failed'|'cancelled'|'superseded';
 export type ExecutionLane='background'|'interactive';
@@ -336,6 +336,7 @@ export class JobQueue {
     db.prepare('UPDATE jobs SET state=?,attempts=?,available_at=?,error=? WHERE id=?')
       .run(seed.state==='running'?'waiting':seed.state,seed.attempts,seed.availableAt,seed.state==='running'?'interrupted':seed.error??null,id);
    }
+   if(!existing&&kind==='actions.extract')syncActionJobForStep(db,id);
    linkOperation(this.store,operationId,id,options);
    handler.project?.(this.get(id)!);
    if(own)db.exec('COMMIT');
@@ -349,7 +350,7 @@ export class JobQueue {
   try{
    const prior=this.get(input.id);
    if(prior&&(prior.operationId!==input.operationId||prior.kind!==input.kind||prior.pool!==input.pool||JSON.stringify(prior.input)!==json||prior.state!=='cancelled'))throw new StoreError('Execution identity conflict',409);
-   if(!prior)db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,error,created_at,updated_at) VALUES(?,?,?,?,?,'cancelled','cancelled',?,?)").run(input.id,input.operationId,input.kind,input.pool,json,now,now);
+   if(!prior){db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,error,created_at,updated_at) VALUES(?,?,?,?,?,'cancelled','cancelled',?,?)").run(input.id,input.operationId,input.kind,input.pool,json,now,now);if(input.kind==='actions.extract')syncActionJobForStep(db,input.id);}
    linkOperation(this.store,input.operationId,input.id);
    if(own)db.exec('COMMIT');return this.get(input.id)!;
   }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
@@ -432,7 +433,7 @@ export class JobQueue {
    if(!row||row.state!=='waiting')continue;
    if(row.active)publishStepOperationChanges(db,id);
    const changed=db.prepare("UPDATE jobs SET state='superseded',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state='waiting'").run(reason,now,id).changes;
-   if(changed)retired++;
+   if(changed){syncActionJobForStep(db,id);retired++;}
   }
   return retired;
  }
@@ -491,6 +492,7 @@ export class JobQueue {
    ?db.prepare(`UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND ${stateCond} AND id!=? RETURNING id`).all(error,now,operationId,kind,error,excludeStepId)
    :db.prepare(`UPDATE jobs SET state='blocked',available_at=0,error=?,recovery_deadline=0,updated_at=? WHERE operation_id=? AND kind=? AND ${stateCond} RETURNING id`).all(error,now,operationId,kind,error)) as {id:string}[];
   if(rows.length){
+   if(kind==='actions.extract')for(const row of rows)syncActionJobForStep(db,row.id);
    publishOperationChangeDb(db,operationId);
    for(const row of db.prepare("SELECT DISTINCT ancestors_json FROM jobs WHERE operation_id=? AND kind=? AND ancestors_json!='[]'").all(operationId,kind) as {ancestors_json:string}[]){
     try{for(const anc of JSON.parse(row.ancestors_json) as {op?:string}[])if(typeof anc?.op==='string')publishOperationChangeDb(db,anc.op);}catch{}
@@ -513,7 +515,9 @@ export class JobQueue {
   if(!Number.isSafeInteger(issuedAttempt)||issuedAttempt<1)throw new StoreError('Invalid recovered execution attempt',400);
   if(!this.store.db.isTransaction)throw new StoreError('Recovered execution settlement needs a transaction',409);
   if(this.active.has(id))return false;
-  return Boolean(this.store.db.prepare("UPDATE jobs SET attempts=max(attempts,?),updated_at=? WHERE id=? AND input=? AND state IN ('waiting','blocked')").run(issuedAttempt,this.now(),id,JSON.stringify(expectedInput)).changes);
+  const changed=Boolean(this.store.db.prepare("UPDATE jobs SET attempts=max(attempts,?),updated_at=? WHERE id=? AND input=? AND state IN ('waiting','blocked')").run(issuedAttempt,this.now(),id,JSON.stringify(expectedInput)).changes);
+  if(changed)syncActionJobForStep(this.store.db,id);
+  return changed;
  }
 
  abortLocal(id:string){const controller=this.active.get(id)?.controller;if(controller)this.localEffect(()=>controller.abort());}

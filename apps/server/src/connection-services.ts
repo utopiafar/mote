@@ -137,7 +137,7 @@ function buildConnectedDevices(reports:readonly DeviceRecord[],tokens:readonly T
   });
 }
 function readBuilds(store:Pick<Store,'db'>):BuildRecord[]{
-  return rows(store,"SELECT metadata_json AS json FROM item_artifacts WHERE kind='plugin_build_instance' ORDER BY rowid").flatMap(row=>{
+  return rows(store,"SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY rowid").flatMap(row=>{
     try{return [JSON.parse(row.json) as BuildRecord];}catch{return [];}
   });
 }

@@ -80,7 +80,7 @@ test('formal file activity follows exact original and import membership and drop
  const ids=['import:generated-selected','file:'+original.id];
  assert.deepEqual(new Set(activity.page({materialId:material.id}).items.map(work=>work.id)),new Set(ids));
  assert.deepEqual(new Set(activity.page({sourceId:'generated-file-source'}).items.map(work=>work.id)),new Set(ids));
- store.db.prepare('DELETE FROM captures WHERE id=?').run(original.id);
+ store.delete(original.id);
  const deleted=activity.page({materialId:material.id});assert.equal(deleted.items.length,0);assert.equal(deleted.relation?.coverage,'partial');
 });
 test('owner clarification counts as needs input in cards and branches, and legacy activity state retires idempotently',t=>{

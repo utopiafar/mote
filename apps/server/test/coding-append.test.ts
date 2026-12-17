@@ -171,7 +171,7 @@ test('Coding blocks retain observation context through append without assigning 
   assert.equal(current.at(-1)!.provenance?.document?.recordedAt,undefined);
   assert.equal(materials.codingBase(after.id)!.lastBlock!.evidenceContext?.observedAt,added.observedAt);
   materials.forget(after.id);
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM item_artifacts WHERE kind='material_evidence_ctx'").get()!.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_evidence_ctx'").get()!.n,0);
 });
 
 test('one thousand generated Coding events form one complete searchable Material for model reads',async t=>{

@@ -49,13 +49,7 @@ export class MaterialMemoryWork {
         CREATE INDEX IF NOT EXISTS material_memory_requests_input ON material_memory_requests(input_key,scope,material_id);
         CREATE INDEX IF NOT EXISTS material_memory_requests_dormant_err ON material_memory_requests(ready_at,material_id,scope) WHERE auto_authorized=1 AND job_id IS NOT NULL AND error IS NOT NULL;
         CREATE INDEX IF NOT EXISTS material_memory_requests_job ON material_memory_requests(job_id) WHERE job_id IS NOT NULL;`);
-      db.exec(`DROP TRIGGER IF EXISTS material_memory_forget;
-        CREATE TRIGGER material_memory_forget BEFORE DELETE ON material_heads BEGIN
-        INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-          SELECT 'mat_mr:'||job_id,material_id,'material_mem_revocation',revision,job_id,'{}',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')
-          FROM material_memory_requests WHERE material_id=old.id AND job_id IS NOT NULL;
-        DELETE FROM memory_input_authorizations WHERE source_id=old.source_id AND input_key IN (SELECT input_key FROM material_memory_requests WHERE material_id=old.id);
-        DELETE FROM material_memory_requests WHERE material_id=old.id; END;`);
+      db.exec('DROP TRIGGER IF EXISTS material_memory_forget;');
       db.exec("UPDATE material_memory_requests SET error='memory_job_superseded' WHERE error='memory_job_input_invalidated';");
       });
     }catch(error){
@@ -81,7 +75,7 @@ export class MaterialMemoryWork {
     const tooLarge=error instanceof StoreError&&error.statusCode===413;
     this.update(row,'error=?,ready_at=?',[tooLarge?'memory_input_too_large':'memory_enqueue_failed',tooLarge?TERMINAL_AT:this.now()+RETRY_DELAY_MS]);
   }
-  private revoke(row:WorkRow){if(row.job_id){const nowIso=new Date().toISOString();const res=this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_mem_revocation',?,?,'{}',1,?,?)").run(`mat_mr:${row.job_id}`,row.material_id,row.revision,row.job_id,nowIso,nowIso);if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}}
+  private revoke(row:WorkRow){if(row.job_id){const nowIso=new Date().toISOString();const res=this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_mem_revocation',?,?,'{}',1,?,?)").run(`mat_mr:${row.job_id}`,row.material_id,row.revision,row.job_id,nowIso,nowIso);if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}}
   private available(row:WorkRow,sourceId:string,jobId?:string){
     if(row.binding_json){const binding=memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json));if(!this.recipes?.enabled(sourceId,binding))return false;}
     else if(this.recipes)return false;
@@ -166,9 +160,9 @@ export class MaterialMemoryWork {
     }
     this.cancelRevocations(runner,Number.MAX_SAFE_INTEGER);
   }
-  private cancelRevocations(runner:MaterialMemoryRunner,limit:number){for(const row of this.store.db.prepare("SELECT content_text AS job_id FROM item_artifacts WHERE kind='material_mem_revocation' ORDER BY rowid LIMIT ?").all(limit)){
+  private cancelRevocations(runner:MaterialMemoryRunner,limit:number){for(const row of this.store.db.prepare("SELECT content_text AS job_id FROM pipeline_work_queue WHERE kind='material_mem_revocation' ORDER BY rowid LIMIT ?").all(limit)){
     try{runner.cancel(String(row.job_id),{cause:'authority'});}catch(error){if(!(error instanceof StoreError&&error.statusCode===404))return false;}
-    this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='material_mem_revocation'").run(`mat_mr:${String(row.job_id)}`);
+    this.store.db.prepare("DELETE FROM pipeline_work_queue WHERE id=? AND kind='material_mem_revocation'").run(`mat_mr:${String(row.job_id)}`);
   }return true;}
   private launch(runner:MaterialMemoryRunner,row:WorkRow,allowed:(id:string)=>boolean){
     const id=row.job_id!;if(this.disposed||this.active.has(id))return false;this.active.add(id);

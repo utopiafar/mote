@@ -18,7 +18,7 @@ import {SourceContextStore} from './source-context.js';
 import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 import type {LibraryMaterialType} from '@mote/shared';
 import {materialTypePredicate} from './material-type-filter.js';
-import {collectContextArtifactsForMaterials,onContextArtifactsDeleted,onMaterialsDeleted} from './retirement-hooks.js';
+import {finishMaterialsDeletion,onMaterialHeadUpdated,onMaterialsDeleted} from './retirement-hooks.js';
 import {reconcileRetiredTaskRecords} from './task-evidence.js';
 import {materialDerivationSchema,type MaterialDerivation} from './material-derivation.js';
 import {codingMessages,codingSessionRef,codingSessionRelationsSchema,type CodingSessionRelation} from './coding-session-context.js';
@@ -336,7 +336,7 @@ export class MaterialStore {
       if(items.length<32)items.push({materialId:parentId,revision:String(parent.revision),ownerRelation:context.ownerRelation});
     }
     if(first)return remember(conflict?this.withAnnotations({...unknownAttributionContext(),materialDeclarations:{items,total,digest:digest.digest('hex')},...(sourceContexts.size?{sourceContexts:[...sourceContexts.values()]}:{})},undefined,[captureId],true,false):first);
-    const imageSource=this.store.db.prepare("SELECT revision AS source_id FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${captureId}`);
+    const imageSource=this.store.db.prepare("SELECT revision AS source_id FROM pipeline_work_queue WHERE id=? AND kind='image_input'").get(`img_in:${captureId}`);
     const sourceId=record.provenance?.sourceId??(imageSource?String(imageSource.source_id):undefined);
     return remember(this.withAnnotations(sourceId?this.resolveContext('',sourceId):unknownAttributionContext(),undefined,[captureId],true,true));
   }
@@ -379,12 +379,12 @@ export class MaterialStore {
     const {ref:_,revision:__,sequence:___,createdAt:____,updatedAt:_____,blockCount:______,memberCount:_______,textLength:________,assetCount:_________,indexing:__________,...manifest}=material;
     const members=this.store.db.prepare('SELECT id,kind,ref,source_revision,locator FROM material_members WHERE material_id=? AND revision=? ORDER BY idx').all(material.id,material.revision).map(row=>({id:String(row.id),kind:String(row.kind),ref:String(row.ref),...(row.source_revision?{revision:String(row.source_revision)}:{}),...(row.locator?{locator:JSON.parse(String(row.locator))}:{})}));
     const coding=this.codingLayout(material.id,material.revision);
-    const rows=this.store.db.prepare(`SELECT b.*,p.text,c.metadata_json evidence_context FROM ${coding?'material_block_versions':'material_blocks'} b JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||b.anchor_id AND c.kind='material_evidence_ctx' WHERE b.material_id=? AND ${coding?'b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)':'b.revision=?'} ORDER BY idx`).all(material.id,...(coding?[material.sequence,material.sequence]:[material.revision]));
+    const rows=this.store.db.prepare(`SELECT b.*,p.text,c.metadata_json evidence_context FROM ${coding?'material_block_versions':'material_blocks'} b JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN material_state c ON c.id='mat_ec:'||b.anchor_id AND c.kind='material_evidence_ctx' WHERE b.material_id=? AND ${coding?'b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)':'b.revision=?'} ORDER BY idx`).all(material.id,...(coding?[material.sequence,material.sequence]:[material.revision]));
     const blocks=rows.map(row=>({id:String(row.block_id),memberIds:JSON.parse(String(row.member_ids)),...(row.locator?{locator:JSON.parse(String(row.locator))}:{}),
       ...(row.kind==='text'?{kind:'text' as const,format:String(row.format),text:String(row.text),...(row.evidence_context?{evidenceContext:JSON.parse(String(row.evidence_context))}:{}),
         evidenceIds:this.store.db.prepare('SELECT d.evidence_id FROM material_evidence_dependencies d JOIN file_chunks c ON c.id=d.evidence_id WHERE d.anchor_id=?').all(row.anchor_id).map(d=>String(d.evidence_id))}:
         {kind:'asset' as const,hash:String(row.asset_hash),mimeType:String(row.mime_type)})}));
-    const retiredProducts=new Set(this.store.db.prepare("SELECT id FROM item_artifacts WHERE kind='image_product' AND current=0 AND json_extract(metadata_json,'$.kind')!='ocr' AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify(manifest.artifacts?.flatMap(artifact=>artifact.revision?[artifact.revision]:[])??[])).map(row=>String(row.id)));
+    const retiredProducts=new Set(this.store.db.prepare("SELECT id FROM item_outputs WHERE kind='image_product' AND current=0 AND json_extract(metadata_json,'$.kind')!='ocr' AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify(manifest.artifacts?.flatMap(artifact=>artifact.revision?[artifact.revision]:[])??[])).map(row=>String(row.id)));
     const retiredArtifacts=manifest.artifacts?.filter(artifact=>artifact.revision&&retiredProducts.has(artifact.revision))??[];
     const removedBlocks=new Set(retiredArtifacts.flatMap(artifact=>artifact.blockIds??[]));
     const artifacts=manifest.artifacts?.map(artifact=>retiredArtifacts.includes(artifact)?{key:artifact.key,state:'unavailable' as const,reason:'attribution_context_changed',blockIds:[]}:artifact);
@@ -398,13 +398,14 @@ export class MaterialStore {
       this.invalidateCaptureSemantics(captures);
     }
     this.invalidation.onItemUpdated({materialId:material.id,cause,sourceId:material.origin.sourceId,revision:material.revision});
-    const rawSnapshot=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${material.id}:${material.revision}`) as {metadata_json:string}|undefined;
+    const rawSnapshot=this.store.db.prepare("SELECT metadata_json FROM material_state WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${material.id}:${material.revision}`) as {metadata_json:string}|undefined;
     const snapshot=rawSnapshot?JSON.parse(rawSnapshot.metadata_json) as {archive_checkpoint:string|null;append_epoch:number|null;head_count:number|null}:undefined;
     const invalidatedBlocks=new Set(this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id IN (SELECT value FROM json_each(?)) AND invalidated=1').all(JSON.stringify(this.evidenceIds(material.ref))).map(row=>String(row.block_id)));
     const result=this.publish(this.contextDraft(material),{expectedRevision:material.revision,...(snapshot?.archive_checkpoint!=null&&snapshot.append_epoch!=null&&snapshot.head_count!=null?{codingSnapshot:{checkpoint:String(snapshot.archive_checkpoint),appendEpoch:Number(snapshot.append_epoch),headCount:Number(snapshot.head_count)}}:{})});
     if(result.changed){
       if(invalidatedBlocks.size)for(const anchor of this.evidenceIds(result.ref)){const row=this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(anchor);if(row&&invalidatedBlocks.has(String(row.block_id)))this.store.invalidateMemoryEvidence(anchor);}
       this.store.db.prepare('UPDATE material_heads SET min_visible_sequence=? WHERE id=?').run(result.sequence,material.id);
+      onMaterialHeadUpdated(this.store.db,material.id,material.origin.sourceId,result.sequence,result.revision,0,result.sequence);
       bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);}
     if(cause==='attribution')this.refreshRetiredImageMaterials(material.id);
     return {...this.get(result.ref)!,changed:result.changed};
@@ -414,7 +415,7 @@ export class MaterialStore {
   private refreshRetiredImageMaterials(changedId:string){
     const retiredProducts=(this.store.db.prepare(`SELECT DISTINCT p.id FROM material_heads changed
       JOIN material_members m ON m.material_id=changed.id AND m.revision=changed.revision AND m.kind='capture' AND m.ref LIKE 'capture:%'
-      JOIN item_artifacts p ON p.item_id=substr(m.ref,9) AND p.kind='image_product' AND p.current=0
+      JOIN item_outputs p ON p.item_id=substr(m.ref,9) AND p.kind='image_product' AND p.current=0
       WHERE changed.id=? AND json_extract(p.metadata_json,'$.kind')!='ocr'`).all(changedId) as {id:string}[]).map(r=>r.id);
     if(!retiredProducts.length)return;
     const ids=this.store.db.prepare(`SELECT DISTINCT h.id FROM material_heads h
@@ -494,13 +495,13 @@ export class MaterialStore {
     this.store.invalidateSemanticEvidence(batch);
     // Generic processing products interpret their inputs, including attribution.
     // Deletion cascades to downstream products; FileStore OCR/ASR remains intact.
-    this.store.db.prepare("DELETE FROM item_artifacts WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id') IN (SELECT value FROM json_each(?)))").run(JSON.stringify(batch));
+    this.store.db.prepare("DELETE FROM item_outputs WHERE kind='ctx_artifact' AND EXISTS(SELECT 1 FROM json_each(metadata_json,'$._inputs') i WHERE json_extract(i.value,'$.id') IN (SELECT value FROM json_each(?)))").run(JSON.stringify(batch));
   }
   private codingLayout(id:string,revision:string):boolean {
     const key=`${id}:${revision}`;
     const cached=this.readScope?.codingLayout.get(key);
     if(cached!==undefined)return cached;
-    const coding=Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${id}:${revision}`));
+    const coding=Boolean(this.store.db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${id}:${revision}`));
     this.readScope?.codingLayout.set(key,coding);
     return coding;
   }
@@ -522,11 +523,11 @@ export class MaterialStore {
    * no source item can create or edit this checkpoint. */
   codingBase(id:string):CodingAppendBase|undefined {
     const record=this.get(id);if(!record||record.kind!=='mote.coding-session')return;
-    const rawSnap=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${id}:${record.revision}`) as {metadata_json:string}|undefined;
+    const rawSnap=this.store.db.prepare("SELECT metadata_json FROM material_state WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${id}:${record.revision}`) as {metadata_json:string}|undefined;
     const row=rawSnap?JSON.parse(rawSnap.metadata_json) as {archive_checkpoint:string|null;append_epoch:number|null;head_count:number|null}:undefined;
     if(!row||row.archive_checkpoint===null||row.append_epoch===null||row.head_count===null)return;
     const tail=record.blockCount?this.store.db.prepare(`SELECT b.block_id,b.format,b.locator,p.text,c.metadata_json context_json FROM material_block_versions b
-      JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||b.anchor_id AND c.kind='material_evidence_ctx' WHERE b.material_id=? AND b.idx=?
+      JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN material_state c ON c.id='mat_ec:'||b.anchor_id AND c.kind='material_evidence_ctx' WHERE b.material_id=? AND b.idx=?
       AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)`).get(id,record.blockCount-1,record.sequence,record.sequence) as
       {block_id:string;format:string|null;locator:string|null;text:string;context_json:string|null}|undefined:undefined;
     if(record.blockCount&&!tail)return;
@@ -543,9 +544,9 @@ export class MaterialStore {
 
   private replaceCodingRelations(id:string,relations:readonly CodingSessionRelation[]|undefined,prior:readonly CodingSessionRelation[]|undefined){
     if(JSON.stringify(relations)===JSON.stringify(prior))return;
-    this.store.db.prepare("DELETE FROM item_artifacts WHERE kind='material_coding_relation' AND item_id=?").run(id);
+    this.store.db.prepare("DELETE FROM material_state WHERE kind='material_coding_relation' AND item_id=?").run(id);
     const nowIso=new Date().toISOString();
-    const insert=this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_relation',?,?,?,1,?,?)");
+    const insert=this.store.db.prepare("INSERT OR IGNORE INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_relation',?,?,?,1,?,?)");
     for(const relation of relations??[]){const details=JSON.stringify(relation);insert.run(`mat_cr:${id}:${hash(JSON.stringify([relation.kind,relation.ref,details]))}`,id,relation.kind,relation.ref,details,nowIso,nowIso);}
   }
 
@@ -557,8 +558,8 @@ export class MaterialStore {
   isCodingChild(material:MaterialRecord){
     const {sourceId,provider,sessionId}=material.origin;
     if(material.kind!=='mote.coding-session'||!provider||!sessionId)return false;
-    return Boolean(this.store.db.prepare(`SELECT 1 FROM item_artifacts WHERE kind='material_coding_relation' AND item_id=? AND revision IN ('child','parent')
-      UNION ALL SELECT 1 FROM item_artifacts WHERE kind='material_coding_relation' AND revision='launch' AND content_text=? LIMIT 1`)
+    return Boolean(this.store.db.prepare(`SELECT 1 FROM material_state WHERE kind='material_coding_relation' AND item_id=? AND revision IN ('child','parent')
+      UNION ALL SELECT 1 FROM material_state WHERE kind='material_coding_relation' AND revision='launch' AND content_text=? LIMIT 1`)
       .get(material.id,codingSessionRef(sourceId,provider,sessionId)));
   }
 
@@ -566,11 +567,11 @@ export class MaterialStore {
     const {sourceId,provider,sessionId}=child.origin;
     if(child.kind!=='mote.coding-session'||!provider||!sessionId)return;
     const db=this.store.db,childRef=codingSessionRef(sourceId,provider,sessionId);
-    const launches=db.prepare(`SELECT h.id,m.metadata_json AS details FROM item_artifacts m JOIN material_heads h ON h.id=m.item_id
+    const launches=db.prepare(`SELECT h.id,m.metadata_json AS details FROM material_state m JOIN material_heads h ON h.id=m.item_id
       WHERE m.kind='material_coding_relation' AND m.revision='launch' AND m.content_text=? AND h.source_id=? AND h.kind='mote.coding-session' AND h.retired=0 AND h.sequence>=h.min_visible_sequence AND h.id!=? LIMIT 2`)
       .all(childRef,sourceId,child.id);
     if(launches.length>1)return;
-    const attachments=db.prepare(`SELECT h.id,child.metadata_json AS details FROM item_artifacts child JOIN item_artifacts parent ON parent.kind='material_coding_relation' AND parent.revision='identity' AND parent.content_text=child.content_text
+    const attachments=db.prepare(`SELECT h.id,child.metadata_json AS details FROM material_state child JOIN material_state parent ON parent.kind='material_coding_relation' AND parent.revision='identity' AND parent.content_text=child.content_text
       JOIN material_heads h ON h.id=parent.item_id WHERE child.kind='material_coding_relation' AND child.item_id=? AND child.revision='parent'
         AND h.source_id=? AND h.kind='mote.coding-session' AND h.retired=0 AND h.sequence>=h.min_visible_sequence AND h.id!=? LIMIT 2`)
       .all(child.id,sourceId,child.id);
@@ -632,7 +633,7 @@ export class MaterialStore {
   indexStatus(id:string):MaterialIndexStatus {
     const cached=this.readScope?.indexStatus.get(id);
     if(cached)return cached;
-    const row=(this.indexStatusStatement??=this.store.db.prepare("SELECT revision,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM item_artifacts WHERE id=? AND kind='material_index_request'")).get(`mat_idx:${id}`);
+    const row=(this.indexStatusStatement??=this.store.db.prepare("SELECT revision,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE id=? AND kind='material_index_request'")).get(`mat_idx:${id}`);
     const status:MaterialIndexStatus=row?{revision:String(row.revision),state:row.state as MaterialIndexStatus['state'],...(row.error?{reason:String(row.error)}:{})}:{state:'disabled'};
     this.readScope?.indexStatus.set(id,status);
     return status;
@@ -643,11 +644,11 @@ export class MaterialStore {
     const db=this.store.db,row=db.prepare('SELECT revision FROM material_heads WHERE id=?').get(id);if(!row)return;
     const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      const prior=db.prepare("SELECT revision,current AS enabled,CAST(json_extract(metadata_json,'$.generation') AS INTEGER) AS generation FROM item_artifacts WHERE id=? AND kind='material_index_request'").get(`mat_idx:${id}`);
+      const prior=db.prepare("SELECT revision,current AS enabled,CAST(json_extract(metadata_json,'$.generation') AS INTEGER) AS generation FROM pipeline_work_queue WHERE id=? AND kind='material_index_request'").get(`mat_idx:${id}`);
       if(prior?.revision===row.revision&&Boolean(prior.enabled)===enabled){if(own)db.exec('COMMIT');return;}
-      db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='material_searchable'").run(`mat_srch:${id}`);
+      db.prepare("DELETE FROM material_state WHERE id=? AND kind='material_searchable'").run(`mat_srch:${id}`);
       const nowIso=new Date().toISOString();
-      db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_index_request',?,?,?,?,?,?)
+      db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_index_request',?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,current=excluded.current,content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
         .run(`mat_idx:${id}`,id,row.revision,enabled?'pending':'disabled',JSON.stringify({generation:Number(prior?.generation??0)+1,error:null}),Number(enabled),nowIso,nowIso);
       if(own)db.exec('COMMIT');
@@ -753,21 +754,21 @@ export class MaterialStore {
       ?(this.snapshotEvidenceMetaStatement??=db.prepare(`SELECT e.id,'' text,NULL locator,c.metadata_json evidence_context
         FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
         CROSS JOIN material_blocks b ON b.material_id=e.material_id AND b.revision=e.revision AND b.block_id=e.block_id
-        LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+        LEFT JOIN material_state c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
       :(this.snapshotEvidenceStatement??=db.prepare(`SELECT e.id,p.text,NULL locator,c.metadata_json evidence_context
         FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
         CROSS JOIN material_blocks b ON b.material_id=e.material_id AND b.revision=e.revision AND b.block_id=e.block_id
-        JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+        JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN material_state c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
     ).all(JSON.stringify(snapshotIds)) as EvidenceBlockRow[]:[];
     const codingRows=codingIds.length?(metadataOnly
       ?(this.codingEvidenceMetaStatement??=db.prepare(`SELECT e.id,'' text,NULL locator,c.metadata_json evidence_context
         FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
         CROSS JOIN material_block_versions b ON b.material_id=e.material_id AND b.from_revision=e.revision AND b.block_id=e.block_id AND b.anchor_id=e.id
-        LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+        LEFT JOIN material_state c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
       :(this.codingEvidenceStatement??=db.prepare(`SELECT e.id,p.text,b.locator,c.metadata_json evidence_context
         FROM json_each(?) wanted CROSS JOIN material_evidence e ON e.id=wanted.value
         CROSS JOIN material_block_versions b ON b.material_id=e.material_id AND b.from_revision=e.revision AND b.block_id=e.block_id AND b.anchor_id=e.id
-        JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN item_artifacts c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
+        JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN material_state c ON c.id='mat_ec:'||e.id AND c.kind='material_evidence_ctx'`))
     ).all(JSON.stringify(codingIds)) as EvidenceBlockRow[]:[];
     const blocks=new Map([...snapshots,...codingRows].map(row=>[row.id,row]));
     return ids.flatMap(id=>{
@@ -863,6 +864,7 @@ export class MaterialStore {
     const evidence=this.evidenceIds(id);
     this.setSearchable(id,false);
     this.store.db.prepare('UPDATE material_heads SET min_visible_sequence=max(min_visible_sequence,sequence+1) WHERE id=?').run(id);
+    onMaterialHeadUpdated(this.store.db,id,head.source_id,head.sequence,head.revision,head.retired,Math.max(head.min_visible_sequence,head.sequence+1));
     for(const anchor of evidence)this.store.invalidateMemoryEvidence(anchor,true,options.ordinarySourceDeletion===true);
   }
   /** CAS identity used by the host even while a privacy tombstone hides reads. */
@@ -877,7 +879,7 @@ export class MaterialStore {
     const members=this.store.db.prepare('SELECT id,kind,ref,source_revision,locator FROM material_members WHERE material_id=? AND revision=? ORDER BY idx').all(head.id,head.revision);
     if(members.length!==draft.members.length||members.some((row,index)=>{const member=draft.members[index]!;return row.id!==member.id||row.kind!==member.kind||row.ref!==member.ref||row.source_revision!==(member.revision??null)||row.locator!==(member.locator?JSON.stringify(member.locator):null);}))return false;
     const blocks=this.store.db.prepare(`SELECT b.block_id,b.kind,b.format,b.payload_hash,b.asset_hash,b.mime_type,b.member_ids,b.locator,c.metadata_json context_json
-      FROM material_block_versions b LEFT JOIN item_artifacts c ON c.id='mat_ec:'||b.anchor_id AND c.kind='material_evidence_ctx'
+      FROM material_block_versions b LEFT JOIN material_state c ON c.id='mat_ec:'||b.anchor_id AND c.kind='material_evidence_ctx'
       WHERE b.material_id=? AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?) ORDER BY b.idx`).all(head.id,head.sequence,head.sequence);
     return blocks.length===draft.blocks.length&&blocks.every((row,index)=>{
       const block=draft.blocks[index]!,display=block.kind==='text'?block.text:`[asset ${block.id} ${block.mimeType} ${block.hash}]`;
@@ -937,7 +939,7 @@ export class MaterialStore {
         // model-visible revision. Keep the next append based on that progress.
         if(options.codingSnapshot){
           if(options.expectedRevision!==original.revision)throw new StoreError('Material revision changed; refresh and retry',409);
-          this.store.db.prepare("UPDATE item_artifacts SET metadata_json=?,updated_at=? WHERE id=? AND kind='material_coding_snapshot'")
+          this.store.db.prepare("UPDATE material_state SET metadata_json=?,updated_at=? WHERE id=? AND kind='material_coding_snapshot'")
             .run(JSON.stringify({archive_checkpoint:options.codingSnapshot.checkpoint,append_epoch:options.codingSnapshot.appendEpoch,head_count:options.codingSnapshot.headCount}),new Date().toISOString(),`mat_cs:${id}:${original.revision}`);
         }
         return {...this.record(original,prior),changed:false};
@@ -977,16 +979,16 @@ export class MaterialStore {
         db.prepare('INSERT INTO material_revisions VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,revision,sequence,manifestJson,now,0,draft.blocks.length,draft.members.length,draft.blocks.filter(b=>b.kind==='asset').length,draftHash);
         const coding=draft.kind==='mote.coding-session';
         if(head&&this.codingLayout(id,head.revision))db.prepare('UPDATE material_block_versions SET until_sequence=? WHERE material_id=? AND until_sequence IS NULL').run(sequence,id);
-        if(coding)db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_snapshot',?,'',?,1,?,?)")
+        if(coding)db.prepare("INSERT OR REPLACE INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_snapshot',?,'',?,1,?,?)")
           .run(`mat_cs:${id}:${revision}`,id,revision,JSON.stringify({archive_checkpoint:options.codingSnapshot?.checkpoint??null,append_epoch:options.codingSnapshot?.appendEpoch??null,head_count:options.codingSnapshot?.headCount??null}),now,now);
-        const searchable=Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_index_request' AND current=1").get(`mat_idx:${id}`));
+        const searchable=Boolean(db.prepare("SELECT 1 FROM pipeline_work_queue WHERE id=? AND kind='material_index_request' AND current=1").get(`mat_idx:${id}`));
         const lineageIds=new Set(draft.members.filter(member=>member.kind==='archive'||member.kind==='capture').map(member=>member.id));
         const insertPayload=db.prepare('INSERT OR IGNORE INTO material_block_payloads VALUES(?,?)');
         const insertBlock=db.prepare('INSERT INTO material_blocks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
         const insertVersion=db.prepare(`INSERT INTO material_block_versions(material_id,from_revision,from_sequence,until_sequence,idx,block_id,kind,format,
           payload_hash,asset_hash,mime_type,member_ids,locator,start_offset,end_offset,anchor_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
         const insertEvidence=db.prepare('INSERT OR IGNORE INTO material_evidence(id,material_id,revision,block_id) VALUES(?,?,?,?)');
-        const insertContext=db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_evidence_ctx','1','',?,1,?,?)");
+        const insertContext=db.prepare("INSERT OR IGNORE INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_evidence_ctx','1','',?,1,?,?)");
         const insertDependency=db.prepare('INSERT OR IGNORE INTO material_evidence_dependencies VALUES(?,?)');
         const retained=new Set<string>();
         for(const [index,block] of draft.blocks.entries()){
@@ -1017,11 +1019,8 @@ export class MaterialStore {
         for(const [index,member] of draft.members.entries())insertMember.run(id,revision,index,member.id,member.kind,member.ref,member.revision??null,member.locator?JSON.stringify(member.locator):null);
         db.prepare('UPDATE material_revisions SET text_length=?,asset_count=? WHERE material_id=? AND revision=?').run(offset,assetCount,id,revision);
         this.store.retireMaterialEvidenceRevisions(this.evidenceIds(id).filter(anchor=>!retained.has(anchor)));
-        if(head&&(head.revision!==revision||head.retired!==0)){
-          const stale=db.prepare("SELECT DISTINCT artifact_id FROM ctx_artifact_edges WHERE edge_kind='material' AND target_id=? AND target_revision!=?").all(id,revision).map(r=>String(r.artifact_id));
-          if(stale.length)onContextArtifactsDeleted(db,stale);
-        }
         db.prepare('UPDATE material_heads SET revision=?,sequence=?,kind=?,retired=0,device_id=?,first_at=?,last_at=?,updated_at=? WHERE id=?').run(revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,id);
+        if(!head||head.revision!==revision||head.retired!==0)onMaterialHeadUpdated(db,id,draft.origin.sourceId,sequence,revision,0,head?.min_visible_sequence??0);
         if(coding)this.replaceCodingRelations(id,draft.codingRelations,head?this.codingRelations(id,head.revision):undefined);
         this.setSearchable(id,searchable);
         this.notifyPublished({id,revision,kind:draft.kind,sourceId:draft.origin.sourceId,...(draft.origin.deviceId?{deviceId:draft.origin.deviceId}:{}),occurredAt:now});
@@ -1046,7 +1045,7 @@ export class MaterialStore {
       if(!head||head.retired||!base||head.revision!==draft.baseRevision||options.expectedRevision!==head.revision||
         !this.codingLayout(draft.id,head.revision)||this.needsRebuild(draft.id,head.revision,head.sequence)||draft.reuseBlocks>base.block_count||draft.reuseBlocks<base.block_count-1)
         throw new StoreError('Coding append base changed',409);
-      const rawPrior=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${draft.id}:${head.revision}`) as {metadata_json:string}|undefined;
+      const rawPrior=this.store.db.prepare("SELECT metadata_json FROM material_state WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${draft.id}:${head.revision}`) as {metadata_json:string}|undefined;
       const prior=rawPrior?JSON.parse(rawPrior.metadata_json) as {append_epoch:number|null;head_count:number|null}:undefined;
       if(!prior||prior.append_epoch!==snapshot.appendEpoch||prior.head_count===null||snapshot.headCount<prior.head_count)
         throw new StoreError('Coding append archive changed',409);
@@ -1065,7 +1064,7 @@ export class MaterialStore {
         });
       };
       if(draft.blocks.length===0&&draft.reuseBlocks===base.block_count&&JSON.stringify(nextBody)===JSON.stringify(priorBody)&&sameMembers()){
-        db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.archive_checkpoint',?,'$.head_count',?),updated_at=? WHERE id=? AND kind='material_coding_snapshot'")
+        db.prepare("UPDATE material_state SET metadata_json=json_set(metadata_json,'$.archive_checkpoint',?,'$.head_count',?),updated_at=? WHERE id=? AND kind='material_coding_snapshot'")
           .run(snapshot.checkpoint,snapshot.headCount,new Date().toISOString(),`mat_cs:${draft.id}:${head.revision}`);
         if(ownTransaction)db.exec('COMMIT');return {...this.record(head,base),changed:false};
       }
@@ -1078,19 +1077,19 @@ export class MaterialStore {
       if(this.version(draft.id,revision))throw new StoreError('An older material revision cannot become current',409);
       db.prepare('INSERT INTO material_revisions VALUES(?,?,?,?,?,?,?,?,?,?)').run(draft.id,revision,sequence,manifestJson,now,0,
         draft.reuseBlocks+draft.blocks.length,draft.members.length,0,null);
-      db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_snapshot',?,'',?,1,?,?)")
+      db.prepare("INSERT OR REPLACE INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_coding_snapshot',?,'',?,1,?,?)")
         .run(`mat_cs:${draft.id}:${revision}`,draft.id,revision,JSON.stringify({archive_checkpoint:snapshot.checkpoint,append_epoch:snapshot.appendEpoch,head_count:snapshot.headCount}),now,now);
       const replaced=db.prepare(`SELECT anchor_id FROM material_block_versions WHERE material_id=? AND idx>=? AND until_sequence IS NULL
         AND anchor_id IS NOT NULL`).all(draft.id,draft.reuseBlocks) as {anchor_id:string}[];
       db.prepare('UPDATE material_block_versions SET until_sequence=? WHERE material_id=? AND idx>=? AND until_sequence IS NULL')
         .run(sequence,draft.id,draft.reuseBlocks);
       for(const row of replaced)this.store.invalidateMemoryEvidence(row.anchor_id);
-      const searchable=Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_index_request' AND current=1").get(`mat_idx:${draft.id}`));
+      const searchable=Boolean(db.prepare("SELECT 1 FROM pipeline_work_queue WHERE id=? AND kind='material_index_request' AND current=1").get(`mat_idx:${draft.id}`));
       const insertPayload=db.prepare('INSERT OR IGNORE INTO material_block_payloads VALUES(?,?)');
       const insertVersion=db.prepare(`INSERT INTO material_block_versions(material_id,from_revision,from_sequence,until_sequence,idx,block_id,kind,format,
         payload_hash,asset_hash,mime_type,member_ids,locator,start_offset,end_offset,anchor_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       const insertEvidence=db.prepare('INSERT INTO material_evidence(id,material_id,revision,block_id) VALUES(?,?,?,?)');
-      const insertContext=db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_evidence_ctx','1','',?,1,?,?)");
+      const insertContext=db.prepare("INSERT OR REPLACE INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_evidence_ctx','1','',?,1,?,?)");
       const insertDependency=db.prepare('INSERT OR IGNORE INTO material_evidence_dependencies VALUES(?,?)');
       let offset=prefix?.end_offset??0;
       for(const [i,block] of draft.blocks.entries()){
@@ -1108,12 +1107,9 @@ export class MaterialStore {
       for(const [index,member] of draft.members.entries())insertMember.run(draft.id,revision,index,member.id,member.kind,member.ref,member.revision??null,
         member.locator?JSON.stringify(member.locator):null);
       db.prepare('UPDATE material_revisions SET text_length=? WHERE material_id=? AND revision=?').run(offset,draft.id,revision);
-      if(head.revision!==revision||head.retired!==0){
-        const stale=db.prepare("SELECT DISTINCT artifact_id FROM ctx_artifact_edges WHERE edge_kind='material' AND target_id=? AND target_revision!=?").all(draft.id,revision).map(r=>String(r.artifact_id));
-        if(stale.length)onContextArtifactsDeleted(db,stale);
-      }
       db.prepare('UPDATE material_heads SET revision=?,sequence=?,kind=?,retired=0,device_id=?,first_at=?,last_at=?,updated_at=? WHERE id=?')
         .run(revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,draft.id);
+      if(head.revision!==revision||head.retired!==0)onMaterialHeadUpdated(db,draft.id,draft.origin.sourceId,sequence,revision,0,head.min_visible_sequence);
       this.replaceCodingRelations(draft.id,draft.codingRelations,priorBody.codingRelations);
       this.setSearchable(draft.id,searchable);
       this.notifyPublished({id:draft.id,revision,kind:draft.kind,sourceId:draft.origin.sourceId,...(draft.origin.deviceId?{deviceId:draft.origin.deviceId}:{}),occurredAt:now});
@@ -1139,7 +1135,7 @@ export class MaterialStore {
         AND (b.until_sequence IS NULL OR b.until_sequence>h.sequence) ORDER BY b.idx)),?)>0`;
       if([...term].length>=3){
         const match='"'+term.replaceAll('"','""')+'"';
-        clauses.push(`EXISTS(SELECT 1 FROM item_artifacts s WHERE s.id='mat_srch:'||h.id AND s.kind='material_searchable') AND (
+        clauses.push(`EXISTS(SELECT 1 FROM material_state s WHERE s.id='mat_srch:'||h.id AND s.kind='material_searchable') AND (
           h.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ? AND kind='material')
           OR EXISTS(SELECT 1 FROM items_fts JOIN material_block_versions b ON b.id=CAST(items_fts.item_id AS INTEGER)
             WHERE items_fts MATCH ? AND items_fts.kind='material_block' AND b.material_id=h.id AND b.from_sequence<=h.sequence
@@ -1147,7 +1143,7 @@ export class MaterialStore {
           OR ${codingBoundary}${term.length>12000?` OR ${longCoding}`:''})`);
         values.push(match,match,term.length,term.length,term,...(term.length>12000?[term]:[]));
       }else{
-        clauses.push(`EXISTS(SELECT 1 FROM item_artifacts s WHERE s.id='mat_srch:'||h.id AND s.kind='material_searchable') AND (
+        clauses.push(`EXISTS(SELECT 1 FROM material_state s WHERE s.id='mat_srch:'||h.id AND s.kind='material_searchable') AND (
           EXISTS(SELECT 1 FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
             WHERE b.material_id=h.id AND b.revision=h.revision AND instr(p.text,?)>0)
           OR EXISTS(SELECT 1 FROM material_block_versions b JOIN material_block_payloads p ON p.hash=b.payload_hash
@@ -1451,9 +1447,8 @@ export class MaterialStore {
       for(const anchor of this.evidenceIds(id))this.store.invalidateMemoryEvidence(anchor);
       const now=new Date().toISOString(),revision=hash(JSON.stringify(['retire',id,head.revision])),sequence=head.sequence+1;
       db.prepare('INSERT INTO material_revisions VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,revision,sequence,JSON.stringify({id,kind:head.kind,retired:true}),now,0,0,0,0,null);
-      const ctxArtifacts=collectContextArtifactsForMaterials(db,[id]);
-      if(ctxArtifacts.length)onContextArtifactsDeleted(db,ctxArtifacts);
       db.prepare('UPDATE material_heads SET revision=?,sequence=?,retired=1,updated_at=? WHERE id=?').run(revision,sequence,now,id);
+      onMaterialHeadUpdated(db,id,head.source_id,sequence,revision,1,head.min_visible_sequence);
       if(ownTransaction)db.exec('COMMIT');return {id,revision,retired:true};
     }catch(error){if(ownTransaction&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
@@ -1468,9 +1463,9 @@ export class MaterialStore {
       this.store.revokeReleasedMemory({materialId:id});
       this.setSearchable(id,false);
       for(const anchor of db.prepare('SELECT id FROM material_evidence WHERE material_id=?').all(id))this.store.invalidateMemoryEvidence(String(anchor.id),true);
-      const {pendingChangeTasks}=onMaterialsDeleted(db,[id],{removeQuestionLinks:true,removeExports:true});
+      const preparedMat=onMaterialsDeleted(db,[id],{removeQuestionLinks:true,removeExports:true});
       const result=db.prepare('DELETE FROM material_heads WHERE id=?').run(id);
-      if(pendingChangeTasks.length)reconcileRetiredTaskRecords(db,pendingChangeTasks);
+      finishMaterialsDeletion(db,preparedMat);
       this.pruneIndexes();
       deleted=result.changes>0;
       if(own)db.exec('COMMIT');

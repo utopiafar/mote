@@ -31,8 +31,8 @@ export class CaptureTimeline {
   // Complete membership and original inputs, including records after the
   // current page. Derived OCR participates only when its status filters members.
   const ocrInputs=range.ocrStatus?`,
-   (SELECT content_text FROM item_artifacts p WHERE p.item_id=captures.id AND p.kind='perception_result' AND p.revision='ocr' AND p.current=1) ocr_result,
-   (SELECT json_array(content_text,json_extract(metadata_json,'$.error')) FROM item_artifacts p WHERE p.item_id=captures.id AND p.kind='perception_job' AND p.revision='ocr') ocr_job`:'';
+   (SELECT content_text FROM item_outputs p WHERE p.item_id=captures.id AND p.kind='perception_result' AND p.revision='ocr' AND p.current=1) ocr_result,
+   (SELECT json_array(content_text,json_extract(metadata_json,'$.error')) FROM pipeline_work_queue p WHERE p.item_id=captures.id AND p.kind='perception_job' AND p.revision='ocr') ocr_job`:'';
   const metadata=this.store.db.prepare(`SELECT id,fingerprint,json_extract(json,'$.stateSeries') series${ocrInputs}
    FROM captures${filter.where} ORDER BY id`);
   for(const row of metadata.iterate(...filter.values))digest.update(JSON.stringify(row));

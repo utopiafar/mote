@@ -167,7 +167,7 @@ test('source annotation defaults to forward-only (reprocessExisting=false) and r
   assert.equal(forwardBody.annotation.note,'这是我的个人日记');
   assert.deepEqual(forwardBody.reprocessedJobIds,[]);
   assert.equal(node.materials.get(m1Before.id)!.revision,m1Before.revision,'forward-only edit does not republish existing material');
-  assert.equal(Number((node.store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind IN ('source_context_declaration','material_owner_decl')").get() as {n:number}).n),0);
+  assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get(),undefined);
 
   // New material created after source edit inherits source annotation.
   await node.sources.upsert('diary',{
@@ -268,9 +268,9 @@ test('item annotations allow editing any ingested item without 409, enforce item
   assert.equal(node.materials.get(m1.id)!.attributionContext?.ownerRelation,'owner');
   assert.equal(node.materials.get(m1.id)!.attributionContext?.itemAnnotations,undefined);
 
-  // Answering an owner question via declareContext also writes into context_annotations, never item_artifacts.
+  // Answering an owner question via declareContext writes into context_annotations (item_artifacts is retired).
   const currentM2=node.materials.get(m2.id)!;
   const declared=node.materials.declareContext(currentM2.id,currentM2.revision,{id:randomUUID(),question:'Who spoke?',answer:'这是我本人说的。'});
   assert.equal(declared.attributionContext?.itemAnnotations?.find(a=>a.targetId===m2.id)?.note,'这是我本人说的。');
-  assert.equal(Number((node.store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='material_owner_decl'").get() as {n:number}).n),0);
+  assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get(),undefined);
 });

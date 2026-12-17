@@ -202,7 +202,7 @@ test('forgetting a Material clears outbound metadata transactionally and startup
   const conflict=await node.outbound.sync(instanceId,configuration);
   assert.deepEqual(conflict.conflicts.map(item=>item.materialId),[direct.id]);
   const exported=files(target).map(path=>[path,sha256(readFileSync(path)),statSync(path).ino]);
-  const rows=()=>node.store.db.prepare("SELECT item_id AS material_id FROM item_artifacts WHERE kind='outbound_export_item' AND content_text=? ORDER BY item_id").all(instanceId).map(row=>row.material_id);
+  const rows=()=>node.store.db.prepare("SELECT item_id AS material_id FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=? ORDER BY item_id").all(instanceId).map(row=>row.material_id);
 
   node.store.db.exec('BEGIN IMMEDIATE');
   try{
@@ -218,9 +218,12 @@ test('forgetting a Material clears outbound metadata transactionally and startup
   assert.deepEqual(rows(),[kept.id,old.id].sort());
   assert.deepEqual(node.outbound.status(instanceId,configuration).conflicts,[]);
 
-  // Recreate the prior profile state, in which deleting a Material orphaned its export row.
-  node.store.db.exec('DROP TRIGGER outbound_export_material_delete');
+  // Simulate a prior orphaned outbound_export_item row whose Material was already deleted.
+  const orphanRow=node.store.db.prepare("SELECT * FROM outbound_exports WHERE kind='outbound_export_item' AND item_id=?").get(old.id) as {id:string;item_id:string;kind:string;revision:string;content_text:string;metadata_json:string;current:number;created_at:string;updated_at:string};
+  assert.ok(orphanRow);
   assert.equal(node.materials.forget(old.id),true);
+  assert.equal(rows().includes(old.id),false,'forgetting clears outbound metadata explicitly in-transaction');
+  node.store.db.prepare('INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(orphanRow.id,orphanRow.item_id,orphanRow.kind,orphanRow.revision,orphanRow.content_text,orphanRow.metadata_json,orphanRow.current,orphanRow.created_at,orphanRow.updated_at);
   assert.ok(rows().includes(old.id));
   await node.close();
   node=open();

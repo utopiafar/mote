@@ -278,7 +278,7 @@ test('SQLite write failure during webhook update backs off instead of triggering
   const {app,store,materials,sources,developerAccess}=await fixture(t);registerSource(sources,'allowed');
   const hook=await mockWebhook(t);
   await createWebhook(app,hook.url,['allowed'],{label:'Storage fault hook',maxAttempts:5});
-  store.db.exec("CREATE TRIGGER fail_delivery_update BEFORE UPDATE ON item_artifacts WHEN new.kind='developer_delivery' BEGIN SELECT RAISE(ABORT, 'synthetic_sqlite_full'); END");
+  store.db.exec("CREATE TRIGGER fail_delivery_update BEFORE UPDATE ON plugin_control_state WHEN new.kind='developer_delivery' BEGIN SELECT RAISE(ABORT, 'synthetic_sqlite_full'); END");
   materials.publish(draft('allowed','one','Synthetic storage fault body'));
   await new Promise(resolve=>setTimeout(resolve,180));
   assert.equal(hook.requests.length,1,'storage update failure backs off instead of tight-looping outbound requests');

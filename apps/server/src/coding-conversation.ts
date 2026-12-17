@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { onCodingItemsDeleted } from './retirement-hooks.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -1238,6 +1239,12 @@ export function hasCodingConversationData(db: DatabaseSync, sourceId: string): b
 
 export function forgetCodingSource(db: DatabaseSync, sourceId: string, dataDir?: string): void {
   ensureCodingConversationSchema(db);
+  const removed = db.prepare(
+    "SELECT source_id,external_id FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'",
+  ).all(sourceId) as Array<{ source_id: string; external_id: string }>;
+  if (removed.length) {
+    onCodingItemsDeleted(db, removed.map(r => ({ sourceId: r.source_id, externalId: r.external_id })));
+  }
   db.prepare(
     "DELETE FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'",
   ).run(sourceId);
@@ -1325,7 +1332,7 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
             (store.db.prepare('SELECT count(*) AS n FROM material_heads WHERE source_id=? AND retired=0').get(source.id) as { n?: number } | undefined)?.n ?? 0,
           ),
           indexedMaterials: Number(
-            (store.db.prepare("SELECT count(*) AS n FROM item_artifacts s JOIN material_heads h ON h.id=s.item_id WHERE s.kind='material_searchable' AND h.source_id=? AND h.retired=0").get(source.id) as { n?: number } | undefined)?.n ?? 0,
+            (store.db.prepare("SELECT count(*) AS n FROM material_state s JOIN material_heads h ON h.id=s.item_id WHERE s.kind='material_searchable' AND h.source_id=? AND h.retired=0").get(source.id) as { n?: number } | undefined)?.n ?? 0,
           ),
           memory: store.db
             .prepare(

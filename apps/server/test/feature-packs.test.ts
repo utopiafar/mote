@@ -173,7 +173,7 @@ test('Import scope disposes a running binary-upload worker and retains resumable
  await node.importServices.close();const response=await committing;
  assert.equal(signal?.aborted,true);assert.notEqual(response.statusCode,200);
  assert.equal(node.store.db.prepare("SELECT count(*) n FROM items WHERE kind='archived_file'").get()!.n,0);
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='asset_pin'").get()!.n,0);
+ assert.equal(node.store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'").get()!.n,0);
  const session=JSON.parse(readFileSync(join(directory,'import-uploads',`${begun.id}.session.json`),'utf8')) as {parts:Record<string,unknown>};
  assert.equal(Object.keys(session.parts).length,2);
  assert.equal(contentFileExists(join(directory,'import-uploads',begun.id,'0')),true);

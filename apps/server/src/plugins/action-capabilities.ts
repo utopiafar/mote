@@ -13,15 +13,15 @@ export class ActionCapabilities {
  constructor(private store:ConstructorParameters<typeof ActionInputScope>[0],private sources:SourceStore,private connections:Connections,private providers:()=>ActionPluginProvider[]=()=>[]){this.inputs=new ActionInputScope(store,sources);installSchemaPlan(store.db,[actionCapabilitiesSchemaInstallation]);}
  private active(connectionId:string){return this.connections.inventory().items.some(item=>item.id===connectionId&&!item.revokedAt&&(!item.expiresAt||Date.parse(item.expiresAt)>Date.now()));}
  private kindKey(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants'){return table==='action_device_capabilities'?{kind:'action_dev_cap',prefix:'adc:'}:table==='action_capability_drafts'?{kind:'action_cap_draft',prefix:'acd:'}:{kind:'action_cap_grant',prefix:'acg:'};}
- private read<T>(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string):T|undefined{const {kind,prefix}=this.kindKey(table);const row=this.store.db.prepare('SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind=?').get(prefix+key,kind);return row?JSON.parse(String(row.json)):undefined;}
- private upsertArtifact(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string,json:string){const {kind,prefix}=this.kindKey(table),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,'1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(prefix+key,key,kind,json,now,now);}
+ private read<T>(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string):T|undefined{const {kind,prefix}=this.kindKey(table);const row=this.store.db.prepare('SELECT metadata_json AS json FROM plugin_control_state WHERE id=? AND kind=?').get(prefix+key,kind);return row?JSON.parse(String(row.json)):undefined;}
+ private upsertArtifact(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string,json:string){const {kind,prefix}=this.kindKey(table),now=new Date().toISOString();this.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,'1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(prefix+key,key,kind,json,now,now);}
  private command<T>(kind:string,input:{operationId:string;expectedRevision:number},work:()=>T):T{
   const db=this.store.db,fingerprint=sha256(JSON.stringify([kind,input]));db.exec('BEGIN IMMEDIATE');
-  try{const prior=db.prepare("SELECT revision AS fingerprint,content_text AS receipt FROM item_artifacts WHERE id=? AND kind='action_cap_cmd'").get('acc:'+input.operationId);
+  try{const prior=db.prepare("SELECT revision AS fingerprint,content_text AS receipt FROM plugin_control_state WHERE id=? AND kind='action_cap_cmd'").get('acc:'+input.operationId);
    if(prior){if(prior.fingerprint!==fingerprint)throw new StoreError('Capability operation identity conflicts with its original request',409);db.exec('COMMIT');return JSON.parse(String(prior.receipt));}
    if(input.expectedRevision===Number.MAX_SAFE_INTEGER)throw new StoreError('Capability revision is exhausted',503);
    const result=work(),receipt=JSON.stringify(result),now=new Date().toISOString();
-   db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'action_cap_cmd',?,?,'{}',1,?,?)").run('acc:'+input.operationId,input.operationId,fingerprint,receipt,now,now);db.exec('COMMIT');return result;
+   db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'action_cap_cmd',?,?,'{}',1,?,?)").run('acc:'+input.operationId,input.operationId,fingerprint,receipt,now,now);db.exec('COMMIT');return result;
   }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
  }
  declare(raw:unknown,credential:ConnectionCredential){const input=actionDeviceDeclarationSchema.parse(raw);this.connections.assertOwnDevice(credential,input);
@@ -34,7 +34,7 @@ export class ActionCapabilities {
   });
  }
  declaration(deviceId:string){const value=this.read<ActionDeviceCapability>('action_device_capabilities',deviceId);return value?{...value,connectionActive:this.active(value.connectionId)}:undefined;}
- declarations():ActionDeviceCapability[]{return this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='action_dev_cap' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)) as ActionDeviceCapability).map(value=>({...value,connectionActive:this.active(value.connectionId)}));}
+ declarations():ActionDeviceCapability[]{return this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='action_dev_cap' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)) as ActionDeviceCapability).map(value=>({...value,connectionActive:this.active(value.connectionId)}));}
  private centralProviders(){return this.providers().filter(provider=>provider.capability.executionLocation==='central-connector');}
  private deviceProviders(){return this.providers().filter(provider=>provider.capability.executionLocation==='device');}
  private centralProvider(target:CentralConnectorActionTarget){return this.centralProviders().find(provider=>provider.identity.packageId===target.packageId&&provider.identity.instanceId===target.instanceId&&provider.identity.instanceRevision===target.instanceRevision&&provider.capability.id===target.capabilityId&&provider.capability.version===target.capabilityVersion&&provider.calendarId===target.calendarId);}
@@ -74,7 +74,7 @@ export class ActionCapabilities {
  deviceProjection(deviceId:string){return this.capabilityProjections(deviceId).find(value=>value.id===calendarManageCapability.id&&value.version===calendarManageCapability.version)??null;}
  inventory(){
   const grants=this.grants().map(grant=>({...grant,available:this.available(grant)}));
-  return {providers:this.providers(),grants,sources:this.inputs.catalog(),capabilities:[calendarManageCapability],centralConnectors:this.centralConnectors(),executionEnabled:grants.some(grant=>grant.available),deviceCapabilities:this.capabilityProjections(),declarations:this.declarations(),drafts:this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='action_cap_draft' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)) as ActionCapabilityDraft)};
+  return {providers:this.providers(),grants,sources:this.inputs.catalog(),capabilities:[calendarManageCapability],centralConnectors:this.centralConnectors(),executionEnabled:grants.some(grant=>grant.available),deviceCapabilities:this.capabilityProjections(),declarations:this.declarations(),drafts:this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='action_cap_draft' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)) as ActionCapabilityDraft)};
  }
  saveDraft(raw:unknown){const input=actionCapabilityDraftSchema.parse(raw);return this.command('draft',input,()=>{
   const prior=this.read<ActionCapabilityDraft>('action_capability_drafts',input.id);if((prior?.revision??0)!==input.expectedRevision||prior?.state==='revoked')throw new StoreError('Capability draft changed; refresh before retrying',409);
@@ -92,7 +92,7 @@ export class ActionCapabilities {
   const value={...prior,revision:prior.revision+1,state:'revoked' as const,updatedAt:new Date().toISOString()};this.upsertArtifact('action_capability_drafts',id,JSON.stringify(value));return value;
  });}
  grant(id:string){return this.read<ActionGrant>('action_capability_grants',id);}
- grants():ActionGrant[]{return this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='action_cap_grant' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)));}
+ grants():ActionGrant[]{return this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='action_cap_grant' ORDER BY item_id").all().map(row=>JSON.parse(String(row.json)));}
  private pluginAvailable(identity:ActionPluginIdentity){return this.providers().some(provider=>JSON.stringify(provider.identity)===JSON.stringify(identity));}
  private centralScopeValid(grant:ActionGrant){const provider=this.centralProvider({executionLocation:'central-connector',packageId:grant.plugin.packageId,instanceId:grant.plugin.instanceId,instanceRevision:grant.plugin.instanceRevision,capabilityId:grant.capability.id,capabilityVersion:grant.capability.version,...(grant.target.calendarId?{calendarId:grant.target.calendarId}:{})});return !!provider&&JSON.stringify(provider.identity)===JSON.stringify(grant.plugin)&&provider.capability.id===grant.capability.id&&provider.capability.version===grant.capability.version;}
  /** Owner authorization remains scoped even while the target device is offline

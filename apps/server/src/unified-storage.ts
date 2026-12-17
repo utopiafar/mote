@@ -16,19 +16,31 @@ export const ALLOWED_ITEM_OUTPUT_KINDS = [
   'refinement',
   'extracted_fields',
   'chunk_summary',
+  'ctx_artifact',
+  'perception_result',
+  'image_product',
+  'file_summary_page',
+  'file_snapshot_index',
+  'file_snapshot_text',
+  'file_review',
+  'file_coverage',
 ] as const;
 export type ItemOutputKind = (typeof ALLOWED_ITEM_OUTPUT_KINDS)[number];
 const OUTPUT_KINDS_SQL = ALLOWED_ITEM_OUTPUT_KINDS.map(k => `'${k}'`).join(',');
 
 /**
- * Unified MVP Storage Schema (Option C — Storage Grand Unification).
+ * Unified Storage Schema (Clean v2 transition — Phase 3).
  *
- * Replaces 5 overlapping asset/document/artifact/search storage layers with
- * 4 core normalized tables + 1 unified FTS5 trigram index:
+ * Strictly separates concerns (no EAV `item_artifacts` junk drawer; queues,
+ * dirty flags, cursors, and GC leases are forbidden in `item_outputs`):
  *  - assets: single content-addressed binary store
  *  - items: unified documents (captures, files, notes, source items, materials)
- *  - item_artifacts: unified derived outputs (OCR, visual, ASR, summaries, context artifacts)
+ *  - item_outputs: strictly allow-listed derived understanding outputs
  *  - item_chunks: unified indexed chunks/segments
+ *  - evidence_links: unified lineage, provenance, and context-artifact edges
+ *  - runtime_state / plugin_kv: keyed runtime state and connector/plugin KV
+ *  - dedicated, CHECK-guarded control/queue/staging tables for runtime queues,
+ *    dirty flags, sync cursors, export ledgers, phase drafts, and event streams
  *  - items_fts: single FTS5 trigram full-text search index across all kinds
  */
 export const unifiedStorageSchemaInstallation={
@@ -82,6 +94,207 @@ export const RETIRED_DEPENDENCY_TABLES_DROP_SQL=`
   ${RETIRED_DEPENDENCY_TABLES.map(table=>`DROP TABLE IF EXISTS ${table};`).join('\n  ')}
 `;
 
+export const RETIRED_ARTIFACT_TABLES_DROP_SQL=`
+  DROP TRIGGER IF EXISTS ctx_artifact_edges_insert;
+  DROP TRIGGER IF EXISTS ctx_artifact_edges_update;
+  DROP TRIGGER IF EXISTS ctx_artifact_edges_delete;
+  DROP TRIGGER IF EXISTS context_history_invalidation;
+  DROP TRIGGER IF EXISTS artifact_memory_invalidation;
+  DROP TRIGGER IF EXISTS artifact_invalidate_descendants;
+  DROP TRIGGER IF EXISTS artifacts_fts_unified_insert;
+  DROP TRIGGER IF EXISTS artifacts_fts_unified_delete;
+  DROP TRIGGER IF EXISTS action_semantic_checkpoint_deleted;
+  DROP TRIGGER IF EXISTS image_product_publish;
+  DROP TRIGGER IF EXISTS image_product_retire;
+  DROP TRIGGER IF EXISTS memory_phase_late_insert;
+  DROP TABLE IF EXISTS ctx_artifact_edges;
+  DROP TABLE IF EXISTS item_artifacts;
+`;
+
+export const RUNTIME_STATE_DDL=`
+  CREATE TABLE IF NOT EXISTS runtime_state(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT ''
+  ) WITHOUT ROWID;
+`;
+
+export const PLUGIN_KV_DDL=`
+  CREATE TABLE IF NOT EXISTS plugin_kv(
+    plugin_id TEXT NOT NULL,
+    namespace TEXT NOT NULL DEFAULT 'default',
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(plugin_id,namespace,key)
+  ) WITHOUT ROWID;
+`;
+
+const scopedRecordTable=(name:string,kinds:readonly string[],extraSql='')=>`
+  CREATE TABLE IF NOT EXISTS ${name}(
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN (${kinds.map(k=>`'${k}'`).join(',')})),
+    revision TEXT NOT NULL DEFAULT '1',
+    content_text TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    current INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS ${name}_item ON ${name}(item_id,kind,current);
+  CREATE INDEX IF NOT EXISTS ${name}_kind ON ${name}(kind,updated_at DESC);
+  ${extraSql}
+`;
+
+export const ITEM_OUTPUTS_UNIFIED_DDL=`
+  CREATE TABLE IF NOT EXISTS item_outputs(
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN (${OUTPUT_KINDS_SQL})),
+    revision TEXT NOT NULL DEFAULT '1',
+    content_text TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    current INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS item_outputs_item ON item_outputs(item_id,kind,current);
+  CREATE INDEX IF NOT EXISTS item_outputs_kind ON item_outputs(kind,updated_at DESC);
+  CREATE INDEX IF NOT EXISTS item_outputs_kind_created ON item_outputs(kind,created_at DESC);
+  CREATE INDEX IF NOT EXISTS item_outputs_image_product_content ON item_outputs(kind,content_text,item_id) WHERE kind='image_product' AND current=1;
+`;
+
+export const PIPELINE_WORK_QUEUE_KINDS=[
+  'perception_job',
+  'image_input',
+  'image_attachment_intent',
+  'image_backfill',
+  'material_index_request',
+  'material_mem_revocation',
+  'source_pipeline_work',
+  'ctx_dirty',
+  'file_step',
+  'mo_group',
+  'mo_input',
+  'mo_digest',
+  'mo_backfill',
+  'topic_batch',
+] as const;
+
+export const CONNECTOR_SYNC_STATE_KINDS=[
+  'recording_cursor',
+  'recording_export',
+  'recording_media',
+  'source_pipeline_binding',
+  'source_pipeline_config',
+  'source_archive_version',
+  'file_forgotten',
+] as const;
+
+export const OUTBOUND_EXPORTS_KINDS=[
+  'outbound_export_instance',
+  'outbound_export_item',
+] as const;
+
+export const MEMORY_CONTROL_STATE_KINDS=[
+  'memory_recipe_setting',
+  'mem_auto_fence',
+  'mem_ctrl_cmd',
+  'mem_int_delivery',
+  'mem_lifecycle_state',
+  'topic_head',
+] as const;
+
+export const MEMORY_EVENTS_KINDS=[
+  'memory_event',
+  'ctx_artifact_event',
+] as const;
+
+export const FILE_CONTROL_STATE_KINDS=[
+  'asset_pin',
+  'file_asset',
+  'archived_file',
+  'capture_file',
+  'file_snapshot_input',
+  'file_config_snapshot',
+  'file_diarization_override',
+  'file_semantic_withdrawal',
+  'file_semantic_call',
+  'image_intake_override',
+  'image_exclusion',
+  'media_model_intent',
+  'media_execution_call',
+] as const;
+
+export const PLUGIN_CONTROL_STATE_KINDS=[
+  'plugin_instance_state',
+  'plugin_build_instance',
+  'plugin_command',
+  'plugin_control_receipt',
+  'plugin_release_preview',
+  'action_cap_grant',
+  'action_cap_draft',
+  'action_cap_cmd',
+  'action_dev_cap',
+  'developer_event',
+  'developer_delivery',
+  'usage_tool_attempt',
+] as const;
+
+export const ASSISTANT_CONTROL_STATE_KINDS=[
+  'assistant_action_link',
+  'assistant_auto_archive',
+  'assistant_onboarding_item',
+  'assistant_task_runtime',
+  'assistant_task_scope',
+  'assistant_task_turn',
+] as const;
+
+export const MATERIAL_STATE_KINDS=[
+  'material_searchable',
+  'material_coding_snapshot',
+  'material_coding_relation',
+  'material_evidence_ctx',
+] as const;
+
+const CONTROL_AND_QUEUE_TABLES_DDL=`
+  ${RUNTIME_STATE_DDL}
+  ${PLUGIN_KV_DDL}
+  ${scopedRecordTable('pipeline_work_queue',PIPELINE_WORK_QUEUE_KINDS,`
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_kind_created ON pipeline_work_queue(kind,created_at DESC);
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_kind_rev_content ON pipeline_work_queue(kind,revision,content_text);
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_mat_idx_active ON pipeline_work_queue(kind,current,content_text,updated_at,item_id) WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running');
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_image_input_active ON pipeline_work_queue(kind,current) WHERE kind='image_input' AND current=1;
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_pjob_active ON pipeline_work_queue(item_id,kind,content_text) WHERE kind='perception_job' AND content_text IN ('waiting','blocked','failed','stale');
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_ctx_dirty_pending ON pipeline_work_queue(kind,content_text,updated_at) WHERE kind='ctx_dirty' AND content_text='';
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_spw_active ON pipeline_work_queue(kind,revision,updated_at) WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed');
+  `)}
+  ${scopedRecordTable('connector_sync_state',CONNECTOR_SYNC_STATE_KINDS)}
+  ${scopedRecordTable('outbound_exports',OUTBOUND_EXPORTS_KINDS)}
+  ${scopedRecordTable('memory_phase_drafts',['memory_phase_output'],`
+    CREATE INDEX IF NOT EXISTS memory_phase_drafts_rev_content ON memory_phase_drafts(revision,content_text);
+  `)}
+  ${scopedRecordTable('memory_events',MEMORY_EVENTS_KINDS,`
+    CREATE INDEX IF NOT EXISTS memory_events_ctx_seq ON memory_events(kind) WHERE kind='ctx_artifact_event';
+    CREATE INDEX IF NOT EXISTS memory_events_mem_seq ON memory_events(revision) WHERE kind='memory_event';
+  `)}
+  ${scopedRecordTable('memory_control_state',MEMORY_CONTROL_STATE_KINDS)}
+  ${scopedRecordTable('file_control_state',FILE_CONTROL_STATE_KINDS,`
+    CREATE INDEX IF NOT EXISTS file_control_state_kind_rev_content ON file_control_state(kind,revision,content_text);
+  `)}
+  ${scopedRecordTable('plugin_control_state',PLUGIN_CONTROL_STATE_KINDS,`
+    CREATE INDEX IF NOT EXISTS plugin_control_state_kind_created ON plugin_control_state(kind,created_at DESC);
+    CREATE INDEX IF NOT EXISTS plugin_control_state_kind_rev_content ON plugin_control_state(kind,revision,content_text);
+  `)}
+  ${scopedRecordTable('assistant_control_state',ASSISTANT_CONTROL_STATE_KINDS,`
+    CREATE INDEX IF NOT EXISTS assistant_control_state_kind_rev_content ON assistant_control_state(kind,revision,content_text);
+  `)}
+  ${scopedRecordTable('material_state',MATERIAL_STATE_KINDS,`
+    CREATE INDEX IF NOT EXISTS material_state_kind_rev_content ON material_state(kind,revision,content_text);
+  `)}
+`;
+
 export function installUnifiedStorageSchema(db:DatabaseSync){
   db.exec(`
     CREATE TABLE IF NOT EXISTS assets(
@@ -119,71 +332,8 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS items_asset ON items(asset_hash) WHERE asset_hash IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_kind_source ON items(kind,source_id,revision);
 
-    CREATE TABLE IF NOT EXISTS item_artifacts(
-      id TEXT PRIMARY KEY,
-      item_id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      revision TEXT NOT NULL DEFAULT '1',
-      content_text TEXT NOT NULL DEFAULT '',
-      metadata_json TEXT NOT NULL DEFAULT '{}',
-      current INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS item_artifacts_item ON item_artifacts(item_id,kind,current);
-    CREATE INDEX IF NOT EXISTS item_artifacts_kind ON item_artifacts(kind,updated_at DESC);
-    CREATE INDEX IF NOT EXISTS item_artifacts_kind_created ON item_artifacts(kind,created_at DESC);
-    CREATE INDEX IF NOT EXISTS item_artifacts_mem_dep_rev ON item_artifacts(revision,item_id) WHERE kind='mem_artifact_dep';
-    CREATE INDEX IF NOT EXISTS item_artifacts_ctx_event_seq ON item_artifacts(kind) WHERE kind='ctx_artifact_event';
-    CREATE INDEX IF NOT EXISTS item_artifacts_mem_event_seq ON item_artifacts(revision) WHERE kind='memory_event';
-    CREATE INDEX IF NOT EXISTS item_artifacts_kind_rev_content ON item_artifacts(kind,revision,content_text);
-    CREATE INDEX IF NOT EXISTS item_artifacts_mat_idx_active ON item_artifacts(kind,current,content_text,updated_at,item_id) WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running');
-    CREATE INDEX IF NOT EXISTS item_artifacts_image_input_active ON item_artifacts(kind,current) WHERE kind='image_input' AND current=1;
-    CREATE INDEX IF NOT EXISTS item_artifacts_pjob_active ON item_artifacts(item_id,kind,content_text) WHERE kind='perception_job' AND content_text IN ('waiting','blocked','failed','stale');
-    CREATE INDEX IF NOT EXISTS item_artifacts_image_product_content ON item_artifacts(kind,content_text,item_id) WHERE kind='image_product' AND current=1;
-    CREATE INDEX IF NOT EXISTS item_artifacts_ctx_dirty_pending ON item_artifacts(kind,content_text,updated_at) WHERE kind='ctx_dirty' AND content_text='';
-
-    CREATE TABLE IF NOT EXISTS ctx_artifact_edges(
-      artifact_id TEXT NOT NULL,
-      edge_kind TEXT NOT NULL CHECK(edge_kind IN ('input','parent','material')),
-      target_id TEXT NOT NULL,
-      target_revision TEXT NOT NULL DEFAULT '',
-      PRIMARY KEY(artifact_id,edge_kind,target_id,target_revision)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS ctx_artifact_edges_target ON ctx_artifact_edges(edge_kind,target_id,target_revision,artifact_id);
-
-    CREATE TRIGGER IF NOT EXISTS ctx_artifact_edges_insert AFTER INSERT ON item_artifacts WHEN new.kind='ctx_artifact' BEGIN
-      INSERT OR IGNORE INTO ctx_artifact_edges(artifact_id,edge_kind,target_id,target_revision)
-        SELECT new.id,'input',json_extract(i.value,'$.id'),''
-          FROM json_each(new.metadata_json,'$._inputs') i
-          WHERE json_extract(i.value,'$.id') IS NOT NULL
-        UNION ALL
-        SELECT new.id,'parent',json_extract(p.value,'$.id'),''
-          FROM json_each(new.metadata_json,'$.parents') p
-          WHERE json_extract(p.value,'$.id') IS NOT NULL
-        UNION ALL
-        SELECT new.id,'material',json_extract(m.value,'$.materialId'),COALESCE(json_extract(m.value,'$.revision'),'')
-          FROM json_each(new.metadata_json,'$._materialDeps') m
-          WHERE json_extract(m.value,'$.materialId') IS NOT NULL;
-    END;
-    CREATE TRIGGER IF NOT EXISTS ctx_artifact_edges_update AFTER UPDATE OF metadata_json,kind ON item_artifacts WHEN old.kind='ctx_artifact' OR new.kind='ctx_artifact' BEGIN
-      DELETE FROM ctx_artifact_edges WHERE artifact_id=old.id;
-      INSERT OR IGNORE INTO ctx_artifact_edges(artifact_id,edge_kind,target_id,target_revision)
-        SELECT new.id,'input',json_extract(i.value,'$.id'),''
-          FROM json_each(new.metadata_json,'$._inputs') i
-          WHERE new.kind='ctx_artifact' AND json_extract(i.value,'$.id') IS NOT NULL
-        UNION ALL
-        SELECT new.id,'parent',json_extract(p.value,'$.id'),''
-          FROM json_each(new.metadata_json,'$.parents') p
-          WHERE new.kind='ctx_artifact' AND json_extract(p.value,'$.id') IS NOT NULL
-        UNION ALL
-        SELECT new.id,'material',json_extract(m.value,'$.materialId'),COALESCE(json_extract(m.value,'$.revision'),'')
-          FROM json_each(new.metadata_json,'$._materialDeps') m
-          WHERE new.kind='ctx_artifact' AND json_extract(m.value,'$.materialId') IS NOT NULL;
-    END;
-    CREATE TRIGGER IF NOT EXISTS ctx_artifact_edges_delete AFTER DELETE ON item_artifacts WHEN old.kind='ctx_artifact' BEGIN
-      DELETE FROM ctx_artifact_edges WHERE artifact_id=old.id;
-    END;
+    ${ITEM_OUTPUTS_UNIFIED_DDL}
+    ${CONTROL_AND_QUEUE_TABLES_DDL}
 
     CREATE TABLE IF NOT EXISTS item_chunks(
       id TEXT PRIMARY KEY,
@@ -222,6 +372,7 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     DROP TABLE IF EXISTS source_context_declarations;
     DROP TABLE IF EXISTS material_owner_declarations;
     ${RETIRED_DEPENDENCY_TABLES_DROP_SQL}
+    ${RETIRED_ARTIFACT_TABLES_DROP_SQL}
   `);
   // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
   if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){

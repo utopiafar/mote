@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import type {SourceContextDeclaration} from '@mote/shared';
 import type {FileStore} from './files.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import {recordUpsertChange} from './retirement-hooks.js';
 
 function summaryHash(files:FileStore,id:string,context?:SourceContextDeclaration){
   const hash=createHash('sha256');
@@ -36,6 +37,7 @@ export function fileSummaryInputFingerprintCurrent(files:FileStore,id:string,sto
 /** Called in the same transaction as a transcript/attribution mutation. The
  * engine separately checks the pinned fingerprint before accepting late work. */
 export function invalidateFileSummary(store:Store,id:string){
-  store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary' AND current=1").run(id);
+  const changed=store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary' AND current=1").run(id).changes;
+  if(changed)recordUpsertChange(store.db,id);
   store.db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=? AND summary_state!='cancelled'").run(id);
 }

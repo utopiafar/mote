@@ -18,7 +18,7 @@ import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
 import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {scopeRecords} from './evidence-scope-record.js';
-import {collectContextArtifactsForCaptures,onContextArtifactsDeleted} from './retirement-hooks.js';
+import {onFileVersionInserted,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
 
 type UploadPart={part:number;hash:string;bytes:number};
 type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null;scope_version:number;parts:Record<string,UploadPart>};
@@ -70,7 +70,7 @@ export class FileStore {
     if(source.retention==='reference'&&input.item.layer!=='reference')throw new StoreError('This source accepts references only',409);
     if(!source.enabled)throw new StoreError('Source paused',409);
     if(source.retention!=='archive'&&input.item.layer==='original')throw new StoreError('Source must explicitly select original archive retention',409);
-    if(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_forgotten'").get(`ffg:${input.sourceId}:${input.item.externalId}`))throw new StoreError('File was forgotten; explicitly allow this file before syncing again',410);
+    if(this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${input.sourceId}:${input.item.externalId}`))throw new StoreError('File was forgotten; explicitly allow this file before syncing again',410);
     const version=this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision) as {capture_id:string}|undefined;
     if(version&&!this.store.evidence([version.capture_id]).length)throw new StoreError('Revision was deleted',410);
   }
@@ -182,7 +182,7 @@ export class FileStore {
     const db=this.store.db,source=this.sources.getSource(input.sourceId),hash=input.sha256!;
     const rows=db.prepare(`WITH candidates AS (
       SELECT capture_id AS id FROM file_versions WHERE object_hash=?
-      UNION SELECT item_id AS id FROM item_artifacts WHERE kind='file_snapshot_input' AND content_text=?
+      UNION SELECT item_id AS id FROM file_control_state WHERE kind='file_snapshot_input' AND content_text=?
     ) SELECT v.capture_id,v.source_id FROM candidates r
       JOIN file_versions v ON v.capture_id=r.id
       JOIN source_connections s ON s.id=v.source_id
@@ -192,7 +192,7 @@ export class FileStore {
       WHERE (? IS NULL OR v.capture_id=?) AND json_extract(c.json,'$.privacy.excluded')=0
         AND json_extract(v.manifest,'$.sha256')=? AND json_extract(v.manifest,'$.sizeBytes')=?
         AND json_extract(v.manifest,'$.item.layer')=?
-        AND (v.object_hash=? OR EXISTS(SELECT 1 FROM item_artifacts s WHERE s.id='fsi:'||v.capture_id AND s.kind='file_snapshot_input' AND s.content_text=?))`)
+        AND (v.object_hash=? OR EXISTS(SELECT 1 FROM file_control_state s WHERE s.id='fsi:'||v.capture_id AND s.kind='file_snapshot_input' AND s.content_text=?))`)
       .iterate(hash,hash,captureId??null,captureId??null,hash,input.sizeBytes,input.item.layer,hash,hash);
     for(const row of rows){
       const candidate=String(row.capture_id),sourceId=String(row.source_id);
@@ -271,6 +271,7 @@ export class FileStore {
       this.store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)')
         .run(artifactId,captureId,'transcript',timestamp(),`provider:${transcript.engine??'unknown'}`,JSON.stringify({transcript,complete:true,coverage:'full',providerSupplied:true}));
       writeFileTranscriptChunks(this.store,captureId,artifactId,transcript,{kind:'transcript'});
+      recordUpsertChange(this.store.db,captureId);
       this.store.db.prepare("UPDATE file_jobs SET state='succeeded',stage='complete' WHERE capture_id=?").run(captureId);
       return {id:captureId,duplicate:false};
     });}finally{asset.release();}
@@ -315,10 +316,10 @@ export class FileStore {
           const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');
           try{
             const nowIso=new Date().toISOString();
-            this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,revision='0',updated_at=excluded.updated_at").run(`fsi:${prior.capture_id}`,prior.capture_id,input.sha256!,nowIso,nowIso);
+            this.store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,revision='0',updated_at=excluded.updated_at").run(`fsi:${prior.capture_id}`,prior.capture_id,input.sha256!,nowIso,nowIso);
             // Resupply never undoes an explicit cancellation. A retry clears that state separately.
             const resumed=this.store.db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL WHERE capture_id=? AND error='snapshot_input_expired' AND state='blocked'").run(prior.capture_id);
-            if(resumed.changes)this.snapshotInputResupplied?.(prior.capture_id);
+            if(resumed.changes){recordUpsertChange(this.store.db,prior.capture_id,nowIso);this.snapshotInputResupplied?.(prior.capture_id);}
             const ack=onCommit(prior.capture_id);if(own)this.store.db.exec('COMMIT');return ack;
           }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
         }
@@ -354,12 +355,15 @@ export class FileStore {
         const previousFile=this.store.db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
         if(!input.item.deleted&&previousFile&&previousFile.capture_id!==captureId)this.store.invalidateMemoryEvidence(previousFile.capture_id);
         const hash=input.item.deleted||input.item.layer!=='original'?null:input.sha256??null;
+        const priorHead=this.store.db.prepare('SELECT capture_id FROM source_heads WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
         this.store.db.prepare('INSERT INTO file_versions VALUES(?,?,?,?,?,?)').run(captureId,input.sourceId,input.item.externalId,input.item.revision,JSON.stringify(input),hash);
+        onFileVersionInserted(this.store.db,captureId);
         // File predecessors establish order even when a device clock moves backwards.
         this.store.db.prepare('UPDATE source_heads SET capture_id=?,observed_at=?,deleted=? WHERE source_id=? AND external_id=?').run(captureId,input.item.observedAt,Number(input.item.deleted),input.sourceId,input.item.externalId);
+        if(input.item.deleted)onSourceHeadMarkedDeleted(this.store.db,[priorHead?.capture_id,captureId]);
         if(input.item.deleted)this.store.db.prepare('UPDATE file_heads SET origin_missing=1 WHERE source_id=? AND external_id=?').run(input.sourceId,input.item.externalId);
         else this.store.db.prepare('INSERT INTO file_heads VALUES(?,?,?,0) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,origin_missing=0').run(input.sourceId,input.item.externalId,captureId);
-        if(input.sha256&&!input.item.deleted&&input.item.layer==='snapshot'){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?)").run(`fsi:${captureId}`,captureId,input.sha256,nowIso,nowIso);}
+        if(input.sha256&&!input.item.deleted&&input.item.layer==='snapshot'){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?)").run(`fsi:${captureId}`,captureId,input.sha256,nowIso,nowIso);}
         if(input.sha256&&!input.item.deleted)this.store.db.prepare('INSERT INTO file_jobs(capture_id) VALUES(?)').run(captureId);
   }
   private needsSnapshotInput(v:Version){
@@ -367,15 +371,15 @@ export class FileStore {
     if(input.item.layer!=='snapshot'||!input.sha256||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)return false;
     const job=this.store.db.prepare('SELECT state,error,config_revision FROM file_jobs WHERE capture_id=?').get(v.capture_id);
     if(!job||['succeeded','cancelled'].includes(String(job.state)))return false;
-    if(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${v.capture_id}`))return false;
+    if(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${v.capture_id}`))return false;
     if(job.state==='blocked'&&job.error==='snapshot_input_expired')return true;
     // A crash after extraction publication can finish the pipeline using its durable artifact.
-    return !this.store.db.prepare("SELECT 1 FROM item_artifacts s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${v.capture_id}:extract`,job.config_revision);
+    return !this.store.db.prepare("SELECT 1 FROM pipeline_work_queue s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${v.capture_id}:extract`,job.config_revision);
   }
   /** Deterministic transport requests only; clients reapply their current source/privacy grants. */
   snapshotRecovery(sourceId:string){
     const source=this.sources.getSource(sourceId);if(!source.enabled||source.retention!=='snapshot')return {items:[]};
-    const rows=this.store.db.prepare("SELECT v.* FROM file_versions v JOIN file_heads h ON h.capture_id=v.capture_id JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.source_id=? AND h.origin_missing=0 AND json_extract(v.manifest,'$.item.layer')='snapshot' AND json_extract(v.manifest,'$.sha256') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM item_artifacts i WHERE i.id='fsi:'||v.capture_id AND i.kind='file_snapshot_input') AND (j.state='waiting' OR j.state='blocked' AND j.error='snapshot_input_expired') ORDER BY v.rowid LIMIT 200").all(sourceId) as Version[];
+    const rows=this.store.db.prepare("SELECT v.* FROM file_versions v JOIN file_heads h ON h.capture_id=v.capture_id JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.source_id=? AND h.origin_missing=0 AND json_extract(v.manifest,'$.item.layer')='snapshot' AND json_extract(v.manifest,'$.sha256') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_control_state i WHERE i.id='fsi:'||v.capture_id AND i.kind='file_snapshot_input') AND (j.state='waiting' OR j.state='blocked' AND j.error='snapshot_input_expired') ORDER BY v.rowid LIMIT 200").all(sourceId) as Version[];
     return {items:rows.filter(v=>this.needsSnapshotInput(v)).map(v=>{const m=JSON.parse(v.manifest) as FileRevision;return {captureId:v.capture_id,externalId:v.external_id,revision:v.revision,sha256:m.sha256!,sizeBytes:m.sizeBytes,observedAt:m.item.observedAt};})};
   }
   beginSnapshotRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
@@ -395,7 +399,7 @@ export class FileStore {
       return {id:a.id,kind:a.kind,createdAt:a.created_at,...data,...(receipt?{reuse:receipt}:{}),...(output?{output:{type:output.type}}:{}),...(transcript?{durationMs:transcript.durationMs,segments:transcript.segments.length,warnings:transcript.warnings}:segments?{segments:Array.isArray(segments)?segments.length:segments}:{})};
     }):[];
     let rawJob=db.prepare('SELECT state,stage,attempts,error,summary_state,available_at AS availableAt,config_revision AS inputVersion FROM file_jobs WHERE capture_id=?').get(id) as ({state:string;stage:string;attempts:number;error:string|null;summary_state:string;availableAt:number;inputVersion:string|null}|undefined);
-    const rawSteps=includeArtifacts?db.prepare("SELECT revision AS step,json_extract(metadata_json,'$.processor') AS processor,json_extract(metadata_json,'$.version') AS version,json_extract(metadata_json,'$.fingerprint') AS fingerprint,content_text AS state,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts,json_extract(metadata_json,'$.error') AS error,updated_at AS updatedAt FROM item_artifacts WHERE kind='file_step' AND item_id=? ORDER BY rowid").all(id) as {step:string;processor:string;version:string;fingerprint:string;state:string;attempts:number;error:string|null;updatedAt:string}[]:[];
+    const rawSteps=includeArtifacts?db.prepare("SELECT revision AS step,json_extract(metadata_json,'$.processor') AS processor,json_extract(metadata_json,'$.version') AS version,json_extract(metadata_json,'$.fingerprint') AS fingerprint,content_text AS state,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts,json_extract(metadata_json,'$.error') AS error,updated_at AS updatedAt FROM pipeline_work_queue WHERE kind='file_step' AND item_id=? ORDER BY rowid").all(id) as {step:string;processor:string;version:string;fingerprint:string;state:string;attempts:number;error:string|null;updatedAt:string}[]:[];
     // The execution receipt is authoritative even when a program handler was
     // not registered during restart/recovery. Read mirrors are never replayed.
     let summaryExecution:ExecutionEnvelope|undefined,summaryAvailableAt:number|undefined;
@@ -464,13 +468,13 @@ export class FileStore {
     if(!/^speaker_samples\/SPEAKER_[0-9]{1,5}\.wav$/.test(name)||bytes.length>768*1024)throw new StoreError('Invalid artifact asset');
     const asset=this.store.assets.put(bytes),hash=asset.hash,now=timestamp();
     try{
-    this.store.db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_asset',?,?,1,?,?)")
+    this.store.db.prepare("INSERT OR REPLACE INTO file_control_state(id,item_id,kind,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_asset',?,?,1,?,?)")
       .run(`file-asset:${artifactId}:${name}`,artifactId,name,JSON.stringify({name,mime,objectHash:hash}),now,now);
     }finally{asset.release();}
   }
   asset(captureId:string,artifactId:string,name:string){
     this.version(captureId);
-    const row=this.store.db.prepare("SELECT json_extract(ia.metadata_json,'$.objectHash') AS object_hash,json_extract(ia.metadata_json,'$.mime') AS mime FROM item_artifacts ia JOIN file_artifacts a ON a.id=ia.item_id WHERE a.capture_id=? AND a.id=? AND ia.kind='file_asset' AND ia.content_text=?").get(captureId,artifactId,name) as {object_hash:string;mime:string}|undefined;
+    const row=this.store.db.prepare("SELECT json_extract(ia.metadata_json,'$.objectHash') AS object_hash,json_extract(ia.metadata_json,'$.mime') AS mime FROM file_control_state ia JOIN file_artifacts a ON a.id=ia.item_id WHERE a.capture_id=? AND a.id=? AND ia.kind='file_asset' AND ia.content_text=?").get(captureId,artifactId,name) as {object_hash:string;mime:string}|undefined;
     if(!row||!/^[a-f0-9]{64}$/.test(row.object_hash))throw new StoreError('Asset not found',404);
     return {mime:row.mime,bytes:this.store.assets.read(row.object_hash)};
   }
@@ -502,10 +506,10 @@ export class FileStore {
     for await(const bytes of this.store.assets.bytesAsync(v.object_hash,start,end)){this.version(id);yield bytes;}
   }
   /** Host-only temporary input; query original tools continue to use bytes(). */
-  *processingBytes(id:string){const v=this.version(id);if(v.object_hash){yield* this.bytes(id);return;}const input=this.store.db.prepare("SELECT content_text AS object_hash FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`);if(!input)throw new StoreError('Snapshot processing input unavailable',410);for(const bytes of this.store.assets.bytes(String(input.object_hash))){if((!this.sources.getSource(v.source_id).enabled||this.sources.getSource(v.source_id).retention==='reference')||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)throw new StoreError('Snapshot source or version changed',409);yield bytes;}}
-  releaseSnapshotInput(id:string){if(this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").run(`fsi:${id}`).changes)this.store.assets.sweep();}
-  publishSnapshotIndex(id:string,total:number,length:number,parser:string,partial=false,warnings:string[]=[]){const capture=this.store.evidence([id])[0];if(!capture?.provenance?.document?.fileIndex)return;const index={...capture.provenance.document.fileIndex,status:'ready',parser,totalCharacters:total,length,coverage:total>length||partial?'lightweight':total?'full':'none',...(warnings.length?{warnings}:{} )};const nowIso=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_index','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`fsx:${id}`,id,JSON.stringify(index),nowIso,nowIso);const ctxArtifacts=collectContextArtifactsForCaptures(this.store.db,[id]);if(ctxArtifacts.length)onContextArtifactsDeleted(this.store.db,ctxArtifacts);this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,nowIso);}
-  saveSnapshotText(id:string,text:string){const index=JSON.parse(this.version(id).manifest).item.document?.fileIndex;if(!index?.allowRead)return;const asset=this.store.assets.put(Buffer.from(text));try{const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_text','1',?,'{}',1,?,?)").run(`fst:${id}`,id,asset.hash,nowIso,nowIso);}finally{asset.release();}}
+  *processingBytes(id:string){const v=this.version(id);if(v.object_hash){yield* this.bytes(id);return;}const input=this.store.db.prepare("SELECT content_text AS object_hash FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`);if(!input)throw new StoreError('Snapshot processing input unavailable',410);for(const bytes of this.store.assets.bytes(String(input.object_hash))){if((!this.sources.getSource(v.source_id).enabled||this.sources.getSource(v.source_id).retention==='reference')||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)throw new StoreError('Snapshot source or version changed',409);yield bytes;}}
+  releaseSnapshotInput(id:string){if(this.store.db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").run(`fsi:${id}`).changes)this.store.assets.sweep();}
+  publishSnapshotIndex(id:string,total:number,length:number,parser:string,partial=false,warnings:string[]=[]){const capture=this.store.evidence([id])[0];if(!capture?.provenance?.document?.fileIndex)return;const index={...capture.provenance.document.fileIndex,status:'ready',parser,totalCharacters:total,length,coverage:total>length||partial?'lightweight':total?'full':'none',...(warnings.length?{warnings}:{} )};const nowIso=new Date().toISOString();this.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_index','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`fsx:${id}`,id,JSON.stringify(index),nowIso,nowIso);recordSupersedeChange(this.store.db,id,nowIso);}
+  saveSnapshotText(id:string,text:string){const index=JSON.parse(this.version(id).manifest).item.document?.fileIndex;if(!index?.allowRead)return;const asset=this.store.assets.put(Buffer.from(text));try{const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_text','1',?,'{}',1,?,?)").run(`fst:${id}`,id,asset.hash,nowIso,nowIso);}finally{asset.release();}}
   stream(id:string,start=0,end?:number){return Readable.from(this.bytesAsync(id,start,end));}
   chunks(id:string,offset=0,limit=100){return [...this.preferredChunks(id,offset,Math.min(limit,200))];}
   /** Internal full transcript passes walk the preferred chunks in one order. */
@@ -664,10 +668,10 @@ export class FileStore {
     return this.captureForEvidence(id)??(this.store.db.prepare('SELECT l.parent_id FROM file_evidence_links l JOIN file_versions v ON v.capture_id=l.parent_id WHERE l.capture_id=? LIMIT 1').get(id)?.parent_id as string|undefined);
   }
   syncHead(sourceId:string,externalId:string){
-    return {revision:this.syncRevision(sourceId,externalId),forgotten:!!this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)};
+    return {revision:this.syncRevision(sourceId,externalId),forgotten:!!this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)};
   }
   allowAgain(sourceId:string,externalId:string){
-    this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='file_forgotten'").run(`ffg:${sourceId}:${externalId}`);return {allowed:true};
+    this.store.db.prepare("DELETE FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").run(`ffg:${sourceId}:${externalId}`);return {allowed:true};
   }
   remove(id:string){return this.removeOriginal(id,true,false,true);}
   /** Owner history deletion keeps future revisions under their existing grant. */
@@ -684,7 +688,7 @@ export class FileStore {
       removedSourceId=version.source_id;
       if(!preserveDialogue)forgetRetiredConversationRoots(this.store,{file:{sourceId:version.source_id,externalId:version.external_id}},retainPublishedMemory);
       if(!retainPublishedMemory)this.store.revokeReleasedMemory({file:{sourceId:version.source_id,externalId:version.external_id}});
-      if(forgetFuture){const nowIso=new Date().toISOString();db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_forgotten',?,'','{}',1,?,?)").run(`ffg:${version.source_id}:${version.external_id}`,version.source_id,version.external_id,nowIso,nowIso);}
+      if(forgetFuture){const nowIso=new Date().toISOString();db.prepare("INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_forgotten',?,'','{}',1,?,?)").run(`ffg:${version.source_id}:${version.external_id}`,version.source_id,version.external_id,nowIso,nowIso);}
       uploads=this.listUploads().filter(u=>u.source_id===version.source_id&&(JSON.parse(u.manifest) as FileRevision).item.externalId===version.external_id);
       const staged=[...uploads.map(row=>JSON.parse(row.manifest) as FileRevision),...this.admittedRevisions].filter(input=>input.sourceId===version.source_id&&input.item.externalId===version.external_id);
       for(const input of staged){const {observedAt,...semantic}=input.item;db.prepare('INSERT OR IGNORE INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES(?,?,?,?,?)').run(input.sourceId,input.item.externalId,input.item.revision,randomUUID(),sha256(JSON.stringify(semantic)));}
@@ -701,7 +705,8 @@ export class FileStore {
     this.store.collectDeletedEvidence();this.sweep();return {deleted:ids.length};
   }
   sweep(){
-    this.store.db.exec("DELETE FROM item_artifacts WHERE kind IN ('file_snapshot_input','file_snapshot_text') AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')");
+    this.store.db.exec("DELETE FROM file_control_state WHERE kind='file_snapshot_input' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')");
+    this.store.db.exec("DELETE FROM item_outputs WHERE kind='file_snapshot_text' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')");
     for(const u of this.listUploads())if(u.ack)this.deleteUpload(u.id);
     this.store.assets.sweep();
   }

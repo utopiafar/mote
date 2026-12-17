@@ -164,7 +164,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   db.prepare("INSERT INTO items(id,kind,source_id,title,body_text,asset_hash,occurred_at,metadata_json,created_at,updated_at) VALUES(?,'file','s1','Audio','Extracted transcript',?,?,'{}',?,?)").run(item1, assetHash1, at, at, at);
   const item1Sibling = randomUUID();
   db.prepare("INSERT INTO items(id,kind,source_id,title,body_text,asset_hash,occurred_at,metadata_json,created_at,updated_at) VALUES(?,'file','s1','Audio2','Shared',?,?,'{}',?,?)").run(item1Sibling, sharedHash, at, at, at);
-  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.memory, 'mem-tier1', EVIDENCE_LINK_TARGET.item, [item1], EVIDENCE_LINK_ROLE.evidence, at);
+  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.memory, 'mem-tier1', EVIDENCE_LINK_TARGET.item, [item1], EVIDENCE_LINK_ROLE.evidence, { createdAt: at });
   insertMemoryRow(db, 'mem-tier1', at, { id: 'mem-tier1', title: 'Kept', statement: 'Kept after release', status: 'published' } as any);
 
   const releaseRes = deletion.releaseOriginalAsset({ itemIds: [item1] }, { gcAssets: true });
@@ -208,13 +208,13 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   for (const [tid, state] of [[runningTask, 'running'], [doneTask, 'succeeded']] as const) {
     db.prepare('INSERT INTO task_records(id,operation_id,kind,state,revision,request_id,request_hash,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?,?)')
       .run(tid, 'op:' + tid, 'generated', state, 'req-' + tid, 'hash-' + tid, at, at);
-    addEvidenceLinks(db, EVIDENCE_LINK_OWNER.task, tid, EVIDENCE_LINK_TARGET.item, [cap2], EVIDENCE_LINK_ROLE.evidence, at);
+    addEvidenceLinks(db, EVIDENCE_LINK_OWNER.task, tid, EVIDENCE_LINK_TARGET.item, [cap2], EVIDENCE_LINK_ROLE.evidence, { createdAt: at });
   }
   // Pending owner question (retired)
   const q2 = randomUUID();
   db.prepare('INSERT INTO owner_questions(id,identity,created_at,updated_at,json) VALUES(?,?,?,?,?)')
     .run(q2, 'id:' + q2, at, at, JSON.stringify({ id: q2, state: 'open', revision: 1, title: 'Pending?' }));
-  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.ownerQuestion, q2, EVIDENCE_LINK_TARGET.item, [cap2], EVIDENCE_LINK_ROLE.evidence, at);
+  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.ownerQuestion, q2, EVIDENCE_LINK_TARGET.item, [cap2], EVIDENCE_LINK_ROLE.evidence, { createdAt: at });
   // Reminder card & question card (retired) vs plain briefing card (preserved)
   const reminderCard = randomUUID();
   const questionCard = randomUUID();
@@ -230,7 +230,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
       .run(cid, kind, at, at);
     db.prepare("INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at) VALUES(?,'v1','h','open',?,?)")
       .run(cid, payload, at);
-    addEvidenceLinks(db, EVIDENCE_LINK_OWNER.assistantCard, cid, EVIDENCE_LINK_TARGET.item, [cap2], cardEvidenceRole('v1'), at);
+    addEvidenceLinks(db, EVIDENCE_LINK_OWNER.assistantCard, cid, EVIDENCE_LINK_TARGET.item, [cap2], cardEvidenceRole('v1'), { createdAt: at });
   }
   // Conversation referencing cap2 (prose kept, marked evidenceUnavailable)
   const conv = node.conversations.append(undefined, { question: 'What did note 2 say?' }, {
@@ -291,15 +291,15 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   const card3 = randomUUID();
   db.prepare("INSERT INTO assistant_cards(id,cursor_key,kind,revision,current_version,state,created_at,updated_at) VALUES(?,hex(randomblob(16)),'briefing',1,'v1','open',?,?)").run(card3, at, at);
   db.prepare("INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at) VALUES(?,'v1','h','open','json:{\"secret\":1}',?)").run(card3, at);
-  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.assistantCard, card3, EVIDENCE_LINK_TARGET.item, [cap3], cardEvidenceRole('v1'), at);
+  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.assistantCard, card3, EVIDENCE_LINK_TARGET.item, [cap3], cardEvidenceRole('v1'), { createdAt: at });
   const task3 = randomUUID();
   db.prepare('INSERT INTO task_records(id,operation_id,kind,state,revision,request_id,request_hash,input_json,result_json,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?,?,?,?)')
     .run(task3, 'op:t3', 'generated', 'succeeded', 'req-t3', 'hash-t3', '{"secret":1}', '{"secret":1}', at, at);
-  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.task, task3, EVIDENCE_LINK_TARGET.item, [cap3], EVIDENCE_LINK_ROLE.evidence, at);
+  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.task, task3, EVIDENCE_LINK_TARGET.item, [cap3], EVIDENCE_LINK_ROLE.evidence, { createdAt: at });
   const q3 = randomUUID();
   db.prepare('INSERT INTO owner_questions(id,identity,created_at,updated_at,json) VALUES(?,?,?,?,?)')
     .run(q3, 'id:' + q3, at, at, JSON.stringify({ id: q3, state: 'open', revision: 1, private: { title: 'Secret Q' } }));
-  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.ownerQuestion, q3, EVIDENCE_LINK_TARGET.item, [cap3], EVIDENCE_LINK_ROLE.evidence, at);
+  addEvidenceLinks(db, EVIDENCE_LINK_OWNER.ownerQuestion, q3, EVIDENCE_LINK_TARGET.item, [cap3], EVIDENCE_LINK_ROLE.evidence, { createdAt: at });
   const conv3 = node.conversations.append(undefined, { question: 'What is secret 3?' }, {
     answer: 'PRIVATE_FORGET_SECRET answer',
     citations: [],
@@ -307,7 +307,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
     runId: randomUUID(),
     evidenceDependencies: { version: 1, complete: true, ids: [cap3] },
   });
-  db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'outbound_export_item','1','','{}',1,?,?)")
+  db.prepare("INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'outbound_export_item','1','','{}',1,?,?)")
     .run('exp:' + cap3, cap3, at, at);
 
   // Inject failure midway and confirm full rollback + no event emitted
@@ -317,7 +317,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   assert.ok(db.prepare('SELECT 1 FROM memories WHERE id=?').get(mem3.id), 'rollback preserves memory');
   assert.ok(db.prepare('SELECT 1 FROM items WHERE id=?').get(cap3), 'rollback preserves item');
   assert.ok(db.prepare('SELECT 1 FROM captures WHERE id=?').get(cap3), 'rollback preserves capture');
-  assert.ok(db.prepare("SELECT 1 FROM item_artifacts WHERE id=?").get('exp:' + cap3), 'rollback preserves export');
+  assert.ok(db.prepare("SELECT 1 FROM outbound_exports WHERE id=?").get('exp:' + cap3), 'rollback preserves export');
   db.exec('DROP TRIGGER temp.u3_1_fail_forget');
 
   // Execute real privacyForget
@@ -334,7 +334,7 @@ test('U3-1: DeletionService 3-tier retirement contract (release original, normal
   assert.equal(db.prepare('SELECT private_json FROM assistant_card_versions WHERE card_id=?').get(card3)!.private_json, null);
   assert.equal(db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task3)!.input_json, null);
   assert.equal(db.prepare('SELECT 1 FROM owner_questions WHERE id=? AND json LIKE ?').get(q3, '%Secret Q%'), undefined);
-  assert.equal(db.prepare("SELECT 1 FROM item_artifacts WHERE id=?").get('exp:' + cap3), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM outbound_exports WHERE id=?").get('exp:' + cap3), undefined);
   assert.equal(db.prepare('SELECT count(*) n FROM evidence_links WHERE target_id=? OR owner_id=?').get(cap3, mem3.id)!.n, 0);
   const wipedTurn = node.conversations.get(conv3.conversationId).turns[0]!;
   assert.equal(wipedTurn.evidenceDeleted, true);

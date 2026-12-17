@@ -883,10 +883,10 @@ export class AssistantFollowup {
    ?Number((db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM changes WHERE id IN (SELECT value FROM json_each(?)) AND operation IN ('delete','supersede')").get(JSON.stringify(captureList)) as {n:number}).n)
    :0;
   const artifacts=(db.prepare(`WITH RECURSIVE related(id) AS (
-    SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='input' AND e.target_id IN (SELECT value FROM json_each(?))
-    UNION SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='material' AND e.target_id=?
-    UNION SELECT e.artifact_id FROM related r CROSS JOIN ctx_artifact_edges e ON e.edge_kind='parent' AND e.target_id=r.id
-   ) SELECT a.id,a.revision FROM related r CROSS JOIN item_artifacts a ON a.id=r.id
+    SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id IN (SELECT value FROM json_each(?))
+    UNION SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type='material' AND e.role GLOB 'material:*' AND e.target_id=?
+    UNION SELECT e.owner_id FROM related r CROSS JOIN evidence_links e ON e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact' AND e.role='parent' AND e.target_id=r.id
+   ) SELECT a.id,a.revision FROM related r CROSS JOIN item_outputs a ON a.id=r.id
     WHERE +a.kind='ctx_artifact' ORDER BY a.id`).all(JSON.stringify(captureList),target.materialId??'') as {id:string;revision:string}[])
    .map(row=>`${row.id}@${row.revision}`).join(',');
   return `${material?.revision??''}:${material?.retired??0}:${targetDeletionSeq}:${artifacts}`;

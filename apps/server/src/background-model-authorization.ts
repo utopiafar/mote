@@ -253,12 +253,12 @@ export class BackgroundModelAuthorization {
     return undefined;
   }
   private hasPersistedOwnerIntent(id:string,identity?:string):boolean{
-    if(!this.hasTable('item_artifacts'))return false;
+    if(!this.hasTable('file_control_state'))return false;
     if(identity!==undefined){
       const captureId=identity.startsWith('capture:')?identity.slice(8):identity;
-      return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='media_model_intent' AND content_text=? AND item_id=?").get(id,captureId));
+      return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='media_model_intent' AND content_text=? AND item_id=?").get(id,captureId));
     }
-    return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='media_model_intent' AND content_text=?").get(id));
+    return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='media_model_intent' AND content_text=?").get(id));
   }
   workState(id:string):'missing'|'current'|'revoked'{
     if(this.closed)return 'revoked';

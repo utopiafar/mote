@@ -43,9 +43,9 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   const typePlan=planText(db,`SELECT h.id FROM material_heads h WHERE h.retired=0 AND ${imgPred.sql}`,...imgPred.values);
   assert.match(typePlan,/SEARCH c USING INDEX sqlite_autoindex_captures_1/);
 
-  // P1-3: chat-storage-schema assistant_task_turn uses item_artifacts_att_uniq with unary +
-  const attPlan=planText(db,"SELECT item_id FROM item_artifacts WHERE kind='assistant_task_turn' AND json_extract(metadata_json,'$.turn_id')=+? AND json_extract(metadata_json,'$.conversation_id')=+?",'t1','c1');
-  assert.match(attPlan,/item_artifacts_att_uniq/);
+  // P1-3: chat-storage-schema assistant_task_turn uses assistant_control_state_att_uniq with unary +
+  const attPlan=planText(db,"SELECT item_id FROM assistant_control_state WHERE kind='assistant_task_turn' AND json_extract(metadata_json,'$.turn_id')=+? AND json_extract(metadata_json,'$.conversation_id')=+?",'t1','c1');
+  assert.match(attPlan,/assistant_control_state_att_uniq/);
 
   // P1-10: material_block_versions FTS join uses INTEGER PRIMARY KEY seek
   const ftsPlan=planText(db,"SELECT 1 FROM items_fts JOIN material_block_versions b ON b.id=CAST(items_fts.item_id AS INTEGER) WHERE items_fts MATCH ? AND items_fts.kind='material_block'",'"hello"');
@@ -84,20 +84,20 @@ test('PR-3 SQLite indexes and affinity fixes produce indexed query plans across 
   assert.match(planText(db,"SELECT id FROM memory_jobs WHERE json_extract(json,'$.originKey')=?",'ok-1'),/memory_jobs_origin_key/);
   assert.match(planText(db,"SELECT id FROM memory_jobs WHERE json_extract(json,'$.importJobId')=?",'imp-1'),/memory_jobs_import_job_id/);
   assert.match(planText(db,'SELECT id FROM memory_jobs ORDER BY created_at DESC,id DESC LIMIT 10'),/memory_jobs_created/);
-  assert.match(planText(db,"SELECT rowid,item_id FROM item_artifacts WHERE kind='ctx_artifact_event' AND rowid>? ORDER BY rowid LIMIT 10",0),/item_artifacts_ctx_event_seq/);
-  assert.match(planText(db,"SELECT rowid,item_id FROM item_artifacts WHERE kind='memory_event' AND revision=? AND rowid>? ORDER BY rowid LIMIT 10",'extraction',0),/item_artifacts_mem_event_seq/);
+  assert.match(planText(db,"SELECT rowid,item_id FROM memory_events WHERE kind='ctx_artifact_event' AND rowid>? ORDER BY rowid LIMIT 10",0),/memory_events_ctx_seq/);
+  assert.match(planText(db,"SELECT rowid,item_id FROM memory_events WHERE kind='memory_event' AND revision=? AND rowid>? ORDER BY rowid LIMIT 10",'extraction',0),/memory_events_mem_seq/);
   assert.match(planText(db,"SELECT COALESCE(MAX(seq),0) FROM changes WHERE operation IN ('delete','supersede')"),/changes_operation_seq/);
   assert.match(planText(db,'SELECT COUNT(*) FROM captures WHERE blob_hash IS NOT NULL'),/captures_blob_hash/);
   assert.match(planText(db,"SELECT COUNT(*) FROM captures WHERE json_extract(json,'$.source')='activity'"),/captures_source/);
   assert.match(planText(db,'SELECT index_status,COUNT(*) FROM captures GROUP BY index_status'),/captures_index_status/);
 
-  // P2-1: assistant_change_log, assistant_cards, jobs_batch_id, item_artifacts partial indexes
+  // P2-1: assistant_change_log, assistant_cards, jobs_batch_id, pipeline_work_queue partial indexes
   assert.match(planText(db,'SELECT 1 FROM assistant_change_log WHERE kind=? AND identity=?','capture','c1'),/assistant_change_log_identity/);
   assert.match(planText(db,'SELECT id FROM assistant_cards WHERE accepted_task_id=?','t1'),/assistant_cards_accepted_task/);
   assert.match(planText(db,"SELECT id FROM jobs WHERE json_extract(input,'$.batchId')=?",'b1'),/jobs_batch_id/);
-  assert.match(planText(db,"SELECT id FROM item_artifacts WHERE kind='ctx_dirty' AND content_text='' LIMIT 4"),/item_artifacts_ctx_dirty_pending/);
-  assert.match(planText(db,"SELECT id FROM item_artifacts WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed') LIMIT 1"),/item_artifacts_spw_active/);
-  assert.match(planText(db,"SELECT id FROM item_artifacts WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running') LIMIT 10"),/item_artifacts_mat_idx_active/);
+  assert.match(planText(db,"SELECT id FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text='' LIMIT 4"),/pipeline_work_queue_ctx_dirty_pending/);
+  assert.match(planText(db,"SELECT id FROM pipeline_work_queue WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed') LIMIT 1"),/pipeline_work_queue_spw_active/);
+  assert.match(planText(db,"SELECT id FROM pipeline_work_queue WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running') LIMIT 10"),/pipeline_work_queue_mat_idx_active/);
 
   // material-organizers valid() uses captures_source_external + UNION (no full changes scan)
   const moValidPlan=planText(db,`SELECT c.id FROM captures original JOIN changes c ON c.id=original.id
@@ -210,7 +210,7 @@ test('EvidenceArchive.fingerprints matches single fingerprint bit-for-bit across
   await node.store.ingest({id:id1,deviceId:'d1',deviceName:'D1',platform:'import',source:'note',capturedAt:'2026-10-01T10:00:00Z',durationMs:0,ocrText:'Regular capture'});
   await node.store.ingest({id:id2,deviceId:'d1',deviceName:'D1',platform:'import',source:'note',capturedAt:'2026-10-01T10:01:00Z',durationMs:0,ocrText:'Second capture'});
   await node.store.ingest({id:id3,deviceId:'d1',deviceName:'D1',platform:'import',source:'screen',capturedAt:'2026-10-01T10:02:00Z',durationMs:0,ocrText:'Screen capture'});
-  node.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_result','ocr','',?,1,'2026-10-01T10:02:01Z','2026-10-01T10:02:01Z')")
+  node.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_result','ocr','',?,1,'2026-10-01T10:02:01Z','2026-10-01T10:02:01Z')")
     .run('pr:1',id3,JSON.stringify({text:'OCR text on screen'}));
   const batched=node.store.archive.fingerprints([id1,id2,id3,randomUUID()]);
   assert.equal(batched.size,3);

@@ -1066,7 +1066,7 @@ export class AssistantCards {
   return undefined;
  }
  /** Soft-archive an open unaccepted card with a transparent reason stored in
-  * item_artifacts so the owner can review and restore it in one click. */
+  * assistant_control_state so the owner can review and restore it in one click. */
  autoArchiveCard(id:string,reasonCode:AutoArchivedReasonCode,reason:string,options:{nowIso?:string}={}):boolean{
   uuid.parse(id);
   return this.transaction(()=>{
@@ -1089,7 +1089,7 @@ export class AssistantCards {
     archivedAt:at,
     previousState:row.state,
    });
-   this.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+   this.store.db.prepare(`INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
     VALUES(?,?,'assistant_auto_archive',?,?,?,1,?,?)
     ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=1,updated_at=excluded.updated_at`)
     .run(`auto-archive:card:${row.id}`,row.id,String(nextRevision),reasonCode,metadata,at,at);
@@ -1109,7 +1109,7 @@ export class AssistantCards {
    WHERE c.state='open' AND c.accepted_task_id IS NULL AND c.kind IN ('suggestion','question','topic')
     AND NOT EXISTS(SELECT 1 FROM assistant_card_feedback f WHERE f.card_id=c.id AND f.action IN ('ignore','never_remind'))
    ORDER BY c.seq ASC`).all() as CardRow[];
-  const restoredStmt=db.prepare("SELECT current,json_extract(metadata_json,'$.restoredAt') AS restored_at FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive'");
+  const restoredStmt=db.prepare("SELECT current,json_extract(metadata_json,'$.restoredAt') AS restored_at FROM assistant_control_state WHERE id=? AND kind='assistant_auto_archive'");
   const archivedCardIds:string[]=[];
   for(const row of rows){
    const prev=restoredStmt.get(`auto-archive:card:${row.id}`) as {current:number;restored_at:string|null}|undefined;
@@ -1146,12 +1146,12 @@ export class AssistantCards {
   }
   return {archivedCardIds};
  }
- /** Read-only list of recoverable auto-archived items stored in item_artifacts. */
+ /** Read-only list of recoverable auto-archived items stored in assistant_control_state. */
  listAutoArchived(options:{entityKind?:'card'|'commitment';cardKinds?:readonly ('suggestion'|'question'|'topic')[];limit?:number}={}):AutoArchivedItem[]{
   const db=this.store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return [];
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_control_state'").get())return [];
   const limit=Math.max(1,Math.min(options.limit??50,200));
-  const rows=db.prepare(`SELECT item_id,content_text,metadata_json,updated_at FROM item_artifacts
+  const rows=db.prepare(`SELECT item_id,content_text,metadata_json,updated_at FROM assistant_control_state
    WHERE kind='assistant_auto_archive' AND current=1
    ORDER BY updated_at DESC LIMIT ?`).all(limit*4) as {item_id:string;content_text:string;metadata_json:string;updated_at:string}[];
   const items:AutoArchivedItem[]=[];
@@ -1190,7 +1190,7 @@ export class AssistantCards {
   uuid.parse(id);
   return this.transaction(()=>{
    const artifactId=`auto-archive:card:${id}`;
-   const existing=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive' AND current=1").get(artifactId) as {metadata_json:string}|undefined;
+   const existing=this.store.db.prepare("SELECT metadata_json FROM assistant_control_state WHERE id=? AND kind='assistant_auto_archive' AND current=1").get(artifactId) as {metadata_json:string}|undefined;
    if(!existing)throw new StoreError('Auto-archived card not found',404);
    const row=this.row(id);
    if(row.state==='stale')throw new StoreError('Assistant card evidence changed',409);
@@ -1198,7 +1198,7 @@ export class AssistantCards {
    const nextRevision=row.revision+1;
    this.store.db.prepare("UPDATE assistant_cards SET state='open',revision=?,updated_at=? WHERE id=?").run(nextRevision,at,id);
    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-   this.store.db.prepare("UPDATE item_artifacts SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,artifactId);
+   this.store.db.prepare("UPDATE assistant_control_state SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,artifactId);
    return {id,entityKind:'card' as const,restored:true as const,revision:nextRevision};
   });
  }

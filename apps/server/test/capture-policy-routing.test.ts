@@ -13,6 +13,7 @@ import { SourceStore } from '../src/sources.js';
 import { FileStore } from '../src/files.js';
 import { ArchivedFileStore } from '../src/archived-files.js';
 import { installImageSchema } from '../src/image-inputs.js';
+import { onCaptureInserted } from '../src/retirement-hooks.js';
 import { imageMaterialProjection } from '../src/image-materials.js';
 import { authorizeFixtureModels } from './fixtures/model-authorization.js';
 
@@ -367,7 +368,7 @@ test('Central routes screen captures per appId: archive skips OCR/VLM, default r
   assert.equal(macDetail.products[0].text, 'Apple Vision on-device OCR text');
 });
 
-test('installImageSchema drops legacy image_inputs table and records app_id/platform/screen_mode in unified item_artifacts', t => {
+test('installImageSchema drops legacy image_inputs table and records app_id/platform/screen_mode in pipeline_work_queue', t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-image-schema-upgrade-'));
   const store = new EvidenceStore(directory);
   const sources = new SourceStore(store);
@@ -395,8 +396,9 @@ test('installImageSchema drops legacy image_inputs table and records app_id/plat
     JSON.stringify({ appId: 'com.example.App', platform: 'macos' }),
     'fp-image-upgrade-1', 'hash-image-upgrade-1', 'image/png', 'pending',
   );
-  const row = store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id='img_in:cap-image-upgrade-1' AND kind='image_input'").get() as { metadata_json: string } | undefined;
-  assert.ok(row, 'image_capture_intake should populate unified item_artifacts');
+  onCaptureInserted(store.db, 'cap-image-upgrade-1');
+  const row = store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE id='img_in:cap-image-upgrade-1' AND kind='image_input'").get() as { metadata_json: string } | undefined;
+  assert.ok(row, 'onCaptureInserted should populate image_input in pipeline_work_queue');
   const meta = JSON.parse(row.metadata_json) as Record<string, unknown>;
   assert.equal(meta.app_id, 'com.example.App');
   assert.equal(meta.platform, 'macos');

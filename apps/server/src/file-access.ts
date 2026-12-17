@@ -14,12 +14,12 @@ export const readableFileSql=(capture:string,allowPausedSource=false)=>`EXISTS (
 /** The SQL candidate and coverage counts must use the same attachment lineage
  * as fileAttachmentAvailable, before a vector worker sees any candidates. */
 export function availableFileAttachmentSql(db:DatabaseSync,capture:string){
-  const tables=db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('items','item_artifacts')").get();
+  const tables=db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('items','file_control_state')").get();
   if(Number(tables?.count)!==2)return `NOT EXISTS(SELECT 1 FROM file_versions av WHERE av.capture_id=${capture} AND json_extract(av.manifest,'$.item.document.attachmentOf') IS NOT NULL)`;
   return `(
   NOT EXISTS(SELECT 1 FROM file_versions av WHERE av.capture_id=${capture} AND json_extract(av.manifest,'$.item.document.attachmentOf') IS NOT NULL)
   OR EXISTS(SELECT 1 FROM file_versions av JOIN file_evidence_links l ON l.capture_id=av.capture_id
-    JOIN captures parent ON parent.id=l.parent_id JOIN item_artifacts cf ON cf.item_id=parent.id AND cf.kind='capture_file'
+    JOIN captures parent ON parent.id=l.parent_id JOIN file_control_state cf ON cf.item_id=parent.id AND cf.kind='capture_file'
     JOIN items original ON original.id=cf.content_text AND original.kind='archived_file' AND original.asset_hash=av.object_hash
     WHERE av.capture_id=${capture} AND json_extract(av.manifest,'$.item.document.attachmentOf.captureId')=parent.id
       AND json_extract(av.manifest,'$.item.document.attachmentOf.fileId')=original.id

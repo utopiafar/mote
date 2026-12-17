@@ -135,43 +135,12 @@ export class AssistantChangeFeed {
    CREATE INDEX IF NOT EXISTS assistant_change_work_unstarted ON assistant_change_work(source_id,material_id) WHERE started_batch IS NULL AND needs_review=0;
    DROP TRIGGER IF EXISTS assistant_change_original;
    DROP TRIGGER IF EXISTS assistant_change_archive_supersede;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_material AFTER UPDATE OF revision,retired,min_visible_sequence ON material_heads
-    WHEN new.sequence>0 AND (new.revision IS NOT old.revision OR new.retired IS NOT old.retired OR new.min_visible_sequence IS NOT old.min_visible_sequence) BEGIN
-     INSERT INTO assistant_change_log(kind,identity,source_id,object_id,at)
-      VALUES('material',new.id,new.source_id,NULL,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER));
-     ${retireTaskRecordsSql("SELECT task_id FROM assistant_change_work WHERE material_id=new.id AND (new.retired=1 OR new.min_visible_sequence>new.sequence)")}
-     DELETE FROM assistant_change_work WHERE material_id=new.id AND (new.retired=1 OR new.min_visible_sequence>new.sequence);
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_material_forget BEFORE DELETE ON material_heads BEGIN
-    ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE material_id=old.id')}
-    ${retireTaskRecordsSql('SELECT started_batch FROM assistant_change_work WHERE material_id=old.id AND started_batch IS NOT NULL')}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE material_id=old.id AND started_batch IS NOT NULL)")}
-    DELETE FROM assistant_change_work WHERE material_id=old.id;
-    DELETE FROM assistant_change_log WHERE kind='material' AND identity=old.id;
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_capture_forget BEFORE DELETE ON captures BEGIN
-    DELETE FROM assistant_change_work WHERE capture_id=old.id;
-    DELETE FROM assistant_change_log WHERE kind='original' AND identity='capture:'||old.id;
-   END;
+   DROP TRIGGER IF EXISTS assistant_change_material;
+   DROP TRIGGER IF EXISTS assistant_change_material_forget;
+   DROP TRIGGER IF EXISTS assistant_change_capture_forget;
    DROP TRIGGER IF EXISTS assistant_change_archive_forget;
-   CREATE TRIGGER assistant_change_archive_forget BEFORE DELETE ON items WHEN old.external_id LIKE 'coding-session:%' BEGIN
-    ${retireTaskRecordsSql("SELECT task_id FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id)")}
-    ${retireTaskRecordsSql("SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id) AND started_batch IS NOT NULL")}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id) AND started_batch IS NOT NULL)")}
-    DELETE FROM assistant_change_work WHERE root IN (SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id);
-    DELETE FROM assistant_change_log WHERE kind='original' AND source_id=old.source_id AND object_id=old.external_id;
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_source_forget BEFORE DELETE ON source_connections BEGIN
-    ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE source_id=old.id')}
-    ${retireTaskRecordsSql('SELECT started_batch FROM assistant_change_work WHERE source_id=old.id AND started_batch IS NOT NULL')}
-    ${retireTaskRecordsSql("SELECT json_extract(e.input,'$.itemId') FROM jobs e WHERE e.kind='batch.item' AND json_extract(e.input,'$.batchId') IN (SELECT started_batch FROM assistant_change_work WHERE source_id=old.id AND started_batch IS NOT NULL)")}
-    DELETE FROM assistant_change_work WHERE source_id=old.id;
-    DELETE FROM assistant_change_log WHERE source_id=old.id;
-   END;
-   CREATE TRIGGER IF NOT EXISTS assistant_change_source_deleted AFTER UPDATE OF deleted ON source_heads WHEN new.deleted=1 BEGIN
-    ${retireTaskRecordsSql('SELECT task_id FROM assistant_change_work WHERE capture_id=old.capture_id OR capture_id=new.capture_id')}
-    DELETE FROM assistant_change_work WHERE capture_id=old.capture_id OR capture_id=new.capture_id;
-   END;`);
+   DROP TRIGGER IF EXISTS assistant_change_source_forget;
+   DROP TRIGGER IF EXISTS assistant_change_source_deleted;`);
   retireLegacyAssistantChangeState(store);
   // Existing data is coverage, not evidence of a newly arrived original.
   db.prepare(`INSERT OR IGNORE INTO assistant_change_state

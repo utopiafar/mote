@@ -24,28 +24,28 @@ class PluginControlStore {
   command(kind:string,input:PluginCommand,revision:()=>number,apply:()=>void){
     const fingerprint=sha256(JSON.stringify({kind,...input})),db=this.store.db;db.exec('BEGIN IMMEDIATE');
     try{
-      const prior=db.prepare("SELECT content_text AS fingerprint FROM item_artifacts WHERE id=? AND kind='plugin_command'").get(`pcmd:${input.operationId}`);
+      const prior=db.prepare("SELECT content_text AS fingerprint FROM plugin_control_state WHERE id=? AND kind='plugin_command'").get(`pcmd:${input.operationId}`);
       if(prior){if(prior.fingerprint!==fingerprint)throw new StoreError('Plugin command identity conflict',409);db.exec('COMMIT');return false;}
       if(input.expectedRevision!==revision())throw new StoreError('Plugin settings changed; refresh before applying',409);
       apply();this.bump();
       const receipt:PluginCommandReceipt={operationId:input.operationId,kind,revision:this.revision()},json=JSON.stringify(receipt),now=new Date().toISOString();
-      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_command','1',?,'{}',1,?,?)").run(`pcmd:${input.operationId}`,input.operationId,fingerprint,now,now);
-      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_control_receipt','1','',?,1,?,?)").run(`prc:${input.operationId}`,input.operationId,json,now,now);
+      db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_command','1',?,'{}',1,?,?)").run(`pcmd:${input.operationId}`,input.operationId,fingerprint,now,now);
+      db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_control_receipt','1','',?,1,?,?)").run(`prc:${input.operationId}`,input.operationId,json,now,now);
       db.exec('COMMIT');return true;
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
   receipt(operationId:string):PluginCommandReceipt|undefined{
-    const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='plugin_control_receipt'").get(`prc:${operationId}`);return row?JSON.parse(String(row.json)):undefined;
+    const row=this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE id=? AND kind='plugin_control_receipt'").get(`prc:${operationId}`);return row?JSON.parse(String(row.json)):undefined;
   }
   build(id:string):BuildInstance|undefined{
-    const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='plugin_build_instance'").get(`pbi:${id}`);return row?JSON.parse(String(row.json)):undefined;
+    const row=this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE id=? AND kind='plugin_build_instance'").get(`pbi:${id}`);return row?JSON.parse(String(row.json)):undefined;
   }
-  builds():BuildInstance[]{return this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='plugin_build_instance' ORDER BY rowid").all().map(row=>JSON.parse(String(row.json)));}
+  builds():BuildInstance[]{return this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_build_instance' ORDER BY rowid").all().map(row=>JSON.parse(String(row.json)));}
   saveBuild(value:BuildInstance){
-    const json=JSON.stringify(value),prior=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='plugin_build_instance'").get(`pbi:${value.id}`);
+    const json=JSON.stringify(value),prior=this.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE id=? AND kind='plugin_build_instance'").get(`pbi:${value.id}`);
     if(prior?.json===json)return;
     const now=new Date().toISOString();
-    this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`pbi:${value.id}`,value.id,json,now,now);
+    this.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`pbi:${value.id}`,value.id,json,now,now);
   }
 }
 

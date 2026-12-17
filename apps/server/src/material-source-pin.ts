@@ -17,7 +17,7 @@ function sourceHead(store:Store,materials:MaterialStore,material:MaterialRecord)
   const head=store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?')
     .get(material.origin.sourceId,material.origin.externalId) as {capture_id:string;deleted:number}|undefined;
   if(!head||head.deleted||!store.isCurrentEvidence(head.capture_id))return;
-  let found=false;const hasAttachments=Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get());
+  let found=false;const hasAttachments=Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get());
   for(let offset=0;offset<material.memberCount;offset+=200){
     for(const member of materials.members(material.ref,{offset,limit:200}).items){
       const id=member.kind==='capture'?evidenceRefId(member.ref,'capture'):undefined;

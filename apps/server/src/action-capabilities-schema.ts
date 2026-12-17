@@ -1,7 +1,7 @@
 import type {SchemaInstallation} from './schema-installation.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
-/** Capability metadata now resides in unified `item_artifacts` (kinds: action_dev_cap, action_cap_grant, action_cap_draft, action_cap_cmd). */
+/** Capability metadata now resides in `plugin_control_state` (kinds: action_dev_cap, action_cap_grant, action_cap_draft, action_cap_cmd). */
 export const actionCapabilitiesSchemaInstallation={
  owner:'action-capabilities',requires:[],
  install:db=>{installUnifiedStorageSchema(db);db.exec(`

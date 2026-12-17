@@ -25,32 +25,31 @@ export function larkSourceReadModel(store:Pick<Store,'db'>):LarkSourceReadModel 
   const {db}=store;
   return {
     sourceExists:sourceId=>Boolean(db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId)),
-    forgotten:(sourceId,externalId)=>Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)),
+    forgotten:(sourceId,externalId)=>Boolean(db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)),
   };
 }
 /** Per-account/scope transport state; source/file facts remain explicit read projections. */
 export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId:string,scope:string):LarkDocumentState {
   const {db}=store,read=larkSourceReadModel(store);
-  if(!schemaObjectsExist(db,[{type:'table',name:'item_artifacts'}])||schemaObjectsExist(db,[{type:'table',name:'lark_document_sync'}])){
+  if(!schemaObjectsExist(db,[{type:'table',name:'plugin_kv'},{type:'table',name:'connector_sync_state'}])||schemaObjectsExist(db,[{type:'table',name:'lark_document_sync'}])){
     installSchemaPlan(db,[larkStateSchemaInstallation]);
   }
+  const ns=(s:string)=>`${account}\0${s}`;
   return {
-    get:<T>(key:string):T|undefined=>{const s=(key.startsWith('alias:')||key.startsWith('signal:'))?'identity':scope;const row=db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='lark_doc_sync'").get(`lds:${account}:${s}:${key}`) as {json:string}|undefined;return row?JSON.parse(row.json) as T:undefined;},
-    set:(key,value)=>{const s=(key.startsWith('alias:')||key.startsWith('signal:'))?'identity':scope,now=new Date().toISOString();db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'lark_doc_sync',?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`lds:${account}:${s}:${key}`,account,s,key,JSON.stringify(value),now,now);},
-    drop:key=>{db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='lark_doc_sync'").run(`lds:${account}:${scope}:${key}`);},
-    rows:<T>(prefix:string,limit=-1,errorOnly=false):Array<{key:string;value:T}> => (db.prepare(`SELECT content_text AS key,metadata_json AS json FROM item_artifacts WHERE kind='lark_doc_sync' AND item_id=? AND revision=? AND content_text LIKE ?${errorOnly?" AND json_extract(metadata_json,'$.error') IS NOT NULL":''} ORDER BY content_text LIMIT ?`).all(account,prefix.startsWith('signal:')?'identity':scope,`${prefix}%`,limit) as {key:string;json:string}[]).map(row=>({key:row.key,value:JSON.parse(row.json) as T})),
-    count:(prefix,errorOnly=false)=>Number((db.prepare(`SELECT COUNT(*) AS count FROM item_artifacts WHERE kind='lark_doc_sync' AND item_id=? AND revision=? AND content_text LIKE ?${errorOnly?" AND json_extract(metadata_json,'$.error') IS NOT NULL":''}`).get(account,scope,`${prefix}%`) as {count:number}).count),
+    get:<T>(key:string):T|undefined=>{const s=(key.startsWith('alias:')||key.startsWith('signal:'))?'identity':scope;const row=db.prepare("SELECT value_json AS json FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key=?").get(ns(s),key) as {json:string}|undefined;return row?JSON.parse(row.json) as T:undefined;},
+    set:(key,value)=>{const s=(key.startsWith('alias:')||key.startsWith('signal:'))?'identity':scope,now=new Date().toISOString();db.prepare("INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES('lark-doc-sync',?,?,?,?) ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(ns(s),key,JSON.stringify(value),now);},
+    drop:key=>{db.prepare("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key=?").run(ns(scope),key);},
+    rows:<T>(prefix:string,limit=-1,errorOnly=false):Array<{key:string;value:T}> => (db.prepare(`SELECT key,value_json AS json FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key LIKE ?${errorOnly?" AND json_extract(value_json,'$.error') IS NOT NULL":''} ORDER BY key LIMIT ?`).all(ns(prefix.startsWith('signal:')?'identity':scope),`${prefix}%`,limit) as {key:string;json:string}[]).map(row=>({key:row.key,value:JSON.parse(row.json) as T})),
+    count:(prefix,errorOnly=false)=>Number((db.prepare(`SELECT COUNT(*) AS count FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key LIKE ?${errorOnly?" AND json_extract(value_json,'$.error') IS NOT NULL":''}`).get(ns(scope),`${prefix}%`) as {count:number}).count),
     forgotten:externalId=>read.forgotten(sourceId,externalId),
     sweepForgotten:()=>{
-      const rows=db.prepare("SELECT revision AS external_id FROM item_artifacts WHERE kind='file_forgotten' AND item_id=?").all(sourceId) as {external_id:string}[];
+      const rows=db.prepare("SELECT revision AS external_id FROM connector_sync_state WHERE kind='file_forgotten' AND item_id=?").all(sourceId) as {external_id:string}[];
       if(!rows.length)return;
       for(const row of rows){
-        const aliases=db.prepare("SELECT content_text AS key FROM item_artifacts WHERE kind='lark_doc_sync' AND item_id=? AND revision='identity' AND content_text LIKE 'alias:%' AND metadata_json=?").all(account,JSON.stringify(row.external_id)) as {key:string}[];
+        const aliases=db.prepare("SELECT key FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace=? AND key LIKE 'alias:%' AND value_json=?").all(ns('identity'),JSON.stringify(row.external_id)) as {key:string}[];
         for(const token of [row.external_id,...aliases.map(alias=>alias.key.slice(6))])for(const prefix of ['pending:','found:']){
           const key=prefix+token;
-          if(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='lark_doc_sync' AND item_id=? AND content_text=? LIMIT 1").get(account,key)){
-            db.prepare("DELETE FROM item_artifacts WHERE kind='lark_doc_sync' AND item_id=? AND content_text=?").run(account,key);
-          }
+          db.prepare("DELETE FROM plugin_kv WHERE plugin_id='lark-doc-sync' AND namespace LIKE ? AND key=?").run(`${account}\0%`,key);
         }
       }
     },

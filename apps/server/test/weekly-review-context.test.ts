@@ -223,10 +223,10 @@ test('memories event-time ordering, layer=all pagination and /context/overview s
     retention:{original:'retained',policy:'keep'},
   });
   const moNow='2026-11-07T07:35:00Z';
-  store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_group',?,?,?,1,?,?)").run('mog:speech-1',speechMat.id,'mote.source-item','mote.source-item:source-item:'+speechMat.id,JSON.stringify({version:'16'}),moNow,moNow);
+  store.db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_group',?,?,?,1,?,?)").run('mog:speech-1',speechMat.id,'mote.source-item','mote.source-item:source-item:'+speechMat.id,JSON.stringify({version:'16'}),moNow,moNow);
   const speechAnchor=materials.evidenceIds(speechMat.ref)[0];
   const speechEvidence=reader.context(reader.evidence(['capture:'+speechAnchor]));
   assert.equal(speechEvidence[0]?.evidencePresentation,'speech-text-v2');
-  store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id='mog:speech-1' AND kind='mo_group'").run(JSON.stringify({version:'99'}));
+  store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=? WHERE id='mog:speech-1' AND kind='mo_group'").run(JSON.stringify({version:'99'}));
   assert.equal(reader.context(reader.evidence(['capture:'+speechAnchor]))[0]?.evidencePresentation,undefined);
 });

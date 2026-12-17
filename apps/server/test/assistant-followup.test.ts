@@ -17,6 +17,7 @@ import {semanticProcessor} from '../src/semantic-extraction.js';
 import {UsageLedger} from '../src/usage.js';
 import {agentModelConnection} from '../src/model-authorization-host.js';
 import {StoreError,sha256} from '../src/evidence-store.js';
+import {deleteContextArtifacts} from '../src/retirement-hooks.js';
 import {materialId,MaterialStore} from '../src/materials.js';
 import {ContextAnnotationStore} from '../src/context-annotations.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
@@ -404,7 +405,7 @@ test('real stored Material and semantic product feed the batch consumer; the lat
  assert.equal(f.node.featureServices.assistantCommitments.get(first.commitmentIds[0],all).status,'completed');
  assert.equal(f.node.featureServices.assistantCards.history(original.id,{scope:all}).items.length,2);
  assert.ok(resolved.evidence.some(item=>item.quote===update.text));
- f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
+ deleteContextArtifacts(f.node.store.db,[artifact]);
  assert.throws(()=>f.node.featureServices.assistantCards.get(original.id,all),{statusCode:404});
  assert.throws(()=>f.node.featureServices.assistantCommitments.get(first.commitmentIds[0],all),{statusCode:404});
  assert.equal(f.node.store.evidence([requirement.id]).length,1,'retiring a derived product does not delete its original');
@@ -1123,7 +1124,7 @@ test('one oversized original stays visibly blocked and unclaimed while later wor
  assert.doesNotMatch(JSON.stringify(failure.arguments),/Generated oversized|生成理解|丁/,'diagnostics contain fixed fields and sizes, never source/model prose');
  // Simulate retirement of an oversized derived product, retaining the original
  // and its unconsumed receipt. This is generated storage, not a real profile.
- f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
+ deleteContextArtifacts(f.node.store.db,[artifact]);
  await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get();assert.ok(analysis);
  await f.wait(f.tasks.get(String(analysis.id)));await f.service.tick(f.node.assistantChanges);
@@ -1241,7 +1242,7 @@ test('repeatedly failing automatic follow-up backs off exponentially and immedia
  await f.service.tick(f.node.assistantChanges);
  assert.equal(failures(),2,'second failure backs off to 60s so +30s is still skipped');
  // Deleting the oversized artifact changes the state stamp and retries immediately without waiting.
- f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
+ deleteContextArtifacts(f.node.store.db,[artifact]);
  f.programs.push(()=>answer([],[],'Generated recovered review after artifact retirement.'));
  await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
@@ -1297,7 +1298,7 @@ test('unrelated artifact mutations and capture supersedes do not reset deferred 
  assert.equal(failures(),2,'unrelated mutations must not bypass 60s backoff either');
 
  // Deleting oversized's OWN artifact immediately invalidates its scoped stamp and recovers.
- f.node.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run(artifact);
+ deleteContextArtifacts(f.node.store.db,[artifact]);
  f.programs.push(()=>answer([],[],'Generated recovered review after own artifact deletion.'));
  await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").get() as {id:string}|undefined;
@@ -1327,10 +1328,10 @@ test('an invalid background catalog material does not abort catalog padding for 
 
  // Now produce and corrupt a semantic artifact on corruptBg so AssistantUnderstandingReader throws 409 on it.
  const corruptArtifact=await f.produce(corruptBg,'Generated corrupt semantic product.');
- const rawRow=f.node.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(corruptArtifact)!;
+ const rawRow=f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(corruptArtifact)!;
  const tampered=JSON.parse(String(rawRow.json));
  tampered.metadata.events[0].evidence[0].quote='tampered-nonexistent-quote';
- f.node.store.db.prepare("UPDATE item_artifacts SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(tampered),corruptArtifact);
+ f.node.store.db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='ctx_artifact'").run(JSON.stringify(tampered),corruptArtifact);
 
  // Add one new healthy target material; catalog padding encounters corruptBg (409 -> skipped) and healthyBg (included).
  const paused2=t.mock.method(f.service,'tick',async()=>{});

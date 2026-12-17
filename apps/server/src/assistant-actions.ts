@@ -33,7 +33,7 @@ export class AssistantActions {
    DROP TRIGGER IF EXISTS assistant_action_task_deleted;`);
  }
  current(id:string){
-  const link=this.store.db.prepare("SELECT item_id AS task_id FROM item_artifacts WHERE kind='assistant_action_link' AND content_text=? AND json_extract(metadata_json,'$.kind')!='todo.create'").get(id);
+  const link=this.store.db.prepare("SELECT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_action_link' AND content_text=? AND json_extract(metadata_json,'$.kind')!='todo.create'").get(id);
   if(!link)return true;
   const row=this.store.db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id);
   if(!row)return false;
@@ -56,7 +56,7 @@ export class AssistantActions {
  get(taskId:string,scope:QueryScope):AssistantActionResults{
   const source=this.tasks.actionSource(taskId,scope);
   return {taskId,revision:source.task.revision,matterId:source.matterId,drafts:source.output.actions.map((draft,index)=>{
-   const link=this.store.db.prepare("SELECT content_text AS object_id FROM item_artifacts WHERE id=? AND kind='assistant_action_link'").get(`aal:${taskId}:${index}`);
+   const link=this.store.db.prepare("SELECT content_text AS object_id FROM assistant_control_state WHERE id=? AND kind='assistant_action_link'").get(`aal:${taskId}:${index}`);
    let linked:AssistantActionResults['drafts'][number]['linked'];
    if(link){const id=String(link.object_id);
     if(draft.kind==='todo.create'){const todo=this.todos.get(id);linked={id,kind:draft.kind,status:todo.status};}
@@ -66,7 +66,7 @@ export class AssistantActions {
   })};
  }
  byMatter(id:string,scope:QueryScope){
-  const rows=this.store.db.prepare("SELECT DISTINCT item_id AS task_id FROM item_artifacts WHERE kind='assistant_action_link' AND json_extract(metadata_json,'$.matter_id')=? ORDER BY item_id").all(id);
+  const rows=this.store.db.prepare("SELECT DISTINCT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_action_link' AND json_extract(metadata_json,'$.matter_id')=? ORDER BY item_id").all(id);
   const items:AssistantActionResults[]=[];
   for(const row of rows)try{items.push(this.get(String(row.task_id),scope));}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
   return {items};
@@ -80,7 +80,7 @@ export class AssistantActions {
    const source=this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision),draft=source.output.actions[input.index];
    if(!draft)throw new StoreError('Assistant action draft not found',404);
    const hash=sha256(canonicalRecipeJson(input));
-   const prior=db.prepare("SELECT json_extract(metadata_json,'$.command_hash') AS command_hash FROM item_artifacts WHERE id=? AND kind='assistant_action_link'").get(`aal:${input.taskId}:${input.index}`);
+   const prior=db.prepare("SELECT json_extract(metadata_json,'$.command_hash') AS command_hash FROM assistant_control_state WHERE id=? AND kind='assistant_action_link'").get(`aal:${input.taskId}:${input.index}`);
    if(prior){if(prior.command_hash!==hash)throw new StoreError('Assistant action command conflicts with its original request',409);}
    else{
     let id:string;
@@ -97,7 +97,7 @@ export class AssistantActions {
      id=this.actions.proposeAssistant(draft,input.target).id;
     }
     const now=new Date().toISOString();
-    db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_action_link',?,?,?,1,?,?)").run(`aal:${input.taskId}:${input.index}`,input.taskId,String(input.index),id,JSON.stringify({matter_id:source.matterId,kind:draft.kind,command_hash:hash}),now,now);
+    db.prepare("INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_action_link',?,?,?,1,?,?)").run(`aal:${input.taskId}:${input.index}`,input.taskId,String(input.index),id,JSON.stringify({matter_id:source.matterId,kind:draft.kind,command_hash:hash}),now,now);
    }
    const result=this.get(input.taskId,input.scope);db.exec('RELEASE assistant_action_command');return result;
   }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO assistant_action_command; RELEASE assistant_action_command');}throw error;}

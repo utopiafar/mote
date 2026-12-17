@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveCaptureEventTime } from '@mote/shared';
 import { EvidenceStore } from '../src/evidence-store.js';
+import { onCaptureInserted } from '../src/retirement-hooks.js';
 import { insertMemoryRow } from '../src/memory-storage-schema.js';
 import { FactStreamReader } from '../src/fact-stream.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
@@ -61,6 +62,7 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
     store.db.prepare(
       'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
     ).run(id, 'fixture-dev', capturedAt, capturedAt, JSON.stringify({ id, capturedAt, ...payload }), `fp-${id}`, null, null, 'indexed');
+    onCaptureInserted(store.db, id);
     return id;
   };
 

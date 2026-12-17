@@ -714,7 +714,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     let evidencePresentationSpans:{start:number;end:number}[]|undefined;
     const ref=formal&&record.provenance?.uri?.split('#')[0],material=ref?this.materials!.get(ref):undefined;
     if(material&&[1,2].includes(material.schemaVersion)&&sourceItemKinds.some(kind=>material.kind==='mote.'+kind)){
-      const owners=this.store.db.prepare("SELECT revision AS organizer_id,json_extract(metadata_json,'$.version') AS version FROM item_artifacts WHERE kind='mo_group' AND item_id=? AND current=1").all(material.id);
+      const owners=this.store.db.prepare("SELECT revision AS organizer_id,json_extract(metadata_json,'$.version') AS version FROM pipeline_work_queue WHERE kind='mo_group' AND item_id=? AND current=1").all(material.id);
       const version=owners.length===1&&owners[0].organizer_id==='mote.source-item'?Number(owners[0].version):NaN;
       if(Number.isSafeInteger(version)&&(version>=12&&version<=SOURCE_ITEM_ORGANIZER_VERSION||material.schemaVersion===1&&version===11)){
         const block=this.store.db.prepare(`SELECT b.block_id,b.format,b.locator,p.text FROM material_blocks b
@@ -782,7 +782,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const pending=[{id,revision}],seen=new Set<string>(),directMembers=new Set<string>(),materialRefs=new Map<string,{ref:string;offset?:number;length?:number}[]>();
     while(pending.length){
       const ref=pending.pop()!,key=JSON.stringify(ref);if(seen.has(key))continue;seen.add(key);
-      const row=this.store.db.prepare("SELECT revision,metadata_json AS json FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").get(ref.id);
+      const row=this.store.db.prepare("SELECT revision,metadata_json AS json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(ref.id);
       if(!row||row.revision!==ref.revision)return;
       const value=JSON.parse(String(row.json)) as {members:string[];parents?:{id:string;revision:string}[];materialInputs?:{ref:string;offset?:number;length?:number}[]};
       for(const member of value.members)directMembers.add(member);
@@ -1030,7 +1030,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const attachments=this.files?fileAttachmentVersions(this.store,captureIds):undefined;
     const anchorMap=new Map(anchors.map(anchor=>[anchor.id,anchor])),chunkMap=new Map(fileChunks.map(chunk=>[chunk.id,chunk]));
     const derived=new Set((this.dependencyDerivedStatement??=db.prepare(`SELECT wanted.value id FROM json_each(?) wanted WHERE
-      EXISTS(SELECT 1 FROM memories m WHERE m.id=wanted.value) OR EXISTS(SELECT 1 FROM item_artifacts a WHERE a.id=wanted.value AND a.kind='ctx_artifact')
+      EXISTS(SELECT 1 FROM memories m WHERE m.id=wanted.value) OR EXISTS(SELECT 1 FROM item_outputs a WHERE a.id=wanted.value AND a.kind='ctx_artifact')
       OR EXISTS(SELECT 1 FROM file_artifacts a WHERE a.id=wanted.value)`)).all(encoded).map(row=>String(row.id)));
     const metadata=new Map<string,MaterialRecord|undefined>(),materialAllowed=new Map<string,boolean>(),fileAllowed=new Map<string,boolean>(),attachmentAllowed=new Map<string,boolean>(),headDeleted=new Map<string,boolean>();
     const material=(ref:string)=>{if(!metadata.has(ref))metadata.set(ref,this.materials?.authorizationMetadata(ref));return metadata.get(ref);};
@@ -1247,7 +1247,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
    * owner capture. A string prefix alone is never an authorization claim. */
   private authoredMaterialOriginal(material:MaterialRecord,metadataOnly=false):CaptureRecord|undefined {
     if(!this.materials||material.memberCount!==1)return;
-    const owners=this.store.db.prepare("SELECT revision AS organizer_id,json_extract(metadata_json,'$.version') AS version,json_extract(metadata_json,'$.group_json') AS group_json FROM item_artifacts WHERE kind='mo_group' AND item_id=? AND current=1").all(material.id) as
+    const owners=this.store.db.prepare("SELECT revision AS organizer_id,json_extract(metadata_json,'$.version') AS version,json_extract(metadata_json,'$.group_json') AS group_json FROM pipeline_work_queue WHERE kind='mo_group' AND item_id=? AND current=1").all(material.id) as
       {organizer_id:string;version:string;group_json:string}[];
     if(owners.length!==1||owners[0].organizer_id!=='mote.authored-record'||!['3','4'].includes(owners[0].version))return;
     let group:{deviceId?:unknown;captureId?:unknown};
@@ -1383,7 +1383,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   private materialIndexedForQuery(material:MaterialRecord,query:string){
     if(material.coverage.reason==='source_evidence_changed')return false;
-    const row=this.store.db.prepare(`SELECT h.rowid AS rowid FROM material_heads h JOIN item_artifacts s ON s.id='mat_srch:'||h.id AND s.kind='material_searchable'
+    const row=this.store.db.prepare(`SELECT h.rowid AS rowid FROM material_heads h JOIN material_state s ON s.id='mat_srch:'||h.id AND s.kind='material_searchable'
       WHERE h.id=? AND h.revision=? AND h.retired=0`).get(material.id,material.revision) as {rowid:number}|undefined;
     if(!row)return false;
     for(const term of query.trim().split(/\s+/u).filter(Boolean)){
@@ -1627,7 +1627,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const pins=options.currentProcessingEvidence?.();
       if(pins&&Object.hasOwn(pins,record.id))return processingPinAllowed(record.id,canonicalRecord);
       if(this.materials&&this.store.db.prepare("SELECT 1 FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE m.kind='capture' AND m.ref=? AND h.retired=0 LIMIT 1").get('capture:'+record.id))return true;
-      return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact' AND json_extract(i.value,'$.id')=? LIMIT 1").get(record.id));
+      return Boolean(this.store.db.prepare("SELECT 1 FROM item_outputs a,json_each(a.metadata_json,'$._inputs') i WHERE a.kind='ctx_artifact' AND json_extract(i.value,'$.id')=? LIMIT 1").get(record.id));
     };
     const boundedEvidenceAllowed=(record:CaptureRecord,batch?:{canonical:Map<string,CaptureRecord>;selections:Map<MaterialInputPin,boolean>;materialAccess:Map<string,boolean>;inputs?:readonly MaterialInputPin[]})=>{
       const inputs=batch?batch.inputs:options.currentMaterialInputs?.();

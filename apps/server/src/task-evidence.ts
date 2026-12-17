@@ -52,7 +52,7 @@ export interface RetiredTaskRow {
 }
 
 function retireActionProposalsForTasks(db:DatabaseSync,encodedTaskIds:string):void{
-  if(!hasTable(db,'action_proposals')||!hasTable(db,'item_artifacts'))return;
+  if(!hasTable(db,'action_proposals')||!hasTable(db,'assistant_control_state'))return;
   db.prepare(`UPDATE action_proposals SET json=CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale')
      THEN json_remove(json_set(json,'$.evidence',json('[]'),'$.uncertainty','',
        '$.event',json('{"title":"来源已删除的日程建议","start":null,"end":null,"timeZone":null,"allDay":false,"location":"","description":""}'),
@@ -60,7 +60,7 @@ function retireActionProposalsForTasks(db:DatabaseSync,encodedTaskIds:string):vo
        '$.status',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed') THEN 'stale' ELSE json_extract(json,'$.status') END),'$.message')
      ELSE json_set(json,'$.evidence',json('[]'),'$.uncertainty','','$.version',json_extract(json,'$.version')+1)
      END
-    WHERE id IN (SELECT content_text FROM item_artifacts WHERE kind='assistant_action_link' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.kind')!='todo.create')`).run(encodedTaskIds);
+    WHERE id IN (SELECT content_text FROM assistant_control_state WHERE kind='assistant_action_link' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.kind')!='todo.create')`).run(encodedTaskIds);
 }
 
 /** Explicit application-layer handler invoked whenever `task_records` rows transition
@@ -90,8 +90,8 @@ export function onTaskRecordsRetired(db:DatabaseSync,rows:readonly RetiredTaskRo
       if(hasTable(db,'assistant_cards')&&hasColumn(db,'assistant_cards','accepted_task_id')){
         db.prepare(`UPDATE assistant_cards SET accepted_task_id=NULL,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE accepted_task_id IN (SELECT value FROM json_each(?))`).run(encodedStale);
       }
-      if(hasTable(db,'item_artifacts')){
-        db.prepare(`UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.snapshot_json',null) WHERE kind='assistant_task_scope' AND id IN (SELECT 'ats:'||value FROM json_each(?))`).run(encodedStale);
+      if(hasTable(db,'assistant_control_state')){
+        db.prepare(`UPDATE assistant_control_state SET metadata_json=json_set(metadata_json,'$.snapshot_json',null) WHERE kind='assistant_task_scope' AND id IN (SELECT 'ats:'||value FROM json_each(?))`).run(encodedStale);
       }
     }
     if(allIds.length){
@@ -162,13 +162,13 @@ export function onTaskRecordsDeleted(db:DatabaseSync,taskIds:readonly string[]):
     db.prepare(`UPDATE assistant_cards SET accepted_task_id=NULL,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE accepted_task_id IN (SELECT value FROM json_each(?))`).run(encoded);
   }
   retireActionProposalsForTasks(db,encoded);
-  if(hasTable(db,'todos')&&hasTable(db,'item_artifacts')){
+  if(hasTable(db,'todos')&&hasTable(db,'assistant_control_state')){
     db.prepare(`UPDATE todos SET version=version+1,json=json_set(json,'$.title','待办','$.description','','$.dueAt',NULL,'$.evidenceIds',json('[]'),'$.version',version+1)
-      WHERE id IN (SELECT content_text FROM item_artifacts WHERE kind='assistant_action_link' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.kind')='todo.create')`).run(encoded);
+      WHERE id IN (SELECT content_text FROM assistant_control_state WHERE kind='assistant_action_link' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.kind')='todo.create')`).run(encoded);
   }
-  if(hasTable(db,'item_artifacts')){
-    db.prepare("DELETE FROM item_artifacts WHERE kind IN ('assistant_action_link','assistant_task_scope','assistant_task_turn','assistant_onboarding_item') AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
-    db.prepare("DELETE FROM item_artifacts WHERE kind='assistant_task_runtime' AND id IN (SELECT 'atr:'||value FROM json_each(?))").run(encoded);
+  if(hasTable(db,'assistant_control_state')){
+    db.prepare("DELETE FROM assistant_control_state WHERE kind IN ('assistant_action_link','assistant_task_scope','assistant_task_turn','assistant_onboarding_item') AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
+    db.prepare("DELETE FROM assistant_control_state WHERE kind='assistant_task_runtime' AND id IN (SELECT 'atr:'||value FROM json_each(?))").run(encoded);
   }
   deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.task,unique);
 }
@@ -184,9 +184,9 @@ export function deleteTaskRecordsByIds(db:DatabaseSync,taskIds:readonly string[]
 /** Retire assistant tasks anchored to deleted conversation turns.
  * Replaces `assistant_task_turn_deleted` trigger. */
 export function onConversationTurnsDeleted(db:DatabaseSync,turns:readonly {id:string;conversation_id:string}[]):void{
-  if(!turns.length||!hasTable(db,'item_artifacts')||!hasTable(db,'task_records'))return;
+  if(!turns.length||!hasTable(db,'assistant_control_state')||!hasTable(db,'task_records'))return;
   const taskIds=db.prepare(
-    `SELECT DISTINCT ia.item_id FROM item_artifacts ia
+    `SELECT DISTINCT ia.item_id FROM assistant_control_state ia
      JOIN json_each(?) t ON json_extract(ia.metadata_json,'$.turn_id')=json_extract(t.value,'$.id')
        AND json_extract(ia.metadata_json,'$.conversation_id')=json_extract(t.value,'$.conversation_id')
      WHERE ia.kind='assistant_task_turn'`,

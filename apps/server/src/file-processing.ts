@@ -43,7 +43,7 @@ import {processingConfigDomain} from './config.js';
 import {processingConfigurationSchema,defaultProcessingConfiguration,type ProcessingConfiguration} from './processing-configuration.js';
 import {isDeepStrictEqual} from 'node:util';
 import {extractTranscriptText,isCaptureShadowed,mapFileArtifactKindToOutputKind} from './ingest-adapters.js';
-import {collectContextArtifactsForCaptures,onContextArtifactsDeleted} from './retirement-hooks.js';
+import {recordActionChunkChangesForArtifacts,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
 import {IngestPipeline} from './ingest-pipeline.js';
 import {effectiveProcessorParameters} from './file-processors.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
@@ -210,13 +210,13 @@ export class FileProcessing {
     const service=applied?.services.find(s=>s.id===applied.profile.serviceId);return service?mediaModelConnection(processor,service,settings):undefined;
   }
   modelIntent(id:string,phase:'pipeline'|'summary'|'image'):string|undefined{
-    const row=this.files.store.db.prepare("SELECT content_text AS intent_id FROM item_artifacts WHERE id=? AND kind='media_model_intent'").get(`mmi:${id}:${phase}`);
+    const row=this.files.store.db.prepare("SELECT content_text AS intent_id FROM file_control_state WHERE id=? AND kind='media_model_intent'").get(`mmi:${id}:${phase}`);
     return row?String(row.intent_id):phase==='summary'?this.modelIntent(id,'pipeline'):undefined;
   }
   rememberModelIntent(id:string,phase:'pipeline'|'summary'|'image',authority=this.options.modelAuthority,required=false){
     const intent=authority?.ownerIntent?.(id);if(required&&!intent)throw new StoreError('Explicit model processing intent is required',409);if(!intent||intent===this.modelIntent(id,phase))return false;
     const nowIso=new Date().toISOString();
-    this.files.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'media_model_intent',?,?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,updated_at=excluded.updated_at").run(`mmi:${id}:${phase}`,id,phase,intent,nowIso,nowIso);
+    this.files.store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'media_model_intent',?,?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,updated_at=excluded.updated_at").run(`mmi:${id}:${phase}`,id,phase,intent,nowIso,nowIso);
     return true;
   }
   private assertOpen(){if(this.stopping||this.closing)throw new ExecutionFailure('waiting','interrupted');}
@@ -268,7 +268,7 @@ export class FileProcessing {
     this.files.store.db.prepare("INSERT INTO settings VALUES('image-file-policy-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({revision:this.saved.revision,policy}));
   }
   private scopedPolicy(id:string,applied:AppliedFilePolicy){
-    const row=this.files.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='file_diarization_override'").get(`fdo:${id}`);
+    const row=this.files.store.db.prepare("SELECT metadata_json AS json FROM file_control_state WHERE id=? AND kind='file_diarization_override'").get(`fdo:${id}`);
     if(!row)return applied;const options=fileDiarizationOptionsSchema.parse(JSON.parse(String(row.json))),result=structuredClone(applied);
     result.profile.diarizationProcessor=options.processor;
     Object.assign(result.profile.parameters,{speakerCount:options.speakerCount,speakerMin:options.range?.min??null,speakerMax:options.range?.max??null});
@@ -285,18 +285,18 @@ export class FileProcessing {
     if(!job?.policy_json)return false;
     const applied=JSON.parse(String(job.policy_json)) as AppliedFilePolicy;
     if(applied.profile.processorId!=='audio.local-dialogue')return false;
-    const row=job.config_revision?db.prepare("SELECT metadata_json AS receipt FROM item_artifacts WHERE id=? AND kind='file_config_snapshot'").get(`fcs:${id}:${String(job.config_revision)}`):undefined,receipt=row?JSON.parse(String(row.receipt)):undefined;
+    const row=job.config_revision?db.prepare("SELECT metadata_json AS receipt FROM file_control_state WHERE id=? AND kind='file_config_snapshot'").get(`fcs:${id}:${String(job.config_revision)}`):undefined,receipt=row?JSON.parse(String(row.receipt)):undefined;
     const retired=(ref:{id:string;version:string})=>ref.id===FUNASR_PINS.extract.id&&ref.version!==FUNASR_PINS.extract.version||ref.id===FUNASR_PINS.diarize.id&&ref.version!==FUNASR_PINS.diarize.version||ref.id==='audio.diarize-wespeaker';
     return applied.profile.diarizationProcessor==='audio.diarize-wespeaker'||
       Boolean(receipt?.processors?.some(retired))||
       Boolean(receipt?.recipe?.id===FUNASR_PINS.recipe.id&&receipt.recipe.version!==FUNASR_PINS.recipe.version)||
-      db.prepare("SELECT json_extract(metadata_json,'$.processor') AS id,json_extract(metadata_json,'$.version') AS version FROM item_artifacts WHERE kind='file_step' AND item_id=?").all(id).some(row=>retired({id:String(row.id),version:String(row.version)}));
+      db.prepare("SELECT json_extract(metadata_json,'$.processor') AS id,json_extract(metadata_json,'$.version') AS version FROM pipeline_work_queue WHERE kind='file_step' AND item_id=?").all(id).some(row=>retired({id:String(row.id),version:String(row.version)}));
   }
   private configuration(id:string,phase:'pipeline'|'summary'){
     const row=this.files.store.db.prepare("SELECT v.source_id,json_extract(v.manifest,'$.item.mimeType') AS mime,j.policy_json FROM file_versions v LEFT JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.capture_id=?").get(id);
     if(!row)throw new StoreError('File not found',404);
     if(phase==='pipeline'&&this.retiredAudioVersion(id)){
-      const frozen=this.files.store.db.prepare("SELECT s.revision AS fingerprint,s.metadata_json AS receipt FROM item_artifacts s JOIN file_jobs j ON j.capture_id=s.item_id AND j.config_revision=s.revision WHERE s.kind='file_config_snapshot' AND j.capture_id=?").get(id);
+      const frozen=this.files.store.db.prepare("SELECT s.revision AS fingerprint,s.metadata_json AS receipt FROM file_control_state s JOIN file_jobs j ON j.capture_id=s.item_id AND j.config_revision=s.revision WHERE s.kind='file_config_snapshot' AND j.capture_id=?").get(id);
       if(frozen)return {fingerprint:String(frozen.fingerprint),receipt:JSON.parse(String(frozen.receipt)) as Record<string,unknown>};
     }
     const epoch=JSON.stringify([this.saved.revision,this.options.analysisRevision?.(),this.runtime.registry.list().map(processorContract),this.runtime.recipes.list(),this.runtime.outputs.list()]);
@@ -328,8 +328,9 @@ export class FileProcessing {
       const input=JSON.parse(String(row.input));if(!this.exists(id,String(input.revision),phase))this.engine.cancel(String(row.id));
     }
     if(phase==='pipeline'){
-      db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL WHERE capture_id=? AND state IN ('waiting','blocked','failed','running')").run(id);
-      db.prepare("UPDATE item_artifacts SET content_text='waiting',metadata_json=json_set(metadata_json,'$.state','waiting') WHERE kind='file_step' AND item_id=? AND content_text IN ('failed','running')").run(id);
+      if(db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL WHERE capture_id=? AND state IN ('blocked','failed','running')").run(id).changes)recordUpsertChange(db,id);
+      else db.prepare("UPDATE file_jobs SET attempts=0,available_at=0,error=NULL WHERE capture_id=? AND state='waiting'").run(id);
+      db.prepare("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=json_set(metadata_json,'$.state','waiting') WHERE kind='file_step' AND item_id=? AND content_text IN ('failed','running')").run(id);
     }else db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=? AND (summary_state IN ('failed','running') OR state!='succeeded' AND summary_state='blocked')").run(id);
     const job=db.prepare('SELECT state,summary_state,auto_eligible FROM file_jobs WHERE capture_id=?').get(id);
     if(job?.auto_eligible&&(phase==='pipeline'?job.state==='waiting':job.state==='succeeded'&&job.summary_state==='waiting'))this.enqueue(id,phase);
@@ -450,7 +451,8 @@ export class FileProcessing {
       // reserved by the worker and is never reused.
       if(interrupted)this.mediaCalls.erased(call.requestId);
       this.engine.retry(call.stepId,false);
-      db.prepare("UPDATE file_jobs SET state='waiting',available_at=0,error=NULL WHERE capture_id=? AND state IN ('blocked','waiting','failed') AND (error IS NULL OR error IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))").run(call.captureId);
+      if(db.prepare("UPDATE file_jobs SET state='waiting',available_at=0,error=NULL WHERE capture_id=? AND state IN ('blocked','failed') AND (error IS NULL OR error IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))").run(call.captureId).changes)recordUpsertChange(db,call.captureId);
+      else db.prepare("UPDATE file_jobs SET available_at=0,error=NULL WHERE capture_id=? AND state='waiting' AND (error IS NULL OR error IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))").run(call.captureId);
       if(own)db.exec('COMMIT');
       this.log(succeeded?'file.recovered':'file.interrupted',call.captureId,{operation:'file_process',category:'interrupted'},'info');
       return call.captureId;
@@ -533,7 +535,9 @@ export class FileProcessing {
     this.manualCancellation=true;try{
     for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND state NOT IN ('succeeded','cancelled','superseded')").all('file:'+id))this.engine.cancel(String(row.id));
     }finally{this.manualCancellation=false;}
+    const prevCancelState=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;
     db.prepare("UPDATE file_jobs SET state=CASE WHEN state='succeeded' THEN state ELSE 'cancelled' END,summary_state=CASE WHEN summary_state='succeeded' THEN summary_state ELSE 'cancelled' END,error='cancelled' WHERE capture_id=?").run(id);
+    if(prevCancelState&&prevCancelState!=='succeeded'&&prevCancelState!=='cancelled')recordUpsertChange(db,id);
     this.files.releaseSnapshotInput(id);this.log('file.cancelled',id,{operation:'file_process'});return {state:'cancelled',...this.cancellation(id)};
   }
   /** Publication is cancelled immediately; an issued processor may still finish remotely. */
@@ -573,11 +577,11 @@ export class FileProcessing {
    * enrollment does not execute a model or lift a semantic withdrawal. */
   refreshSummaryReceipt(id:string){
     const job=this.files.store.db.prepare('SELECT state,summary_state,auto_eligible FROM file_jobs WHERE capture_id=?').get(id);
-    if(!this.closing&&!this.stopping&&job?.auto_eligible&&job.state==='succeeded'&&job.summary_state==='waiting'&&!this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))this.enqueue(id,'summary');
+    if(!this.closing&&!this.stopping&&job?.auto_eligible&&job.state==='succeeded'&&job.summary_state==='waiting'&&!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))this.enqueue(id,'summary');
   }
   private semanticCallStarted(id:string){
     const nowIso=new Date().toISOString();
-    this.files.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_semantic_call','1','','{}',1,?,?)").run(`fsc:${id}`,id,nowIso,nowIso);
+    this.files.store.db.prepare("INSERT OR IGNORE INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_semantic_call','1','','{}',1,?,?)").run(`fsc:${id}`,id,nowIso,nowIso);
   }
   private withAttribution(records:CaptureRecord[]):ContextRecord[]{
     return records.map(record=>{const pin=record.provenance?.sourceId?this.files.sources.contexts.identity(record.provenance.sourceId):undefined;
@@ -598,20 +602,20 @@ export class FileProcessing {
     if(db.prepare("SELECT 1 FROM file_jobs WHERE capture_id=? AND (state='running' OR summary_state='running')").get(id))throw new StoreError('File processing is active',409);
     const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
-    const intentChanged=this.rememberModelIntent(id,stage==='summary'?'summary':'pipeline');if(intentChanged&&stage!=='summary')db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='media_model_intent'").run(`mmi:${id}:summary`);
+    const intentChanged=this.rememberModelIntent(id,stage==='summary'?'summary':'pipeline');if(intentChanged&&stage!=='summary')db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='media_model_intent'").run(`mmi:${id}:summary`);
     if(override){
       if(stage!=='diarize'||!db.prepare("SELECT 1 FROM file_artifacts WHERE id=? AND capture_id=? AND kind='transcript' AND current=1").get(override.artifactId,id))throw new StoreError('Current raw transcript required for scoped diarization',409);
-      if(override.options){const options=fileDiarizationOptionsSchema.parse(override.options);if(options.processor!=='audio.diarize')throw new StoreError('The selected diarization processor is unavailable',409);const nowIso=new Date().toISOString();db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_diarization_override','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`fdo:${id}`,id,JSON.stringify(options),nowIso,nowIso);}
-      else db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='file_diarization_override'").run(`fdo:${id}`);
+      if(override.options){const options=fileDiarizationOptionsSchema.parse(override.options);if(options.processor!=='audio.diarize')throw new StoreError('The selected diarization processor is unavailable',409);const nowIso=new Date().toISOString();db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_diarization_override','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`fdo:${id}`,id,JSON.stringify(options),nowIso,nowIso);}
+      else db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='file_diarization_override'").run(`fdo:${id}`);
       this.configurationCache.clear();
     }
     if(confirmUnknown)for(const row of waits){const cur=this.processorWaitMap.get(row.resource_key);if(cur?.token===row.token)this.processorWaitMap.delete(row.resource_key);}
-    db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").run(`fsw:${id}`);
+    db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").run(`fsw:${id}`);
     if(stage==='summary'){
       db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=?").run(id);
-      if(!reuseMatchingSteps){db.prepare("DELETE FROM item_artifacts WHERE kind='file_summary_page' AND item_id=?").run(id);if(!intentChanged)for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-summary' AND active=1 AND kind LIKE 'file-step.%'").all('file:'+id))this.engine.retry(String(row.id),true);}
+      if(!reuseMatchingSteps){db.prepare("DELETE FROM item_outputs WHERE kind='file_summary_page' AND item_id=?").run(id);if(!intentChanged)for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-summary' AND active=1 AND kind LIKE 'file-step.%'").all('file:'+id))this.engine.retry(String(row.id),true);}
     }
-    else {if(stage==='transcribe')db.prepare('UPDATE file_jobs SET policy_json=NULL,config_revision=NULL,reuse_allowed=? WHERE capture_id=?').run(Number(reuseMatchingSteps&&!retired),id);this.membershipVersion++;db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=?").run(id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?"DELETE FROM item_artifacts WHERE kind='file_step' AND item_id=?":"DELETE FROM item_artifacts WHERE kind='file_step' AND item_id=? AND revision!='extract'").run(id);}
+    else {if(stage==='transcribe')db.prepare('UPDATE file_jobs SET policy_json=NULL,config_revision=NULL,reuse_allowed=? WHERE capture_id=?').run(Number(reuseMatchingSteps&&!retired),id);this.membershipVersion++;const prevRetryState=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=?").run(id);if(prevRetryState&&prevRetryState!=='waiting')recordUpsertChange(db,id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?"DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=?":"DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=? AND revision!='extract'").run(id);}
     // An explicit retry also clears an unfinished child's provider backoff.
     if(!intentChanged&&stage!=='summary')for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-pipeline' AND active=1 AND generation=? AND kind LIKE 'file-step.%' AND state NOT IN ('succeeded','running') AND (?=0 OR json_extract(input,'$.name')!='extract')").all('file:'+id,this.configuration(id,'pipeline').fingerprint,Number(stage==='diarize')))this.engine.retry(String(row.id),true);
     const prior=this.engine.list({operationId:'file:'+id,kind:stage==='summary'?'files.summary':'files.pipeline',limit:100}).items.find(step=>this.validStep(step,stage==='summary'?'summary':'pipeline'));if(prior&&!intentChanged)this.engine.retry(prior.id,true);
@@ -628,7 +632,7 @@ export class FileProcessing {
     const job=this.files.store.db.prepare('SELECT policy_json,config_revision FROM file_jobs WHERE capture_id=?').get(id);
     const applied=job?.policy_json?JSON.parse(String(job.policy_json)) as AppliedFilePolicy:null,current=this.scopedPolicy(id,selectFilePolicy(this.policy(),sourceId,mimeType??'application/octet-stream',this.saved.revision));
     const processor=this.runtime.registry.list().find(p=>p.id===(applied??current).profile.processorId);
-    return {hasOriginal,capabilities:{dialogue:processor?.dialogue===true,summary:!!processor&&processor.allowSummary!==false},snapshots:this.files.store.db.prepare("SELECT revision AS fingerprint,metadata_json AS receipt FROM item_artifacts WHERE kind='file_config_snapshot' AND item_id=? ORDER BY rowid DESC LIMIT 100").all(id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(String(row.receipt))})),applied,
+    return {hasOriginal,capabilities:{dialogue:processor?.dialogue===true,summary:!!processor&&processor.allowSummary!==false},snapshots:this.files.store.db.prepare("SELECT revision AS fingerprint,metadata_json AS receipt FROM file_control_state WHERE kind='file_config_snapshot' AND item_id=? ORDER BY rowid DESC LIMIT 100").all(id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(String(row.receipt))})),applied,
       executionFingerprint:job?.config_revision??null,current};
   }
   match(raw:unknown){const q=z.object({sourceId:z.string().min(1).max(128),mimeType:z.string().regex(/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/)}).strict().parse(raw);return selectFilePolicy(this.policy(),q.sourceId,q.mimeType,this.saved.revision);}
@@ -644,7 +648,7 @@ export class FileProcessing {
         scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(v.source_id)||
         scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!withinEvidenceScope(record,scope))
         throw new StoreError('Selected file is unavailable or outside the permitted scope',409);
-      const temporary=manifest.item.layer==='snapshot'?this.files.store.db.prepare("SELECT content_text AS object_hash FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`):undefined;
+      const temporary=manifest.item.layer==='snapshot'?this.files.store.db.prepare("SELECT content_text AS object_hash FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`):undefined;
       const hash=v.object_hash??(temporary?String(temporary.object_hash):undefined);
       if(hash){
         try{if(hash!==manifest.sha256||this.files.store.assets.get(hash).bytes!==manifest.sizeBytes||!this.files.store.assets.retained(hash))throw Error();}
@@ -654,7 +658,7 @@ export class FileProcessing {
     access?.(ids,scope);
   }
   private requiresOriginal(id:string){
-    return this.files.detail(id,false).item.layer==='snapshot'&&!this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`);
+    return this.files.detail(id,false).item.layer==='snapshot'&&!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`);
   }
   private assertMaintenanceDependencies(ids:readonly string[],access?:MaintenanceAccess){
     const records=this.files.store.evidenceMetadata(ids),byId=new Map(records.map(record=>[record.id,record]));
@@ -742,7 +746,7 @@ export class FileProcessing {
         if(this.options.modelAuthority&&!this.options.modelAuthority.ownerIntent?.(item.id))throw new StoreError('Explicit model processing intent is required',409);
         const queued=this.retry(item.id,'transcribe',!this.imageControl?.owns(item.id));
         if(!queued.queued)throw new StoreError('Selected file cannot be processed',409);
-        if(item.requiresOriginal)db.prepare("UPDATE file_jobs SET state='blocked',error='snapshot_input_expired' WHERE capture_id=?").run(item.id);
+        if(item.requiresOriginal&&db.prepare("UPDATE file_jobs SET state='blocked',error='snapshot_input_expired' WHERE capture_id=?").run(item.id).changes)recordUpsertChange(db,item.id);
       }
       tasks.saveResult(task.id,task.revision,{queued:ids.length},dependencies,current);
       if(own)db.exec('COMMIT');
@@ -767,8 +771,9 @@ export class FileProcessing {
     if(phase==='summary'){db.prepare('UPDATE file_jobs SET summary_state=?,error=? WHERE capture_id=?').run(state,['running','succeeded','blocked'].includes(state)&&step.error!=='processor_still_running'?null:step.error??null,id);return;}
     const previous=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;
     db.prepare('UPDATE file_jobs SET state=?,attempts=?,available_at=?,error=? WHERE capture_id=?').run(state,step.attempts,step.availableAt,step.error??null,id);
+    if(previous!==undefined&&previous!==state)recordUpsertChange(db,id);
     if(['failed','cancelled','superseded'].includes(state)&&['unsupported_format','processing_limit','cancelled','input_changed'].includes(step.error??''))this.files.releaseSnapshotInput(id);
-    if(state==='succeeded'){const withdrawn=db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`);db.prepare("UPDATE file_jobs SET stage='indexed',summary_state=? WHERE capture_id=?").run(withdrawn?'cancelled':'waiting',id);if(previous!=='succeeded')this.invalidate(id);if(!withdrawn)this.enqueue(id,'summary',step.id);}
+    if(state==='succeeded'){const withdrawn=db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`);db.prepare("UPDATE file_jobs SET stage='indexed',summary_state=? WHERE capture_id=?").run(withdrawn?'cancelled':'waiting',id);if(previous!=='succeeded')this.invalidate(id);if(!withdrawn)this.enqueue(id,'summary',step.id);}
   }
   private optionalSummary(id:string){
     try{
@@ -804,7 +809,7 @@ export class FileProcessing {
   private enqueue(id:string,phase:'pipeline'|'summary',parentId?:string){
     const job=this.files.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(id);if(!job)return;
     const configuration=this.configuration(id,phase),revision=configuration.fingerprint;
-    if(!this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_config_snapshot'").get(`fcs:${id}:${revision}`)){const receipt=JSON.stringify(configuration.receipt),nowIso=new Date().toISOString();this.files.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_config_snapshot',?,'',?,1,?,?)").run(`fcs:${id}:${revision}`,id,revision,receipt,nowIso,nowIso);}
+    if(!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_config_snapshot'").get(`fcs:${id}:${revision}`)){const receipt=JSON.stringify(configuration.receipt),nowIso=new Date().toISOString();this.files.store.db.prepare("INSERT OR IGNORE INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_config_snapshot',?,'',?,1,?,?)").run(`fcs:${id}:${revision}`,id,revision,receipt,nowIso,nowIso);}
     if(phase==='summary'&&!parentId)parentId=this.engine.list({operationId:'file:'+id,kind:'files.pipeline',limit:100}).items.find(step=>step.state==='succeeded')?.id;
     const inputFingerprint=phase==='summary'?fileSummaryInputFingerprint(this.files,id):undefined,ownerIntentId=this.modelIntent(id,phase);
     const existing=this.engine.list({operationId:'file:'+id,kind:'files.'+phase,limit:100}).items.find(step=>this.validStep(step,phase));
@@ -818,7 +823,7 @@ export class FileProcessing {
     const summaryRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM file_artifacts WHERE kind='summary' AND current=1").get() as {n:number;s:number};
     const transcriptRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM file_artifacts WHERE kind IN ('transcript','dialogue','refined-dialogue','corrected-dialogue','text','image-text') AND current=1").get() as {n:number;s:number};
     const chunkRow=db.prepare('SELECT COUNT(*) n,COALESCE(MAX(rowid),0) m FROM file_chunks').get() as {n:number;m:number};
-    const overrideRow=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u FROM item_artifacts WHERE kind IN ('file_semantic_withdrawal','file_diarization_override')").get() as {n:number;u:string};
+    const overrideRow=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u FROM file_control_state WHERE kind IN ('file_semantic_withdrawal','file_diarization_override')").get() as {n:number;u:string};
     return `${summaryRow.n}:${summaryRow.s}|${transcriptRow.n}:${transcriptRow.s}|${chunkRow.n}:${chunkRow.m}|${overrideRow.n}:${overrideRow.u}`;
   }
   /** Intake discovery only; all claims, retry waits and provider execution live in the engine. */
@@ -828,7 +833,7 @@ export class FileProcessing {
     this.startMediaReconciliation();
     this.imageControl?.prepare();
     for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE auto_eligible=1 AND state NOT IN ('succeeded','cancelled','skipped') AND (error IS NULL OR error!='file_processor_version_unavailable') AND policy_json IS NOT NULL").all()){
-      if(this.retiredAudioVersion(String(row.capture_id)))this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);
+      if(this.retiredAudioVersion(String(row.capture_id))){const changed=this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=? AND state IS NOT 'waiting'").run(row.capture_id).changes;if(changed)recordUpsertChange(this.files.store.db,String(row.capture_id));else this.files.store.db.prepare('UPDATE file_jobs SET error=NULL,available_at=0 WHERE capture_id=?').run(row.capture_id);}
     }
     const driftWatermark=this.readSummaryDriftWatermark();
     if(driftWatermark!==this.summaryDriftWatermark){
@@ -838,7 +843,7 @@ export class FileProcessing {
           ?parsed.transcriptFingerprint!==fileSummaryTranscriptFingerprint(this.files,id)
           :!fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
         if(transcriptChanged){
-          if(this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))this.files.store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary'").run(id);
+          if(this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`)){if(this.files.store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary' AND current=1").run(id).changes)recordUpsertChange(this.files.store.db,id);}
           else invalidateFileSummary(this.files.store,id);
         }
       }
@@ -847,7 +852,7 @@ export class FileProcessing {
     if(this.options.mediaAssets)for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE auto_eligible=1 AND state='blocked' AND error='model_missing'").all()){
       const id=String(row.capture_id);if(this.imageControl?.owns(id))continue;const file=this.files.detail(id,false),applied=this.scopedPolicy(id,selectFilePolicy(this.policy(),file.sourceId,file.item.mimeType??'application/octet-stream',this.saved.revision));
       const resolved=fileConfiguration(this.saved,file.sourceId,file.item.mimeType??'application/octet-stream',this.runtime.registry,applied);
-      if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role)))this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(id);
+      if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role))&&this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(id).changes)recordUpsertChange(this.files.store.db,id);
     }
     this.reconcileConfigurations();this.reconcileSummaryMembership();
     for(const row of this.files.store.db.prepare("SELECT DISTINCT p.id FROM jobs p JOIN jobs child ON child.operation_id=p.operation_id AND child.active=1 WHERE p.active=1 AND p.kind='files.pipeline' AND p.state='waiting' AND child.kind LIKE 'file-step.%' AND child.state='failed' AND child.error='recovery_window_exhausted'").all()){
@@ -855,11 +860,12 @@ export class FileProcessing {
     }
     // A confirmed response can release a newer configuration that waited behind it.
     // Unknown calls retain their row, and user-cancelled jobs never match this transition.
-    for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE error IN ('processor_still_running','processor_response_unknown') AND (state='blocked' OR summary_state='blocked')").all())if(!this.processorWaits(String(row.capture_id)).length)this.files.store.db.prepare("UPDATE file_jobs SET state=CASE WHEN state='blocked' THEN 'waiting' ELSE state END,summary_state=CASE WHEN summary_state='blocked' THEN 'waiting' ELSE summary_state END,error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);
+    for(const row of this.files.store.db.prepare("SELECT capture_id,state FROM file_jobs WHERE error IN ('processor_still_running','processor_response_unknown') AND (state='blocked' OR summary_state='blocked')").all())if(!this.processorWaits(String(row.capture_id)).length){this.files.store.db.prepare("UPDATE file_jobs SET state=CASE WHEN state='blocked' THEN 'waiting' ELSE state END,summary_state=CASE WHEN summary_state='blocked' THEN 'waiting' ELSE summary_state END,error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);if(row.state==='blocked')recordUpsertChange(this.files.store.db,String(row.capture_id));}
     const ordered=orderFileJobsDualLane(selectDualLaneFileJobs(this.files.store.db,Date.now()).filter(job=>{
       if(this.imageControl?.owns(job.captureId))return false;
       if(isCaptureShadowed(this.files.store,job.captureId)){
         this.files.store.db.prepare("UPDATE file_jobs SET state='superseded',summary_state='superseded',error='shadowed_duplicate' WHERE capture_id=?").run(job.captureId);
+        if(job.state!=='superseded')recordUpsertChange(this.files.store.db,job.captureId);
         return false;
       }
       return true;
@@ -875,7 +881,7 @@ export class FileProcessing {
   }
   private validInput(input:Record<string,unknown>,phase:'pipeline'|'summary'){
     const id=String(input.captureId);
-    return input.ownerIntentId===this.modelIntent(id,phase)&&this.exists(id,String(input.revision),phase)&&(phase!=='summary'||!this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`)&&input.inputFingerprint===fileSummaryInputFingerprint(this.files,id));
+    return input.ownerIntentId===this.modelIntent(id,phase)&&this.exists(id,String(input.revision),phase)&&(phase!=='summary'||!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`)&&input.inputFingerprint===fileSummaryInputFingerprint(this.files,id));
   }
   private validStep(step:ExecutionStep,phase:'pipeline'|'summary'){return this.validInput(step.input,phase);}
   artifact(id:string){
@@ -898,8 +904,11 @@ export class FileProcessing {
   private transcript(id:string):Transcript{return transcriptSchema.parse(this.artifact(id).transcript);}
   private saveArtifact(id:string,kind:string,payload:unknown,revision:string,transcript?:Transcript){
     const db=this.files.store.db,artifactId=randomUUID(),json=JSON.stringify(payload);
+    const retired=(db.prepare('SELECT id FROM file_artifacts WHERE capture_id=? AND kind=? AND current=1').all(id,kind) as {id:string}[]).map(r=>r.id);
     db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind=?').run(id,kind);
+    if(retired.length)recordActionChunkChangesForArtifacts(db,retired);
     db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifactId,id,kind,new Date().toISOString(),revision,json);
+    recordUpsertChange(db,id);
     if(transcript){
       writeFileTranscriptChunks(this.files.store,id,artifactId,transcript,{kind});
       // This is a projection over the current head. It never claims semantic
@@ -907,7 +916,7 @@ export class FileProcessing {
       if(['text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue'].includes(kind)){
         const coverage=!transcript.segments.length?'catalog':transcript.extraction?transcript.extraction.status==='ready'?'full':'lightweight':transcript.coverage&&transcript.coverage!=='full'?'lightweight':'full';
         const now=new Date().toISOString();
-        db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        db.prepare(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
           VALUES(?,'','file_coverage','1',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,updated_at=excluded.updated_at`)
           .run(`file_coverage:${id}`,coverage,now,now);
       }
@@ -924,7 +933,7 @@ export class FileProcessing {
   private async step(id:string,name:string,processor:string,version:string,key:unknown,revision:string,execute:(signal:AbortSignal,request?:MediaRequestIdentity)=>Promise<unknown>,save:(value:any)=>string,reuseByContent=false,issuedCall=true,callPolicy:ExecutionPolicy=EXECUTION_POLICIES.localProcessing){
     this.assertOpen();
     const installationEpoch=this.runtime.registry.epochs.get(processor),stageKey=processor+'@'+version,stageEpoch=this.runtime.recipes.epochs.get(stageKey);
-    const db=this.files.store.db,fingerprint=sha256(JSON.stringify(key)),rawOld=db.prepare("SELECT content_text AS state,metadata_json FROM item_artifacts WHERE id=? AND kind='file_step'").get(`fstp:${id}:${name}`) as {state:string;metadata_json:string}|undefined;
+    const db=this.files.store.db,fingerprint=sha256(JSON.stringify(key)),rawOld=db.prepare("SELECT content_text AS state,metadata_json FROM pipeline_work_queue WHERE id=? AND kind='file_step'").get(`fstp:${id}:${name}`) as {state:string;metadata_json:string}|undefined;
     const oldMeta=rawOld?JSON.parse(rawOld.metadata_json) as {fingerprint:string;artifact_id:string|null;attempts:number}:undefined;
     const old:Step|undefined=rawOld?{fingerprint:oldMeta!.fingerprint,state:rawOld.state,artifact_id:oldMeta!.artifact_id,attempts:oldMeta!.attempts}:undefined;
     const descriptor=this.runtime.registry.list().find(p=>p.id===processor);
@@ -957,7 +966,7 @@ export class FileProcessing {
     const endpoint=descriptor&&(descriptor.serviceKind==='asr'||descriptor.stage==='diarize')&&isLoopback(settings.endpoint)?settings.endpoint:undefined;
     const stepId=sha256(JSON.stringify(['file-step',id,name,fingerprint,...(this.modelIntent(id,'pipeline')?[this.modelIntent(id,'pipeline')]:[])])),started=performance.now(),requestId=this.options.diagnostics?.requestId()??randomUUID(),timeoutMs=callPolicy===EXECUTION_POLICIES.modelCall?null:this.saved.settings.timeoutMs;
     const nowIso=new Date().toISOString(),retainedArtifactId=old&&old.fingerprint===fingerprint&&cached?old.artifact_id:null;
-    db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_step',?,'waiting',?,1,?,?)
+    db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_step',?,'waiting',?,1,?,?)
       ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
       .run(`fstp:${id}:${name}`,id,name,JSON.stringify({processor,version,fingerprint,state:old?.state??'waiting',attempts:old?.attempts??0,artifact_id:retainedArtifactId,error:null,updated_at:nowIso}),nowIso,nowIso);
     return this.engine.runStep({id:stepId,operationId:'file:'+id,kind:'file-step',pool:'file-work',input:{captureId:id,name,fingerprint,...(this.modelIntent(id,'pipeline')?{ownerIntentId:this.modelIntent(id,'pipeline')}:{})},generation:{slot:'file-pipeline',version:this.modelGeneration(id,'pipeline',revision)},signal:active.signal,policy:issuedCall?callPolicy:EXECUTION_POLICIES.deterministic,...(endpoint?{resourceKeys:[this.processorAdmission.resourceKey(endpoint)],admit:()=>{const preparing=this.preparationWait(descriptor!,endpoint);if(preparing)return preparing;try{this.processorAdmission.check(endpoint);}catch(error){if(error instanceof ProviderFailure)return new ExecutionFailure('waiting',error.details.code,error.details.retryAfterMs);throw error;}}}:{}),classify:error=>error instanceof StoreError&&error.statusCode===409?new ExecutionFailure('blocked','processor_not_configured'):error instanceof StoreError&&error.statusCode===413?new ExecutionFailure('permanent','processing_limit'):error instanceof StoreError&&error.statusCode===422?new ExecutionFailure('permanent','unsupported_format'):new ExecutionFailure('permanent','step_failed'),timeoutMs,cached:Boolean(cached),initialAttempts:old?.fingerprint===fingerprint?old.attempts:0,validate:()=>this.exists(id,revision)&&extractionCurrent(),
@@ -980,12 +989,12 @@ export class FileProcessing {
         if(stageEpoch&&!this.runtime.recipes.epochs.matches(stageKey,stageEpoch))throw new ExecutionFailure('blocked','processor_instance_unavailable');
         if(installationEpoch&&!this.runtime.registry.epochs.matches(processor,installationEpoch))throw new ExecutionFailure('blocked','processor_instance_unavailable');
         const artifactId=save(value);
-        if(reused)db.prepare("UPDATE file_artifacts SET json=json_set(json,'$.reuse',json(?)) WHERE id=?").run(JSON.stringify({kind:'same-original-extraction',processor,version,fingerprint}),artifactId);
-        db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.artifact_id',?) WHERE id=? AND kind='file_step'").run(artifactId,`fstp:${id}:${name}`);this.completeMediaStep(stepId);this.invalidate(id);
+        if(reused){db.prepare("UPDATE file_artifacts SET json=json_set(json,'$.reuse',json(?)) WHERE id=?").run(JSON.stringify({kind:'same-original-extraction',processor,version,fingerprint}),artifactId);recordUpsertChange(db,id);}
+        db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.artifact_id',?) WHERE id=? AND kind='file_step'").run(artifactId,`fstp:${id}:${name}`);this.completeMediaStep(stepId);this.invalidate(id);
         this.log('file.step.completed',id,{operation:name as Operation,requestId,durationMs:performance.now()-started});
       },
-      read:()=>{if(!extractionCurrent())return;const row=db.prepare("SELECT json_extract(metadata_json,'$.artifact_id') AS artifact_id FROM item_artifacts WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").get(`fstp:${id}:${name}`,fingerprint);return validCachedArtifact(row?.artifact_id?String(row.artifact_id):undefined);},
-      project:step=>{if(!this.exists(id,revision))return;const ts=new Date().toISOString();db.prepare("UPDATE item_artifacts SET content_text=?,metadata_json=json_set(metadata_json,'$.state',?,'$.attempts',?,'$.error',?,'$.updated_at',?),updated_at=? WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").run(step.state,step.state,step.attempts,step.error??null,ts,ts,`fstp:${id}:${name}`,fingerprint);if(step.state==='running')db.prepare('UPDATE file_jobs SET stage=? WHERE capture_id=?').run(name,id);if(step.state==='failed')this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');},
+      read:()=>{if(!extractionCurrent())return;const row=db.prepare("SELECT json_extract(metadata_json,'$.artifact_id') AS artifact_id FROM pipeline_work_queue WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").get(`fstp:${id}:${name}`,fingerprint);return validCachedArtifact(row?.artifact_id?String(row.artifact_id):undefined);},
+      project:step=>{if(!this.exists(id,revision))return;const ts=new Date().toISOString();db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.state',?,'$.attempts',?,'$.error',?,'$.updated_at',?),updated_at=? WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").run(step.state,step.state,step.attempts,step.error??null,ts,ts,`fstp:${id}:${name}`,fingerprint);if(step.state==='running')db.prepare('UPDATE file_jobs SET stage=? WHERE capture_id=?').run(name,id);if(step.state==='failed')this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');},
     });
   }
   private executionSettings(id:string,phase:'pipeline'|'summary'){
@@ -1026,7 +1035,7 @@ export class FileProcessing {
           const category='summary_disabled';this.log('file.blocked',id,{operation:'summary',category});return new ExecutionFailure('blocked',category);
         }
       }else{
-        if(this.files.detail(id,false).item.layer==='snapshot'&&!this.files.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`)&&(db.prepare('SELECT error FROM file_jobs WHERE capture_id=?').get(id)?.error==='snapshot_input_expired'||!this.files.store.db.prepare("SELECT 1 FROM item_artifacts s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${id}:extract`,this.configuration(id,'pipeline').fingerprint)))return new ExecutionFailure('blocked','snapshot_input_expired');
+        if(this.files.detail(id,false).item.layer==='snapshot'&&!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`)&&(db.prepare('SELECT error FROM file_jobs WHERE capture_id=?').get(id)?.error==='snapshot_input_expired'||!this.files.store.db.prepare("SELECT 1 FROM pipeline_work_queue s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${id}:extract`,this.configuration(id,'pipeline').fingerprint)))return new ExecutionFailure('blocked','snapshot_input_expired');
         const processor=this.runtime.registry.get(processorId);
         try{this.runtime.recipes.resolve(defaultFileRecipe(processor),{semanticTurns:settings.semanticTurns,deduplicate:this.executionSettings(id,'pipeline').parameters.deduplicate!==false});this.runtime.outputs.get(defaultFileOutput(processor));}catch{return new ExecutionFailure('blocked','file_capability_unavailable');}
         if(processor.stage!=='extract'||!processor.mediaTypes.some(t=>t.endsWith('/')?mime.startsWith(t):t===mime||t.endsWith('/*')&&mime.startsWith(t.slice(0,-1))))return new ExecutionFailure('blocked','unsupported_format');
@@ -1075,8 +1084,10 @@ export class FileProcessing {
               },value=>{
                 const decoded=decodeOutput(value),transcript=decoded.transcript,coverage=transcriptCoverage(transcript);
                 if(mime.startsWith('audio/')&&transcript.durationMs>budget)throw new StoreError('Audio budget exceeded',413);
+                const retiredAll=(db.prepare('SELECT id FROM file_artifacts WHERE capture_id=? AND current=1').all(id) as {id:string}[]).map(r=>r.id);
                 db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=?').run(id);
-                db.prepare("UPDATE item_artifacts SET content_text='stale' WHERE kind='file_review' AND item_id=?").run(id);
+                if(retiredAll.length){recordActionChunkChangesForArtifacts(db,retiredAll);recordUpsertChange(db,id);}
+                db.prepare("UPDATE item_outputs SET content_text='stale' WHERE kind='file_review' AND item_id=?").run(id);
                 let audioQuality:FunasrAudioQuality|undefined;
                 if(processor.output?.id===funasrTranscriptOutput.id){
                   try{
@@ -1102,8 +1113,10 @@ export class FileProcessing {
                   if(Math.abs(data.durationMs-raw.durationMs)>2000)throw new StoreError('Diarization duration does not match the original',502);
                   if(data.expectedSpeakers!==settings.speakerCount)throw new StoreError('Diarization speaker-count constraint was ignored',502);
                   if(settings.speakerMin!==null&&(data.declaredRange?.min!==settings.speakerMin||data.declaredRange?.max!==settings.speakerMax))throw new StoreError('Diarization range was ignored',502);
+                  const retiredDownstream=(db.prepare("SELECT id FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").all(id) as {id:string}[]).map(r=>r.id);
                   db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").run(id);
-                  db.prepare("UPDATE item_artifacts SET content_text='stale' WHERE kind='file_review' AND item_id=? AND content_text='proposed'").run(id);
+                  if(retiredDownstream.length){recordActionChunkChangesForArtifacts(db,retiredDownstream);recordUpsertChange(db,id);}
+                  db.prepare("UPDATE item_outputs SET content_text='stale' WHERE kind='file_review' AND item_id=? AND content_text='proposed'").run(id);
                   const slimDiarizePayload=response?{protocol:response.protocol,operation:response.operation,status:response.status,checkpointSha256:response.checkpoint.sha256,diarization:{...response.diarization,samples:[]}}:undefined;
                   const artifactId=this.saveArtifact(id,'diarization',{...data,samples:data.samples.map(({wavBase64,...sample})=>sample),complete:true,...(slimDiarizePayload?{output:{type:{id:funasrDialogueOutput.id,version:funasrDialogueOutput.version},payload:slimDiarizePayload},inputArtifacts:[extractId]}:{})},revision);
                   for(const sample of data.samples){const bytes=Buffer.from(sample.wavBase64,'base64');if(bytes.length>768*1024||bytes.subarray(0,4).toString()!=='RIFF'||bytes.subarray(8,12).toString()!=='WAVE')throw new StoreError('Invalid speaker sample',502);this.files.saveAsset(artifactId,`speaker_samples/${sample.speaker}.wav`,'audio/wav',bytes);}
@@ -1124,7 +1137,7 @@ export class FileProcessing {
               const aligned=alignDialogue(this.transcript(extractId),diarizationSchema.parse({...diarization,samples:[]}));
               return this.step(id,stage.name,stage.stage.id,stage.stage.version,[extractId,diarizeId,stage.stage],revision,async()=>aligned,result=>this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:false,inputArtifacts:[extractId,diarizeId],snapshot:file.item.layer==='snapshot'},revision,result),false,false);
             }
-            if(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))throw new ExecutionFailure('blocked','attribution_context_changed');
+            if(db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))throw new ExecutionFailure('blocked','attribution_context_changed');
             const alignId=dependencies.cleanup??read('align'),aligned=this.transcript(alignId),contextFingerprint=this.semanticContextFingerprint(id);
             return this.step(id,stage.name,stage.stage.id,stage.stage.version,[alignId,stage.stage,revision,...(contextFingerprint?[contextFingerprint]:[])],revision,async processorSignal=>{
               if(!this.options.analyze)throw new StoreError('A compatible language model is required for semantic turn grouping',409);
@@ -1134,7 +1147,7 @@ export class FileProcessing {
               const validateOutput:NonNullable<QueryInput['validateOutput']>=result=>{try{parseSemanticGrouping(aligned,result.answer);return undefined;}catch{return {code:'invalid_semantic_grouping',feedback:'Return ONLY {"groups":[[0,1],...]} directly as one JSON object. Include every supplied turn exactly once in its original order. Merge only adjacent turns with identical speaker, overlap and uncertain values; preserve all original text and attribution.'};}};
               const response=await this.runModelStage({operationId:step.operationId,captureId:id,stage:'semantic-turns',ownerIntentId:this.modelIntent(id,'pipeline')},processorSignal,authorizedSignal=>this.options.analyze!(this.withAttribution(records).map((r,i)=>({...r,ocrText:JSON.stringify({turnIndex:i,...aligned.segments[i]})})),turnGroupingPrompt(),this.snapshotAnalysisSettings(effective),authorizedSignal,this.analysisHost(id),validateOutput,{responseMode:'other',structuredAnswer:{allowBare:true,instructions:'Return ONLY {"groups":[[0,1],[2]]} directly as one JSON object.'}}));
               return parseSemanticGrouping(aligned,response.answer);
-            },result=>{if(contextFingerprint!==this.semanticContextFingerprint(id)||db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))throw new ExecutionFailure('stale','attribution_context_changed');return this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:true,inputArtifacts:[alignId],sourceContextFingerprint:contextFingerprint,snapshot:file.item.layer==='snapshot'},revision,result);},false,true,EXECUTION_POLICIES.modelCall);
+            },result=>{if(contextFingerprint!==this.semanticContextFingerprint(id)||db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))throw new ExecutionFailure('stale','attribution_context_changed');return this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:true,inputArtifacts:[alignId],sourceContextFingerprint:contextFingerprint,snapshot:file.item.layer==='snapshot'},revision,result);},false,true,EXECUTION_POLICIES.modelCall);
           },
         };return context;
       },artifactId=>{this.assertOpen();signal.throwIfAborted();if(!db.prepare('SELECT 1 FROM file_artifacts WHERE id=? AND capture_id=?').get(artifactId,id))throw new StoreError('File stage returned an unpublished artifact',422);if(!this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');});
@@ -1148,7 +1161,10 @@ export class FileProcessing {
           signal.throwIfAborted();if(!this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');
           const transcript=this.transcript(outputArtifact);
           writeFileTranscriptChunks(this.files.store,id,outputArtifact,transcript,{kind:'dialogue'});
-          db.prepare("UPDATE file_artifacts SET current=CASE WHEN id=? THEN 1 ELSE 0 END WHERE capture_id=? AND kind='dialogue'").run(outputArtifact,id);this.invalidate(id);
+          const flipped=(db.prepare("SELECT id FROM file_artifacts WHERE capture_id=? AND kind='dialogue' AND (id=? OR current=1)").all(id,outputArtifact) as {id:string}[]).map(r=>r.id);
+          db.prepare("UPDATE file_artifacts SET current=CASE WHEN id=? THEN 1 ELSE 0 END WHERE capture_id=? AND kind='dialogue'").run(outputArtifact,id);
+          if(flipped.length)recordActionChunkChangesForArtifacts(db,flipped);
+          recordUpsertChange(db,id);this.invalidate(id);
           if(own)db.exec('COMMIT');
         }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
       }
@@ -1213,7 +1229,7 @@ export class FileProcessing {
           signal.throwIfAborted();if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');
           const records=this.withAttribution(this.files.chunks(id,offset,20));if(!records.length)break;
           const fingerprint=sha256(JSON.stringify([revision,step.input.inputFingerprint,offset,records.map(record=>record.id)])),pageId=sha256(JSON.stringify(['file-summary-page',id,fingerprint,...(this.modelIntent(id,'summary')?[this.modelIntent(id,'summary')]:[])])),db=this.files.store.db;
-          const read=()=>{const row=db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='file_summary_page'").get(`fsp:${id}:${fingerprint}`);return row?JSON.parse(String(row.json)) as {answer:string;citationIds:string[]}:undefined;};
+          const read=()=>{const row=db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='file_summary_page'").get(`fsp:${id}:${fingerprint}`);return row?JSON.parse(String(row.json)) as {answer:string;citationIds:string[]}:undefined;};
           const page=await this.engine.runStep({id:pageId,operationId:step.operationId,kind:'file-step',pool:'file-work',policy:EXECUTION_POLICIES.modelCall,timeoutMs:null,
             input:{captureId:id,name:'summary',offset,fingerprint,...(this.modelIntent(id,'summary')?{ownerIntentId:this.modelIntent(id,'summary')}:{})},generation:{slot:'file-summary',version:this.modelGeneration(id,'summary',revision,step.input.inputFingerprint)},signal,validate:()=>this.validStep(step,'summary'),cached:Boolean(read()),
             execute:async()=>{
@@ -1223,13 +1239,13 @@ export class FileProcessing {
               if(!result.citations.length||result.citations.some(citation=>!allowed.has(citation.id)))throw new Error('Invalid summary citations');
               return {answer:result.answer,citationIds:result.citations.map(citation=>citation.id)};
             },
-            commit:result=>{const json=JSON.stringify(result),nowIso=new Date().toISOString();db.prepare("INSERT OR REPLACE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_summary_page',?,'',?,1,?,?)").run(`fsp:${id}:${fingerprint}`,id,fingerprint,json,nowIso,nowIso);},read,project:()=>{},
+            commit:result=>{const json=JSON.stringify(result),nowIso=new Date().toISOString();db.prepare("INSERT OR REPLACE INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_summary_page',?,'',?,1,?,?)").run(`fsp:${id}:${fingerprint}`,id,fingerprint,json,nowIso,nowIso);},read,project:()=>{},
           });
           if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');summaries.push(page);
         }
         signal.throwIfAborted();if(!this.validStep(step,'summary'))throw new ExecutionFailure('stale','input_changed');this.log('file.step.completed',id,{operation:'summary',durationMs:performance.now()-summaryStarted});return {sections:summaries,complete:true,inputFingerprint:step.input.inputFingerprint,transcriptFingerprint:fileSummaryTranscriptFingerprint(this.files,id)};
       }catch(error){this.assertOpen();if(this.cancellation(id).wait==='unknown')throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}  }
-  private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);const ctxArtifacts=collectContextArtifactsForCaptures(db,[id]);if(ctxArtifacts.length)onContextArtifactsDeleted(db,ctxArtifacts);db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'supersede',?)").run(id,new Date().toISOString());}
+  private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);recordSupersedeChange(db,id);}
   private analysisHost(id:string){const step=this.execution.getStore()?.step;return {operationId:step?.operationId??'file:'+id,jobId:id,requestId:randomUUID()};}
   async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode']}){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id);const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id),options?.validateOutput,options?.responseMode?{responseMode:options.responseMode}:undefined);}
   close(){return this.closing??=(async()=>{

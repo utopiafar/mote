@@ -19,7 +19,7 @@ export function registerArchiveExport(app:FastifyInstance,store:Store,files:File
     const versions=store.db.prepare('SELECT capture_id,manifest FROM file_versions ORDER BY capture_id').all() as {capture_id:string;manifest:string}[];
     const sources=(store.db.prepare('SELECT json FROM source_connections ORDER BY id').all() as {json:string}[]).map(r=>JSON.parse(r.json));
     const imported=(store.db.prepare("SELECT metadata_json AS json FROM items WHERE kind='archived_file' ORDER BY id").all() as {json:string}[]).map(r=>JSON.parse(r.json));
-    const attachments=store.db.prepare("SELECT item_id AS capture_id,content_text AS file_id FROM item_artifacts WHERE kind='capture_file' ORDER BY item_id,content_text").all();
+    const attachments=store.db.prepare("SELECT item_id AS capture_id,content_text AS file_id FROM file_control_state WHERE kind='capture_file' ORDER BY item_id,content_text").all();
     const derived=Object.fromEntries(['devices','memories','insights','conversations','todos'].map(table=>[table,(store.db.prepare(`SELECT json FROM ${table} ORDER BY id`).all() as {json:string}[]).map(r=>JSON.parse(r.json))]));
     add('metadata.json',Buffer.from(JSON.stringify({format:'mote-data-export',version:1,mode,exportedAt:new Date().toISOString(),captures,sources,...derived,importedFiles:imported,attachments,files:versions.map(r=>({captureId:r.capture_id,...JSON.parse(r.manifest)}))})));
     if(mode==='data'){

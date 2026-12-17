@@ -34,12 +34,6 @@ function materialSchema(db:DatabaseSync){
         device_id TEXT,first_at TEXT,last_at TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,min_visible_sequence INTEGER NOT NULL DEFAULT 1);
       DROP TABLE IF EXISTS material_index_garbage;
       DROP TRIGGER IF EXISTS material_search_delete;
-      CREATE TRIGGER material_search_delete BEFORE DELETE ON material_heads BEGIN
-        DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material' AND item_id=old.id);
-        DELETE FROM items_fts_keys WHERE kind='material' AND item_id=old.id;
-        DELETE FROM item_artifacts WHERE item_id=old.id AND kind IN ('material_searchable','material_index_request','material_coding_snapshot','material_coding_relation');
-        DELETE FROM context_annotations WHERE target_type='item' AND target_id=old.id;
-      END;
       CREATE INDEX IF NOT EXISTS material_heads_source ON material_heads(source_id,updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS material_heads_recent ON material_heads(retired,updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS material_heads_library_order ON material_heads(retired,COALESCE(last_at,updated_at) DESC,id DESC);
@@ -49,15 +43,8 @@ function materialSchema(db:DatabaseSync){
         text_length INTEGER NOT NULL,block_count INTEGER NOT NULL,member_count INTEGER NOT NULL,asset_count INTEGER NOT NULL,
         draft_hash TEXT,PRIMARY KEY(material_id,revision),UNIQUE(material_id,sequence));
       DROP TRIGGER IF EXISTS material_revision_delete;
-      CREATE TRIGGER material_revision_delete AFTER DELETE ON material_revisions BEGIN
-        DELETE FROM item_artifacts WHERE item_id=old.material_id AND revision=old.revision AND kind='material_coding_snapshot';
-      END;
       DROP TRIGGER IF EXISTS material_evidence_delete;
-      CREATE TRIGGER material_evidence_delete AFTER DELETE ON material_evidence BEGIN
-        DELETE FROM item_artifacts WHERE id='mat_ec:'||old.id AND kind='material_evidence_ctx';
-      END;
       DROP TABLE IF EXISTS material_owner_declarations;
-      DELETE FROM item_artifacts WHERE kind='material_owner_decl';
       DROP TABLE IF EXISTS material_coding_snapshots;
       CREATE TABLE IF NOT EXISTS material_block_payloads(hash TEXT PRIMARY KEY,text TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS material_block_versions(
@@ -87,25 +74,9 @@ function materialSchema(db:DatabaseSync){
       CREATE INDEX IF NOT EXISTS material_members_source ON material_members(kind,ref,material_id);
       DROP TRIGGER IF EXISTS material_block_asset_insert;
       DROP TRIGGER IF EXISTS material_block_asset_delete;
-      CREATE TRIGGER IF NOT EXISTS material_block_payload_delete AFTER DELETE ON material_blocks BEGIN
-        DELETE FROM material_block_payloads WHERE hash=old.payload_hash
-          AND NOT EXISTS(SELECT 1 FROM material_blocks WHERE payload_hash=old.payload_hash)
-          AND NOT EXISTS(SELECT 1 FROM material_block_versions WHERE payload_hash=old.payload_hash);
-      END;
+      DROP TRIGGER IF EXISTS material_block_payload_delete;
       DROP TRIGGER IF EXISTS material_block_version_delete;
-      CREATE TRIGGER material_block_version_delete AFTER DELETE ON material_block_versions BEGIN
-        DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material_block' AND item_id=CAST(old.id AS TEXT));
-        DELETE FROM items_fts_keys WHERE kind='material_block' AND item_id=CAST(old.id AS TEXT);
-        DELETE FROM material_block_payloads WHERE hash=old.payload_hash
-          AND NOT EXISTS(SELECT 1 FROM material_blocks WHERE payload_hash=old.payload_hash)
-          AND NOT EXISTS(SELECT 1 FROM material_block_versions WHERE payload_hash=old.payload_hash);
-      END;
-      -- A captures DELETE currently means user/privacy deletion or retention expiry. Physical
-      -- fragment compaction must use a separate path and preserve a lightweight source anchor.
-      CREATE TRIGGER IF NOT EXISTS material_capture_delete AFTER DELETE ON captures BEGIN
-        DELETE FROM material_heads WHERE id IN
-          (SELECT material_id FROM material_members WHERE kind='capture' AND ref='capture:'||old.id);
-      END;
+      DROP TRIGGER IF EXISTS material_capture_delete;
       DROP TABLE IF EXISTS material_index_requests;
       DROP TABLE IF EXISTS material_coding_relations;
     `);

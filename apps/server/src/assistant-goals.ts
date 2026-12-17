@@ -91,8 +91,8 @@ export class AssistantGoals {
 
  private autoArchivedCommitmentIds():Set<string>{
   const db=this.store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return new Set();
-  const rows=db.prepare(`SELECT item_id FROM item_artifacts
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_control_state'").get())return new Set();
+  const rows=db.prepare(`SELECT item_id FROM assistant_control_state
    WHERE kind='assistant_auto_archive' AND current=1 AND json_extract(metadata_json,'$.entityKind')='commitment'`).all() as {item_id:string}[];
   return new Set(rows.map(row=>row.item_id));
  }
@@ -261,7 +261,7 @@ export class AssistantGoals {
 
  /** Soft-archive stale unconfirmed commitments older than maxAgeDays without
   * an explicit future deadline or active follow-up rule. Stores reversible
-  * state in item_artifacts without fabricating commitment timeline events. */
+  * state in assistant_control_state without fabricating commitment timeline events. */
  autoArchiveExpiredCommitments(options:{maxAgeDays:number;timeZone?:string;nowIso?:string}):{archivedCommitmentIds:string[]}{
   const nowIso=options.nowIso??new Date(this.now()).toISOString();
   const nowMs=Date.parse(nowIso);
@@ -269,8 +269,8 @@ export class AssistantGoals {
   const maxAgeDays=Math.max(1,Math.floor(options.maxAgeDays));
   const maxAgeMs=maxAgeDays*86_400_000;
   const db=this.store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get())return {archivedCommitmentIds:[]};
-  const restoredStmt=db.prepare("SELECT current,json_extract(metadata_json,'$.restoredAt') AS restored_at FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive'");
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_control_state'").get())return {archivedCommitmentIds:[]};
+  const restoredStmt=db.prepare("SELECT current,json_extract(metadata_json,'$.restoredAt') AS restored_at FROM assistant_control_state WHERE id=? AND kind='assistant_auto_archive'");
   const archivedCommitmentIds:string[]=[];
   const activeCommitments=this.commitmentPage({kind:'all'});
   for(const item of activeCommitments){
@@ -322,7 +322,7 @@ export class AssistantGoals {
     reason,
     archivedAt:nowIso,
    });
-   db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+   db.prepare(`INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
     VALUES(?,?,'assistant_auto_archive',?,?,?,1,?,?)
     ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=1,updated_at=excluded.updated_at`)
     .run(artifactId,item.id,String(item.revision),reasonCode,metadata,nowIso,nowIso);
@@ -343,10 +343,10 @@ export class AssistantGoals {
   uuid.parse(id);
   const db=this.store.db;
   const commitArtifactId=`auto-archive:commitment:${id}`;
-  const commitRow=db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='assistant_auto_archive' AND current=1").get(commitArtifactId);
+  const commitRow=db.prepare("SELECT 1 FROM assistant_control_state WHERE id=? AND kind='assistant_auto_archive' AND current=1").get(commitArtifactId);
   if(commitRow){
    const at=new Date(this.now()).toISOString();
-   db.prepare("UPDATE item_artifacts SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,commitArtifactId);
+   db.prepare("UPDATE assistant_control_state SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,commitArtifactId);
    return {id,entityKind:'commitment',restored:true};
   }
   if(this.cards?.restoreAutoArchivedCard){

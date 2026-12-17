@@ -162,8 +162,20 @@ function parseAncestors(raw:string|undefined|null):AncestorEntry[]{
  return parsed.map(entry=>typeof entry==='string'?{op:entry}:entry);
 }
 
+export function syncActionJobForStep(db:DatabaseSync,stepId:string){
+ const hasActions=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_jobs'").get());
+ if(!hasActions)return;
+ const row=db.prepare('SELECT kind,state,attempts,input FROM jobs WHERE id=?').get(stepId) as {kind?:string;state?:string;attempts?:number;input?:string}|undefined;
+ if(!row||row.kind!=='actions.extract'||!row.input)return;
+ const status=row.state==='waiting'?'pending':row.state==='succeeded'?'completed':row.state;
+ db.prepare("UPDATE action_jobs SET status=?,attempts=? WHERE key=json_extract(?,'$.jobKey')").run(status??'pending',Number(row.attempts??0),row.input);
+}
 export function publishStepOperationChanges(db:DatabaseSync,stepId:string){
- const row=db.prepare('SELECT operation_id,ancestors_json,active FROM jobs WHERE id=?').get(stepId) as {operation_id?:string;ancestors_json?:string;active?:number}|undefined;
+ const row=db.prepare('SELECT operation_id,ancestors_json,active,kind,state,attempts,input FROM jobs WHERE id=?').get(stepId) as {operation_id?:string;ancestors_json?:string;active?:number;kind?:string;state?:string;attempts?:number;input?:string}|undefined;
+ if(row?.kind==='actions.extract'&&row.input&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_jobs'").get()){
+  const status=row.state==='waiting'?'pending':row.state==='succeeded'?'completed':row.state;
+  db.prepare("UPDATE action_jobs SET status=?,attempts=? WHERE key=json_extract(?,'$.jobKey')").run(status??'pending',Number(row.attempts??0),row.input);
+ }
  if(!row?.operation_id||!row.active)return;
  publishOperationChangeDb(db,row.operation_id);
  if(row.operation_id.startsWith('assistant-task:')||row.operation_id.startsWith('workflow:assistant:')||row.operation_id.startsWith('task:')){
