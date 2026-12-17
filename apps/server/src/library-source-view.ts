@@ -18,7 +18,7 @@ export function registerLibrarySourceView(app:FastifyInstance,{store,sources,mat
     const record=evidenceReader.archivedEvidence(['capture:'+id])[0];
     const p=record?.provenance;
     if(!record||!p?.sourceId||!p.externalId||!p.revision||p.deleted)return undefined;
-    const file=store.db.prepare('SELECT capture_id FROM file_versions WHERE capture_id=?').get(id);
+    const file=store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+id);
     const materialRef=evidenceReader.currentMemoryMaterialRef(record);
     return {type:'original' as const,captureId:id,deviceId:record.deviceId,sourceId:p.sourceId,sourceName:sourceName(p.sourceId),externalId:p.externalId,revision:p.revision,libraryVersion:storedCaptureLibraryVersion(store,id),sortAt:record.capturedAt,title:record.windowTitle,kind:record.source,layer:p.layer,metadata:p.metadata,attribution:record.attributionContext,...(file?{fileArchive:{captureId:id}}:{}),...(materialRef?{materialRef}:{})};
   };

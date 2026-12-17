@@ -164,10 +164,10 @@ export class AssistantIdeas{
    const batchDepsStmt=db.prepare("SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?))");
    const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
    const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
-   const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_members'").get());
-   const materialCapturesBatchStmt=hasMaterialMembers?db.prepare(`SELECT m.material_id,SUBSTR(m.ref,9) AS capture_id FROM material_members m
-    JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision
-    WHERE m.material_id IN (SELECT value FROM json_each(?)) AND m.kind='capture' AND SUBSTR(m.ref,1,8)='capture:'`):undefined;
+   const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get())&&Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get());
+   const materialCapturesBatchStmt=hasMaterialMembers?db.prepare(`SELECT h.item_id AS material_id,SUBSTR(m.target_id,9) AS capture_id FROM material_state h
+    JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+    WHERE h.kind='material_head' AND h.item_id IN (SELECT value FROM json_each(?)) AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'`):undefined;
    const shadowedCaptureIds=settings.dedupCrossSourceContent?listShadowedCaptureIds(this.store):new Set<string>();
    const seenMaterialIds=new Set<string>();
    const scoped=!unfiltered(scope);

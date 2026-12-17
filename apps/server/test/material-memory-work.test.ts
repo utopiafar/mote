@@ -246,7 +246,7 @@ test('named ready artifact admits partial material; pending, failed, missing, de
   work.observe(failed.id,['extracted-text'],{inputKey:failed.revision,change:'source'});assert.equal(work.readyForMemory(failed.ref),false);
   // Synthetic anchors are currently built by MaterialStore for archived members.
   // Removing the anchor simulates a source-item body not yet represented as evidence.
-  store.db.prepare('DELETE FROM material_evidence WHERE material_id=? AND revision=?').run(failed.id,failed.revision);
+  store.db.prepare("DELETE FROM material_state WHERE kind='material_evidence' AND item_id=? AND revision=?").run(failed.id,failed.revision);
   work.observe(failed.id,['source-body'],{inputKey:failed.revision,change:'source'});assert.equal(work.readyForMemory(failed.ref),false);
   assert.equal(work.readyForMemory(material.ref),false);
 });

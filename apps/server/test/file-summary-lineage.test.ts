@@ -31,7 +31,7 @@ async function fixture(t:import('node:test').TestContext,held=false,count=1){
   const correct=async(kind:'manual'|'review'|'speaker',offset=0)=>{
     const chunk=files.chunks(id,offset,1)[0],artifactId=chunk.fileEvidence!.artifactId;
     if(kind==='speaker'){reviews.nameSpeakers(id,{artifactId,names:{SPEAKER_0:'Generated participant'}});return;}
-    const originalText=String(store.db.prepare('SELECT text FROM file_chunks WHERE id=?').get(chunk.id)!.text);
+    const originalText=String(store.db.prepare('SELECT text FROM item_chunks WHERE id=?').get(chunk.id)!.text);
     if(kind==='manual'){reviews.correct(id,{artifactId,chunkId:chunk.id,originalText,correctedText:originalText.replace('is complete','is NOT complete')});return;}
     processing.analyze=async()=>({answer:JSON.stringify({suggestions:[{chunkId:chunk.id,original:'is complete',replacement:'is NOT complete',reason:'Generated exact correction'}]}),citations:[{id:chunk.id}]});
     const proposal=await reviews.propose(id,{kind:'terms',offset});reviews.confirm(id,proposal.id,{action:'accept',selected:[proposal.suggestions[0].id]});
@@ -56,7 +56,7 @@ for(const kind of ['manual','review','speaker'] as const){
     const fingerprint=fileSummaryInputFingerprint(f.files,f.id),replacement=f.processing.engine.list({operationId:'file:'+f.id,kind:'files.summary'}).items.find(step=>step.input.inputFingerprint===fingerprint)!;
     assert.ok(replacement,'updated evidence enrolls a replacement summary');await f.processing.engine.drain([replacement.id]);assert.equal(f.processing.engine.get(replacement.id)!.state,'succeeded');
     assert.notEqual(f.processing.engine.get(old.id)!.state,'succeeded');
-    assert.equal(f.store.db.prepare("SELECT 1 FROM file_artifacts WHERE kind='summary' AND json LIKE '%OBSOLETE_HELD_RESPONSE%'").get(),undefined);
+    assert.equal(f.store.db.prepare("SELECT 1 FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND metadata_json LIKE '%OBSOLETE_HELD_RESPONSE%'").get(),undefined);
     const current=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='summary') as any;assert.ok(current);assert.equal(current.inputFingerprint,fingerprint);assert.equal(f.calls(),2,'only the held original and the current replacement call are issued');
     assert.match(current.sections[0].answer,kind==='speaker'?/Generated participant/:/NOT complete/);
   });
@@ -67,11 +67,11 @@ test('changing a later page while the first page is held never publishes a mixed
   const current=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='summary') as any;
   assert.equal(current.sections.length,2);assert.match(current.sections[1].answer,/NOT complete 24/);
   assert.equal(current.inputFingerprint,fileSummaryInputFingerprint(f.files,f.id));
-  assert.equal(f.store.db.prepare("SELECT 1 FROM file_artifacts WHERE kind='summary' AND json LIKE '%OBSOLETE_HELD_RESPONSE%'").get(),undefined);
+  assert.equal(f.store.db.prepare("SELECT 1 FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND metadata_json LIKE '%OBSOLETE_HELD_RESPONSE%'").get(),undefined);
 });
 
 test('restart retires legacy summaries without pinned input lineage before exposing current completion',async t=>{
-  const f=await fixture(t);await f.processing.tick();f.store.db.prepare("UPDATE file_artifacts SET json=json_remove(json,'$.inputFingerprint') WHERE kind='summary'").run();
+  const f=await fixture(t);await f.processing.tick();f.store.db.prepare("UPDATE item_outputs SET metadata_json=json_remove(metadata_json,'$.inputFingerprint') WHERE kind='file_artifact' AND revision='summary'").run();
   await f.processing.close();const restarted=new FileProcessing(testScope(t),f.files,undefined,async records=>({answer:'Generated replacement after restart',citations:records.map(record=>({id:record.id}))}));
   try{restarted.prepare();assert.equal(f.files.detail(f.id).artifacts.some((a:any)=>a.kind==='summary'),false);await restarted.tick();const current=f.files.detail(f.id).artifacts.find((a:any)=>a.kind==='summary') as any;assert.equal(current.inputFingerprint,fileSummaryInputFingerprint(f.files,f.id));}finally{await restarted.close();}
 });

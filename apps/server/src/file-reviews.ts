@@ -14,7 +14,7 @@ import {recordActionChunkChangesForArtifacts,recordSupersedeChange,recordUpsertC
 
 export function latestFileTranscript(files:FileStore,id:string){
   files.version(id);
-  const row=files.store.db.prepare("SELECT id,kind,json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('corrected-dialogue','refined-dialogue','dialogue','transcript','text','image-text') ORDER BY CASE kind WHEN 'corrected-dialogue' THEN 0 WHEN 'refined-dialogue' THEN 1 WHEN 'dialogue' THEN 2 ELSE 3 END,created_at DESC,rowid DESC LIMIT 1").get(id) as {id:string;kind:string;json:string}|undefined;
+  const row=files.store.db.prepare("SELECT id,revision AS kind,metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND current=1 AND revision IN ('corrected-dialogue','refined-dialogue','dialogue','transcript','text','image-text') ORDER BY CASE revision WHEN 'corrected-dialogue' THEN 0 WHEN 'refined-dialogue' THEN 1 WHEN 'dialogue' THEN 2 ELSE 3 END,created_at DESC,rowid DESC LIMIT 1").get(id) as {id:string;kind:string;json:string}|undefined;
   if(!row)throw new StoreError('File transcript is not ready',409);
   const data=JSON.parse(row.json);
   if(!data.transcript)throw new StoreError('File artifact requires a structured transcript before review',409);
@@ -96,7 +96,7 @@ export class FileReviews {
     this.files.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_review',?,'proposed',?,1,?,?)").run(reviewId,id,snapshot.artifactId,JSON.stringify({kind:input.kind,json}),nowIso,nowIso);
     return {id:reviewId,status:'proposed',...value};
   }
-  private chunkText(id:string){return String(this.files.store.db.prepare('SELECT text FROM file_chunks WHERE id=?').get(id)?.text??'');}
+  private chunkText(id:string){return String(this.files.store.db.prepare("SELECT text FROM item_chunks WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL").get(id)?.text??'');}
   confirm(id:string,reviewId:string,raw:unknown){
     const input=z.object({action:z.enum(['accept','reject']),selected:z.array(z.string().uuid()).max(50).default([]),replacements:z.record(z.string().uuid(),z.string().min(1).max(2000)).default({})}).strict().parse(raw);
     const db=this.files.store.db,rawRow=db.prepare("SELECT id,item_id AS capture_id,revision AS artifact_id,content_text AS status,metadata_json FROM item_outputs WHERE id=? AND item_id=? AND kind='file_review'").get(reviewId,id) as any;
@@ -113,7 +113,7 @@ export class FileReviews {
       kind='calendar-link';payload={calendarId:event.id,title:event.windowTitle,calendar:p.calendar,confirmed:true,reviewId};
     }else{
       const known=new Set(proposal.suggestions.map((s:any)=>s.id));if(!input.selected.length||input.selected.some(x=>!known.has(x))||Object.keys(input.replacements).some(x=>!input.selected.includes(x)))throw new StoreError('Select known corrections to confirm');
-      const chunks=db.prepare('SELECT id,text FROM file_chunks WHERE artifact_id=? ORDER BY start_ms,ordinal,rowid').all(current.artifactId) as {id:string;text:string}[];
+      const chunks=db.prepare("SELECT id,text FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id')=? ORDER BY start_offset,seq,rowid").all(current.artifactId) as {id:string;text:string}[];
       if(chunks.length!==current.transcript.segments.length)throw new StoreError('Transcript chunk layout changed',409);
       transcript=structuredClone(current.transcript);
       for(const [index,chunk] of chunks.entries()){
@@ -130,7 +130,7 @@ export class FileReviews {
     const input=z.object({artifactId:z.string().uuid(),chunkId:z.string().uuid(),originalText:z.string().min(1).max(8000),correctedText:z.string().min(1).max(8000),captureHotword:z.object({term:z.string().trim().min(2).max(48),alias:z.string().trim().min(2).max(48).optional()}).strict().optional()}).strict().parse(raw);
     const current=latestFileTranscript(this.files,id);
     if(current.artifactId!==input.artifactId)throw new StoreError('Transcript changed; reload before correcting',409);
-    const chunks=this.files.store.db.prepare('SELECT id,text FROM file_chunks WHERE capture_id=? AND artifact_id=? ORDER BY start_ms,ordinal,rowid').all(id,input.artifactId) as {id:string;text:string}[];
+    const chunks=this.files.store.db.prepare("SELECT id,text FROM item_chunks WHERE item_id=? AND json_extract(metadata_json,'$.artifact_id')=? ORDER BY start_offset,seq,rowid").all(id,input.artifactId) as {id:string;text:string}[];
     const index=chunks.findIndex(chunk=>chunk.id===input.chunkId);
     if(index<0||chunks.length!==current.transcript.segments.length||chunks[index].text!==input.originalText)throw new StoreError('Transcript segment changed or does not belong to this file',409);
     if(input.originalText===input.correctedText)return {status:'unchanged',artifactId:current.artifactId};
@@ -145,12 +145,13 @@ export class FileReviews {
   private publish(id:string,current:ReturnType<typeof latestFileTranscript>,kind:string,payload:unknown,transcript?:Transcript,reviewId?:string){
     const db=this.files.store.db;
     const json=JSON.stringify(payload);const artifactId=randomUUID();
-    const priorChunks=transcript?db.prepare('SELECT id FROM file_chunks WHERE artifact_id=?').all(current.artifactId).map(row=>String(row.id)):[];
+    const priorChunks=transcript?db.prepare("SELECT id FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id')=?").all(current.artifactId).map(row=>String(row.id)):[];
     db.exec('BEGIN IMMEDIATE');try{
-      const retired=(db.prepare('SELECT id FROM file_artifacts WHERE capture_id=? AND kind=? AND current=1').all(id,kind) as {id:string}[]).map(r=>r.id);
-      db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind=?').run(id,kind);
+      const nowIso=new Date().toISOString();
+      const retired=(db.prepare("SELECT id FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision=? AND current=1").all(id,kind) as {id:string}[]).map(r=>r.id);
+      db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact' AND revision=?").run(id,kind);
       if(retired.length)recordActionChunkChangesForArtifacts(db,retired);
-      db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifactId,id,kind,new Date().toISOString(),'user-confirmed',json);
+      db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact',?,'user-confirmed',?,1,?,?)").run(artifactId,id,kind,json,nowIso,nowIso);
       recordUpsertChange(db,id);
       if(transcript)writeFileTranscriptChunks(this.files.store,id,artifactId,transcript,{artifactId:current.artifactId});
       if(reviewId)db.prepare("UPDATE item_outputs SET content_text='accepted' WHERE id=? AND kind='file_review'").run(reviewId);
@@ -159,14 +160,14 @@ export class FileReviews {
         // A text correction retains the same speaker intervals and confirmed identities.
         const attributions=this.files.speakerAttributions(id,current.artifactId);
         if(Object.keys(attributions).length){
-          db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='speaker-names'").run(id);
+          db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact' AND revision='speaker-names'").run(id);
           const names=Object.fromEntries(Object.entries(attributions).map(([label,attribution])=>[label,attribution.name]));
           const speakerJson=JSON.stringify({names,attributions,confirmed:true,inputArtifact:artifactId});
-          db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(randomUUID(),id,'speaker-names',new Date().toISOString(),'user-confirmed',speakerJson);
+          db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact','speaker-names','user-confirmed',?,1,?,?)").run(randomUUID(),id,speakerJson,nowIso,nowIso);
         }
         db.prepare("UPDATE item_outputs SET content_text='stale' WHERE item_id=? AND kind='file_review' AND content_text='proposed'").run(id);
         invalidateRetiredFileEvidence(this.files.store,id);
-        this.files.store.invalidateConversationAnswers(priorChunks.filter(chunkId=>db.prepare('SELECT artifact_id FROM file_chunks WHERE id=?').get(chunkId)?.artifact_id!==artifactId));
+        this.files.store.invalidateConversationAnswers(priorChunks.filter(chunkId=>db.prepare("SELECT json_extract(metadata_json,'$.artifact_id') AS artifact_id FROM item_chunks WHERE id=?").get(chunkId)?.artifact_id!==artifactId));
       }
       recordSupersedeChange(db,id);db.exec('COMMIT');
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
@@ -183,11 +184,11 @@ export class FileReviews {
     const attributions=Object.fromEntries(Object.entries(input.names).map(([label,name])=>[label,previous[label]?.name===name?previous[label]:{name,confirmedBy:'owner',confirmationId,confirmedAt}]));
     const json=JSON.stringify({names:input.names,attributions,confirmed:true,inputArtifact:current.artifactId});
     db.exec('BEGIN IMMEDIATE');try{
-      db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='speaker-names'").run(id);
-      db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(confirmationId,id,'speaker-names',confirmedAt,'user-confirmed',json);
+      db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact' AND revision='speaker-names'").run(id);
+      db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact','speaker-names','user-confirmed',?,1,?,?)").run(confirmationId,id,json,confirmedAt,confirmedAt);
       recordUpsertChange(db,id,confirmedAt);
       invalidateFileSummary(this.files.store,id);
-      const affected=db.prepare("SELECT id FROM file_chunks WHERE artifact_id=? AND json_extract(metadata,'$.speaker') IN (SELECT value FROM json_each(?))").all(current.artifactId,JSON.stringify(changed));
+      const affected=db.prepare("SELECT id FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id')=? AND json_extract(metadata_json,'$.metadata.speaker') IN (SELECT value FROM json_each(?))").all(current.artifactId,JSON.stringify(changed));
       const chunkIds=affected.map(chunk=>String(chunk.id));
       for(const chunkId of chunkIds)this.files.store.invalidateMemoryEvidence(chunkId);
       recordSupersedeChange(db,chunkIds,confirmedAt);

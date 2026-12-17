@@ -15,7 +15,7 @@ const parentStatements=new WeakMap<Store,StatementSync>();
 /** Storage fact only: callers still check current evidence, attachment lineage
  * and the expected hash. A retained snapshot remains available until release. */
 export function fileProcessingObjectHash(store:Store,captureId:string):string|undefined {
- const row=store.db.prepare(`SELECT coalesce(v.object_hash,(SELECT content_text FROM file_control_state s WHERE s.id='fsi:'||v.capture_id AND s.kind='file_snapshot_input')) AS hash FROM file_versions v WHERE v.capture_id=?`).get(captureId);
+ const row=store.db.prepare(`SELECT coalesce(NULLIF(v.content_text,''),(SELECT content_text FROM file_control_state s WHERE s.id='fsi:'||v.item_id AND s.kind='file_snapshot_input')) AS hash FROM file_control_state v WHERE v.id=? AND v.kind='file_version'`).get('fv:'+captureId);
  return typeof row?.hash==='string'?row.hash:undefined;
 }
 
@@ -23,14 +23,14 @@ export function fileProcessingObjectHash(store:Store,captureId:string):string|un
  * exact archived bytes and original parent attachment link. */
 export function fileAttachmentParent(store:Store,id:string,metadataOnly=false):{record:CaptureRecord;fileId:string}|undefined {
  let statement=parentStatements.get(store);
- if(!statement){statement=store.db.prepare(`SELECT p.id,a.id file_id FROM file_versions v
-  JOIN file_evidence_links l ON l.capture_id=v.capture_id
-  JOIN captures p ON p.id=l.parent_id
+ if(!statement){statement=store.db.prepare(`SELECT p.id,a.id file_id FROM file_control_state v
+  JOIN evidence_links l ON l.owner_type='file' AND l.target_type='item' AND l.target_id=v.item_id AND l.role='file_evidence'
+  JOIN captures p ON p.id=l.owner_id
   JOIN file_control_state f ON f.item_id=p.id AND f.kind='capture_file'
-  JOIN items a ON a.id=f.content_text AND a.kind='archived_file' AND a.asset_hash=v.object_hash
-  WHERE v.capture_id=? AND json_extract(v.manifest,'$.item.document.attachmentOf.captureId')=p.id
-   AND json_extract(v.manifest,'$.item.document.attachmentOf.fileId')=a.id
-   AND v.source_id=json_extract(p.json,'$.provenance.sourceId')
+  JOIN items a ON a.id=f.content_text AND a.kind='archived_file' AND a.asset_hash=NULLIF(v.content_text,'')
+  WHERE v.id='fv:'||? AND v.kind='file_version' AND json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf.captureId')=p.id
+   AND json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf.fileId')=a.id
+   AND json_extract(v.metadata_json,'$.source_id')=json_extract(p.json,'$.provenance.sourceId')
    AND EXISTS(SELECT 1 FROM json_each(p.json,'$.provenance.document.attachments') d WHERE json_extract(d.value,'$.id')=a.id)
   LIMIT 1`);parentStatements.set(store,statement);}
  const row=statement.get(id) as {id:string;file_id:string}|undefined;
@@ -38,13 +38,13 @@ export function fileAttachmentParent(store:Store,id:string,metadataOnly=false):{
  const record=(metadataOnly?store.evidenceMetadata([row.id]):store.evidence([row.id]))[0];return record?{record,fileId:row.file_id}:undefined;
 }
 export function fileAttachmentChildren(store:Store,parentId:string){
- return store.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=? ORDER BY capture_id LIMIT 101').all(parentId)
+ return store.db.prepare("SELECT target_id AS capture_id FROM evidence_links WHERE owner_type='file' AND owner_id=? AND target_type='item' AND role='file_evidence' ORDER BY target_id LIMIT 101").all(parentId)
   .flatMap(row=>{const id=String(row.capture_id),parent=fileAttachmentParent(store,id),record=parent&&store.evidence([id])[0];return parent?.record.id===parentId&&record?[{record,fileId:parent.fileId}]:[];});
 }
 function attachmentVersion(store:Store,id:string){
  let statement=availableStatements.get(store);
- if(!statement){statement=store.db.prepare(`SELECT v.capture_id,json_extract(v.manifest,'$.item.document.attachmentOf') parent
-  FROM file_versions v WHERE v.capture_id=? OR v.capture_id=(SELECT capture_id FROM file_chunks WHERE id=?) LIMIT 1`);availableStatements.set(store,statement);}
+ if(!statement){statement=store.db.prepare(`SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') parent
+  FROM file_control_state v WHERE v.kind='file_version' AND v.id IN ('fv:'||?,(SELECT 'fv:'||item_id FROM item_chunks WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL)) LIMIT 1`);availableStatements.set(store,statement);}
  return statement.get(id,id);
 }
 
@@ -57,8 +57,8 @@ export function fileAttachmentAvailable(store:Store,id:string,metadataOnly=false
 export function fileAttachmentVersions(store:Store,ids:readonly string[]):Map<string,string> {
  if(!ids.length)return new Map();
  let statement=attachmentVersionStatements.get(store);
- if(!statement){statement=store.db.prepare(`SELECT wanted.value id,v.capture_id,json_extract(v.manifest,'$.item.document.attachmentOf') parent
-  FROM json_each(?) wanted JOIN file_versions v ON v.capture_id IN (wanted.value,(SELECT capture_id FROM file_chunks WHERE id=wanted.value))`);
+ if(!statement){statement=store.db.prepare(`SELECT wanted.value id,v.item_id AS capture_id,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') parent
+  FROM json_each(?) wanted JOIN file_control_state v ON v.kind='file_version' AND v.id IN ('fv:'||wanted.value,(SELECT 'fv:'||item_id FROM item_chunks WHERE id=wanted.value AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL))`);
   attachmentVersionStatements.set(store,statement);}
  const attached=new Map<string,string>(),seen=new Set<string>();
  for(const candidate of statement.all(JSON.stringify([...new Set(ids)]))){
@@ -98,15 +98,16 @@ export class FileAttachments {
    item:{externalId,revision,kind:'file',layer:'original',title:original.name,observedAt:record.capturedAt,mimeType:mime,text:'',deleted:false,
     document:{attachmentOf:{captureId:parentId,fileId},contentRole:'other',recordedAt:document.recordedAt,timeBasis:document.recordedAt?'recorded':'unknown'}},
    sha256:original.hash,sizeBytes:original.sizeBytes};
-  const previous=existing&&store.db.prepare('SELECT manifest FROM file_versions WHERE capture_id=?').get(existing.captureId);
+  const previous=existing&&store.db.prepare("SELECT json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+existing.captureId);
   if(existing?.revision===revision&&previous)input.previousRevision=JSON.parse(String(previous.manifest)).previousRevision;
   const release=store.assets.hold(original.hash);
   try{
    if(store.assets.get(original.hash).bytes!==original.sizeBytes)throw new StoreError('Attachment byte size changed',409);
    const ack=await this.files.revision(input,()=>{parent();},captureId=>{
-    store.db.prepare('INSERT OR IGNORE INTO file_evidence_links VALUES(?,?)').run(parentId,captureId);
+    const nowIso=new Date().toISOString();
+    store.db.prepare("INSERT OR IGNORE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(parentId,captureId,nowIso);
     linkOperationParent(store,'capture:'+parentId,'file:'+captureId);
-    store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(parentId,new Date().toISOString());
+    store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(parentId,nowIso);
     return {id:captureId,captureId,sourceId:p.sourceId,externalId,revision,duplicate:false};
    });
    if(!fileAttachmentParent(store,ack.id))throw new StoreError('Attachment processing relationship changed',409);

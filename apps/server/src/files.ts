@@ -19,13 +19,16 @@ import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.j
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {scopeRecords} from './evidence-scope-record.js';
 import {onFileVersionInserted,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
-import {sourceRegisteredSql,sourceVersionId} from './unified-storage.js';
+import {fileHeadId,fileJobId,fileVersionId,insertFileJob,insertFileVersion,sourceRegisteredSql,sourceVersionId} from './unified-storage.js';
+import {IngestPipeline} from './ingest-pipeline.js';
 
 type UploadPart={part:number;hash:string;bytes:number};
 type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null;scope_version:number;parts:Record<string,UploadPart>};
 type Version={capture_id:string;source_id:string;external_id:string;revision:string;manifest:string;object_hash:string|null};
 type Chunk={id:string;capture_id:string;artifact_id:string;start_ms:number|null;end_ms:number|null;text:string;metadata?:string};
-const activeChunks="a.current=1 AND NOT EXISTS (SELECT 1 FROM file_artifacts preferred WHERE preferred.capture_id=a.capture_id AND preferred.current=1 AND ((preferred.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (preferred.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))";
+const FV_COLS="v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,json_extract(v.metadata_json,'$.external_id') AS external_id,v.revision,json_extract(v.metadata_json,'$.manifest') AS manifest,NULLIF(v.content_text,'') AS object_hash";
+const FC_COLS="c.id,c.item_id AS capture_id,json_extract(c.metadata_json,'$.artifact_id') AS artifact_id,c.start_offset AS start_ms,c.end_offset AS end_ms,c.text,COALESCE(json_extract(c.metadata_json,'$.metadata'),'{}') AS metadata";
+const activeChunks="a.current=1 AND NOT EXISTS (SELECT 1 FROM item_outputs preferred WHERE preferred.item_id=a.item_id AND preferred.kind='file_artifact' AND preferred.current=1 AND ((preferred.revision='corrected-dialogue' AND a.revision!='corrected-dialogue') OR (preferred.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue')) OR (preferred.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))";
 const timestamp=()=>new Date().toISOString();
 const fileListSignature=(args:Range&{query?:string;mimePrefix?:string})=>sha256(JSON.stringify(['sourceId','sourceIds','deviceId','after','before','appId','source','collection','projectKey','repositoryKey','provider','sessionId','query','mimePrefix'].map(key=>args[key as keyof typeof args]??null)));
 
@@ -82,7 +85,7 @@ export class FileStore {
     const normalized=batch.items.map(entry=>{
       const sourceId=z.string().parse(entry.sourceId),item=z.object({externalId:z.string(),revision:z.string()}).passthrough().parse(entry.item);
       authorize(sourceId);
-      const prior=this.store.db.prepare('SELECT manifest FROM file_versions WHERE source_id=? AND external_id=? AND revision=?').get(sourceId,item.externalId,item.revision);
+      const prior=this.store.db.prepare("SELECT json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE kind='file_version' AND json_extract(metadata_json,'$.source_id')=? AND json_extract(metadata_json,'$.external_id')=? AND revision=?").get(sourceId,item.externalId,item.revision);
       const previousRevision=entry.previousRevision===undefined?(prior?JSON.parse(String(prior.manifest)).previousRevision:this.syncRevision(sourceId,item.externalId)):entry.previousRevision;
       return fileRevisionSchema.parse({...entry,previousRevision});
     });
@@ -147,7 +150,7 @@ export class FileStore {
     if(!input.sha256||!['original','snapshot'].includes(input.item.layer)||input.item.deleted)throw new StoreError('Upload sessions require an original file');
     const scopeVersion=this.sources.getSource(input.sourceId).syncScopeVersion??0;
     const manifest=JSON.stringify(input),fingerprint=sha256(JSON.stringify([manifest,scopeVersion]));
-    const committed=this.store.db.prepare('SELECT * FROM file_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision) as Version|undefined;
+    const committed=this.store.db.prepare(`SELECT ${FV_COLS} FROM file_control_state v WHERE v.kind='file_version' AND json_extract(v.metadata_json,'$.source_id')=? AND json_extract(v.metadata_json,'$.external_id')=? AND v.revision=?`).get(input.sourceId,input.item.externalId,input.item.revision) as Version|undefined;
     if(committed){if(committed.manifest!==manifest)throw new StoreError('Revision content conflicts',409);if(!this.needsSnapshotInput(committed))return {uploadId:committed.capture_id,partBytes:FILE_PART_BYTES,parts:[],ack:{id:committed.capture_id,captureId:committed.capture_id,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:committed.object_hash,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:true}};}
     const old=this.listUploads().find(u=>u.fingerprint===fingerprint);
     if(old){
@@ -182,18 +185,18 @@ export class FileStore {
   private reusable(input:FileRevision,authorize:(sourceId:string)=>void,captureId?:string){
     const db=this.store.db,source=this.sources.getSource(input.sourceId),hash=input.sha256!;
     const rows=db.prepare(`WITH candidates AS (
-      SELECT capture_id AS id FROM file_versions WHERE object_hash=?
+      SELECT item_id AS id FROM file_control_state WHERE kind='file_version' AND content_text=?
       UNION SELECT item_id AS id FROM file_control_state WHERE kind='file_snapshot_input' AND content_text=?
-    ) SELECT v.capture_id,v.source_id FROM candidates r
-      JOIN file_versions v ON v.capture_id=r.id
-      JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')}
-      JOIN file_heads f ON f.capture_id=v.capture_id AND f.origin_missing=0
-      JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=v.capture_id AND h.current=1
-      JOIN captures c ON c.id=v.capture_id
-      WHERE (? IS NULL OR v.capture_id=?) AND json_extract(c.json,'$.privacy.excluded')=0
-        AND json_extract(v.manifest,'$.sha256')=? AND json_extract(v.manifest,'$.sizeBytes')=?
-        AND json_extract(v.manifest,'$.item.layer')=?
-        AND (v.object_hash=? OR EXISTS(SELECT 1 FROM file_control_state s WHERE s.id='fsi:'||v.capture_id AND s.kind='file_snapshot_input' AND s.content_text=?))`)
+    ) SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id FROM candidates r
+      JOIN file_control_state v ON v.id='fv:'||r.id AND v.kind='file_version'
+      JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND ${sourceRegisteredSql('s')}
+      JOIN file_control_state f ON f.item_id=v.item_id AND f.kind='file_head' AND f.current=1
+      JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=v.item_id AND h.current=1
+      JOIN captures c ON c.id=v.item_id
+      WHERE (? IS NULL OR v.item_id=?) AND json_extract(c.json,'$.privacy.excluded')=0
+        AND json_extract(v.metadata_json,'$.manifest.sha256')=? AND json_extract(v.metadata_json,'$.manifest.sizeBytes')=?
+        AND json_extract(v.metadata_json,'$.manifest.item.layer')=?
+        AND (v.content_text=? OR EXISTS(SELECT 1 FROM file_control_state s WHERE s.id='fsi:'||v.item_id AND s.kind='file_snapshot_input' AND s.content_text=?))`)
       .iterate(hash,hash,captureId??null,captureId??null,hash,input.sizeBytes,input.item.layer,hash,hash);
     for(const row of rows){
       const candidate=String(row.capture_id),sourceId=String(row.source_id);
@@ -257,7 +260,7 @@ export class FileStore {
     const bytes=Buffer.from(JSON.stringify({version:1,rawText,transcript}));
     if(bytes.length>16*1024*1024)throw new StoreError('Provider transcript exceeds limit',413);
     const hash=sha256(bytes),head=this.sources.getItem(sourceId,item.externalId);
-    const prior=head&&this.store.db.prepare('SELECT manifest,object_hash FROM file_versions WHERE capture_id=?').get(head.captureId);
+    const prior=head&&this.store.db.prepare("SELECT json_extract(metadata_json,'$.manifest') AS manifest,NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(head.captureId));
     if(head&&!head.deleted&&this.store.isCurrentEvidence(head.captureId)&&prior?.object_hash===hash&&
       head.title===item.title&&head.uri===item.uri&&head.document?.recordedAt===item.document?.recordedAt&&
       head.document?.timeBasis===item.document?.timeBasis&&head.document?.contentRole===item.document?.contentRole&&
@@ -268,12 +271,16 @@ export class FileStore {
     const asset=this.store.assets.put(bytes);
     try{return await this.revisionAdmitted({sourceId,relativePath:`recordings/${sha256(item.externalId)}.json`,previousRevision:head?.revision??null,
       item:{...item,revision,text:'',layer:'original',mimeType:'application/json'},sha256:hash,sizeBytes:bytes.length},()=>authorize(),captureId=>{
-      const artifactId=randomUUID();
-      this.store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)')
-        .run(artifactId,captureId,'transcript',timestamp(),`provider:${transcript.engine??'unknown'}`,JSON.stringify({transcript,complete:true,coverage:'full',providerSupplied:true}));
+      const artifactId=randomUUID(),nowIso=timestamp(),configRev=`provider:${transcript.engine??'unknown'}`;
+      this.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact','transcript',?,?,1,?,?)")
+        .run(artifactId,captureId,configRev,JSON.stringify({transcript,complete:true,coverage:'full',providerSupplied:true}),nowIso,nowIso);
       writeFileTranscriptChunks(this.store,captureId,artifactId,transcript,{kind:'transcript'});
+      if(this.store.db.prepare('SELECT 1 FROM items WHERE id=?').get(captureId)){
+        const fused=transcript.segments.map(s=>s.text).filter(Boolean).join('\n');
+        if(fused){try{new IngestPipeline(this.store.db,{skipOverlay:true}).recordOutput({itemId:captureId,kind:'transcript',revision:configRev,contentText:fused,metadata:{sourceArtifactKind:'transcript',artifactId}});}catch{}}
+      }
       recordUpsertChange(this.store.db,captureId);
-      this.store.db.prepare("UPDATE file_jobs SET state='succeeded',stage='complete' WHERE capture_id=?").run(captureId);
+      this.store.db.prepare("UPDATE pipeline_work_queue SET revision='succeeded',metadata_json=json_set(metadata_json,'$.stage','complete'),updated_at=? WHERE id=? AND kind='file_job'").run(nowIso,fileJobId(captureId));
       return {id:captureId,duplicate:false};
     });}finally{asset.release();}
   });}
@@ -310,7 +317,7 @@ export class FileStore {
     this.admittedRevisions.add(input);
     try{return await this.serialize('item:'+input.sourceId+':'+input.item.externalId,async()=>{
       const validate=()=>{authorize(input.sourceId);this.sources.assertSyncScope(input.sourceId,scopeVersion);this.allowed(input);};validate();
-      const prior=this.store.db.prepare('SELECT * FROM file_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision) as Version|undefined;
+      const prior=this.store.db.prepare(`SELECT ${FV_COLS} FROM file_control_state v WHERE v.kind='file_version' AND json_extract(v.metadata_json,'$.source_id')=? AND json_extract(v.metadata_json,'$.external_id')=? AND v.revision=?`).get(input.sourceId,input.item.externalId,input.item.revision) as Version|undefined;
       if(prior){
         if(prior.manifest!==JSON.stringify(input))throw new StoreError('Revision content conflicts',409);
         if(onCommit&&this.needsSnapshotInput(prior)){
@@ -319,7 +326,7 @@ export class FileStore {
             const nowIso=new Date().toISOString();
             this.store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,revision='0',updated_at=excluded.updated_at").run(`fsi:${prior.capture_id}`,prior.capture_id,input.sha256!,nowIso,nowIso);
             // Resupply never undoes an explicit cancellation. A retry clears that state separately.
-            const resumed=this.store.db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL WHERE capture_id=? AND error='snapshot_input_expired' AND state='blocked'").run(prior.capture_id);
+            const resumed=this.store.db.prepare("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=json_set(metadata_json,'$.attempts',0,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job' AND json_extract(metadata_json,'$.error')='snapshot_input_expired' AND revision='blocked'").run(nowIso,fileJobId(prior.capture_id));
             if(resumed.changes){recordUpsertChange(this.store.db,prior.capture_id,nowIso);this.snapshotInputResupplied?.(prior.capture_id);}
             const ack=onCommit(prior.capture_id);if(own)this.store.db.exec('COMMIT');return ack;
           }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
@@ -344,7 +351,7 @@ export class FileStore {
     let input:FileRevision={sourceId,relativePath:file.relativePath,...(processingProfileId?{processingProfileId}:{}),previousRevision:head===revision?null:head,
       item:{externalId,revision,kind:'file',layer:'original',title:file.name,text:'',mimeType,observedAt,deleted:false,
         document:{fileId:file.id,path:file.relativePath,contentRole:'other',timeBasis:'unknown'}},sha256:file.hash,sizeBytes:file.sizeBytes};
-    const prior=this.store.db.prepare('SELECT manifest FROM file_versions WHERE source_id=? AND external_id=? AND revision=?').get(sourceId,externalId,revision);
+    const prior=this.store.db.prepare("SELECT json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE kind='file_version' AND json_extract(metadata_json,'$.source_id')=? AND json_extract(metadata_json,'$.external_id')=? AND revision=?").get(sourceId,externalId,revision);
     if(prior)input=JSON.parse(String(prior.manifest));
     const release=this.store.assets.hold(file.hash);
     try{
@@ -353,35 +360,36 @@ export class FileStore {
     }finally{release();}
   }
   private commitMetadata(input:FileRevision,captureId:string){
-        const previousFile=this.store.db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
+        const previousFile=this.store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_head'").get(fileHeadId(input.sourceId,input.item.externalId)) as {capture_id:string}|undefined;
         if(!input.item.deleted&&previousFile&&previousFile.capture_id!==captureId)this.store.invalidateMemoryEvidence(previousFile.capture_id);
         const hash=input.item.deleted||input.item.layer!=='original'?null:input.sha256??null;
         const priorHead=this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
-        this.store.db.prepare('INSERT INTO file_versions VALUES(?,?,?,?,?,?)').run(captureId,input.sourceId,input.item.externalId,input.item.revision,JSON.stringify(input),hash);
+        const nowIso=new Date().toISOString();
+        insertFileVersion(this.store.db,captureId,input.sourceId,input.item.externalId,input.item.revision,input,hash,nowIso);
         onFileVersionInserted(this.store.db,captureId);
         // File predecessors establish order even when a device clock moves backwards.
         const observedIso=new Date(input.item.observedAt).toISOString();
         this.store.db.prepare("UPDATE connector_sync_state SET content_text=?,created_at=?,updated_at=?,current=? WHERE kind='source_head' AND item_id=? AND revision=?").run(captureId,observedIso,observedIso,input.item.deleted?0:1,input.sourceId,input.item.externalId);
         if(input.item.deleted)onSourceHeadMarkedDeleted(this.store.db,[priorHead?.capture_id,captureId]);
-        if(input.item.deleted)this.store.db.prepare('UPDATE file_heads SET origin_missing=1 WHERE source_id=? AND external_id=?').run(input.sourceId,input.item.externalId);
-        else this.store.db.prepare('INSERT INTO file_heads VALUES(?,?,?,0) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,origin_missing=0').run(input.sourceId,input.item.externalId,captureId);
-        if(input.sha256&&!input.item.deleted&&input.item.layer==='snapshot'){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR REPLACE INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?)").run(`fsi:${captureId}`,captureId,input.sha256,nowIso,nowIso);}
-        if(input.sha256&&!input.item.deleted)this.store.db.prepare('INSERT INTO file_jobs(capture_id) VALUES(?)').run(captureId);
+        if(input.item.deleted)this.store.db.prepare("UPDATE file_control_state SET current=0,updated_at=? WHERE id=? AND kind='file_head'").run(nowIso,fileHeadId(input.sourceId,input.item.externalId));
+        else this.store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_head',?,?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,current=1,updated_at=excluded.updated_at").run(fileHeadId(input.sourceId,input.item.externalId),captureId,input.sourceId,input.item.externalId,nowIso,nowIso);
+        if(input.sha256&&!input.item.deleted&&input.item.layer==='snapshot'){this.store.db.prepare("INSERT OR REPLACE INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_snapshot_input','0',?,'{}',1,?,?)").run(`fsi:${captureId}`,captureId,input.sha256,nowIso,nowIso);}
+        if(input.sha256&&!input.item.deleted)insertFileJob(this.store.db,captureId,nowIso);
   }
   private needsSnapshotInput(v:Version){
     const input=JSON.parse(v.manifest) as FileRevision;
     if(input.item.layer!=='snapshot'||!input.sha256||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)return false;
-    const job=this.store.db.prepare('SELECT state,error,config_revision FROM file_jobs WHERE capture_id=?').get(v.capture_id);
+    const job=this.store.db.prepare("SELECT revision AS state,json_extract(metadata_json,'$.error') AS error,json_extract(metadata_json,'$.config_revision') AS config_revision FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(v.capture_id));
     if(!job||['succeeded','cancelled'].includes(String(job.state)))return false;
     if(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${v.capture_id}`))return false;
     if(job.state==='blocked'&&job.error==='snapshot_input_expired')return true;
     // A crash after extraction publication can finish the pipeline using its durable artifact.
-    return !this.store.db.prepare("SELECT 1 FROM pipeline_work_queue s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${v.capture_id}:extract`,job.config_revision);
+    return !this.store.db.prepare("SELECT 1 FROM pipeline_work_queue s JOIN item_outputs a ON a.id=json_extract(s.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.content_text=? AND json_extract(a.metadata_json,'$.snapshot')=1").get(`fstp:${v.capture_id}:extract`,job.config_revision);
   }
   /** Deterministic transport requests only; clients reapply their current source/privacy grants. */
   snapshotRecovery(sourceId:string){
     const source=this.sources.getSource(sourceId);if(!source.enabled||source.retention!=='snapshot')return {items:[]};
-    const rows=this.store.db.prepare("SELECT v.* FROM file_versions v JOIN file_heads h ON h.capture_id=v.capture_id JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.source_id=? AND h.origin_missing=0 AND json_extract(v.manifest,'$.item.layer')='snapshot' AND json_extract(v.manifest,'$.sha256') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_control_state i WHERE i.id='fsi:'||v.capture_id AND i.kind='file_snapshot_input') AND (j.state='waiting' OR j.state='blocked' AND j.error='snapshot_input_expired') ORDER BY v.rowid LIMIT 200").all(sourceId) as Version[];
+    const rows=this.store.db.prepare(`SELECT ${FV_COLS} FROM file_control_state v JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head' JOIN pipeline_work_queue j ON j.id='fj:'||v.item_id AND j.kind='file_job' WHERE v.kind='file_version' AND json_extract(v.metadata_json,'$.source_id')=? AND h.current=1 AND json_extract(v.metadata_json,'$.manifest.item.layer')='snapshot' AND json_extract(v.metadata_json,'$.manifest.sha256') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_control_state i WHERE i.id='fsi:'||v.item_id AND i.kind='file_snapshot_input') AND (j.revision='waiting' OR j.revision='blocked' AND json_extract(j.metadata_json,'$.error')='snapshot_input_expired') ORDER BY v.rowid LIMIT 200`).all(sourceId) as Version[];
     return {items:rows.filter(v=>this.needsSnapshotInput(v)).map(v=>{const m=JSON.parse(v.manifest) as FileRevision;return {captureId:v.capture_id,externalId:v.external_id,revision:v.revision,sha256:m.sha256!,sizeBytes:m.sizeBytes,observedAt:m.item.observedAt};})};
   }
   beginSnapshotRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
@@ -391,16 +399,16 @@ export class FileStore {
     if(source.retention!=='snapshot'||manifest.item.layer!=='snapshot'||!manifest.sha256||this.sources.getItem(v.source_id,v.external_id)?.revision!==v.revision)throw new StoreError('Snapshot input recovery is not current or authorized',409);
     return this.beginAdmitted(manifest,authorize,admitUpload);
   }
-  version(id:string){const v=this.store.db.prepare('SELECT * FROM file_versions WHERE capture_id=?').get(id) as Version|undefined;if(!v)throw new StoreError('File not found',404);return v;}
+  version(id:string){const v=this.store.db.prepare(`SELECT ${FV_COLS} FROM file_control_state v WHERE v.id=? AND v.kind='file_version'`).get(fileVersionId(id)) as Version|undefined;if(!v)throw new StoreError('File not found',404);return v;}
   detail(id:string,includeArtifacts=true){
-    const v=this.version(id),db=this.store.db,head=db.prepare('SELECT origin_missing FROM file_heads WHERE capture_id=?').get(id) as {origin_missing:number}|undefined;
-    const artifacts=includeArtifacts?(db.prepare('SELECT id,kind,created_at,json FROM file_artifacts WHERE capture_id=? AND current=1 ORDER BY created_at').all(id) as {id:string;kind:string;created_at:string;json:string}[]).map(a=>{
+    const v=this.version(id),db=this.store.db,head=db.prepare("SELECT CASE WHEN current=0 THEN 1 ELSE 0 END AS origin_missing FROM file_control_state WHERE item_id=? AND kind='file_head'").get(id) as {origin_missing:number}|undefined;
+    const artifacts=includeArtifacts?(db.prepare("SELECT id,revision AS kind,created_at,metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND current=1 ORDER BY created_at").all(id) as {id:string;kind:string;created_at:string;json:string}[]).map(a=>{
       const {transcript,segments,output,reuse,...data}=JSON.parse(a.json);
       // A computation receipt never grants disclosure of another file origin.
       const receipt=reuse?{kind:reuse.kind,processor:reuse.processor,version:reuse.version,fingerprint:reuse.fingerprint}:undefined;
       return {id:a.id,kind:a.kind,createdAt:a.created_at,...data,...(receipt?{reuse:receipt}:{}),...(output?{output:{type:output.type}}:{}),...(transcript?{durationMs:transcript.durationMs,segments:transcript.segments.length,warnings:transcript.warnings}:segments?{segments:Array.isArray(segments)?segments.length:segments}:{})};
     }):[];
-    let rawJob=db.prepare('SELECT state,stage,attempts,error,summary_state,available_at AS availableAt,config_revision AS inputVersion FROM file_jobs WHERE capture_id=?').get(id) as ({state:string;stage:string;attempts:number;error:string|null;summary_state:string;availableAt:number;inputVersion:string|null}|undefined);
+    let rawJob=db.prepare("SELECT revision AS state,json_extract(metadata_json,'$.stage') AS stage,CAST(COALESCE(json_extract(metadata_json,'$.attempts'),0) AS INTEGER) AS attempts,json_extract(metadata_json,'$.error') AS error,content_text AS summary_state,CAST(COALESCE(json_extract(metadata_json,'$.available_at'),0) AS INTEGER) AS availableAt,json_extract(metadata_json,'$.config_revision') AS inputVersion FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id)) as ({state:string;stage:string;attempts:number;error:string|null;summary_state:string;availableAt:number;inputVersion:string|null}|undefined);
     const rawSteps=includeArtifacts?db.prepare("SELECT revision AS step,json_extract(metadata_json,'$.processor') AS processor,json_extract(metadata_json,'$.version') AS version,json_extract(metadata_json,'$.fingerprint') AS fingerprint,content_text AS state,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts,json_extract(metadata_json,'$.error') AS error,updated_at AS updatedAt FROM pipeline_work_queue WHERE kind='file_step' AND item_id=? ORDER BY rowid").all(id) as {step:string;processor:string;version:string;fingerprint:string;state:string;attempts:number;error:string|null;updatedAt:string}[]:[];
     // The execution receipt is authoritative even when a program handler was
     // not registered during restart/recovery. Read mirrors are never replayed.
@@ -435,7 +443,7 @@ export class FileStore {
     const document=detail.item.document?{...detail.item.document}:undefined;
     if(reference&&document)delete document.fileIndex;
     const item=sourceItemSchema.parse({...detail.item,...(reference?{layer:'reference',text:''}:{}),...(document?{document}:{})});
-    const artifact=db.prepare(`SELECT a.json FROM file_artifacts a WHERE a.capture_id=? AND ${activeChunks} AND a.kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue') ORDER BY a.rowid DESC LIMIT 1`).get(id);
+    const artifact=db.prepare(`SELECT a.metadata_json AS json FROM item_outputs a WHERE a.item_id=? AND a.kind='file_artifact' AND ${activeChunks} AND a.revision IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue') ORDER BY a.rowid DESC LIMIT 1`).get(id);
     const payload=artifact?JSON.parse(String(artifact.json)):undefined,transcript=payload?.transcript?transcriptSchema.parse(payload.transcript):undefined,job=detail.job;
     let extraction:FileCoverage;
     if(reference)extraction={status:'unsupported',reason:'Reference retention does not collect the file body.'};
@@ -453,7 +461,7 @@ export class FileStore {
     else if(job&&['blocked','skipped','superseded'].includes(job.summary_state))semantic={status:'unsupported',reason:job.error??'File summary processing is unavailable.'};
     else if(job&&['failed','cancelled'].includes(job.summary_state))semantic={status:'failed',reason:job.error??'Semantic processing did not complete.'};
     else semantic={status:'pending',reason:'Extraction does not establish semantic understanding.'};
-    const configuration=this.embeddingConfiguration?.(),counts=db.prepare(`SELECT count(*) total,COALESCE(sum(CASE WHEN c.embedding IS NOT NULL AND c.embedding_model=? THEN 1 ELSE 0 END),0) completed,COALESCE(sum(CASE WHEN c.index_error IS NOT NULL THEN 1 ELSE 0 END),0) failed FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND ${activeChunks}`).get(configuration?.model??'',id)!;
+    const configuration=this.embeddingConfiguration?.(),counts=db.prepare(`SELECT count(*) total,COALESCE(sum(CASE WHEN c.embedding IS NOT NULL AND json_extract(c.metadata_json,'$.embedding_model')=? THEN 1 ELSE 0 END),0) completed,COALESCE(sum(CASE WHEN json_extract(c.metadata_json,'$.index_error') IS NOT NULL THEN 1 ELSE 0 END),0) failed FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.item_id=? AND ${activeChunks}`).get(configuration?.model??'',id)!;
     const total=Number(counts.total),completed=Number(counts.completed),failed=Number(counts.failed);let embedding:FileCoverage;
     if(reference)embedding={status:'unsupported',reason:'Reference retention does not collect the file body.'};
     else if(!configuration?.configured)embedding={status:'unsupported',...(total?{completed:0,total}:{}),reason:'Embedding is not configured; lexical search remains available for extracted text.'};
@@ -476,25 +484,25 @@ export class FileStore {
   }
   asset(captureId:string,artifactId:string,name:string){
     this.version(captureId);
-    const row=this.store.db.prepare("SELECT json_extract(ia.metadata_json,'$.objectHash') AS object_hash,json_extract(ia.metadata_json,'$.mime') AS mime FROM file_control_state ia JOIN file_artifacts a ON a.id=ia.item_id WHERE a.capture_id=? AND a.id=? AND ia.kind='file_asset' AND ia.content_text=?").get(captureId,artifactId,name) as {object_hash:string;mime:string}|undefined;
+    const row=this.store.db.prepare("SELECT json_extract(ia.metadata_json,'$.objectHash') AS object_hash,json_extract(ia.metadata_json,'$.mime') AS mime FROM file_control_state ia JOIN item_outputs a ON a.id=ia.item_id AND a.kind='file_artifact' WHERE a.item_id=? AND a.id=? AND ia.kind='file_asset' AND ia.content_text=?").get(captureId,artifactId,name) as {object_hash:string;mime:string}|undefined;
     if(!row||!/^[a-f0-9]{64}$/.test(row.object_hash))throw new StoreError('Asset not found',404);
     return {mime:row.mime,bytes:this.store.assets.read(row.object_hash)};
   }
 
   list(args:Range&{query?:string;mimePrefix?:string}={}){
-    const clauses=['h.capture_id=v.capture_id','c.id=v.capture_id',readableFileSql('v.capture_id'),availableFileAttachmentSql(this.store.db,'v.capture_id')],values:(string|number)[]=[];
-    if(args.sourceIds!==undefined){clauses.push('v.source_id IN (SELECT value FROM json_each(?))');values.push(JSON.stringify(args.sourceIds));}
-    for(const [key,column] of [['sourceId','v.source_id'],['deviceId','c.device_id'],['after','c.context_at'],['before','c.context_at'],['appId',"json_extract(c.json,'$.appId')"],['source',"json_extract(c.json,'$.source')"],['projectKey',"json_extract(c.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(c.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(c.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(c.json,'$.provenance.document.coding.sessionId')"]] as const){if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}}
+    const clauses=["v.kind='file_version'","h.kind='file_head'",'h.item_id=v.item_id','c.id=v.item_id',readableFileSql('v.item_id'),availableFileAttachmentSql(this.store.db,'v.item_id')],values:(string|number)[]=[];
+    if(args.sourceIds!==undefined){clauses.push("json_extract(v.metadata_json,'$.source_id') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
+    for(const [key,column] of [['sourceId',"json_extract(v.metadata_json,'$.source_id')"],['deviceId','c.device_id'],['after','c.context_at'],['before','c.context_at'],['appId',"json_extract(c.json,'$.appId')"],['source',"json_extract(c.json,'$.source')"],['projectKey',"json_extract(c.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(c.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(c.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(c.json,'$.provenance.document.coding.sessionId')"]] as const){if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}}
     if(args.collection==='activity')clauses.push("json_extract(c.json,'$.privacy.collection')='activity'");
     if(args.collection==='content')clauses.push("COALESCE(json_extract(c.json,'$.privacy.collection'),'content')='content'");
     for(const term of (args.query?.trim().slice(0,1000).split(/\s+/u).filter(Boolean)??[]).slice(0,12)){
-      clauses.push("(instr(lower(json_extract(c.json,'$.windowTitle')),lower(?))>0 OR instr(lower(COALESCE(json_extract(v.manifest,'$.relativePath'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.json,'$.provenance.uri'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.json,'$.provenance.document.path'),'')),lower(?))>0)");values.push(term,term,term,term);
+      clauses.push("(instr(lower(json_extract(c.json,'$.windowTitle')),lower(?))>0 OR instr(lower(COALESCE(json_extract(v.metadata_json,'$.manifest.relativePath'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.json,'$.provenance.uri'),'')),lower(?))>0 OR instr(lower(COALESCE(json_extract(c.json,'$.provenance.document.path'),'')),lower(?))>0)");values.push(term,term,term,term);
     }
-    if(args.mimePrefix){clauses.push("instr(json_extract(v.manifest,'$.item.mimeType'),?)=1");values.push(args.mimePrefix);}
+    if(args.mimePrefix){clauses.push("instr(json_extract(v.metadata_json,'$.manifest.item.mimeType'),?)=1");values.push(args.mimePrefix);}
     const signature=fileListSignature(args);
     if(args.cursor){let cursor:{signature:string;at:string;id:string};try{cursor=z.object({signature:z.literal(signature),at:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid file cursor');}clauses.push('(c.context_at<? OR (c.context_at=? AND c.id<?))');values.push(cursor.at,cursor.at,cursor.id);}
     const limit=Math.min(200,Math.max(1,args.limit??50)),selected:{id:string;at:string}[]=[];
-    for(const row of this.store.db.prepare(`SELECT v.capture_id,c.context_at FROM file_versions v,file_heads h,captures c WHERE ${clauses.join(' AND ')} ORDER BY c.context_at DESC,c.id DESC`).iterate(...values)){
+    for(const row of this.store.db.prepare(`SELECT v.item_id AS capture_id,c.context_at FROM file_control_state v,file_control_state h,captures c WHERE ${clauses.join(' AND ')} ORDER BY c.context_at DESC,c.id DESC`).iterate(...values)){
       const id=String(row.capture_id);if(!fileAttachmentAvailable(this.store,id))continue;
       selected.push({id,at:String(row.context_at)});if(selected.length>limit)break;
     }
@@ -517,7 +525,7 @@ export class FileStore {
   /** Internal full transcript passes walk the preferred chunks in one order. */
   preferredChunks(id:string,offset=0,limit=-1){
     this.version(id);
-    const rows=this.store.db.prepare(`SELECT c.* FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND ${activeChunks} ORDER BY c.start_ms,c.ordinal,c.rowid LIMIT ? OFFSET ?`).iterate(id,limit,offset) as unknown as Iterable<Chunk>;
+    const rows=this.store.db.prepare(`SELECT ${FC_COLS} FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.item_id=? AND ${activeChunks} ORDER BY c.start_offset,c.seq,c.rowid LIMIT ? OFFSET ?`).iterate(id,limit,offset) as unknown as Iterable<Chunk>;
     return this.projectChunkRecords(rows);
   }
   speakerAttributions(captureId:string,artifactId:string){
@@ -546,13 +554,13 @@ export class FileStore {
   isCurrentEvidence(id:string):boolean {return this.currentFileEvidence(id,false);}
   private currentFileEvidence(id:string,allowPausedSource:boolean):boolean {
     if(!fileAttachmentAvailable(this.store,id,true))return false;
-    const prepare=()=>this.store.db.prepare(`SELECT c.id FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_heads h ON h.capture_id=c.capture_id JOIN file_versions v ON v.capture_id=c.capture_id WHERE c.id=? AND ${readableFileSql('c.capture_id',allowPausedSource)} AND ${activeChunks} AND a.kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')`);
+    const prepare=()=>this.store.db.prepare(`SELECT c.id FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN file_control_state h ON h.item_id=c.item_id AND h.kind='file_head' JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' WHERE c.id=? AND ${readableFileSql('c.item_id',allowPausedSource)} AND ${activeChunks} AND a.revision IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')`);
     return Boolean((allowPausedSource?prepare():this.currentEvidenceStatement??=prepare()).get(id));
   }
   currentEvidenceIds(ids:readonly string[]):Set<string> {
     if(!ids.length)return new Set();
-    const rows=(this.currentEvidenceBatchStatement??=this.store.db.prepare(`SELECT c.id,c.capture_id,c.artifact_id,
-      EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=c.id) AS file_id_collision FROM file_chunks c
+    const rows=(this.currentEvidenceBatchStatement??=this.store.db.prepare(`SELECT c.id,c.item_id AS capture_id,json_extract(c.metadata_json,'$.artifact_id') AS artifact_id,
+      EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||c.id AND v.kind='file_version') AS file_id_collision FROM item_chunks c
       WHERE c.id IN (SELECT value FROM json_each(?))`)).all(JSON.stringify(ids));
     const attachments=new Map<string,boolean>(),artifacts=new Map<string,boolean>(),current=new Set<string>();
     for(const row of rows){
@@ -585,17 +593,17 @@ export class FileStore {
    * logical source is still authorized. It is never a current search hit. */
   readableHistoricalFile(id:string):boolean {
     if(!fileAttachmentAvailable(this.store,id,true))return false;
-    return Boolean(this.store.db.prepare(`SELECT 1 FROM file_versions v
-      JOIN file_heads h ON h.source_id=v.source_id AND h.external_id=v.external_id
-      JOIN connector_sync_state sh ON sh.kind='source_head' AND sh.item_id=v.source_id AND sh.revision=v.external_id
-      JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')} WHERE v.capture_id=? AND json_extract(s.config_json,'$.enabled')=1
-        AND (json_extract(s.config_json,'$.retention')!='reference' OR json_extract(v.manifest,'$.item.layer')='reference')
-        AND (sh.current=1 OR h.origin_missing=1 AND sh.current=0 AND EXISTS(SELECT 1 FROM file_versions missing WHERE missing.capture_id=sh.content_text AND missing.source_id=v.source_id AND missing.external_id=v.external_id))`).get(id));
+    return Boolean(this.store.db.prepare(`SELECT 1 FROM file_control_state v
+      JOIN file_control_state h ON h.kind='file_head' AND h.revision=json_extract(v.metadata_json,'$.source_id') AND h.content_text=json_extract(v.metadata_json,'$.external_id')
+      JOIN connector_sync_state sh ON sh.kind='source_head' AND sh.item_id=json_extract(v.metadata_json,'$.source_id') AND sh.revision=json_extract(v.metadata_json,'$.external_id')
+      JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND ${sourceRegisteredSql('s')} WHERE v.id=? AND v.kind='file_version' AND json_extract(s.config_json,'$.enabled')=1
+        AND (json_extract(s.config_json,'$.retention')!='reference' OR json_extract(v.metadata_json,'$.manifest.item.layer')='reference')
+        AND (sh.current=1 OR h.current=0 AND sh.current=0 AND EXISTS(SELECT 1 FROM file_control_state missing WHERE missing.id='fv:'||sh.content_text AND missing.kind='file_version' AND json_extract(missing.metadata_json,'$.source_id')=json_extract(v.metadata_json,'$.source_id') AND json_extract(missing.metadata_json,'$.external_id')=json_extract(v.metadata_json,'$.external_id')))`).get(fileVersionId(id)));
   }
   evidence(ids:string[],metadataOnly=false){
     if(!ids.length)return [];
     if(metadataOnly){
-      const rows=this.store.db.prepare("SELECT c.id,c.capture_id,c.artifact_id,c.start_ms,c.end_ms,'' AS text,c.metadata FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.id IN (SELECT value FROM json_each(?)) AND a.current=1")
+      const rows=this.store.db.prepare("SELECT c.id,c.item_id AS capture_id,json_extract(c.metadata_json,'$.artifact_id') AS artifact_id,c.start_offset AS start_ms,c.end_offset AS end_ms,'' AS text,COALESCE(json_extract(c.metadata_json,'$.metadata'),'{}') AS metadata FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.id IN (SELECT value FROM json_each(?)) AND a.current=1")
         .all(JSON.stringify([...new Set(ids)])) as Chunk[];
       const byId=new Map(rows.map(row=>[row.id,row]));
       const ordered=ids.flatMap(id=>{const row=byId.get(id);return row?[row]:[];});
@@ -611,7 +619,7 @@ export class FileStore {
         return [this.chunkRecord(c,{},record,version)];
       });
     }
-    const rows=this.store.db.prepare('SELECT c.* FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.id IN (SELECT value FROM json_each(?)) AND a.current=1')
+    const rows=this.store.db.prepare(`SELECT ${FC_COLS} FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.id IN (SELECT value FROM json_each(?)) AND a.current=1`)
       .all(JSON.stringify([...new Set(ids)])) as Chunk[];
     const byId=new Map(rows.map(row=>[row.id,row]));
     return this.chunkRecords(ids.flatMap(id=>{const row=byId.get(id);return row?[row]:[];}));
@@ -632,42 +640,42 @@ export class FileStore {
   searchPage(args:Range&{query?:string}){
     const empty={items:[] as (CaptureRecord & ContextRecord)[],nextCursor:null as string|null};
     if(args.source&&args.source!=='file'||args.collection==='activity'||!args.query?.trim())return empty;
-    const clauses=['h.capture_id=c.capture_id','a.id=c.artifact_id',activeChunks,'r.id=c.capture_id',readableFileSql('c.capture_id'),availableFileAttachmentSql(this.store.db,'c.capture_id')],values:(string|number)[]=[];
+    const clauses=["h.kind='file_head'",'h.item_id=c.item_id',"a.kind='file_artifact'","a.id=json_extract(c.metadata_json,'$.artifact_id')",activeChunks,'r.id=c.item_id',readableFileSql('c.item_id'),availableFileAttachmentSql(this.store.db,'c.item_id')],values:(string|number)[]=[];
     if(args.sourceIds!==undefined){clauses.push("json_extract(r.json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
     for(const [key,column] of [['appId',"json_extract(r.json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_at'],['before','r.context_at'],['sourceId',"json_extract(r.json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
     if(args.cursor){let p:{t:string;id:string};try{p=z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid file search cursor');}clauses.push('(r.context_at<? OR (r.context_at=? AND c.id<?))');values.push(p.t,p.t,p.id);}
     const lexical=textSearch(args.query!,{id:'c.id',text:'c.text',trigrams:'items_fts',kind:'file_chunk'}),limit=Math.max(1,Math.min(args.limit??30,200));
     const rows:(Chunk & {context_at:string})[]=[];
-    for(const value of this.store.db.prepare(`SELECT c.*,r.context_at AS context_at FROM file_chunks c,file_artifacts a,file_heads h,captures r WHERE ${clauses.join(' AND ')} AND ${lexical.sql} ORDER BY r.context_at DESC,c.id DESC`).iterate(...values,...lexical.values)){
+    for(const value of this.store.db.prepare(`SELECT ${FC_COLS},r.context_at AS context_at FROM item_chunks c,item_outputs a,file_control_state h,captures r WHERE ${clauses.join(' AND ')} AND ${lexical.sql} ORDER BY r.context_at DESC,c.id DESC`).iterate(...values,...lexical.values)){
       const row=value as unknown as Chunk & {context_at:string};if(!fileAttachmentAvailable(this.store,row.capture_id))continue;rows.push(row);if(rows.length>limit)break;
     }
     const selected=rows.slice(0,limit),last=selected.at(-1);
     return {items:this.chunkRecords(selected),nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({t:last.context_at,id:last.id})).toString('base64url'):null};
   }
   pendingIndex(model:string){
-    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_jobs j ON j.capture_id=c.capture_id WHERE ${activeChunks} AND c.index_error IS NULL AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all() as {rowid:number;id:string;text:string}[];
-    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id JOIN file_jobs j ON j.capture_id=c.capture_id WHERE ${activeChunks} AND c.index_error IS NULL AND c.embedding IS NOT NULL AND (c.embedding_model<? OR c.embedding_model>?) ORDER BY c.rowid LIMIT 8`).all(model,model) as {rowid:number;id:string;text:string}[];
+    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all() as {rowid:number;id:string;text:string}[];
+    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND c.embedding IS NOT NULL AND (json_extract(c.metadata_json,'$.embedding_model')<? OR json_extract(c.metadata_json,'$.embedding_model')>?) ORDER BY c.rowid LIMIT 8`).all(model,model) as {rowid:number;id:string;text:string}[];
     return [...unembedded,...staleModel].sort((a,b)=>a.rowid-b.rowid).slice(0,8).map(({id,text})=>({id,text}));
   }
-  indexed(id:string,vector:number[],model:string){const json=JSON.stringify(vector);this.store.db.prepare('UPDATE file_chunks SET embedding=?,embedding_model=?,index_error=NULL WHERE id=? AND artifact_id IN (SELECT id FROM file_artifacts WHERE current=1)').run(json,model,id);}
-  indexFailed(id:string){this.store.db.prepare("UPDATE file_chunks SET index_error='provider_failed' WHERE id=?").run(id);}
+  indexed(id:string,vector:number[],model:string){const json=JSON.stringify(vector);this.store.db.prepare("UPDATE item_chunks SET embedding=?,metadata_json=json_set(metadata_json,'$.embedding_model',?,'$.index_error',null) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IN (SELECT id FROM item_outputs WHERE kind='file_artifact' AND current=1)").run(json,model,id);}
+  indexFailed(id:string){this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error','provider_failed') WHERE id=?").run(id);}
   vectorQuery(model:string,args:Range){
     if(args.source&&args.source!=='file'||args.collection==='activity')return;
-    const clauses=['h.capture_id=c.capture_id','a.id=c.artifact_id',activeChunks,'r.id=c.capture_id',readableFileSql('c.capture_id'),availableFileAttachmentSql(this.store.db,'c.capture_id'),'c.embedding_model=?','c.embedding IS NOT NULL'],values:(string|number)[]=[model];
+    const clauses=["h.kind='file_head'",'h.item_id=c.item_id',"a.kind='file_artifact'","a.id=json_extract(c.metadata_json,'$.artifact_id')",activeChunks,'r.id=c.item_id',readableFileSql('c.item_id'),availableFileAttachmentSql(this.store.db,'c.item_id'),"json_extract(c.metadata_json,'$.embedding_model')=?",'c.embedding IS NOT NULL'],values:(string|number)[]=[model];
     if(args.sourceIds!==undefined){clauses.push("json_extract(r.json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(args.sourceIds));}
     for(const [key,column] of [['appId',"json_extract(r.json,'$.appId')"],['deviceId','r.device_id'],['after','r.context_end'],['before','r.context_at'],['sourceId',"json_extract(r.json,'$.provenance.sourceId')"],['projectKey',"json_extract(r.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(r.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(r.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(r.json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
-    return {sql:`SELECT c.id,c.embedding FROM file_chunks c,file_artifacts a,file_heads h,captures r WHERE ${clauses.join(' AND ')}`,values};
+    return {sql:`SELECT c.id,c.embedding FROM item_chunks c,item_outputs a,file_control_state h,captures r WHERE ${clauses.join(' AND ')}`,values};
   }
 
   /** Resolve only file-owned evidence identities; ordinary capture IDs stay with their owner. */
   captureForEvidence(id:string):string|undefined {
-    const row=this.store.db.prepare('SELECT capture_id FROM file_versions WHERE capture_id=? UNION SELECT capture_id FROM file_chunks WHERE id=? LIMIT 1').get(id,id);
+    const row=this.store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_version' UNION SELECT item_id AS capture_id FROM item_chunks WHERE id=? LIMIT 1").get(fileVersionId(id),id);
     return row?String(row.capture_id):undefined;
   }
   /** Excerpt identities inherit read authority from their original file, while
    * retaining their existing independent deletion semantics. */
   fileForRead(id:string):string|undefined {
-    return this.captureForEvidence(id)??(this.store.db.prepare('SELECT l.parent_id FROM file_evidence_links l JOIN file_versions v ON v.capture_id=l.parent_id WHERE l.capture_id=? LIMIT 1').get(id)?.parent_id as string|undefined);
+    return this.captureForEvidence(id)??(this.store.db.prepare("SELECT l.owner_id AS parent_id FROM evidence_links l JOIN file_control_state v ON v.id='fv:'||l.owner_id AND v.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=? AND l.role='file_evidence' LIMIT 1").get(id)?.parent_id as string|undefined);
   }
   syncHead(sourceId:string,externalId:string){
     return {revision:this.syncRevision(sourceId,externalId),forgotten:!!this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)};
@@ -695,7 +703,7 @@ export class FileStore {
       const staged=[...uploads.map(row=>JSON.parse(row.manifest) as FileRevision),...this.admittedRevisions].filter(input=>input.sourceId===version.source_id&&input.item.externalId===version.external_id);
       const nowIsoSv=new Date().toISOString();
       for(const input of staged){const {observedAt,...semantic}=input.item;db.prepare("INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_version',?,?,?,1,?,?)").run(sourceVersionId(input.sourceId,input.item.externalId,input.item.revision),input.sourceId,input.item.externalId,randomUUID(),JSON.stringify({revision:input.item.revision,hash:sha256(JSON.stringify(semantic))}),nowIsoSv,nowIsoSv);}
-      ids=db.prepare('SELECT capture_id FROM file_versions WHERE source_id=? AND external_id=?').all(version.source_id,version.external_id) as {capture_id:string}[];
+      ids=db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE kind='file_version' AND json_extract(metadata_json,'$.source_id')=? AND json_extract(metadata_json,'$.external_id')=?").all(version.source_id,version.external_id) as {capture_id:string}[];
       for(const row of ids)this.store.deleteInTransaction(row.capture_id,preserveDialogue,retainPublishedMemory);
       db.exec('COMMIT');
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
@@ -708,8 +716,8 @@ export class FileStore {
     this.store.collectDeletedEvidence();this.sweep();return {deleted:ids.length};
   }
   sweep(){
-    this.store.db.exec(`DELETE FROM file_control_state WHERE kind='file_snapshot_input' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')} WHERE json_extract(s.config_json,'$.retention')='reference')`);
-    this.store.db.exec(`DELETE FROM item_outputs WHERE kind='file_snapshot_text' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')} WHERE json_extract(s.config_json,'$.retention')='reference')`);
+    this.store.db.exec(`DELETE FROM file_control_state WHERE kind='file_snapshot_input' AND item_id IN (SELECT v.item_id FROM file_control_state v JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND ${sourceRegisteredSql('s')} WHERE v.kind='file_version' AND json_extract(s.config_json,'$.retention')='reference')`);
+    this.store.db.exec(`DELETE FROM item_outputs WHERE kind='file_snapshot_text' AND item_id IN (SELECT v.item_id FROM file_control_state v JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND ${sourceRegisteredSql('s')} WHERE v.kind='file_version' AND json_extract(s.config_json,'$.retention')='reference')`);
     for(const u of this.listUploads())if(u.ack)this.deleteUpload(u.id);
     this.store.assets.sweep();
   }

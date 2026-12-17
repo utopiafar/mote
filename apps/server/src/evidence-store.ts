@@ -217,11 +217,11 @@ export class EvidenceStore {
     return rows.map(row=>this.assembleRecord(row,metadataOnly,ocrById.get(row.id),row.blob_hash?jobsById.get(row.id)??[]:[],snapshotById.get(row.id),enabled));
   }
   private clauses(range:Range={}) {
-    const clauses:string[]=[`(${sourceCaptureCurrentSql('captures.id')} OR id IN (SELECT capture_id FROM file_heads))`]; const values:(string|number)[]=[];
-    clauses.push(`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=captures.id) OR ${readableFileSql('captures.id')})`);
+    const clauses:string[]=[`(${sourceCaptureCurrentSql('captures.id')} OR id IN (SELECT item_id FROM file_control_state WHERE kind='file_head'))`]; const values:(string|number)[]=[];
+    clauses.push(`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||captures.id AND v.kind='file_version') OR ${readableFileSql('captures.id')})`);
     clauses.push(availableFileAttachmentSql(this.db,'captures.id'));
     // An excerpt created to cite a range is not another discovered file.
-    clauses.push(`(EXISTS(SELECT 1 FROM file_versions own WHERE own.capture_id=captures.id) OR NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions parent ON parent.capture_id=l.parent_id WHERE l.capture_id=captures.id))`);
+    clauses.push(`(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id='fv:'||captures.id AND own.kind='file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id='fv:'||l.owner_id AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=captures.id AND l.role='file_evidence'))`);
     if(range.after) {clauses.push(range.capturedOrder?'captured_at >= ?':'context_end >= ?');values.push(new Date(range.after).toISOString());}
     if(range.before) {clauses.push(range.capturedOrder?'captured_at < ?':'context_at < ?');values.push(new Date(range.before).toISOString());}
     if(range.deviceId) {clauses.push('device_id = ?');values.push(range.deviceId);}
@@ -510,19 +510,19 @@ export class EvidenceStore {
   /** Called inside the evidence mutation transaction so in-flight extraction cannot revive old claims. */
   invalidateMemoryEvidence(id:string,deleted=false,preserveDialogue=false,retainPublishedMemory=false) {
     const released=deleted&&retainPublishedMemory?prepareMemoryOriginalRelease(this,id):undefined;
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get()){
-      const inv=this.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(id);
+    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get()){
+      const inv=this.db.prepare("UPDATE material_state SET current=0 WHERE id=? AND kind='material_evidence' AND current=1").run(`me:${id}`);
       if(inv.changes){
         retireOwnerQuestionsForEvidence(this.db,[id],true);
         bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       }
-      const derived=this.db.prepare(`SELECT e.id FROM material_evidence_dependencies d JOIN material_evidence e ON e.id=d.anchor_id
-        WHERE d.evidence_id=? AND (e.invalidated=0 OR ?)`).all(id,Number(deleted));
+      const derived=this.db.prepare(`SELECT e.content_text AS id FROM evidence_links d JOIN material_state e ON e.id='me:'||d.owner_id AND e.kind='material_evidence'
+        WHERE d.owner_type='material_anchor' AND d.target_type='item' AND d.target_id=? AND d.role='evidence' AND (e.current=1 OR ?)`).all(id,Number(deleted));
       for(const anchor of derived)this.invalidateMemoryEvidence(String(anchor.id),deleted,preserveDialogue,retainPublishedMemory);
     }
-    if(deleted&&retainPublishedMemory)for(const chunk of this.db.prepare('SELECT id FROM file_chunks WHERE capture_id=?').all(id))this.invalidateMemoryEvidence(String(chunk.id),true,preserveDialogue,true);
-    const excerpts=this.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=?').all(id) as {capture_id:string}[];
-    this.db.prepare('DELETE FROM file_evidence_links WHERE parent_id=?').run(id);
+    if(deleted&&retainPublishedMemory)for(const chunk of this.db.prepare('SELECT id FROM item_chunks WHERE item_id=?').all(id))this.invalidateMemoryEvidence(String(chunk.id),true,preserveDialogue,true);
+    const excerpts=this.db.prepare("SELECT target_id AS capture_id FROM evidence_links WHERE owner_type='file' AND owner_id=? AND target_type='item' AND role='file_evidence'").all(id) as {capture_id:string}[];
+    this.db.prepare("DELETE FROM evidence_links WHERE owner_type='file' AND owner_id=? AND target_type='item' AND role='file_evidence'").run(id);
     for(const excerpt of excerpts){this.invalidateMemoryEvidence(excerpt.capture_id,deleted,preserveDialogue,retainPublishedMemory);this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text=?").run(excerpt.capture_id);if(deleted){const prepared=prepareCaptureDeletion(this.db,[excerpt.capture_id]);this.db.prepare('DELETE FROM captures WHERE id=?').run(excerpt.capture_id);finishCaptureDeletion(this.db,prepared);}}
 
     // Ordinary revisions and ordinary single-record deletions preserve unrelated
@@ -542,25 +542,25 @@ export class EvidenceStore {
     const db=this.db;
     const due=db.prepare(`WITH RECURSIVE selected(id) AS (
       SELECT value FROM json_each(?)
-      UNION SELECT e.id FROM selected s JOIN material_evidence_dependencies d ON d.evidence_id=s.id
-       JOIN material_evidence e ON e.id=d.anchor_id WHERE e.invalidated=0
+      UNION SELECT e.content_text FROM selected s JOIN evidence_links d ON d.owner_type='material_anchor' AND d.target_type='item' AND d.target_id=s.id AND d.role='evidence'
+       JOIN material_state e ON e.id='me:'||d.owner_id AND e.kind='material_evidence' WHERE e.current=1
     )
-    SELECT e.id,EXISTS(SELECT 1 FROM file_evidence_links l WHERE l.parent_id=e.id) linked
-      FROM selected s JOIN material_evidence e ON e.id=s.id
-      WHERE e.invalidated=0 OR NOT EXISTS(SELECT 1 FROM memory_provider_evidence_revocations r WHERE r.id=e.id)`);
+    SELECT e.content_text AS id,EXISTS(SELECT 1 FROM evidence_links l WHERE l.owner_type='file' AND l.owner_id=e.content_text AND l.target_type='item' AND l.role='file_evidence') linked
+      FROM selected s JOIN material_state e ON e.id='me:'||s.id AND e.kind='material_evidence'
+      WHERE e.current=1 OR NOT EXISTS(SELECT 1 FROM memory_provider_evidence_revocations r WHERE r.id=e.content_text)`);
     const selection=JSON.stringify(ids);
     let pending=due.all(selection);
     // A capture can share an anchor ID. Preserve the individual path for its
     // attachment descendants, which are outside the Material anchor graph.
     const linked=pending.filter(row=>row.linked);
     if(linked.length){
-      const hasAttachment=db.prepare('SELECT 1 FROM file_evidence_links WHERE parent_id=? LIMIT 1');
+      const hasAttachment=db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='file' AND owner_id=? AND target_type='item' AND role='file_evidence' LIMIT 1");
       for(const row of linked)if(hasAttachment.get(row.id))this.invalidateMemoryEvidence(String(row.id));
       pending=due.all(selection);
     }
     if(!pending.length)return;
     const retired=pending.map(row=>String(row.id));
-    db.prepare('UPDATE material_evidence SET invalidated=1 WHERE invalidated=0 AND id IN (SELECT value FROM json_each(?))').run(JSON.stringify(retired));
+    db.prepare("UPDATE material_state SET current=0 WHERE kind='material_evidence' AND current=1 AND id IN (SELECT 'me:'||value FROM json_each(?))").run(JSON.stringify(retired));
     retireOwnerQuestionsForEvidence(db,retired,true);
     this.invalidateSemanticEvidence(retired);
   }
@@ -608,7 +608,7 @@ export class EvidenceStore {
       ...(record.metadata?.media?{media:record.metadata.media}:{}),
       textPreview:(record.source==='media'?(record.metadata?.media?.sessions.map(s=>[s.title,s.artist,s.appName].filter(Boolean).join(' · ')).join(' / ')||({available:moteText("未观察到媒体会话"),disabled:moteText("媒体采集已关闭"),permission_required:moteText("媒体权限未授予"),unavailable:moteText("媒体信息暂不可用")}[record.metadata?.media?.status??'unavailable'])):record.source==='notification'||record.source==='device_event'?systemEventText(record.metadata):record.ocrText).slice(0,160)};}
   gallery(range:{after:string;before:string;deviceId?:string;appId?:string;cursor?:string;limit:number}, albums:boolean) {
-    const filters=["json_extract(json,'$.source')='screen'",'captured_at>=?','captured_at<?',`(${sourceCaptureCurrentSql('captures.id')} OR id IN (SELECT capture_id FROM file_heads))`];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
+    const filters=["json_extract(json,'$.source')='screen'",'captured_at>=?','captured_at<?',`(${sourceCaptureCurrentSql('captures.id')} OR id IN (SELECT item_id FROM file_control_state WHERE kind='file_head'))`];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
     if(range.deviceId){filters.push('device_id=?');args.push(range.deviceId);}
     if(range.appId!==undefined){filters.push("COALESCE(json_extract(json,'$.appId'),'')=?");args.push(range.appId);}
     let cursor: {at:string;id:string}|{after:string;deviceId:string;appId:string}|undefined;
@@ -851,7 +851,7 @@ export class EvidenceStore {
   }
   exportArchive(maxBytes:number) {
     if(this.db.prepare("SELECT 1 FROM item_outputs WHERE kind='image_product' LIMIT 1").get())throw new StoreError(moteText('图片处理成果用 npm run backup 完整备份。JSON 导出不包含图片理解版本。'),409);
-    if(this.db.prepare('SELECT 1 FROM file_versions LIMIT 1').get())throw new StoreError(moteText("文件归档用 npm run backup 完整备份。JSON 导出不包含文件原件和转写。"),409);
+    if(this.db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_version' LIMIT 1").get())throw new StoreError(moteText("文件归档用 npm run backup 完整备份。JSON 导出不包含文件原件和转写。"),409);
     if(this.db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_pipeline_binding' LIMIT 1").get())throw new StoreError('Source archives require a complete backup; portable JSON excludes them',409);
     const stats=this.stats() as {logicalBytes:number;captures:number};
     const archivedFiles=new ArchivedFileStore(this);
@@ -872,7 +872,7 @@ export class EvidenceStore {
     if(!this.db.isTransaction)throw new StoreError('Evidence deletion requires a transaction');
     // Resolve every anchor of a Material removed by the capture cascade before
     // its original identities disappear, including other members of that Material.
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_members'").get())for(const anchor of this.db.prepare("SELECT DISTINCT e.id FROM material_evidence e JOIN material_members m ON m.material_id=e.material_id WHERE m.kind='capture' AND m.ref=?").all('capture:'+id))this.invalidateMemoryEvidence(String(anchor.id),true,preserveDialogue,retainPublishedMemory);
+    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get())for(const anchor of this.db.prepare("SELECT DISTINCT e.content_text AS id FROM material_state e JOIN evidence_links m ON m.owner_type='material_rev' AND json_extract(m.metadata_json,'$.material_id')=e.item_id WHERE e.kind='material_evidence' AND m.target_type='capture' AND m.target_id=?").all('capture:'+id))this.invalidateMemoryEvidence(String(anchor.id),true,preserveDialogue,retainPublishedMemory);
     // Resolve lineage before capture deletion erases its formal anchors.
     if(this.db.prepare('SELECT 1 FROM captures WHERE id=?').get(id))this.invalidateMemoryEvidence(id,true,preserveDialogue,retainPublishedMemory);
     const prepared=prepareCaptureDeletion(this.db,[id],{removeQuestionLinks:!preserveDialogue&&!retainPublishedMemory,removeExports:!retainPublishedMemory});
@@ -903,15 +903,15 @@ export class EvidenceStore {
   prune(before:string) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const removed=this.db.prepare('SELECT id FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions)').all(before) as {id:string}[];
-      this.db.prepare("INSERT INTO changes(id,operation,changed_at) SELECT id,'delete',? FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions)").run(new Date().toISOString(),before);
+      const removed=this.db.prepare("SELECT id FROM captures WHERE context_end < ? AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version')").all(before) as {id:string}[];
+      this.db.prepare("INSERT INTO changes(id,operation,changed_at) SELECT id,'delete',? FROM captures WHERE context_end < ? AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version')").run(new Date().toISOString(),before);
       // Journal/count the selected set before invalidation can delete excerpts
       // through their parent. The whole operation remains one transaction.
       for(const row of removed)this.invalidateMemoryEvidence(row.id,true);
       const expiredHistory=this.db.prepare('SELECT id FROM conversation_retired_roots WHERE expires_at<?').all(before).map(row=>String(row.id));
       if(expiredHistory.length)this.invalidateConversationAnswers(expiredHistory,true);
       const prepared=prepareCaptureDeletion(this.db,removed.map(r=>r.id),{removeQuestionLinks:true,removeExports:true});
-      this.db.prepare('DELETE FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions)').run(before);
+      this.db.prepare("DELETE FROM captures WHERE context_end < ? AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version')").run(before);
       finishCaptureDeletion(this.db,prepared);
       if(removed.length){this.db.exec("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text NOT IN (SELECT id FROM captures)");onSourceHeadMarkedDeleted(this.db,removed.map(r=>r.id));bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);}this.db.exec('COMMIT');if(removed.length)this.invalidation.onItemsDeleted({captureIds:removed.map(r=>r.id)});this.sweep();this.archive.collect();return removed.length;
     }catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}throw e;}
@@ -928,7 +928,7 @@ export class EvidenceStore {
       if(!evidenceIds)throw new StoreError('Ordinary retirement requires exact evidence IDs');
       // Formal anchors of this exact original keep the same ordinary-deletion
       // reason before a later organizer retires its now-unavailable material.
-      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_members'").get())evidenceIds=[...new Set([...evidenceIds,...this.db.prepare("SELECT DISTINCT e.id FROM material_evidence e JOIN material_members m ON m.material_id=e.material_id WHERE m.kind='capture' AND m.ref IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(evidenceIds)).map(row=>String(row.id))])];
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get())evidenceIds=[...new Set([...evidenceIds,...this.db.prepare("SELECT DISTINCT e.content_text AS id FROM evidence_links m JOIN material_state e ON e.kind='material_evidence' AND e.item_id=json_extract(m.metadata_json,'$.material_id') WHERE m.owner_type='material_rev' AND m.target_type='capture' AND m.target_id IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(evidenceIds)).map(row=>String(row.id))])];
       retainConversationRoots(this,evidenceIds);
     }
     if(deleted===true){if(evidenceIds)this.db.prepare('DELETE FROM conversation_retired_roots WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(evidenceIds));else this.db.exec('DELETE FROM conversation_retired_roots');}
@@ -992,7 +992,7 @@ export class EvidenceStore {
     const liveBlobs=new Set((this.db.prepare('SELECT DISTINCT blob_hash AS hash FROM captures WHERE blob_hash IS NOT NULL').all() as {hash:string}[]).map(row=>row.hash));
     purgeThumbnailCache(join(this.directory,'cache','thumbnails'),'b',liveBlobs);
   }
-  pending(limit=10) {return this.records(this.db.prepare("SELECT * FROM captures WHERE index_status='pending' AND id NOT IN (SELECT capture_id FROM file_versions) AND json_extract(json,'$.source')!='activity' ORDER BY received_at LIMIT ?").all(limit) as unknown as Row[]);}
+  pending(limit=10) {return this.records(this.db.prepare("SELECT * FROM captures WHERE index_status='pending' AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version') AND json_extract(json,'$.source')!='activity' ORDER BY received_at LIMIT ?").all(limit) as unknown as Row[]);}
   indexCounts() {
     const result={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of this.db.prepare('SELECT index_status AS status,COUNT(*) AS count FROM captures GROUP BY index_status').all() as {status:string;count:number}[]) {
@@ -1002,7 +1002,7 @@ export class EvidenceStore {
   }
   indexed(id:string,embedding:number[],model:string) {this.db.prepare("UPDATE captures SET embedding=?,embedding_model=?,index_status='indexed',index_error=NULL WHERE id=?").run(JSON.stringify(embedding),model,id);}
   indexFailed(id:string,error:string) {this.db.prepare("UPDATE captures SET index_status='failed',index_error=?,attempts=attempts+1 WHERE id=?").run(error.slice(0,500),id);}
-  retryIndex() {this.db.exec('UPDATE file_chunks SET index_error=NULL');return {queued:Number(this.db.prepare("UPDATE captures SET index_status='pending' WHERE mote_indexable_capture_text(json)=1").run().changes)};}
+  retryIndex() {this.db.exec("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error',null) WHERE json_extract(metadata_json,'$.artifact_id') IS NOT NULL");return {queued:Number(this.db.prepare("UPDATE captures SET index_status='pending' WHERE mote_indexable_capture_text(json)=1").run().changes)};}
   updates(cursor:number,limit=100) {
     const rows=this.db.prepare('SELECT seq,id,operation,changed_at FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(cursor,limit) as {seq:number;id:string;operation:string;changed_at:string}[];
     return {items:rows.map(r=>({...r,record:r.operation==='upsert'?this.evidence([r.id])[0]??null:null})),nextCursor:rows.at(-1)?.seq??cursor};

@@ -9,7 +9,15 @@ import {
   deleteEvidenceLinksByTarget,
   hasEvidenceLinksTable,
 } from './evidence-links.js';
-import {deleteItemFts} from './unified-storage.js';
+import {
+  deleteItemFts,
+  deleteMaterialsRows,
+  FILE_EVIDENCE_OWNER,
+  FILE_EVIDENCE_ROLE,
+  MATERIAL_REV_OWNER,
+  preserveZeroCopyChunks,
+  syncFileChunkFtsDelete,
+} from './unified-storage.js';
 import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import {recordMemoryOperationChange} from './memory-storage-schema.js';
 import {
@@ -395,10 +403,10 @@ export function onCaptureJsonUpdated(db:DatabaseSync,captureId:string,previousOb
   recordUpsertChange(db,captureId);
 }
 
-/** Explicit replacement for `image_file_intake` trigger on `file_versions` insert. */
+/** Explicit replacement for `image_file_intake` trigger on `file_version` insert. */
 export function onFileVersionInserted(db:DatabaseSync,captureId:string):void{
-  if(!hasTable(db,'file_versions')||!hasTable(db,'pipeline_work_queue'))return;
-  const row=db.prepare('SELECT capture_id,source_id,revision,manifest,object_hash FROM file_versions WHERE capture_id=?').get(captureId) as {capture_id:string;source_id:string;revision:string;manifest:string;object_hash:string|null}|undefined;
+  if(!hasTable(db,'file_control_state')||!hasTable(db,'pipeline_work_queue'))return;
+  const row=db.prepare("SELECT item_id AS capture_id,json_extract(metadata_json,'$.source_id') AS source_id,revision,json_extract(metadata_json,'$.manifest') AS manifest,NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=? AND kind='file_version'").get(`fv:${captureId}`) as {capture_id:string;source_id:string;revision:string;manifest:string;object_hash:string|null}|undefined;
   if(!row)return;
   const manifest=(()=>{try{return JSON.parse(row.manifest) as {sha256?:string;processingProfileId?:string;item?:{mimeType?:string;deleted?:boolean|number}};}catch{return undefined;}})();
   const mime=manifest?.item?.mimeType??'';
@@ -434,20 +442,49 @@ export function onFileVersionInserted(db:DatabaseSync,captureId:string):void{
 export function onFileVersionsDeleted(db:DatabaseSync,captureIds:readonly string[]):void{
   if(!captureIds.length)return;
   const encoded=JSON.stringify([...new Set(captureIds)]);
+  if(hasTable(db,'item_chunks')){
+    const chunkIds=(db.prepare("SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))").all(encoded) as Array<{id:string}>).map(r=>String(r.id));
+    if(chunkIds.length){
+      preserveZeroCopyChunks(db,chunkIds);
+      syncFileChunkFtsDelete(db,chunkIds);
+      db.prepare('DELETE FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').run(encoded);
+    }
+  }
   if(hasTable(db,'item_outputs')){
-    db.prepare("DELETE FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('file_summary_page','file_snapshot_text','file_snapshot_index','file_review','file_coverage')").run(encoded);
+    const artifactIds=(db.prepare("SELECT id FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='file_artifact'").all(encoded) as Array<{id:string}>).map(r=>String(r.id));
+    if(artifactIds.length&&hasTable(db,'file_control_state')){
+      db.prepare("DELETE FROM file_control_state WHERE kind='file_asset' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(artifactIds));
+    }
+    db.prepare("DELETE FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('file_artifact','file_summary_page','file_snapshot_text','file_snapshot_index','file_review','file_coverage')").run(encoded);
   }
   if(hasTable(db,'pipeline_work_queue')){
-    db.prepare("DELETE FROM pipeline_work_queue WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='file_step'").run(encoded);
+    db.prepare("DELETE FROM pipeline_work_queue WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('file_job','file_step')").run(encoded);
   }
   if(hasTable(db,'file_control_state')){
-    db.prepare("DELETE FROM file_control_state WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('file_diarization_override','file_config_snapshot','file_semantic_withdrawal','file_semantic_call','file_snapshot_input','media_model_intent')").run(encoded);
+    db.prepare("DELETE FROM file_control_state WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('file_head','file_version','file_diarization_override','file_config_snapshot','file_semantic_withdrawal','file_semantic_call','file_snapshot_input','media_model_intent')").run(encoded);
+  }
+  if(hasEvidenceLinksTable(db)){
+    db.prepare(`DELETE FROM evidence_links WHERE owner_type='${FILE_EVIDENCE_OWNER}' AND target_type='item' AND role='${FILE_EVIDENCE_ROLE}' AND (owner_id IN (SELECT value FROM json_each(?)) OR target_id IN (SELECT value FROM json_each(?)))`).run(encoded,encoded);
   }
 }
 
 export function onFileArtifactsDeleted(db:DatabaseSync,artifactIds:readonly string[]):void{
-  if(!artifactIds.length||!hasTable(db,'item_outputs'))return;
-  db.prepare("DELETE FROM item_outputs WHERE kind='file_review' AND revision IN (SELECT value FROM json_each(?))").run(JSON.stringify([...new Set(artifactIds)]));
+  if(!artifactIds.length)return;
+  const encoded=JSON.stringify([...new Set(artifactIds)]);
+  if(hasTable(db,'item_chunks')){
+    const chunkIds=(db.prepare("SELECT id FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id') IN (SELECT value FROM json_each(?))").all(encoded) as Array<{id:string}>).map(r=>String(r.id));
+    if(chunkIds.length){
+      preserveZeroCopyChunks(db,chunkIds);
+      syncFileChunkFtsDelete(db,chunkIds);
+      db.prepare("DELETE FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id') IN (SELECT value FROM json_each(?))").run(encoded);
+    }
+  }
+  if(hasTable(db,'file_control_state')){
+    db.prepare("DELETE FROM file_control_state WHERE kind='file_asset' AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
+  }
+  if(hasTable(db,'item_outputs')){
+    db.prepare("DELETE FROM item_outputs WHERE kind='file_review' AND revision IN (SELECT value FROM json_each(?))").run(encoded);
+  }
 }
 
 /** Explicit replacement for `action_chunk_added` trigger. */
@@ -459,8 +496,8 @@ export function recordActionChunkChanges(db:DatabaseSync,chunkIds:readonly strin
 
 /** Explicit replacement for `action_artifact_changed` trigger. */
 export function recordActionChunkChangesForArtifacts(db:DatabaseSync,artifactIds:readonly string[]):void{
-  if(!artifactIds.length||!hasTable(db,'action_chunk_changes')||!hasTable(db,'file_chunks'))return;
-  db.prepare('INSERT INTO action_chunk_changes(id) SELECT id FROM file_chunks WHERE artifact_id IN (SELECT value FROM json_each(?))').run(JSON.stringify([...new Set(artifactIds)]));
+  if(!artifactIds.length||!hasTable(db,'action_chunk_changes')||!hasTable(db,'item_chunks'))return;
+  db.prepare("INSERT INTO action_chunk_changes(id) SELECT id FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id') IN (SELECT value FROM json_each(?))").run(JSON.stringify([...new Set(artifactIds)]));
 }
 
 /** Explicit replacement for `actions_*_deleted` and `actions_related_*_deleted` triggers. */
@@ -568,21 +605,17 @@ export function onSourceHeadMarkedDeleted(db:DatabaseSync,captureIds:readonly (s
   db.prepare("DELETE FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id') IN (SELECT value FROM json_each(?))").run(encoded);
 }
 
-/** GC unreferenced `material_block_payloads` (replacing `material_block_payload_delete` / `material_block_version_delete`). */
+/** GC unreferenced `material_payload` rows in `material_state`. */
 export function gcMaterialBlockPayloads(db:DatabaseSync,payloadHashes:readonly string[]):void{
-  if(!payloadHashes.length||!hasTable(db,'material_block_payloads'))return;
+  if(!payloadHashes.length||!hasTable(db,'material_state'))return;
   const unique=[...new Set(payloadHashes.filter(Boolean))];
   if(!unique.length)return;
-  const hasBlocks=hasTable(db,'material_blocks');
-  const hasVersions=hasTable(db,'material_block_versions');
   const stmt=db.prepare(
-    `DELETE FROM material_block_payloads WHERE hash=?
-     ${hasBlocks?'AND NOT EXISTS(SELECT 1 FROM material_blocks WHERE payload_hash=?)':''}
-     ${hasVersions?'AND NOT EXISTS(SELECT 1 FROM material_block_versions WHERE payload_hash=?)':''}`,
+    `DELETE FROM material_state WHERE id=? AND kind='material_payload'
+     AND NOT EXISTS(SELECT 1 FROM material_state b WHERE b.kind IN ('material_block','material_block_version') AND b.content_text=? AND json_extract(b.metadata_json,'$.source_chunk_id') IS NULL)`,
   );
   for(const hash of unique){
-    const args=[hash,...(hasBlocks?[hash]:[]),...(hasVersions?[hash]:[])];
-    stmt.run(...args);
+    stmt.run(`mp:${hash}`,hash);
   }
 }
 
@@ -603,14 +636,15 @@ export function onMaterialsDeleted(
   if(!materialIds.length)return {materialIds:[],pendingChangeTasks:[],blockVersionIds:[],payloadHashes:[]};
   const unique=[...new Set(materialIds)];
   const encoded=JSON.stringify(unique);
-  const anchorIds=hasTable(db,'material_evidence')
-    ?db.prepare('SELECT id FROM material_evidence WHERE material_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.id))
+  const hasMat=hasTable(db,'material_state');
+  const anchorIds=hasMat
+    ?db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(encoded).map(r=>String(r.id))
     :[];
-  const blockVersionRows=hasTable(db,'material_block_versions')
-    ?db.prepare('SELECT id,payload_hash FROM material_block_versions WHERE material_id IN (SELECT value FROM json_each(?))').all(encoded) as Array<{id:number;payload_hash:string}>
+  const blockVersionRows=hasMat
+    ?db.prepare("SELECT rowid AS id,content_text AS payload_hash FROM material_state WHERE kind='material_block_version' AND item_id IN (SELECT value FROM json_each(?))").all(encoded) as Array<{id:number;payload_hash:string}>
     :[];
-  const blockHashes=hasTable(db,'material_blocks')
-    ?db.prepare('SELECT DISTINCT payload_hash FROM material_blocks WHERE material_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.payload_hash))
+  const blockHashes=hasMat
+    ?db.prepare("SELECT DISTINCT content_text AS payload_hash FROM material_state WHERE kind='material_block' AND item_id IN (SELECT value FROM json_each(?))").all(encoded).map(r=>String(r.payload_hash))
     :[];
   const payloadHashes=[...new Set([...blockVersionRows.map(r=>r.payload_hash),...blockHashes])];
   const ctxArtifacts=collectContextArtifactsForMaterials(db,unique);
@@ -646,12 +680,12 @@ export function onMaterialsDeleted(
        SELECT 'mat_mr:'||json_extract(metadata_json,'$.job_id'),item_id,'material_mem_revocation',json_extract(metadata_json,'$.revision'),json_extract(metadata_json,'$.job_id'),'{}',1,?,?
        FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.job_id') IS NOT NULL`,
     ).run(nowIso,nowIso,encoded);
-    if(hasTable(db,'memory_input_authorizations')&&hasTable(db,'material_heads')){
+    if(hasTable(db,'memory_input_authorizations')&&hasMat){
       db.prepare(
         `DELETE FROM memory_input_authorizations WHERE EXISTS(
-           SELECT 1 FROM material_heads h JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=h.id
-           WHERE h.id IN (SELECT value FROM json_each(?))
-             AND memory_input_authorizations.source_id=h.source_id
+           SELECT 1 FROM material_state h JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=h.item_id
+           WHERE h.kind='material_head' AND h.item_id IN (SELECT value FROM json_each(?))
+             AND memory_input_authorizations.source_id=h.content_text
              AND memory_input_authorizations.input_key=r.content_text
          )`,
       ).run(encoded);
@@ -774,17 +808,17 @@ export function prepareCaptureDeletion(
   const observationKeys=hasTable(db,'captures')&&hasColumn(db,'captures','observation_key')
     ?db.prepare('SELECT COALESCE(observation_key,mote_observation_key(json)) AS k FROM captures WHERE id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>r.k==null?'':String(r.k)).filter(Boolean)
     :[];
-  const chunkIds=hasTable(db,'file_chunks')
-    ?db.prepare('SELECT id FROM file_chunks WHERE capture_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.id))
+  const chunkIds=hasTable(db,'item_chunks')
+    ?db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.id))
     :[];
-  const fileArtifactIds=hasTable(db,'file_artifacts')
-    ?db.prepare('SELECT id FROM file_artifacts WHERE capture_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.id))
+  const fileArtifactIds=hasTable(db,'item_outputs')
+    ?db.prepare("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id IN (SELECT value FROM json_each(?))").all(encoded).map(r=>String(r.id))
     :[];
-  const materialIds=hasTable(db,'material_members')
-    ?db.prepare("SELECT DISTINCT material_id FROM material_members WHERE kind='capture' AND ref IN (SELECT 'capture:'||value FROM json_each(?))").all(encoded).map(r=>String(r.material_id))
+  const materialIds=hasEvidenceLinksTable(db)
+    ?db.prepare(`SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE owner_type='${MATERIAL_REV_OWNER}' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))`).all(encoded).map(r=>String(r.material_id))
     :[];
-  const anchorIds=materialIds.length&&hasTable(db,'material_evidence')
-    ?db.prepare('SELECT id FROM material_evidence WHERE material_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(materialIds)).map(r=>String(r.id))
+  const anchorIds=materialIds.length&&hasTable(db,'material_state')
+    ?db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(materialIds)).map(r=>String(r.id))
     :[];
   const allEvidenceIds=[...new Set([...unique,...chunkIds,...anchorIds])];
 
@@ -863,14 +897,14 @@ export function finishCaptureDeletion(db:DatabaseSync,prepared:PreparedCaptureDe
   if(hasTable(db,'file_control_state')){
     db.prepare("DELETE FROM file_control_state WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('image_intake_override','image_exclusion','media_model_intent','file_config_snapshot')").run(encoded);
   }
-  // Replaced file_version_artifacts_cascade / file_artifact_reviews_cascade triggers
-  onFileVersionsDeleted(db,prepared.captureIds);
-  onFileArtifactsDeleted(db,prepared.fileArtifactIds);
-  // Replaced material_capture_delete trigger
-  if(prepared.materialPlan.materialIds.length&&hasTable(db,'material_heads')){
-    db.prepare('DELETE FROM material_heads WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(prepared.materialPlan.materialIds));
+  // Replaced material_capture_delete trigger (delete materials before chunks so zero-copy copy-on-delete only fires for surviving materials).
+  if(prepared.materialPlan.materialIds.length){
+    deleteMaterialsRows(db,prepared.materialPlan.materialIds);
   }
   finishMaterialsDeletion(db,prepared.materialPlan);
+  // Replaced file_version_artifacts_cascade / file_artifact_reviews_cascade triggers & FK cascades.
+  onFileVersionsDeleted(db,prepared.captureIds);
+  onFileArtifactsDeleted(db,prepared.fileArtifactIds);
 }
 
 /** Delete `memory_batch` rows' `evidence_links` and `memory_phase_drafts`. */

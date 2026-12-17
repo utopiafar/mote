@@ -34,24 +34,24 @@ export class OwnerLibraryBrowse {
   if(query.origin)return false;
   // Only an exact, full singleton note replacement can suppress its original.
   // Missing version pins, grouped materials and derived summaries never do.
-  const statement=this.representedStatement??=this.store.db.prepare(`SELECT h.id FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision
-    JOIN material_members m ON m.material_id=h.id AND m.revision=h.revision
-    WHERE h.kind='mote.note' AND h.retired=0 AND h.sequence>=h.min_visible_sequence AND r.member_count=1
-      AND m.kind='capture' AND m.ref=? AND m.source_revision IS NOT NULL
-      AND (m.source_revision=? OR m.source_revision=?)
-      AND json_extract(r.manifest,'$.coverage.state')='complete' AND json_extract(r.manifest,'$.fidelity.state')='lossless'
-      AND json_extract(r.manifest,'$.retention.original')='retained'`);
+  const statement=this.representedStatement??=this.store.db.prepare(`SELECT h.item_id AS id FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
+    JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+    WHERE h.kind='material_head' AND json_extract(h.metadata_json,'$.kind')='mote.note' AND h.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) AND CAST(json_extract(r.metadata_json,'$.member_count') AS INTEGER)=1
+      AND m.target_type='capture' AND m.target_id=? AND json_extract(m.metadata_json,'$.source_revision') IS NOT NULL
+      AND (json_extract(m.metadata_json,'$.source_revision')=? OR json_extract(m.metadata_json,'$.source_revision')=?)
+      AND json_extract(r.metadata_json,'$.manifest.coverage.state')='complete' AND json_extract(r.metadata_json,'$.manifest.fidelity.state')='lossless'
+      AND json_extract(r.metadata_json,'$.manifest.retention.original')='retained'`);
   const rows=statement.all(formatEvidenceRef('capture',record.id),version,record.provenance?.revision??'');
   return rows.some(row=>this.materials.list({...query,cursor:undefined,id:String(row.id),type:'note',limit:1,order:'source'}).items.length>0);
  }
  private possibleReplacements(ids:string[],query:Query){
   if(query.origin||!ids.length)return new Set<string>();
-  const rows=this.store.db.prepare(`SELECT DISTINCT m.ref FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision
-   JOIN material_members m ON m.material_id=h.id AND m.revision=h.revision
-   WHERE h.kind='mote.note' AND h.retired=0 AND h.sequence>=h.min_visible_sequence AND r.member_count=1
-    AND m.kind='capture' AND m.ref IN (${ids.map(()=>'?').join(',')}) AND m.source_revision IS NOT NULL
-    AND json_extract(r.manifest,'$.coverage.state')='complete' AND json_extract(r.manifest,'$.fidelity.state')='lossless'
-    AND json_extract(r.manifest,'$.retention.original')='retained'`).all(...ids.map(id=>formatEvidenceRef('capture',id)));
+  const rows=this.store.db.prepare(`SELECT DISTINCT m.target_id AS ref FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
+   JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+   WHERE h.kind='material_head' AND json_extract(h.metadata_json,'$.kind')='mote.note' AND h.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) AND CAST(json_extract(r.metadata_json,'$.member_count') AS INTEGER)=1
+    AND m.target_type='capture' AND m.target_id IN (${ids.map(()=>'?').join(',')}) AND json_extract(m.metadata_json,'$.source_revision') IS NOT NULL
+    AND json_extract(r.metadata_json,'$.manifest.coverage.state')='complete' AND json_extract(r.metadata_json,'$.manifest.fidelity.state')='lossless'
+    AND json_extract(r.metadata_json,'$.manifest.retention.original')='retained'`).all(...ids.map(id=>formatEvidenceRef('capture',id)));
   return new Set(rows.map(row=>String(row.ref)));
  }
  private currentFacets(generation:string,ownerIdentity:string){

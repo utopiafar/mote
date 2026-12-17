@@ -120,9 +120,9 @@ export class ImportStore {
   private save(job:InternalJob){job.updatedAt=new Date().toISOString();const json=JSON.stringify(job);this.store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').run(importJobKey(job.id),json,job.updatedAt);if(job.createFingerprint)this.store.db.prepare('INSERT OR IGNORE INTO import_create_requests(request_id,fingerprint,job_id) VALUES(?,?,?)').run(job.id,job.createFingerprint,job.id);}
   private mediaProgress(job:InternalJob,item:NonNullable<ImportJob['media']>[number]){
     if(!item.captureId||!this.runtime.fileStore)return item;
-    const row=this.store.db.prepare('SELECT state,stage,error FROM file_jobs WHERE capture_id=?').get(item.captureId);
+    const row=this.store.db.prepare("SELECT revision AS state,json_extract(metadata_json,'$.stage') AS stage,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get('fj:'+item.captureId);
     if(!row)return {...item,processing:{state:'blocked',stage:'intake',error:'original_missing'},searchable:false};
-    const searchable=Boolean(this.store.db.prepare('SELECT 1 FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND a.current=1 LIMIT 1').get(item.captureId));
+    const searchable=Boolean(this.store.db.prepare("SELECT 1 FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.item_id=? AND a.current=1 LIMIT 1").get(item.captureId));
     let memory:NonNullable<ImportJob['media']>[number]['memory'];
     if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='pipeline_work_queue'").get()){
       const externalId=this.runtime.fileStore.version(item.captureId).external_id;

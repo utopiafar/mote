@@ -28,9 +28,9 @@ export async function readEvidenceImage(store:Store,files:FileStore|undefined,ar
     if(!/^[0-9a-f-]{36}$/.test(input.attachmentId)||!attached(input.attachmentId))throw denied();
     const file=archived.get(input.attachmentId);currentOriginal=()=>archived.get(file.id).hash===file.hash&&attached(file.id);ref=archivedOriginalRawRef(file.id,file.hash);mimeType=file.mimeType;sizeBytes=file.sizeBytes;
   }else{
-    const version=store.db.prepare('SELECT object_hash,manifest FROM file_versions WHERE capture_id=?').get(input.id);
+    const version=store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash,json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+input.id);
     if(version?.object_hash){
-      currentOriginal=()=>store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(input.id)?.object_hash===version.object_hash;
+      currentOriginal=()=>store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+input.id)?.object_hash===version.object_hash;
       const manifest=JSON.parse(String(version.manifest));ref=fileOriginalRawRef(input.id,String(version.object_hash));mimeType=manifest.item.mimeType;sizeBytes=manifest.sizeBytes;
     }else{
       const image=store.db.prepare('SELECT blob_hash,mime FROM captures WHERE id=?').get(input.id);

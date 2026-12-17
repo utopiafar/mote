@@ -17,7 +17,7 @@ export function browseFilePreviewMetadata(
   const result=new Map<string,BrowseFilePreview>();
   const unique=[...new Set(captureIds)];
   if(!unique.length)return result;
-  const rows=files.store.db.prepare("SELECT capture_id,object_hash,json_extract(manifest,'$.item.mimeType') mime_type FROM file_versions WHERE capture_id IN (SELECT value FROM json_each(?))")
+  const rows=files.store.db.prepare("SELECT item_id AS capture_id,NULLIF(content_text,'') AS object_hash,json_extract(metadata_json,'$.manifest.item.mimeType') mime_type FROM file_control_state WHERE kind='file_version' AND id IN (SELECT 'fv:'||value FROM json_each(?))")
     .all(JSON.stringify(unique)) as {capture_id:string;object_hash:string|null;mime_type:string|null}[];
   const eligible=new Map<string,{hasOriginal:boolean;mimeType?:string}>();
   const currentRefs:string[]=[];
@@ -51,7 +51,7 @@ export class FileEvidence {
  private current(captureId:string){const capture=this.sources.store.evidence([captureId])[0];const p=capture?.provenance;
   if(!p||p.deleted||!p.document?.fileIndex)throw new StoreError('File index not found',404);
   const source=this.sources.getSource(p.sourceId),head=this.sources.getItem(p.sourceId,p.externalId);
-  const retained=this.sources.store.db.prepare("SELECT 1 FROM file_heads h JOIN connector_sync_state s ON s.kind='source_head' AND s.item_id=h.source_id AND s.revision=h.external_id JOIN file_versions missing ON missing.capture_id=s.content_text AND missing.source_id=h.source_id AND missing.external_id=h.external_id WHERE h.capture_id=? AND h.origin_missing=1 AND s.current=0").get(captureId);
+  const retained=this.sources.store.db.prepare("SELECT 1 FROM file_control_state h JOIN connector_sync_state s ON s.kind='source_head' AND s.item_id=h.revision AND s.revision=h.content_text JOIN file_control_state missing ON missing.id='fv:'||s.content_text AND missing.kind='file_version' AND json_extract(missing.metadata_json,'$.source_id')=h.revision AND json_extract(missing.metadata_json,'$.external_id')=h.content_text WHERE h.kind='file_head' AND h.item_id=? AND h.current=0 AND s.current=0").get(captureId);
   if(!source.enabled||source.retention==='reference'||head?.revision!==p.revision&&!retained||!p.document.fileIndex.allowRead)throw new StoreError('File version or permission changed',409);
   return {capture,p,index:p.document.fileIndex};
  }
@@ -63,7 +63,7 @@ export class FileEvidence {
   const text=this.sources.store.assets.read(String(retained.object_hash)).toString('utf8').slice(offset,offset+length);
   const item={externalId:p.externalId+':excerpt:'+index.contentVersion+':'+offset+':'+length,revision:index.contentVersion,observedAt:capture.capturedAt,modifiedAt:p.modifiedAt,title:capture.windowTitle,text,kind:'file',layer:'snapshot',mimeType:'text/plain',document:{...p.document,fileIndex:{...index,coverage:'excerpt',status:'ready',offset,length:text.length,allowRead:false}}};
   const saved=await this.sources.upsert(p.sourceId,item,()=>{this.current(id);},saved=>{
-   this.sources.store.db.prepare('INSERT OR IGNORE INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(id,saved.id);
+   this.sources.store.db.prepare("INSERT OR IGNORE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(id,saved.id,new Date().toISOString());
   });
   // A queued source write may yield; revoke access to a late excerpt as well.
   this.current(id);

@@ -158,7 +158,7 @@ export class Conversations {
         const record=this.store.evidenceMetadata([attachment.id])[0];
         if(!record||record.privacy.excluded||!this.store.isCurrentEvidence(attachment.id)||!fileAttachmentAvailable(this.store,attachment.id,true)||unavailableHistoryEvidence(this.store,[attachment.id]).length)return [];
         if(attachment.name&&attachment.mimeType)return [attachment];
-        const file=this.store.db.prepare("SELECT json_extract(manifest,'$.item.title') name,json_extract(manifest,'$.item.mimeType') mimeType FROM file_versions WHERE capture_id=?").get(attachment.id);
+        const file=this.store.db.prepare("SELECT json_extract(metadata_json,'$.manifest.item.title') name,json_extract(metadata_json,'$.manifest.item.mimeType') mimeType FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(attachment.id);
         return [{id:attachment.id,name:String(file?.name||'Attached image'),mimeType:String(file?.mimeType??'')}];
       });
       turn={...turn,attachments:visible};
@@ -330,12 +330,12 @@ export class Conversations {
     let complete=value?.complete??false;
     if(scope.anchorMaterialRef){
       const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(scope.anchorMaterialRef);
-      const installed=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'").get();
+      const installed=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get();
       if(!match||!installed)complete=false;
       else{
-        const anchors=this.store.db.prepare(`SELECT anchor_id id FROM material_blocks WHERE material_id=? AND revision=? AND anchor_id IS NOT NULL
-          UNION SELECT b.anchor_id id FROM material_block_versions b JOIN material_revisions r ON r.material_id=b.material_id AND r.revision=?
-          WHERE b.material_id=? AND b.from_sequence<=r.sequence AND (b.until_sequence IS NULL OR b.until_sequence>r.sequence) AND b.anchor_id IS NOT NULL`).all(match[1],match[2],match[2],match[1]);
+        const anchors=this.store.db.prepare(`SELECT json_extract(metadata_json,'$.anchor_id') id FROM material_state WHERE kind='material_block' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.anchor_id') IS NOT NULL
+          UNION SELECT json_extract(b.metadata_json,'$.anchor_id') id FROM material_state b JOIN material_state r ON r.id='mr:'||b.item_id||'@'||? AND r.kind='material_revision'
+          WHERE b.kind='material_block_version' AND b.item_id=? AND CAST(json_extract(b.metadata_json,'$.from_sequence') AS INTEGER)<=CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER) AND (json_extract(b.metadata_json,'$.until_sequence') IS NULL OR CAST(json_extract(b.metadata_json,'$.until_sequence') AS INTEGER)>CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER)) AND json_extract(b.metadata_json,'$.anchor_id') IS NOT NULL`).all(match[1],match[2],match[2],match[1]);
         if(!anchors.length)complete=false;
         ids.push(...anchors.map(row=>String(row.id)));
       }

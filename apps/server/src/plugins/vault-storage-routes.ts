@@ -46,7 +46,7 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
     const measureStorage=()=>{
       if(pendingReport)return pendingReport;
       const run=(async()=>{
-        const types=new Map((store.db.prepare("SELECT object_hash,MIN(json_extract(manifest,'$.item.mimeType')) AS mime FROM file_versions WHERE object_hash IS NOT NULL GROUP BY object_hash").all() as {object_hash:string;mime:string}[]).map(r=>[r.object_hash,r.mime]));
+        const types=new Map((store.db.prepare("SELECT content_text AS object_hash,MIN(json_extract(metadata_json,'$.manifest.item.mimeType')) AS mime FROM file_control_state WHERE kind='file_version' AND content_text!='' GROUP BY content_text").all() as {object_hash:string;mime:string}[]).map(r=>[r.object_hash,r.mime]));
         const report=await storageStatistics([config.dataDir],path=>path.startsWith(files.objects+'/')?types.get(path.slice(files.objects.length+1).split('/')[0])??'original':undefined);
         if(!closed)cachedReport={value:report,fetchedAt:Date.now()};
         return report;

@@ -2,7 +2,7 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {StoreError} from './evidence-store.js';
 import type {MaterialStore} from './materials.js';
-import {deleteItemFts,insertItemFts} from './unified-storage.js';
+import {deleteItemFts,insertItemFts,materialHeadId} from './unified-storage.js';
 
 export type MaterialIndexStatus={state:'disabled'|'pending'|'running'|'indexed'|'failed';revision?:string;reason?:string};
 type Request={material_id:string;revision:string;enabled:number;generation:number;state:MaterialIndexStatus['state'];error:string|null};
@@ -46,18 +46,23 @@ export class MaterialIndexRuntime {
   private projection(step:ExecutionStep):Projection {
     if(!this.valid(step))throw new ExecutionFailure('stale','input_changed');
     const input=step.input as Input,db=this.materials.store.db,head=this.materials.get(input.materialId)!;
-    const rowid=Number(db.prepare('SELECT rowid FROM material_heads WHERE id=?').get(input.materialId)!.rowid);
+    const rowid=Number(db.prepare("SELECT rowid FROM material_state WHERE id=? AND kind='material_head'").get(materialHeadId(input.materialId))!.rowid);
     const coding=Boolean(db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${input.materialId}:${input.revision}`));
     if(coding){
       // Reused Coding prefix blocks retain their index rows. Only the new tail
       // is read, while query joins continue to filter old closed intervals.
-      const blocks=db.prepare(`SELECT b.id,p.text FROM material_block_versions b JOIN material_block_payloads p ON p.hash=b.payload_hash
-        WHERE b.material_id=? AND b.kind='text' AND b.from_sequence<=? AND (b.until_sequence IS NULL OR b.until_sequence>?)
-        AND NOT EXISTS(SELECT 1 FROM items_fts_keys f WHERE f.kind='material_block' AND f.item_id=CAST(b.id AS TEXT))`).all(input.materialId,head.sequence,head.sequence) as {id:number;text:string}[];
+      const blocks=db.prepare(`SELECT b.rowid AS id,COALESCE(sc.text,p.content_text,'') AS text FROM material_state b
+        LEFT JOIN item_chunks sc ON sc.id=json_extract(b.metadata_json,'$.source_chunk_id')
+        LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
+        WHERE b.kind='material_block_version' AND b.item_id=? AND json_extract(b.metadata_json,'$.kind')='text'
+        AND CAST(json_extract(b.metadata_json,'$.from_sequence') AS INTEGER)<=? AND (json_extract(b.metadata_json,'$.until_sequence') IS NULL OR CAST(json_extract(b.metadata_json,'$.until_sequence') AS INTEGER)>?)
+        AND NOT EXISTS(SELECT 1 FROM items_fts_keys f WHERE f.kind='material_block' AND f.item_id=CAST(b.rowid AS TEXT))`).all(input.materialId,head.sequence,head.sequence) as {id:number;text:string}[];
       return {rowid,coding,blocks};
     }
-    const text=db.prepare(`SELECT p.text,b.format FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
-      WHERE b.material_id=? AND b.revision=? ORDER BY b.idx`).all(input.materialId,input.revision)
+    const text=db.prepare(`SELECT COALESCE(sc.text,p.content_text,'') AS text,json_extract(b.metadata_json,'$.format') AS format FROM material_state b
+      LEFT JOIN item_chunks sc ON sc.id=json_extract(b.metadata_json,'$.source_chunk_id')
+      LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
+      WHERE b.kind='material_block' AND b.item_id=? AND b.revision=? ORDER BY CAST(json_extract(b.metadata_json,'$.idx') AS INTEGER)`).all(input.materialId,input.revision)
       .map(row=>String(row.text)+(row.format==='markdown-fragment'?'':'\n')).join('');
     return {rowid,coding,blocks:[],text};
   }

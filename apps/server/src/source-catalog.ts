@@ -15,7 +15,7 @@ export function initializeSourceCatalog(db:DatabaseSync){
 }
 export function browseSourceCatalog(db:DatabaseSync,sourceId:string,input:Range&{parent?:string;cursor?:string;limit?:number}={},visible:(captureId:string)=>boolean=()=>true){
  const args=z.object({...navigationScopeSchema.shape,parent:z.string().max(2048).optional(),cursor:z.string().max(8192).optional(),limit:z.number().int().min(1).max(100).default(30)}).strict().parse(input);
- const clauses=['sc.source_id=?',"s.enabled=1",`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=sc.capture_id) OR ${readableFileSql('sc.capture_id')})`,availableFileAttachmentSql(db,'sc.capture_id'),'(EXISTS(SELECT 1 FROM file_versions own WHERE own.capture_id=sc.capture_id) OR NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions parent ON parent.capture_id=l.parent_id WHERE l.capture_id=sc.capture_id))'],values:(string|number)[]=[sourceId];
+ const clauses=['sc.source_id=?',"s.enabled=1",`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||sc.capture_id AND v.kind='file_version') OR ${readableFileSql('sc.capture_id')})`,availableFileAttachmentSql(db,'sc.capture_id'),"(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id='fv:'||sc.capture_id AND own.kind='file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id='fv:'||l.owner_id AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=sc.capture_id AND l.role='file_evidence'))"],values:(string|number)[]=[sourceId];
  for(const [key,column] of [['sourceId','sc.source_id'],['deviceId','c.device_id'],['after','c.context_at'],['before','c.context_at'],['appId',"json_extract(c.json,'$.appId')"],['source',"json_extract(c.json,'$.source')"],['projectKey',"json_extract(c.json,'$.provenance.document.coding.projectKey')"],['repositoryKey',"json_extract(c.json,'$.provenance.document.coding.repositoryKey')"],['provider',"json_extract(c.json,'$.provenance.document.coding.provider')"],['sessionId',"json_extract(c.json,'$.provenance.document.coding.sessionId')"]] as const)if(args[key]){clauses.push(`${column} ${key==='after'?'>=':key==='before'?'<':'='} ?`);values.push(key==='after'||key==='before'?new Date(args[key]!).toISOString():args[key]!);}
  if(args.collection==='activity')clauses.push("json_extract(c.json,'$.privacy.collection')='activity'");
  if(args.collection==='content')clauses.push("COALESCE(json_extract(c.json,'$.privacy.collection'),'content')='content'");
@@ -29,14 +29,14 @@ export function browseSourceCatalog(db:DatabaseSync,sourceId:string,input:Range&
      ) AS coverage
    FROM connector_sync_state sh JOIN captures c0 ON c0.id=sh.content_text
    WHERE sh.kind='source_head' AND sh.current=1 AND json_extract(c0.json,'$.source')='file'
-   UNION ALL SELECT h.source_id,h.external_id,h.capture_id,mote_catalog_parent(original.json),
+   UNION ALL SELECT h.revision,h.content_text,h.item_id,mote_catalog_parent(original.json),
      COALESCE(json_extract(original.json,'$.windowTitle'),''),
      COALESCE(
-       (SELECT ia.content_text FROM item_outputs ia WHERE ia.id='file_coverage:'||h.capture_id),
+       (SELECT ia.content_text FROM item_outputs ia WHERE ia.id='file_coverage:'||h.item_id),
        COALESCE(json_extract(si.metadata_json,'$.coverage'),'catalog')
      )
-   FROM file_heads h JOIN captures original ON original.id=h.capture_id LEFT JOIN item_outputs si ON si.id='fsx:'||h.capture_id AND si.kind='file_snapshot_index'
-   WHERE h.origin_missing=1 AND NOT EXISTS(SELECT 1 FROM connector_sync_state existing JOIN captures ec ON ec.id=existing.content_text WHERE existing.kind='source_head' AND existing.item_id=h.source_id AND existing.revision=h.external_id AND existing.current=1 AND json_extract(ec.json,'$.source')='file'))`;
+   FROM file_control_state h JOIN captures original ON original.id=h.item_id LEFT JOIN item_outputs si ON si.id='fsx:'||h.item_id AND si.kind='file_snapshot_index'
+   WHERE h.kind='file_head' AND h.current=0 AND NOT EXISTS(SELECT 1 FROM connector_sync_state existing JOIN captures ec ON ec.id=existing.content_text WHERE existing.kind='source_head' AND existing.item_id=h.revision AND existing.revision=h.content_text AND existing.current=1 AND json_extract(ec.json,'$.source')='file'))`;
  const from=`FROM ${catalog} sc JOIN captures c ON c.id=sc.capture_id JOIN sources s ON s.id=sc.source_id AND ${sourceRegisteredSql('s')} WHERE ${clauses.join(' AND ')}`;
  if(args.parent===undefined){
   const after=args.cursor?z.object({source:z.literal(sourceId),parent:z.string()}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString())).parent:'';

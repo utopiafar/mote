@@ -37,7 +37,7 @@ export function fileSummaryInputFingerprintCurrent(files:FileStore,id:string,sto
 /** Called in the same transaction as a transcript/attribution mutation. The
  * engine separately checks the pinned fingerprint before accepting late work. */
 export function invalidateFileSummary(store:Store,id:string){
-  const changed=store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary' AND current=1").run(id).changes;
+  const changed=store.db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact' AND revision='summary' AND current=1").run(id).changes;
   if(changed)recordUpsertChange(store.db,id);
-  store.db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=? AND summary_state!='cancelled'").run(id);
+  store.db.prepare("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=json_set(metadata_json,'$.available_at',0,'$.error',NULL),updated_at=? WHERE id=? AND kind='file_job' AND content_text!='cancelled'").run(new Date().toISOString(),'fj:'+id);
 }

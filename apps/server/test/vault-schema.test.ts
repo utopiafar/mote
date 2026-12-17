@@ -27,7 +27,7 @@ test('first capture intake has OCR, gallery, search, count and foreign-key const
  assert.equal((store.stats() as {captures:number;blobs:number}).blobs,1);
  assert.equal(store.db.prepare('SELECT context_at FROM captures WHERE id=?').get(input.id)?.context_at,input.capturedAt);
  assert.throws(()=>store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run('generated-batch','missing-job',0,'{}'),/FOREIGN KEY/);
- assert.throws(()=>store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest) VALUES(?,?,?,?,?)').run('missing-capture','generated','item','1','{}'),/FOREIGN KEY/);
+ assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_versions'").get(),undefined);
  store.delete(input.id);
  assert.equal(store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='perception_job'").get()?.n,0);
  assert.equal(store.db.prepare('SELECT count(*) n FROM captures WHERE blob_hash IS NOT NULL').get()?.n,0);

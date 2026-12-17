@@ -314,7 +314,7 @@ export class MemoryPipeline {
     if(job.cancellationCause==='owner'||['cancelled','paused','pausing','superseded'].includes(job.status))throw new StoreError('Memory continuation unavailable',409);
     this.assertAutomatic(job);this.assertConfiguration(job);
     for(const recipe of job.recipes??[])this.strategies.resolve(recipe);
-    const materialId=job.materialInputs.find(pin=>pin.evidenceIds.some(id=>ids.includes(id)))?.materialId??this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(ids[0])?.material_id;
+    const materialId=job.materialInputs.find(pin=>pin.evidenceIds.some(id=>ids.includes(id)))?.materialId??this.store.db.prepare("SELECT item_id AS material_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(ids[0])?.material_id;
     if(!materialId||!this.inputAdmission.planAllowed(String(materialId),job.modelProfileId))throw new StoreError('Memory continuation authorization changed',409);
     for(const id of ids)if(this.inputAdmission.currentMaterialRef(id)!==ref||!this.options.memories.isCurrentEvidence(id)||!this.inputAdmission.evidenceAllowed(id,job.modelProfileId))throw new StoreError('Memory continuation originals changed',409);
   }
@@ -336,13 +336,13 @@ export class MemoryPipeline {
   continuedOwnerQuestion(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string){
     const batch=this.batch(batchId),member=batch.coverage?.find(value=>value.anchorKey===memberKey);
     if(!member)throw new StoreError('Memory owner question range changed',409);
-    const materialId=this.store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(member.id)?.material_id;
+    const materialId=this.store.db.prepare("SELECT item_id AS material_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(member.id)?.material_id;
     if(!materialId)throw new StoreError('Memory owner question material changed',409);
     for(const row of this.store.db.prepare('SELECT id FROM memory_batches WHERE job_id=?').all(jobId)){
       const affected=this.batch(String(row.id));let changed=false;
       for(const entry of affected.coverage??[]){
-        const anchor=this.store.db.prepare('SELECT material_id,block_id FROM material_evidence WHERE id=?').get(entry.id);if(anchor?.material_id!==materialId)continue;
-        const replacements=continuation.batches.filter(child=>child.evidenceRanges.some(range=>this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(range.id)?.block_id===anchor.block_id&&range.offset<entry.offset+entry.length&&range.offset+range.length>entry.offset));
+        const anchor=this.store.db.prepare("SELECT item_id AS material_id,json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(entry.id);if(anchor?.material_id!==materialId)continue;
+        const replacements=continuation.batches.filter(child=>child.evidenceRanges.some(range=>this.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(range.id)?.block_id===anchor.block_id&&range.offset<entry.offset+entry.length&&range.offset+range.length>entry.offset));
         if(!replacements.length)throw new StoreError('Memory continuation does not replace its authorized range',409);
         entry.continuationBatchIds=[...new Set([...(entry.continuationBatchIds??[]),...replacements.map(child=>child.id)])];entry.state=entry.memoryIds.length?'checked':'no_candidates';delete entry.question;changed=true;
       }

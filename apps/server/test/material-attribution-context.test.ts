@@ -34,8 +34,8 @@ test('unknown stays readable; owner correction changes all projections and fence
   const {store,materials,reader,draft,receipt}=await fixture(t),first=materials.publish(draft);
   assert.equal(first.attributionContext?.ownerRelation,'unknown');assert.equal(materials.input(first.ref,['body'])?.ready,true);
   const oldAnchors=materials.evidenceIds(first.ref),oldPin=materials.input(first.ref,['body'])!.fingerprint;
-  const raw=store.evidence([receipt.id])[0],payloads=store.db.prepare('SELECT hash FROM material_block_payloads').all();
-  const fileArtifacts=store.db.prepare('SELECT * FROM file_artifacts').all();let withdrawn=0;materials.invalidation.subscribe('itemUpdated',()=>withdrawn++);
+  const raw=store.evidence([receipt.id])[0],payloads=store.db.prepare("SELECT item_id AS hash FROM material_state WHERE kind='material_payload'").all();
+  const fileArtifacts=store.db.prepare("SELECT * FROM item_outputs WHERE kind='file_artifact'").all();let withdrawn=0;materials.invalidation.subscribe('itemUpdated',()=>withdrawn++);
   const corrected=materials.correctContext(first.id,first.revision,'third_party');
   assert.equal(withdrawn,1);assert.equal(corrected.attributionContext?.basis,'owner_material');assert.equal(corrected.attributionContext?.correction?.version,1);
   assert.equal(materials.read(corrected.ref).text,draft.blocks[0]!.kind==='text'?draft.blocks[0].text+'\n':'');
@@ -49,8 +49,8 @@ test('unknown stays readable; owner correction changes all projections and fence
   assert.ok(originals.every(record=>record.attributionContext?.ownerRelation==='third_party'));
   assert.equal(materials.get(first.ref),undefined);assert.ok(oldAnchors.every(id=>!materials.isCurrentEvidence(id)));
   assert.notEqual(materials.input(corrected.ref,['body'])!.fingerprint,oldPin);
-  assert.deepEqual(store.evidence([receipt.id])[0],raw);assert.deepEqual(store.db.prepare('SELECT hash FROM material_block_payloads').all(),payloads);
-  assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),fileArtifacts);
+  assert.deepEqual(store.evidence([receipt.id])[0],raw);assert.deepEqual(store.db.prepare("SELECT item_id AS hash FROM material_state WHERE kind='material_payload'").all(),payloads);
+  assert.deepEqual(store.db.prepare("SELECT * FROM item_outputs WHERE kind='file_artifact'").all(),fileArtifacts);
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name='jobs'").get()?.n,0);
   assert.throws(()=>materials.correctContext(first.id,first.revision,'owner'),{statusCode:409});
 });
@@ -140,13 +140,13 @@ test('context correction retains ASR chunks and confirmed speaker metadata',asyn
   sources.update('fixture',{retention:'archive'});
   const upload=files.begin({sourceId:'fixture',previousRevision:null,item:{externalId:'audio',revision:'1',observedAt:'2026-10-01T01:00:00.000Z',title:'Generated audio',text:'',kind:'file',layer:'original',mimeType:'audio/wav'},relativePath:'generated.wav',sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});files.part(upload.uploadId,0,bytes,()=>{});const receipt=await files.commit(upload.uploadId,()=>{});
   const draft={...baseDraft,id:materialId('fixture','audio'),origin:{sourceId:'fixture',externalId:'audio'},members:[{id:receipt.id,kind:'capture',ref:'capture:'+receipt.id}]};
-  store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifactId,receipt.id,'transcript','2026-10-01T01:00:00.000Z','fixture',JSON.stringify({complete:true,coverage:'full'}));
+  store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact',?,?,?,1,?,?)").run(artifactId,receipt.id,'transcript','fixture',JSON.stringify({complete:true,coverage:'full'}),'2026-10-01T01:00:00.000Z','2026-10-01T01:00:00.000Z');
   const speech=JSON.stringify({speaker:'speaker-1',speakerAttribution:{name:'Generated visitor',isOwner:false},text:'I crossed the desert.'});
-  store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunkId,artifactId,receipt.id,0,1000,speech,JSON.stringify({speaker:'speaker-1'}));
+  store.db.prepare('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,text,embedding,metadata_json,created_at) VALUES(?,?,0,?,?,?,NULL,?,?)').run(chunkId,receipt.id,0,1000,speech,JSON.stringify({artifact_id:artifactId,embedding_model:null,index_error:null,metadata:{speaker:'speaker-1'}}),'2026-10-01T01:00:00.000Z');
   const first=materials.publish({...draft,blocks:[{id:'body',kind:'text',format:'json',text:speech,memberIds:[receipt.id],evidenceIds:[chunkId]}]});
-  const artifacts=store.db.prepare('SELECT * FROM file_artifacts').all(),chunks=store.db.prepare('SELECT * FROM file_chunks').all();
+  const artifacts=store.db.prepare("SELECT * FROM item_outputs WHERE kind='file_artifact'").all(),chunks=store.db.prepare('SELECT * FROM item_chunks').all();
   const corrected=materials.correctContext(first.id,first.revision,'third_party');
-  assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),artifacts);assert.deepEqual(store.db.prepare('SELECT * FROM file_chunks').all(),chunks);
+  assert.deepEqual(store.db.prepare("SELECT * FROM item_outputs WHERE kind='file_artifact'").all(),artifacts);assert.deepEqual(store.db.prepare('SELECT * FROM item_chunks').all(),chunks);
   assert.equal(materials.read(corrected.ref).text,speech+'\n');assert.equal(store.isCurrentEvidence(receipt.id),true);
   assert.equal(materials.input(corrected.ref,['body'])?.ready,true);
 });
@@ -223,14 +223,15 @@ test('raw attribution looks up linked originals by member reference and excludes
   const {materials,store,sources,draft,receipt,item}=await fixture(t);
   const original=materials.publish(draft),owner=materials.correctContext(original.id,original.revision,'owner');
   const middle=await sources.upsert('fixture',{...item,externalId:'middle'}),leaf=await sources.upsert('fixture',{...item,externalId:'leaf'});
-  store.db.prepare('INSERT INTO file_evidence_links VALUES(?,?)').run(receipt.id,middle.id);
-  store.db.prepare('INSERT INTO file_evidence_links VALUES(?,?)').run(middle.id,leaf.id);
-  store.db.prepare('INSERT INTO file_evidence_links VALUES(?,?)').run(leaf.id,middle.id);
+  const linkAt='2026-10-01T01:00:00.000Z';
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(receipt.id,middle.id,linkAt);
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(middle.id,leaf.id,linkAt);
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(leaf.id,middle.id,linkAt);
   const unrelated=await sources.upsert('fixture',{...item,externalId:'unrelated'});
   for(let i=0;i<32;i++)materials.publish({...draft,id:materialId('fixture','unrelated-'+i),origin:{sourceId:'fixture',externalId:'unrelated-'+i},
     members:[{id:unrelated.id,kind:'capture',ref:'capture:'+unrelated.id}],blocks:[{id:'body',kind:'text',format:'plain',text:item.text,memberIds:[unrelated.id]}]});
   const prepare=store.db.prepare.bind(store.db),queries:string[]=[];
-  t.mock.method(store.db,'prepare',(sql:string)=>{if(sql.includes('WITH RECURSIVE originals')&&sql.includes('material_members'))queries.push(sql);return prepare(sql);});
+  t.mock.method(store.db,'prepare',(sql:string)=>{if(sql.includes('WITH RECURSIVE originals')&&sql.includes('evidence_links m')&&sql.includes('material_rev'))queries.push(sql);return prepare(sql);});
   const raw=store.evidence([leaf.id])[0];
   assert.equal(materials.contextForEvidence(raw).ownerRelation,'owner','linked ancestors inherit the current owner correction even with a cycle');
   const parent=materials.publish({...draft,id:materialId('fixture','leaf'),origin:{sourceId:'fixture',externalId:'leaf'},
@@ -244,7 +245,7 @@ test('raw attribution looks up linked originals by member reference and excludes
   assert.ok(queries.length>0);
   for(const sql of new Set(queries)){
     const plan=prepare('EXPLAIN QUERY PLAN '+sql).all(leaf.id).map(row=>String(row.detail));
-    assert.ok(plan.some(detail=>detail.includes('SEARCH m')&&detail.includes('(kind=? AND ref=?)')),
+    assert.ok(plan.some(detail=>detail.includes('SEARCH m')&&detail.includes('(target_type=? AND target_id=? AND owner_type=?)')),
       'each original must use the member-reference lookup instead of scanning all capture members: '+plan.join('; '));
   }
 });
@@ -259,20 +260,20 @@ test('Material correction stales raw, chunk and linked-excerpt semantic claims w
   const {store,materials,sources,draft,receipt}=await fixture(t),files=new FileStore(store,sources),bytes=Buffer.from('GENERATED ASR ORIGINAL');sources.update('fixture',{retention:'archive'});
   const upload=files.begin({sourceId:'fixture',previousRevision:null,item:{externalId:'audio',revision:'1',observedAt:'2026-10-01T01:00:00.000Z',title:'Generated audio',text:'',kind:'file',layer:'original',mimeType:'audio/wav'},relativePath:'generated.wav',sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});files.part(upload.uploadId,0,bytes,()=>{});const audio=await files.commit(upload.uploadId,()=>{});
   const artifactId=randomUUID(),chunkId=randomUUID(),transcript='Generated participant describes crossing a desert.';
-  store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifactId,audio.id,'transcript','2026-10-01T01:00:00.000Z','fixture',JSON.stringify({complete:true,coverage:'full'}));
-  store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunkId,artifactId,audio.id,0,1000,transcript,'{}');
-  const excerpt=await sources.upsert('fixture',{externalId:'excerpt',revision:'1',observedAt:'2026-10-01T01:00:00.000Z',kind:'message',layer:'original',text:'Generated linked original excerpt.'});store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(audio.id,excerpt.id);
+  store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact',?,?,?,1,?,?)").run(artifactId,audio.id,'transcript','fixture',JSON.stringify({complete:true,coverage:'full'}),'2026-10-01T01:00:00.000Z','2026-10-01T01:00:00.000Z');
+  store.db.prepare('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,text,embedding,metadata_json,created_at) VALUES(?,?,0,?,?,?,NULL,?,?)').run(chunkId,audio.id,0,1000,transcript,JSON.stringify({artifact_id:artifactId,embedding_model:null,index_error:null,metadata:{}}),'2026-10-01T01:00:00.000Z');
+  const excerpt=await sources.upsert('fixture',{externalId:'excerpt',revision:'1',observedAt:'2026-10-01T01:00:00.000Z',kind:'message',layer:'original',text:'Generated linked original excerpt.'});store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(audio.id,excerpt.id,'2026-10-01T01:00:00.000Z');
   const first=materials.publish({...draft,members:[...draft.members,{id:audio.id,kind:'capture',ref:'capture:'+audio.id}],blocks:[...draft.blocks,{id:'speech',kind:'text',format:'plain',text:transcript,memberIds:[audio.id],evidenceIds:[chunkId]}]});
   const reader=new EvidenceReader(store,sources,files,undefined,undefined,materials),memories=reader.memories;
   const raw=memories.readEvidence([receipt.id])[0],chunk=memories.readEvidence([chunkId])[0],linked=memories.readEvidence([excerpt.id])[0];
   const claims=[semanticClaim(memories,raw,'raw proposed'),semanticClaim(memories,raw,'raw published','memory',true),semanticClaim(memories,raw,'raw observation','observation',true),semanticClaim(memories,chunk,'chunk published','memory',true),semanticClaim(memories,linked,'linked proposed')];
   const oldFingerprint=memoryEvidenceFingerprint(raw),jobId=randomUUID(),batchId=randomUUID();store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run(jobId,new Date().toISOString(),'{}');store.db.prepare('INSERT INTO memory_batches VALUES(?,?,?,?)').run(batchId,jobId,0,JSON.stringify({status:'running'}));
   for(const id of [receipt.id,chunkId]){store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory_batch',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(batchId,id);store.db.prepare('INSERT INTO memory_checkpoints VALUES(?,?,?)').run('fixture:'+id,id,new Date().toISOString());}
-  const changes=store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,artifacts=store.db.prepare('SELECT * FROM file_artifacts').all(),chunks=store.db.prepare('SELECT * FROM file_chunks').all();
+  const changes=store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,artifacts=store.db.prepare("SELECT * FROM item_outputs WHERE kind='file_artifact'").all(),chunks=store.db.prepare('SELECT * FROM item_chunks').all();
   const corrected=materials.correctContext(first.id,first.revision,'third_party');
   for(const claim of claims){assert.equal(memories.get(claim.id).status,'stale');assert.throws(()=>memories.publish(claim.id),{statusCode:409});}
   assert.ok(materials.evidenceIds(corrected.ref).every(id=>materials.isCurrentEvidence(id)));assert.equal(files.isCurrentEvidence(chunkId),true);assert.equal(store.isCurrentEvidence(receipt.id),true);assert.equal(store.isCurrentEvidence(excerpt.id),true);
-  assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),artifacts);assert.deepEqual(store.db.prepare('SELECT * FROM file_chunks').all(),chunks);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM file_evidence_links WHERE parent_id=?').get(audio.id)!.n,1);
+  assert.deepEqual(store.db.prepare("SELECT * FROM item_outputs WHERE kind='file_artifact'").all(),artifacts);assert.deepEqual(store.db.prepare('SELECT * FROM item_chunks').all(),chunks);assert.equal(store.db.prepare("SELECT COUNT(*) n FROM evidence_links WHERE owner_type='file' AND owner_id=? AND target_type='item' AND role='file_evidence'").get(audio.id)!.n,1);
   assert.equal(memories.readEvidence([excerpt.id])[0].attributionContext?.ownerRelation,'third_party');assert.notEqual(memoryEvidenceFingerprint(memories.readEvidence([receipt.id])[0]),oldFingerprint);assert.throws(()=>semanticClaim(memories,raw,'late raw result','memory',false,{[raw.id]:oldFingerprint}),{statusCode:409});
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memory_checkpoints').get()!.n,0);assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batchId)!.json)).status,'superseded');assert.equal(store.db.prepare('SELECT COUNT(*) n FROM changes').get()!.n,changes);
 });
@@ -295,7 +296,7 @@ test('source ownerRelation change preserves completed raw semantic products whil
  const {store,materials,sources,receipt}=await fixture(t),reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials),runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,materials,testScope(t));
  t.after(()=>runtime.close());
  const excerpt=await sources.upsert('fixture',{externalId:'generated-transcript-excerpt',revision:'1',observedAt:'2026-10-01T01:00:00Z',kind:'file',layer:'original',text:'Generated verbatim transcript',document:{contentRole:'transcript',timeBasis:'unknown'}});
- store.db.prepare('INSERT INTO file_evidence_links VALUES(?,?)').run(receipt.id,excerpt.id);
+ store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',?)").run(receipt.id,excerpt.id,'2026-10-01T01:00:00.000Z');
  runtime.registry.register({id:'fixture.before-material',version:'1',lane:'semantic',async process(){return [{kind:'generated',text:'Generated completed interpretation',metadata:{}}];}});
  const originals=runtime.enqueue([{name:'root',processor:'fixture.before-material',inputs:[receipt.id]},{name:'excerpt',processor:'fixture.before-material',inputs:[excerpt.id]}]);await runtime.tick();
  const output=(jobId:string)=>runtime.view().jobs.find(job=>job.id===jobId)!.outputs[0],root=output(originals.root),excerptResult=output(originals.excerpt);
@@ -304,8 +305,8 @@ test('source ownerRelation change preserves completed raw semantic products whil
  sources.update('fixture',{ownerRelation:'third_party'});
  for(const id of [root,excerptResult,descendant])assert.ok(store.archive.get(id),'completed semantic products stay preserved forward-only');
  assert.equal(store.evidence([excerpt.id])[0].ocrText,'Generated verbatim transcript');assert.equal(store.isCurrentEvidence(excerpt.id),true);
- assert.ok(store.db.prepare('SELECT 1 FROM file_evidence_links WHERE parent_id=? AND capture_id=?').get(receipt.id,excerpt.id));
- const countBefore=store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n;
- await runtime.tick();assert.equal(store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,countBefore,'source update does not authorize automatic regeneration');
+ assert.ok(store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='file' AND owner_id=? AND target_type='item' AND target_id=? AND role='file_evidence'").get(receipt.id,excerpt.id));
+ const countBefore=store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n;
+ await runtime.tick();assert.equal(store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n,countBefore,'source update does not authorize automatic regeneration');
  assert.equal(reader.context([store.evidence([receipt.id])[0]])[0].attributionContext?.ownerRelation,'third_party');
 });

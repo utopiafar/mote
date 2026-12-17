@@ -1,7 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
-import {materialHeadsPrerequisite} from './material-schema.js';
 import type {SchemaInstallation} from './schema-installation.js';
-import {installUnifiedStorageSchema} from './unified-storage.js';
+import {installUnifiedStorageSchema,materialHeadsPrerequisite} from './unified-storage.js';
 
 /** Plugin release previews now reside in `plugin_control_state` (kind='plugin_release_preview'). */
 export const pluginReleasePreviewsSchemaInstallation={owner:'plugin-release-previews',requires:[],install:pluginReleasePreviewsSchema} as const satisfies SchemaInstallation;
@@ -30,5 +29,5 @@ function outboundExportSchema(db:DatabaseSync){
   DROP TABLE IF EXISTS outbound_export_items;
   DROP TABLE IF EXISTS outbound_export_instances;
   DELETE FROM outbound_exports WHERE kind='outbound_export_item'
-   AND NOT EXISTS(SELECT 1 FROM material_heads WHERE id=outbound_exports.item_id);`);
+   AND NOT EXISTS(SELECT 1 FROM material_state WHERE id='mh:'||outbound_exports.item_id AND kind='material_head');`);
 }

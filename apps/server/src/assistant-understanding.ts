@@ -106,8 +106,8 @@ export class AssistantUnderstandingReader {
     if(selection.has(id))return true;
     if(seen.has(id))return false;
     seen.add(id);
-    const deps=this.store.db.prepare('SELECT evidence_id id FROM material_evidence_dependencies WHERE anchor_id=?').all(id).map(row=>String(row.id));
-    const chunk=this.store.db.prepare('SELECT capture_id id FROM file_chunks WHERE id=?').get(id);
+    const deps=this.store.db.prepare("SELECT target_id id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'").all(id).map(row=>String(row.id));
+    const chunk=this.store.db.prepare('SELECT item_id id FROM item_chunks WHERE id=?').get(id);
     const parents=deps.length?deps:chunk?[String(chunk.id)]:[];
     return parents.length>0&&parents.every(parent=>this.selectionAllows(parent,selection,new Set(seen)));
   }
@@ -155,13 +155,13 @@ export class AssistantUnderstandingReader {
   }
   private originalAllowed(context:ReturnType<AssistantUnderstandingReader['material']>,id:string){
     if(!context.anchors.includes(id))return true;
-    const row=this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=? AND material_id=?').get(id,context.material.id);
+    const row=this.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence' AND item_id=?").get(id,context.material.id);
     // Organizer metadata describes the source; it is not a passage from it.
     return Boolean(row&&!['source-metadata','record-metadata'].includes(String(row.block_id)));
   }
   private contextPins(ids:readonly string[],material:MaterialRecord){
     const unique=[...new Set(ids)],encoded=JSON.stringify(unique);
-    const chunks=new Map(this.store.db.prepare('SELECT c.id,c.capture_id FROM file_chunks c JOIN json_each(?) selected ON selected.value=c.id')
+    const chunks=new Map(this.store.db.prepare('SELECT c.id,c.item_id AS capture_id FROM item_chunks c JOIN json_each(?) selected ON selected.value=c.id')
       .all(encoded).map(row=>[String(row.id),String(row.capture_id)]));
     const captures=new Map(this.store.evidenceMetadata([...unique,...chunks.values()]).map(record=>[record.id,record]));
     const metadata=unique.map(id=>({...captures.get(id)??captures.get(chunks.get(id)??''),id,ocrText:''}) as CaptureRecord);

@@ -30,7 +30,7 @@ async function fixture(t:TestContext){
 }
 const canonical=(value:any):any=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonical(item)])):value;
 function reseal(archive:any){const {checksum:_,...body}=archive.materials;archive.materials.checksum=sha256(JSON.stringify(canonical(body)));return archive;}
-function empty(store:Store){assert.equal(store.db.prepare('SELECT COUNT(*) n FROM captures').get()!.n,0);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_heads').get()!.n,0);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memories').get()!.n,0);assert.deepEqual(readdirSync(store.assets.directory),[]);}
+function empty(store:Store){assert.equal(store.db.prepare('SELECT COUNT(*) n FROM captures').get()!.n,0);assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_head'").get()!.n,0);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memories').get()!.n,0);assert.deepEqual(readdirSync(store.assets.directory),[]);}
 
 test('portable archive restores formal revisions, exact anchors, assets and dependent Memories; repeat import is idempotent',async t=>{
   const source=await fixture(t),target=destination(t),archive=source.store.exportArchive(2_000_000);
@@ -40,7 +40,7 @@ test('portable archive restores formal revisions, exact anchors, assets and depe
   const memory=JSON.parse(String(target.store.db.prepare('SELECT json FROM memories WHERE id=?').get(source.memory.id)!.json));assert.equal(memory.status,'stale');assert.equal(memory.staleReason,'restored_archive');
   const proof=target.materials.evidence(memory.evidenceIds)[0];assert.equal(proof.ocrText.slice(memory.evidence[0].offset,memory.evidence[0].offset+memory.evidence[0].length),memory.evidence[0].quote);
   const indexEngine=new ExecutionEngine(target.store),index=target.materials.bindIndexEngine(indexEngine);try{await index.tick();assert.equal(target.materials.list({query:'corrects'}).items.length,1);}finally{await index.close();await indexEngine.close();}
-  const before=target.store.db.prepare('SELECT COUNT(*) n FROM material_evidence').get()!.n;assert.equal((await target.store.importArchive(archive)).duplicates,archive.captures.length);assert.equal(target.store.db.prepare('SELECT COUNT(*) n FROM material_evidence').get()!.n,before);
+  const before=target.store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_evidence'").get()!.n;assert.equal((await target.store.importArchive(archive)).duplicates,archive.captures.length);assert.equal(target.store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_evidence'").get()!.n,before);
 });
 
 test('portable archive preserves a deleted Memory rule quoting formal anchors and routing to their original lineage',async t=>{
@@ -71,7 +71,7 @@ test('divergent destination Material revision fails the entire import without ov
   const source=await fixture(t),target=destination(t),archive=source.store.exportArchive(2_000_000);
   await target.store.importArchive({...archive,materials:undefined,memories:[],memoryDeletions:[]});const capture=target.store.evidence(archive.captures.map(row=>row.id))[0];
   const conflicting=target.materials.publish({id:source.first.id,kind:'mote.message',schemaVersion:1,title:'Generated divergent local material',origin:{sourceId:'generated',externalId:'decision'},members:[{id:capture.id,kind:'capture',ref:'capture:'+capture.id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated independent local projection',memberIds:[capture.id]}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  await assert.rejects(target.store.importArchive(archive),{statusCode:409});assert.equal(target.materials.get(source.first.id)?.revision,conflicting.revision);assert.equal(target.store.db.prepare('SELECT COUNT(*) n FROM material_heads').get()!.n,1);assert.equal(target.store.db.prepare('SELECT COUNT(*) n FROM memories').get()!.n,0);assert.throws(()=>target.store.assets.get(source.assetHash),{statusCode:404});
+  await assert.rejects(target.store.importArchive(archive),{statusCode:409});assert.equal(target.materials.get(source.first.id)?.revision,conflicting.revision);assert.equal(target.store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_head'").get()!.n,1);assert.equal(target.store.db.prepare('SELECT COUNT(*) n FROM memories').get()!.n,0);assert.throws(()=>target.store.assets.get(source.assetHash),{statusCode:404});
 });
 
 test('older portable backups preserve a newer destination head, disabled search and retirement',async t=>{
@@ -80,7 +80,7 @@ test('older portable backups preserve a newer destination head, disabled search 
   const organizers=new MaterialOrganizerRuntime(target.store,target.materials);try{while(await organizers.tick(100));}finally{await organizers.close();}
   const current=target.materials.get(source.latest.id)!;assert.notEqual(current.revision,source.latest.revision);target.materials.setSearchable(current.id,false);
   await target.store.importArchive(archive);assert.equal(target.materials.get(current.id)?.revision,current.revision);assert.equal(target.materials.indexStatus(current.id).state,'disabled');assert.match(target.materials.read(current.ref).text,/GENERATED_NEWER_DESTINATION_PROOF/);
-  target.materials.retire(current.id,{expectedRevision:current.revision});await target.store.importArchive(archive);assert.equal(target.materials.get(current.id),undefined);assert.equal(target.store.db.prepare('SELECT enabled FROM material_index_requests WHERE material_id=?').get(current.id)!.enabled,0);
+  target.materials.retire(current.id,{expectedRevision:current.revision});await target.store.importArchive(archive);assert.equal(target.materials.get(current.id),undefined);assert.equal(target.store.db.prepare("SELECT current AS enabled FROM pipeline_work_queue WHERE kind='material_index_request' AND item_id=?").get(current.id)!.enabled,0);
 });
 
 test('resealed archives cannot reuse an old quote anchor for different current text',async t=>{
@@ -97,7 +97,7 @@ test('deleted Memory proof beyond the first bounded anchor page restores complet
   const source=destination(t),target=destination(t),captureId=randomUUID();
   await source.store.ingest({id:captureId,deviceId:'generated',deviceName:'Generated',platform:'import',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,source:'message',ocrText:'Generated shared original',privacy:{excluded:false,redacted:false,mode:'none'}});
   const material=source.materials.publish({id:materialId('generated','many-anchors'),kind:'mote.message',schemaVersion:1,title:'Generated large projection',origin:{sourceId:'generated',externalId:'many-anchors'},members:[{id:captureId,kind:'capture',ref:'capture:'+captureId}],blocks:Array.from({length:205},(_,index)=>({id:'body-'+index,kind:'text' as const,format:'plain',text:'Generated exact quote '+index,memberIds:[captureId]})),coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  const id=String(source.store.db.prepare('SELECT anchor_id FROM material_evidence_dependencies ORDER BY anchor_id DESC LIMIT 1').get()!.anchor_id),proof=source.materials.evidence([id])[0],memories=new MemoryStore(source.store,ids=>[...source.store.evidence(ids),...source.materials.evidence(ids)],id=>source.store.isCurrentEvidence(id)||source.materials.isCurrentEvidence(id));
+  const id=String(source.store.db.prepare("SELECT owner_id AS anchor_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' ORDER BY owner_id DESC LIMIT 1").get()!.anchor_id),proof=source.materials.evidence([id])[0],memories=new MemoryStore(source.store,ids=>[...source.store.evidence(ids),...source.materials.evidence(ids)],id=>source.store.isCurrentEvidence(id)||source.materials.isCurrentEvidence(id));
   assert.ok(source.materials.evidenceIds(material.ref).includes(id));
   const item=memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated final page quote',statement:'Generated proof ['+id+']',uncertainty:'Generated fixture',evidenceIds:[id]}]}),citations:[{id,capturedAt:proof.capturedAt,appName:proof.appName,excerpt:proof.ocrText}],trace:[],runId:'generated-bounded-restore'}),'generated').items[0];memories.publish(item.id,item.version);memories.delete(item.id);
   await target.store.importArchive(source.store.exportArchive(2_000_000));assert.equal(target.store.db.prepare('SELECT COUNT(*) n FROM memory_deletions').get()!.n,1);assert.equal(target.store.db.prepare('SELECT 1 FROM memories WHERE id=?').get(item.id),undefined);

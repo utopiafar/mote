@@ -78,7 +78,7 @@ test('U3-2: fresh vault drops item_artifacts/ctx_artifact_edges, enforces CHECK 
     );
   }
 
-  // 2. Exact trigger inventory on fresh buildApp: ONLY the 9 pure FTS5 sync triggers.
+  // 2. Exact trigger inventory on fresh buildApp: ONLY the 6 pure FTS5 sync triggers (file_chunk_fts_* retired in U4-2).
   const triggers = (
     db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name").all() as { name: string }[]
   ).map(r => r.name);
@@ -86,9 +86,6 @@ test('U3-2: fresh vault drops item_artifacts/ctx_artifact_edges, enforces CHECK 
     'captures_fts_delete',
     'captures_fts_insert',
     'captures_fts_update',
-    'file_chunk_fts_unified_delete',
-    'file_chunk_fts_unified_insert',
-    'file_chunk_fts_unified_update',
     'memories_fts_unified_delete',
     'memories_fts_unified_insert',
     'memories_fts_unified_update',
@@ -105,7 +102,7 @@ test('U3-2: fresh vault drops item_artifacts/ctx_artifact_edges, enforces CHECK 
       foundTriggers.push(`${file.slice(srcRoot.length + 1)}:${m[1]}`);
     }
   }
-  assert.equal(foundTriggers.length, 12, `expected exactly 12 FTS triggers in src, got: ${foundTriggers.join(', ')}`);
+  assert.equal(foundTriggers.length, 9, `expected exactly 9 FTS triggers in src, got: ${foundTriggers.join(', ')}`);
   assert.deepEqual(
     foundTriggers.filter(entry => !/_fts_/.test(entry.split(':')[1] ?? '')),
     [],
@@ -288,7 +285,7 @@ test('U3-2: migrated stores and explicit lifecycle hooks preserve trigger semant
     fidelity: { state: 'lossless' },
     retention: { original: 'retained', policy: 'keep' },
   });
-  const payloadHashes = (db.prepare('SELECT payload_hash FROM material_blocks WHERE material_id=? AND payload_hash IS NOT NULL').all(mat.id) as { payload_hash: string }[]).map(r => r.payload_hash);
+  const payloadHashes = (db.prepare("SELECT content_text AS payload_hash FROM material_state WHERE kind='material_block' AND item_id=? AND content_text!=''").all(mat.id) as { payload_hash: string }[]).map(r => r.payload_hash);
   db.prepare(
     "INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'outbound_export_item','1','inst','{}',1,?,?)",
   ).run(`oei:${mat.id}`, mat.id, now, now);
@@ -300,7 +297,7 @@ test('U3-2: migrated stores and explicit lifecycle hooks preserve trigger semant
   assert.equal(db.prepare('SELECT count(*) n FROM material_state WHERE item_id=?').get(mat.id)!.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE item_id=? AND kind='material_index_request'").get(mat.id)!.n, 0);
   for (const h of payloadHashes) {
-    assert.equal(db.prepare('SELECT 1 FROM material_block_payloads WHERE hash=?').get(h), undefined);
+    assert.equal(db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_payload'").get(`mp:${h}`), undefined);
   }
 
   // 6. assertMemoryPhaseAuthority throws when batch is superseded.

@@ -3,7 +3,7 @@ import type {SchemaInstallation} from './schema-installation.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
 const capture={owner:'capture',objects:[{type:'table' as const,name:'captures'}]};
-const fileVersions={owner:'file',objects:[{type:'table' as const,name:'file_versions'}]};
+const fileVersions={owner:'unified-storage',objects:[{type:'table' as const,name:'file_control_state'}]};
 
 /** FileProcessing-owned media intent and work guard metadata lives in `file_control_state` and `pipeline_work_queue`. */
 export const fileProcessingMediaIntentsSchemaInstallation={owner:'file',requires:[],prerequisites:[capture],install:fileProcessingMediaIntentsSchema} as const satisfies SchemaInstallation;

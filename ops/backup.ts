@@ -112,6 +112,7 @@ try {
         if(hasTable('assets')&&hasTable('asset_references'))snapshot.exec('DELETE FROM assets WHERE hash NOT IN (SELECT hash FROM asset_references)');
         if(hasTable('file_parts'))snapshot.exec('DELETE FROM file_parts');
         if(hasTable('file_jobs'))snapshot.exec("UPDATE file_jobs SET state='waiting' WHERE state='running'; UPDATE file_jobs SET summary_state='waiting' WHERE summary_state='running'");
+        if(hasTable('pipeline_work_queue'))snapshot.exec("UPDATE pipeline_work_queue SET revision='waiting' WHERE kind='file_job' AND revision='running'; UPDATE pipeline_work_queue SET content_text='waiting' WHERE kind='file_job' AND content_text='running'");
         if(hasTable('file_steps'))snapshot.exec("UPDATE file_steps SET state='waiting' WHERE state='running'");
         // A lease belongs to the original running host, never to the restored vault.
         // Keep attempts/deadlines and completed steps; domain recovery decides whether

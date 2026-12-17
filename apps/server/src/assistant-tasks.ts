@@ -149,7 +149,7 @@ export class AssistantTasks implements BatchProductProjection {
   if(scope.evidenceIds===undefined||scope.evidenceIds.includes(id))return true;
   if(seen.has(id))return false;seen.add(id);
   const parents=(ancestors??this.ancestors(id)).filter(value=>value!==id);
-  for(const row of this.store.db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(id))parents.push(String(row.evidence_id));
+  for(const row of this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'").all(id))parents.push(String(row.evidence_id));
   // Only original captures establish whether a derived candidate is inside a
   // fixed selection. Intermediate artifacts never add permission.
   const roots=this.store.existingCaptureIds(parents);
@@ -180,7 +180,7 @@ export class AssistantTasks implements BatchProductProjection {
     if(!current.has(record.id)||!this.reader.contextDependenciesAllowed([record.id],restriction)||
       automatic&&(!this.routines||!this.routines.allows([record.id,...ancestors])))continue;
     seen.add(record.id);
-    const block=this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(record.id);
+    const block=this.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(record.id);
     if(block&&['source-metadata','record-metadata'].includes(String(block.block_id))||!record.ocrText?.trim()||record.provenance?.layer==='reference')continue;
     if(this.store.evidenceMetadata(ancestors).some(original=>original.provenance?.layer==='reference'))continue;
     found.add(record.id);
@@ -213,10 +213,10 @@ export class AssistantTasks implements BatchProductProjection {
     // chunks and derived Material blocks. Follow the indexed dependency graph
     // instead of browsing every source, retaining the same root-scope checks.
     const inputs=new Set(scope.evidenceIds),pending=[...inputs];
-    for(const id of scope.evidenceIds)if(this.reader.files&&this.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id)){
+    for(const id of scope.evidenceIds)if(this.reader.files&&this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(id)){
      for(let offset=0;;offset+=200){const chunks=this.reader.files.chunks(id,offset,200);add(chunks);for(const chunk of chunks)if(!inputs.has(chunk.id)){inputs.add(chunk.id);pending.push(chunk.id);}if(chunks.length<200)break;yield;}
     }
-    const children=this.store.db.prepare('SELECT DISTINCT anchor_id FROM material_evidence_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))');
+    const children=this.store.db.prepare("SELECT DISTINCT owner_id AS anchor_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND target_id IN (SELECT value FROM json_each(?))");
     for(let offset=0;offset<pending.length;){
      const page=pending.slice(offset,offset+100);offset+=page.length;const discovered:string[]=[];
      for(const row of children.all(JSON.stringify(page))){const id=String(row.anchor_id);if(!inputs.has(id)){inputs.add(id);pending.push(id);discovered.push(id);}}
@@ -239,7 +239,7 @@ export class AssistantTasks implements BatchProductProjection {
       yield;
      }
     }else{
-     if(this.reader.files&&this.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(record.id)){
+     if(this.reader.files&&this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(record.id)){
       for(let offset=0;;offset+=200){const chunks=this.reader.files.chunks(record.id,offset,200);add(chunks);if(chunks.length<200)break;yield;}
      }
     }

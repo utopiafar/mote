@@ -51,40 +51,40 @@ export class AmbientContextResolver {
   }
 
   private captureIdsForMaterial(materialIdOrRef:string):string[] {
-    if(!this.hasTable('material_members'))return [];
+    if(!this.hasTable('evidence_links'))return [];
     const {id,revision}=splitMaterialRef(materialIdOrRef);
     let rows:{ref:string}[];
     if(revision!==undefined){
       rows=(this.materialRevisionMembersStmt??=this.options.store.db.prepare(
-        "SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture' ORDER BY idx LIMIT ?",
+        "SELECT target_id AS ref FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' ORDER BY CAST(json_extract(metadata_json,'$.idx') AS INTEGER) LIMIT ?",
       )).all(id,revision,MAX_CAPTURE_IDS) as {ref:string}[];
     }else{
-      if(!this.hasTable('material_heads'))return [];
+      if(!this.hasTable('material_state'))return [];
       rows=(this.materialCurrentMembersStmt??=this.options.store.db.prepare(
-        "SELECT m.ref FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE h.id=? AND m.kind='capture' ORDER BY m.idx LIMIT ?",
+        "SELECT m.target_id AS ref FROM material_state h JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision WHERE h.id='mh:'||? AND h.kind='material_head' AND m.target_type='capture' ORDER BY CAST(json_extract(m.metadata_json,'$.idx') AS INTEGER) LIMIT ?",
       )).all(id,MAX_CAPTURE_IDS) as {ref:string}[];
     }
     return rows.map(row=>row.ref.startsWith('capture:')?row.ref.slice('capture:'.length):row.ref);
   }
 
   private normalizeToCaptureId(id:string):string {
-    if(!this.hasTable('file_chunks'))return id;
+    if(!this.hasTable('item_chunks'))return id;
     const row=(this.chunkParentStmt??=this.options.store.db.prepare(
-      'SELECT capture_id FROM file_chunks WHERE id=?',
+      'SELECT item_id AS capture_id FROM item_chunks WHERE id=?',
     )).get(id) as {capture_id?:string}|undefined;
     return row?.capture_id??id;
   }
 
   private captureIdsForEvidence(evidenceId:string):string[] {
-    if(this.hasTable('material_evidence')){
+    if(this.hasTable('material_state')){
       const anchor=(this.anchorMaterialStmt??=this.options.store.db.prepare(
-        'SELECT material_id,revision FROM material_evidence WHERE id=?',
+        "SELECT item_id AS material_id,revision FROM material_state WHERE id='me:'||? AND kind='material_evidence'",
       )).get(evidenceId) as {material_id?:string;revision?:string}|undefined;
       if(anchor?.material_id){
         const ids:string[]=[];
-        if(this.hasTable('material_evidence_dependencies')){
+        if(this.hasTable('evidence_links')){
           const deps=(this.anchorDepsStmt??=this.options.store.db.prepare(
-            'SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?',
+            "SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'",
           )).all(evidenceId) as {evidence_id:string}[];
           for(const dep of deps)ids.push(this.normalizeToCaptureId(dep.evidence_id));
         }

@@ -25,9 +25,9 @@ async function fixture(t:TestContext){
  }
  // Re-publish valid host-domain Material drafts, retaining exact stored blocks.
  function draft(material:MaterialRecord):MaterialDraft{
-  const db=node.store.db,manifest=JSON.parse(String(db.prepare('SELECT manifest FROM material_revisions WHERE material_id=? AND revision=?').get(material.id,material.revision)!.manifest));
+  const db=node.store.db,manifest=JSON.parse(String(db.prepare("SELECT json_extract(metadata_json,'$.manifest') AS manifest FROM material_state WHERE id=? AND kind='material_revision'").get(`mr:${material.id}@${material.revision}`)!.manifest));
   const members=node.materials.members(material.ref,{limit:200}).items;
-  const blocks=db.prepare('SELECT b.*,p.text,c.json context FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash LEFT JOIN material_evidence_context c ON c.anchor_id=b.anchor_id WHERE b.material_id=? AND b.revision=? ORDER BY b.idx').all(material.id,material.revision).map(b=>({id:String(b.block_id),kind:'text' as const,format:String(b.format),text:String(b.text),memberIds:JSON.parse(String(b.member_ids)),...(b.locator?{locator:JSON.parse(String(b.locator))}:{}),...(b.context?{evidenceContext:JSON.parse(String(b.context))}:{})}));
+  const blocks=db.prepare("SELECT json_extract(b.metadata_json,'$.block_id') AS block_id,json_extract(b.metadata_json,'$.format') AS format,json_extract(b.metadata_json,'$.member_ids') AS member_ids,json_extract(b.metadata_json,'$.locator') AS locator,COALESCE(sc.text,p.content_text,'') AS text,c.metadata_json AS context FROM material_state b LEFT JOIN item_chunks sc ON sc.id=json_extract(b.metadata_json,'$.source_chunk_id') LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload' LEFT JOIN material_state c ON c.id='mat_ec:'||json_extract(b.metadata_json,'$.anchor_id') AND c.kind='material_evidence_ctx' WHERE b.kind='material_block' AND b.item_id=? AND b.revision=? ORDER BY CAST(json_extract(b.metadata_json,'$.idx') AS INTEGER)").all(material.id,material.revision).map(b=>({id:String(b.block_id),kind:'text' as const,format:String(b.format),text:String(b.text),memberIds:JSON.parse(String(b.member_ids)),...(b.locator?{locator:JSON.parse(String(b.locator))}:{}),...(b.context?{evidenceContext:JSON.parse(String(b.context))}:{})}));
   return {...manifest,members,blocks};
  }
  return {...node,get,remove,note,draft,headers};
@@ -49,7 +49,7 @@ test('current block identity is checked after a revision and context changes can
  const f=await fixture(t),n=await f.note(),draft=f.draft(n.material);
  const settled=f.materials.publish(draft,{expectedRevision:n.material.revision}),stableAnchor=f.materials.evidenceIds(settled.ref,['record'])[0];
  const next=f.materials.publish({...draft,coverage:{state:'partial',reason:'generated_readiness_change'}},{expectedRevision:settled.revision});assert.notEqual(next.revision,settled.revision);assert.ok(f.materials.evidenceIds(next.ref).includes(stableAnchor),'unchanged body retains its actual anchor');
- assert.notEqual(String(f.store.db.prepare('SELECT revision FROM material_evidence WHERE id=?').get(stableAnchor)!.revision),next.revision);
+ assert.notEqual(String(f.store.db.prepare("SELECT revision FROM material_state WHERE id=? AND kind='material_evidence'").get(`me:${stableAnchor}`)!.revision),next.revision);
  assert.deepEqual((await f.get('/api/capture-browser/'+stableAnchor)).json().deletion,{available:true,kind:'capture'});
  const corrected=f.materials.correctContext(next.id,next.revision,'third_party'),fresh=f.materials.evidenceIds(corrected.ref,['record'])[0];assert.notEqual(fresh,stableAnchor);assert.equal((await f.remove(stableAnchor)).statusCode,409);assert.equal((await f.get('/api/capture-browser/'+n.id)).statusCode,200);
  assert.deepEqual((await f.get('/api/capture-browser/'+fresh)).json().deletion,{available:true,kind:'capture'});assert.deepEqual((await f.remove(fresh)).json(),{deleted:1});

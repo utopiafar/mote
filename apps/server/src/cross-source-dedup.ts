@@ -32,28 +32,28 @@ function compareCandidates(a:SiblingRow,b:SiblingRow):number {
 }
 
 /** Detect whether an active file capture is byte-for-byte shadowed by a higher-
- * precedence active copy in another source (matching exact file_versions.object_hash).
+ * precedence active copy in another source (matching exact `file_control_state` `file_version` object hash).
  * Read-only and purely deterministic; never deletes or hides the file in Library. */
 export function findCanonicalDuplicateCapture(store:Store,captureId:string):CanonicalDuplicateMatch|undefined {
   const db=store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_versions'").get())return undefined;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get())return undefined;
   const current=db.prepare(`
-    SELECT v.capture_id,v.source_id,v.object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
-    FROM file_versions v
-    JOIN file_heads h ON h.capture_id=v.capture_id
-    JOIN captures c ON c.id=v.capture_id
-    LEFT JOIN sources s ON s.id=v.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
-    WHERE v.capture_id=? AND v.object_hash IS NOT NULL
-  `).get(captureId) as SiblingRow|undefined;
+    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    FROM file_control_state v
+    JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head'
+    JOIN captures c ON c.id=v.item_id
+    LEFT JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND json_extract(s.config_json,'$.id') IS NOT NULL
+    WHERE v.id=? AND v.kind='file_version' AND v.content_text!=''
+  `).get('fv:'+captureId) as SiblingRow|undefined;
   if(!current?.object_hash)return undefined;
 
   const siblings=db.prepare(`
-    SELECT v.capture_id,v.source_id,v.object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
-    FROM file_versions v
-    JOIN file_heads h ON h.capture_id=v.capture_id
-    JOIN captures c ON c.id=v.capture_id
-    LEFT JOIN sources s ON s.id=v.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
-    WHERE v.object_hash=? AND v.source_id!=?
+    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    FROM file_control_state v
+    JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head'
+    JOIN captures c ON c.id=v.item_id
+    LEFT JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND json_extract(s.config_json,'$.id') IS NOT NULL
+    WHERE v.kind='file_version' AND v.content_text=? AND json_extract(v.metadata_json,'$.source_id')!=?
   `).all(current.object_hash,current.source_id) as SiblingRow[];
   if(!siblings.length)return undefined;
 
@@ -69,20 +69,20 @@ export function findCanonicalDuplicateCapture(store:Store,captureId:string):Cano
 export function listShadowedCaptureIds(store:Store):Set<string> {
   const shadowed=new Set<string>();
   const db=store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_versions'").get())return shadowed;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get())return shadowed;
   const rows=db.prepare(`
-    SELECT v.capture_id,v.source_id,v.object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
-    FROM file_versions v
-    JOIN file_heads h ON h.capture_id=v.capture_id
-    JOIN captures c ON c.id=v.capture_id
-    LEFT JOIN sources s ON s.id=v.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
-    WHERE v.object_hash IN (
-      SELECT fv.object_hash
-      FROM file_versions fv
-      JOIN file_heads fh ON fh.capture_id=fv.capture_id
-      WHERE fv.object_hash IS NOT NULL
-      GROUP BY fv.object_hash
-      HAVING COUNT(DISTINCT fv.source_id)>1
+    SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.source_id') AS source_id,v.content_text AS object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    FROM file_control_state v
+    JOIN file_control_state h ON h.item_id=v.item_id AND h.kind='file_head'
+    JOIN captures c ON c.id=v.item_id
+    LEFT JOIN sources s ON s.id=json_extract(v.metadata_json,'$.source_id') AND json_extract(s.config_json,'$.id') IS NOT NULL
+    WHERE v.kind='file_version' AND v.content_text!='' AND v.content_text IN (
+      SELECT fv.content_text
+      FROM file_control_state fv
+      JOIN file_control_state fh ON fh.item_id=fv.item_id AND fh.kind='file_head'
+      WHERE fv.kind='file_version' AND fv.content_text!=''
+      GROUP BY fv.content_text
+      HAVING COUNT(DISTINCT json_extract(fv.metadata_json,'$.source_id'))>1
     )
   `).all() as SiblingRow[];
   const byHash=new Map<string,SiblingRow[]>();

@@ -6,8 +6,7 @@ import type {SchemaInstallation} from './schema-installation.js';
 export const actionsSchemaInstallation={
  owner:'actions',requires:[],
  prerequisites:[
-  {owner:'file',objects:[{type:'table',name:'file_chunks'},{type:'table',name:'file_artifacts'}]},
-  {owner:'unified-storage',objects:[{type:'table',name:'item_outputs'},{type:'table',name:'pipeline_work_queue'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'item_chunks'},{type:'table',name:'item_outputs'},{type:'table',name:'pipeline_work_queue'}]},
  ],install:actionsSchema,
 } as const satisfies SchemaInstallation;
 
@@ -28,7 +27,7 @@ export const actionsRetirementSchemaInstallation={
  prerequisites:[
   {owner:'actions',objects:[{type:'table',name:'action_proposals'}]},
   {owner:'capture',objects:[{type:'table',name:'captures'}]},
-  {owner:'file',objects:[{type:'table',name:'file_chunks'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'item_chunks'}]},
  ],install:actionsRetirementSchema,
 } as const satisfies SchemaInstallation;
 

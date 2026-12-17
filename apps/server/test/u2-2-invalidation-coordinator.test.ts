@@ -100,8 +100,8 @@ test('projection-revisions installs zero dynamic triggers and drops legacy proj_
   assert.equal(projTriggers.length,0,'zero dynamic projection triggers remain');
 
   // Inject legacy triggers and verify cleanup drops them idempotently.
-  node.store.db.exec(`CREATE TRIGGER proj_rev_ideas_v1_legacy_test AFTER INSERT ON settings BEGIN SELECT 1; END;
-    CREATE TRIGGER projection_revision_legacy_test AFTER DELETE ON settings BEGIN SELECT 1; END;`);
+  node.store.db.exec(`CREATE TRIGGER proj_rev_ideas_v1_legacy_test AFTER INSERT ON runtime_state BEGIN SELECT 1; END;
+    CREATE TRIGGER projection_revision_legacy_test AFTER DELETE ON runtime_state BEGIN SELECT 1; END;`);
   assert.equal(dropLegacyProjectionTriggers(node.store.db),2);
   const rev=new IdeasProjectionRevisions(node.store.db);
   assert.equal(rev.read().ready,true);

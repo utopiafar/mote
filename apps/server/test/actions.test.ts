@@ -14,6 +14,7 @@ import {Actions,registerActions} from '../src/actions.js';
 import {actionsRuntimeSettingsSchema} from '../src/actions-configuration.js';
 import {Connections} from '../src/connections.js';
 import {recordActionChunkChanges,recordActionChunkChangesForArtifacts} from '../src/retirement-hooks.js';
+import {syncFileChunkFtsDelete,syncFileChunkFtsInsert} from '../src/unified-storage.js';
 import Fastify from 'fastify';
 const event={title:'合成方案评审',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'合成三楼',description:'仅用于自动化测试'};
 const empty=()=>({answer:'{"actions":[]}',citations:[],trace:[],runId:'fixture'});
@@ -92,11 +93,11 @@ test('late file text is available to action models and reused chunk rowids do no
  const f=fixture(t);f.sources.register({id:'file-fixture',name:'合成文件',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});
  const bytes=Buffer.from(text),manifest={sourceId:'file-fixture',item:{externalId:'fixture.txt',revision:'1',observedAt:'2026-09-16T01:00:00Z',title:'合成资料.txt',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:(await import('../src/evidence-store.js')).sha256(bytes)};
  const begun=f.files.begin(manifest,()=>{});f.files.part(begun.uploadId,0,bytes,()=>{});const ack=await f.files.commit(begun.uploadId,()=>{});await f.actions.tick();assert.equal(f.calls.length,0);
- const artifact=randomUUID(),chunk=randomUUID();f.store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifact,ack.id,'text',new Date().toISOString(),'fixture','{}');
- f.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,NULL,NULL,?,?)').run(chunk,artifact,ack.id,text,'{}');
+ const artifact=randomUUID(),chunk=randomUUID(),now=new Date().toISOString();f.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact',?,?,?,1,?,?)").run(artifact,ack.id,'text','fixture','{}',now,now);
+ f.store.db.prepare('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,text,embedding,metadata_json,created_at) VALUES(?,?,0,NULL,NULL,?,NULL,?,?)').run(chunk,ack.id,text,JSON.stringify({artifact_id:artifact,embedding_model:null,index_error:null,metadata:{}}),now);syncFileChunkFtsInsert(f.store.db,chunk,text);
  recordActionChunkChanges(f.store.db,[chunk]);
- f.store.db.prepare('UPDATE file_artifacts SET current=1 WHERE id=?').run(artifact);recordActionChunkChangesForArtifacts(f.store.db,[artifact]);await f.actions.tick();assert.equal(f.calls.length,1);assert.equal(f.actions.list()[0].evidence[0].id,chunk);
- f.store.db.prepare('DELETE FROM file_chunks WHERE id=?').run(chunk);const second=randomUUID();f.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,NULL,NULL,?,?)').run(second,artifact,ack.id,text,'{}');recordActionChunkChanges(f.store.db,[second]);await f.actions.tick();assert.equal(f.calls.length,2);assert.ok(f.actions.list().some(a=>a.evidence.some(e=>e.id===second)));
+ f.store.db.prepare("UPDATE item_outputs SET current=1 WHERE id=? AND kind='file_artifact'").run(artifact);recordActionChunkChangesForArtifacts(f.store.db,[artifact]);await f.actions.tick();assert.equal(f.calls.length,1);assert.equal(f.actions.list()[0].evidence[0].id,chunk);
+ f.store.db.prepare('DELETE FROM item_chunks WHERE id=?').run(chunk);syncFileChunkFtsDelete(f.store.db,[chunk]);const second=randomUUID();f.store.db.prepare('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,text,embedding,metadata_json,created_at) VALUES(?,?,0,NULL,NULL,?,NULL,?,?)').run(second,ack.id,text,JSON.stringify({artifact_id:artifact,embedding_model:null,index_error:null,metadata:{}}),now);syncFileChunkFtsInsert(f.store.db,second,text);recordActionChunkChanges(f.store.db,[second]);await f.actions.tick();assert.equal(f.calls.length,2);assert.ok(f.actions.list().some(a=>a.evidence.some(e=>e.id===second)));
 });
 
 test('deleting evidence scrubs quotes immediately even with discovery disabled and pending delivery is invalidated',async t=>{

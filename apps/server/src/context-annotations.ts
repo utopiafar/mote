@@ -225,16 +225,16 @@ export class ContextAnnotationStore {
     ).all(JSON.stringify(unique)) as AnnotationRow[];
     return rows.map(row=>toItemEntry(rowToAnnotation(row),open));
   }
-  /** Read item annotation entries for a material and its ancestor captures (via `file_evidence_links`). */
+  /** Read item annotation entries for a material and its ancestor captures (via `evidence_links`). */
   itemEntriesWithLineage(materialId:string|undefined,captureIds:readonly string[],open=true):ItemAnnotationEntry[] {
     const ids=new Set<string>();
     if(materialId)ids.add(materialId);
     if(captureIds.length){
-      const hasLinks=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_evidence_links'").get());
+      const hasLinks=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get());
       if(hasLinks){
         const rows=this.store.db.prepare(`WITH RECURSIVE originals(id) AS (
           SELECT value FROM json_each(?)
-          UNION SELECT l.parent_id FROM file_evidence_links l JOIN originals o ON l.capture_id=o.id
+          UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence'
         ) SELECT DISTINCT id FROM originals`).all(JSON.stringify([...new Set(captureIds)])) as {id:string}[];
         for(const row of rows)ids.add(String(row.id));
       }else{
@@ -308,7 +308,7 @@ function assertSourceExists(store:Store,sourceId:string){
 
 function resolveItemTarget(store:Store,itemId:string):{kind:'material'|'capture';sourceId?:string} {
   if(materialIdPattern.test(itemId)){
-    const row=store.db.prepare('SELECT source_id FROM material_heads WHERE id=? AND retired=0').get(itemId) as {source_id:string}|undefined;
+    const row=store.db.prepare("SELECT content_text AS source_id FROM material_state WHERE id='mh:'||? AND kind='material_head' AND current=1").get(itemId) as {source_id:string}|undefined;
     if(!row)throw new StoreError('Material not found',404);
     return {kind:'material',sourceId:String(row.source_id)};
   }

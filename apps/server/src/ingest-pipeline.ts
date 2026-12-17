@@ -460,7 +460,7 @@ export class IngestPipeline {
 
   private rebuildItemContentText(itemId: string, kind: string, title: string, bodyText: string): string {
     const outputs = this.db.prepare(
-      "SELECT content_text FROM item_outputs WHERE item_id=? AND current=1 AND content_text!='' ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'asr' THEN 1 WHEN 'refinement' THEN 2 WHEN 'document_text' THEN 3 WHEN 'ocr' THEN 4 ELSE 5 END, created_at ASC",
+      "SELECT content_text FROM item_outputs WHERE item_id=? AND current=1 AND content_text!='' AND kind NOT IN ('file_artifact','file_coverage','file_snapshot_text','file_snapshot_index','file_review') ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'asr' THEN 1 WHEN 'refinement' THEN 2 WHEN 'document_text' THEN 3 WHEN 'ocr' THEN 4 ELSE 5 END, created_at ASC",
     ).all(itemId) as Array<{ content_text: string }>;
     const parts: string[] = [];
     const seen = new Set<string>();

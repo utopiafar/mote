@@ -261,7 +261,7 @@ test('forgetting a Coding archive removes private deletion intent even without c
  const draft={answer:JSON.stringify({memories:[{title:'Generated private policy',statement:'Generated private preference '+ids.map(id=>'['+id+']').join(' '),uncertainty:'Generated only',evidenceIds:ids,evidence:records.map(r=>({id:r.id,quote:r.ocrText}))}]}),citations:records.map(r=>({id:r.id,capturedAt:r.capturedAt,appName:'Generated',excerpt:''})),trace:[],runId:randomUUID()};
  const memory=memories.extract(fixtureMemoryResult(memories,draft),'fixture').items[0];memories.delete(memory.id);assert.equal(memories.deletions.export().length,1);assert.ok(memories.deletions.export()[0].dependencies.every(id=>ids.includes(id)));
  runtime.configure('coding',{settleSeconds:0});await runtime.tick();assert.equal(memories.deletions.export().length,1,'Rebuilding unchanged archive material must preserve the owner rule');
- const result=runtime.forget('coding');assert.equal(result.erased,true);assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM material_evidence').get()!.n),0);assert.deepEqual(memories.deletions.export(),[]);
+ const result=runtime.forget('coding');assert.equal(result.erased,true);assert.equal(Number(f.store.db.prepare("SELECT count(*) n FROM material_state WHERE kind='material_evidence'").get()!.n),0);assert.deepEqual(memories.deletions.export(),[]);
 });
 
 test('explicit source forgetting erases mixed-source owner rules before removing their dependencies',async t=>{

@@ -32,7 +32,7 @@ export function captureContextMembers(store:Store,captureIds:string[]):Map<strin
   // SQLite scan the entire capture archive for every synchronous Memory guard.
   let statement=memberStatements.get(store);
   if(!statement){statement=store.db.prepare(`WITH RECURSIVE originals(id) AS (
-    SELECT value FROM json_each(?) UNION SELECT capture_id FROM file_chunks WHERE id IN (SELECT value FROM json_each(?)) UNION SELECT l.parent_id FROM file_evidence_links l JOIN originals o ON l.capture_id=o.id)
+    SELECT value FROM json_each(?) UNION SELECT item_id FROM item_chunks WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence')
     SELECT DISTINCT c.id,c.device_id,json_extract(c.json,'$.source') source,json_extract(c.json,'$.platform') platform
     FROM originals o CROSS JOIN captures c ON c.id=o.id ORDER BY c.id`);memberStatements.set(store,statement);}
   const rows=statement.all(JSON.stringify(captureIds),JSON.stringify(captureIds));

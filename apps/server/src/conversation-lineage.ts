@@ -18,13 +18,13 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
   let statements=lineageStatements.get(store);
   if(!statements){
     statements={schema:store.db.prepare(`SELECT name FROM sqlite_master WHERE name IN
-      ('evidence_dependency_edges','material_evidence','material_evidence_dependencies') ORDER BY name`),parents:new Map()};
+      ('evidence_dependency_edges','material_state','evidence_links') ORDER BY name`),parents:new Map()};
     lineageStatements.set(store,statements);
   }
   // Retain compiled SQL only. Schema availability and every edge are read from
   // the current transaction, including after a plugin installs its tables.
   const tables=statements.schema.all().map(row=>row.name),key=tables.join(',');
-  const graph=tables.includes('evidence_dependency_edges'),materialInputs=tables.includes('material_evidence'),materialEvidence=tables.includes('material_evidence_dependencies');
+  const graph=tables.includes('evidence_dependency_edges'),materialInputs=tables.includes('material_state'),materialEvidence=tables.includes('evidence_links');
   // A recursive join to the compound graph view materializes every edge and
   // parses unrelated file/Memory JSON before looking up even one original.
   // Push each bounded set of selected child IDs into the view so its branches
@@ -35,10 +35,10 @@ export function resolveDependencies(store:Store,value:EvidenceDependencies|undef
     parents=store.db.prepare(`WITH selected(id) AS (SELECT value FROM json_each(?))
     ${graph?'SELECT parent_id id FROM evidence_dependency_edges WHERE child_id IN (SELECT id FROM selected) UNION ':''}
     SELECT target_id id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT id FROM selected)
-    UNION SELECT parent_id FROM file_evidence_links WHERE capture_id IN (SELECT id FROM selected)
-    UNION SELECT capture_id FROM file_chunks WHERE id IN (SELECT id FROM selected)
-    ${materialEvidence?'UNION SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id IN (SELECT id FROM selected)':''}
-    ${materialInputs?"UNION SELECT e.id FROM evidence_links ce JOIN material_evidence e ON e.material_id=ce.target_id AND e.revision=substr(ce.role,10) WHERE ce.owner_type='ctx_artifact' AND ce.target_type='material' AND ce.role GLOB 'material:*' AND ce.owner_id IN (SELECT id FROM selected)":''}`);
+    UNION SELECT owner_id FROM evidence_links WHERE owner_type='file' AND target_type='item' AND role='file_evidence' AND target_id IN (SELECT id FROM selected)
+    UNION SELECT item_id FROM item_chunks WHERE id IN (SELECT id FROM selected)
+    ${materialEvidence?"UNION SELECT target_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id IN (SELECT id FROM selected)":''}
+    ${materialInputs?"UNION SELECT e.content_text FROM evidence_links ce JOIN material_state e ON e.kind='material_evidence' AND e.item_id=ce.target_id AND e.revision=substr(ce.role,10) WHERE ce.owner_type='ctx_artifact' AND ce.target_type='material' AND ce.role GLOB 'material:*' AND ce.owner_id IN (SELECT id FROM selected)":''}`);
     statements.parents.set(key,parents);
   }
   const seen=new Set(value.ids),pending=[...seen];
@@ -58,8 +58,8 @@ export function historyEvidenceDependencies(store:Store,value:EvidenceDependenci
   if(!value)return;
   const encoded=JSON.stringify(value.ids),exists=(name:string)=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   const roots=new Set(store.db.prepare(`SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?))
-    ${exists('material_evidence')?'UNION SELECT id FROM material_evidence WHERE id IN (SELECT value FROM json_each(?))':''}`)
-    .all(...(exists('material_evidence')?[encoded,encoded]:[encoded])).map(row=>String(row.id)));
+    ${exists('material_state')?"UNION SELECT content_text FROM material_state WHERE kind='material_evidence' AND content_text IN (SELECT value FROM json_each(?))":''}`)
+    .all(...(exists('material_state')?[encoded,encoded]:[encoded])).map(row=>String(row.id)));
   const known=new Set(roots),selected=new Set(value.ids);
   // Only a positive Host delivery receipt can distinguish a derived Memory
   // claim from original content. Unknown historical results keep raw roots.
@@ -70,8 +70,8 @@ export function historyEvidenceDependencies(store:Store,value:EvidenceDependenci
       for(const member of lineage){known.add(member);if(!strict.has(member))roots.delete(member);}roots.add(id);
     }
   }
-  for(const table of ['memories','file_artifacts','file_chunks'])if(exists(table))for(const row of store.db.prepare(`SELECT id FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`).all(encoded))known.add(String(row.id));
-  if(exists('item_outputs'))for(const row of store.db.prepare("SELECT id FROM item_outputs WHERE kind='ctx_artifact' AND id IN (SELECT value FROM json_each(?))").all(encoded))known.add(String(row.id));
+  for(const table of ['memories','item_chunks'])if(exists(table))for(const row of store.db.prepare(`SELECT id FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`).all(encoded))known.add(String(row.id));
+  if(exists('item_outputs'))for(const row of store.db.prepare("SELECT id FROM item_outputs WHERE kind IN ('ctx_artifact','file_artifact') AND id IN (SELECT value FROM json_each(?))").all(encoded))known.add(String(row.id));
   let complete=value.complete;
   for(const turn of inherited){
     const ids=turn.result?.evidenceDependencies?.ids??[],receipt=turn.historyEvidenceDependencies;

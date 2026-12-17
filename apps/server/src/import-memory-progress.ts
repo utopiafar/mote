@@ -50,7 +50,7 @@ export function importMemoryProgress(store:Store,captureIds:readonly string[]):I
     LEFT JOIN memory_input_authorizations a ON a.capture_id=c.id
     LEFT JOIN memory_jobs j ON j.id=a.job_id
     LEFT JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.content_text=a.input_key AND r.revision=a.scope
-      AND EXISTS(SELECT 1 FROM material_heads m WHERE m.id=r.item_id AND m.source_id=a.source_id)`)
+      AND EXISTS(SELECT 1 FROM material_state m WHERE m.id='mh:'||r.item_id AND m.kind='material_head' AND m.content_text=a.source_id)`)
     .all(JSON.stringify([...new Set(captureIds)]));
   for(const row of rows)if(row.job_id&&row.json&&!jobValues.has(String(row.job_id)))jobValues.set(String(row.job_id),JSON.parse(String(row.json)) as Job);
   const packageIds=[...jobValues].filter(([,job])=>job.workPackage).map(([id])=>id),batches=new Map<string,Batch[]>(),checkpointKeys=new Set<string>();

@@ -216,10 +216,10 @@ export class AssetStore {
   if(tables.has('captures'))queries.push('SELECT blob_hash AS h FROM captures WHERE blob_hash IS NOT NULL');
   if(tables.has('items'))queries.push('SELECT asset_hash AS h FROM items WHERE asset_hash IS NOT NULL');
   if(tables.has('file_control_state'))queries.push("SELECT json_extract(metadata_json,'$.objectHash') AS h FROM file_control_state WHERE kind='file_asset' AND json_extract(metadata_json,'$.objectHash') IS NOT NULL");
-  if(tables.has('file_versions'))queries.push('SELECT object_hash AS h FROM file_versions WHERE object_hash IS NOT NULL');
+  if(tables.has('file_control_state'))queries.push("SELECT content_text AS h FROM file_control_state WHERE kind='file_version' AND content_text!=''");
   if(tables.has('file_control_state'))queries.push("SELECT content_text AS h FROM file_control_state WHERE kind='file_snapshot_input' AND content_text!=''");
   if(tables.has('item_outputs'))queries.push("SELECT content_text AS h FROM item_outputs WHERE kind='file_snapshot_text' AND content_text!=''");
-  if(tables.has('material_blocks'))queries.push('SELECT asset_hash AS h FROM material_blocks WHERE asset_hash IS NOT NULL');
+  if(tables.has('material_state'))queries.push("SELECT json_extract(metadata_json,'$.asset_hash') AS h FROM material_state WHERE kind IN ('material_block','material_block_version') AND json_extract(metadata_json,'$.asset_hash') IS NOT NULL");
   const live=new Set<string>();
   if(!queries.length)return live;
   for(const row of db.prepare(queries.join(' UNION ')).all() as {h:string|null}[])if(row.h)live.add(row.h);

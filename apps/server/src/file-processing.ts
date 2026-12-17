@@ -45,6 +45,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {extractTranscriptText,isCaptureShadowed,mapFileArtifactKindToOutputKind} from './ingest-adapters.js';
 import {recordActionChunkChangesForArtifacts,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
 import {IngestPipeline} from './ingest-pipeline.js';
+import {fileJobId,fileVersionId} from './unified-storage.js';
 import {effectiveProcessorParameters} from './file-processors.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
 import {BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS,type ModelConnection} from './background-model-authorization.js';
@@ -54,6 +55,7 @@ import {createDefaultFilePolicy,publicFilePolicy,parseFilePolicy,selectFilePolic
 
 type Saved={revision:string;settings:FileProcessingSettings;policy:FilePolicy};
 type Job={capture_id:string;state:string;stage:string;attempts:number;summary_state:string;policy_json:string|null;reuse_allowed:number};
+const FJ_COLS="item_id AS capture_id,revision AS state,json_extract(metadata_json,'$.stage') AS stage,CAST(COALESCE(json_extract(metadata_json,'$.attempts'),0) AS INTEGER) AS attempts,CAST(COALESCE(json_extract(metadata_json,'$.available_at'),0) AS INTEGER) AS available_at,json_extract(metadata_json,'$.error') AS error,json_extract(metadata_json,'$.config_revision') AS config_revision,content_text AS summary_state,json_extract(metadata_json,'$.policy_json') AS policy_json,current AS auto_eligible,CAST(COALESCE(json_extract(metadata_json,'$.reuse_allowed'),1) AS INTEGER) AS reuse_allowed";
 type Step={fingerprint:string;state:string;artifact_id:string|null;attempts:number};
 type MaintenanceAccess=(ids:readonly string[],scope:QueryScope)=>void;
 type MaintenancePreview={revision:string;expires:number;scope:QueryScope;items:{id:string;fingerprint:string;requiresOriginal:boolean}[]};
@@ -72,27 +74,27 @@ export interface QueuedFileJobCandidate {
 }
 export function selectDualLaneFileJobs(db:EvidenceStore['db'],nowMs=Date.now()):QueuedFileJobCandidate[]{
   const fastRows=db.prepare(`SELECT capture_id,state,size_bytes,mime_type FROM (
-    SELECT j.rowid AS row_id,j.capture_id,j.state,
-      COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
-      json_extract(v.manifest,'$.item.mimeType') AS mime_type
-    FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
-    WHERE j.auto_eligible=1 AND j.state='waiting' AND j.available_at<=?
-      AND NOT (COALESCE(json_extract(v.manifest,'$.item.mimeType'),'') LIKE 'audio/%'
-        AND COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0)>?)
+    SELECT j.rowid AS row_id,j.item_id AS capture_id,j.revision AS state,
+      COALESCE(CAST(json_extract(v.metadata_json,'$.manifest.sizeBytes') AS INTEGER),0) AS size_bytes,
+      json_extract(v.metadata_json,'$.manifest.item.mimeType') AS mime_type
+    FROM pipeline_work_queue j JOIN file_control_state v ON v.id='fv:'||j.item_id AND v.kind='file_version'
+    WHERE j.kind='file_job' AND j.current=1 AND j.revision='waiting' AND CAST(COALESCE(json_extract(j.metadata_json,'$.available_at'),0) AS INTEGER)<=?
+      AND NOT (COALESCE(json_extract(v.metadata_json,'$.manifest.item.mimeType'),'') LIKE 'audio/%'
+        AND COALESCE(CAST(json_extract(v.metadata_json,'$.manifest.sizeBytes') AS INTEGER),0)>?)
     UNION ALL
-    SELECT j.rowid AS row_id,j.capture_id,j.state,
-      COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
-      json_extract(v.manifest,'$.item.mimeType') AS mime_type
-    FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
-    WHERE j.auto_eligible=1 AND j.state='succeeded' AND j.summary_state='waiting' AND j.available_at<=?
+    SELECT j.rowid AS row_id,j.item_id AS capture_id,j.revision AS state,
+      COALESCE(CAST(json_extract(v.metadata_json,'$.manifest.sizeBytes') AS INTEGER),0) AS size_bytes,
+      json_extract(v.metadata_json,'$.manifest.item.mimeType') AS mime_type
+    FROM pipeline_work_queue j JOIN file_control_state v ON v.id='fv:'||j.item_id AND v.kind='file_version'
+    WHERE j.kind='file_job' AND j.current=1 AND j.revision='succeeded' AND j.content_text='waiting' AND CAST(COALESCE(json_extract(j.metadata_json,'$.available_at'),0) AS INTEGER)<=?
   ) ORDER BY row_id LIMIT 80`).all(nowMs,AUDIO_FAST_LANE_MAX_BYTES,nowMs) as {capture_id:string;state:string;size_bytes:number;mime_type:string|null}[];
-  const longRows=db.prepare(`SELECT j.capture_id,j.state,
-    COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0) AS size_bytes,
-    json_extract(v.manifest,'$.item.mimeType') AS mime_type
-    FROM file_jobs j JOIN file_versions v ON v.capture_id=j.capture_id
-    WHERE j.auto_eligible=1 AND j.state='waiting' AND j.available_at<=?
-      AND COALESCE(json_extract(v.manifest,'$.item.mimeType'),'') LIKE 'audio/%'
-      AND COALESCE(CAST(json_extract(v.manifest,'$.sizeBytes') AS INTEGER),0)>?
+  const longRows=db.prepare(`SELECT j.item_id AS capture_id,j.revision AS state,
+    COALESCE(CAST(json_extract(v.metadata_json,'$.manifest.sizeBytes') AS INTEGER),0) AS size_bytes,
+    json_extract(v.metadata_json,'$.manifest.item.mimeType') AS mime_type
+    FROM pipeline_work_queue j JOIN file_control_state v ON v.id='fv:'||j.item_id AND v.kind='file_version'
+    WHERE j.kind='file_job' AND j.current=1 AND j.revision='waiting' AND CAST(COALESCE(json_extract(j.metadata_json,'$.available_at'),0) AS INTEGER)<=?
+      AND COALESCE(json_extract(v.metadata_json,'$.manifest.item.mimeType'),'') LIKE 'audio/%'
+      AND COALESCE(CAST(json_extract(v.metadata_json,'$.manifest.sizeBytes') AS INTEGER),0)>?
     ORDER BY j.rowid LIMIT 20`).all(nowMs,AUDIO_FAST_LANE_MAX_BYTES) as {capture_id:string;state:string;size_bytes:number;mime_type:string|null}[];
   return [...fastRows,...longRows].map(job=>({
     captureId:String(job.capture_id),state:String(job.state),sizeBytes:Number(job.size_bytes??0),mimeType:job.mime_type??undefined,
@@ -172,7 +174,7 @@ export class FileProcessing {
       return {apply:()=>{},publish:()=>this.publishConfiguration(value,revision),rollback:()=>this.publishConfiguration(previous,previous.revision),complete:()=>this.completeConfiguration(before)};
     });
     for(const phase of ['pipeline','summary'] as const)this.unregister.push(this.engine.register({kind:'files.'+phase,pool:'files.'+phase,concurrency:()=>1,policy:EXECUTION_POLICIES.orchestration,
-      resourceKeys:step=>{const hash=phase==='pipeline'&&files.store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(String(step.input.captureId))?.object_hash;return hash?['file-extraction:'+sha256(JSON.stringify([hash,step.input.revision]))]:[];},
+      resourceKeys:step=>{const hash=phase==='pipeline'&&files.store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(String(step.input.captureId)))?.object_hash;return hash?['file-extraction:'+sha256(JSON.stringify([hash,step.input.revision]))]:[];},
       validate:step=>this.validStep(step,phase),
       admit:step=>this.admit(String(step.input.captureId),phase),
       execute:(step,signal)=>{const run=()=>{
@@ -281,7 +283,7 @@ export class FileProcessing {
   /** A saved job is evidence of its selected implementation. Only explicit
    * transcription retry may discard these pins and select the current recipe. */
   private retiredAudioVersion(id:string){
-    const db=this.files.store.db,job=db.prepare('SELECT policy_json,config_revision FROM file_jobs WHERE capture_id=?').get(id);
+    const db=this.files.store.db,job=db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json,json_extract(metadata_json,'$.config_revision') AS config_revision FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));
     if(!job?.policy_json)return false;
     const applied=JSON.parse(String(job.policy_json)) as AppliedFilePolicy;
     if(applied.profile.processorId!=='audio.local-dialogue')return false;
@@ -293,10 +295,10 @@ export class FileProcessing {
       db.prepare("SELECT json_extract(metadata_json,'$.processor') AS id,json_extract(metadata_json,'$.version') AS version FROM pipeline_work_queue WHERE kind='file_step' AND item_id=?").all(id).some(row=>retired({id:String(row.id),version:String(row.version)}));
   }
   private configuration(id:string,phase:'pipeline'|'summary'){
-    const row=this.files.store.db.prepare("SELECT v.source_id,json_extract(v.manifest,'$.item.mimeType') AS mime,j.policy_json FROM file_versions v LEFT JOIN file_jobs j ON j.capture_id=v.capture_id WHERE v.capture_id=?").get(id);
+    const row=this.files.store.db.prepare("SELECT json_extract(v.metadata_json,'$.source_id') AS source_id,json_extract(v.metadata_json,'$.manifest.item.mimeType') AS mime,json_extract(j.metadata_json,'$.policy_json') AS policy_json FROM file_control_state v LEFT JOIN pipeline_work_queue j ON j.id='fj:'||v.item_id AND j.kind='file_job' WHERE v.id=? AND v.kind='file_version'").get(fileVersionId(id));
     if(!row)throw new StoreError('File not found',404);
     if(phase==='pipeline'&&this.retiredAudioVersion(id)){
-      const frozen=this.files.store.db.prepare("SELECT s.revision AS fingerprint,s.metadata_json AS receipt FROM file_control_state s JOIN file_jobs j ON j.capture_id=s.item_id AND j.config_revision=s.revision WHERE s.kind='file_config_snapshot' AND j.capture_id=?").get(id);
+      const frozen=this.files.store.db.prepare("SELECT s.revision AS fingerprint,s.metadata_json AS receipt FROM file_control_state s JOIN pipeline_work_queue j ON j.item_id=s.item_id AND j.kind='file_job' AND json_extract(j.metadata_json,'$.config_revision')=s.revision WHERE s.kind='file_config_snapshot' AND j.id=?").get(fileJobId(id));
       if(frozen)return {fingerprint:String(frozen.fingerprint),receipt:JSON.parse(String(frozen.receipt)) as Record<string,unknown>};
     }
     const epoch=JSON.stringify([this.saved.revision,this.options.analysisRevision?.(),this.runtime.registry.list().map(processorContract),this.runtime.recipes.list(),this.runtime.outputs.list()]);
@@ -328,11 +330,11 @@ export class FileProcessing {
       const input=JSON.parse(String(row.input));if(!this.exists(id,String(input.revision),phase))this.engine.cancel(String(row.id));
     }
     if(phase==='pipeline'){
-      if(db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL WHERE capture_id=? AND state IN ('blocked','failed','running')").run(id).changes)recordUpsertChange(db,id);
-      else db.prepare("UPDATE file_jobs SET attempts=0,available_at=0,error=NULL WHERE capture_id=? AND state='waiting'").run(id);
+      if(db.prepare("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=json_set(metadata_json,'$.attempts',0,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job' AND revision IN ('blocked','failed','running')").run(new Date().toISOString(),fileJobId(id)).changes)recordUpsertChange(db,id);
+      else db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.attempts',0,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job' AND revision='waiting'").run(new Date().toISOString(),fileJobId(id));
       db.prepare("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=json_set(metadata_json,'$.state','waiting') WHERE kind='file_step' AND item_id=? AND content_text IN ('failed','running')").run(id);
-    }else db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=? AND (summary_state IN ('failed','running') OR state!='succeeded' AND summary_state='blocked')").run(id);
-    const job=db.prepare('SELECT state,summary_state,auto_eligible FROM file_jobs WHERE capture_id=?').get(id);
+    }else db.prepare("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=json_set(metadata_json,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job' AND (content_text IN ('failed','running') OR revision!='succeeded' AND content_text='blocked')").run(new Date().toISOString(),fileJobId(id));
+    const job=db.prepare("SELECT revision AS state,content_text AS summary_state,current AS auto_eligible FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));
     if(job?.auto_eligible&&(phase==='pipeline'?job.state==='waiting':job.state==='succeeded'&&job.summary_state==='waiting'))this.enqueue(id,phase);
   }
   private reconcileConfigurations(){
@@ -340,7 +342,7 @@ export class FileProcessing {
     const db=this.files.store.db;
     for(const row of db.prepare("SELECT kind,input FROM jobs WHERE kind IN ('files.pipeline','files.summary') AND state NOT IN ('succeeded','failed','cancelled','superseded')").all()){
       const input=JSON.parse(String(row.input)),phase=row.kind==='files.summary'?'summary':'pipeline';
-      if(db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(input.captureId)&&!this.exists(input.captureId,String(input.revision),phase))this.requeueChanged(input.captureId,phase);
+      if(db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(input.captureId))&&!this.exists(input.captureId,String(input.revision),phase))this.requeueChanged(input.captureId,phase);
     }
     this.reconciledEpoch=epoch;
   }
@@ -377,7 +379,7 @@ export class FileProcessing {
   }
   private pendingFingerprints(){
     const before=new Map<string,string>();
-    for(const row of this.files.store.db.prepare("SELECT capture_id,state,summary_state FROM file_jobs WHERE state IN ('waiting','blocked','failed','running') OR summary_state IN ('waiting','failed','running')").all())for(const phase of ['pipeline','summary'] as const){
+    for(const row of this.files.store.db.prepare("SELECT item_id AS capture_id,revision AS state,content_text AS summary_state FROM pipeline_work_queue WHERE kind='file_job' AND (revision IN ('waiting','blocked','failed','running') OR content_text IN ('waiting','failed','running'))").all())for(const phase of ['pipeline','summary'] as const){
       const id=String(row.capture_id);if(phase==='pipeline'&&row.state==='succeeded'||phase==='summary'&&row.state==='succeeded'&&!['waiting','failed','running'].includes(String(row.summary_state)))continue;before.set(id+':'+phase,this.configuration(id,phase).fingerprint);
     }
     return before;
@@ -389,7 +391,7 @@ export class FileProcessing {
     this.log('file.settings',undefined,{operation:'file_settings'});
   }
   private workerKey(id:string,phase:'pipeline'|'summary'='pipeline'){
-    const hash=this.files.store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(id)?.object_hash;
+    const hash=this.files.store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(id))?.object_hash;
     return 'file-extraction:'+sha256(JSON.stringify([hash??id,this.configuration(id,phase).fingerprint]));
   }
   private deleteProcessorWaitByToken(token:string){for(const [k,v] of this.processorWaitMap)if(v.token===token)this.processorWaitMap.delete(k);}
@@ -439,7 +441,7 @@ export class FileProcessing {
     if(!succeeded&&!interrupted)return;
     const db=this.files.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      const wait=this.hasProcessorWaitByToken(call.requestId),step=this.engine.get(call.stepId),job=db.prepare('SELECT state,error FROM file_jobs WHERE capture_id=?').get(call.captureId) as {state:string;error:string|null}|undefined;
+      const wait=this.hasProcessorWaitByToken(call.requestId),step=this.engine.get(call.stepId),job=db.prepare("SELECT revision AS state,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(call.captureId)) as {state:string;error:string|null}|undefined;
       // Only an issued-call block may be released here. Configuration, model
       // authorization and capability waits keep their own explicit owners.
       const issuedCallError=job?.error===null||['processor_response_unknown','processor_still_running','processor_not_configured','interrupted'].includes(String(job?.error));
@@ -451,8 +453,9 @@ export class FileProcessing {
       // reserved by the worker and is never reused.
       if(interrupted)this.mediaCalls.erased(call.requestId);
       this.engine.retry(call.stepId,false);
-      if(db.prepare("UPDATE file_jobs SET state='waiting',available_at=0,error=NULL WHERE capture_id=? AND state IN ('blocked','failed') AND (error IS NULL OR error IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))").run(call.captureId).changes)recordUpsertChange(db,call.captureId);
-      else db.prepare("UPDATE file_jobs SET available_at=0,error=NULL WHERE capture_id=? AND state='waiting' AND (error IS NULL OR error IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))").run(call.captureId);
+      const errFilter="(json_extract(metadata_json,'$.error') IS NULL OR json_extract(metadata_json,'$.error') IN ('processor_response_unknown','processor_still_running','processor_not_configured','interrupted'))";
+      if(db.prepare(`UPDATE pipeline_work_queue SET revision='waiting',metadata_json=json_set(metadata_json,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job' AND revision IN ('blocked','failed') AND ${errFilter}`).run(new Date().toISOString(),fileJobId(call.captureId)).changes)recordUpsertChange(db,call.captureId);
+      else db.prepare(`UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job' AND revision='waiting' AND ${errFilter}`).run(new Date().toISOString(),fileJobId(call.captureId));
       if(own)db.exec('COMMIT');
       this.log(succeeded?'file.recovered':'file.interrupted',call.captureId,{operation:'file_process',category:'interrupted'},'info');
       return call.captureId;
@@ -522,21 +525,21 @@ export class FileProcessing {
   private processorWaits(id:string){let k1='',k2='';try{k1=this.workerKey(id);k2=this.workerKey(id,'summary');}catch{}return [...this.processorWaitMap.values()].filter(r=>r.capture_id===id||k1&&r.resource_key===k1||k2&&r.resource_key===k2);}
   cancellation(id:string){
     if(this.imageControl?.owns(id))return this.imageControl.cancellation(id);
-    const job=this.files.store.db.prepare('SELECT state,summary_state FROM file_jobs WHERE capture_id=?').get(id),waits=this.processorWaits(id);
+    const job=this.files.store.db.prepare("SELECT revision AS state,content_text AS summary_state FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id)),waits=this.processorWaits(id);
     const running=waits.some(row=>this.activeProcessorCalls.has(String(row.token))),wait=running?'running':waits.length?'unknown':null;
     let archiveBlocked=false;try{archiveBlocked=this.configuration(id,'pipeline').receipt.processorId==='archive'&&job?.state==='blocked';}catch{}
     return {canCancel:!!job&&!archiveBlocked&&(['waiting','running','failed','blocked'].includes(String(job.state))||!this.optionalSummary(id)&&['waiting','running','failed','blocked'].includes(String(job.summary_state))),wait};
   }
   cancel(id:string){
     if(this.imageControl?.owns(id))return {...this.imageControl.cancel(id),...this.imageControl.cancellation(id)};
-    this.files.version(id);const db=this.files.store.db,job=db.prepare('SELECT state,summary_state FROM file_jobs WHERE capture_id=?').get(id);if(!job)throw new StoreError('File job unavailable',404);
+    this.files.version(id);const db=this.files.store.db,job=db.prepare("SELECT revision AS state,content_text AS summary_state FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));if(!job)throw new StoreError('File job unavailable',404);
     if(!this.cancellation(id).canCancel)return {state:job.state==='succeeded'&&job.summary_state!=='cancelled'?'completed':'cancelled',...this.cancellation(id)};
     // Revoke all unfinished steps for this file; completed raw artifacts remain intact.
     this.manualCancellation=true;try{
     for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND state NOT IN ('succeeded','cancelled','superseded')").all('file:'+id))this.engine.cancel(String(row.id));
     }finally{this.manualCancellation=false;}
-    const prevCancelState=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;
-    db.prepare("UPDATE file_jobs SET state=CASE WHEN state='succeeded' THEN state ELSE 'cancelled' END,summary_state=CASE WHEN summary_state='succeeded' THEN summary_state ELSE 'cancelled' END,error='cancelled' WHERE capture_id=?").run(id);
+    const prevCancelState=db.prepare("SELECT revision AS state FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id))?.state;
+    db.prepare("UPDATE pipeline_work_queue SET revision=CASE WHEN revision='succeeded' THEN revision ELSE 'cancelled' END,content_text=CASE WHEN content_text='succeeded' THEN content_text ELSE 'cancelled' END,metadata_json=json_set(metadata_json,'$.error','cancelled'),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(id));
     if(prevCancelState&&prevCancelState!=='succeeded'&&prevCancelState!=='cancelled')recordUpsertChange(db,id);
     this.files.releaseSnapshotInput(id);this.log('file.cancelled',id,{operation:'file_process'});return {state:'cancelled',...this.cancellation(id)};
   }
@@ -576,7 +579,7 @@ export class FileProcessing {
   /** Publish the current definition after an already-authorized evidence edit;
    * enrollment does not execute a model or lift a semantic withdrawal. */
   refreshSummaryReceipt(id:string){
-    const job=this.files.store.db.prepare('SELECT state,summary_state,auto_eligible FROM file_jobs WHERE capture_id=?').get(id);
+    const job=this.files.store.db.prepare("SELECT revision AS state,content_text AS summary_state,current AS auto_eligible FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));
     if(!this.closing&&!this.stopping&&job?.auto_eligible&&job.state==='succeeded'&&job.summary_state==='waiting'&&!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))this.enqueue(id,'summary');
   }
   private semanticCallStarted(id:string){
@@ -599,12 +602,12 @@ export class FileProcessing {
     if(retired&&stage!=='transcribe')throw new StoreError('The pinned audio implementation is unavailable; explicitly retry transcription with the current recipe',409);
     if(waits.some(row=>this.activeProcessorCalls.has(String(row.token))))throw new StoreError(moteText("当前处理尚未结束，稍后再试。"),409);
     if(waits.length&&(!confirmUnknown||!this.ownerCanConfirmUnknown(id)))throw new StoreError(moteText("上次处理是否结束未知，重试可能重复执行。确认后继续。"),409);
-    if(db.prepare("SELECT 1 FROM file_jobs WHERE capture_id=? AND (state='running' OR summary_state='running')").get(id))throw new StoreError('File processing is active',409);
+    if(db.prepare("SELECT 1 FROM pipeline_work_queue WHERE id=? AND kind='file_job' AND (revision='running' OR content_text='running')").get(fileJobId(id)))throw new StoreError('File processing is active',409);
     const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
     const intentChanged=this.rememberModelIntent(id,stage==='summary'?'summary':'pipeline');if(intentChanged&&stage!=='summary')db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='media_model_intent'").run(`mmi:${id}:summary`);
     if(override){
-      if(stage!=='diarize'||!db.prepare("SELECT 1 FROM file_artifacts WHERE id=? AND capture_id=? AND kind='transcript' AND current=1").get(override.artifactId,id))throw new StoreError('Current raw transcript required for scoped diarization',409);
+      if(stage!=='diarize'||!db.prepare("SELECT 1 FROM item_outputs WHERE id=? AND item_id=? AND kind='file_artifact' AND revision='transcript' AND current=1").get(override.artifactId,id))throw new StoreError('Current raw transcript required for scoped diarization',409);
       if(override.options){const options=fileDiarizationOptionsSchema.parse(override.options);if(options.processor!=='audio.diarize')throw new StoreError('The selected diarization processor is unavailable',409);const nowIso=new Date().toISOString();db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_diarization_override','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`fdo:${id}`,id,JSON.stringify(options),nowIso,nowIso);}
       else db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='file_diarization_override'").run(`fdo:${id}`);
       this.configurationCache.clear();
@@ -612,10 +615,10 @@ export class FileProcessing {
     if(confirmUnknown)for(const row of waits){const cur=this.processorWaitMap.get(row.resource_key);if(cur?.token===row.token)this.processorWaitMap.delete(row.resource_key);}
     db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").run(`fsw:${id}`);
     if(stage==='summary'){
-      db.prepare("UPDATE file_jobs SET summary_state='waiting',available_at=0,error=NULL WHERE capture_id=?").run(id);
+      db.prepare("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=json_set(metadata_json,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(id));
       if(!reuseMatchingSteps){db.prepare("DELETE FROM item_outputs WHERE kind='file_summary_page' AND item_id=?").run(id);if(!intentChanged)for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-summary' AND active=1 AND kind LIKE 'file-step.%'").all('file:'+id))this.engine.retry(String(row.id),true);}
     }
-    else {if(stage==='transcribe')db.prepare('UPDATE file_jobs SET policy_json=NULL,config_revision=NULL,reuse_allowed=? WHERE capture_id=?').run(Number(reuseMatchingSteps&&!retired),id);this.membershipVersion++;const prevRetryState=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;db.prepare("UPDATE file_jobs SET state='waiting',attempts=0,available_at=0,error=NULL,auto_eligible=1 WHERE capture_id=?").run(id);if(prevRetryState&&prevRetryState!=='waiting')recordUpsertChange(db,id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?"DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=?":"DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=? AND revision!='extract'").run(id);}
+    else {const nowIso=new Date().toISOString();if(stage==='transcribe')db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.policy_json',null,'$.config_revision',null,'$.reuse_allowed',?),updated_at=? WHERE id=? AND kind='file_job'").run(Number(reuseMatchingSteps&&!retired),nowIso,fileJobId(id));this.membershipVersion++;const prevRetryState=db.prepare("SELECT revision AS state FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id))?.state;db.prepare("UPDATE pipeline_work_queue SET revision='waiting',current=1,metadata_json=json_set(metadata_json,'$.attempts',0,'$.available_at',0,'$.error',null),updated_at=? WHERE id=? AND kind='file_job'").run(nowIso,fileJobId(id));if(prevRetryState&&prevRetryState!=='waiting')recordUpsertChange(db,id);if(!reuseMatchingSteps||retired)db.prepare(stage==='transcribe'?"DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=?":"DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=? AND revision!='extract'").run(id);}
     // An explicit retry also clears an unfinished child's provider backoff.
     if(!intentChanged&&stage!=='summary')for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND slot='file-pipeline' AND active=1 AND generation=? AND kind LIKE 'file-step.%' AND state NOT IN ('succeeded','running') AND (?=0 OR json_extract(input,'$.name')!='extract')").all('file:'+id,this.configuration(id,'pipeline').fingerprint,Number(stage==='diarize')))this.engine.retry(String(row.id),true);
     const prior=this.engine.list({operationId:'file:'+id,kind:stage==='summary'?'files.summary':'files.pipeline',limit:100}).items.find(step=>this.validStep(step,stage==='summary'?'summary':'pipeline'));if(prior&&!intentChanged)this.engine.retry(prior.id,true);
@@ -629,7 +632,7 @@ export class FileProcessing {
     let sourceId:string,mimeType:string|undefined,hasOriginal:boolean;
     if(summary){({sourceId,mimeType,hasOriginal}=summary);}
     else{const v=this.files.version(id),manifest=JSON.parse(v.manifest) as FileRevision;sourceId=v.source_id;mimeType=manifest.item.mimeType;hasOriginal=!!v.object_hash;}
-    const job=this.files.store.db.prepare('SELECT policy_json,config_revision FROM file_jobs WHERE capture_id=?').get(id);
+    const job=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json,json_extract(metadata_json,'$.config_revision') AS config_revision FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));
     const applied=job?.policy_json?JSON.parse(String(job.policy_json)) as AppliedFilePolicy:null,current=this.scopedPolicy(id,selectFilePolicy(this.policy(),sourceId,mimeType??'application/octet-stream',this.saved.revision));
     const processor=this.runtime.registry.list().find(p=>p.id===(applied??current).profile.processorId);
     return {hasOriginal,capabilities:{dialogue:processor?.dialogue===true,summary:!!processor&&processor.allowSummary!==false},snapshots:this.files.store.db.prepare("SELECT revision AS fingerprint,metadata_json AS receipt FROM file_control_state WHERE kind='file_config_snapshot' AND item_id=? ORDER BY rowid DESC LIMIT 100").all(id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(String(row.receipt))})),applied,
@@ -641,7 +644,7 @@ export class FileProcessing {
   private assertMaintenanceCurrent(ids:readonly string[],scope:QueryScope,access?:MaintenanceAccess){
     for(const id of ids){
       const v=this.files.version(id),source=this.files.sources.getSource(v.source_id),manifest=JSON.parse(v.manifest),record=this.files.store.evidenceMetadata([id])[0];
-      const head=this.files.store.db.prepare('SELECT origin_missing FROM file_heads WHERE capture_id=?').get(id);
+      const head=this.files.store.db.prepare("SELECT CASE WHEN current=0 THEN 1 ELSE 0 END AS origin_missing FROM file_control_state WHERE item_id=? AND kind='file_head'").get(id);
       if(!head||!record||record.privacy.excluded||!this.files.store.isCurrentEvidence(id)||!fileAttachmentAvailable(this.files.store,id,true)||
         !source.enabled||source.retention==='reference'||manifest.item.layer==='reference'||
         manifest.item.layer==='snapshot'&&(source.retention!=='snapshot'||Boolean(head.origin_missing))||
@@ -678,7 +681,7 @@ export class FileProcessing {
     if(this.previews.size>=20)this.previews.delete(this.previews.keys().next().value!);
     const mime=q.type==='*/*'?'%':q.type.replace('*','%');
     const sourceIds=q.scope.kind==='selection'?q.scope.sourceIds:undefined,evidenceIds=q.scope.evidenceIds;
-    const select=this.files.store.db.prepare("SELECT v.rowid AS rowid,v.capture_id FROM file_heads h JOIN file_versions v ON v.capture_id=h.capture_id JOIN file_jobs j ON j.capture_id=v.capture_id JOIN captures c ON c.id=v.capture_id WHERE v.rowid>? AND json_extract(v.manifest,'$.item.mimeType') LIKE ? AND (? IS NULL OR v.source_id IN (SELECT value FROM json_each(?))) AND (? IS NULL OR v.capture_id IN (SELECT value FROM json_each(?))) AND (? IS NULL OR c.device_id=?) AND (? IS NULL OR c.context_at>=?) AND (? IS NULL OR c.context_at<?) ORDER BY v.rowid LIMIT 256");
+    const select=this.files.store.db.prepare("SELECT v.rowid AS rowid,v.item_id AS capture_id FROM file_control_state h JOIN file_control_state v ON v.id='fv:'||h.item_id AND v.kind='file_version' JOIN pipeline_work_queue j ON j.id='fj:'||v.item_id AND j.kind='file_job' JOIN captures c ON c.id=v.item_id WHERE h.kind='file_head' AND v.rowid>? AND json_extract(v.metadata_json,'$.manifest.item.mimeType') LIKE ? AND (? IS NULL OR json_extract(v.metadata_json,'$.source_id') IN (SELECT value FROM json_each(?))) AND (? IS NULL OR v.item_id IN (SELECT value FROM json_each(?))) AND (? IS NULL OR c.device_id=?) AND (? IS NULL OR c.context_at>=?) AND (? IS NULL OR c.context_at<?) ORDER BY v.rowid LIMIT 256");
     const items:{id:string;title:string;profileName:string;rule:AppliedFilePolicy['rule'];services:{name:string;execution:string}[];summarize:boolean;understandingEnabled:boolean;requiresOriginal:boolean;fingerprint:string}[]=[];let skipped=0;
     let cursor=0,bounded=false;
     for(;;){
@@ -697,7 +700,7 @@ export class FileProcessing {
     const token=randomUUID();this.previews.set(token,{revision:this.saved.revision,expires:now+600000,scope:q.scope,items:items.map(({id,fingerprint,requiresOriginal})=>({id,fingerprint,requiresOriginal}))});
     return {token,revision:this.view().revision,count:items.length,skipped,bounded,items:items.map(({fingerprint,...item})=>item)};
   }
-  private jobFingerprint(id:string){return sha256(JSON.stringify([this.files.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(id),this.options.analysisRevision?.(),this.imageControl?.owns(id)?this.imageControl.settings():null]));}
+  private jobFingerprint(id:string){return sha256(JSON.stringify([this.files.store.db.prepare(`SELECT ${FJ_COLS} FROM pipeline_work_queue WHERE id=? AND kind='file_job'`).get(fileJobId(id)),this.options.analysisRevision?.(),this.imageControl?.owns(id)?this.imageControl.settings():null]));}
   private reprocessPreview(raw:unknown,access?:MaintenanceAccess){
     const q=z.object({token:z.string().uuid()}).strict().parse(raw),preview=this.previews.get(q.token);
     if(!preview||preview.expires<Date.now()||preview.revision!==this.saved.revision)throw new StoreError(moteText("预览已过期或设置已改变，重新预览"),409);
@@ -714,7 +717,7 @@ export class FileProcessing {
       // still a deduplication fact, provided every original remains readable.
       const ids=this.files.store.db.prepare("SELECT target_id FROM evidence_links WHERE owner_type='task' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(row.id).map(value=>String(value.target_id));
       this.assertMaintenanceDependencies(ids,access);
-      for(const id of ids)if(this.files.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))this.assertMaintenanceCurrent([id],{kind:'all'},access);
+      for(const id of ids)if(this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(id)))this.assertMaintenanceCurrent([id],{kind:'all'},access);
       const count=/^file-reprocess:[0-9a-f-]{36}:(\d{1,3})$/.exec(String(row.operation_id));
       if(!count||Number(count[1])>100)throw new StoreError('Maintenance command is no longer available',409);
       return {queued:Number(count[1])};
@@ -746,7 +749,7 @@ export class FileProcessing {
         if(this.options.modelAuthority&&!this.options.modelAuthority.ownerIntent?.(item.id))throw new StoreError('Explicit model processing intent is required',409);
         const queued=this.retry(item.id,'transcribe',!this.imageControl?.owns(item.id));
         if(!queued.queued)throw new StoreError('Selected file cannot be processed',409);
-        if(item.requiresOriginal&&db.prepare("UPDATE file_jobs SET state='blocked',error='snapshot_input_expired' WHERE capture_id=?").run(item.id).changes)recordUpsertChange(db,item.id);
+        if(item.requiresOriginal&&db.prepare("UPDATE pipeline_work_queue SET revision='blocked',metadata_json=json_set(metadata_json,'$.error','snapshot_input_expired'),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(item.id)).changes)recordUpsertChange(db,item.id);
       }
       tasks.saveResult(task.id,task.revision,{queued:ids.length},dependencies,current);
       if(own)db.exec('COMMIT');
@@ -768,21 +771,22 @@ export class FileProcessing {
       const orphanIds=(db.prepare("SELECT id FROM jobs WHERE operation_id=? AND active=1 AND slot=? AND kind LIKE 'file-step.%' AND state='waiting'").all('file:'+id,slot) as {id:string}[]).map(r=>r.id);
       if(orphanIds.length)this.engine.retireWaitingSteps(orphanIds,'superseded');
     }
-    if(phase==='summary'){db.prepare('UPDATE file_jobs SET summary_state=?,error=? WHERE capture_id=?').run(state,['running','succeeded','blocked'].includes(state)&&step.error!=='processor_still_running'?null:step.error??null,id);return;}
-    const previous=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;
-    db.prepare('UPDATE file_jobs SET state=?,attempts=?,available_at=?,error=? WHERE capture_id=?').run(state,step.attempts,step.availableAt,step.error??null,id);
+    const nowIso=new Date().toISOString();
+    if(phase==='summary'){db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.error',?),updated_at=? WHERE id=? AND kind='file_job'").run(state,['running','succeeded','blocked'].includes(state)&&step.error!=='processor_still_running'?null:step.error??null,nowIso,fileJobId(id));return;}
+    const previous=db.prepare("SELECT revision AS state FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id))?.state;
+    db.prepare("UPDATE pipeline_work_queue SET revision=?,metadata_json=json_set(metadata_json,'$.attempts',?,'$.available_at',?,'$.error',?),updated_at=? WHERE id=? AND kind='file_job'").run(state,step.attempts,step.availableAt,step.error??null,nowIso,fileJobId(id));
     if(previous!==undefined&&previous!==state)recordUpsertChange(db,id);
     if(['failed','cancelled','superseded'].includes(state)&&['unsupported_format','processing_limit','cancelled','input_changed'].includes(step.error??''))this.files.releaseSnapshotInput(id);
-    if(state==='succeeded'){const withdrawn=db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`);db.prepare("UPDATE file_jobs SET stage='indexed',summary_state=? WHERE capture_id=?").run(withdrawn?'cancelled':'waiting',id);if(previous!=='succeeded')this.invalidate(id);if(!withdrawn)this.enqueue(id,'summary',step.id);}
+    if(state==='succeeded'){const withdrawn=db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`);db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.stage','indexed'),updated_at=? WHERE id=? AND kind='file_job'").run(withdrawn?'cancelled':'waiting',nowIso,fileJobId(id));if(previous!=='succeeded')this.invalidate(id);if(!withdrawn)this.enqueue(id,'summary',step.id);}
   }
   private optionalSummary(id:string){
     try{
-      const row=this.files.store.db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id),file=this.files.version(id),manifest=JSON.parse(file.manifest);
+      const row=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id)),file=this.files.version(id),manifest=JSON.parse(file.manifest);
       const applied:AppliedFilePolicy=row?.policy_json?JSON.parse(String(row.policy_json)):selectFilePolicy(this.saved.policy,file.source_id,manifest.item.mimeType??'application/octet-stream',this.saved.revision);
       if(applied.profile.processorId==='archive')return true;
       const settings=effectiveFileSettings(applied,this.policy(),this.saved.settings,this.runtime.registry);
       if(this.runtime.registry.get(applied.profile.processorId).allowSummary===false||!settings.summarize)return true;
-      const transcriptRow=this.files.store.db.prepare("SELECT json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('transcript','dialogue') ORDER BY rowid DESC LIMIT 1").get(id) as {json:string}|undefined;
+      const transcriptRow=this.files.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND current=1 AND revision IN ('transcript','dialogue') ORDER BY rowid DESC LIMIT 1").get(id) as {json:string}|undefined;
       if(transcriptRow){
         const parsed=JSON.parse(transcriptRow.json) as {audioQuality?:FunasrAudioQuality;segments?:number;transcript?:{segments?:unknown[]}};
         const count=parsed.transcript?.segments?.length??parsed.segments;
@@ -794,20 +798,20 @@ export class FileProcessing {
   /** Correct current membership only; never reset attempts or execute old work. */
   private reconcileSummaryMembership(){
     const db=this.files.store.db;
-    const artifacts=db.prepare("SELECT COUNT(*) c,COALESCE(MAX(rowid),0) m FROM file_artifacts WHERE current=1 AND kind IN ('transcript','dialogue')").get() as {c:number;m:number};
+    const artifacts=db.prepare("SELECT COUNT(*) c,COALESCE(MAX(rowid),0) m FROM item_outputs WHERE kind='file_artifact' AND current=1 AND revision IN ('transcript','dialogue')").get() as {c:number;m:number};
     const jobs=db.prepare("SELECT COUNT(*) c,COALESCE(MAX(rowid),0) m FROM jobs WHERE active=1 AND kind IN ('files.summary','files.pipeline')").get() as {c:number;m:number};
-    const fileJobs=db.prepare("SELECT COUNT(*) c,COALESCE(SUM(length(coalesce(policy_json,''))),0) p,COALESCE(SUM(state='succeeded'),0) s FROM file_jobs").get() as {c:number;p:number;s:number};
+    const fileJobs=db.prepare("SELECT COUNT(*) c,COALESCE(SUM(length(coalesce(json_extract(metadata_json,'$.policy_json'),''))),0) p,COALESCE(SUM(revision='succeeded'),0) s FROM pipeline_work_queue WHERE kind='file_job'").get() as {c:number;p:number;s:number};
     const key=JSON.stringify([this.reconciledEpoch,this.membershipVersion,artifacts.c,artifacts.m,jobs.c,jobs.m,fileJobs.c,fileJobs.p,fileJobs.s]);
     if(this.reconciledMembershipKey===key)return;
     this.engine.reconcileActiveMembership(['files.summary','files.pipeline'],step=>{
       const id=String(step.input.captureId);
-      if(!db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))return;
+      if(!db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(id)))return;
       return step.kind==='files.summary'?this.optionalSummary(id):this.configuration(id,'pipeline').receipt.processorId==='archive';
     });
     this.reconciledMembershipKey=key;
   }
   private enqueue(id:string,phase:'pipeline'|'summary',parentId?:string){
-    const job=this.files.store.db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(id);if(!job)return;
+    const job=this.files.store.db.prepare(`SELECT ${FJ_COLS} FROM pipeline_work_queue WHERE id=? AND kind='file_job'`).get(fileJobId(id));if(!job)return;
     const configuration=this.configuration(id,phase),revision=configuration.fingerprint;
     if(!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_config_snapshot'").get(`fcs:${id}:${revision}`)){const receipt=JSON.stringify(configuration.receipt),nowIso=new Date().toISOString();this.files.store.db.prepare("INSERT OR IGNORE INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_config_snapshot',?,'',?,1,?,?)").run(`fcs:${id}:${revision}`,id,revision,receipt,nowIso,nowIso);}
     if(phase==='summary'&&!parentId)parentId=this.engine.list({operationId:'file:'+id,kind:'files.pipeline',limit:100}).items.find(step=>step.state==='succeeded')?.id;
@@ -820,9 +824,9 @@ export class FileProcessing {
   private summaryDriftWatermark?:string;
   private readSummaryDriftWatermark():string{
     const db=this.files.store.db;
-    const summaryRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM file_artifacts WHERE kind='summary' AND current=1").get() as {n:number;s:number};
-    const transcriptRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM file_artifacts WHERE kind IN ('transcript','dialogue','refined-dialogue','corrected-dialogue','text','image-text') AND current=1").get() as {n:number;s:number};
-    const chunkRow=db.prepare('SELECT COUNT(*) n,COALESCE(MAX(rowid),0) m FROM file_chunks').get() as {n:number;m:number};
+    const summaryRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND current=1").get() as {n:number;s:number};
+    const transcriptRow=db.prepare("SELECT COUNT(*) n,COALESCE(SUM(rowid),0) s FROM item_outputs WHERE kind='file_artifact' AND revision IN ('transcript','dialogue','refined-dialogue','corrected-dialogue','text','image-text') AND current=1").get() as {n:number;s:number};
+    const chunkRow=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(rowid),0) m FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id') IS NOT NULL").get() as {n:number;m:number};
     const overrideRow=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u FROM file_control_state WHERE kind IN ('file_semantic_withdrawal','file_diarization_override')").get() as {n:number;u:string};
     return `${summaryRow.n}:${summaryRow.s}|${transcriptRow.n}:${transcriptRow.s}|${chunkRow.n}:${chunkRow.m}|${overrideRow.n}:${overrideRow.u}`;
   }
@@ -832,27 +836,27 @@ export class FileProcessing {
     this.recoverKnownMediaFacts();
     this.startMediaReconciliation();
     this.imageControl?.prepare();
-    for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE auto_eligible=1 AND state NOT IN ('succeeded','cancelled','skipped') AND (error IS NULL OR error!='file_processor_version_unavailable') AND policy_json IS NOT NULL").all()){
-      if(this.retiredAudioVersion(String(row.capture_id))){const changed=this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=? AND state IS NOT 'waiting'").run(row.capture_id).changes;if(changed)recordUpsertChange(this.files.store.db,String(row.capture_id));else this.files.store.db.prepare('UPDATE file_jobs SET error=NULL,available_at=0 WHERE capture_id=?').run(row.capture_id);}
+    for(const row of this.files.store.db.prepare("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='file_job' AND current=1 AND revision NOT IN ('succeeded','cancelled','skipped') AND (json_extract(metadata_json,'$.error') IS NULL OR json_extract(metadata_json,'$.error')!='file_processor_version_unavailable') AND json_extract(metadata_json,'$.policy_json') IS NOT NULL").all()){
+      if(this.retiredAudioVersion(String(row.capture_id))){const fid=fileJobId(String(row.capture_id)),ts=new Date().toISOString();const changed=this.files.store.db.prepare("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=json_set(metadata_json,'$.error',null,'$.available_at',0),updated_at=? WHERE id=? AND kind='file_job' AND revision IS NOT 'waiting'").run(ts,fid).changes;if(changed)recordUpsertChange(this.files.store.db,String(row.capture_id));else this.files.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.error',null,'$.available_at',0),updated_at=? WHERE id=? AND kind='file_job'").run(ts,fid);}
     }
     const driftWatermark=this.readSummaryDriftWatermark();
     if(driftWatermark!==this.summaryDriftWatermark){
-      for(const row of this.files.store.db.prepare("SELECT capture_id,json FROM file_artifacts WHERE kind='summary' AND current=1").all()){
+      for(const row of this.files.store.db.prepare("SELECT item_id AS capture_id,metadata_json AS json FROM item_outputs WHERE kind='file_artifact' AND revision='summary' AND current=1").all()){
         const id=String(row.capture_id),parsed=JSON.parse(String(row.json)) as {inputFingerprint?:unknown;transcriptFingerprint?:unknown};
         const transcriptChanged=typeof parsed.inputFingerprint!=='string'||(typeof parsed.transcriptFingerprint==='string'
           ?parsed.transcriptFingerprint!==fileSummaryTranscriptFingerprint(this.files,id)
           :!fileSummaryInputFingerprintCurrent(this.files,id,parsed.inputFingerprint));
         if(transcriptChanged){
-          if(this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`)){if(this.files.store.db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind='summary' AND current=1").run(id).changes)recordUpsertChange(this.files.store.db,id);}
+          if(this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`)){if(this.files.store.db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact' AND revision='summary' AND current=1").run(id).changes)recordUpsertChange(this.files.store.db,id);}
           else invalidateFileSummary(this.files.store,id);
         }
       }
       this.summaryDriftWatermark=this.readSummaryDriftWatermark();
     }
-    if(this.options.mediaAssets)for(const row of this.files.store.db.prepare("SELECT capture_id FROM file_jobs WHERE auto_eligible=1 AND state='blocked' AND error='model_missing'").all()){
+    if(this.options.mediaAssets)for(const row of this.files.store.db.prepare("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='file_job' AND current=1 AND revision='blocked' AND json_extract(metadata_json,'$.error')='model_missing'").all()){
       const id=String(row.capture_id);if(this.imageControl?.owns(id))continue;const file=this.files.detail(id,false),applied=this.scopedPolicy(id,selectFilePolicy(this.policy(),file.sourceId,file.item.mimeType??'application/octet-stream',this.saved.revision));
       const resolved=fileConfiguration(this.saved,file.sourceId,file.item.mimeType??'application/octet-stream',this.runtime.registry,applied);
-      if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role))&&this.files.store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL,available_at=0 WHERE capture_id=?").run(id).changes)recordUpsertChange(this.files.store.db,id);
+      if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role))&&this.files.store.db.prepare("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=json_set(metadata_json,'$.error',null,'$.available_at',0),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(id)).changes)recordUpsertChange(this.files.store.db,id);
     }
     this.reconcileConfigurations();this.reconcileSummaryMembership();
     for(const row of this.files.store.db.prepare("SELECT DISTINCT p.id FROM jobs p JOIN jobs child ON child.operation_id=p.operation_id AND child.active=1 WHERE p.active=1 AND p.kind='files.pipeline' AND p.state='waiting' AND child.kind LIKE 'file-step.%' AND child.state='failed' AND child.error='recovery_window_exhausted'").all()){
@@ -860,11 +864,11 @@ export class FileProcessing {
     }
     // A confirmed response can release a newer configuration that waited behind it.
     // Unknown calls retain their row, and user-cancelled jobs never match this transition.
-    for(const row of this.files.store.db.prepare("SELECT capture_id,state FROM file_jobs WHERE error IN ('processor_still_running','processor_response_unknown') AND (state='blocked' OR summary_state='blocked')").all())if(!this.processorWaits(String(row.capture_id)).length){this.files.store.db.prepare("UPDATE file_jobs SET state=CASE WHEN state='blocked' THEN 'waiting' ELSE state END,summary_state=CASE WHEN summary_state='blocked' THEN 'waiting' ELSE summary_state END,error=NULL,available_at=0 WHERE capture_id=?").run(row.capture_id);if(row.state==='blocked')recordUpsertChange(this.files.store.db,String(row.capture_id));}
+    for(const row of this.files.store.db.prepare("SELECT item_id AS capture_id,revision AS state FROM pipeline_work_queue WHERE kind='file_job' AND json_extract(metadata_json,'$.error') IN ('processor_still_running','processor_response_unknown') AND (revision='blocked' OR content_text='blocked')").all())if(!this.processorWaits(String(row.capture_id)).length){this.files.store.db.prepare("UPDATE pipeline_work_queue SET revision=CASE WHEN revision='blocked' THEN 'waiting' ELSE revision END,content_text=CASE WHEN content_text='blocked' THEN 'waiting' ELSE content_text END,metadata_json=json_set(metadata_json,'$.error',null,'$.available_at',0),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(String(row.capture_id)));if(row.state==='blocked')recordUpsertChange(this.files.store.db,String(row.capture_id));}
     const ordered=orderFileJobsDualLane(selectDualLaneFileJobs(this.files.store.db,Date.now()).filter(job=>{
       if(this.imageControl?.owns(job.captureId))return false;
       if(isCaptureShadowed(this.files.store,job.captureId)){
-        this.files.store.db.prepare("UPDATE file_jobs SET state='superseded',summary_state='superseded',error='shadowed_duplicate' WHERE capture_id=?").run(job.captureId);
+        this.files.store.db.prepare("UPDATE pipeline_work_queue SET revision='superseded',content_text='superseded',metadata_json=json_set(metadata_json,'$.error','shadowed_duplicate'),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(job.captureId));
         if(job.state!=='superseded')recordUpsertChange(this.files.store.db,job.captureId);
         return false;
       }
@@ -874,7 +878,7 @@ export class FileProcessing {
   }
   async tick(){await this.runtime.ready;if(this.stopping||this.closing)return;const revision=this.saved.revision,first=this.prepare();await this.imageControl?.tick();if(this.stopping||this.closing||revision!==this.saved.revision)return;await this.engine.drain([...new Set([...first,...this.prepare()])]);if(this.stopping||this.closing||revision!==this.saved.revision)return;const summaries=first.flatMap(id=>{const step=this.engine.get(id);return step?this.engine.list({operationId:step.operationId,kind:'files.summary',limit:100}).items.map(s=>s.id):[];});await this.engine.drain([...this.prepare(),...summaries]);}
   private exists(id:string,revision:string,phase:'pipeline'|'summary'='pipeline'){
-    if(this.stopping||!this.files.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id)||!fileAttachmentAvailable(this.files.store,id))return false;
+    if(this.stopping||!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get(fileVersionId(id))||!fileAttachmentAvailable(this.files.store,id))return false;
     const version=this.files.version(id),file=JSON.parse(version.manifest);if(file.item.layer==='snapshot'&&((!this.files.sources.getSource(file.sourceId).enabled||this.files.sources.getSource(file.sourceId).retention==='reference')||this.files.sources.getItem(file.sourceId,file.item.externalId)?.revision!==file.item.revision))return false;
     const expected=revision;
     return expected===this.configuration(id,phase).fingerprint;
@@ -885,12 +889,12 @@ export class FileProcessing {
   }
   private validStep(step:ExecutionStep,phase:'pipeline'|'summary'){return this.validInput(step.input,phase);}
   artifact(id:string){
-    const row=this.files.store.db.prepare('SELECT json FROM file_artifacts WHERE id=?').get(id) as {json:string}|undefined;
+    const row=this.files.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='file_artifact'").get(id) as {json:string}|undefined;
     if(!row)throw new StoreError('Processing input artifact is missing',409);
     const parsed=JSON.parse(row.json);
     const payload=parsed?.output?.payload;
     if(payload&&typeof payload==='object'&&payload.operation==='diarize'&&!('checkpoint' in payload)&&typeof payload.checkpointSha256==='string'&&Array.isArray(parsed.inputArtifacts)&&typeof parsed.inputArtifacts[0]==='string'){
-      const sourceRow=this.files.store.db.prepare('SELECT json FROM file_artifacts WHERE id=?').get(parsed.inputArtifacts[0]) as {json:string}|undefined;
+      const sourceRow=this.files.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='file_artifact'").get(parsed.inputArtifacts[0]) as {json:string}|undefined;
       if(sourceRow){
         const recognition=JSON.parse(sourceRow.json)?.output?.payload;
         if(recognition?.checkpoint?.sha256===payload.checkpointSha256){
@@ -903,11 +907,11 @@ export class FileProcessing {
   }
   private transcript(id:string):Transcript{return transcriptSchema.parse(this.artifact(id).transcript);}
   private saveArtifact(id:string,kind:string,payload:unknown,revision:string,transcript?:Transcript){
-    const db=this.files.store.db,artifactId=randomUUID(),json=JSON.stringify(payload);
-    const retired=(db.prepare('SELECT id FROM file_artifacts WHERE capture_id=? AND kind=? AND current=1').all(id,kind) as {id:string}[]).map(r=>r.id);
-    db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind=?').run(id,kind);
+    const db=this.files.store.db,artifactId=randomUUID(),json=JSON.stringify(payload),nowIso=new Date().toISOString();
+    const retired=(db.prepare("SELECT id FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision=? AND current=1").all(id,kind) as {id:string}[]).map(r=>r.id);
+    db.prepare("UPDATE item_outputs SET current=0,updated_at=? WHERE item_id=? AND kind='file_artifact' AND revision=?").run(nowIso,id,kind);
     if(retired.length)recordActionChunkChangesForArtifacts(db,retired);
-    db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifactId,id,kind,new Date().toISOString(),revision,json);
+    db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact',?,?,?,1,?,?)").run(artifactId,id,kind,revision,json,nowIso,nowIso);
     recordUpsertChange(db,id);
     if(transcript){
       writeFileTranscriptChunks(this.files.store,id,artifactId,transcript,{kind});
@@ -938,7 +942,7 @@ export class FileProcessing {
     const old:Step|undefined=rawOld?{fingerprint:oldMeta!.fingerprint,state:rawOld.state,artifact_id:oldMeta!.artifact_id,attempts:oldMeta!.attempts}:undefined;
     const descriptor=this.runtime.registry.list().find(p=>p.id===processor);
     const validCachedArtifact=(artifactId:string|null|undefined):string|undefined=>{
-      if(!artifactId||!db.prepare('SELECT 1 FROM file_artifacts WHERE id=?').get(artifactId))return undefined;
+      if(!artifactId||!db.prepare("SELECT 1 FROM item_outputs WHERE id=? AND kind='file_artifact'").get(artifactId))return undefined;
       if(name==='extract'){
         // Legacy FunASR checkpoints (e.g. containing retired sdkWheelSha256 or
         // superseded model manifest digests) stay readable, but cannot be
@@ -989,18 +993,18 @@ export class FileProcessing {
         if(stageEpoch&&!this.runtime.recipes.epochs.matches(stageKey,stageEpoch))throw new ExecutionFailure('blocked','processor_instance_unavailable');
         if(installationEpoch&&!this.runtime.registry.epochs.matches(processor,installationEpoch))throw new ExecutionFailure('blocked','processor_instance_unavailable');
         const artifactId=save(value);
-        if(reused){db.prepare("UPDATE file_artifacts SET json=json_set(json,'$.reuse',json(?)) WHERE id=?").run(JSON.stringify({kind:'same-original-extraction',processor,version,fingerprint}),artifactId);recordUpsertChange(db,id);}
+        if(reused){db.prepare("UPDATE item_outputs SET metadata_json=json_set(metadata_json,'$.reuse',json(?)),updated_at=? WHERE id=? AND kind='file_artifact'").run(JSON.stringify({kind:'same-original-extraction',processor,version,fingerprint}),new Date().toISOString(),artifactId);recordUpsertChange(db,id);}
         db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.artifact_id',?) WHERE id=? AND kind='file_step'").run(artifactId,`fstp:${id}:${name}`);this.completeMediaStep(stepId);this.invalidate(id);
         this.log('file.step.completed',id,{operation:name as Operation,requestId,durationMs:performance.now()-started});
       },
       read:()=>{if(!extractionCurrent())return;const row=db.prepare("SELECT json_extract(metadata_json,'$.artifact_id') AS artifact_id FROM pipeline_work_queue WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").get(`fstp:${id}:${name}`,fingerprint);return validCachedArtifact(row?.artifact_id?String(row.artifact_id):undefined);},
-      project:step=>{if(!this.exists(id,revision))return;const ts=new Date().toISOString();db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.state',?,'$.attempts',?,'$.error',?,'$.updated_at',?),updated_at=? WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").run(step.state,step.state,step.attempts,step.error??null,ts,ts,`fstp:${id}:${name}`,fingerprint);if(step.state==='running')db.prepare('UPDATE file_jobs SET stage=? WHERE capture_id=?').run(name,id);if(step.state==='failed')this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');},
+      project:step=>{if(!this.exists(id,revision))return;const ts=new Date().toISOString();db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.state',?,'$.attempts',?,'$.error',?,'$.updated_at',?),updated_at=? WHERE id=? AND kind='file_step' AND json_extract(metadata_json,'$.fingerprint')=?").run(step.state,step.state,step.attempts,step.error??null,ts,ts,`fstp:${id}:${name}`,fingerprint);if(step.state==='running')db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.stage',?),updated_at=? WHERE id=? AND kind='file_job'").run(name,ts,fileJobId(id));if(step.state==='failed')this.log('file.step.failed',id,{operation:name as Operation,requestId,category:step.error??'step_failed',durationMs:performance.now()-started},'error');},
     });
   }
   private executionSettings(id:string,phase:'pipeline'|'summary'){
     if(phase==='pipeline'&&this.retiredAudioVersion(id))throw new ExecutionFailure('blocked','file_processor_version_unavailable');
     const db=this.files.store.db,base=structuredClone(this.saved.settings),revision=this.configuration(id,phase).fingerprint;
-    const stored=db.prepare('SELECT * FROM file_jobs WHERE capture_id=?').get(id) as Job|undefined;if(!stored)throw new StoreError('File job unavailable',404);
+    const stored=db.prepare(`SELECT ${FJ_COLS} FROM pipeline_work_queue WHERE id=? AND kind='file_job'`).get(fileJobId(id)) as Job|undefined;if(!stored)throw new StoreError('File job unavailable',404);
     const job={...stored,state:phase==='summary'?'succeeded':'waiting',attempts:Math.max(0,(this.execution.getStore()?.step.attempts??stored.attempts)-1)},file=this.files.detail(id),mime=file.item.mimeType??'application/octet-stream';
       if(!base.enabled)throw new ExecutionFailure('blocked','not_configured');
       let applied:AppliedFilePolicy,settings=base,parameters:Record<string,string|number|boolean|null>={};
@@ -1009,7 +1013,7 @@ export class FileProcessing {
         applied=this.scopedPolicy(id,job.state==='succeeded'&&job.policy_json?JSON.parse(job.policy_json):selectFilePolicy(this.saved.policy,file.sourceId,mime,revision));
         processorId=applied!.profile.processorId;parameters=processorId==='archive'?applied!.profile.parameters:effectiveProcessorParameters(this.runtime.registry.get(processorId),applied!.profile.parameters);
         if(processorId!=='archive')settings=effectiveFileSettings(applied!,this.policy(),base,this.runtime.registry);
-        if(!processorId||processorId==='archive'){this.log('file.blocked',id,{category:processorId==='archive'?'archive_only':'unsupported_format'},processorId==='archive'?'info':'warn');db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(applied?JSON.stringify(applied):null,id);this.membershipVersion++;throw new ExecutionFailure('blocked',processorId==='archive'?'archive_only':'unsupported_format');}
+        if(!processorId||processorId==='archive'){this.log('file.blocked',id,{category:processorId==='archive'?'archive_only':'unsupported_format'},processorId==='archive'?'info':'warn');db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.policy_json',?),updated_at=? WHERE id=? AND kind='file_job'").run(applied?JSON.stringify(applied):null,new Date().toISOString(),fileJobId(id));this.membershipVersion++;throw new ExecutionFailure('blocked',processorId==='archive'?'archive_only':'unsupported_format');}
         const processor=this.runtime.registry.get(processorId);
         effective={...settings,audioProcessor:processorId,...(processor.localOnly&&processor.serviceKind==='asr'&&!applied?{endpoint:settings.localEndpoint,apiKey:settings.localWorkerApiKey??(this.options.mediaAssets&&settings.localEndpoint===this.media.asrEndpoint?this.media.workerToken:undefined)}:{})};
         if(processor.localOnly&&processor.serviceKind&&!processor.optionalService&&!isLoopback(effective.endpoint))throw new StoreError('Local processing requires a loopback service',409);
@@ -1025,7 +1029,7 @@ export class FileProcessing {
     // wait. This original cannot be processed automatically right now (switch
     // off, excluded source or ineligible receipt); avoid claiming and
     // reprojecting it on every timer while preserving explicit owner retry.
-    if(phase==='pipeline'&&this.files.store.db.prepare('SELECT error FROM file_jobs WHERE capture_id=?').get(id)?.error==='background_model_authorization_required'&&
+    if(phase==='pipeline'&&this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id))?.error==='background_model_authorization_required'&&
       !this.modelIntent(id,phase)&&this.options.modelAuthority?.deniedOriginal?.(id))
       return new ExecutionFailure('waiting','background_model_authorization_required',BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS);
     try{
@@ -1035,7 +1039,7 @@ export class FileProcessing {
           const category='summary_disabled';this.log('file.blocked',id,{operation:'summary',category});return new ExecutionFailure('blocked',category);
         }
       }else{
-        if(this.files.detail(id,false).item.layer==='snapshot'&&!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`)&&(db.prepare('SELECT error FROM file_jobs WHERE capture_id=?').get(id)?.error==='snapshot_input_expired'||!this.files.store.db.prepare("SELECT 1 FROM pipeline_work_queue s JOIN file_artifacts a ON a.id=json_extract(s.metadata_json,'$.artifact_id') WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.config_revision=? AND json_extract(a.json,'$.snapshot')=1").get(`fstp:${id}:extract`,this.configuration(id,'pipeline').fingerprint)))return new ExecutionFailure('blocked','snapshot_input_expired');
+        if(this.files.detail(id,false).item.layer==='snapshot'&&!this.files.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_snapshot_input'").get(`fsi:${id}`)&&(db.prepare("SELECT json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id))?.error==='snapshot_input_expired'||!this.files.store.db.prepare("SELECT 1 FROM pipeline_work_queue s JOIN item_outputs a ON a.id=json_extract(s.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE s.id=? AND s.kind='file_step' AND s.content_text='succeeded' AND a.content_text=? AND json_extract(a.metadata_json,'$.snapshot')=1").get(`fstp:${id}:extract`,this.configuration(id,'pipeline').fingerprint)))return new ExecutionFailure('blocked','snapshot_input_expired');
         const processor=this.runtime.registry.get(processorId);
         try{this.runtime.recipes.resolve(defaultFileRecipe(processor),{semanticTurns:settings.semanticTurns,deduplicate:this.executionSettings(id,'pipeline').parameters.deduplicate!==false});this.runtime.outputs.get(defaultFileOutput(processor));}catch{return new ExecutionFailure('blocked','file_capability_unavailable');}
         if(processor.stage!=='extract'||!processor.mediaTypes.some(t=>t.endsWith('/')?mime.startsWith(t):t===mime||t.endsWith('/*')&&mime.startsWith(t.slice(0,-1))))return new ExecutionFailure('blocked','unsupported_format');
@@ -1048,8 +1052,8 @@ export class FileProcessing {
   private async runFile(step:ExecutionStep,executionSignal:AbortSignal){
     const id=String(step.input.captureId),{db,revision,job,file,mime,applied,settings,parameters,processorId,effective}=this.executionSettings(id,'pipeline');
     const budget=settings.maxAudioMinutes*60000,signal=AbortSignal.any([executionSignal,this.abort.signal]),processor=this.runtime.registry.get(processorId);
-    db.prepare('UPDATE file_jobs SET config_revision=? WHERE capture_id=?').run(revision,id);
-    if(applied){db.prepare('UPDATE file_jobs SET policy_json=? WHERE capture_id=?').run(JSON.stringify(applied),id);this.membershipVersion++;}
+    db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.config_revision',?),updated_at=? WHERE id=? AND kind='file_job'").run(revision,new Date().toISOString(),fileJobId(id));
+    if(applied){db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.policy_json',?),updated_at=? WHERE id=? AND kind='file_job'").run(JSON.stringify(applied),new Date().toISOString(),fileJobId(id));this.membershipVersion++;}
     const outputType=this.runtime.outputs.get(defaultFileOutput(processor));
     const decodeOutput=(value:unknown)=>{const payload=outputType.parse(value);return {payload,transcript:transcriptSchema.parse(outputType.project(payload)),kind:outputType.kind};};
     const hotwords=mime.startsWith('audio/')?this.options.hotwordsForFile?.({id,title:file.item.title,mimeType:mime,sourceId:file.sourceId}):undefined;
@@ -1084,8 +1088,8 @@ export class FileProcessing {
               },value=>{
                 const decoded=decodeOutput(value),transcript=decoded.transcript,coverage=transcriptCoverage(transcript);
                 if(mime.startsWith('audio/')&&transcript.durationMs>budget)throw new StoreError('Audio budget exceeded',413);
-                const retiredAll=(db.prepare('SELECT id FROM file_artifacts WHERE capture_id=? AND current=1').all(id) as {id:string}[]).map(r=>r.id);
-                db.prepare('UPDATE file_artifacts SET current=0 WHERE capture_id=?').run(id);
+                const retiredAll=(db.prepare("SELECT id FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND current=1").all(id) as {id:string}[]).map(r=>r.id);
+                db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact'").run(id);
                 if(retiredAll.length){recordActionChunkChangesForArtifacts(db,retiredAll);recordUpsertChange(db,id);}
                 db.prepare("UPDATE item_outputs SET content_text='stale' WHERE kind='file_review' AND item_id=?").run(id);
                 let audioQuality:FunasrAudioQuality|undefined;
@@ -1113,8 +1117,8 @@ export class FileProcessing {
                   if(Math.abs(data.durationMs-raw.durationMs)>2000)throw new StoreError('Diarization duration does not match the original',502);
                   if(data.expectedSpeakers!==settings.speakerCount)throw new StoreError('Diarization speaker-count constraint was ignored',502);
                   if(settings.speakerMin!==null&&(data.declaredRange?.min!==settings.speakerMin||data.declaredRange?.max!==settings.speakerMax))throw new StoreError('Diarization range was ignored',502);
-                  const retiredDownstream=(db.prepare("SELECT id FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").all(id) as {id:string}[]).map(r=>r.id);
-                  db.prepare("UPDATE file_artifacts SET current=0 WHERE capture_id=? AND kind IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").run(id);
+                  const retiredDownstream=(db.prepare("SELECT id FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND current=1 AND revision IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").all(id) as {id:string}[]).map(r=>r.id);
+                  db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='file_artifact' AND revision IN ('dialogue','refined-dialogue','corrected-dialogue','summary','speaker-names','calendar-link')").run(id);
                   if(retiredDownstream.length){recordActionChunkChangesForArtifacts(db,retiredDownstream);recordUpsertChange(db,id);}
                   db.prepare("UPDATE item_outputs SET content_text='stale' WHERE kind='file_review' AND item_id=? AND content_text='proposed'").run(id);
                   const slimDiarizePayload=response?{protocol:response.protocol,operation:response.operation,status:response.status,checkpointSha256:response.checkpoint.sha256,diarization:{...response.diarization,samples:[]}}:undefined;
@@ -1141,7 +1145,7 @@ export class FileProcessing {
             const alignId=dependencies.cleanup??read('align'),aligned=this.transcript(alignId),contextFingerprint=this.semanticContextFingerprint(id);
             return this.step(id,stage.name,stage.stage.id,stage.stage.version,[alignId,stage.stage,revision,...(contextFingerprint?[contextFingerprint]:[])],revision,async processorSignal=>{
               if(!this.options.analyze)throw new StoreError('A compatible language model is required for semantic turn grouping',409);
-              const ids=db.prepare('SELECT id FROM file_chunks WHERE artifact_id=? ORDER BY start_ms,ordinal,rowid LIMIT 200').all(alignId).map(row=>String(row.id)),records=this.files.evidence(ids);
+              const ids=db.prepare("SELECT id FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id')=? ORDER BY start_offset,seq,rowid LIMIT 200").all(alignId).map(row=>String(row.id)),records=this.files.evidence(ids);
               if(records.length!==aligned.segments.length)throw new StoreError('Semantic grouping currently supports up to 200 turns per file',413);
               this.semanticCallStarted(id);
               const validateOutput:NonNullable<QueryInput['validateOutput']>=result=>{try{parseSemanticGrouping(aligned,result.answer);return undefined;}catch{return {code:'invalid_semantic_grouping',feedback:'Return ONLY {"groups":[[0,1],...]} directly as one JSON object. Include every supplied turn exactly once in its original order. Merge only adjacent turns with identical speaker, overlap and uncertain values; preserve all original text and attribution.'};}};
@@ -1150,19 +1154,19 @@ export class FileProcessing {
             },result=>{if(contextFingerprint!==this.semanticContextFingerprint(id)||db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`))throw new ExecutionFailure('stale','attribution_context_changed');return this.saveArtifact(id,'dialogue',{transcript:result,complete:true,uncorrected:true,semanticGrouping:true,inputArtifacts:[alignId],sourceContextFingerprint:contextFingerprint,snapshot:file.item.layer==='snapshot'},revision,result);},false,true,EXECUTION_POLICIES.modelCall);
           },
         };return context;
-      },artifactId=>{this.assertOpen();signal.throwIfAborted();if(!db.prepare('SELECT 1 FROM file_artifacts WHERE id=? AND capture_id=?').get(artifactId,id))throw new StoreError('File stage returned an unpublished artifact',422);if(!this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');});
+      },artifactId=>{this.assertOpen();signal.throwIfAborted();if(!db.prepare("SELECT 1 FROM item_outputs WHERE id=? AND item_id=? AND kind='file_artifact'").get(artifactId,id))throw new StoreError('File stage returned an unpublished artifact',422);if(!this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');});
       this.assertOpen();signal.throwIfAborted();
       if(!this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');
       // A disabled transform can return an earlier, cached dialogue. Publish
       // that exact retained artifact; never reconstruct raw text from cleanup.
-      if(db.prepare("SELECT 1 FROM file_artifacts WHERE id=? AND capture_id=? AND kind='dialogue' AND current=0").get(outputArtifact,id)){
+      if(db.prepare("SELECT 1 FROM item_outputs WHERE id=? AND item_id=? AND kind='file_artifact' AND revision='dialogue' AND current=0").get(outputArtifact,id)){
         const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
         try{
           signal.throwIfAborted();if(!this.exists(id,revision))throw new ExecutionFailure('stale','input_changed');
           const transcript=this.transcript(outputArtifact);
           writeFileTranscriptChunks(this.files.store,id,outputArtifact,transcript,{kind:'dialogue'});
-          const flipped=(db.prepare("SELECT id FROM file_artifacts WHERE capture_id=? AND kind='dialogue' AND (id=? OR current=1)").all(id,outputArtifact) as {id:string}[]).map(r=>r.id);
-          db.prepare("UPDATE file_artifacts SET current=CASE WHEN id=? THEN 1 ELSE 0 END WHERE capture_id=? AND kind='dialogue'").run(outputArtifact,id);
+          const flipped=(db.prepare("SELECT id FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='dialogue' AND (id=? OR current=1)").all(id,outputArtifact) as {id:string}[]).map(r=>r.id);
+          db.prepare("UPDATE item_outputs SET current=CASE WHEN id=? THEN 1 ELSE 0 END WHERE item_id=? AND kind='file_artifact' AND revision='dialogue'").run(outputArtifact,id);
           if(flipped.length)recordActionChunkChangesForArtifacts(db,flipped);
           recordUpsertChange(db,id);this.invalidate(id);
           if(own)db.exec('COMMIT');
@@ -1170,10 +1174,10 @@ export class FileProcessing {
       }
       // Optional post-dialogue automatic refinement (mote.refined-dialogue@1).
       // Never overwrites raw ASR or existing user manual edits (`corrected-dialogue`).
-      if(mime.startsWith('audio/')&&this.options.refineTranscript&&!db.prepare("SELECT 1 FROM file_artifacts WHERE capture_id=? AND kind='corrected-dialogue' AND current=1").get(id)){
+      if(mime.startsWith('audio/')&&this.options.refineTranscript&&!db.prepare("SELECT 1 FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='corrected-dialogue' AND current=1").get(id)){
         const currentArtifact=this.artifact(outputArtifact) as {transcript?:Transcript;audioQuality?:FunasrAudioQuality};
         if(currentArtifact.transcript?.segments.length){
-          const extractQuality=(db.prepare("SELECT json_extract(json,'$.audioQuality') AS q FROM file_artifacts WHERE capture_id=? AND kind='transcript' AND current=1 ORDER BY rowid DESC LIMIT 1").get(id) as {q:string|null}|undefined)?.q;
+          const extractQuality=(db.prepare("SELECT json_extract(metadata_json,'$.audioQuality') AS q FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='transcript' AND current=1 ORDER BY rowid DESC LIMIT 1").get(id) as {q:string|null}|undefined)?.q;
           const audioQuality=extractQuality?JSON.parse(extractQuality) as FunasrAudioQuality:undefined;
           try{
             const refined=await this.options.refineTranscript({
@@ -1182,7 +1186,7 @@ export class FileProcessing {
               analyze:this.options.analyze,readOriginal:()=>this.guardedOriginal(id,signal,()=>this.assertOpen()),
               mimeType:mime,sizeBytes:file.sizeBytes,
             });
-            if(refined&&this.exists(id,revision)&&!db.prepare("SELECT 1 FROM file_artifacts WHERE capture_id=? AND kind='corrected-dialogue' AND current=1").get(id)){
+            if(refined&&this.exists(id,revision)&&!db.prepare("SELECT 1 FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='corrected-dialogue' AND current=1").get(id)){
               this.saveArtifact(id,'refined-dialogue',{
                 transcript:refined.transcript,unrefinedTranscript:refined.unrefinedTranscript,
                 edits:refined.edits,gateDecision:refined.gateDecision,
@@ -1247,7 +1251,7 @@ export class FileProcessing {
       }catch(error){this.assertOpen();if(this.cancellation(id).wait==='unknown')throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}  }
   private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);recordSupersedeChange(db,id);}
   private analysisHost(id:string){const step=this.execution.getStore()?.step;return {operationId:step?.operationId??'file:'+id,jobId:id,requestId:randomUUID()};}
-  async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode']}){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id);const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id),options?.validateOutput,options?.responseMode?{responseMode:options.responseMode}:undefined);}
+  async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode']}){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id),options?.validateOutput,options?.responseMode?{responseMode:options.responseMode}:undefined);}
   close(){return this.closing??=(async()=>{
     if(this.owned)await this.engine.close();
     // Unregister stops this module's claims and interrupts its local work while
@@ -1271,13 +1275,13 @@ const FUNASR_SLIM_KEY='file-artifacts-funasr-slim-v1';
  * persisted diarization and align dialogue rows. The canonical checkpoint stays
  * on the extract transcript artifact and WAV previews stay in assets. */
 export function slimFunasrFileArtifacts(db:FileStore['store']['db']):number{
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_artifacts'").get())return 0;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_outputs'").get())return 0;
   const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get());
   if(hasSettings&&db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(FUNASR_SLIM_KEY))return 0;
-  const ids=(db.prepare("SELECT id,kind FROM file_artifacts WHERE kind IN ('diarization','dialogue') AND json_extract(json,'$.output.type.id')=?").all(funasrDialogueOutput.id) as {id:string;kind:string}[]);
+  const ids=(db.prepare("SELECT id,revision AS kind FROM item_outputs WHERE kind='file_artifact' AND revision IN ('diarization','dialogue') AND json_extract(metadata_json,'$.output.type.id')=?").all(funasrDialogueOutput.id) as {id:string;kind:string}[]);
   let updated=0;
-  const readRow=db.prepare('SELECT json FROM file_artifacts WHERE id=?');
-  const writeRow=db.prepare('UPDATE file_artifacts SET json=? WHERE id=?');
+  const readRow=db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='file_artifact'");
+  const writeRow=db.prepare("UPDATE item_outputs SET metadata_json=? WHERE id=? AND kind='file_artifact'");
   const extractSha=(artifactId:string):string|undefined=>{
     const row=readRow.get(artifactId) as {json:string}|undefined;
     if(!row)return;

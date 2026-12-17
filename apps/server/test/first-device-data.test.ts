@@ -7,6 +7,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import sharp from 'sharp';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import {fileVersionId} from '../src/unified-storage.js';
 
 const owner='generated-first-data-owner';
 const headers={authorization:'Bearer '+owner,'x-mote-ingress-version':'2'};
@@ -108,9 +109,9 @@ test('a staged file is not received; committed file and its original bytes share
  const id=commit.json().id;assert.equal(commit.json().receipt.state,'received');assert.equal((await f.state()).candidate.id,id);
  const original=await f.node.app.inject({url:'/api/files/'+id+'/content',headers});assert.equal(original.statusCode,200,original.body);assert.deepEqual(original.rawPayload,bytes);
  const version=f.node.files.version(id),stored=JSON.parse(version.manifest);
- f.node.store.db.prepare('UPDATE file_versions SET manifest=? WHERE capture_id=?').run(JSON.stringify({...stored,sizeBytes:bytes.length+1}),id);
+ f.node.store.db.prepare("UPDATE file_control_state SET metadata_json=json_set(metadata_json,'$.manifest',json(?)) WHERE id=? AND kind='file_version'").run(JSON.stringify({...stored,sizeBytes:bytes.length+1}),fileVersionId(id));
  assert.equal((await f.state()).state,'received_unavailable','manifest and authoritative original size must agree');
- f.node.store.db.prepare('UPDATE file_versions SET manifest=? WHERE capture_id=?').run(version.manifest,id);
+ f.node.store.db.prepare("UPDATE file_control_state SET metadata_json=json_set(metadata_json,'$.manifest',json(?)) WHERE id=? AND kind='file_version'").run(version.manifest,fileVersionId(id));
  assert.equal((await f.state()).state,'ready');
  const reference={...manifest,item:{...manifest.item,externalId:'reference.txt',revision:'1',layer:'reference'},relativePath:'reference.txt'};delete (reference as Partial<typeof manifest>).sha256;
  const ref=await f.node.app.inject({method:'PUT',url:'/api/file-sync/v1/revisions',headers:collector,payload:reference});assert.equal(ref.statusCode,200,ref.body);

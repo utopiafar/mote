@@ -191,15 +191,15 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   };
   const file=(captureId:string,includeAttached=true):MaterialOrganizerFile|undefined=>{
     if(!allowed.has(captureId))return;
-    const original=store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(captureId) as {object_hash:string|null}|undefined;
+    const original=store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(captureId) as {object_hash:string|null}|undefined;
     const attachments=listArchivedFilesForCapture(store,captureId);
-    const chunkRows=store.db.prepare(`SELECT c.id,c.artifact_id,c.text,c.metadata,c.start_ms,c.end_ms,a.kind FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id
-      WHERE c.capture_id=? AND a.current=1 AND a.kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')
-      AND NOT EXISTS(SELECT 1 FROM file_artifacts preferred WHERE preferred.capture_id=a.capture_id AND preferred.current=1
-        AND ((preferred.kind='corrected-dialogue' AND a.kind!='corrected-dialogue')
-          OR (preferred.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue'))
-          OR (preferred.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))
-      ORDER BY c.start_ms,c.ordinal,c.rowid`).all(captureId) as {id:string;artifact_id:string;text:string;metadata:string|null;start_ms:number|null;end_ms:number|null;kind:string}[];
+    const chunkRows=store.db.prepare(`SELECT c.id,json_extract(c.metadata_json,'$.artifact_id') AS artifact_id,c.text,COALESCE(json_extract(c.metadata_json,'$.metadata'),'{}') AS metadata,c.start_offset AS start_ms,c.end_offset AS end_ms,a.revision AS kind FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact'
+      WHERE c.item_id=? AND a.current=1 AND a.revision IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue')
+      AND NOT EXISTS(SELECT 1 FROM item_outputs preferred WHERE preferred.item_id=a.item_id AND preferred.kind='file_artifact' AND preferred.current=1
+        AND ((preferred.revision='corrected-dialogue' AND a.revision!='corrected-dialogue')
+          OR (preferred.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue'))
+          OR (preferred.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))
+      ORDER BY c.start_offset,c.seq,c.rowid`).all(captureId) as {id:string;artifact_id:string;text:string;metadata:string|null;start_ms:number|null;end_ms:number|null;kind:string}[];
     const confirmations=new Map([...new Set(chunkRows.map(row=>row.artifact_id))].map(id=>[id,readFileSpeakerAttributions(store,captureId,id)]));
     // A transcript artifact contains the complete segment array. Project its
     // coverage once instead of copying that array into every segment, which
@@ -211,10 +211,10 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     };
     const artifactCoverage=new Map<string,{complete?:boolean;coverage?:string}>();
     for(const row of chunkRows)if(!artifactCoverage.has(row.artifact_id)){
-      const artifact=JSON.parse((store.db.prepare('SELECT json FROM file_artifacts WHERE id=?').get(row.artifact_id) as {json:string}).json) as {complete?:boolean;coverage?:string};
+      const artifact=JSON.parse((store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='file_artifact'").get(row.artifact_id) as {json:string}).json) as {complete?:boolean;coverage?:string};
       artifactCoverage.set(row.artifact_id,coverageOf(artifact));
     }
-    const job=store.db.prepare('SELECT state,error FROM file_jobs WHERE capture_id=?').get(captureId) as {state:string;error:string|null}|undefined;
+    const job=store.db.prepare("SELECT revision AS state,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE id='fj:'||? AND kind='file_job'").get(captureId) as {state:string;error:string|null}|undefined;
     const attachedFiles=includeAttached?fileAttachmentChildren(store,captureId).flatMap(({record,fileId})=>{
       permit(record);const selected=file(record.id,false);return selected?[{fileId,record,file:selected}]:[];
     }):[];
@@ -227,7 +227,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
         if(selected)attachedFiles.push({fileId:id,record,file:selected});
       }
     }
-    const extraction=store.db.prepare("SELECT json FROM file_artifacts WHERE capture_id=? AND current=1 AND kind IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue') ORDER BY rowid DESC LIMIT 1").get(captureId);
+    const extraction=store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND current=1 AND revision IN ('text','image-text','transcript','dialogue','refined-dialogue','corrected-dialogue') ORDER BY rowid DESC LIMIT 1").get(captureId);
     const extracted=extraction?JSON.parse(String(extraction.json)):undefined;
     return {image:imageMaterialProjection(store,captureId),extraction:extracted?coverageOf(extracted):undefined,
       ...(!chunkRows.length&&extracted?.transcript?.transcription?.notices?.length?{transcription:transcriptionEvidenceSchema.parse(extracted.transcript.transcription)}:{}),
@@ -853,7 +853,7 @@ export class MaterialOrganizerRuntime {
         if(input.active&&other)throw Error('Ambiguous material organizer identity');
         if(prepared.draft){
           const prior=materials.get(input.materialId);
-          if(!prior&&(store.db.prepare('SELECT retired FROM material_heads WHERE id=?').get(input.materialId) as {retired:number}|undefined)?.retired)materials.forget(input.materialId);
+          if(!prior&&(store.db.prepare("SELECT CASE WHEN current=0 THEN 1 ELSE 0 END AS retired FROM material_state WHERE id='mh:'||? AND kind='material_head'").get(input.materialId) as {retired:number}|undefined)?.retired)materials.forget(input.materialId);
           materials.publish(prepared.draft,{expectedRevision:prior?.revision??null,processingStateTransition:input.organizerId===sourceItem.id});
           materials.setSearchable(input.materialId,true);
           if(input.organizerId===sourceItem.id){
@@ -1070,7 +1070,7 @@ export class MaterialOrganizerRuntime {
       ?(db.prepare(`SELECT c.id FROM captures original JOIN changes c ON c.id=original.id
           WHERE c.seq>? AND json_extract(original.json,'$.provenance.sourceId')=? AND json_extract(original.json,'$.provenance.externalId')=?
         UNION
-        SELECT c.id FROM captures parent JOIN file_evidence_links l ON l.parent_id=parent.id JOIN changes c ON c.id=l.capture_id
+        SELECT c.id FROM captures parent JOIN evidence_links l ON l.owner_type='file' AND l.owner_id=parent.id AND l.target_type='item' AND l.role='file_evidence' JOIN changes c ON c.id=l.target_id
           WHERE c.seq>? AND json_extract(parent.json,'$.provenance.sourceId')=? AND json_extract(parent.json,'$.provenance.externalId')=?`)
         .all(input.checkpoint,input.group.sourceId,input.group.externalId,input.checkpoint,input.group.sourceId,input.group.externalId) as {id:string}[]).map(row=>row.id)
       :[...new Set((db.prepare('SELECT id FROM changes WHERE seq>?').all(input.checkpoint) as {id:string}[]).map(row=>row.id))];

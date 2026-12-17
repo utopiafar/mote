@@ -65,8 +65,8 @@ if(interactive){
  controlRecord=await node.sources.upsert(c.sourceId,{externalId:c.externalId,revision:'1',observedAt:c.observedAt,title:c.title,kind:'message',layer:'original',text:c.body+' '+c.transcript});}
  await node.materialOrganizer.tick(200);
 }
-const catalog=()=>node.store.db.prepare('SELECT id FROM material_heads WHERE retired=0').all().map(row=>{const m=node.materials.get(row.id);return {id:m.id,ref:m.ref,title:m.title,kind:m.kind,revision:m.revision};});
-const publications=()=>node.store.db.prepare('SELECT material_id AS materialId,revision,created_at AS publishedAt FROM material_revisions ORDER BY created_at,material_id,revision').all();
+const catalog=()=>node.store.db.prepare("SELECT item_id AS id FROM material_state WHERE kind='material_head' AND current=1").all().map(row=>{const m=node.materials.get(row.id);return {id:m.id,ref:m.ref,title:m.title,kind:m.kind,revision:m.revision};});
+const publications=()=>node.store.db.prepare("SELECT item_id AS materialId,revision,created_at AS publishedAt FROM material_state WHERE kind='material_revision' ORDER BY created_at,item_id,revision").all();
 const state=()=>({...(recovery?{recovery:recovery.snapshot(),historicalUsageIds:recoveryOnly.usageIds,memoryHashes:Object.fromEntries(node.store.db.prepare('SELECT id,json FROM memories').all().map(r=>[r.id,fixtureHelpers.sha(r.json)])),usageCount:Number(node.store.db.prepare('SELECT count(*) AS n FROM model_usage').get().n)}:{}),publications:publications(),count:catalog().length,catalog:catalog(),peakRss,cpuUsage:process.cpuUsage(),calls,ticks,jobs:node.memoryPipeline.list().map(job=>{const progress=readOperationProgress(node.store,'memory:'+job.id);return {...node.memoryPipeline.get(job.id),operation:progress?{state:progress.state}:undefined};}),control:interactive?{recordId:controlRecord.id,material:node.materials.get(fixture.control.materialId)}:undefined});
 node.app.post('/api/fixture/configure',async()=>node.sourcePipelines.configure('generated-load',{settleSeconds:0}));
 node.app.post('/api/fixture/drain',async()=>{const start=Date.now(),beforeCount=catalog().length;await node.sourcePipelines.tick(100);await node.materialOrganizer.tick(200);ticks.push({start,end:Date.now(),beforeCount,afterCount:catalog().length});return state();});
@@ -77,7 +77,7 @@ node.app.post('/api/fixture/conversation',async req=>{
  const material=node.materials.get(record.materialId);if(!material)throw Error('Material missing');
  const conversations=new Conversations(node.store);
  const result=conversations.append(conversations.get(conversations.main().id),{question:'合成引用对话',timeZone:'UTC'},{answer:'生成资料的完整原文有来源可查。['+material.ref+']',citations:[{id:material.ref,capturedAt:record.item.observedAt,appName:record.title,excerpt:record.item.text.slice(0,180)}],trace:[],runId:randomUUID()});
- return {materialRef:material.ref,recordId:node.store.db.prepare('SELECT capture_id FROM source_heads WHERE source_id=? AND external_id=?').get(record.sourceId,record.item.externalId)?.capture_id,conversation:result};
+ return {materialRef:material.ref,recordId:node.sources.getItem(record.sourceId,record.item.externalId)?.captureId,conversation:result};
 });
 await node.app.listen({host:'127.0.0.1',port:0});writeFileSync(ready+'.tmp',JSON.stringify({url:node.app.listeningOrigin}),{mode:0o600});renameSync(ready+'.tmp',ready);
 process.once('SIGTERM',()=>void shutdown(0));

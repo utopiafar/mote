@@ -29,7 +29,7 @@ for(const nested of [false,true])test(`native final-index failure restores the i
   db.setAuthorizer(null);installSchemaPlan(db,[memoryInputPlansSchemaInstallation]);const installed=schema(db);
   assert.notDeepEqual(installed,before);assert.equal(db.isTransaction,nested);
   assert.equal(table(db,'material_heads'),false);assert.equal(table(db,'memory_jobs'),false);
-  assert.deepEqual(db.prepare('PRAGMA foreign_key_list(memory_input_plans)').all().map(row=>row.table).sort(),['material_heads','memory_jobs']);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_list(memory_input_plans)').all().map(row=>row.table).sort(),['memory_jobs']);
   if(nested){db.exec('ROLLBACK');assert.deepEqual(schema(db),before);installSchemaPlan(db,[memoryInputPlansSchemaInstallation]);assert.deepEqual(schema(db),installed);assert.equal(db.isTransaction,false);}
   installSchemaPlan(db,[memoryInputPlansSchemaInstallation]);assert.deepEqual(schema(db),installed);
  }finally{db.setAuthorizer(null);db.close();}

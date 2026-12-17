@@ -16,9 +16,9 @@ const {LocalSourceManager}=require('../apps/desktop/dist/source-manager');const 
   await manager.initialize();await manager.addFiles(large,{...DEFAULT_SOURCE_OPTIONS,retention:'archive'});await manager.sync();await manager.addFiles(small,{...DEFAULT_SOURCE_OPTIONS,retention:'snapshot'});await manager.sync();
   assert.equal(manager.pendingStats().pendingRecords,401);let turns=0;
   await manager.flushPending(new AbortController().signal,async()=>{turns++;});
-  assert.equal(manager.pendingStats().pendingRecords,0);assert.equal(Number(node.store.db.prepare('SELECT count(*) n FROM file_heads').get().n),401);
+  assert.equal(manager.pendingStats().pendingRecords,0);assert.equal(Number(node.store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='file_head'").get().n),401);
   assert.equal(sequence[0],'part:0');assert.ok(sequence.indexOf('small-manifest')>0&&sequence.indexOf('small-manifest')<sequence.indexOf('part:1'));assert.ok(sequence.indexOf('commit')>sequence.indexOf('small-manifest'));assert.ok(turns>=6);
-  const row=node.store.db.prepare('SELECT capture_id FROM file_versions WHERE object_hash IS NOT NULL').get();assert.ok(row);
+  const row=node.store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE kind='file_version' AND content_text!=''").get();assert.ok(row);
   const digest=createHash('sha256');for await(const part of node.files.bytes(row.capture_id))digest.update(part);assert.equal(digest.digest('hex'),createHash('sha256').update(bytes).digest('hex'));
   console.log(JSON.stringify({ok:true,generatedFiles:401,largeBytes:bytes.length,turns,sequence,personalDataUsed:false,realModelCalls:0,transport:'actual loopback HTTP with production desktop source manager and central'}));
  }finally{await manager?.close();await node?.app.close();await rm(root,{recursive:true,force:true});}
