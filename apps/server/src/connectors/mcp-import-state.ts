@@ -2,7 +2,7 @@ import type {EvidenceStore as Store} from '../evidence-store.js';
 import {installSchemaPlan,type SchemaInstallation} from '../schema-installation.js';
 import {installUnifiedStorageSchema} from '../unified-storage.js';
 
-export const mcpStateSchemaInstallation={owner:'mcp-import',requires:[],prerequisites:[{owner:'source',objects:[{type:'table',name:'source_connections'}]}],install:db=>{installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS mcp_import_manifests;');}} as const satisfies SchemaInstallation;
+export const mcpStateSchemaInstallation={owner:'mcp-import',requires:[],prerequisites:[{owner:'unified-storage',objects:[{type:'table',name:'sources'}]}],install:db=>{installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS mcp_import_manifests;');}} as const satisfies SchemaInstallation;
 
 
 /** Membership snapshots share SourceStore's transaction for nonempty batches;

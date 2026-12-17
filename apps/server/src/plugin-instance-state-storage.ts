@@ -121,7 +121,7 @@ export class InstanceState implements StateStore {
     try {
       this.current();
       if (condition) {
-        const source = db.prepare("SELECT COALESCE(json_extract(json,'$.syncScopeVersion'),0) version,json_extract(json,'$.enabled') enabled FROM source_connections WHERE id=? AND json_extract(json,'$.kind') IN (SELECT value FROM json_each(?))").get(condition.sourceId,JSON.stringify(this.sourceKinds));
+        const source = db.prepare("SELECT COALESCE(json_extract(config_json,'$.syncScopeVersion'),0) version,json_extract(config_json,'$.enabled') enabled FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL AND kind IN (SELECT value FROM json_each(?))").get(condition.sourceId,JSON.stringify(this.sourceKinds));
         if (!source || source.enabled !== 1 || source.version !== condition.syncScopeVersion) throw new StateError('condition_failed');
       }
       const existing = this.row(key);

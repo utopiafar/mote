@@ -82,7 +82,7 @@ export interface ContextReadServiceOptions {
 }
 
 function readAuthSetting(db: DatabaseSync): { state?: unknown; excludedSourceIds?: unknown } | undefined {
-  for (const table of ['runtime_state', 'settings']) {
+  for (const table of ['runtime_state']) {
     try {
       const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
       if (!exists) continue;

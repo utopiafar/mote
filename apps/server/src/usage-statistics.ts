@@ -44,8 +44,8 @@ const captureKind = `CASE
 // Capture activity covers collected observations and notes. Connector file
 // revisions and evidence excerpts belong to their own archive surfaces.
 const visibleCapture = `json_extract(captures.json,'$.source') IN ('screen','ui_page','notification','device_event','activity','media','note','event')
-  AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id)
-    OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0))
+  AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=captures.id)
+    OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=captures.id AND h.current=1))
   AND NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=captures.id)
   AND NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions v ON v.capture_id=l.parent_id WHERE l.capture_id=captures.id)`;
 const turnAt = "json_extract(t.json,'$.createdAt')";
@@ -84,8 +84,8 @@ export class UsageStatistics {
   private pendingCoverage=false;
   constructor(private readonly store:EvidenceStore,private readonly now=Date.now) {
     installSchemaPlan(store.db,[usageStatisticsSchemaInstallation]);
-    store.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('usage-tool-coverage',?)").run(JSON.stringify({started_at:iso(now()),missing_since:null,missing_until:null}));
-    const coverage=JSON.parse(String(store.db.prepare("SELECT value FROM settings WHERE key='usage-tool-coverage'").get()!.value)) as {started_at:string;missing_since:string|null;missing_until:string|null};
+    store.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) VALUES('usage-tool-coverage',?)").run(JSON.stringify({started_at:iso(now()),missing_since:null,missing_until:null}));
+    const coverage=JSON.parse(String(store.db.prepare("SELECT value FROM runtime_state WHERE key='usage-tool-coverage'").get()!.value)) as {started_at:string;missing_since:string|null;missing_until:string|null};
     this.startedAt=String(coverage.started_at);
     this.missingSince=typeof coverage.missing_since==='string'?coverage.missing_since:null;
     this.missingUntil=typeof coverage.missing_until==='string'?coverage.missing_until:null;
@@ -104,7 +104,7 @@ export class UsageStatistics {
     }
     if(!this.pendingCoverage)return;
     try {
-      this.store.db.prepare("UPDATE settings SET value=? WHERE key='usage-tool-coverage'").run(JSON.stringify({started_at:this.startedAt,missing_since:this.missingSince,missing_until:this.missingUntil}));
+      this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='usage-tool-coverage'").run(JSON.stringify({started_at:this.startedAt,missing_since:this.missingSince,missing_until:this.missingUntil}));
       this.pendingCoverage=false;
     }catch {/* The live view reports the gap until the vault can write it. */}
   }

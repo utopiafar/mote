@@ -280,7 +280,7 @@ export class DeletionService {
       //    capture-table removal; never delete published memories!).
       const allEvidenceIds = new Set<string>([...hiddenItemIds]);
       if (captureIdSet.size && hasTable(this.db, 'captures')) {
-        const hasSourceHeads = hasTable(this.db, 'source_heads');
+        const hasSyncState = hasTable(this.db, 'connector_sync_state');
         for (const id of captureIdSet) {
           const exists = this.db.prepare('SELECT id FROM captures WHERE id=?').get(id);
           if (!exists) continue;
@@ -291,8 +291,8 @@ export class DeletionService {
               allEvidenceIds.add(c.id);
             }
           }
-          if (hasSourceHeads) {
-            this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
+          if (hasSyncState) {
+            this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text=?").run(id);
             onSourceHeadMarkedDeleted(this.db, [id]);
           }
           if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) {
@@ -418,8 +418,8 @@ export class DeletionService {
             captureIdSet.add(r.id);
           }
         }
-        if (hasTable(this.db, 'source_versions')) {
-          for (const r of this.db.prepare('SELECT capture_id FROM source_versions WHERE source_id IN (SELECT value FROM json_each(?))').all(srcJson) as Array<{ capture_id: string }>) {
+        if (hasTable(this.db, 'connector_sync_state')) {
+          for (const r of this.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ capture_id: string }>) {
             captureIdSet.add(r.capture_id);
           }
         }
@@ -627,8 +627,8 @@ export class DeletionService {
         if (delCaps.length && hasTable(this.db, 'file_control_state')) {
           this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(delCaps));
         }
-        if (delCaps.length && hasTable(this.db, 'source_heads')) {
-          this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(delCaps));
+        if (delCaps.length && hasTable(this.db, 'connector_sync_state')) {
+          this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text IN (SELECT value FROM json_each(?))").run(JSON.stringify(delCaps));
           onSourceHeadMarkedDeleted(this.db, delCaps);
         }
         if (delCaps.length && hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
@@ -647,7 +647,7 @@ export class DeletionService {
         finishMaterialsDeletion(this.db, preparedMat);
       }
 
-      // 10. Delete sources (both `source_connections` and v2 `sources`).
+      // 10. Delete sources (Clean v2 `sources`).
       const forgottenSourceIds: string[] = [];
       for (const sid of sourceIdSet) {
         let deleted = deleteSourceConnectionInTransaction(this.db, sid) > 0;

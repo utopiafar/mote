@@ -57,8 +57,8 @@ test('archive rejects forged future/deleted pointers and revision checksums atom
   const archive=structuredClone(original);mutate(archive);const {store:restored}=fixture(t);
   await assert.rejects(restored.importArchive(archive));
   assert.equal(restored.evidence(original.captures.map((c:any)=>c.id)).length,0);
-  assert.equal(restored.db.prepare('SELECT COUNT(*) AS n FROM source_versions').get()!.n,0);
-  assert.equal(restored.db.prepare('SELECT COUNT(*) AS n FROM source_heads').get()!.n,0);
+  assert.equal(restored.db.prepare("SELECT COUNT(*) AS n FROM connector_sync_state WHERE kind='source_version'").get()!.n,0);
+  assert.equal(restored.db.prepare("SELECT COUNT(*) AS n FROM connector_sync_state WHERE kind='source_head'").get()!.n,0);
  }
 });
 
@@ -134,7 +134,7 @@ test('a memory write failure rolls back source and memory metadata during archiv
  t.after(()=>{destination.close();rmSync(directory,{recursive:true,force:true});});
  const recover=rejectSqliteWrites(destination,'memories');await assert.rejects(destination.importArchive(store.exportArchive(1_000_000)),/Generated SQLite write failure/);
  assert.equal(destination.list().totalCount,0);
- assert.equal(destination.db.prepare('SELECT COUNT(*) AS n FROM source_connections').get()!.n,0);
+ assert.equal(destination.db.prepare("SELECT COUNT(*) AS n FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get()!.n,0);
  assert.equal(destination.db.prepare('SELECT COUNT(*) AS n FROM memories').get()!.n,0);
  assert.equal(destination.updates(0).items.length,0);recover();
 });

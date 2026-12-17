@@ -11,7 +11,7 @@ export function competingSqliteWrite(directory:string,value:string):'committed'|
   const db=new DatabaseSync(process.argv[1]);
   db.exec('PRAGMA busy_timeout=0');
   try{
-   db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run('generated-contention',process.argv[2]);
+   db.prepare('INSERT OR REPLACE INTO runtime_state(key,value) VALUES(?,?)').run('generated-contention',process.argv[2]);
    process.stdout.write('committed');
   }catch(error){if(error.errcode!==5)throw error;process.stdout.write('busy');}
   finally{db.close();}

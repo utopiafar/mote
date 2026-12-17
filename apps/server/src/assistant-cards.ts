@@ -246,8 +246,8 @@ export class AssistantCards {
    const sourceId=record.provenance?.sourceId;
    const checked=record.provenance?.layer==='reference'?review?.checks?.referenceSources:review?.checks?.contentSources;
    if(sourceId&&!checked?.has(sourceId)){
-    if(this.store.db.prepare(`SELECT 1 FROM source_connections WHERE id=? AND
-     (json_extract(json,'$.enabled')=0 OR (json_extract(json,'$.retention')='reference' AND ? IS NOT 'reference'))`)
+    if(this.store.db.prepare(`SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL AND
+     (json_extract(config_json,'$.enabled')=0 OR (json_extract(config_json,'$.retention')='reference' AND ? IS NOT 'reference'))`)
      .get(sourceId,record.provenance?.layer??null))return false;
     checked?.add(sourceId);
    }
@@ -857,8 +857,8 @@ export class AssistantCards {
   const cards=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r,COALESCE(MAX(seq),0) AS s,COALESCE(MAX(updated_at),'') AS u,COALESCE(SUM(CASE WHEN read_at IS NOT NULL THEN 1 ELSE 0 END),0) AS rd FROM assistant_cards").get() as {c:number;r:number;s:number;u:string;rd:number};
   const feedback=db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(seq),0) AS s FROM assistant_card_feedback').get() as {c:number;s:number};
   const insights=hasTable('insights')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM insights').get() as {c:number;r:number}:{c:0,r:0};
-  const sources=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
-  const sourceHeads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
+  const sources=hasTable('sources')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(config_json,'$.updatedAt')),'') AS u FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get() as {c:number;u:string}:{c:0,u:''};
+  const sourceHeads=hasTable('connector_sync_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS d FROM connector_sync_state WHERE kind='source_head'").get() as {c:number;d:number}:{c:0,d:0};
   const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
   const contexts=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
   const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
@@ -866,9 +866,9 @@ export class AssistantCards {
   const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};
   const accepted=hasTable('task_records')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r FROM task_records WHERE id IN (SELECT accepted_task_id FROM assistant_cards WHERE accepted_task_id IS NOT NULL)').get() as {c:number;r:number}:{c:0,r:0};
   const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
-  const settings=hasTable('settings')?db.prepare(`SELECT key,
+  const settings=hasTable('runtime_state')?db.prepare(`SELECT key,
    CASE WHEN key='background-model-authorization' THEN json_object('revision',json_extract(value,'$.revision'),'state',json_extract(value,'$.state'),'excludedSourceIds',json_extract(value,'$.excludedSourceIds')) ELSE value END AS value
-   FROM settings WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') ORDER BY key`).all() as {key:string;value:string}[]:[];
+   FROM runtime_state WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') AND key NOT LIKE 'wm:%' AND key NOT LIKE 'import_job:%' ORDER BY key`).all() as {key:string;value:string}[]:[];
   const timeZone=query.tz??query.scope.timeZone??'UTC';
   const bounds=feedWindow(query.window,timeZone,this.now());
   return sha256(canonicalRecipeJson({

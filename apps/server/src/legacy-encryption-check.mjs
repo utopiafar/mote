@@ -30,7 +30,7 @@ export function hasLegacyEncryptedSqliteState(db) {
   const tables = new Set(
     db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => String(row.name)),
   );
-  if (tables.has('settings') && db.prepare("SELECT 1 FROM settings WHERE key='content-key-id' LIMIT 1").get()) {
+  if (tables.has('runtime_state') && db.prepare("SELECT 1 FROM runtime_state WHERE key='content-key-id' LIMIT 1").get()) {
     return true;
   }
   const columnsByTable = new Map();

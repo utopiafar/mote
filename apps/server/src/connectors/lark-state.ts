@@ -24,7 +24,7 @@ export interface LarkDocumentState {
 export function larkSourceReadModel(store:Pick<Store,'db'>):LarkSourceReadModel {
   const {db}=store;
   return {
-    sourceExists:sourceId=>Boolean(db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId)),
+    sourceExists:sourceId=>Boolean(db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId)),
     forgotten:(sourceId,externalId)=>Boolean(db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${sourceId}:${externalId}`)),
   };
 }
@@ -53,8 +53,8 @@ export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId
         }
       }
     },
-    currentKinds:()=>db.prepare("SELECT json_extract(c.json,'$.source') AS kind,COUNT(*) AS count FROM source_heads h JOIN captures c ON c.id=h.capture_id WHERE h.source_id=? AND h.deleted=0 GROUP BY kind").all(sourceId) as {kind:string;count:number}[],
+    currentKinds:()=>db.prepare("SELECT json_extract(c.json,'$.source') AS kind,COUNT(*) AS count FROM connector_sync_state h JOIN captures c ON c.id=h.content_text WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 GROUP BY kind").all(sourceId) as {kind:string;count:number}[],
     sourceExists:()=>read.sourceExists(sourceId),
-    versionExists:externalId=>Boolean(db.prepare('SELECT 1 FROM source_versions WHERE source_id=? AND external_id=?').get(sourceId,externalId)),
+    versionExists:externalId=>Boolean(db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=?").get(sourceId,externalId)),
   };
 }

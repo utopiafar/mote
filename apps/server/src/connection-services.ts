@@ -63,7 +63,7 @@ function rows(store:Pick<Store,'db'>,sql:string){
   try{return store.db.prepare(sql).all() as {json:string}[];}catch{return [];}
 }
 function readSources(store:Pick<Store,'db'>):SourceConnection[]{
-  return rows(store,'SELECT json FROM source_connections ORDER BY id').flatMap(row=>{
+  return rows(store,"SELECT config_json AS json FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL ORDER BY id").flatMap(row=>{
     try{return [JSON.parse(row.json) as SourceConnection];}catch{return [];}
   });
 }
@@ -142,7 +142,7 @@ function readBuilds(store:Pick<Store,'db'>):BuildRecord[]{
   });
 }
 function readPluginRevision(store:Pick<Store,'db'>){
-  try{return Number((store.db.prepare("SELECT value FROM settings WHERE key='plugin-center-revision'").get() as {value?:string}|undefined)?.value??0);}catch{return 0;}
+  try{return Number((store.db.prepare("SELECT value FROM runtime_state WHERE key='plugin-center-revision'").get() as {value?:string}|undefined)?.value??0);}catch{return 0;}
 }
 function everyLabel(intervalMs:number|undefined){
   if(!intervalMs||!Number.isFinite(intervalMs)||intervalMs<1000)return;

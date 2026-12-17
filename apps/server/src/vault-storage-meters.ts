@@ -19,7 +19,7 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   }),
   'capture-intake':Object.freeze({
     captures:'length(CAST(json AS BLOB))',
-    source_connections:'length(CAST(json AS BLOB))',
+    sources:'length(CAST(config_json AS BLOB))',
   }),
   'conversations':Object.freeze({
     conversation_retired_roots:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+128',
@@ -35,9 +35,7 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     file_chunks:'length(CAST(text AS BLOB))+COALESCE(length(embedding),0)',
     file_versions:'length(CAST(manifest AS BLOB))',
   }),
-  'import-services':Object.freeze({
-    import_jobs:'length(CAST(json AS BLOB))',
-  }),
+  'import-services':Object.freeze({}),
   'materials':Object.freeze({
     context_annotations:'length(CAST(target_id AS BLOB))+length(CAST(note AS BLOB))+128',
     material_block_payloads:'length(CAST(text AS BLOB))',
@@ -46,7 +44,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     material_evidence:'128',
     material_evidence_dependencies:'128',
     material_members:'256',
-    material_memory_requests:'length(CAST(required_json AS BLOB))+COALESCE(length(CAST(binding_json AS BLOB)),0)+512',
     material_revisions:'length(CAST(manifest AS BLOB))+256',
   }),
   'memory-record-repository':Object.freeze({

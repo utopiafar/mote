@@ -39,12 +39,12 @@ export class MemoryRecipeSettings {
   }
   private key(sourceId?:string,scope?:MemoryRecipeDefaultScope){return sourceId===undefined?scope?scope+'-default':'default':'source:'+sourceId;}
   private sourceDefault(sourceId:string){
-    const source=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
+    const source=this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
     if(!source)return 'default';
     const value=JSON.parse(String(source.json));
     return isCaptureMemorySource(sourceId,value.deviceId)?'capture-default':value.kind==='lark-docs'?'lark-docs-default':'default';
   }
-  private source(sourceId?:string){if(sourceId!==undefined&&!this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId))throw new StoreError('Source not found',404);}
+  private source(sourceId?:string){if(sourceId!==undefined&&!this.store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId))throw new StoreError('Source not found',404);}
   selection(sourceId?:string,scope?:MemoryRecipeDefaultScope):MemoryRecipeBinding[]{
     const own=sourceId===undefined?undefined:this.stored(this.key(sourceId));
     if(own)return bindingsSchema.parse(JSON.parse(String(own.json)));

@@ -78,7 +78,7 @@ export function imageMaterialProjection(store:Store,id:string):ImageMaterialProj
  const stages=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='jobs'").get()?store.db.prepare("SELECT slot AS name,substr(kind,8) AS kind FROM jobs WHERE operation_id=? AND active=1 AND kind LIKE 'images.%'").all('image:'+id):[];
  const kinds=new Map(stages.map(row=>[String(row.name),String(row.kind)]));
  const jobs=store.db.prepare("SELECT revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE item_id=? AND kind='perception_job'").all(id).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
- const settings=store.db.prepare("SELECT value FROM settings WHERE key='perception-effective'").get();
+ const settings=store.db.prepare("SELECT value FROM runtime_state WHERE key='perception-effective'").get();
  let originalAvailable=false;
  if(input.hash){
   const original=input.adapter==='mote.capture-image'?store.db.prepare('SELECT blob_hash AS hash FROM captures WHERE id=?').get(id):{hash:fileProcessingObjectHash(store,id)};

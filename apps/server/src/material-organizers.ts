@@ -149,13 +149,13 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   };
   const sourceHead=()=>{
     if(!group.sourceId||!group.externalId)return;
-    const row=store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(group.sourceId,group.externalId) as {capture_id:string;deleted:number}|undefined;
+    const row=store.db.prepare("SELECT content_text AS capture_id,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(group.sourceId,group.externalId) as {capture_id:string;deleted:number}|undefined;
     return row&&!row.deleted&&(pinnedSourceHead===undefined||row.capture_id===pinnedSourceHead.id)?permit(pinnedSourceHead??capture(store,row.capture_id)):undefined;
   };
   const codingSession=()=>{
     if(!group.sourceId||!group.provider||!group.projectKey||!group.sessionId)return {records:[]};
-    const rows=store.db.prepare(`SELECT c.id FROM captures c JOIN source_heads h ON h.capture_id=c.id
-      WHERE h.source_id=? AND h.deleted=0 AND json_extract(c.json,'$.provenance.document.coding.provider')=?
+    const rows=store.db.prepare(`SELECT c.id FROM captures c JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=c.id
+      WHERE h.item_id=? AND h.current=1 AND json_extract(c.json,'$.provenance.document.coding.provider')=?
       AND json_extract(c.json,'$.provenance.document.coding.projectKey')=?
       AND json_extract(c.json,'$.provenance.document.coding.sessionId')=?
       ORDER BY c.captured_at DESC,c.id DESC`).all(group.sourceId,group.provider,group.projectKey,group.sessionId) as {id:string}[];
@@ -821,7 +821,7 @@ export class MaterialOrganizerRuntime {
       DROP TRIGGER IF EXISTS material_file_chunk_remove;`);
     // Installation may find an existing archive. Rebuild it deterministically
     // through backfill; only changes after installation count as new intake.
-    store.db.prepare("INSERT OR IGNORE INTO settings(key,value) SELECT 'material-organizer-cursor',CAST(coalesce(max(seq),0) AS TEXT) FROM changes").run();
+    store.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) SELECT 'material-organizer-cursor',CAST(coalesce(max(seq),0) AS TEXT) FROM changes").run();
     this.sourceItemRecipes=new SourceItemRecipeCatalog(store,sourceItem.version);
     this.ownsExecutor=!executor;this.executor=executor??new ExecutionEngine(store);
     const index=materials.bindIndexEngine(this.executor);this.ownedIndex=this.ownsExecutor?index:undefined;
@@ -922,7 +922,7 @@ export class MaterialOrganizerRuntime {
    * explicit manual selection can choose the newly ready image outputs. */
   private claimedImageRequirements(materialId:string,inputKey:string,proposed:string[]):string[]{
     if(!this.memoryWork||!proposed.some(key=>key==='image-original'||key.endsWith('/original-image')))return proposed;
-    const prior=this.store.db.prepare('SELECT source_required_json FROM material_memory_requests WHERE material_id=? AND input_key=? AND job_id IS NOT NULL ORDER BY rowid LIMIT 1').get(materialId,inputKey);
+    const prior=this.store.db.prepare("SELECT json_extract(metadata_json,'$.source_required_json') AS source_required_json FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=? AND content_text=? AND json_extract(metadata_json,'$.job_id') IS NOT NULL ORDER BY rowid LIMIT 1").get(materialId,inputKey);
     return prior?JSON.parse(String(prior.source_required_json)):proposed;
   }
   private reconcileOperationGenerations(){
@@ -940,7 +940,7 @@ export class MaterialOrganizerRuntime {
       if(own)db.exec('COMMIT');
     }catch(error){if(own)db.exec('ROLLBACK');throw error;}
   }
-  private cursor(){return Number(this.store.db.prepare("SELECT value FROM settings WHERE key='material-organizer-cursor'").get()?.value??0);}
+  private cursor(){return Number(this.store.db.prepare("SELECT value FROM runtime_state WHERE key='material-organizer-cursor'").get()?.value??0);}
   /** A fresh activation restores stale work once the change/backfill backlog is
    * empty. Groups fenced by quiesce or a recipe epoch keep their exact inputs;
    * a new generation revalidates them before anything can publish. */
@@ -1178,7 +1178,7 @@ export class MaterialOrganizerRuntime {
         const dependencies=[...(replacements.get(item.key)??[])].flatMap(key=>ids.has(key)?[ids.get(key)!]:[]);
         stepIds.push(this.executor.enqueue(`material-organizer:${item.key}`,ORGANIZER_STEP,item.input,{id:item.id,dependencies,generation:{slot:'organize',version:String(item.input.generation)}}));
       }
-      if(rows.length)db.prepare("INSERT INTO settings(key,value) VALUES('material-organizer-cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(rows.at(-1)!.seq));
+      if(rows.length)db.prepare("INSERT INTO runtime_state(key,value,updated_at) VALUES('material-organizer-cursor',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(String(rows.at(-1)!.seq),new Date().toISOString());
       if(backfill)db.prepare("UPDATE pipeline_work_queue SET content_text=?,current=?,updated_at=? WHERE id=? AND kind='mo_backfill' AND revision=?").run(
         String(backfillRows.at(-1)?.rowid??backfill.cursorRowid),backfillRows.length<batchSize?1:0,nowIso,`mo_bf:${backfill.id}`,backfill.version);
       db.exec('COMMIT');return {count:changedIds.length,stepIds};

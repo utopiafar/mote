@@ -47,10 +47,10 @@ export class NavStateReader {
       ['commitments',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_commitments'))],
       ['matters',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters'))],
       ['memory',composite(db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"))],
-      ['sources',sourced(db.prepare("SELECT COUNT(*) AS count,MAX(json_extract(json,'$.updatedAt')) AS latest FROM source_connections"))],
-      ['plugins',scalar(db.prepare("SELECT COALESCE(CAST(value AS INTEGER),0) AS value FROM settings WHERE key='plugin-center-revision'"))],
+      ['sources',sourced(db.prepare("SELECT COUNT(*) AS count,MAX(json_extract(config_json,'$.updatedAt')) AS latest FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL"))],
+      ['plugins',scalar(db.prepare("SELECT COALESCE(CAST(value AS INTEGER),0) AS value FROM runtime_state WHERE key='plugin-center-revision'"))],
     ]);
-    this.connections=db.prepare("SELECT EXISTS(SELECT 1 FROM source_connections WHERE COALESCE(json_extract(json,'$.enabled'),1)=1 AND json_extract(json,'$.status.state') IN ('permission_required','error')) AS value");
+    this.connections=db.prepare("SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value");
   }
   private report(error:unknown){try{this.dependencies.onError?.(error);}catch{/* A diagnostic observer cannot suppress the remaining badges. */}}
   private assign(badges:NavState['badges'],id:string,value:number|boolean){

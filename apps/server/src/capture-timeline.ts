@@ -36,7 +36,7 @@ export class CaptureTimeline {
   const metadata=this.store.db.prepare(`SELECT id,fingerprint,json_extract(json,'$.stateSeries') series${ocrInputs}
    FROM captures${filter.where} ORDER BY id`);
   for(const row of metadata.iterate(...filter.values))digest.update(JSON.stringify(row));
-  digest.update(String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM settings WHERE key='perception-effective'").get()?.enabled??''));
+  digest.update(String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled??''));
   // An excluded app can still be a real A → B → A session boundary.
   const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
   for(const row of this.store.db.prepare(`SELECT id,captured_at,COALESCE(json_extract(json,'$.appId'),'') AS app_id FROM captures WHERE json_extract(json,'$.source')='screen' AND captured_at>=? AND captured_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id`).iterate(...screenArgs))digest.update(JSON.stringify(row));

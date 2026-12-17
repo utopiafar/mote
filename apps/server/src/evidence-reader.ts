@@ -107,7 +107,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private assertOpen(){if(this.lifecycleDisposed)throw new StoreError('Evidence context reader is unavailable',503);}
   private isSourceTombstoned(sourceId?:string,externalId?:string):boolean {
     if(!sourceId||!externalId)return false;
-    return Boolean((this.dependencyTombstoneStatement??=this.store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?')).get(sourceId,externalId)?.deleted);
+    return Boolean((this.dependencyTombstoneStatement??=this.store.db.prepare("SELECT CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?")).get(sourceId,externalId)?.deleted);
   }
   /** The production Evidence owner binds this once, alongside its real ports. */
   bindDerivedMaterials(){this.releaseDerivedRead??=this.materials?.bindDerivedReadPolicy(material=>this.derivedMaterialAllowed(material,defaultEvidenceExposurePolicy));}
@@ -238,7 +238,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private hasMaterialSource(record:CaptureRecord,scope:Range,authored:ReadonlySet<string>){
     if(authored.has(record.id)||this.sourceItemMaterial(record,scope)||record.provenance?.document?.coding)return true;
     const sourceId=record.provenance?.sourceId;
-    return Boolean(sourceId&&record.source!=='screen'&&record.source!=='ui_page'&&this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId));
+    return Boolean(sourceId&&record.source!=='screen'&&record.source!=='ui_page'&&this.store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId));
   }
   materialAllowedForMemory(ref:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,required?:readonly string[],selectionReady?:boolean){
     return this.materials?.withReadMetadata(()=>{
@@ -358,10 +358,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       LEFT JOIN file_chunks chunk ON chunk.id=d.target_id
       LEFT JOIN captures c ON c.id=coalesce(chunk.capture_id,d.target_id)
       ${this.materials?'LEFT JOIN material_evidence e ON e.id=d.target_id LEFT JOIN material_heads h ON h.id=e.material_id':''}
-      JOIN source_connections s ON (s.id=json_extract(c.json,'$.provenance.sourceId') ${this.materials?'OR s.id=h.source_id':''})
+      JOIN sources s ON (s.id=json_extract(c.json,'$.provenance.sourceId') ${this.materials?'OR s.id=h.source_id':''}) AND json_extract(s.config_json,'$.id') IS NOT NULL
       WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
-       AND (json_extract(s.json,'$.enabled')=0
-        OR (json_extract(s.json,'$.retention')='reference' AND coalesce(json_extract(c.json,'$.provenance.layer'),'')!='reference'))`)
+       AND (json_extract(s.config_json,'$.enabled')=0
+        OR (json_extract(s.config_json,'$.retention')='reference' AND coalesce(json_extract(c.json,'$.provenance.layer'),'')!='reference'))`)
       .all(JSON.stringify(ids)).map(row=>String(row.memory_id)));
   }
   private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},cache?:Map<string,number>){
@@ -445,8 +445,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
     const del=this.store.deletionRevision();
     const mem=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number};
-    const src=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
-    const heads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
+    const src=hasTable('sources')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(config_json,'$.updatedAt')),'') AS u FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get() as {c:number;u:string}:{c:0,u:''};
+    const heads=hasTable('connector_sync_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS d FROM connector_sync_state WHERE kind='source_head'").get() as {c:number;d:number}:{c:0,d:0};
     const mats=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_heads").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
     const ctx=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
     const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
@@ -562,10 +562,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const release=releasedMemoryOriginal(this.store,id);if(!release||release.memoryFingerprints[memoryId]!==card.fingerprint||!withinEvidenceScope(release.record,scope))return false;
       if(!ownerArchive&&release.restoredArchive)return false;
       if(!ownerArchive&&(card.status!=='published'||Boolean(card.supersededBy)))return false;
-      const sourceId=release.record.provenance?.sourceId,source=sourceId?this.store.db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(sourceId):undefined;
+      const sourceId=release.record.provenance?.sourceId,source=sourceId?this.store.db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId):undefined;
       if(release.sourceRegistered&&(!source||source.kind!==release.sourceKind))return false;
       if(!ownerArchive){
-        const externalId=release.record.provenance?.externalId,head=sourceId&&externalId?this.store.db.prepare('SELECT capture_id FROM source_heads WHERE source_id=? AND external_id=?').get(sourceId,externalId):undefined;
+        const externalId=release.record.provenance?.externalId,head=sourceId&&externalId?this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(sourceId,externalId):undefined;
         if(head&&!release.identity.origins.includes(String(head.capture_id)))return false;
         if(release.file){let fileSource;try{fileSource=this.sources.getSource(release.file.sourceId);}catch{return false;}if(!fileSource.enabled||fileSource.retention==='reference')return false;}
       }
@@ -1077,7 +1077,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(pausedClaims.has(id))continue;
       const retired=historical&&retiredIds?.has(id)?retiredConversationRoot(this.store,id):undefined;
       if(retired){
-        const source=retired.scope.sourceId?db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(retired.scope.sourceId):undefined;
+        const source=retired.scope.sourceId?db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(retired.scope.sourceId):undefined;
         if(retired.sourceRegistered&&(!source||source.kind!==retired.scope.sourceKind))return false;
         if(!this.exposureAllows(retired.scope,policy))return false;
         continue;
@@ -1099,7 +1099,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(p.sourceId)||
       scope.evidenceIds!==undefined&&!scope.evidenceIds.includes(id)||!fileAttachmentAvailable(this.store,id,true))return false;
     if(mode==='historical'&&!this.files?.readableHistoricalFile(id))return false;
-    const head=this.store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);
+    const head=this.store.db.prepare("SELECT content_text AS capture_id,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(p.sourceId,p.externalId);
     if(!head||(mode==='tombstone'?head.capture_id!==id||!head.deleted:mode==='reference'?head.capture_id!==id||head.deleted:head.deleted))return false;
     let source:ReturnType<SourceStore['getSource']>;
     try{source=this.sources.getSource(p.sourceId);}catch{return false;}

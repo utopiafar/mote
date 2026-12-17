@@ -387,7 +387,7 @@ export class SourcePipelineRuntime {
     const nowIso = new Date().toISOString();
     db.exec('BEGIN IMMEDIATE');
     try {
-      const sourceRow = db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as { json: string } | undefined;
+      const sourceRow = db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json: string } | undefined;
       const source = sourceRow ? (JSON.parse(sourceRow.json) as SourceConnection) : undefined;
       let selected: SourcePipeline | undefined;
       if (value.pipelineId) {
@@ -431,7 +431,7 @@ export class SourcePipelineRuntime {
     try {
       const binding = this.binding(sourceId);
       if (!binding || binding.storage !== 'conversation') return true;
-      const row = this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as { json: string } | undefined;
+      const row = this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json: string } | undefined;
       return Boolean(row && this.selected(JSON.parse(row.json) as SourceConnection)?.storage === 'conversation');
     } catch {
       return false;
@@ -460,10 +460,10 @@ export class SourcePipelineRuntime {
     }
     db.exec('BEGIN IMMEDIATE');
     try {
-      const priorSource = db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as { json?: string } | undefined;
-      db.prepare("UPDATE source_connections SET json=json_set(json,'$.enabled',json('false')) WHERE id=?").run(sourceId);
+      const priorSource = db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json?: string } | undefined;
+      db.prepare("UPDATE sources SET enabled=0,config_json=json_set(config_json,'$.enabled',json('false')),updated_at=? WHERE id=?").run(new Date().toISOString(), sourceId);
       if (priorSource?.json) {
-        const nextSource = db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as { json?: string } | undefined;
+        const nextSource = db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as { json?: string } | undefined;
         onSourceConnectionChanged(db, sourceId, priorSource.json, nextSource?.json);
       }
       forgetRetiredConversationRoots(this.store, { sourceId });

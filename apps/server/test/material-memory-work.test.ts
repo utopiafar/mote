@@ -48,7 +48,7 @@ for(const planned of [false,true])test(`an oversized ${planned?'planned':'legacy
   await drain();
   advance(120000);await drain();
   assert.equal(attempts,1,'unchanged oversized input must not repeat a failed enqueue');
-  const row=store.db.prepare('SELECT job_id,error FROM material_memory_requests').get()!;
+  const row=store.db.prepare("SELECT json_extract(metadata_json,'$.job_id') AS job_id,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!;
   assert.equal(row.error,'memory_input_too_large');assert.equal(row.job_id,null);
   assert.equal(work.inputs.available('generated-source','large-original'),true);
   materials.publish(draft('Generated rebuilt selection'),{expectedRevision:material.revision});
@@ -63,7 +63,7 @@ for(const bounded of [false,true])test(`a changed model configuration parks ${bo
   const drain=(queue:MaterialMemoryWork)=>bounded?queue.drainBounded(runner,true):queue.drain(runner,true);
   await drain(work);await new Promise(resolve=>setImmediate(resolve));const job=fake.jobs.get('memory-1')!;job.status='waiting_for_model';job.errorCode='configuration_changed';fake.ran.length=0;advance(6000);
   await drain(work);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[],'a configuration mismatch must not restart automatically');
-  const row=store.db.prepare('SELECT ready_at,error,job_id FROM material_memory_requests').get()!;assert.equal(row.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(row.error,'memory_job_configuration_changed');
+  const row=store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER) AS ready_at,json_extract(metadata_json,'$.error') AS error,json_extract(metadata_json,'$.job_id') AS job_id FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!;assert.equal(row.ready_at,Number.MAX_SAFE_INTEGER);assert.equal(row.error,'memory_job_configuration_changed');
   const afterPark=fullReads,recovered=new MaterialMemoryWork(store,materials,()=>20000);for(let i=0;i<3;i++)await drain(recovered);unavailable=true;await drain(recovered);unavailable=false;await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[]);assert.equal(fullReads,afterPark,'parked or unavailable work must not repeatedly load the full Memory job');
   job.status='queued';delete job.errorCode;await drain(recovered);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,['memory-1']);assert.equal(fake.created.length,1);assert.equal(store.db.prepare('SELECT job_id FROM memory_input_authorizations').get()!.job_id,'memory-1');
 });
@@ -79,14 +79,14 @@ for(const bounded of [false,true])for(const prior of ['paused','failed'])test(`e
   const {store,materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner(),material=materials.publish(draft());receive('raw');work.observe(material.id,['source-body'],{inputKey:'raw',change:'source'});
   const drain=(queue:MaterialMemoryWork,enabled=true)=>bounded?queue.drainBounded(fake.runner,enabled):queue.drain(fake.runner,enabled);
   await drain(work);await new Promise(resolve=>setImmediate(resolve));fake.jobs.get('memory-1')!.status=prior;advance(6000);await drain(work);
-  assert.equal(store.db.prepare('SELECT ready_at FROM material_memory_requests').get()!.ready_at,Number.MAX_SAFE_INTEGER);
+  assert.equal(store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER) AS ready_at FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!.ready_at,Number.MAX_SAFE_INTEGER);
   fake.ran.length=0;
   const recovered=new MaterialMemoryWork(store,materials,()=>7000);
   await drain(recovered);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[],'terminal failures and pauses do not automatically retry');
   fake.jobs.get('memory-1')!.status='queued';
   await drain(recovered,false);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[],'disabled scheduling cannot launch an explicit resume');
   await drain(recovered);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,['memory-1']);assert.equal(fake.created.length,1);
-  const row=store.db.prepare('SELECT ready_at,error,job_id FROM material_memory_requests').get()!;
+  const row=store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER) AS ready_at,json_extract(metadata_json,'$.error') AS error,json_extract(metadata_json,'$.job_id') AS job_id FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!;
   assert.equal(row.job_id,'memory-1');assert.equal(row.error,null);assert.ok(Number(row.ready_at)<Number.MAX_SAFE_INTEGER);
   assert.equal(store.db.prepare('SELECT job_id FROM memory_input_authorizations').get()!.job_id,'memory-1','the existing claim is preserved');
 });
@@ -95,7 +95,7 @@ test('dormant queue rotation skips a full page of paused products and preserves 
   const {store,materials,work,draft,receive,advance}=fixture(t),fake=fakeRunner();
   for(let n=0;n<12;n++){const externalId='item-'+String(n).padStart(2,'0'),material=materials.publish({...draft(),id:materialId('generated-source',externalId),origin:{sourceId:'generated-source',externalId}});receive(externalId);work.observe(material.id,['source-body'],{inputKey:externalId,change:'source'});}
   work.drain(fake.runner,true,100);await new Promise(resolve=>setImmediate(resolve));for(const job of fake.jobs.values())job.status='paused';advance(6000);work.drain(fake.runner,true,100);fake.ran.length=0;
-  const rows=store.db.prepare('SELECT material_id,scope,job_id FROM material_memory_requests ORDER BY material_id,scope').all(),last=rows.at(-1)!;fake.jobs.get(String(last.job_id))!.status='queued';
+  const rows=store.db.prepare("SELECT item_id AS material_id,revision AS scope,json_extract(metadata_json,'$.job_id') AS job_id FROM pipeline_work_queue WHERE kind='material_memory_request' ORDER BY item_id,revision").all(),last=rows.at(-1)!;fake.jobs.get(String(last.job_id))!.status='queued';
   const recovered=new MaterialMemoryWork(store,materials,()=>7000);recovered.drain(fake.runner,true,10);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[]);recovered.drain(fake.runner,true,10);await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(fake.ran,[last.job_id]);
   const revoked=rows[0];fake.jobs.get(String(revoked.job_id))!.status='queued';store.db.prepare('UPDATE memory_input_authorizations SET authorized=0 WHERE job_id=?').run(revoked.job_id);
   recovered.drain(fake.runner,true,10);await new Promise(resolve=>setImmediate(resolve));assert.equal(fake.ran.includes(String(revoked.job_id)),false);
@@ -218,10 +218,10 @@ test('forgetting a material removes even unscheduled authorization state and can
   work.drain(fake.runner,true);await new Promise(resolve=>setImmediate(resolve));
   materials.forget(first.id);work.drain(fake.runner,false);
   assert.deepEqual(fake.cancelled,['memory-1']);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM material_memory_requests').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!.n,0);
   const second=materials.publish(draft());work.observe(second.id,['source-body'],{inputKey:'history',change:'rebuild'});
   materials.forget(second.id);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM material_memory_requests').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!.n,0);
 });
 
 test('a revoked grant cannot start a job between queue claim and asynchronous launch',async t=>{
@@ -326,7 +326,7 @@ test('pure attribution correction withdraws claimed and unclaimed work without r
   assert.equal(work.drain(fake.runner,true),1);await new Promise(resolve=>setImmediate(resolve));
   const receipt=store.db.prepare('SELECT * FROM memory_input_authorizations').get();
   const corrected=materials.correctContext(current.id,current.revision,'third_party');
-  assert.notEqual(corrected.revision,current.revision);assert.equal(store.db.prepare('SELECT count(*) n FROM material_memory_requests').get()!.n,0);
+  assert.notEqual(corrected.revision,current.revision);assert.equal(store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='material_memory_request'").get()!.n,0);
   work.drain(fake.runner,true);assert.deepEqual(fake.cancelled,['memory-1']);assert.deepEqual(store.db.prepare('SELECT * FROM memory_input_authorizations').get(),receipt);
   work.observe(corrected.id,['source-body'],{inputKey:'initial',change:'rebuild'});assert.equal(work.drain(fake.runner,true),0);
   current=materials.publish(draft('Generated new input'),{expectedRevision:corrected.revision});receive('second');work.observe(current.id,['source-body'],{inputKey:'second',change:'source'});
@@ -357,7 +357,7 @@ test('drainBounded parks owner-question waits, deduplicates runner.state in pack
   await work.drainBounded(runner,true);
   assert.equal(stateReads,1,'packed rows sharing one job_id read runner.state once');
   assert.deepEqual(fake.ran,['memory-1'],'in-flight job is not relaunched');
-  const rowsAfterActive=store.db.prepare('SELECT ready_at FROM material_memory_requests ORDER BY material_id').all() as {ready_at:number}[];
+  const rowsAfterActive=store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER) AS ready_at FROM pipeline_work_queue WHERE kind='material_memory_request' ORDER BY item_id").all() as {ready_at:number}[];
   assert.ok(rowsAfterActive.every(row=>row.ready_at>=60000),'in-flight rows extend ready_at to the active poll interval');
   // Transitioning to waiting_for_input (memory_owner_input_required) and settling resets ready_at immediately so the next tick parks both rows cleanly.
   fake.jobs.get('memory-1')!.status='waiting_for_input';
@@ -365,7 +365,7 @@ test('drainBounded parks owner-question waits, deduplicates runner.state in pack
   releaseRun();
   await new Promise(resolve=>setImmediate(resolve));
   await work.drainBounded(runner,true);
-  const parked=store.db.prepare('SELECT ready_at,error FROM material_memory_requests ORDER BY material_id').all() as {ready_at:number;error:string|null}[];
+  const parked=store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER) AS ready_at,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='material_memory_request' ORDER BY item_id").all() as {ready_at:number;error:string|null}[];
   assert.ok(parked.every(row=>row.ready_at===Number.MAX_SAFE_INTEGER&&row.error==='memory_job_memory_owner_input_required'));
   // Repeated drains while still waiting on owner input must not relaunch.
   advance(120000);await work.drainBounded(runner,true);
@@ -374,7 +374,7 @@ test('drainBounded parks owner-question waits, deduplicates runner.state in pack
   fake.jobs.get('memory-1')!.status='completed';
   delete fake.jobs.get('memory-1')!.errorCode;
   await work.drainBounded(runner,true);
-  const cleared=store.db.prepare('SELECT ready_at,error FROM material_memory_requests ORDER BY material_id').all() as {ready_at:number;error:string|null}[];
+  const cleared=store.db.prepare("SELECT CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER) AS ready_at,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='material_memory_request' ORDER BY item_id").all() as {ready_at:number;error:string|null}[];
   assert.ok(cleared.every(row=>row.ready_at===Number.MAX_SAFE_INTEGER&&row.error===null));
 });
 

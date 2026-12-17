@@ -59,7 +59,7 @@ export class SourceItemRecipeCatalog {
   }
   resolveForSourceId(sourceId:string):SourceItemRecipePin {
     sourceIdSchema.parse(sourceId);
-    const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as {json:string}|undefined;
+    const row=this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as {json:string}|undefined;
     if(!row)throw Error('Source item recipe source is unavailable');
     const value=JSON.parse(row.json) as Record<string,unknown>;
     if(value.id!==sourceId)throw Error('Source item recipe source identity changed');

@@ -37,13 +37,13 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
   const srcLark = { id: 'lark-docs', name: 'Feishu Docs', kind: 'lark', deviceId: 'cloud', platform: 'import', enabled: true };
   const srcExcluded = { id: 'private-diary', name: 'Private Diary', kind: 'custom', deviceId: 'mac', platform: 'macos', enabled: true };
   for (const s of [srcLocal, srcUpload, srcLark, srcExcluded]) {
-    store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(s.id, JSON.stringify(s));
+    store.db.prepare('INSERT INTO sources(id,kind,name,device_id,platform,enabled,excluded,config_json,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?)').run(s.id, s.kind, s.name, s.deviceId, s.platform, s.enabled ? 1 : 0, JSON.stringify(s), '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z');
   }
   store.db
-    .prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('background-model-authorization',?)")
+    .prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('background-model-authorization',?)")
     .run(JSON.stringify({ state: 'on', excludedSourceIds: ['private-diary'] }));
   store.db
-    .prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('sync-cursor-v1','cursor-42')")
+    .prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('sync-cursor-v1','cursor-42')")
     .run();
 
   const audioHash = '1'.repeat(64);
@@ -114,9 +114,9 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
     windowTitle: 'Architecture Doc', ocrText: '统一架构设计最终定稿',
     provenance: { sourceId: 'lark-docs', externalId: 'doc-1', revision: '2' },
   });
-  store.db.prepare("INSERT INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES('lark-docs','doc-1','1',?,'h1')").run(idSuperseded);
-  store.db.prepare("INSERT INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES('lark-docs','doc-1','2',?,'h2')").run(idLark);
-  store.db.prepare("INSERT INTO source_heads(source_id,external_id,capture_id,observed_at,deleted) VALUES('lark-docs','doc-1',?,'2026-10-12T09:00:00.000Z',0)").run(idLark);
+  store.db.prepare(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,'lark-docs','source_version','doc-1',?,'{"revision":"1","hash":"h1"}',1,'2026-10-12T08:00:00.000Z','2026-10-12T08:00:00.000Z')`).run('sv:' + JSON.stringify(['lark-docs', 'doc-1', '1']), idSuperseded);
+  store.db.prepare(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,'lark-docs','source_version','doc-1',?,'{"revision":"2","hash":"h2"}',1,'2026-10-12T09:00:00.000Z','2026-10-12T09:00:00.000Z')`).run('sv:' + JSON.stringify(['lark-docs', 'doc-1', '2']), idLark);
+  store.db.prepare(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,'lark-docs','source_head','doc-1',?,'{}',1,'2026-10-12T09:00:00.000Z','2026-10-12T09:00:00.000Z')`).run('sh:' + JSON.stringify(['lark-docs', 'doc-1']), idLark);
 
   // Excluded source item
   insertCapture(idExcluded, {

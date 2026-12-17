@@ -211,8 +211,8 @@ export class TranscriptRefinementService {
     if(this.cachedMode)return this.cachedMode;
     const dom=tryReadDomain(this.configService,audioConfigDomain);
     if(dom)return dom.refinement.mode;
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
-      const row=this.store.db.prepare("SELECT value FROM settings WHERE key='audio.refinement.mode'").get() as {value:string}|undefined;
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
+      const row=this.store.db.prepare("SELECT value FROM runtime_state WHERE key='audio.refinement.mode'").get() as {value:string}|undefined;
       if(row&&REFINEMENT_MODES.includes(row.value as RefinementMode))return row.value as RefinementMode;
     }
     return 'auto';
@@ -222,8 +222,8 @@ export class TranscriptRefinementService {
     this.cachedMode=mode;
     if(this.configService&&tryReadDomain(this.configService,audioConfigDomain)){
       void enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,refinement:{...cur.refinement,mode}}));
-    }else if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
-      this.store.db.prepare("INSERT INTO settings(key,value) VALUES('audio.refinement.mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(mode);
+    }else if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
+      this.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('audio.refinement.mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(mode);
     }
     return {mode};
   }

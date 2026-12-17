@@ -1,15 +1,16 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {sourceCaptureCurrentSql,sourceRegisteredSql} from './unified-storage.js';
 
 /** Host-owned SQL expressions only. Device-origin absence is an observation,
  * not a revocation of a previously retained file. */
 export const readableFileSql=(capture:string,allowPausedSource=false)=>`EXISTS (SELECT 1 FROM file_versions fv
   JOIN file_heads fh ON fh.capture_id=fv.capture_id
-  JOIN source_connections fs ON fs.id=fv.source_id
-  JOIN source_heads sh ON sh.source_id=fv.source_id AND sh.external_id=fv.external_id
-  WHERE fv.capture_id=${capture} ${allowPausedSource?'':`AND json_extract(fs.json,'$.enabled')=1
-    AND (json_extract(fs.json,'$.retention')!='reference' OR json_extract(fv.manifest,'$.item.layer')='reference')`}
-    AND (sh.capture_id=fv.capture_id AND sh.deleted=0 OR fh.origin_missing=1 AND sh.deleted=1
-      AND EXISTS(SELECT 1 FROM file_versions missing WHERE missing.capture_id=sh.capture_id AND missing.source_id=fv.source_id AND missing.external_id=fv.external_id)))`;
+  JOIN sources fs ON fs.id=fv.source_id AND ${sourceRegisteredSql('fs')}
+  JOIN connector_sync_state sh ON sh.kind='source_head' AND sh.item_id=fv.source_id AND sh.revision=fv.external_id
+  WHERE fv.capture_id=${capture} ${allowPausedSource?'':`AND json_extract(fs.config_json,'$.enabled')=1
+    AND (json_extract(fs.config_json,'$.retention')!='reference' OR json_extract(fv.manifest,'$.item.layer')='reference')`}
+    AND (sh.content_text=fv.capture_id AND sh.current=1 OR fh.origin_missing=1 AND sh.current=0
+      AND EXISTS(SELECT 1 FROM file_versions missing WHERE missing.capture_id=sh.content_text AND missing.source_id=fv.source_id AND missing.external_id=fv.external_id)))`;
 
 /** The SQL candidate and coverage counts must use the same attachment lineage
  * as fileAttachmentAvailable, before a vector worker sees any candidates. */
@@ -25,7 +26,7 @@ export function availableFileAttachmentSql(db:DatabaseSync,capture:string){
       AND json_extract(av.manifest,'$.item.document.attachmentOf.fileId')=original.id
       AND av.source_id=json_extract(parent.json,'$.provenance.sourceId')
       AND EXISTS(SELECT 1 FROM json_each(parent.json,'$.provenance.document.attachments') d WHERE json_extract(d.value,'$.id')=original.id)
-      AND (NOT EXISTS(SELECT 1 FROM source_versions pv WHERE pv.capture_id=parent.id) OR EXISTS(SELECT 1 FROM source_heads ph WHERE ph.capture_id=parent.id AND ph.deleted=0))
-      AND (NOT EXISTS(SELECT 1 FROM source_versions cv WHERE cv.capture_id=av.capture_id) OR EXISTS(SELECT 1 FROM source_heads ch WHERE ch.capture_id=av.capture_id AND ch.deleted=0)))
+      AND ${sourceCaptureCurrentSql('parent.id')}
+      AND ${sourceCaptureCurrentSql('av.capture_id')})
 )`;
 }

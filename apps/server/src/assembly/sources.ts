@@ -50,7 +50,7 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   routes.add('mote.coding',app=>mountCodingRoutes(app,{runtime:sourcePipelines,sources,store,isAvailable:()=>sourcePipelines.isAccepting()}));
   let filesForAccess:FileStore|undefined;
   const filesPlatform=createFilesSource({store,sources,archivedFiles:foundation.vault.archivedFiles,registerRoutes:registerFileRoutes,rawAccess:{
-    mayReadFileVersion:(_sourceId,id)=>{try{const current=filesForAccess;if(!current)return false;const version=current.version(id);return Boolean(version.object_hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&!store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(version.source_id,version.external_id)?.deleted);}catch{return false;}},
+    mayReadFileVersion:(_sourceId,id)=>{try{const current=filesForAccess;if(!current)return false;const version=current.version(id);return Boolean(version.object_hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current!==0);}catch{return false;}},
     mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false,
   }});
   resources.defer(()=>filesPlatform.close());

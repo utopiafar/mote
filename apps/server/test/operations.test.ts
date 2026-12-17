@@ -282,8 +282,7 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
 
 test('operations page returns 4-state counts, filters by group, and resolves safe import titles without reading step inputs',async t=>{
  const {store,engine,operations}=fixture(t);
- store.db.exec('CREATE TABLE IF NOT EXISTS import_jobs(id TEXT PRIMARY KEY,created_at TEXT,updated_at TEXT,json TEXT)');
- store.db.prepare('INSERT INTO import_jobs VALUES(?,?,?,?)').run('imp-title','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z',JSON.stringify({id:'imp-title',name:'Generated Notes Export.zip'}));
+ store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run('import_job:imp-title',JSON.stringify({id:'imp-title',name:'Generated Notes Export.zip'}),'2026-10-01T00:00:00Z');
  const runningOpStep=engine.enqueue('import:imp-title','fixture',{secret:'never leak'});
  store.db.prepare("UPDATE jobs SET state='running',attempts=1 WHERE id=?").run(runningOpStep);
  engine.enqueue('file:wait-1','fixture',{secret:'never leak'},{initial:{state:'waiting',attempts:0,availableAt:0}});

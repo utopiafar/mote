@@ -72,9 +72,8 @@ test('formal file activity follows exact original and import membership and drop
  sources.register({id:'generated-file-source',name:'Generated same title',kind:'custom',deviceId:'fixture',platform:'import'});
  const original=await sources.upsert('generated-file-source',{externalId:'original',revision:'1',observedAt:at,kind:'file',layer:'snapshot',text:'Generated original retained for relationship test'});
  const material=materials.publish({id:materialId('generated-file-source','formal'),kind:'mote.file',schemaVersion:1,title:'Generated same title',origin:{sourceId:'generated-file-source',externalId:'formal'},members:[{id:'original',kind:'capture',ref:'capture:'+original.id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated formal body',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
- store.db.exec('CREATE TABLE IF NOT EXISTS import_jobs(id TEXT PRIMARY KEY,created_at TEXT,updated_at TEXT,json TEXT)');
  for(const [id,captureId] of [['generated-selected',original.id],['generated-other','00000000-0000-4000-8000-000000009999']]){
-  store.db.prepare('INSERT INTO import_jobs VALUES(?,?,?,?)').run(id,at,at,JSON.stringify({id,name:'Generated same title',status:'completed',captureIds:[captureId],progress:{total:1,processed:1,imported:1}}));
+  store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run('import_job:'+id,JSON.stringify({id,name:'Generated same title',status:'completed',captureIds:[captureId],progress:{total:1,processed:1,imported:1}}),at);
   engine.enqueue('import:'+id,'fixture',{jobId:id});engine.enqueue('file:'+captureId,'fixture',{captureId});
  }
  const ids=['import:generated-selected','file:'+original.id];
@@ -101,7 +100,7 @@ test('owner clarification counts as needs input in cards and branches, and legac
   INSERT INTO activity_memory_batches VALUES('${batch.id}','${job.id}');
   INSERT INTO activity_memory_coverage VALUES('${batch.id}','needs_owner_input');
   INSERT INTO activity_input_grants VALUES('${ref}');
-  INSERT INTO settings(key,value) VALUES('activity-permission-epoch','legacy'),('activity-permission-policy','{"enabled":true,"modelProfileId":null}');
+  INSERT INTO runtime_state(key,value) VALUES('activity-permission-epoch','legacy'),('activity-permission-policy','{"enabled":true,"modelProfileId":null}');
   CREATE TRIGGER activity_memory_batch_update AFTER UPDATE OF json ON memory_batches BEGIN UPDATE activity_memory_coverage SET state='needs_owner_input' WHERE batch_id=new.id; END;
   CREATE TEMP TRIGGER activity_memory_job_insert AFTER INSERT ON memory_jobs BEGIN SELECT 1; END;`);
  const legacyStep='legacy-activity-step',now=Date.now();
@@ -109,7 +108,7 @@ test('owner clarification counts as needs input in cards and branches, and legac
  const reopened=new ActivityProjection(store,new Operations(store));assertQuestion(reopened);
  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'activity_memory_%' OR name IN ('activity_input_grants','activity_batches','activity_intake_receipts','activity_structured_heads')").get()!.n,0,'all legacy tables and main triggers are dropped');
  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'activity_memory_%'").get()!.n,0,'all legacy temp triggers are dropped');
- assert.equal(store.db.prepare("SELECT count(*) n FROM settings WHERE key IN ('activity-permission-epoch','activity-permission-policy')").get()!.n,0,'legacy permission settings are deleted');
+ assert.equal(store.db.prepare("SELECT count(*) n FROM runtime_state WHERE key IN ('activity-permission-epoch','activity-permission-policy')").get()!.n,0,'legacy permission settings are deleted');
  assert.equal(engine.get(legacyStep)?.state,'cancelled');assert.equal(engine.get(legacyStep)?.error,'activity_retired');
  // Idempotent second retirement leaves the clean vault untouched.
  retireLegacyActivityState(store);
@@ -134,7 +133,7 @@ test('formal material receipts count one record across synthetic evidence, parti
  store.db.exec('BEGIN');work.inputs.receive({sourceId:'generated-source',inputKey:'raw-one',scope:'first'});work.inputs.receive({sourceId:'generated-source',inputKey:'raw-one',scope:'second'});work.inputs.receive({sourceId:'generated-source',inputKey:'not-yet-assigned',scope:'first'});store.db.exec('COMMIT');
  work.observe(material.id,['body'],{inputKey:'raw-one',change:'source'});
  const job=insertJob(store,{id:'generated-job',evidenceIds:refs,materialInputs:[pin],automaticGrant:{sourceId:'generated-source',inputKey:'raw-one',scope:'first'}});
- store.db.prepare('UPDATE material_memory_requests SET job_id=? WHERE material_id=?').run(job.id,material.id);
+ store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.job_id',?) WHERE kind='material_memory_request' AND item_id=?").run(job.id,material.id);
  const parent=insertBatch(store,job.id,{id:'parent',status:'completed',evidenceRanges:refs.map(id=>({id,offset:0,length:10})),supersededBy:['first-leaf','second-leaf'],coverage:refs.map((id,index)=>({id,key:String(index),offset:0,length:10,fingerprint:pin.fingerprint,state:'needs_context',memoryIds:[]}))});
  insertBatch(store,job.id,{id:'first-leaf',status:'completed',evidenceRanges:[{id:refs[0],offset:0,length:10}],coverage:[{id:refs[0],key:'first',offset:0,length:10,fingerprint:pin.fingerprint,state:'checked',memoryIds:[]}]});
  const second=insertBatch(store,job.id,{id:'second-leaf',index:1,status:'pending',evidenceRanges:[{id:refs[1],offset:0,length:10}],coverage:[{id:refs[1],key:'second',offset:0,length:10,fingerprint:pin.fingerprint,state:'pending',memoryIds:[]}]});
@@ -168,8 +167,7 @@ test('an import Memory goal cannot count unrelated receipts or cross-source link
  for(const id of ['shared-source','unrelated-source'])sources.register({id,name:id,kind:'custom',deviceId:'fixture',platform:'import'});
  const ref=(await sources.upsert('shared-source',{externalId:'imported-one',revision:'1',observedAt:at,kind:'file',layer:'snapshot',text:'Generated import manifest fixture'})).id;
  store.db.exec('BEGIN');inputs.receive({sourceId:'shared-source',inputKey:'imported-one',captureId:ref});inputs.receive({sourceId:'shared-source',inputKey:'other-import'});inputs.receive({sourceId:'unrelated-source',inputKey:'linked-elsewhere'});store.db.exec('COMMIT');
- store.db.exec('CREATE TABLE IF NOT EXISTS import_jobs(id TEXT PRIMARY KEY,created_at TEXT,updated_at TEXT,json TEXT)');
- store.db.prepare('INSERT INTO import_jobs VALUES(?,?,?,?)').run('selected-import',at,at,JSON.stringify({id:'selected-import',name:'Selected generated import',captureIds:[ref]}));
+ store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run('import_job:selected-import',JSON.stringify({id:'selected-import',name:'Selected generated import',captureIds:[ref]}),at);
  const job=insertJob(store,{id:'selected-job',importJobId:'selected-import',status:'completed',evidenceIds:[ref],automaticGrant:{sourceId:'shared-source',inputKey:'imported-one',scope:'memory.default'}});
  store.db.exec('BEGIN');inputs.claim('shared-source','imported-one',job.id);store.db.exec('COMMIT');insertBatch(store,job.id,{id:'import-leaf',status:'completed',evidenceRanges:[{id:ref,offset:0,length:10}]});
  insertJob(store,{id:'unrelated-cross-source',status:'queued',evidenceIds:[],automaticGrants:[{sourceId:'shared-source',inputKey:'other-import',scope:'memory.default'},{sourceId:'unrelated-source',inputKey:'linked-elsewhere',scope:'memory.default'}]});

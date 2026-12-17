@@ -68,7 +68,7 @@ export class MaterialCatalog {
     if(position&&(position.scope!==scope||position.generation!==generation))throw new StoreError('Library cursor changed; restart browsing',409);
     const page=this.materials.list({...filter,limit:filter.limit??24,cursor:position?.inner,order:'source'});
     // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
-    const sources=this.materials.store.db.prepare(`SELECT h.source_id id,COUNT(*) count,json_extract(s.json,'$.name') label FROM material_heads h LEFT JOIN source_connections s ON s.id=h.source_id WHERE h.retired=0 AND h.sequence>=h.min_visible_sequence GROUP BY h.source_id ORDER BY h.source_id LIMIT 201`).all();
+    const sources=this.materials.store.db.prepare(`SELECT h.source_id id,COUNT(*) count,json_extract(s.config_json,'$.name') label FROM material_heads h LEFT JOIN sources s ON s.id=h.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL WHERE h.retired=0 AND h.sequence>=h.min_visible_sequence GROUP BY h.source_id ORDER BY h.source_id LIMIT 201`).all();
     const facets:LibrarySourceFacet[]=sources.slice(0,200).map(s=>({id:String(s.id),label:String(s.label??s.id).slice(0,120),count:Number(s.count)}));
     return {...this.registry.describe(),items:page.items,sources:facets,sourcesTruncated:sources.length>200,nextCursor:page.nextCursor?this.seal({scope,generation,inner:page.nextCursor}):null};
   }

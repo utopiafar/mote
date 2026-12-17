@@ -42,15 +42,15 @@ export function importMemoryProgress(store:Store,captureIds:readonly string[]):I
   const progress:ImportMemoryProgress={total:new Set(captureIds).size,receipts:0,completed:0,pending:0,running:0,failed:0,waitingForModel:0,paused:0,cancelled:0,disabled:0,unavailable:0,superseded:0,jobIds:[]};
   const records=new Map<string,State[]>(),jobs=new Set<string>(),receipts=new Set<string>(),jobValues=new Map<string,Job>();
   // json_each keeps large imports within SQLite's bound-parameter limit.
-  const rows=store.db.prepare(`SELECT DISTINCT original.value AS id,c.id AS present,h.capture_id AS current_id,
-    a.source_id,a.input_key,a.scope,a.authorized,a.revoked_at,a.job_id,j.json,r.error
+  const rows=store.db.prepare(`SELECT DISTINCT original.value AS id,c.id AS present,h.content_text AS current_id,
+    a.source_id,a.input_key,a.scope,a.authorized,a.revoked_at,a.job_id,j.json,json_extract(r.metadata_json,'$.error') AS error
     FROM json_each(?) original LEFT JOIN captures c ON c.id=original.value
-    LEFT JOIN source_versions v ON v.capture_id=c.id
-    LEFT JOIN source_heads h ON h.source_id=v.source_id AND h.external_id=v.external_id
+    LEFT JOIN connector_sync_state v ON v.kind='source_version' AND v.content_text=c.id
+    LEFT JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision
     LEFT JOIN memory_input_authorizations a ON a.capture_id=c.id
     LEFT JOIN memory_jobs j ON j.id=a.job_id
-    LEFT JOIN material_memory_requests r ON r.input_key=a.input_key AND r.scope=a.scope
-      AND EXISTS(SELECT 1 FROM material_heads m WHERE m.id=r.material_id AND m.source_id=a.source_id)`)
+    LEFT JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.content_text=a.input_key AND r.revision=a.scope
+      AND EXISTS(SELECT 1 FROM material_heads m WHERE m.id=r.item_id AND m.source_id=a.source_id)`)
     .all(JSON.stringify([...new Set(captureIds)]));
   for(const row of rows)if(row.job_id&&row.json&&!jobValues.has(String(row.job_id)))jobValues.set(String(row.job_id),JSON.parse(String(row.json)) as Job);
   const packageIds=[...jobValues].filter(([,job])=>job.workPackage).map(([id])=>id),batches=new Map<string,Batch[]>(),checkpointKeys=new Set<string>();

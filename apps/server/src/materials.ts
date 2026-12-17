@@ -226,7 +226,7 @@ export class MaterialStore {
 
   /** The current `context_annotations` row and source record own attribution. */
   private resolveContext(id:string,sourceId:string,correction?:AttributionContext['correction']):AttributionContext {
-    const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
+    const row=this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
     const source=row?JSON.parse(String(row.json)):undefined;
     const sourceAnnotation=this.annotations.get('source',sourceId);
     const sourceOwnerRel=sourceAnnotation?.ownerRelation!==undefined&&sourceAnnotation.ownerRelation!==null

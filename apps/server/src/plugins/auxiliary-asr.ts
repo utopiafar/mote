@@ -59,13 +59,13 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
   let active=true;
   const configService=options?.configService;
   const settingsKey=(key:string)=>`audio.auxiliaryAsr.${key}`;
-  const hasSettings=()=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get());
+  const hasSettings=()=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get());
   let override:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string}={};
-  const readFallback=(key:string)=>hasSettings()?((store.db.prepare('SELECT value FROM settings WHERE key=?').get(settingsKey(key)) as {value:string}|undefined)?.value):undefined;
+  const readFallback=(key:string)=>hasSettings()?((store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(settingsKey(key)) as {value:string}|undefined)?.value):undefined;
   const writeFallback=(key:string,value:string|undefined)=>{
     if(!hasSettings())return;
-    if(value===undefined)store.db.prepare('DELETE FROM settings WHERE key=?').run(settingsKey(key));
-    else store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingsKey(key),value);
+    if(value===undefined)store.db.prepare('DELETE FROM runtime_state WHERE key=?').run(settingsKey(key));
+    else store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingsKey(key),value);
   };
   const currentRaw=()=>{
     const dom=tryReadDomain(configService,audioConfigDomain)?.auxiliaryAsr;

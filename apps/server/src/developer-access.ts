@@ -278,7 +278,7 @@ export class DeveloperAccessHost {
   }
 
   private sourceKind(sourceId:string){
-    const row=this.options.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId) as {json:string}|undefined;
+    const row=this.options.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as {json:string}|undefined;
     if(!row)return undefined;
     try{return String((JSON.parse(String(row.json)) as {kind?:unknown}).kind??'');}catch{return undefined;}
   }

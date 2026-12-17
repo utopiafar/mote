@@ -374,7 +374,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const directImageAllowed=(id:string)=>{
     try{const image=directImage(id),version=files.version(id);
       return Boolean(image&&version.object_hash===image.hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&
-        !store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(version.source_id,version.external_id)?.deleted);
+        store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current!==0);
     }catch{return false;}
   };
   const baseReader:ContextReader={...archiveReader,

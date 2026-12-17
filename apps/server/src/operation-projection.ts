@@ -163,18 +163,18 @@ function parseAncestors(raw:string|undefined|null):AncestorEntry[]{
 }
 
 export function syncActionJobForStep(db:DatabaseSync,stepId:string){
- const hasActions=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_jobs'").get());
- if(!hasActions)return;
+ const hasQueue=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_work_queue'").get());
+ if(!hasQueue)return;
  const row=db.prepare('SELECT kind,state,attempts,input FROM jobs WHERE id=?').get(stepId) as {kind?:string;state?:string;attempts?:number;input?:string}|undefined;
  if(!row||row.kind!=='actions.extract'||!row.input)return;
  const status=row.state==='waiting'?'pending':row.state==='succeeded'?'completed':row.state;
- db.prepare("UPDATE action_jobs SET status=?,attempts=? WHERE key=json_extract(?,'$.jobKey')").run(status??'pending',Number(row.attempts??0),row.input);
+ db.prepare("UPDATE pipeline_work_queue SET revision=?,metadata_json=json_set(metadata_json,'$.attempts',?),updated_at=? WHERE id='aj:'||json_extract(?,'$.jobKey') AND kind='action_job'").run(status??'pending',Number(row.attempts??0),new Date().toISOString(),row.input);
 }
 export function publishStepOperationChanges(db:DatabaseSync,stepId:string){
  const row=db.prepare('SELECT operation_id,ancestors_json,active,kind,state,attempts,input FROM jobs WHERE id=?').get(stepId) as {operation_id?:string;ancestors_json?:string;active?:number;kind?:string;state?:string;attempts?:number;input?:string}|undefined;
- if(row?.kind==='actions.extract'&&row.input&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_jobs'").get()){
+ if(row?.kind==='actions.extract'&&row.input&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_work_queue'").get()){
   const status=row.state==='waiting'?'pending':row.state==='succeeded'?'completed':row.state;
-  db.prepare("UPDATE action_jobs SET status=?,attempts=? WHERE key=json_extract(?,'$.jobKey')").run(status??'pending',Number(row.attempts??0),row.input);
+  db.prepare("UPDATE pipeline_work_queue SET revision=?,metadata_json=json_set(metadata_json,'$.attempts',?),updated_at=? WHERE id='aj:'||json_extract(?,'$.jobKey') AND kind='action_job'").run(status??'pending',Number(row.attempts??0),new Date().toISOString(),row.input);
  }
  if(!row?.operation_id||!row.active)return;
  publishOperationChangeDb(db,row.operation_id);

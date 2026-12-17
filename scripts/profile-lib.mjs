@@ -507,8 +507,10 @@ export async function verifiedBackup(backup) {
   try {
     const hasTable=name=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
     const settings=hasTable('settings');
+    const runtimeState=hasTable('runtime_state');
     const isV2=hasTable('schema_meta')&&db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value==='2';
-    const isEpoch7=settings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7';
+    const isEpoch7=(runtimeState&&db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()?.value==='7')
+      ||(settings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7');
     if (!isV2 && !isEpoch7) throw Error('Unsupported backup database epoch; existing destination data was not changed');
     if (hasLegacyEncryptedSqliteState(db)) throw Error(LEGACY_ENCRYPTION_ERROR);
     const hasAssetRefs=hasTable('asset_references');

@@ -33,7 +33,7 @@ export function retainedConversationResult(result:QueryResult):QueryResult {
 function identity(store:EvidenceStore,id:string):{root:RetiredConversationRoot;expiresAt:string|null}|undefined {
  const db=store.db,record=store.evidenceMetadata([id])[0],hasMaterials=table(store,'material_heads');
  const sourceKind=(sourceId:string|undefined,fallback:string)=>{
-  const source=sourceId?db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(sourceId):undefined;
+  const source=sourceId?db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId):undefined;
   return {kind:source?String(source.kind):fallback,registered:Boolean(source)};
  };
  const formal=hasMaterials?(record?.provenance?.sourceId&&record.provenance.externalId?
@@ -88,7 +88,7 @@ export function unavailableHistoryEvidence(store:EvidenceStore,ids:readonly stri
   if(retiredConversationRoot(store,id))return true;
   const chunk=db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id),captureId=chunk?String(chunk.capture_id):id;
   const capture=store.evidenceMetadata([captureId])[0];
-  if(capture){const p=capture.provenance;return Boolean(capture.privacy.excluded||p?.deleted||p?.sourceId&&p.externalId&&db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId)?.deleted);}
+  if(capture){const p=capture.provenance;return Boolean(capture.privacy.excluded||p?.deleted||p?.sourceId&&p.externalId&&db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(p.sourceId,p.externalId)?.current===0);}
   const anchor=materials?db.prepare('SELECT h.retired FROM material_evidence e JOIN material_heads h ON h.id=e.material_id WHERE e.id=?').get(id):undefined;
   return !anchor||Boolean(anchor.retired);
  });

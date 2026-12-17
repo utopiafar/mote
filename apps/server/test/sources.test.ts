@@ -74,7 +74,7 @@ test('registered source capabilities distinguish one-time imports without changi
   assert.equal(store.evidence([ack.id])[0].ocrText,'');
   assert.equal(sources.update(source.id,{enabled:false}).capabilities?.initialBody,'metadata-only');
   assert.equal(sources.getSource(source.id).capabilities?.codingEvidenceFieldsVersion,kind==='coding-agent'?1:undefined);
-  assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(source.id)!.json)).capabilities,undefined);
+  assert.equal(JSON.parse(String(store.db.prepare('SELECT config_json AS json FROM sources WHERE id=?').get(source.id)!.json)).capabilities,undefined);
  }
  const android=sources.register({id:'cap-android',name:'Generated Android',kind:'local-files',deviceId:'cap-device',platform:'android',retention:'reference'});
  assert.equal(android.capabilities?.readOriginal,'none');assert.equal(android.capabilities?.listening,'polling');
@@ -99,7 +99,7 @@ test('source coverage remains independent of execution, validates completion and
  assert.equal(sources.getSource('fixture').status?.coverage,undefined,'legacy sources have unknown coverage');
  sources.reportStatus('fixture',{state:'idle',coverage:{...coverage,limitations:[...coverage.limitations]}});
  for(const state of ['syncing','idle','error'] as const){sources.reportStatus('fixture',{state});assert.equal(sources.getSource('fixture').status?.state,state);assert.deepEqual(sources.getSource('fixture').status?.coverage,coverage);}
- assert.equal(JSON.parse(String(store.db.prepare("SELECT json FROM source_connections WHERE id='fixture'").get()!.json)).status.coverage.remaining,null);
+ assert.equal(JSON.parse(String(store.db.prepare("SELECT config_json AS json FROM sources WHERE id='fixture'").get()!.json)).status.coverage.remaining,null);
  const restored=new SourceStore(store);assert.deepEqual(restored.getSource('fixture').status?.coverage,coverage,'the persisted status retains unknown remaining work');
  for(const invalid of [{state:'complete',remaining:null,limitations:[]},{state:'complete',remaining:0,failed:1,limitations:[]},{state:'complete',remaining:0,limitations:['content_partial']},{window:{from:'2026-11-16T00:00:00.000Z',to:coverage.window.to}}])assert.throws(()=>restored.reportStatus('fixture',{state:'idle',coverage:{...coverage,...invalid} as any}));
  const complete={...coverage,state:'complete' as const,remaining:0,limitations:[]};restored.reportStatus('fixture',{state:'idle',coverage:complete});
@@ -125,6 +125,6 @@ test('host-only sync scope versions fence ABA status writes and advance only for
  assert.equal(sources.getSource('fixture').syncPolicyVersion,policy+2,'reauthorization withdraws the read generation without changing the approved history policy');
  const restored=new SourceStore(store);assert.equal(restored.getSource('fixture').syncPolicyVersion,policy+2);assert.equal(restored.getSource('fixture').syncScopeVersion,version+3);
  // A failed owner policy write cannot commit just one of the two versions.
- store.db.exec("CREATE TRIGGER generated_policy_failure BEFORE UPDATE ON source_connections WHEN new.id='fixture' BEGIN SELECT RAISE(ABORT,'generated owner policy failure'); END");
+ store.db.exec("CREATE TRIGGER generated_policy_failure BEFORE UPDATE ON sources WHEN new.id='fixture' BEGIN SELECT RAISE(ABORT,'generated owner policy failure'); END");
  assert.throws(()=>sources.update('fixture',{initialSync:'new_only'}),/generated owner policy failure/);store.db.exec('DROP TRIGGER generated_policy_failure');assert.equal(restored.getSource('fixture').syncScopeVersion,version+3);assert.equal(restored.getSource('fixture').syncPolicyVersion,policy+2);
 });

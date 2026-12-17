@@ -37,7 +37,7 @@ export function registerLibrarySourceView(app:FastifyInstance,{store,sources,mat
       }
     }catch(error){if(q.cursor&&error instanceof StoreError)throw new StoreError('Invalid library cursor',409);throw error;}
     const matches=q.candidates.map(candidate=>{
-      const version=store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(candidate.sourceId,candidate.externalId,candidate.revision);
+      const version=store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(candidate.sourceId,candidate.externalId,candidate.revision);
       const row=version&&(!candidate.captureId||candidate.captureId===version.capture_id)?original(String(version.capture_id)):undefined;
       const exact=row&&row.sourceId===candidate.sourceId&&row.externalId===candidate.externalId&&row.revision===candidate.revision&&row.deviceId===candidate.deviceId;
       return {...candidate,state:exact?'readable':'unavailable',...(exact?{original:row}:{})};

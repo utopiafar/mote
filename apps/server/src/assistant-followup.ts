@@ -353,11 +353,11 @@ export class AssistantFollowup {
  }
  private pruneSettledAutomaticFollowups(){
   const db=this.store.db;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return;
-  if(db.prepare('SELECT 1 FROM settings WHERE key=?').get(AssistantFollowup.SETTLED_PRUNE_KEY))return;
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return;
+  if(db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(AssistantFollowup.SETTLED_PRUNE_KEY))return;
   const ops=db.prepare("SELECT DISTINCT operation_id FROM task_records WHERE operation_id LIKE 'assistant-followup:%' AND kind='assistant.followup' AND state IN ('succeeded','cancelled','stale')").all() as {operation_id:string}[];
   for(const {operation_id} of ops)this.pruneSettledAutomaticFollowup(operation_id);
-  db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(AssistantFollowup.SETTLED_PRUNE_KEY,'1');
+  db.prepare('INSERT OR REPLACE INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run(AssistantFollowup.SETTLED_PRUNE_KEY,'1',new Date().toISOString());
  }
  private resolveTimeZone(explicit?:string,scopeZone?:string){
   return explicit??scopeZone??this.defaultTimeZone?.();
@@ -674,8 +674,8 @@ export class AssistantFollowup {
    return this.store.db.prepare(`WITH RECURSIVE versions(capture_id,previous) AS (
     SELECT capture_id,json_extract(manifest,'$.previousRevision') FROM file_versions WHERE capture_id=?
     UNION SELECT v.capture_id,json_extract(v.manifest,'$.previousRevision') FROM file_versions v
-     JOIN source_versions s ON s.capture_id=v.capture_id JOIN versions p ON s.revision=p.previous
-     WHERE s.source_id=? AND s.external_id=?) SELECT capture_id FROM versions WHERE capture_id!=?`)
+     JOIN connector_sync_state s ON s.kind='source_version' AND s.content_text=v.capture_id JOIN versions p ON json_extract(s.metadata_json,'$.revision')=p.previous
+     WHERE s.item_id=? AND s.revision=?) SELECT capture_id FROM versions WHERE capture_id!=?`)
     .all(value.current.captureId,value.sourceId,value.externalId,value.current.captureId).map(row=>String(row.capture_id));
   })),historical:string[]=[],checkedRoots=new Set<string>();
   // A saved owner answer can supersede a Material's attribution without
@@ -929,9 +929,9 @@ export class AssistantFollowup {
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};
   // A completed analysis may have committed immediately before a restart.
   // The saved result completes the change records without another model request or publication.
-  const pending=this.store.db.prepare(`SELECT f.id,b.id batch_id,COUNT(DISTINCT w.task_id) work_count FROM assistant_change_work w JOIN task_records c ON c.id=w.task_id
-   JOIN task_records b ON b.id=w.started_batch JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE c.state IN ('running','blocked') AND f.kind='assistant.followup'
+  const pending=this.store.db.prepare(`SELECT f.id,b.id batch_id,COUNT(DISTINCT w.item_id) work_count FROM pipeline_work_queue w JOIN task_records c ON c.id=w.item_id
+   JOIN task_records b ON b.id=w.revision AND w.revision!='' JOIN task_records f ON f.operation_id=b.operation_id
+   WHERE w.kind='assistant_change_work' AND c.state IN ('running','blocked') AND f.kind='assistant.followup'
    GROUP BY f.id,b.id`).all() as {id:string;batch_id:string;work_count:number}[];
   // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
   // run before reopening the batch and follow-up evidence in a fresh read.
@@ -979,7 +979,7 @@ export class AssistantFollowup {
    }
    if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
    try{
-    const completedWorkIds=(this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId) as {task_id:string}[]).map(entry=>entry.task_id);
+    const completedWorkIds=(this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId) as {task_id:string}[]).map(entry=>entry.task_id);
     const result=await this.finish(task.id,active);
     await yieldTurn();active();
     changes.complete(batchId,result);
@@ -998,7 +998,7 @@ export class AssistantFollowup {
     if(!released.length&&canSplit&&this.control?.view().state==='on'&&error instanceof StoreError&&error.statusCode===409){
      const reason=followupRejectReason(error);
      if(recoverableConflictReasons.has(reason)){
-      const workRow=this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').get(batchId) as {task_id:string}|undefined;
+      const workRow=this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").get(batchId) as {task_id:string}|undefined;
       const used=workRow?(this.conflictRetries.get(workRow.task_id)??0):automaticConflictMaxRetries;
       if(workRow&&used<automaticConflictMaxRetries){
        const retriedIds=changes.releaseBlockedBatch(batchId,()=>{
@@ -1186,7 +1186,7 @@ export class AssistantFollowup {
  }
  private async consumeGroup(changes:AssistantChangeFeed,ready:ReturnType<AssistantChangeFeed['ready']>,excluded:Set<string>,all:QueryScope,active:()=>void,includeCatalog:boolean){
   const refs=unique(ready.map(candidate=>candidate.input.material!.ref));
-  const uploadSourceIds=new Set((this.store.db.prepare("SELECT id FROM source_connections WHERE json_extract(json,'$.kind')='upload'").all() as {id:string}[]).map(row=>row.id));
+  const uploadSourceIds=new Set((this.store.db.prepare("SELECT id FROM sources WHERE kind='upload' AND json_extract(config_json,'$.id') IS NOT NULL").all() as {id:string}[]).map(row=>row.id));
   const catalogEvidence=new Map<string,readonly string[]>();
   // Background context is a bounded page from the same authorized catalog.
   // Relevance and issue identity are left to the interpreter.
@@ -1939,26 +1939,26 @@ export class AssistantFollowup {
  feedStatus():FeedFollowupStatus {
   const excluded=new Set(this.control?.view().excludedSourceIds??[]);
   const autoOn=this.control?.view().state==='on';
-  const rows=this.store.db.prepare(`SELECT w.task_id,w.source_id,w.capture_id,w.material_id,w.started_batch,t.state task_state,
+  const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,json_extract(w.metadata_json,'$.capture_id') AS capture_id,json_extract(w.metadata_json,'$.material_id') AS material_id,NULLIF(w.revision,'') AS started_batch,t.state task_state,
    f.state followup_state,
    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
    COALESCE(c.captured_at,h.created_at,'') ingested_at,
-   json_extract(s.json,'$.kind') source_kind,
+   s.kind source_kind,
    COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id) title_hint,
    json_extract(c.json,'$.provenance.modifiedAt') modified_at,
    json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone,
    CASE WHEN h.id IS NOT NULL THEN 1 ELSE 0 END material_exists,
    COALESCE(h.retired,0) material_retired,
    CASE WHEN h.id IS NOT NULL AND h.sequence>=h.min_visible_sequence THEN 1 ELSE 0 END material_visible,
-   CASE WHEN w.capture_id IS NOT NULL AND c.id IS NULL THEN 1 ELSE 0 END capture_missing
-   FROM assistant_change_work w
-   JOIN task_records t ON t.id=w.task_id
-   LEFT JOIN material_heads h ON h.id=w.material_id
-   LEFT JOIN captures c ON c.id=w.capture_id
-   LEFT JOIN source_connections s ON s.id=w.source_id
-   LEFT JOIN task_records b ON b.id=w.started_batch
+   CASE WHEN json_extract(w.metadata_json,'$.capture_id') IS NOT NULL AND c.id IS NULL THEN 1 ELSE 0 END capture_missing
+   FROM pipeline_work_queue w
+   JOIN task_records t ON t.id=w.item_id
+   LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+   LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+   LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
+   LEFT JOIN task_records b ON b.id=w.revision AND w.revision!=''
    LEFT JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
-   WHERE w.needs_review=0 AND t.state IN ('waiting','running','blocked')`).all() as {
+   WHERE w.kind='assistant_change_work' AND w.current=1 AND t.state IN ('waiting','running','blocked')`).all() as {
     task_id:string;source_id:string;capture_id:string|null;material_id:string|null;started_batch:string|null;
     task_state:string;followup_state:string|null;content_at:string;ingested_at:string;source_kind:string|null;
     title_hint:string|null;modified_at:string|null;device_time_zone:string|null;
@@ -1992,24 +1992,24 @@ export class AssistantFollowup {
    this.isolatedWorkIds.add(id);
   };
   let retried=0;
-  const blockedBatches=this.store.db.prepare(`SELECT DISTINCT f.id followup_id,b.id batch_id FROM assistant_change_work w
-   JOIN task_records c ON c.id=w.task_id
-   JOIN task_records b ON b.id=w.started_batch
+  const blockedBatches=this.store.db.prepare(`SELECT DISTINCT f.id followup_id,b.id batch_id FROM pipeline_work_queue w
+   JOIN task_records c ON c.id=w.item_id
+   JOIN task_records b ON b.id=w.revision AND w.revision!=''
    JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE w.needs_review=0 AND f.kind='assistant.followup' AND (c.state='blocked' OR f.state='blocked')`).all() as {followup_id:string;batch_id:string}[];
+   WHERE w.kind='assistant_change_work' AND w.current=1 AND f.kind='assistant.followup' AND (c.state='blocked' OR f.state='blocked')`).all() as {followup_id:string;batch_id:string}[];
   for(const row of blockedBatches){
-   const workItems=this.store.db.prepare(`SELECT w.task_id,w.source_id,
+   const workItems=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
     COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
     COALESCE(c.captured_at,h.created_at,'') ingested_at,
-    json_extract(s.json,'$.kind') source_kind,
+    s.kind source_kind,
     COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id) title_hint,
     json_extract(c.json,'$.provenance.modifiedAt') modified_at,
     json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone
-    FROM assistant_change_work w
-    LEFT JOIN material_heads h ON h.id=w.material_id
-    LEFT JOIN captures c ON c.id=w.capture_id
-    LEFT JOIN source_connections s ON s.id=w.source_id
-    WHERE w.started_batch=?`).all(row.batch_id) as {task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null}[];
+    FROM pipeline_work_queue w
+    LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+    LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
+    WHERE w.kind='assistant_change_work' AND w.revision=?`).all(row.batch_id) as {task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null}[];
    const eligibleIds=new Set(workItems
     .filter(item=>!excluded.has(item.source_id)&&item.source_kind!=='upload'&&!this.isHistoricalItem({contentAt:item.content_at,ingestedAt:item.ingested_at,title:item.title_hint,modifiedAt:item.modified_at,timeZone:item.device_time_zone}))
     .map(item=>item.task_id));
@@ -2021,19 +2021,19 @@ export class AssistantFollowup {
    },eligibleIds);
    for(const id of released){addIsolated(id);retried++;}
   }
-  const deferredRows=this.store.db.prepare(`SELECT w.task_id,w.source_id,
+  const deferredRows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
    COALESCE(c.captured_at,h.created_at,'') ingested_at,
-   json_extract(s.json,'$.kind') source_kind,
+   s.kind source_kind,
    COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id) title_hint,
    json_extract(c.json,'$.provenance.modifiedAt') modified_at,
    json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone
-   FROM assistant_change_work w
-   JOIN task_records t ON t.id=w.task_id
-   LEFT JOIN material_heads h ON h.id=w.material_id
-   LEFT JOIN captures c ON c.id=w.capture_id
-   LEFT JOIN source_connections s ON s.id=w.source_id
-   WHERE w.started_batch IS NULL AND w.needs_review=0 AND t.state='blocked'`).all() as {
+   FROM pipeline_work_queue w
+   JOIN task_records t ON t.id=w.item_id
+   LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+   LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+   LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
+   WHERE w.kind='assistant_change_work' AND w.revision='' AND w.current=1 AND t.state='blocked'`).all() as {
     task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;
     title_hint:string|null;modified_at:string|null;device_time_zone:string|null;
    }[];

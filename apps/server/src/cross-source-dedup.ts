@@ -38,21 +38,21 @@ export function findCanonicalDuplicateCapture(store:Store,captureId:string):Cano
   const db=store.db;
   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_versions'").get())return undefined;
   const current=db.prepare(`
-    SELECT v.capture_id,v.source_id,v.object_hash,json_extract(s.json,'$.kind') AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    SELECT v.capture_id,v.source_id,v.object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
     FROM file_versions v
     JOIN file_heads h ON h.capture_id=v.capture_id
     JOIN captures c ON c.id=v.capture_id
-    LEFT JOIN source_connections s ON s.id=v.source_id
+    LEFT JOIN sources s ON s.id=v.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE v.capture_id=? AND v.object_hash IS NOT NULL
   `).get(captureId) as SiblingRow|undefined;
   if(!current?.object_hash)return undefined;
 
   const siblings=db.prepare(`
-    SELECT v.capture_id,v.source_id,v.object_hash,json_extract(s.json,'$.kind') AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    SELECT v.capture_id,v.source_id,v.object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
     FROM file_versions v
     JOIN file_heads h ON h.capture_id=v.capture_id
     JOIN captures c ON c.id=v.capture_id
-    LEFT JOIN source_connections s ON s.id=v.source_id
+    LEFT JOIN sources s ON s.id=v.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE v.object_hash=? AND v.source_id!=?
   `).all(current.object_hash,current.source_id) as SiblingRow[];
   if(!siblings.length)return undefined;
@@ -71,11 +71,11 @@ export function listShadowedCaptureIds(store:Store):Set<string> {
   const db=store.db;
   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_versions'").get())return shadowed;
   const rows=db.prepare(`
-    SELECT v.capture_id,v.source_id,v.object_hash,json_extract(s.json,'$.kind') AS source_kind,COALESCE(c.captured_at,'') AS created_at
+    SELECT v.capture_id,v.source_id,v.object_hash,s.kind AS source_kind,COALESCE(c.captured_at,'') AS created_at
     FROM file_versions v
     JOIN file_heads h ON h.capture_id=v.capture_id
     JOIN captures c ON c.id=v.capture_id
-    LEFT JOIN source_connections s ON s.id=v.source_id
+    LEFT JOIN sources s ON s.id=v.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE v.object_hash IN (
       SELECT fv.object_hash
       FROM file_versions fv

@@ -8,7 +8,7 @@ import { hydrateDerivedCaptureText, listAllShadowedIds } from './ingest-adapters
 /** Read currently excluded source IDs from persisted `background-model-authorization`
  * state when no live authorization callback is provided. */
 export function readExcludedSourceIds(db: DatabaseSync): string[] {
-  for (const table of ['runtime_state', 'settings']) {
+  for (const table of ['runtime_state']) {
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
       const row = db
@@ -28,7 +28,7 @@ export function readExcludedSourceIds(db: DatabaseSync): string[] {
 /** Read whether the owner's global background model processing switch is ON.
  * Defaults to true when the authorization state is absent in isolated fixtures. */
 export function readBackgroundModelAuthorized(db: DatabaseSync): boolean {
-  for (const table of ['runtime_state', 'settings']) {
+  for (const table of ['runtime_state']) {
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
       const row = db
@@ -582,8 +582,8 @@ export class FactStreamReader {
       WHERE c.captured_at >= ? AND c.captured_at < ?
         AND COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0
         AND json_extract(c.json, '$.source') IN ('activity', 'media')${excludeClause}
-        AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id = c.id)
-          OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id = c.id AND h.deleted = 0))
+        AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = c.id)
+          OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = c.id AND h.current = 1))
       ORDER BY c.captured_at ASC, c.id ASC
     `);
     for (const raw of stmt.iterate(scanAfter, scanBefore, ...excluded)) {

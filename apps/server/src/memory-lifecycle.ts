@@ -41,11 +41,11 @@ export function projectMemoryLifecycleSettings(store:Store,settings:LifecycleSet
   const value=lifecycleSettingsSchema.parse(settings);
   installSchemaPlan(store.db,[{...memoryLifecycleEffectiveSchemaInstallation,install:db=>{
     memoryLifecycleEffectiveSchemaInstallation.install(db);
-    db.prepare("INSERT INTO settings(key,value) VALUES('memory-lifecycle-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(value));
+    db.prepare("INSERT INTO runtime_state(key,value) VALUES('memory-lifecycle-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(value));
   }}]);
 }
 export function storedMemoryLifecycleSettings(store:Store):LifecycleSettings {
-  const row=store.db.prepare("SELECT value AS json FROM settings WHERE key='memory-lifecycle-effective'").get() as {json:string}|undefined;
+  const row=store.db.prepare("SELECT value AS json FROM runtime_state WHERE key='memory-lifecycle-effective'").get() as {json:string}|undefined;
   return row?lifecycleSettingsSchema.parse(JSON.parse(row.json)):structuredClone(defaultLifecycleSettings);
 }
 /** Host-only semantic time. Execution, authorization and retention keep their real clocks. */

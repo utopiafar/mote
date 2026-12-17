@@ -92,9 +92,9 @@ test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay,
     ocrText: 'Coding session',
   });
 
-  // Persist background-model-authorization exclusion directly into settings table
+  // Persist background-model-authorization exclusion directly into runtime_state table
   store.db.prepare(
-    "INSERT OR REPLACE INTO settings(key, value) VALUES('background-model-authorization', ?)",
+    "INSERT OR REPLACE INTO runtime_state(key, value) VALUES('background-model-authorization', ?)",
   ).run(JSON.stringify({
     revision: 1,
     state: 'on',

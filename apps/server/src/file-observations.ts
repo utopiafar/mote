@@ -61,7 +61,7 @@ export class FileObservationReader {
   private current(id:string,scope:QueryScope){
     const record=this.capture(id),p=record?.provenance;
     if(!record||record.source!=='file'||!p||!selected(record,scope)||!this.source(record).enabled)throw unavailable();
-    const head=this.store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);
+    const head=this.store.db.prepare("SELECT content_text AS capture_id,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(p.sourceId,p.externalId);
     if(!head||head.capture_id!==id||Boolean(head.deleted)!==p.deleted)throw unavailable();
     if(p.deleted){if(!this.reader.fileTombstoneMetadataAllowed(id,scope,this.policy))throw unavailable();}
     else if(!this.store.isCurrentEvidence(id)||(!this.allowed(record,scope)&&!this.reader.fileReferenceObservationAllowed(id,scope,this.policy)))throw unavailable();
@@ -135,21 +135,21 @@ export class FileObservationReader {
     const record=this.current(id,scope),p=record.provenance!,current=this.snapshot(record),db=this.store.db;
     let previousId:string|undefined,previousRevision=current.manifest?.previousRevision??undefined;
     if(previousRevision){
-      const row=db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(p.sourceId,p.externalId,previousRevision);
+      const row=db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(p.sourceId,p.externalId,previousRevision);
       previousId=row?String(row.capture_id):undefined;
       if(input.previousCaptureId!==undefined&&input.previousCaptureId!==previousId)throw unavailable();
     }else if(!current.manifest&&input.previousCaptureId){
       // The ordinary source protocol has no predecessor field. Accept only the
       // caller's explicitly selected immediately preceding received revision.
-      const row=db.prepare(`SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND rowid<
-        (SELECT rowid FROM source_versions WHERE capture_id=?) ORDER BY rowid DESC LIMIT 1`).get(p.sourceId,p.externalId,id);
+      const row=db.prepare(`SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND rowid<
+        (SELECT rowid FROM connector_sync_state WHERE kind='source_version' AND content_text=?) ORDER BY rowid DESC LIMIT 1`).get(p.sourceId,p.externalId,id);
       if(!row||row.capture_id!==input.previousCaptureId)throw unavailable();
       previousId=input.previousCaptureId;
     }
     const priorRecord=previousId&&(scope.evidenceIds===undefined||scope.evidenceIds.includes(previousId))?this.capture(previousId):undefined;
     const prior=priorRecord&&!p.deleted&&priorRecord.provenance?.sourceId===p.sourceId&&priorRecord.provenance.externalId===p.externalId&&
       !priorRecord.provenance.deleted&&(this.allowed(priorRecord,scope)||this.reader.fileHistoricalObservationAllowed(priorRecord.id,scope,this.policy))?this.snapshot(priorRecord):undefined;
-    const first=current.manifest?current.manifest.previousRevision===null:!db.prepare('SELECT 1 FROM source_versions WHERE source_id=? AND external_id=? AND capture_id!=? LIMIT 1').get(p.sourceId,p.externalId,id);
+    const first=current.manifest?current.manifest.previousRevision===null:!db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND content_text!=? LIMIT 1").get(p.sourceId,p.externalId,id);
     const changes:FileObservation['changes']=[];
     let comparison:Comparison={status:'unavailable',reason:first?'no_previous_version':'previous_unavailable'};
     if(p.deleted)changes.push('origin_missing');

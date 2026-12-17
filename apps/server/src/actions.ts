@@ -17,6 +17,7 @@ import { actionsRuntimeSettingsSchema, type ActionsRuntimeSettings } from './act
 import { actionsConfigDomain } from './config.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {actionsSchemaInstallation,actionsExecutionSchemaInstallation,actionsRetirementSchemaInstallation} from './actions-schema.js';
+import {actionJobId} from './unified-storage.js';
 
 const settingsSchema=z.object({enabled:z.boolean(),timeZone:actionZone,reviewDeviceIds:z.array(z.string().min(1).max(200)).max(100)}).strict();
 const authorizationSchema=z.object({revision:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),reviewDeviceIds:settingsSchema.shape.reviewDeviceIds}).strict();
@@ -50,7 +51,7 @@ export class Actions {
       commit:(_step,result)=>(result as ()=>void)(),
       classify:error=>this.closed?new ExecutionFailure('waiting','interrupted'):error instanceof ExecutionFailure?error:error instanceof StoreError?new ExecutionFailure(error.statusCode===409?'stale':error.statusCode>=500?'permanent':'blocked',error.statusCode===409?'evidence_changed':'invalid_action_output'):new ExecutionFailure('permanent','action_analysis_failed'),
     });
-    let cursor=0;for(;;){const rows=store.db.prepare('SELECT rowid,key,status,attempts FROM action_jobs WHERE rowid>? ORDER BY rowid LIMIT 500').all(cursor);if(!rows.length)break;for(const row of rows){this.admit(String(row.key),String(row.status),Number(row.attempts));cursor=Number(row.rowid);}}
+    let cursor=0;for(;;){const rows=store.db.prepare("SELECT rowid,content_text AS key,revision AS status,CAST(COALESCE(json_extract(metadata_json,'$.attempts'),0) AS INTEGER) AS attempts FROM pipeline_work_queue WHERE kind='action_job' AND rowid>? ORDER BY rowid LIMIT 500").all(cursor);if(!rows.length)break;for(const row of rows){this.admit(String(row.key),String(row.status),Number(row.attempts));cursor=Number(row.rowid);}}
     if(!this.meta('chunksInitialized',false)){store.db.exec('INSERT INTO action_chunk_changes(id) SELECT id FROM file_chunks');this.setMeta('chunksInitialized',true);}
     installSchemaPlan(store.db,[actionsRetirementSchemaInstallation]);
     // Publish the configuration callback only after this synchronous constructor
@@ -340,9 +341,9 @@ export class Actions {
     action.version++;return this.save(action);
   }
   private enqueue(id:string){if(this.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))return;const r=this.read([id])[0];if(!r||!this.current(id)||!actionEvidenceText(r).trim()||r.provenance?.layer==='reference')return;
-    const hash=fingerprint(r),text=actionEvidenceText(r);for(let offset=0;offset<text.length;){let end=Math.min(offset+12000,text.length);if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]))end--;const length=end-offset,key=sha256(JSON.stringify([id,hash,offset,length,'calendar-v2']));this.store.db.prepare('INSERT OR IGNORE INTO action_jobs(key,id,offset,length,fingerprint) VALUES(?,?,?,?,?)').run(key,id,offset,length,hash);if(end===text.length)break;offset=end-2000;if(/[\uDC00-\uDFFF]/.test(text[offset]))offset++;}
+    const hash=fingerprint(r),text=actionEvidenceText(r),nowIso=new Date().toISOString();for(let offset=0;offset<text.length;){let end=Math.min(offset+12000,text.length);if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]))end--;const length=end-offset,key=sha256(JSON.stringify([id,hash,offset,length,'calendar-v2']));this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'action_job','pending',?,?,1,?,?)").run(actionJobId(key),id,key,JSON.stringify({offset,length,fingerprint:hash,attempts:0}),nowIso,nowIso);if(end===text.length)break;offset=end-2000;if(/[\uDC00-\uDFFF]/.test(text[offset]))offset++;}
   }
-  private job(key:string){return this.store.db.prepare('SELECT key,id,offset,length,fingerprint FROM action_jobs WHERE key=?').get(key) as Job|undefined;}
+  private job(key:string){const row=this.store.db.prepare("SELECT content_text AS key,item_id AS id,metadata_json FROM pipeline_work_queue WHERE id=? AND kind='action_job'").get(actionJobId(key)) as {key:string;id:string;metadata_json:string}|undefined;if(!row)return undefined;const meta=JSON.parse(row.metadata_json) as {offset:number;length:number;fingerprint:string};return {key:row.key,id:row.id,offset:meta.offset,length:meta.length,fingerprint:meta.fingerprint} as Job;}
   private validJob(key:string){const job=this.job(key),record=job?this.read([job.id])[0]:undefined;if(!job||!record||!this.current(job.id)||fingerprint(record)!==job.fingerprint)return false;return true;}
   private admit(key:string,status='pending',attempts=0){
     const state=({pending:'waiting',running:'running',completed:'succeeded',failed:'failed',stale:'superseded',superseded:'superseded',cancelled:'cancelled',blocked:'blocked'} as Record<string,ExecutionState>)[status]??'waiting';
@@ -382,13 +383,13 @@ export class Actions {
     // Deleted or superseded evidence can retain an execution receipt. It is
     // history, not a current failure banner, and must not mask another failure.
     const currentJobs=new Set<string>(),counts=new Map<string,number>();
-    for(const row of this.store.db.prepare('SELECT status,COUNT(*) count FROM action_jobs WHERE status IN (\'completed\',\'cancelled\',\'stale\') GROUP BY status').all())counts.set(String(row.status),Number(row.count));
-    for(const row of this.store.db.prepare("SELECT key,status FROM action_jobs WHERE status NOT IN ('completed','cancelled','stale')").all()){
+    for(const row of this.store.db.prepare("SELECT revision AS status,COUNT(*) count FROM pipeline_work_queue WHERE kind='action_job' AND revision IN ('completed','cancelled','stale') GROUP BY revision").all())counts.set(String(row.status),Number(row.count));
+    for(const row of this.store.db.prepare("SELECT content_text AS key,revision AS status FROM pipeline_work_queue WHERE kind='action_job' AND revision NOT IN ('completed','cancelled','stale')").all()){
       const valid=this.validJob(String(row.key));if(valid)currentJobs.add(String(row.key));
       const status=valid?String(row.status):'stale';counts.set(status,(counts.get(status)??0)+1);
     }
-    const failure=this.store.db.prepare(`SELECT j.key,e.error,e.available_at FROM jobs e
-      JOIN action_jobs j ON j.key=json_extract(e.input,'$.jobKey')
+    const failure=this.store.db.prepare(`SELECT j.content_text AS key,e.error,e.available_at FROM jobs e
+      JOIN pipeline_work_queue j ON j.kind='action_job' AND j.id='aj:'||json_extract(e.input,'$.jobKey')
       WHERE e.kind='actions.extract' AND e.state IN ('failed','blocked') AND e.error IS NOT NULL
       ORDER BY e.updated_at DESC`).all().find(row=>currentJobs.has(String(row.key)));
     return {configured:this.configured(),running:!!this.running,jobs:[...counts].sort(([a],[b])=>a.localeCompare(b)).map(([status,count])=>({status,count})),error:failure?moteText("日程分析未完成。重试失败批次。"):null,...(failure?{errorCode:String(failure.error),availableAt:Number(failure.available_at)}:{})};
@@ -397,7 +398,7 @@ export class Actions {
   tick(){if(this.closed||this.running||!this.settings().enabled)return this.running??Promise.resolve();this.running=this.execute().finally(()=>{this.running=undefined;});return this.running;}
   private async execute(){
     this.discover();if(!this.configured())return;
-    for(const row of this.store.db.prepare("SELECT key,status,attempts FROM action_jobs WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE id='actions:'||action_jobs.key) ORDER BY rowid LIMIT 200").all())this.admit(String(row.key),String(row.status),Number(row.attempts));
+    for(const row of this.store.db.prepare("SELECT content_text AS key,revision AS status,CAST(COALESCE(json_extract(metadata_json,'$.attempts'),0) AS INTEGER) AS attempts FROM pipeline_work_queue WHERE kind='action_job' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id='actions:'||pipeline_work_queue.content_text) ORDER BY rowid LIMIT 200").all())this.admit(String(row.key),String(row.status),Number(row.attempts));
     for(const row of this.store.db.prepare("SELECT id,error FROM jobs WHERE kind='actions.extract' AND state='blocked' AND error IN ('actions_disabled','actions_closed','model_not_configured')").all())this.engine.retry(String(row.id),false);
     const ids=this.store.db.prepare("SELECT id FROM jobs WHERE kind='actions.extract' AND state IN ('waiting','running') ORDER BY rowid LIMIT 200").all().map(row=>String(row.id));await this.engine.drain(ids);
   }

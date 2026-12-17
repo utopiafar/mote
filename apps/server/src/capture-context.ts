@@ -17,7 +17,7 @@ export function captureContextSourceId(source:string,deviceId:string):string|und
   return prefix?`${prefix}:${sha256(JSON.stringify(deviceId))}`:undefined;
 }
 function matchingSource(store:Store,id:string,deviceId:string,platform:string){
-  const row=store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(id);
+  const row=store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(id);
   if(!row)return false;
   // Stored sources also carry lifecycle fields; select the trusted identity explicitly.
   const source=JSON.parse(String(row.json)) as SourceConnection;
@@ -45,7 +45,7 @@ export function captureContextMembers(store:Store,captureIds:string[]):Map<strin
 }
 export function captureContextOriginals(store:Store,sourceId:string):string[]{
   if(!isCaptureContextSourceId(sourceId))return [];
-  const row=store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);if(!row)return [];
+  const row=store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);if(!row)return [];
   const source=JSON.parse(String(row.json)) as SourceConnection;
   const channel=Object.values(sourceByChannel).find(kind=>captureContextSourceId(kind,source.deviceId)===sourceId);
   if(!channel||source.kind!=='custom')return [];
@@ -65,7 +65,7 @@ function sourceIdentity(store:Store,deviceId:string,channel:Channel){
  * processing grants are untouched; GET does not create a source. */
 export function readCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel):SourceContextSnapshot {
   const source=sourceIdentity(store,deviceId,channel);
-  if(!store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(source.id))return {sourceId:source.id,version:0,description:''};
+  if(!store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(source.id))return {sourceId:source.id,version:0,description:''};
   if(!matchingSource(store,source.id,source.deviceId,source.platform))throw new StoreError('Capture context source identity changed',409);
   return sources.contexts.current(source.id);
 }

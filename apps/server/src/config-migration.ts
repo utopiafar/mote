@@ -151,9 +151,9 @@ export async function migrateLegacyAudioAndIdentityConfig(
   }
 
   const currentIdentity = tryReadDomain(configService, identityConfigDomain);
-  if (currentIdentity && !currentIdentity.confirmed && currentIdentity.version === 0 && hasTable(db, 'settings')) {
+  if (currentIdentity && !currentIdentity.confirmed && currentIdentity.version === 0 && hasTable(db, 'runtime_state')) {
     const row = db
-      .prepare("SELECT value FROM settings WHERE key='owner-identity-profile-v1'")
+      .prepare("SELECT value FROM runtime_state WHERE key='owner-identity-profile-v1'")
       .get() as { value?: string } | undefined;
     if (row?.value) {
       try {

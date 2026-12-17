@@ -22,14 +22,14 @@ export class MemoryAutomation {
   counts:()=>MemoryAutomaticWorkCounts=()=>({queued:0,running:0,checkpointed:0,resultUnknown:0});
   constructor(readonly store:MemoryAutomationStore,private readonly now=Date.now){
     store.db.exec('DROP TABLE IF EXISTS memory_automation; DROP TABLE IF EXISTS memory_control_commands; DROP TABLE IF EXISTS memory_automation_fences;');
-    store.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('memory-automation',?)").run(JSON.stringify({revision:1,generation:1,desired:true} satisfies MemoryAutomationState));
+    store.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) VALUES('memory-automation',?)").run(JSON.stringify({revision:1,generation:1,desired:true} satisfies MemoryAutomationState));
   }
-  state():MemoryAutomationState{return JSON.parse(String(this.store.db.prepare("SELECT value FROM settings WHERE key='memory-automation'").get()!.value));}
+  state():MemoryAutomationState{return JSON.parse(String(this.store.db.prepare("SELECT value FROM runtime_state WHERE key='memory-automation'").get()!.value));}
   accepting(){const state=this.state();return state.desired&&!state.barrier;}
   view(){const state=this.state(),counts=this.counts(),pending=counts.queued+counts.running+counts.checkpointed+counts.resultUnknown;
     return {...state,...counts,state:state.barrier?'blocked' as const:state.desired?'enabled' as const:pending?(state.stopRequested?'stopping' as const:'draining' as const):'paused' as const,...(state.barrier?{blockedReason:'memory_cutover_barrier'}:{})};
   }
-  private save(state:MemoryAutomationState){this.store.db.prepare("UPDATE settings SET value=? WHERE key='memory-automation'").run(JSON.stringify(state));}
+  private save(state:MemoryAutomationState){this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='memory-automation'").run(JSON.stringify(state));}
   command(kind:'pause'|'resume'|'stop',raw:unknown){
     const input=memoryControlCommandSchema.parse(raw),fingerprint=sha256(JSON.stringify({kind,...input})),db=this.store.db;
     let afterCommit:void|(()=>void)=undefined;

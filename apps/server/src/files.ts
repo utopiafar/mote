@@ -19,6 +19,7 @@ import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.j
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {scopeRecords} from './evidence-scope-record.js';
 import {onFileVersionInserted,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
+import {sourceRegisteredSql,sourceVersionId} from './unified-storage.js';
 
 type UploadPart={part:number;hash:string;bytes:number};
 type Upload={id:string;source_id:string;manifest:string;fingerprint:string;created_at:string;ack:string|null;scope_version:number;parts:Record<string,UploadPart>};
@@ -55,7 +56,7 @@ export class FileStore {
   /** A removed capture still has an immutable synchronization predecessor.
    * This pointer grants no read access to the deleted evidence. */
   private syncPointer(sourceId:string,externalId:string){
-    return this.store.db.prepare('SELECT v.revision,v.capture_id,c.id AS archived_id FROM source_heads h JOIN source_versions v ON v.source_id=h.source_id AND v.external_id=h.external_id AND v.capture_id=h.capture_id LEFT JOIN captures c ON c.id=v.capture_id WHERE h.source_id=? AND h.external_id=?').get(sourceId,externalId) as {revision:string;capture_id:string;archived_id:string|null}|undefined;
+    return this.store.db.prepare("SELECT json_extract(v.metadata_json,'$.revision') AS revision,v.content_text AS capture_id,c.id AS archived_id FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text LEFT JOIN captures c ON c.id=v.content_text WHERE h.kind='source_head' AND h.item_id=? AND h.revision=?").get(sourceId,externalId) as {revision:string;capture_id:string;archived_id:string|null}|undefined;
   }
   private syncRevision(sourceId:string,externalId:string):string|null {return this.syncPointer(sourceId,externalId)?.revision??null;}
   /** A producer with no readable prior file may start after deleted history.
@@ -71,7 +72,7 @@ export class FileStore {
     if(!source.enabled)throw new StoreError('Source paused',409);
     if(source.retention!=='archive'&&input.item.layer==='original')throw new StoreError('Source must explicitly select original archive retention',409);
     if(this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${input.sourceId}:${input.item.externalId}`))throw new StoreError('File was forgotten; explicitly allow this file before syncing again',410);
-    const version=this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision) as {capture_id:string}|undefined;
+    const version=this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(input.sourceId,input.item.externalId,input.item.revision) as {capture_id:string}|undefined;
     if(version&&!this.store.evidence([version.capture_id]).length)throw new StoreError('Revision was deleted',410);
   }
   async manifestBatch(raw:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
@@ -95,7 +96,7 @@ export class FileStore {
     if(normalized.every(input=>input.sourceId===normalized[0].sourceId&&input.item.layer!=='original'&&!input.sha256)&&new Set(keys).size===keys.length){
       const locked=async(index:number):Promise<any>=>index<keys.length?this.serialize([...keys].sort()[index],()=>locked(index+1)):commit();
       const commit=async()=>{
-        const fresh=normalized.every(input=>!this.store.db.prepare('SELECT 1 FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision));
+        const fresh=normalized.every(input=>!this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(input.sourceId,input.item.externalId,input.item.revision));
         if(!fresh)return null;
         try{
           const predecessors=normalized.map(input=>{current(input.sourceId);this.allowed(input);return this.predecessor(input);});
@@ -185,9 +186,9 @@ export class FileStore {
       UNION SELECT item_id AS id FROM file_control_state WHERE kind='file_snapshot_input' AND content_text=?
     ) SELECT v.capture_id,v.source_id FROM candidates r
       JOIN file_versions v ON v.capture_id=r.id
-      JOIN source_connections s ON s.id=v.source_id
+      JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')}
       JOIN file_heads f ON f.capture_id=v.capture_id AND f.origin_missing=0
-      JOIN source_heads h ON h.capture_id=v.capture_id AND h.deleted=0
+      JOIN connector_sync_state h ON h.kind='source_head' AND h.content_text=v.capture_id AND h.current=1
       JOIN captures c ON c.id=v.capture_id
       WHERE (? IS NULL OR v.capture_id=?) AND json_extract(c.json,'$.privacy.excluded')=0
         AND json_extract(v.manifest,'$.sha256')=? AND json_extract(v.manifest,'$.sizeBytes')=?
@@ -325,7 +326,7 @@ export class FileStore {
         }
         return {id:prior.capture_id,captureId:prior.capture_id,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:prior.object_hash,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:true};
       }
-      if(this.store.db.prepare('SELECT 1 FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(input.sourceId,input.item.externalId,input.item.revision))throw new StoreError('Revision belongs to a different ingestion protocol',409);
+      if(this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(input.sourceId,input.item.externalId,input.item.revision))throw new StoreError('Revision belongs to a different ingestion protocol',409);
       const predecessor=this.predecessor(input);
       if(input.sha256&&!onCommit)throw new StoreError('Original bytes require an upload commit');
       let ack:unknown;
@@ -355,11 +356,12 @@ export class FileStore {
         const previousFile=this.store.db.prepare('SELECT capture_id FROM file_heads WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
         if(!input.item.deleted&&previousFile&&previousFile.capture_id!==captureId)this.store.invalidateMemoryEvidence(previousFile.capture_id);
         const hash=input.item.deleted||input.item.layer!=='original'?null:input.sha256??null;
-        const priorHead=this.store.db.prepare('SELECT capture_id FROM source_heads WHERE source_id=? AND external_id=?').get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
+        const priorHead=this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(input.sourceId,input.item.externalId) as {capture_id:string}|undefined;
         this.store.db.prepare('INSERT INTO file_versions VALUES(?,?,?,?,?,?)').run(captureId,input.sourceId,input.item.externalId,input.item.revision,JSON.stringify(input),hash);
         onFileVersionInserted(this.store.db,captureId);
         // File predecessors establish order even when a device clock moves backwards.
-        this.store.db.prepare('UPDATE source_heads SET capture_id=?,observed_at=?,deleted=? WHERE source_id=? AND external_id=?').run(captureId,input.item.observedAt,Number(input.item.deleted),input.sourceId,input.item.externalId);
+        const observedIso=new Date(input.item.observedAt).toISOString();
+        this.store.db.prepare("UPDATE connector_sync_state SET content_text=?,created_at=?,updated_at=?,current=? WHERE kind='source_head' AND item_id=? AND revision=?").run(captureId,observedIso,observedIso,input.item.deleted?0:1,input.sourceId,input.item.externalId);
         if(input.item.deleted)onSourceHeadMarkedDeleted(this.store.db,[priorHead?.capture_id,captureId]);
         if(input.item.deleted)this.store.db.prepare('UPDATE file_heads SET origin_missing=1 WHERE source_id=? AND external_id=?').run(input.sourceId,input.item.externalId);
         else this.store.db.prepare('INSERT INTO file_heads VALUES(?,?,?,0) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,origin_missing=0').run(input.sourceId,input.item.externalId,captureId);
@@ -585,10 +587,10 @@ export class FileStore {
     if(!fileAttachmentAvailable(this.store,id,true))return false;
     return Boolean(this.store.db.prepare(`SELECT 1 FROM file_versions v
       JOIN file_heads h ON h.source_id=v.source_id AND h.external_id=v.external_id
-      JOIN source_heads sh ON sh.source_id=v.source_id AND sh.external_id=v.external_id
-      JOIN source_connections s ON s.id=v.source_id WHERE v.capture_id=? AND json_extract(s.json,'$.enabled')=1
-        AND (json_extract(s.json,'$.retention')!='reference' OR json_extract(v.manifest,'$.item.layer')='reference')
-        AND (sh.deleted=0 OR h.origin_missing=1 AND sh.deleted=1 AND EXISTS(SELECT 1 FROM file_versions missing WHERE missing.capture_id=sh.capture_id AND missing.source_id=v.source_id AND missing.external_id=v.external_id))`).get(id));
+      JOIN connector_sync_state sh ON sh.kind='source_head' AND sh.item_id=v.source_id AND sh.revision=v.external_id
+      JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')} WHERE v.capture_id=? AND json_extract(s.config_json,'$.enabled')=1
+        AND (json_extract(s.config_json,'$.retention')!='reference' OR json_extract(v.manifest,'$.item.layer')='reference')
+        AND (sh.current=1 OR h.origin_missing=1 AND sh.current=0 AND EXISTS(SELECT 1 FROM file_versions missing WHERE missing.capture_id=sh.content_text AND missing.source_id=v.source_id AND missing.external_id=v.external_id))`).get(id));
   }
   evidence(ids:string[],metadataOnly=false){
     if(!ids.length)return [];
@@ -683,7 +685,7 @@ export class FileStore {
     let ids:{capture_id:string}[],uploads:{id:string;manifest:string}[],removedSourceId:string|undefined;
     try{
       const retired=!preserveDialogue&&retiredConversationRoot(this.store,id)?.file;
-      const released=forgetFuture?db.prepare("SELECT source_id,external_id FROM source_versions v WHERE capture_id=? AND EXISTS(SELECT 1 FROM memory_provider_evidence_revocations r WHERE json_extract(r.json,'$.releasedOriginal.file.sourceId')=v.source_id AND json_extract(r.json,'$.releasedOriginal.file.externalId')=v.external_id)").get(id):undefined;
+      const released=forgetFuture?db.prepare("SELECT v.item_id AS source_id,v.revision AS external_id FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=? AND EXISTS(SELECT 1 FROM memory_provider_evidence_revocations r WHERE json_extract(r.json,'$.releasedOriginal.file.sourceId')=v.item_id AND json_extract(r.json,'$.releasedOriginal.file.externalId')=v.revision)").get(id):undefined;
       const version=retired?{source_id:retired.sourceId,external_id:retired.externalId}:released?{source_id:String(released.source_id),external_id:String(released.external_id)}:this.version(id);
       removedSourceId=version.source_id;
       if(!preserveDialogue)forgetRetiredConversationRoots(this.store,{file:{sourceId:version.source_id,externalId:version.external_id}},retainPublishedMemory);
@@ -691,7 +693,8 @@ export class FileStore {
       if(forgetFuture){const nowIso=new Date().toISOString();db.prepare("INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_forgotten',?,'','{}',1,?,?)").run(`ffg:${version.source_id}:${version.external_id}`,version.source_id,version.external_id,nowIso,nowIso);}
       uploads=this.listUploads().filter(u=>u.source_id===version.source_id&&(JSON.parse(u.manifest) as FileRevision).item.externalId===version.external_id);
       const staged=[...uploads.map(row=>JSON.parse(row.manifest) as FileRevision),...this.admittedRevisions].filter(input=>input.sourceId===version.source_id&&input.item.externalId===version.external_id);
-      for(const input of staged){const {observedAt,...semantic}=input.item;db.prepare('INSERT OR IGNORE INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES(?,?,?,?,?)').run(input.sourceId,input.item.externalId,input.item.revision,randomUUID(),sha256(JSON.stringify(semantic)));}
+      const nowIsoSv=new Date().toISOString();
+      for(const input of staged){const {observedAt,...semantic}=input.item;db.prepare("INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_version',?,?,?,1,?,?)").run(sourceVersionId(input.sourceId,input.item.externalId,input.item.revision),input.sourceId,input.item.externalId,randomUUID(),JSON.stringify({revision:input.item.revision,hash:sha256(JSON.stringify(semantic))}),nowIsoSv,nowIsoSv);}
       ids=db.prepare('SELECT capture_id FROM file_versions WHERE source_id=? AND external_id=?').all(version.source_id,version.external_id) as {capture_id:string}[];
       for(const row of ids)this.store.deleteInTransaction(row.capture_id,preserveDialogue,retainPublishedMemory);
       db.exec('COMMIT');
@@ -705,8 +708,8 @@ export class FileStore {
     this.store.collectDeletedEvidence();this.sweep();return {deleted:ids.length};
   }
   sweep(){
-    this.store.db.exec("DELETE FROM file_control_state WHERE kind='file_snapshot_input' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')");
-    this.store.db.exec("DELETE FROM item_outputs WHERE kind='file_snapshot_text' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN source_connections s ON s.id=v.source_id WHERE json_extract(s.json,'$.retention')='reference')");
+    this.store.db.exec(`DELETE FROM file_control_state WHERE kind='file_snapshot_input' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')} WHERE json_extract(s.config_json,'$.retention')='reference')`);
+    this.store.db.exec(`DELETE FROM item_outputs WHERE kind='file_snapshot_text' AND item_id IN (SELECT v.capture_id FROM file_versions v JOIN sources s ON s.id=v.source_id AND ${sourceRegisteredSql('s')} WHERE json_extract(s.config_json,'$.retention')='reference')`);
     for(const u of this.listUploads())if(u.ack)this.deleteUpload(u.id);
     this.store.assets.sweep();
   }

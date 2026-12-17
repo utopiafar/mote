@@ -7,7 +7,7 @@ export const actionsSchemaInstallation={
  owner:'actions',requires:[],
  prerequisites:[
   {owner:'file',objects:[{type:'table',name:'file_chunks'},{type:'table',name:'file_artifacts'}]},
-  {owner:'unified-storage',objects:[{type:'table',name:'item_outputs'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'item_outputs'},{type:'table',name:'pipeline_work_queue'}]},
  ],install:actionsSchema,
 } as const satisfies SchemaInstallation;
 
@@ -15,7 +15,7 @@ export const actionsSchemaInstallation={
 export const actionsExecutionSchemaInstallation={
  owner:'actions',requires:[],
  prerequisites:[
-  {owner:'actions',objects:[{type:'table',name:'action_jobs'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'pipeline_work_queue'}]},
   {owner:'execution',objects:[{type:'table',name:'jobs'}]},
  ],install(db:DatabaseSync){
     db.exec('DROP TRIGGER IF EXISTS action_execution_created; DROP TRIGGER IF EXISTS action_execution_changed;');
@@ -26,7 +26,7 @@ export const actionsExecutionSchemaInstallation={
 export const actionsRetirementSchemaInstallation={
  owner:'actions',requires:[],
  prerequisites:[
-  {owner:'actions',objects:[{type:'table',name:'action_proposals'},{type:'table',name:'action_jobs'}]},
+  {owner:'actions',objects:[{type:'table',name:'action_proposals'}]},
   {owner:'capture',objects:[{type:'table',name:'captures'}]},
   {owner:'file',objects:[{type:'table',name:'file_chunks'}]},
  ],install:actionsRetirementSchema,
@@ -38,12 +38,10 @@ function actionsSchema(db:DatabaseSync){
       CREATE TABLE IF NOT EXISTS action_semantic_checkpoints(artifact_id TEXT PRIMARY KEY,revision TEXT NOT NULL);
       DROP TRIGGER IF EXISTS action_semantic_checkpoint_deleted;
       CREATE TABLE IF NOT EXISTS action_targets(device_id TEXT PRIMARY KEY,json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS action_jobs(key TEXT PRIMARY KEY,id TEXT NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,fingerprint TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0);
+      DROP TABLE IF EXISTS action_jobs;
       CREATE TABLE IF NOT EXISTS action_chunk_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL);
       DROP TRIGGER IF EXISTS action_chunk_added;
-      DROP TRIGGER IF EXISTS action_artifact_changed;
-      CREATE INDEX IF NOT EXISTS action_jobs_status ON action_jobs(status);
-      CREATE INDEX IF NOT EXISTS action_jobs_active ON action_jobs(status,key) WHERE status NOT IN ('completed','cancelled','stale');`);
+      DROP TRIGGER IF EXISTS action_artifact_changed;`);
 }
 
 

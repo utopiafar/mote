@@ -42,7 +42,7 @@ for(const mode of ['failed','waiting','image-disclosure-disabled'] as const)test
   // Completed work remains a fact after cancellation or receipt revocation;
   // neither event can turn its unfinished sibling into completed coverage.
   node.memoryPipeline.cancel(jobId);await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
-  assert.match(String(node.store.db.prepare('SELECT error FROM material_memory_requests WHERE input_key=?').get(badId)!.error),/cancelled/);
+  assert.match(String(node.store.db.prepare("SELECT json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND content_text=?").get(badId)!.error),/cancelled/);
   assert.equal(importMemoryProgress(node.store,[badId])!.cancelled,1,'the queue cancellation marker is not a model failure');
   node.store.db.prepare('UPDATE memory_input_authorizations SET revoked_at=1 WHERE job_id=?').run(jobId);
   assert.equal(importMemoryProgress(node.store,[ids[0]])!.completed,1);assert.equal(importMemoryProgress(node.store,[badId])!.disabled,1);
@@ -97,14 +97,14 @@ test('equal receipt keys and scopes never project another source queue failure',
   const original={externalId:'same-external-id',revision:'1',text:'Generated original with source-scoped receipt identity',observedAt:'2026-09-01T00:00:00Z',kind:'file',layer:'original'};
   const left=await node.sources.upsert('generated-left',original);await node.sources.upsert('generated-right',original);await node.materialOrganizer.tick();
   const leftMaterial=materialId('generated-left',original.externalId),rightMaterial=materialId('generated-right',original.externalId);
-  const receipt=node.store.db.prepare('SELECT input_key,scope FROM material_memory_requests WHERE material_id=?').get(leftMaterial)!;assert.ok(receipt);
+  const receipt=node.store.db.prepare("SELECT content_text AS input_key,revision AS scope FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=?").get(leftMaterial)!;assert.ok(receipt);
   // Receipt keys are scoped to a source. A different source may retain the same
   // key and recipe scope, but its queue error cannot become this original's state.
-  node.store.db.prepare("UPDATE material_memory_requests SET input_key=?,scope=?,error='generated_other_source_failure' WHERE material_id=?").run(receipt.input_key,receipt.scope,rightMaterial);
+  node.store.db.prepare("UPDATE pipeline_work_queue SET content_text=?,revision=?,metadata_json=json_set(metadata_json,'$.input_key',?,'$.scope',?,'$.error','generated_other_source_failure') WHERE kind='material_memory_request' AND item_id=?").run(receipt.input_key,receipt.scope,receipt.input_key,receipt.scope,rightMaterial);
   const pending=importMemoryProgress(node.store,[left.id,left.id])!;assert.equal(pending.total,1);assert.equal(pending.receipts,1);assert.equal(pending.pending,1);assert.equal(pending.failed,0);
-  node.store.db.prepare("UPDATE material_memory_requests SET error='generated_same_source_failure' WHERE material_id=?").run(leftMaterial);
+  node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.error','generated_same_source_failure') WHERE kind='material_memory_request' AND item_id=?").run(leftMaterial);
   const failed=importMemoryProgress(node.store,[left.id])!;assert.equal(failed.failed,1);assert.equal(failed.pending,0,'a matching source failure remains visible');
-  node.store.db.prepare('DELETE FROM material_memory_requests WHERE material_id=?').run(leftMaterial);
+  node.store.db.prepare("DELETE FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=?").run(leftMaterial);
   const absent=importMemoryProgress(node.store,[left.id])!;assert.equal(absent.pending,1);assert.equal(absent.failed,0,'an absent matching queue preserves the left-joined receipt');
   assert.equal(queries,0);assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_jobs').get()!.n,0,'progress never creates work');
 });
