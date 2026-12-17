@@ -62,8 +62,10 @@ test('storage accounting keeps a stopped domain plugin\'s retained rows and plug
   await vault.close();
   const reopened=new Store(directory);
   try{
+    assert.equal(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get(),undefined,'storage meter registry is in-memory after #1341');
+    reopened.registerStorage('generated-domain',{generated_domain_outputs:'length(CAST(id AS BLOB))+length(CAST(body AS BLOB))+64'});
     const resumed=reopened.storageBreakdown();
-    assert.deepEqual(resumed,expected,'restart preserves exact per-plugin accounting without the plugin registering again');
+    assert.deepEqual(resumed,expected,'re-registering the meter after restart preserves exact per-plugin accounting without starting the plugin');
     assert.ok(resumed.plugins.find(group=>group.plugin==='generated-domain')!.tables.some(table=>table.name==='generated_domain_outputs'&&table.bytes>0));
   }finally{reopened.close();}
 });

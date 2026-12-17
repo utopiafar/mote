@@ -12,6 +12,7 @@ import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 import {Connections} from '../src/connections.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
+import {Actions} from '../src/actions.js';
 import {createActionsServices} from '../src/plugins/actions-services.js';
 import {createActionsServiceInputs} from '../src/action-service-inputs.js';
 
@@ -220,8 +221,8 @@ test('a prepare that fails inside a caller transaction leaves the borrowed vault
 });
 
 test('failure after handler registration releases the partial domain without closing its borrowed vault or executor',async t=>{
-  const f=await fixture(t),s=f.state,failure=Error('Generated capability preparation failure'),register=s.store.registerStorage.bind(s.store);
-  const intercepted=t.mock.method(s.store,'registerStorage',(id,...args)=>{if(id==='actions-services')throw failure;return register(id,...args);});
+  const f=await fixture(t),s=f.state,failure=Error('Generated capability preparation failure');
+  const intercepted=t.mock.method(Actions.prototype,'recoverCurrentCalendar',()=>{throw failure;});
   const broken=platform(s);
   await assert.rejects(install(s.host,broken),error=>error===failure);
   assert.equal(s.executor.closed,false);assert.equal(s.store.stats().captures,0);

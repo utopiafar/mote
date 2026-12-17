@@ -329,7 +329,7 @@ test('the former fixed repository and tag now install through the same third-par
   const preview = await f.plugins.resolve({repository: legacy[0]!.repository, tag: legacy[0]!.tag});
   f.plugins.install({...pluginCommand(f), previewId: preview.id});
   await waitFor(() => f.plugins.view().packages[0]?.state === 'installed', 'legacy-coordinate release installs as an ordinary package');
-  const record = JSON.parse(String(f.store.db.prepare("SELECT json FROM plugin_build_instances WHERE json_extract(json,'$.kind')='package'").get()!.json));
+  const record = JSON.parse(String(f.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='plugin_build_instance' AND json_extract(metadata_json,'$.kind')='package'").get()!.json));
   assert.equal(Object.hasOwn(record.package, 'hostAdapter'), false, 'the durable package record has no fixed host adapter');
   assert.deepEqual(f.plugins.view().packages[0]!.source, releases.preview.source);
   const secondRelease = generatedRelease({repository: legacy[1]!.repository, tag: legacy[1]!.tag});
@@ -528,7 +528,7 @@ test('upgrade activation fault isolation: failed activation keeps predecessor co
   await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'ready', 'v2 re-check completes');
   // Trigger aborts bump() ONLY after retireSupersededPackages has marked v1 retired inside the transaction.
   // Because ROLLBACK un-retires v1, the catch block's subsequent blocked-state bump succeeds cleanly.
-  f.store.db.exec(`CREATE TEMP TRIGGER fail_plugin_bump BEFORE UPDATE ON plugin_center WHEN EXISTS (SELECT 1 FROM plugin_build_instances WHERE id='${v1PkgId}' AND json_extract(json,'$.retired')=1) BEGIN SELECT RAISE(ABORT, 'injected_commit_failure'); END;`);
+  f.store.db.exec(`CREATE TEMP TRIGGER fail_plugin_bump BEFORE UPDATE ON settings WHEN NEW.key='plugin-center-revision' AND EXISTS (SELECT 1 FROM item_artifacts WHERE id='pbi:${v1PkgId}' AND kind='plugin_build_instance' AND json_extract(metadata_json,'$.retired')=1) BEGIN SELECT RAISE(ABORT, 'injected_commit_failure'); END;`);
   f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
   await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'blocked' && f.plugins.instanceView(v2InstId).issues.includes('injected_commit_failure'), 'v2 rolls back commit failure to blocked');
   f.store.db.exec(`DROP TRIGGER fail_plugin_bump;`);

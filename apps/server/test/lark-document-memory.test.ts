@@ -41,13 +41,13 @@ test('a new vault writes the current defaults directly and keeps source choices 
   assert.deepEqual(settings.selection(),[strategies.resolve(personal).binding]);
   assert.deepEqual(settings.selection(undefined,'capture'),[strategies.resolve(personal).binding,strategies.resolve(daily).binding]);
   assert.deepEqual(settings.selection(undefined,'lark-docs'),[strategies.resolve(personal).binding,strategies.resolve(daily).binding]);
-  const rows=store.db.prepare('SELECT id,json FROM memory_recipe_settings ORDER BY id').all().map(row=>({id:String(row.id),recipes:JSON.parse(String(row.json)).map((binding:{recipe:{id:string;version:string}})=>binding.recipe.id+'@'+binding.recipe.version)}));
+  const rows=store.db.prepare("SELECT substr(id,5) AS id,metadata_json AS json FROM item_artifacts WHERE kind='memory_recipe_setting' ORDER BY id").all().map(row=>({id:String(row.id),recipes:JSON.parse(String(row.json)).map((binding:{recipe:{id:string;version:string}})=>binding.recipe.id+'@'+binding.recipe.version)}));
   assert.deepEqual(rows,[
     {id:'capture-default',recipes:['mote.personal-memory-direct@1','mote.daily-event-memory-direct@1']},
     {id:'default',recipes:['mote.personal-memory-direct@1']},
     {id:'lark-docs-default',recipes:['mote.personal-memory-direct@1','mote.daily-event-memory-direct@1']},
   ]);
-  assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'memory_recipe_%' ORDER BY name").all().map(row=>String(row.name)),['memory_recipe_settings']);
+  assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'memory_recipe_%' ORDER BY name").all().map(row=>String(row.name)),[]);
   sources.register({id:'ordinary',name:'Generated other',kind:'custom',deviceId:'generated',platform:'import'});
   settings.configure({sourceId:'ordinary',recipes:[daily]});
   assert.equal(settings.view('ordinary').inherited,false);
@@ -55,7 +55,7 @@ test('a new vault writes the current defaults directly and keeps source choices 
   settings.configure({sourceId:'ordinary',recipes:null});
   assert.equal(settings.view('ordinary').inherited,true);
   assert.deepEqual(settings.selection('ordinary'),settings.selection());
-  assert.deepEqual(store.db.prepare("SELECT id FROM memory_recipe_settings WHERE id LIKE 'source:%'").all(),[]);
+  assert.deepEqual(store.db.prepare("SELECT id FROM item_artifacts WHERE kind='memory_recipe_setting' AND id LIKE 'mrs:source:%'").all(),[]);
 });
 
 test('full custom general selections retain all nine bindings when capture and Feishu defaults append the daily recipe',t=>{
@@ -65,7 +65,7 @@ test('full custom general selections retain all nine bindings when capture and F
   const refs=Array.from({length:9},(_,index)=>({id:'generated.custom-memory-'+index,version:'1'}));
   for(const ref of refs)strategies.registerRecipe({...ref,extract:{id:base.extract.id,version:base.extract.version},review:{id:base.review.id,version:base.review.version},workContract:'range-evaluation@1'});
   let settings=new MemoryRecipeSettings(store,strategies);settings.configure({recipes:refs});
-  store.db.prepare("DELETE FROM memory_recipe_settings WHERE id IN ('capture-default','lark-docs-default')").run();
+  store.db.prepare("DELETE FROM item_artifacts WHERE kind='memory_recipe_setting' AND id IN ('mrs:capture-default','mrs:lark-docs-default')").run();
   settings=new MemoryRecipeSettings(store,strategies);
   for(const scope of ['capture','lark-docs'] as const){
     const inherited=settings.selection(undefined,scope).map(b=>({id:b.recipe.id,version:b.recipe.version}));
