@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {moteText} from '@mote/shared/i18n';
-import type {KnownPerson,OwnerIdentityView,ServerConfiguration} from '@mote/shared';
+import type {KnownPerson,OwnerIdentityReprocessCandidates,OwnerIdentityReprocessResult,OwnerIdentityView,ServerConfiguration} from '@mote/shared';
 import {type Api,errorMessage} from './api';
 import {invalidateConfiguration} from './configuration-cache';
 import {resources} from './resource-cache';
@@ -23,6 +23,7 @@ function parseAliasInput(value:string):string[]{
  * backfill window, auto-archive window, Coding review gating, and cross-source dedup. */
 export function OwnerIdentitySettings({api}:{api:Api}){
   const identity=useResource<OwnerIdentityView>(api,'/api/owner-identity');
+  const candidates=useResource<OwnerIdentityReprocessCandidates>(api,'/api/owner-identity/reprocess-candidates');
   const config=useResource<ServerConfiguration>(api,'/api/configuration');
   const [canonicalName,setCanonicalName]=useState('');
   const [aliasesText,setAliasesText]=useState('');
@@ -107,8 +108,9 @@ export function OwnerIdentitySettings({api}:{api:Api}){
         body:JSON.stringify(payload),
       });
       setDirtyIdentity(false);
-      resources(api).invalidate(key=>key==='/api/owner-identity'||key.startsWith('/api/assistant/ideas'));
+      resources(api).invalidate(key=>key==='/api/owner-identity'||key==='/api/owner-identity/reprocess-candidates'||key.startsWith('/api/assistant/ideas'));
       identity.refresh();
+      candidates.refresh();
       setNotice(confirmed?moteText('本人身份已确认：将自动应用到后续排队任务，已完成的历史记忆保持不变；相关归属与声纹规则已生效。'):moteText('身份设置已保存。'));
     });
   }
@@ -117,9 +119,21 @@ export function OwnerIdentitySettings({api}:{api:Api}){
     await run(async()=>{
       await api.request('/api/owner-identity/revoke',{method:'POST',body:'{}'});
       setDirtyIdentity(false);
-      resources(api).invalidate(key=>key==='/api/owner-identity'||key.startsWith('/api/assistant/ideas'));
+      resources(api).invalidate(key=>key==='/api/owner-identity'||key==='/api/owner-identity/reprocess-candidates'||key.startsWith('/api/assistant/ideas'));
       identity.refresh();
+      candidates.refresh();
       setNotice(moteText('已撤销本人身份确认。'));
+    });
+  }
+
+  async function reprocessCandidates(){
+    await run(async()=>{
+      const res=await api.request<OwnerIdentityReprocessResult>('/api/owner-identity/reprocess-candidates',{method:'POST',body:'{}'});
+      resources(api).invalidate(key=>key==='/api/owner-identity/reprocess-candidates'||key.startsWith('/api/assistant/ideas'));
+      candidates.refresh();
+      setNotice(res.queued>0
+        ?moteText('已为 {0} 条早期存疑资料排队重新梳理，可在处理动态查看进度。',res.queued)
+        :moteText('当前没有需要重新梳理的存疑资料。'));
     });
   }
 
@@ -176,6 +190,16 @@ export function OwnerIdentitySettings({api}:{api:Api}){
     {pendingAnchor&&<div className="notice" role="status">
       <p>{moteText('发现疑似本人声纹（跨 {0} 个号码），试听确认。',pendingAnchor.distinctPhones)}</p>
       <audio controls preload="none" src={`/api/files/${encodeURIComponent(pendingAnchor.captureId)}/assets?${new URLSearchParams({artifactId:pendingAnchor.artifactId,name:`speaker_samples/${pendingAnchor.speakerLabel}.wav`})}`}/>
+    </div>}
+
+    {candidates.data&&candidates.data.count>0&&<div className="notice owner-identity-reprocess-banner" role="status">
+      <p>
+        {moteText('发现 {0} 条早期归属存疑的录音/资料，可按最新身份重新梳理',candidates.data.count)}
+        {candidates.data.bySource.length>0&&<> · <span className="muted">{candidates.data.bySource.slice(0,3).map(item=>`${item.sourceName} ${item.count}`).join(' / ')}{candidates.data.estimatedBatches>0?` · ${moteText('预计 {0} 批',candidates.data.estimatedBatches)}`:''}</span></>}
+      </p>
+      <button type="button" className="button subtle" disabled={busy} onClick={()=>void reprocessCandidates()}>
+        {moteText('按新身份重新梳理')}
+      </button>
     </div>}
 
     <div className="preference-grid">

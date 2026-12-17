@@ -3,7 +3,9 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {
   ownerIdentityInferenceSchema,ownerIdentityProfileSchema,ownerIdentityRulesSchema,
   ownerIdentityUpdateSchema,ownerIdentityViewSchema,
-  type KnownPerson,type OwnerIdentityInference,type OwnerIdentityProfile,type OwnerIdentityUpdate,type OwnerIdentityView,
+  type KnownPerson,type OwnerIdentityInference,type OwnerIdentityProfile,
+  type OwnerIdentityReprocessCandidates,type OwnerIdentityReprocessResult,
+  type OwnerIdentityUpdate,type OwnerIdentityView,
 } from '@mote/shared';
 import {parseCallRecordingFilename} from '@mote/shared';
 import {computeOwnerSelfProfileHash} from '@mote/shared/fingerprints';
@@ -350,15 +352,31 @@ export class OwnerIdentityService {
   }
 }
 
+export interface OwnerIdentityReprocessHandlers {
+  readonly preview:()=>OwnerIdentityReprocessCandidates;
+  readonly reprocess:()=>Promise<OwnerIdentityReprocessResult>;
+}
+
 export function registerOwnerIdentityRoutes(
   app:FastifyInstance,
   service:OwnerIdentityService,
   owner:(request:FastifyRequest)=>void,
+  handlers?:OwnerIdentityReprocessHandlers,
 ){
   app.get('/api/owner-identity',async request=>{
     owner(request);
     return service.view();
   });
+  if(handlers){
+    app.get('/api/owner-identity/reprocess-candidates',async request=>{
+      owner(request);
+      return handlers.preview();
+    });
+    app.post('/api/owner-identity/reprocess-candidates',{bodyLimit:1024},async request=>{
+      owner(request);
+      return handlers.reprocess();
+    });
+  }
   app.put('/api/owner-identity',{bodyLimit:32768},async request=>{
     owner(request);
     return service.update(ownerIdentityUpdateSchema.parse(request.body));

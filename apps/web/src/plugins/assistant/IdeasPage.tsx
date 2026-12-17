@@ -1,6 +1,6 @@
 import {
   pageHash,
-  type AboutRef,type AutoArchivedItem,type IdeaItem,type IdeasView,type QueryScope,type StartedIdea,
+  type AboutRef,type AutoArchivedItem,type IdeaItem,type IdeasView,type OwnerIdentityReprocessCandidates,type OwnerIdentityReprocessResult,type QueryScope,type StartedIdea,
 } from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
 import {ChevronDown,ChevronRight,CircleAlert,CircleCheck,CircleHelp,ClipboardList,Lightbulb,LoaderCircle,RotateCcw,Search,ShieldCheck,X} from 'lucide-react';
@@ -33,6 +33,7 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   const [search,setSearch]=useState('');
   const [busy,setBusy]=useState<string|null>(null);
   const [commandError,setCommandError]=useState('');
+  const [reprocessNotice,setReprocessNotice]=useState('');
   const [pollMs,setPollMs]=useState<number|undefined>(undefined);
   const nav=useContext(NavStateContext);
   const revision=nav?`${nav.revisions.cards}:${nav.badges.ideas??''}`:undefined;
@@ -43,6 +44,8 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   const mine=view?.mine??[],yours=view?.yours??[],started=view?.started??[],questionWatermark=view?.questionWatermark??0;
   const autoArchived:AutoArchivedItem[]=view?.autoArchived??[];
   const identityNotice=view?.ownerIdentityNotice&&!view.ownerIdentityNotice.confirmed?view.ownerIdentityNotice:undefined;
+  const reprocessRead=useResource<OwnerIdentityReprocessCandidates>(api,view&&!identityNotice?'/api/owner-identity/reprocess-candidates':null);
+  const reprocessCandidates=reprocessRead.error===undefined?reprocessRead.data:undefined;
   const hasLiveStarted=started.some(item=>item.state==='waiting'||item.state==='running');
   useEffect(()=>{setPollMs(hasLiveStarted?3000:undefined);},[hasLiveStarted]);
   const counts={all:mine.length+yours.length+started.length,yours:yours.length,mine:mine.length,started:started.length};
@@ -82,7 +85,16 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   }));
   const confirmOwnerIdentity=()=>run('owner-identity',async()=>{
     await api.request('/api/owner-identity/confirm',{method:'POST',body:'{}'});
-    resources(api).invalidate(key=>key==='/api/owner-identity');
+    resources(api).invalidate(key=>key==='/api/owner-identity'||key==='/api/owner-identity/reprocess-candidates');
+    reprocessRead.refresh();
+  });
+  const triggerIdentityReprocess=()=>run('owner-identity-reprocess',async()=>{
+    const res=await api.request<OwnerIdentityReprocessResult>('/api/owner-identity/reprocess-candidates',{method:'POST',body:'{}'});
+    resources(api).invalidate(key=>key==='/api/owner-identity/reprocess-candidates');
+    reprocessRead.refresh();
+    setReprocessNotice(res.queued>0
+      ?moteText('已为 {0} 条早期存疑资料排队重新梳理，可在处理动态查看进度。',res.queued)
+      :moteText('当前没有需要重新梳理的存疑资料。'));
   });
   const restoreAutoArchived=(item:AutoArchivedItem)=>run('restore:'+item.id,()=>api.request('/api/assistant/ideas/auto-archived/'+encodeURIComponent(item.id)+'/restore',{
     method:'POST',body:'{}',
@@ -130,6 +142,20 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
         </button>
         <a className="text-button" href="#/system/models?category=processing">{moteText('去设置调整')}</a>
       </span>
+    </div>}
+    {!identityNotice&&reprocessCandidates&&reprocessCandidates.count>0&&<div className="ideas-identity-banner ideas-reprocess-banner" role="status">
+      <ShieldCheck size={17} strokeWidth={1.7} aria-hidden="true"/>
+      <span className="ideas-identity-text">
+        {moteText('发现 {0} 条早期归属存疑的录音/资料，可按最新身份重新梳理',reprocessCandidates.count)}
+      </span>
+      <span className="ideas-identity-actions">
+        <button type="button" className="idea-identity-confirm" disabled={busy!==null} onClick={()=>void triggerIdentityReprocess()}>
+          {moteText('按新身份重新梳理')}
+        </button>
+      </span>
+    </div>}
+    {reprocessNotice&&<div className="ideas-identity-banner" role="status">
+      <span className="ideas-identity-text">{reprocessNotice}</span>
     </div>}
     {read.error!==undefined&&read.data!==undefined&&<p className="ideas-error" role="alert">{errorMessage(read.error)}
       <button type="button" className="text-button" onClick={read.refresh}>{moteText('重新读取')}</button></p>}
