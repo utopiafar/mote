@@ -26,4 +26,15 @@ node ops/decrypt-legacy-vault.mjs --data <dataDir> [--dry-run] [--key <64-hex>]
 
 转换完成后移除 `mote.yaml` 中的 `storage.contentEncryptionEnabled` 与 `storage.dataKey` 即可正常启动。
 
+## v2 统一存储 Schema 与离线迁移
+
+统一存储 v2 Schema（`apps/server/src/unified-storage.ts`）将核心表收敛至 `<= 40` 张（3 个 FTS5 触发器），配合 `IngestPipeline`、`ContextReadService` 与 `DeletionService`，并禁止在派生输出表中存放队列、脏标记或 GC 租约。停止服务后，可通过独立 CLI 执行离线演练或原子迁移（自动创建不可变 `0o600` 的 `<db>.pre-v2.bak` 备份）：
+
+```sh
+node scripts/mote.mjs migrate-v2 --dry-run --profile <name>
+node scripts/mote.mjs migrate-v2 --profile <name>
+```
+
+为避免一次性破坏仍在运行的线上读取路径，当前 `EvidenceStore` 在线服务仍保留遗留 v1 表（`captures` / `item_artifacts`）并通过覆盖层双写/按表存在性自动切换；彻底删除在线遗留 v1 表与 5 张遗留队列表将按分阶段 PR 推进。
+
 原件以固定4 MiB分块保存，大小和偏移使用精确安全整数，不以512 MiB限制归档。上传确认状态分页读取，资产校验和工作元数据逐行消费；临时元数据在发布前删除，不改变当前持久分块格式。下载与范围读取流式消费，整Buffer读取及便携JSON仍有各自内存/格式预算，见[文件](files.md)。离线备份按块复制并流式计算校验和，恢复同时检查数据库引用、规范分块路径和完整清单；既有16 MiB备份清单读取预算仍适用，不是单原件容量配额。

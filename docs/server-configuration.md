@@ -8,8 +8,13 @@ CLI命名环境读取`<home>/<profile>/mote.yaml`；直接启动读取`MOTE_CONF
 
 ```sh
 node scripts/mote.mjs config --profile dev
+node scripts/mote.mjs config get server.port --profile dev
+node scripts/mote.mjs config set audio.refinement.mode auto --profile dev
+node scripts/mote.mjs config validate --profile dev
 MOTE_CONFIG_FILE=/absolute/private/mote.yaml npm start
 ```
+
+`config get|set|validate` 与 `ConfigService.persist()` 均保留 YAML 注释、通过 Zod 校验并以 `0o600` 原子写入；敏感字段（如 `audio.auxiliaryAsr.apiKey`）拒绝直接写入明文，仅允许 `${ENV_VAR}` 引用。音频设置（`audio`）与主人身份档案（`identity`）已收口至 `ConfigService`（旧版 3 张音频配置专用表自动迁移并删除）；`background-model-authorization` 因需事务触发器联动，暂保留在 SQLite `settings`（迁移至 v2 后落入 `runtime_state`）。
 
 CLI默认选择dev。`config`离线读取并隐藏敏感字段，不启动服务或迁移。`profile.json`只保存发行与进程生命周期选择。安装和profile创建见[开发入口](development.zh-CN.md)、[部署](deployment.md)。
 

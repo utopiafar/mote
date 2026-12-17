@@ -1,6 +1,6 @@
 # Coding Agent 对话来源
 
-Mac可把用户选择的Codex、Claude Code、Kimi Code、OpenCode本地会话归档到Central。渠道只决定读取格式，不自动把对话当作编码经验。先保留清洁原文，再由模型理解个人经历、需求、决策、工作记录和可复用经验。
+Mac 可通过可扩展的 `CodingDriverRegistry`（`apps/desktop/src/coding-drivers/`，内置 `claude`、`codex` [SQLite + 遗留 JSONL]、`kimi`、`opencode`、`antigravity`、`qoder`、`hermes` 7 个驱动）把用户选择的本地会话归档到 Central。渠道只决定读取格式，不自动把对话当作编码经验。先保留清洁原文，再由模型理解个人经历、需求、决策、工作记录和可复用经验。
 
 ## 当前接入链路
 
@@ -42,4 +42,4 @@ Codex、Claude Code、Kimi Code和OpenCode的可见发言都保留协议记录�
 
 来源页显示接收、整理、索引及Memory工作状态；正文到资料库的同一来源视图阅读，避免第二套会话浏览器。插件卸载阻塞继续处理，保留获准历史；删除和历史重做是独立命令。
 
-扩展实现见[coding-source-plugin.ts](../apps/server/src/coding-source-plugin.ts)、[插件开发](plugin-development.md)、[Material](materials.md)和[Memory](memory.md)。用生成会话验证重复、追加、修订、授权、分页和原文引用；真实第三方版本兼容、个人历史重提取和模型效果分别验收。
+扩展实现见 [coding-conversation.ts](../apps/server/src/coding-conversation.ts)（经由统一 `IngestPipeline` `conversation` 模态入库）、[插件开发](plugin-development.md)、[Material](materials.md) 和 [Memory](memory.md)。用生成会话验证重复、追加、修订、授权、分页和原文引用；真实第三方版本兼容、个人历史重提取和模型效果分别验收。
