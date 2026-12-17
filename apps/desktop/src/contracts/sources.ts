@@ -33,7 +33,7 @@ export interface SourceOptions {
 }
 export interface LocalSource extends SourceDefinition, Omit<SourceOptions, 'name'> {
   importCompletedAt?: string;
-  path?: string; calendarId?: string; agent?: 'claude' | 'codex' | 'kimi' | 'opencode';
+  path?: string; calendarId?: string; agent?: CodingProvider;
 }
 export interface SourceStatus {
   context?: SourceContextState;
@@ -50,7 +50,8 @@ export interface SourceStatus {
   message: string; pending: number; lastSyncAt?: string; items: number; skipped: number;
 }
 export interface CalendarChoice { id: string; title: string }
-export type CodingProvider='claude'|'codex'|'kimi'|'opencode';
+export type BuiltinCodingProvider = 'claude' | 'codex' | 'kimi' | 'opencode' | 'antigravity' | 'qoder' | 'hermes';
+export type CodingProvider = BuiltinCodingProvider | (string & {});
 
 export type MeetingPermissionValue='granted'|'denied'|'not-determined'|'unsupported';
 export type MeetingSystemAudioMode='process_tap'|'screen_capture';

@@ -11,6 +11,7 @@ import {publicConfig} from '../config';
 import { SourceSelectionController } from '../source-selection';
 import { CalendarPermissionError } from '../source-calendar';
 import { LocalSourceManager } from '../source-manager';
+import { hasCodingProvider } from '../coding-agents';
 import { failureCode, safeErrorName, type EventJournal, type EventStage } from '../support';
 import {sourcesChannels} from '../desktop-ipc-channels';
 import { MeetingRecordingManager } from '../meeting-recording';
@@ -127,7 +128,7 @@ export function createSourcesPlugin(options: SourcesPluginOptions): SourcesPlugi
 
       register(sourcesChannels.coding, args => execute(sourcesChannels.coding, () => serialize(async () => {
         const provider = args[0];
-        if (provider !== 'claude' && provider !== 'codex' && provider !== 'kimi' && provider !== 'opencode') throw new Error(moteText("不支持的 Coding Agent"));
+        if (typeof provider !== 'string' || !hasCodingProvider(provider)) throw new Error(moteText("不支持的 Coding Agent"));
         return manager.addCodingAgent(provider, args[1]);
       })));
       register(sourcesChannels.list, () => execute(sourcesChannels.list, () => manager.status()));

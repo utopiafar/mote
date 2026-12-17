@@ -11,7 +11,7 @@ import { stat,readdir,rm } from 'node:fs/promises';
 import {sourceScope} from './source-scope';
 import { atomicSourceJson, sourceHash, SourceSync, type PendingSourceSummary } from './source-sync';
 import { readLocalContent } from './local-content';
-import { codingRoot, codingProviders, type CodingProvider } from './coding-agents';
+import { codingRoot, getCodingDriver, type CodingProvider } from './coding-agents';
 import { calendarHelper, CalendarPermissionError, decodeCalendarChoices } from './source-calendar';
 import { normalizeSourceOptions, redactSourceText, sourcePolicySignature, type FileScanDegraded, type SourceStatus, type LocalSource, type CalendarChoice, type SourceDefinition, type SourceOptions, type SourceRequest } from './source-types';
 import { builtInSourceAdapters, type SourceAdapterRegistry } from './source-adapters';
@@ -195,8 +195,8 @@ export class LocalSourceManager {
   }
   async addFiles(path: string, input: unknown): Promise<string> { return this.add({ path, name: basename(path).slice(0, 200) || moteText("本地文件"), kind: 'local-files' }, input); }
   async addCodingAgent(provider: CodingProvider, input: unknown): Promise<string> {
-    if (!Object.hasOwn(codingProviders, provider)) throw new Error(moteText("不支持的 Coding Agent"));
-    return this.add({ path: codingRoot(provider), name: codingProviders[provider], kind: 'coding-agent', agent: provider }, { ...normalizeSourceOptions(input), trackDeletions: false });
+    const driver = getCodingDriver(provider);
+    return this.add({ path: codingRoot(provider), name: driver.name, kind: 'coding-agent', agent: provider }, { ...normalizeSourceOptions(input), trackDeletions: false });
   }
   /** Platform integrations can add a registered source without changing the manager's dispatch. */
   async addAdapterSource(fields: Pick<LocalSource, 'name' | 'kind'> & Partial<LocalSource>, input: unknown): Promise<string> { return this.add(fields, input); }
