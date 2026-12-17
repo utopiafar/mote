@@ -40,7 +40,7 @@ type View = {
         error?: string | null;
     }[];
 };
-const states: Record<string, string> = { skipped: '已跳过', ready: '已就绪', indexed: '已就绪', succeeded: '已完成', completed: '已完成', pending: '等待处理', waiting: '等待处理', queued: '等待处理', running: '处理中', blocked: '需要处理，查看具体原因', failed: '处理失败', cancelled: '已取消', unavailable: '原件不可用', disabled: '未安排', not_scheduled: '未安排', waiting_for_input: '等待资料', waiting_for_model: '等待模型配置', paused: '已暂停', stale: '来源变化待重验' };
+const states: Record<string, string> = { skipped: '已跳过', ready: '已就绪', indexed: '已就绪', succeeded: '已完成', completed: '已完成', pending: '等待处理', waiting: '等待处理', queued: '等待处理', running: '处理中', blocked: '需要处理，查看具体原因', failed: '处理失败', cancelled: '已取消', unavailable: '原件不可用', disabled: '未安排', not_scheduled: '未安排', waiting_for_input: '等待资料', waiting_for_model: '等待模型配置', paused: '已暂停', stale: '来源变化待重验', invalidated: '证据已失效' };
 function imageFailure(code?:string|null) {
     if (code === 'background_model_authorization_required') return moteText('等待开启自动处理');
     if (code === 'image_worker_unavailable') return moteText('本机处理未能启动，重试。');

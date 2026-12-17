@@ -104,3 +104,46 @@ test('OwnerIdentityService infers accounts & frequent call contacts, confirms, r
   assert.equal(reloaded.get().canonicalName,'林舟');
   assert.equal(reloaded.get().confirmed,false);
 });
+
+test('OwnerIdentityService keeps attributionVersion and attributionSnapshot stable when only non-semantic profile fields change',async t=>{
+  const node=await createNode(t);
+  const service=node.featureServices.ownerIdentity;
+  service.update({canonicalName:'林舟',aliases:['阿舟'],confirmed:true});
+  const firstProfile=service.get();
+  const firstSnapshot=service.attributionSnapshot()!;
+  assert.ok(firstSnapshot);
+  assert.equal(firstProfile.attributionVersion,1);
+  assert.equal(firstSnapshot.version,1);
+
+  // Adding knownPeople, phoneNumbers, or call/voiceprint rules bumps profile.version/fingerprint/epoch,
+  // but must NOT churn attributionVersion or attributionSnapshot().
+  const firstEpoch=service.epoch();
+  service.update({
+    phoneNumbers:['13800138000'],
+    knownPeople:[{id:'p-1',name:'陈明',aliases:[],phoneNumbers:['13900139000'],relation:'同事'}],
+    rules:{callRecordingOwnerAlwaysPresent:false,autoEnrollVoiceprint:false},
+  });
+  const afterContact=service.get();
+  assert.equal(afterContact.version,firstProfile.version+1);
+  assert.notEqual(afterContact.fingerprint,firstProfile.fingerprint);
+  assert.notEqual(service.epoch(),firstEpoch);
+  assert.equal(afterContact.attributionVersion,1);
+  assert.deepEqual(service.attributionSnapshot(),firstSnapshot);
+
+  // Changing canonicalName bumps attributionVersion and snapshot fingerprint.
+  service.update({canonicalName:'林舟2'});
+  const afterRename=service.get();
+  const renameSnapshot=service.attributionSnapshot()!;
+  assert.equal(afterRename.attributionVersion,2);
+  assert.equal(renameSnapshot.version,2);
+  assert.notEqual(renameSnapshot.fingerprint,firstSnapshot.fingerprint);
+
+  // Revoke and re-confirm with the exact same name bumps attributionVersion (ABA-safe).
+  service.revoke();
+  assert.equal(service.get().attributionVersion,3);
+  service.update({confirmed:true});
+  const reconfirmed=service.get();
+  assert.equal(reconfirmed.attributionVersion,4);
+  assert.equal(service.attributionSnapshot()?.version,4);
+  assert.notEqual(service.attributionSnapshot()?.fingerprint,renameSnapshot.fingerprint);
+});

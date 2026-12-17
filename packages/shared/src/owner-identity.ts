@@ -24,6 +24,7 @@ export type OwnerIdentityRules=z.infer<typeof ownerIdentityRulesSchema>;
 
 export const ownerIdentityProfileSchema=z.object({
   version:z.number().int().nonnegative(),
+  attributionVersion:z.number().int().nonnegative().optional(),
   canonicalName:z.string().trim().max(100).default(''),
   aliases:z.array(z.string().trim().min(1).max(100)).max(50).default([]),
   phoneNumbers:z.array(z.string().trim().min(3).max(32)).max(10).default([]),

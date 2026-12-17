@@ -109,7 +109,7 @@ export function OwnerIdentitySettings({api}:{api:Api}){
       setDirtyIdentity(false);
       resources(api).invalidate(key=>key==='/api/owner-identity'||key.startsWith('/api/assistant/ideas'));
       identity.refresh();
-      setNotice(confirmed?moteText('本人身份已确认，相关归属与声纹规则已生效。'):moteText('身份设置已保存。'));
+      setNotice(confirmed?moteText('本人身份已确认：将自动应用到后续排队任务，已完成的历史记忆保持不变；相关归属与声纹规则已生效。'):moteText('身份设置已保存。'));
     });
   }
 

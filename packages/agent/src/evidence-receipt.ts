@@ -4,7 +4,9 @@ import {
   documentSchema,
   fileEvidenceSchema,
   fileViewSchema,
+  hasMeaningfulAttribution,
   recordMetadataSchema,
+  stripReadTimeAttribution,
   sourceContentTime,
   sourceMetadataSchema,
   stateSeriesSchema,
@@ -33,12 +35,13 @@ export function projectEvidence(record: ContextRecord, offset = 0, length = 600,
   }:undefined;
   const fileView = fileViewSchema.safeParse(record.fileView);
   const attribution = attributionContextSchema.safeParse(record.attributionContext);
+  const stableAttribution = attribution.success ? stripReadTimeAttribution(attribution.data) : undefined;
   const contentAt = sourceContentTime({capturedAt:record.capturedAt,...(document.success?{provenance:{document:document.data}}:{})});
   const projected:ContextRecord = {
     ...(fileEvidenceSchema.safeParse(record.fileEvidence).success?{fileEvidence:fileEvidenceSchema.parse(record.fileEvidence)}:{}),
     ...(fileView.success?{fileView:fileView.data}:{}),
     ...(stateSeriesSchema.safeParse(record.stateSeries).success?{stateSeries:stateSeriesSchema.parse(record.stateSeries)}:{}),
-    evidenceFingerprint:createHash('sha256').update(JSON.stringify([text,record.provenance,record.fileEvidence,...(attribution.success&&(attribution.data.basis!=='default'||attribution.data.correction||attribution.data.sourceDeclaration||attribution.data.materialDeclarations||attribution.data.declarations||attribution.data.ownerStatements||attribution.data.importDeclarations||attribution.data.importStatements||attribution.data.sourceContextDeclarations?.length||attribution.data.sourceContextStatements?.length||attribution.data.recordContextDeclarations?.length||attribution.data.recordContextStatements?.length)?[attribution.data]:[])])).digest('hex'),
+    evidenceFingerprint:createHash('sha256').update(JSON.stringify([text,record.provenance,record.fileEvidence,...(stableAttribution&&hasMeaningfulAttribution(stableAttribution)?[stableAttribution]:[])])).digest('hex'),
     ...(attribution.success?{attributionContext:attribution.data}:{}),
     ...(record.retrieval?{retrieval:record.retrieval}:{}),
     estimatedReadCharacters:text.length,

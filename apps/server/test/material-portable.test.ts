@@ -102,3 +102,19 @@ test('deleted Memory proof beyond the first bounded anchor page restores complet
   const item=memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated final page quote',statement:'Generated proof ['+id+']',uncertainty:'Generated fixture',evidenceIds:[id]}]}),citations:[{id,capturedAt:proof.capturedAt,appName:proof.appName,excerpt:proof.ocrText}],trace:[],runId:'generated-bounded-restore'}),'generated').items[0];memories.publish(item.id,item.version);memories.delete(item.id);
   await target.store.importArchive(source.store.exportArchive(2_000_000));assert.equal(target.store.db.prepare('SELECT COUNT(*) n FROM memory_deletions').get()!.n,1);assert.equal(target.store.db.prepare('SELECT 1 FROM memories WHERE id=?').get(item.id),undefined);
 });
+
+for(const key of ['ownerIdentity','voiceprintSpeakers','callParticipantContext'] as const)test(`portable archive rejects read-time ${key} enrichments in manifests`,async t=>{
+  const source=await fixture(t),target=destination(t),archive:any=structuredClone(source.store.exportArchive(2_000_000));
+  const enrichment=key==='ownerIdentity'
+    ?{version:1,fingerprint:'a'.repeat(64),canonicalName:'林舟',confirmed:true}
+    :key==='voiceprintSpeakers'
+      ?[{speakerLabel:'SPEAKER_00',name:'林舟',role:'owner',confidence:0.95,matchBasis:'anchor'}]
+      :{isCallRecording:true,contactName:'陈明',isServiceNumber:false,ownerAlwaysPresent:true};
+  const rev=archive.materials.revisions[0];
+  const manifest=JSON.parse(String(rev.manifest));
+  manifest.attributionContext={...(manifest.attributionContext??{version:1,ownerRelation:'unknown',basis:'default'}),[key]:enrichment};
+  rev.manifest=JSON.stringify(manifest);
+  reseal(archive);
+  await assert.rejects(target.store.importArchive(archive),/read-time attribution enrichments/);
+  empty(target.store);
+});

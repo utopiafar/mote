@@ -7,7 +7,7 @@ import {randomUUID} from 'node:crypto';
 import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type QueryInput} from '@mote/agent';
-import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
+import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,hasMeaningfulAttribution,stripReadTimeAttribution,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
@@ -68,10 +68,8 @@ export function memoryEvidenceFingerprint(record:MemoryRecord):string {
   // Additive Central identity/voiceprint/call enrichments are read-time context and
   // must not invalidate existing published memories or saved work fingerprints.
   const file=record.fileEvidence&&typeof record.fileEvidence==='object'?Object.fromEntries(Object.entries(record.fileEvidence).filter(([key])=>key!=='artifactId')):record.fileEvidence;
-  const stableAttribution=record.attributionContext
-    ?(({ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...rest})=>rest)(record.attributionContext)
-    :undefined;
-  return sha256(JSON.stringify([record.id,record.ocrText,record.capturedAt,record.provenance??null,record.metadata??null,...(file?[file]:[]),...(stableAttribution&&(stableAttribution.basis!=='default'||stableAttribution.correction||stableAttribution.sourceDeclaration||stableAttribution.materialDeclarations||stableAttribution.declarations||stableAttribution.ownerStatements||stableAttribution.importDeclarations||stableAttribution.importStatements||stableAttribution.sourceContextDeclarations?.length||stableAttribution.sourceContextStatements?.length||stableAttribution.recordContextDeclarations?.length||stableAttribution.recordContextStatements?.length)?[stableAttribution]:[])]));
+  const stableAttribution=stripReadTimeAttribution(record.attributionContext);
+  return sha256(JSON.stringify([record.id,record.ocrText,record.capturedAt,record.provenance??null,record.metadata??null,...(file?[file]:[]),...(stableAttribution&&hasMeaningfulAttribution(stableAttribution)?[stableAttribution]:[])]));
 }
 function reference(record:MemoryRecord,span?:{offset?:number;length?:number;quote?:string;image?:MemoryEvidence['image']}):MemoryEvidence {
   const p=record.provenance,d=p?.document;

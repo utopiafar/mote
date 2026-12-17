@@ -52,7 +52,28 @@ type EvidenceSnapshot=ReadonlyMap<string,ReturnType<MemoryStore['readEvidence']>
 type MemorySizingSnapshot={images:ReadonlyMap<string,MemoryImageLocator>;grants:MemoryImageGrant[];batches:StoredBatch[];members:Map<string,MemoryWorkMember>};
 export type MemoryJob={failureReceipt?:ExecutionFailureReceipt;priorValidationFailure?:(MemoryValidationFailure&{batchId:string;batchIndex:number});outcome?:'completed'|'processing_failed'|'input_invalidated';invalidatedBatches?:number;workContract?:MemoryWorkContract;continuationOf?:string;cancellationCause?:'authority'|'owner';authorizedChunks:Chunk[];activationRequired:boolean;automatic?:true;inputPlanVersion:1;inputPlans:MemoryPlanSummary;recipeProgress:MemoryRecipeProgress[];materialInputs:MaterialInputPin[];batchCharacters:number;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage;contextTime:string;recipes?:MemoryStrategyRef[];configuration?:ModelConfiguration;artifactRefs?:{id:string;revision:string}[];materialRefs:Record<string,string>;language:Locale;id:string;modelProfileId?:string;modelOverride?:string;importJobId?:string;originKey?:string;timeZone?:string;status:'queued'|'running'|'completed'|'failed'|'waiting_for_model'|'waiting_for_input'|'cancelled'|'paused'|'pausing';createdAt:string;updatedAt:string;evidenceIds:string[];skillVersion:string;totalBatches:number;completedBatches:number;failedBatches:number;skippedChunks:number;memoryIds:string[];memoryCount:number;availableAt?:number;errorCode?:string;queuePosition?:number;runningBatches?:number;pendingBatches?:number;lastSavedAt?:string;execution?:ExecutionEnvelope};
 export type MemoryJobDetail=MemoryJob&{batches:MemoryBatch[]};
-export type MemoryJobState=Pick<MemoryJob,'id'|'status'|'errorCode'|'availableAt'>;
+export type MemoryJobState=Pick<MemoryJob,'id'|'status'|'outcome'|'errorCode'|'availableAt'>;
+const hasSqliteTable=(db:Store['db'],name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+/** SQL predicate matching the read-only `outcome === 'input_invalidated'` rule
+ * over a `memory_jobs` alias without persisting derived `outcome` fields. */
+export function memoryJobInputInvalidatedSql(db:Store['db'],alias='j'):string {
+  if(!hasSqliteTable(db,'memory_batches'))return '0';
+  const hasJobs=hasSqliteTable(db,'jobs');
+  const pendingOrFailedInputs=hasJobs
+    ?`AND COALESCE((SELECT SUM(e.state IN ('blocked','failed','cancelled','waiting','running')) FROM jobs e WHERE e.operation_id='memory:'||${alias}.id AND e.kind='memory.input'),0)=0`
+    :'';
+  const staleInputs=hasJobs
+    ?`OR EXISTS(SELECT 1 FROM jobs e WHERE e.operation_id='memory:'||${alias}.id AND e.kind='memory.input' AND e.state='stale')`
+    :'';
+  return `(json_extract(${alias}.json,'$.status') IN ('failed','completed')
+    AND COALESCE((SELECT SUM(json_extract(b.json,'$.status') IN ('failed','running','pending')) FROM memory_batches b WHERE b.job_id=${alias}.id),0)=0
+    ${pendingOrFailedInputs}
+    AND (EXISTS(SELECT 1 FROM memory_batches b WHERE b.job_id=${alias}.id AND json_extract(b.json,'$.status')='invalidated') ${staleInputs}))`;
+}
+export function isMemoryJobInputInvalidated(db:Store['db'],jobId:string):boolean {
+  if(!hasSqliteTable(db,'memory_jobs')||!hasSqliteTable(db,'memory_batches'))return false;
+  return Boolean(db.prepare(`SELECT 1 FROM memory_jobs j WHERE j.id=? AND ${memoryJobInputInvalidatedSql(db,'j')}`).get(jobId));
+}
 const schedulingFields=['status','errorCode','availableAt','totalBatches','completedBatches','failedBatches','runningBatches','pendingBatches'] as const;
 type MemorySchedulingState=Pick<MemoryJob,'id'|typeof schedulingFields[number]>;
 export type MemoryPipelineQuery={processingImages?:QueryInput['processingImages'];memoryReviewQuestion?:string;memoryReviewRepair?:string;taskContext?:QueryInput['taskContext'];processingMaterialInputs?:QueryInput['processingMaterialInputs'];processingEvidence?:QueryInput['processingEvidence'];contextTime?:string;signal?:AbortSignal;language?:Locale;modelProfileId?:string;modelOverride?:string;modelSessionId?:string;evidenceReadRangeFormat?:QueryInput['evidenceReadRangeFormat'];question:string;skill:'memory-extraction'|'coding-memory'|'memory-strategy';responseMode:'memory-extraction';structuredAnswer?:QueryInput['structuredAnswer'];evidenceAnchors?:QueryInput['evidenceAnchors'];evidenceIds:string[];evidenceRanges:EvidenceRange[];evidenceReadRanges?:EvidenceRange[];timeZone?:string;validateOutput?:QueryInput['validateOutput'];onProgress?:QueryInput['onProgress'];onTrace?:QueryInput['onTrace'];traceContext?:QueryInput['traceContext']};
@@ -560,9 +581,15 @@ export class MemoryPipeline {
   state(id:string):MemoryJobState {
     const job=this.schedulingJob(id),counts=this.counts(id);
     const status=job.status==='completed'&&Number(counts.failed)+Number(counts.invalidated)>0?'failed':job.status==='queued'&&Number(counts.running)>0?'running':job.status;
+    const outcome=status==='failed'?this.outcome(status,counts,this.planView(id).inputPlans):undefined;
     const firstError=(failedOnly:boolean)=>this.store.db.prepare(`SELECT json_extract(json,'$.errorCode') error FROM memory_batches INDEXED BY memory_batches_scheduling WHERE job_id=? ${failedOnly?"AND json_extract(json,'$.status')='failed'":''} AND json_extract(json,'$.errorCode') IS NOT NULL ORDER BY idx LIMIT 1`).get(id)?.error;
     const errorCode=(status==='failed'?firstError(true):undefined)??job.errorCode??firstError(false);
-    return {id,status,errorCode:typeof errorCode==='string'?errorCode:undefined,availableAt:job.availableAt};
+    return {id,status,outcome,errorCode:typeof errorCode==='string'?errorCode:undefined,availableAt:job.availableAt};
+  }
+  /** Recompute a job's projected status after an external owner-question state change. */
+  refreshOwnerInputWait(id:string):void {
+    if(this.closed||!this.store.db.prepare('SELECT 1 FROM memory_jobs WHERE id=?').get(id))return;
+    this.refreshJob(id);this.dirtyJobs.add(id);this.wake();
   }
   /** Keep a changed configuration parked, but allow the old configuration to
    * become available again without rebasing the saved job. */
@@ -941,6 +968,9 @@ export class MemoryPipeline {
       // Coverage names the exact source range, while checkpoints and grants
       // retain their independent review-policy identities. Identical authorized
       // extraction inputs can therefore reuse a private draft across reviewers.
+      // Intentionally retain read-time attribution enrichments here so
+      // generationContract / draft reuse never replays a pre-identity extract
+      // draft against a post-confirmation review pass.
       const record=records.get(chunk.id),image=images.get(chunk.id);
       const member:MemoryWorkMember={...(image?{imageTarget:{originalSha256:image.sha256}}:{}),key:sha256(JSON.stringify(['memory-member@2',chunk.id,chunk.offset,chunk.length,chunk.fingerprint,identity?.inputKey,identity?.contextTime??job.contextTime,record?.attributionContext])),id:chunk.id,offset:chunk.offset,length:chunk.length,fingerprint:chunk.fingerprint,materialRef,inputKey:identity?.inputKey,scope:identity?.scope,contextTime:identity?.contextTime??job.contextTime,sourceId:identity?.sourceId??record?.provenance?.sourceId,attributionContext:record?.attributionContext,state:'pending',memoryIds:[]};sizing?.members.set(cacheKey,member);return member;});
   }
@@ -1126,6 +1156,10 @@ export class MemoryPipeline {
   }
   /** Metadata-only recovery. Future-date waits are left to their bounded delay. */
   async tickInputs(){if(this.closed)return;
+    for(const row of this.store.db.prepare("SELECT id FROM memory_jobs WHERE json_extract(json,'$.status')='waiting_for_input' AND json_extract(json,'$.errorCode')='memory_owner_input_required'").all()){
+      const jobId=String(row.id);
+      if(!this.ownerInputPending(jobId)){this.refreshJob(jobId);this.dirtyJobs.add(jobId);}
+    }
     for(const row of this.store.db.prepare("SELECT e.id,e.input FROM jobs e WHERE e.kind='memory.input' AND e.state IN ('waiting','blocked')").all()){
       const plan=this.inputPlans.get(String(row.id)),jobId=String((JSON.parse(String(row.input)) as {jobId:string}).jobId),job=this.schedulingJob(jobId);
       if(['paused','pausing','cancelled'].includes(job.status))continue;
@@ -1563,7 +1597,7 @@ export class MemoryPipeline {
   private ownerInputPending(id:string){
     // Stopping a provider withdraws reply admission, not its durable questions.
     // Startup/shutdown projections must retain the wait until validation returns.
-    return this.ownerQuestions?.pending(id)??Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='owner_questions'").get()&&this.store.db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=? AND json_extract(json,'$.state') IN ('open','deferred') LIMIT 1").get('memory:'+id));
+    return this.ownerQuestions?.pending(id)??Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='owner_questions'").get()&&this.store.db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=? AND json_extract(json,'$.state') IN ('open','deferred') AND json_extract(json,'$.ignoredAt') IS NULL LIMIT 1").get('memory:'+id));
   }
   private refreshJob(id:string){
     const job=this.schedulingJob(id),counts=this.counts(id);

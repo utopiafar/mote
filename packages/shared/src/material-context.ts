@@ -69,3 +69,22 @@ export const attributionContextSchema=z.object({
 }).strict();
 export type AttributionContext=z.infer<typeof attributionContextSchema>;
 export const unknownAttributionContext=():AttributionContext=>({version:1,ownerRelation:'unknown',basis:'default'});
+/** Additive read-time Central enrichments attached when opening attribution
+ * context. They must not alter persisted manifests, input pins, or evidence
+ * fingerprints across identity/voiceprint updates. */
+export const READ_TIME_ATTRIBUTION_KEYS=['ownerIdentity','voiceprintSpeakers','callParticipantContext'] as const;
+export function stripReadTimeAttribution(context:AttributionContext):AttributionContext;
+export function stripReadTimeAttribution(context:AttributionContext|undefined):AttributionContext|undefined;
+export function stripReadTimeAttribution(context:AttributionContext|undefined):AttributionContext|undefined {
+  if(!context)return undefined;
+  if(context.ownerIdentity===undefined&&context.voiceprintSpeakers===undefined&&context.callParticipantContext===undefined)return context;
+  const {ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...stable}=context;
+  return stable;
+}
+export function hasReadTimeAttribution(context:AttributionContext|undefined):boolean {
+  return Boolean(context&&(context.ownerIdentity!==undefined||context.voiceprintSpeakers!==undefined||context.callParticipantContext!==undefined));
+}
+export function hasMeaningfulAttribution(context:AttributionContext|undefined):boolean {
+  const stable=stripReadTimeAttribution(context);
+  return Boolean(stable&&(stable.basis!=='default'||stable.correction||stable.sourceDeclaration||stable.materialDeclarations||stable.declarations||stable.ownerStatements||stable.importDeclarations||stable.importStatements||stable.sourceContextDeclarations?.length||stable.sourceContextStatements?.length||stable.recordContextDeclarations?.length||stable.recordContextStatements?.length));
+}
