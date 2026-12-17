@@ -80,10 +80,10 @@ function evidenceDependenciesWithoutMaterialsSchema(db:DatabaseSync){db.exec(`
  UNION ALL SELECT 'file_artifact',p.value,'file_artifact',a.id FROM file_artifacts a,json_each(a.json,'$.inputArtifacts') p
  UNION ALL SELECT 'file_artifact',artifact_id,'file_chunk',id FROM file_chunks
 \x20
- UNION ALL SELECT CASE WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.evidence_id,'memory',d.memory_id FROM memory_dependencies d LEFT JOIN file_chunks c ON c.id=d.evidence_id
+ UNION ALL SELECT CASE WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.target_id,'memory',d.owner_id FROM evidence_links d LEFT JOIN file_chunks c ON c.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
  UNION ALL SELECT 'context_artifact',item_id,'memory',revision FROM item_artifacts WHERE kind='mem_artifact_dep'
  UNION ALL SELECT 'memory',p.value,'memory',m.id FROM memories m,json_each(m.json,'$.relatedMemoryIds') p
- UNION ALL SELECT CASE WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.evidence_id,'memory_batch',d.batch_id FROM memory_batch_dependencies d LEFT JOIN file_chunks c ON c.id=d.evidence_id;
+ UNION ALL SELECT CASE WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.target_id,'memory_batch',d.owner_id FROM evidence_links d LEFT JOIN file_chunks c ON c.id=d.target_id WHERE d.owner_type='memory_batch' AND d.target_type IN ('item','capture') AND d.role='evidence';
  `);}
 
 export const evidenceDependenciesWithMaterialsInstallation={owner:"evidence-dependencies",requires:[],install:evidenceDependenciesWithMaterialsSchema} as const satisfies SchemaInstallation;
@@ -96,8 +96,8 @@ function evidenceDependenciesWithMaterialsSchema(db:DatabaseSync){db.exec(`
  UNION ALL SELECT 'file_artifact',p.value,'file_artifact',a.id FROM file_artifacts a,json_each(a.json,'$.inputArtifacts') p
  UNION ALL SELECT 'file_artifact',artifact_id,'file_chunk',id FROM file_chunks
  UNION ALL SELECT CASE WHEN EXISTS(SELECT 1 FROM material_evidence e WHERE e.id=d.evidence_id) THEN 'material_evidence' WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.evidence_id,'material_evidence',d.anchor_id FROM material_evidence_dependencies d LEFT JOIN file_chunks c ON c.id=d.evidence_id
- UNION ALL SELECT CASE WHEN EXISTS(SELECT 1 FROM material_evidence e WHERE e.id=d.evidence_id) THEN 'material_evidence' WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.evidence_id,'memory',d.memory_id FROM memory_dependencies d LEFT JOIN file_chunks c ON c.id=d.evidence_id
+ UNION ALL SELECT CASE WHEN EXISTS(SELECT 1 FROM material_evidence e WHERE e.id=d.target_id) THEN 'material_evidence' WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.target_id,'memory',d.owner_id FROM evidence_links d LEFT JOIN file_chunks c ON c.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
  UNION ALL SELECT 'context_artifact',item_id,'memory',revision FROM item_artifacts WHERE kind='mem_artifact_dep'
  UNION ALL SELECT 'memory',p.value,'memory',m.id FROM memories m,json_each(m.json,'$.relatedMemoryIds') p
- UNION ALL SELECT CASE WHEN EXISTS(SELECT 1 FROM material_evidence e WHERE e.id=d.evidence_id) THEN 'material_evidence' WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.evidence_id,'memory_batch',d.batch_id FROM memory_batch_dependencies d LEFT JOIN file_chunks c ON c.id=d.evidence_id;
+ UNION ALL SELECT CASE WHEN EXISTS(SELECT 1 FROM material_evidence e WHERE e.id=d.target_id) THEN 'material_evidence' WHEN c.id IS NULL THEN 'capture' ELSE 'file_chunk' END,d.target_id,'memory_batch',d.owner_id FROM evidence_links d LEFT JOIN file_chunks c ON c.id=d.target_id WHERE d.owner_type='memory_batch' AND d.target_type IN ('item','capture') AND d.role='evidence';
  `);}

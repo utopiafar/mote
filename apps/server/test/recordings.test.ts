@@ -544,7 +544,7 @@ test('correctContext batches semantic invalidation across chunks and skips redun
  const initialUpdatedAt='2026-01-01T00:00:00.000Z';
  const memJson=JSON.stringify({id:memoryId,title:'Generated stale memory',statement:'Test',uncertainty:'low',status:'stale',staleReason:'evidence_changed',tier:'episode',kind:'episodic',domain:'personal',model:'test',createdAt:initialUpdatedAt,updatedAt:initialUpdatedAt,fingerprint:'fp1',version:1,admission:{layer:'memory'},evidenceIds:[head.captureId],evidence:[]});
  f.node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,initialUpdatedAt,memJson);
- f.node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memoryId,head.captureId);
+ f.node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memoryId,head.captureId);
  f.node.store.invalidateSemanticEvidence([head.captureId]);
  const afterJson=JSON.parse(String((f.node.store.db.prepare('SELECT json FROM memories WHERE id=?').get(memoryId) as {json:string}).json));
  assert.equal(afterJson.updatedAt,initialUpdatedAt);

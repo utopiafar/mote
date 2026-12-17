@@ -48,7 +48,7 @@ test('typed file chunks retain traceable references and reject arbitrary derived
   assert.equal(saved.evidence![0].quote,record.ocrText);
   assert.equal(memories.publish(saved.id).status,'published');
   assert.equal(memories.list({deviceId:'fixture-phone'}).length,1);
-  assert.deepEqual((store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=? ORDER BY evidence_id').all(saved.id) as {evidence_id:string}[]).map(r=>r.evidence_id),[parent.id,chunk.chunkId].sort());
+  assert.deepEqual((store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND owner_id=? AND role='evidence' ORDER BY target_id").all(saved.id) as {evidence_id:string}[]).map(r=>r.evidence_id),[parent.id,chunk.chunkId].sort());
   const summary=artifact(store,parent.id,'summary','模型摘要不是独立原文');
   assert.equal(files.isCurrentEvidence(summary.chunkId),false);
   assert.throws(()=>memories.extract(fixtureMemoryResult(memories,result(summary.chunkId)),'fixture'),{statusCode:409});

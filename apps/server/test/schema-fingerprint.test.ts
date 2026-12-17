@@ -22,7 +22,7 @@ export const CORE_ASSET_TABLES=new Set<string>([
   // Vault core & capture originals
   'settings','captures','capture_files','blobs','changes','devices',
   // Files, archived originals & recordings
-  'archived_files','assets','asset_references','file_assets','file_objects',
+  'archived_files','assets','asset_references','evidence_links','file_assets','file_objects',
   'file_heads','file_versions','file_blobs','file_artifacts','file_chunks',
   'file_evidence_links','file_forgotten','recording_media',
   // Sources, owner context annotations & plugin state
@@ -33,18 +33,16 @@ export const CORE_ASSET_TABLES=new Set<string>([
   'material_heads','material_revisions','material_members',
   'material_blocks','material_block_payloads','material_block_versions','material_evidence',
   // Memories & owner controls
-  'memories','memory_dependencies','memory_checkpoints','memory_deletions',
+  'memories','memory_checkpoints','memory_deletions',
   'memory_provider_evidence_revocations',
   'background_model_authorization','memory_input_authorizations',
   'memory_automation','memory_recipe_settings',
   // Conversations, Assistant, Tasks, Actions & usage history
   'conversations','conversation_turns','conversation_retired_roots','conversation_retired_turn_roots',
-  'working_memories','task_records','task_evidence','assistant_action_links',
+  'working_memories','task_records','assistant_action_links',
   'assistant_matters','assistant_cards','assistant_card_versions',
-  'assistant_card_evidence','assistant_card_context',
   'assistant_card_feedback','assistant_card_feedback_evidence','assistant_card_feedback_context',
   'assistant_commitments','assistant_commitment_events',
-  'assistant_commitment_evidence','assistant_commitment_context',
   'assistant_routines','todos',
   'action_targets','action_proposals','action_capability_grants',
   'owner_questions','owner_question_replies','insights','model_usage','model_prices',

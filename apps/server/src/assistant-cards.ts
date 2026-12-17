@@ -5,7 +5,9 @@ import {activityUpdateSchema,codingNextStepSchema,evidenceDependenciesSchema,goa
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
-import {retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
+import {retireTaskRecords,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,cardContextRole,cardEvidenceRole,listEvidenceLinkTargets} from './evidence-links.js';
+import {onAssistantCardFeedbackInserted,onAssistantCardHeadUpdated} from './assistant-card-storage.js';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {parseStoredJson} from './private-storage.js';
@@ -123,7 +125,7 @@ export class AssistantCards {
   return this.store.db.prepare('SELECT * FROM assistant_card_versions WHERE card_id=? AND version=?').get(id,selected) as VersionRow|undefined;
  }
  private ids(id:string,selected:string):string[]{
-  return this.store.db.prepare('SELECT evidence_id FROM assistant_card_evidence WHERE card_id=? AND version=? ORDER BY evidence_id').all(id,selected).map(row=>String(row.evidence_id));
+  return listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.assistantCard,id,EVIDENCE_LINK_TARGET.item,cardEvidenceRole(selected));
  }
  private readEvidence(ids:readonly string[],historical:boolean,review?:ReviewEvidence){
   const read=(selection:readonly string[])=>historical?this.reader.memories.readEvidence([...selection]):this.reader.memories.readEvidenceIfCurrent(selection);
@@ -315,7 +317,7 @@ export class AssistantCards {
   if(!row.accepted_task_id)return null;
   const task=this.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(row.accepted_task_id);
   if(!task||task.state==='stale')return null;
-  const ids=this.store.db.prepare('SELECT evidence_id FROM task_evidence WHERE task_id=? ORDER BY evidence_id').all(row.accepted_task_id).map(value=>String(value.evidence_id));
+  const ids=listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.task,row.accepted_task_id,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);
   return this.valid(ids,scope,false,[],review)?row.accepted_task_id:null;
  }
  /** A suggestion lends only its complete retained lineage to a new task. The
@@ -367,7 +369,9 @@ export class AssistantCards {
  }
  private expect(row:CardRow,expectedRevision:number){if(row.revision!==revision.parse(expectedRevision))throw new StoreError('Assistant card changed; reload before continuing',409);}
  private writeHead(id:string,matterId:string|null,version:string,state:CardRow['state'],at:string){
+  const previous=this.store.db.prepare('SELECT accepted_task_id,state,current_version FROM assistant_cards WHERE id=?').get(id) as {accepted_task_id:string|null;state:string;current_version:string}|undefined;
   this.store.db.prepare('UPDATE assistant_cards SET matter_id=?,current_version=?,state=?,revision=revision+1,updated_at=? WHERE id=?').run(matterId,version,state,at,id);
+  if(previous)onAssistantCardHeadUpdated(this.store.db,previous,{state,current_version:version});
  }
  private writeReadAt(id:string,readAt:string|null,at:string){
   this.store.db.prepare('UPDATE assistant_cards SET read_at=?,updated_at=? WHERE id=?').run(readAt,at,id);
@@ -432,8 +436,8 @@ export class AssistantCards {
     if(advance&&existing.read_at!==null)this.writeReadAt(input.id,null,at);
    }else this.store.db.prepare('INSERT INTO assistant_cards(id,cursor_key,kind,matter_id,revision,current_version,state,accepted_task_id,read_at,created_at,updated_at) VALUES(?,?,?,?,1,?,?,NULL,NULL,?,?)').run(input.id,randomBytes(32).toString('hex'),input.kind,input.matterId,input.version,input.state,at,at);
    this.store.db.prepare('INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at) VALUES(?,?,?,?,?,?)').run(input.id,input.version,hash,input.state,body,at);
-   const insert=this.store.db.prepare('INSERT INTO assistant_card_evidence(card_id,version,evidence_id) VALUES(?,?,?)');for(const id of ids)insert.run(input.id,input.version,id);
-   const insertSource=this.store.db.prepare('INSERT INTO assistant_card_context(card_id,version,source_id) VALUES(?,?,?)');for(const sourceId of sourceIds)insertSource.run(input.id,input.version,sourceId);
+   addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.assistantCard,input.id,EVIDENCE_LINK_TARGET.item,ids,cardEvidenceRole(input.version),{ignore:false,createdAt:at});
+   addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.assistantCard,input.id,EVIDENCE_LINK_TARGET.source,sourceIds,cardContextRole(input.version),{ignore:false,createdAt:at});
    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    return this.view(this.row(input.id),scope);
   });
@@ -543,9 +547,9 @@ export class AssistantCards {
    // Batch-load current-version evidence IDs for all candidates in one query.
    const evidenceByVersion=new Map<string,string[]>();
    const versionPairs=rows.map(row=>({card_id:row.id,version:row.current_version}));
-   for(const ev of db.prepare(`SELECT e.card_id,e.version,e.evidence_id FROM json_each(?) req
-    JOIN assistant_card_evidence e ON e.card_id=json_extract(req.value,'$.card_id') AND e.version=json_extract(req.value,'$.version')
-    ORDER BY e.card_id,e.version,e.evidence_id`).all(JSON.stringify(versionPairs)) as {card_id:string;version:string;evidence_id:string}[]){
+   for(const ev of db.prepare(`SELECT e.owner_id AS card_id,json_extract(req.value,'$.version') AS version,e.target_id AS evidence_id FROM json_each(?) req
+    JOIN evidence_links e ON e.owner_type='assistant_card' AND e.owner_id=json_extract(req.value,'$.card_id') AND e.role='evidence:'||json_extract(req.value,'$.version') AND e.target_type IN ('item','capture')
+    ORDER BY e.owner_id,version,e.target_id`).all(JSON.stringify(versionPairs)) as {card_id:string;version:string;evidence_id:string}[]){
     const k=`${ev.card_id}\0${ev.version}`;
     let list=evidenceByVersion.get(k);
     if(!list){list=[];evidenceByVersion.set(k,list);}
@@ -706,23 +710,24 @@ export class AssistantCards {
     const value=JSON.stringify({...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
     const stale=this.store.db.prepare('SELECT 1 FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL AND stale=1 LIMIT 1').get(id)?1:0;
     const saved=this.store.db.prepare('INSERT INTO assistant_card_feedback(card_id,version,action,private_json,stale,created_at) VALUES(?,?,?,?,?,?)').run(id,row.current_version,input.action,value,stale,at);
+    onAssistantCardFeedbackInserted(this.store.db,id,input.action);
     // A correction can refer to any version the owner has seen. Conservatively
     // retain the lineage of all available versions rather than guessing which
     // part of an explanation was influenced by which prior evidence.
     this.store.db.prepare(`INSERT INTO assistant_card_feedback_evidence(feedback_seq,evidence_id)
-     SELECT ?,evidence_id FROM assistant_card_evidence WHERE card_id=? AND version IN
-     (SELECT version FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL) GROUP BY evidence_id`).run(saved.lastInsertRowid,id,id);
+     SELECT ?,target_id FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND target_type IN ('item','capture') AND role IN
+     (SELECT 'evidence:'||version FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL) GROUP BY target_id`).run(saved.lastInsertRowid,id,id);
     this.store.db.prepare(`INSERT INTO assistant_card_feedback_context(feedback_seq,source_id)
-     SELECT ?,source_id FROM assistant_card_context WHERE card_id=? AND version IN
-     (SELECT version FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL) GROUP BY source_id`).run(saved.lastInsertRowid,id,id);
+     SELECT ?,target_id FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND target_type='source' AND role IN
+     (SELECT 'context:'||version FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL) GROUP BY target_id`).run(saved.lastInsertRowid,id,id);
     // Follow-up snapshots include the visible card and its feedback. Retire
     // their private inputs and batch results when an owner changes that context;
     // shared original evidence may conservatively retire an unrelated review.
-    this.store.db.prepare(retireTaskRecordsSql(`SELECT id FROM task_records WHERE operation_id IN (
-     SELECT DISTINCT t.operation_id FROM task_records t JOIN task_evidence e ON e.task_id=t.id
+    retireTaskRecords(this.store.db,`SELECT id FROM task_records WHERE operation_id IN (
+     SELECT DISTINCT t.operation_id FROM task_records t JOIN evidence_links e ON e.owner_type='task' AND e.owner_id=t.id AND e.target_type IN ('item','capture') AND e.role='evidence'
      WHERE t.kind='assistant.followup' AND t.operation_id LIKE 'assistant-followup:%'
-      AND e.evidence_id IN (SELECT evidence_id FROM assistant_card_evidence WHERE card_id=?))
-     AND kind IN ('assistant.followup','batch','batch.item')`)).run(id);
+      AND e.target_id IN (SELECT target_id FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND target_type IN ('item','capture') AND role GLOB 'evidence:*'))
+     AND kind IN ('assistant.followup','batch','batch.item')`,[id]);
     this.store.db.prepare('UPDATE assistant_cards SET revision=revision+1,updated_at=? WHERE id=?').run(at,id);
     bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    }
@@ -788,8 +793,8 @@ export class AssistantCards {
   // and request-time disclosure still go through the shared visibility check.
   const rowsBefore=this.store.db.prepare(`SELECT a.* FROM assistant_cards a WHERE a.seq<? AND a.state!='stale'
    AND EXISTS(SELECT 1 FROM assistant_card_versions v WHERE v.card_id=a.id AND v.version=a.current_version AND v.stale=0 AND v.private_json IS NOT NULL)
-   ${filters.length?`AND NOT EXISTS(SELECT 1 FROM assistant_card_evidence e JOIN captures c ON c.id=e.evidence_id
-    WHERE e.card_id=a.id AND e.version=a.current_version AND (${filters.join(' OR ')}))`:''}
+   ${filters.length?`AND NOT EXISTS(SELECT 1 FROM evidence_links e JOIN captures c ON c.id=e.target_id
+    WHERE e.owner_type='assistant_card' AND e.owner_id=a.id AND e.role='evidence:'||a.current_version AND e.target_type IN ('item','capture') AND (${filters.join(' OR ')}))`:''}
    ORDER BY a.seq DESC LIMIT ?`);
   for(;;){
    const rows=rowsBefore.all(before,...values,batch) as CardRow[];

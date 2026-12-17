@@ -2,6 +2,7 @@ import {installSchemaPlan} from './schema-installation.js';
 import {evidenceDependenciesWithoutMaterialsInstallation,evidenceDependenciesWithMaterialsInstallation} from './asset-evidence-schema.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {reconcileSupersededMemoryJobs} from './memory-evidence-revocation.js';
+import {onMemoriesUpdated} from './retirement-hooks.js';
 export type EvidenceNode={kind:'capture'|'context_artifact'|'file_artifact'|'file_chunk'|'material_evidence'|'memory'|'memory_batch';id:string};
 function materialEvidenceInstalled(store:Store){
  return Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get());
@@ -30,18 +31,20 @@ export function invalidateRetiredFileEvidence(store:Store,captureId:string){
    a.current=0 OR EXISTS(SELECT 1 FROM file_artifacts p WHERE p.capture_id=a.capture_id AND p.current=1 AND ((p.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (p.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue')) OR (p.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))
   )
   ${materials?`UNION SELECT 'material_evidence',e.anchor_id FROM descendants d JOIN material_evidence_dependencies e ON e.evidence_id=d.id WHERE ${evidenceParent}`:''}
-  UNION SELECT 'memory',e.memory_id FROM descendants d JOIN memory_dependencies e ON e.evidence_id=d.id WHERE ${evidenceParent}
-  UNION SELECT 'memory_batch',e.batch_id FROM descendants d JOIN memory_batch_dependencies e ON e.evidence_id=d.id WHERE ${evidenceParent}
+  UNION SELECT 'memory',e.owner_id FROM descendants d JOIN evidence_links e ON e.target_id=d.id WHERE e.owner_type='memory' AND e.target_type IN ('item','capture') AND e.role='evidence' AND ${evidenceParent}
+  UNION SELECT 'memory_batch',e.owner_id FROM descendants d JOIN evidence_links e ON e.target_id=d.id WHERE e.owner_type='memory_batch' AND e.target_type IN ('item','capture') AND e.role='evidence' AND ${evidenceParent}
   UNION SELECT 'memory',r.id FROM descendants d CROSS JOIN related_memory r ON r.parent_id=d.id WHERE d.kind='memory'
  ) SELECT kind,id FROM descendants`).all(captureId) as {kind:keyof typeof ids;id:string}[];
  if(!retired.length)return;
  for(const {kind,id} of retired)ids[kind].push(id);
  store.retireMaterialEvidenceRevisions(ids.material_evidence);
  const batches=JSON.stringify(ids.memory_batch);
- db.prepare(`UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?)
-  WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='stale'`).run(new Date().toISOString(),JSON.stringify(ids.memory));
+ const updatedMemories=db.prepare(`UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?)
+  WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='stale'
+  RETURNING id,json_extract(json,'$.tier') AS tier`).all(new Date().toISOString(),JSON.stringify(ids.memory)) as Array<{id:string;tier:string|null}>;
+ if(updatedMemories.length)onMemoriesUpdated(db,updatedMemories);
  db.prepare(`DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?))
-  OR evidence_id IN (SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id IN (SELECT value FROM json_each(?)))`).run(JSON.stringify(ids.file_chunk),batches);
+  OR evidence_id IN (SELECT target_id FROM evidence_links WHERE owner_type='memory_batch' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?)))`).run(JSON.stringify(ids.file_chunk),batches);
  const updatedBatches=db.prepare(`UPDATE memory_batches SET json=json_set(json,'$.status','superseded','$.errorCode','evidence_changed')
   WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='superseded'
   RETURNING id`).all(batches) as {id:string}[];

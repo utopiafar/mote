@@ -138,7 +138,7 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
     statement: 'Likes BlueBottle coffee', eventTime: { start: '2026-10-11T09:00:00Z' },
   });
   store.db.prepare("INSERT INTO memories(id,created_at,json,sort_at,event_start,event_time_basis) VALUES('mem-1','2026-10-11T09:05:00Z',?,?,'2026-10-11T09:00:00Z','occurred')").run(memJson, Date.parse('2026-10-11T09:00:00Z'));
-  store.db.prepare("INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES('mem-1',?)").run(idPdf);
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory','mem-1','item',?,'evidence','{}','2026-10-11T09:05:00Z')").run(idPdf);
 
   // Excluded memory
   const memExclJson = JSON.stringify({
@@ -146,7 +146,7 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
     statement: 'Never show', eventTime: { start: '2026-10-12T10:00:00Z' },
   });
   store.db.prepare("INSERT INTO memories(id,created_at,json,sort_at,event_start,event_time_basis) VALUES('mem-excl','2026-10-12T10:05:00Z',?,?,'2026-10-12T10:00:00Z','occurred')").run(memExclJson, Date.parse('2026-10-12T10:00:00Z'));
-  store.db.prepare("INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES('mem-excl',?)").run(idExcluded);
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory','mem-excl','item',?,'evidence','{}','2026-10-12T10:05:00Z')").run(idExcluded);
 
   // Conversations, cards, commitments, hotwords, plugin_kv
   store.db.prepare("INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES('conv-1','Chat','2026-10-12T00:00:00Z','2026-10-12T00:00:00Z','{}')").run();

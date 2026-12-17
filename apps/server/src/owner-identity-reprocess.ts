@@ -8,6 +8,8 @@ import {
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
 import type {MaterialStore} from './materials.js';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {updateMemoryRowJson} from './memory-storage-schema.js';
+import {onMemoriesUpdated} from './retirement-hooks.js';
 
 export const IDENTITY_REPROCESS_ORIGIN_PREFIX='identity-reprocess:';
 const REPROCESS_MARKS_SETTINGS_KEY='owner-identity-reprocess-v1';
@@ -479,14 +481,15 @@ export function finalizeIdentityReprocessBatch(
     }
     const nowIso=new Date().toISOString();
     const candidates=db.prepare(
-      `SELECT DISTINCT m.id,m.json FROM memories m
-       JOIN memory_dependencies d ON d.memory_id=m.id
-       WHERE d.evidence_id IN (SELECT value FROM json_each(?))
+      `SELECT DISTINCT m.id,m.created_at,m.json FROM memories m
+       JOIN evidence_links d ON d.owner_id=m.id
+       WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
+         AND d.target_id IN (SELECT value FROM json_each(?))
          AND json_extract(m.json,'$.status')!='stale'
          AND json_extract(m.json,'$.supersededBy') IS NULL`,
-    ).all(JSON.stringify([...scopeEvidenceIds])) as Array<{id:string;json:string}>;
+    ).all(JSON.stringify([...scopeEvidenceIds])) as Array<{id:string;created_at:string;json:string}>;
 
-    const updateStmt=db.prepare('UPDATE memories SET json=? WHERE id=?');
+    const updatedRows:Array<{id:string;tier:string|null}>=[];
     for(const row of candidates){
       if(newIdSet.has(row.id))continue;
       let target:ParsedMemory;
@@ -506,9 +509,11 @@ export function finalizeIdentityReprocessBatch(
       target.supersededAt=nowIso;
       target.version=(target.version??1)+1;
       target.updatedAt=nowIso;
-      updateStmt.run(JSON.stringify(target),target.id);
+      const upd=updateMemoryRowJson(db,target.id,JSON.stringify(target),row.created_at);
+      if(upd.changes>0)updatedRows.push({id:target.id,tier:upd.tier});
       supersededIds.push(target.id);
     }
+    if(updatedRows.length)onMemoriesUpdated(db,updatedRows);
     if(supersededIds.length){
       bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
     }

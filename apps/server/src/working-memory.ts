@@ -7,6 +7,7 @@ import type {LifecycleExecution,LifecycleSettings} from './memory-lifecycle.js';
 import {combineDependencies} from './conversation-lineage.js';
 import {SourceContextStore} from './source-context.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
+import {recordConversationLifecycleEvent} from './memory-lifecycle-events.js';
 
 type Summary={text:string;coveredThroughSeq:number;contextVersion:number;generatedAt:string;fingerprint:string;evidenceDependencies:EvidenceDependencies;sourceContextDependencies?:QueryResult['sourceContextDependencies']};
 type ContextState={startSeq:number;version:number};
@@ -32,6 +33,7 @@ export class WorkingMemory {
       const json=JSON.stringify({...JSON.parse(old),workingContextStartSeq:next.startSeq,workingContextVersion:next.version});
       db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='working_memory'").run(`wm:${id}`);
       db.prepare('UPDATE conversations SET json=? WHERE id=?').run(json,id);
+      recordConversationLifecycleEvent(db,id);
       db.exec('RELEASE reset_working_context');return next;
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO reset_working_context; RELEASE reset_working_context');}throw error;}
   }

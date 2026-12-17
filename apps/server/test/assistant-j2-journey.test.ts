@@ -148,8 +148,8 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
  const changedTask=node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(changed);assert.ok(changedTask?.started_batch,'the file version points at the real queued batch');
  const firstAnalysis=node.store.db.prepare("SELECT f.id,f.state FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(changedTask.started_batch)!;
  assert.equal(firstAnalysis.state,'succeeded');assert.equal(first.version,`followup:${firstAnalysis.id}:0`);
- assert.ok(node.store.db.prepare('SELECT 1 FROM task_evidence WHERE task_id=? AND evidence_id=?').get(changedTask.started_batch,changed));
- assert.ok(node.store.db.prepare('SELECT 1 FROM task_evidence WHERE task_id=? AND evidence_id=?').get(changedTask.started_batch,noteId));
+ assert.ok(node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(changedTask.started_batch,changed));
+ assert.ok(node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(changedTask.started_batch,noteId));
  const beforeNotices=await call('GET','/api/assistant-notifications?'+scopeQuery);
  assert.equal(beforeNotices.items.filter((item:any)=>item.id===first.id).length,1,'a real eligible reminder exists before resolving the issue');
  const revised=await upload('2','1',complete);assert.notEqual(revised,changed);now+=60001;

@@ -10,6 +10,8 @@ import {automaticMemoryGrantSchema,type AutomaticMemoryGrant} from './memory-inp
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionStep} from './execution-engine.js';
 import {publishStepOperationChanges} from './operation-projection.js';
 import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks} from './evidence-links.js';
+import {deleteMemoryBatchLinks} from './retirement-hooks.js';
 import {finalizeIdentityReprocessBatch} from './owner-identity-reprocess.js';
 import {failureContext,isProviderQuotaWait,recoverableProviderFailure,retainFailureContext} from './execution-failures.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
@@ -487,8 +489,8 @@ export class MemoryPipeline {
       db.exec(`DROP TRIGGER IF EXISTS memory_private_batch_retired;
         DROP TRIGGER IF EXISTS memory_private_original_deleted;
         DROP TRIGGER IF EXISTS memory_private_material_retired;
-        CREATE TABLE IF NOT EXISTS memory_job_dependencies(job_id TEXT NOT NULL REFERENCES memory_jobs(id) ON DELETE CASCADE,evidence_id TEXT NOT NULL,PRIMARY KEY(job_id,evidence_id));
-        CREATE INDEX IF NOT EXISTS memory_job_original_dependencies ON memory_job_dependencies(evidence_id,job_id);`);
+        DROP TABLE IF EXISTS memory_job_dependencies;
+        DROP TABLE IF EXISTS memory_batch_dependencies;`);
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
@@ -762,14 +764,12 @@ export class MemoryPipeline {
       this.inputAdmission.admit(evidenceIds,materialRefs,input.modelProfileId,materialInputs);
       const jobJson=encodeMemoryJob(job),batchJson=batches.map(batch=>encodeMemoryBatch(batch));
       const byEvidence=this.options.memories.dependenciesByEvidence(evidenceIds),db=this.store.db;
-      const addJobDependency=db.prepare('INSERT OR IGNORE INTO memory_job_dependencies VALUES(?,?)');
       const addBatch=db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)');
-      const addBatchDependency=db.prepare('INSERT INTO memory_batch_dependencies(batch_id,evidence_id) VALUES(?,?)');
       db.prepare('INSERT INTO memory_jobs(id,created_at,json) VALUES(?,?,?)').run(job.id,now,jobJson);
-      for(const id of new Set([...byEvidence.values()].flat()))addJobDependency.run(job.id,id);
+      addEvidenceLinks(db,EVIDENCE_LINK_OWNER.memoryJob,job.id,EVIDENCE_LINK_TARGET.item,[...new Set([...byEvidence.values()].flat())],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
       for(const [index,batch] of batches.entries()){
         addBatch.run(batch.id,job.id,batch.index,batchJson[index]);
-        for(const id of new Set(batch.chunks.flatMap(chunk=>byEvidence.get(chunk.id)!)))addBatchDependency.run(batch.id,id);
+        addEvidenceLinks(db,EVIDENCE_LINK_OWNER.memoryBatch,batch.id,EVIDENCE_LINK_TARGET.item,[...new Set(batch.chunks.flatMap(chunk=>byEvidence.get(chunk.id)!))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
       }
       // Enqueue authorized work with the job so a restart before the worker
       // wakes does not strand it without execution steps.
@@ -980,17 +980,15 @@ export class MemoryPipeline {
   }
   private insertBatch(jobId:string,batch:StoredBatch){
     const json=encodeMemoryBatch(batch),dependencies=this.evidenceDependencies([...batch.chunks,...(batch.contextChunks??[])].map(chunk=>chunk.id));
-    const newJobDependencies=dependencies.filter(id=>!this.store.db.prepare('SELECT 1 FROM memory_job_dependencies WHERE job_id=? AND evidence_id=?').get(jobId,id));
-    for(const id of newJobDependencies)this.store.db.prepare('INSERT OR IGNORE INTO memory_job_dependencies VALUES(?,?)').run(jobId,id);
+    addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memoryJob,jobId,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:true});
     this.store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(batch.id,jobId,batch.index,json);
-    for(const id of dependencies)this.store.db.prepare('INSERT INTO memory_batch_dependencies(batch_id,evidence_id) VALUES(?,?)').run(batch.id,id);
+    addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memoryBatch,batch.id,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:true});
     this.dirtyJobs.add(jobId);
   }
   private retainReadDependencies(batchId:string,chunks:Chunk[]){
     const dependencies=this.evidenceDependencies(chunks.map(chunk=>chunk.id));
-    const additions=dependencies.filter(id=>!this.store.db.prepare('SELECT 1 FROM memory_batch_dependencies WHERE batch_id=? AND evidence_id=?').get(batchId,id));
-    if(!additions.length)return;
-    for(const id of additions)this.store.db.prepare('INSERT OR IGNORE INTO memory_batch_dependencies(batch_id,evidence_id) VALUES(?,?)').run(batchId,id);
+    if(!dependencies.length)return;
+    addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memoryBatch,batchId,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:true});
   }
   private batchScope(_job:MemoryJob,batch:StoredBatch):BatchInputScope {
     if(!Array.isArray(batch.materialInputs)||!batch.materialRefs||typeof batch.materialRefs!=='object'||Array.isArray(batch.materialRefs))throw new StoreError('Memory batch requires frozen material inputs',409);
@@ -1625,7 +1623,6 @@ export class MemoryPipeline {
     let nextIndex=batches.reduce((max,b)=>Math.max(max,b.index),-1)+1;
     let changed=false;
     const db=this.store.db;
-    const deleteBatchDeps=db.prepare('DELETE FROM memory_batch_dependencies WHERE batch_id=?');
     const deleteBatchRow=db.prepare('DELETE FROM memory_batches WHERE id=?');
     const deleteJobStep=db.prepare("DELETE FROM jobs WHERE id=? AND state!='running'");
     for(const groupBatches of byCompat.values()){
@@ -1680,7 +1677,7 @@ export class MemoryPipeline {
       }
       for(const oldId of replacedIds){
         this.phaseOutputs.retireWaiting(job.id,oldId);
-        deleteBatchDeps.run(oldId);
+        deleteMemoryBatchLinks(db,[oldId]);
         deleteBatchRow.run(oldId);
         deleteJobStep.run(oldId);
       }

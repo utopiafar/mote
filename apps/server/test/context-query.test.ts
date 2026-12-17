@@ -52,7 +52,7 @@ function seedMemory(store:Store,id:string,evidenceIds:string[],createdAt:string,
    capturedAt:record.capturedAt,receivedAt:record.receivedAt,offset:0,length:record.ocrText.length,quote:record.ocrText,contentHash:memoryEvidenceFingerprint(record)})),
   scopeRefs:records.flatMap(record=>{const c=record.provenance?.document?.coding;return c?[{sourceId:record.provenance?.sourceId,deviceId:record.deviceId,provider:c.provider,projectKey:c.projectKey,sessionId:c.sessionId}]:[]})});
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,createdAt,JSON.stringify(value));
- for(const evidenceId of evidenceIds)store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,evidenceId);
+ for(const evidenceId of evidenceIds)store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidenceId);
  return value;
 }
 
@@ -112,7 +112,7 @@ test('memory references expand and strict device/time/coding scope applies befor
     coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
   const anchor=materials.evidenceIds(material.ref)[0],id=randomUUID();
   seedMemory(store,id,[anchor],captured(2),{title:'Generated memory',statement:'Supported fixture',uncertainty:'fixture'},reader.memories.readEvidence([anchor]));
-  store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,evidence);
+  store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidence);
   assert.equal(query.read(['memory:'+id]).items[0].id,id);
   assert.equal(query.read(['memory:'+id],0,4000,{deviceId:'device-a'}).items.length,0);
   assert.equal(query.read(['memory:'+id],0,4000,{sourceId:'other'}).items.length,0);

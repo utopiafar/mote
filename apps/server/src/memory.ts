@@ -14,7 +14,10 @@ import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';
-import {memoryStorageSchema} from './memory-storage-schema.js';
+import {memoryStorageSchema,insertMemoryRow,updateMemoryRowJson} from './memory-storage-schema.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,insertEvidenceLink} from './evidence-links.js';
+import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
+import {onMemoriesUpdated} from './retirement-hooks.js';
 import {memorySearchSchemaInstallation} from './memory-search-schema.js';
 import {CODING_MEMORY_CONTRACT,codingMemorySchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
 import {memoryImageReadReceipts,memoryImageSelectorSchema} from './memory-image-proof.js';
@@ -180,7 +183,7 @@ export class MemoryStore {
     const conditions:string[]=[],values:(string|number)[]=[];
     if(!args.includeStale)conditions.push("json_extract(memories.json,'$.status')!='stale'");
     if(args.excludeWithdrawn){
-      conditions.push(`NOT EXISTS(SELECT 1 FROM memory_dependencies d JOIN memory_provider_evidence_revocations r ON r.id=d.evidence_id WHERE d.memory_id=memories.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memories.id)=json_extract(memories.json,'$.fingerprint'))`);
+      conditions.push(`NOT EXISTS(SELECT 1 FROM evidence_links d JOIN memory_provider_evidence_revocations r ON r.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memories.id)=json_extract(memories.json,'$.fingerprint'))`);
     }
     if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push("(json_extract(memories.json,'$.supersededBy') IS NULL OR julianday(json_extract(memories.json,'$.supersededAt'))>julianday(?))");values.push(at);conditions.push("(json_extract(memories.json,'$.validFrom') IS NULL OR julianday(json_extract(memories.json,'$.validFrom'))<=julianday(?)) AND (json_extract(memories.json,'$.validUntil') IS NULL OR julianday(json_extract(memories.json,'$.validUntil'))>julianday(?))");values.push(at,at);}
     for(const key of ['tier','kind','status'] as const)if(args[key]){conditions.push(`json_extract(memories.json,'$.${key}')=?`);values.push(args[key]!);}
@@ -188,21 +191,21 @@ export class MemoryStore {
     if(args.layer&&args.layer!=='all'){conditions.push("json_extract(memories.json,'$.admission.layer')=?");values.push(args.layer);}
     if(args.contextPriority){conditions.push("json_extract(memories.json,'$.contextPriority')=?");values.push(args.contextPriority);}
     if(args.evidenceIds!==undefined){
-      conditions.push('EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id AND d.evidence_id NOT IN (SELECT value FROM json_each(?)))');
+      conditions.push("EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND d.target_id NOT IN (SELECT value FROM json_each(?)))");
       values.push(JSON.stringify(args.evidenceIds));
     }
     if(args.sourceIds!==undefined){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
-      const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.evidence_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
+      const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.target_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
       const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
+      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN captures c ON c.id=d.target_id LEFT JOIN file_chunks chunk ON chunk.id=d.target_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
       values.push(JSON.stringify(args.sourceIds));
     }
     if(args.sourceId){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
-      const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.evidence_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
+      const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.target_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
       const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=memories.id) AND NOT EXISTS(SELECT 1 FROM memory_dependencies d LEFT JOIN captures c ON c.id=d.evidence_id LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.evidence_id WHERE d.memory_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
+      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN captures c ON c.id=d.target_id LEFT JOIN file_chunks chunk ON chunk.id=d.target_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
     }
     if(args.query?.trim()){
       const terms=args.query.trim().split(/\s+/u).slice(0,12),long=terms.filter(t=>Array.from(t).length>=3);
@@ -323,7 +326,7 @@ export class MemoryStore {
       SELECT ? UNION SELECT m.id FROM memories m JOIN affected a
         JOIN json_each(m.json,'$.relatedMemoryIds') parent ON parent.value=a.id
     ) SELECT id FROM affected`).all(id).map(row=>String(row.id));
-    if(rows.length>1){this.store.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT value FROM json_each(?)) AND id!=?").run(JSON.stringify(rows),id);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);}
+    if(rows.length>1){const updated=this.store.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT value FROM json_each(?)) AND id!=? RETURNING id,json_extract(json,'$.tier') AS tier").all(JSON.stringify(rows),id) as Array<{id:string;tier:string|null}>;if(updated.length)onMemoriesUpdated(this.store.db,updated);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);}
     this.store.invalidateConversationAnswers(rows,deleted);
     // Insight reports retain their own bodies across non-destructive edits.
     // On explicit deletion, remove only reports directly referencing deleted rows.
@@ -516,11 +519,12 @@ export class MemoryStore {
         }
         const fingerprint=sha256(JSON.stringify([...(options.integration?[options.integration]:[]),...(options.strategy?[options.strategy]:[]),options.tier??'episode',m.admission??null,...(m.contextPriority?[m.contextPriority]:[]),m.coding??null,...(m.eventTime?[m.eventTime]:[]),...(m.relations?.length||m.validFrom||m.validUntil?[m.relations??null,m.validFrom??null,m.validUntil??null]:[]),m.statement,[...m.evidenceIds].sort(),m.evidence.map(e=>[e.id,e.contentHash,e.offset,e.length,...(e.image?[e.image]:[])])]));
         const duplicate=this.store.db.prepare("SELECT json FROM memories WHERE json_extract(json,'$.fingerprint')=? AND json_extract(json,'$.status')!='stale'").get(fingerprint) as {json:string}|undefined;
-        if(duplicate){const existing=JSON.parse(duplicate.json) as Memory;if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(existing),existing.id);items.push(this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
+        if(duplicate){const existing=JSON.parse(duplicate.json) as Memory;if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;const upd=updateMemoryRowJson(this.store.db,existing.id,existing,existing.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id:existing.id,tier:upd.tier}]);items.push(this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
         const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
-        this.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(value.id,now,JSON.stringify(value));
+        insertMemoryRow(this.store.db,value.id,now,value);
+        recordMemoryLifecycleEvent(this.store.db,value.id,value.tier,now);
         bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-        for(const id of new Set(value.evidenceIds.flatMap(id=>this.dependencyIds(id))))this.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(value.id,id);
+        addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.memory,value.id,EVIDENCE_LINK_TARGET.item,[...new Set(value.evidenceIds.flatMap(id=>this.dependencyIds(id)))],EVIDENCE_LINK_ROLE.evidence,{ignore:true,createdAt:now});
         items.push(publish?this.publish(value.id,value.version,now):value);
       }
       options.onSaved?.(items);
@@ -535,9 +539,9 @@ export class MemoryStore {
     if(m.relations?.length&&version===undefined)throw new StoreError('A reviewed memory version is required before applying relationships',409);
     const own=!this.store.db.isTransaction;if(own)this.store.db.exec('BEGIN IMMEDIATE');try{
       for(const relation of m.relations??[]){const target=this.get(relation.memoryId);if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||target.evidenceIds.some(id=>!this.isCurrentEvidence(id)))throw new StoreError('Related memory changed; review the relationship again',409);
-        if(relation.kind==='supersedes'){target.supersededBy=m.id;target.supersededAt=m.validFrom??m.reviewReceipt?.contextTime??at;target.version=target.version+1;target.updatedAt=at;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(target),target.id);this.invalidateInterpretation(target.id);}
+        if(relation.kind==='supersedes'){target.supersededBy=m.id;target.supersededAt=m.validFrom??m.reviewReceipt?.contextTime??at;target.version=target.version+1;target.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,target.id,target,target.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id:target.id,tier:upd.tier}]);this.invalidateInterpretation(target.id);}
       }
-      m.status='published';m.version=m.version+1;m.updatedAt=at;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(m),id);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);if(own)this.store.db.exec('COMMIT');return m;
+      m.status='published';m.version=m.version+1;m.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,id,m,m.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);if(own)this.store.db.exec('COMMIT');return m;
     }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
   }
   /** An explicit owner correction is original user evidence, never an automatic model overwrite. */
@@ -554,8 +558,11 @@ export class MemoryStore {
       saved={id:memoryId,version:1,contextPriority:input.contextPriority===undefined?original.contextPriority:input.contextPriority??undefined,domain:original.domain,scopeRefs:original.scopeRefs,coding:original.coding?{...original.coding,validation:'user_confirmed'}:undefined,tier:original.tier,kind:original.kind,eventTime:original.eventTime,title:input.title,statement:input.statement+' ['+noteId+']',uncertainty:input.uncertainty,validFrom:input.validFrom??now,validUntil:input.validUntil,evidenceIds:[noteId],evidence:[reference(evidence,{offset:0,length:text.length,quote:text})],createdAt:now,status:'published',model:'owner',runId:'owner-correction:'+noteId,skillVersion:'owner-correction@1',admission:{layer:original.admission.layer,reason:'Explicit owner correction',scope:original.admission.scope,attribution:'user'},fingerprint:sha256(JSON.stringify([id,current.fingerprint,input,noteId])),relations:[{kind:'supersedes',memoryId:id,fingerprint:current.fingerprint,version:current.version}],correction:{memoryId:id,fingerprint:current.fingerprint,noteId}};
       current.supersededBy=memoryId;current.supersededAt=saved.validFrom;current.version=current.version+1;current.updatedAt=now;
       if(persist){
-        this.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,now,JSON.stringify(saved));this.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memoryId,noteId);
-        this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(current),id);
+        insertMemoryRow(this.store.db,memoryId,now,saved);
+        recordMemoryLifecycleEvent(this.store.db,memoryId,saved.tier,now);
+        insertEvidenceLink(this.store.db,EVIDENCE_LINK_OWNER.memory,memoryId,EVIDENCE_LINK_TARGET.item,noteId,EVIDENCE_LINK_ROLE.evidence,'{}',now,{ignore:true});
+        const upd=updateMemoryRowJson(this.store.db,id,current,current.createdAt);
+        if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);
         bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
         this.invalidateInterpretation(id);
         committed?.();

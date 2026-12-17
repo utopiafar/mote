@@ -38,16 +38,6 @@
     },
     {
       "type": "table",
-      "name": "assistant_card_context",
-      "fingerprint": "7097bcf128ce6fea36274d220c46ce65f2405a5073cd39fb15ab6d2a45f39354"
-    },
-    {
-      "type": "table",
-      "name": "assistant_card_evidence",
-      "fingerprint": "a85454a5f555a504585b85b783b4d831c26c758d14516634a7fa10a7ca68257f"
-    },
-    {
-      "type": "table",
       "name": "assistant_card_feedback",
       "fingerprint": "106505ca77dee10825887a48348c88f87abfaec29f78d0220ae5a3a3563ae68b"
     },
@@ -73,18 +63,8 @@
     },
     {
       "type": "table",
-      "name": "assistant_commitment_context",
-      "fingerprint": "6f91063a2576513884a5696c0b6222974a1d5ab26e893124e8092bf22b678dd6"
-    },
-    {
-      "type": "table",
       "name": "assistant_commitment_events",
       "fingerprint": "8a0decd797a12d1cd369f522c9aeccc0479e37188f533b7610b29b925c154dcd"
-    },
-    {
-      "type": "table",
-      "name": "assistant_commitment_evidence",
-      "fingerprint": "358e298e960806e55ce981715a5909e2aadd9d907e047cbed0de74127183acb7"
     },
     {
       "type": "table",
@@ -155,6 +135,11 @@
       "type": "table",
       "name": "devices",
       "fingerprint": "8625200eefaafa174136c4946226d06d0474999790cf9f526561388d1042bb0f"
+    },
+    {
+      "type": "table",
+      "name": "evidence_links",
+      "fingerprint": "3219862ebbe23b358c8b78d493ef946911a2cd9dd1508afadad9e947360d2a7a"
     },
     {
       "type": "table",
@@ -263,11 +248,6 @@
     },
     {
       "type": "table",
-      "name": "memory_dependencies",
-      "fingerprint": "d78e7e262c0dd1959af0661b173bed5533fc04e08fc99f58a36d8bb8e5c1ddc2"
-    },
-    {
-      "type": "table",
       "name": "memory_input_authorizations",
       "fingerprint": "2f066a19c35108f75a74e0ad7f2eebc00b0286849d7379a4fcd9f73b95405d0e"
     },
@@ -335,11 +315,6 @@
       "type": "table",
       "name": "source_versions",
       "fingerprint": "b21b4fa356bca87d76eb5e2d5fc71600d4ec99992c192483d65575993da732fe"
-    },
-    {
-      "type": "table",
-      "name": "task_evidence",
-      "fingerprint": "718bf70a9d48efd9f16fcb7bf317565fa2a874e3b52b6e69a0a6fe8ea8718e3e"
     },
     {
       "type": "table",

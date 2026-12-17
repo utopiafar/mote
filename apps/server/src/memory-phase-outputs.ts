@@ -6,7 +6,7 @@ import {parseStoredJson} from './private-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
-export const memoryPhaseOutputsSchemaInstallation={owner:'memory-phase-outputs',requires:[],prerequisites:[{owner:'memory',objects:[{type:'table',name:'memory_batches'},{type:'table',name:'memory_jobs'},{type:'table',name:'memory_batch_dependencies'}]},{owner:'execution',objects:[{type:'table',name:'jobs'}]}],install:memoryPhaseOutputsSchema} as const satisfies SchemaInstallation;
+export const memoryPhaseOutputsSchemaInstallation={owner:'memory-phase-outputs',requires:[],prerequisites:[{owner:'memory',objects:[{type:'table',name:'memory_batches'},{type:'table',name:'memory_jobs'}]},{owner:'execution',objects:[{type:'table',name:'jobs'}]}],install:memoryPhaseOutputsSchema} as const satisfies SchemaInstallation;
 
 function memoryPhaseOutputsSchema(db:DatabaseSync){
   installUnifiedStorageSchema(db);
@@ -34,8 +34,6 @@ function memoryPhaseOutputsSchema(db:DatabaseSync){
    CREATE TRIGGER IF NOT EXISTS memory_phase_job_retired AFTER UPDATE OF json ON memory_jobs
    WHEN json_extract(new.json,'$.status') IN ('cancelled','completed','superseded') BEGIN
     DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id IN (SELECT id FROM memory_batches WHERE job_id=new.id); END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_dependency_removed AFTER DELETE ON memory_batch_dependencies BEGIN
-    DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=old.batch_id; END;
    CREATE TRIGGER IF NOT EXISTS memory_phase_late_insert BEFORE INSERT ON item_artifacts
    WHEN new.kind='memory_phase_output' AND NOT EXISTS(SELECT 1 FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE b.id=new.item_id
     AND json_extract(b.json,'$.status') NOT IN ('superseded','completed') AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0

@@ -5,7 +5,7 @@ import {materialId,type MaterialRecord,type MaterialStore} from './materials.js'
 import {BackgroundModelAuthorization} from './background-model-authorization.js';
 import {BatchProcessing,type BatchRequest} from './batch-processing.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
-import {retireTaskRecordsSql} from './task-evidence.js';
+import {retireTaskRecords,retireTaskRecordsByIds,retireTaskRecordsSql} from './task-evidence.js';
 import {installV2CoreOverlay} from './unified-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
@@ -93,7 +93,7 @@ export function retireLegacyAssistantChangeState(store:Store){
   if(live.hasFeedbackLog)db.exec("DELETE FROM assistant_change_log WHERE kind='feedback'");
   if(live.hasStuckReview)db.exec('UPDATE assistant_change_work SET needs_review=0 WHERE needs_review!=0');
   if(live.hasFeedbackTasks){
-   db.exec(retireTaskRecordsSql("SELECT id FROM task_records WHERE kind='assistant.feedback'"));
+   retireTaskRecords(db,"SELECT id FROM task_records WHERE kind='assistant.feedback'");
    db.exec("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE kind='assistant.feedback' AND (input_json IS NOT NULL OR result_json IS NOT NULL)");
   }
   if(own)db.exec('COMMIT');
@@ -203,7 +203,7 @@ export class AssistantChangeFeed {
        for(const step of db.prepare("SELECT json_extract(input,'$.itemId') AS id FROM jobs WHERE kind='batch.item' AND json_extract(input,'$.batchId')=?").all(item.started_batch))if(step.id)retire.add(String(step.id));
       }
      }
-     if(retire.size)db.prepare(retireTaskRecordsSql('SELECT value FROM json_each(?)')).run(JSON.stringify([...retire]));
+     if(retire.size)retireTaskRecordsByIds(db,[...retire]);
     }
    }
   });

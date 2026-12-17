@@ -151,7 +151,7 @@ test('Wave C2: settled automatic assistant-followup pruning slims payloads/task_
   const makeTask=(id:string,opId:string,kind:string,state:string,inputObj:unknown,resultObj:unknown)=>{
     db.prepare('INSERT INTO task_records(id,operation_id,kind,state,revision,request_id,request_hash,input_json,result_json,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?,?,?,?)')
       .run(id,opId,kind,state,'req-'+id,'hash-'+id,inputObj===null?null:JSON.stringify(inputObj),resultObj===null?null:JSON.stringify(resultObj),now,now);
-    db.prepare('INSERT INTO task_evidence(task_id,evidence_id) VALUES(?,?)').run(id,evId);
+    db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('task',?,'item',?,'evidence','{}',?)").run(id,evId,now);
   };
 
   // 1. Settled automatic assistant.followup + batch + batch.item (SHOULD be pruned)
@@ -190,7 +190,7 @@ test('Wave C2: settled automatic assistant-followup pruning slims payloads/task_
   assert.deepEqual(JSON.parse(autoRow.result_json),autoResult,'tiny summary result preserved');
   assert.equal(db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(autoBatchId)!.result_json,null);
   assert.equal(db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(autoItemId)!.input_json,null);
-  assert.equal(db.prepare('SELECT count(*) n FROM task_evidence WHERE task_id IN (?,?,?)').get(autoFollowupId,autoBatchId,autoItemId)!.n,0,'settled automatic task_evidence removed');
+  assert.equal(db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='task' AND owner_id IN (?,?,?)").get(autoFollowupId,autoBatchId,autoItemId)!.n,0,'settled automatic task evidence removed');
 
   // Verify finish() & result() still work on the pruned settled automatic followup!
   assert.deepEqual(await featureServices.assistantFollowup.finish(autoFollowupId),autoResult);
@@ -198,9 +198,9 @@ test('Wave C2: settled automatic assistant-followup pruning slims payloads/task_
 
   // Verify manual, blocked, and assistant.task rows are completely untouched!
   assert.ok(String(db.prepare('SELECT input_json FROM task_records WHERE id=?').get(manualId)!.input_json).includes('"keep":"yes"'));
-  assert.equal(db.prepare('SELECT count(*) n FROM task_evidence WHERE task_id=?').get(manualId)!.n,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='task' AND owner_id=?").get(manualId)!.n,1);
   assert.ok(String(db.prepare('SELECT input_json FROM task_records WHERE id=?').get(blockedId)!.input_json).includes('XXXXX'));
-  assert.equal(db.prepare('SELECT count(*) n FROM task_evidence WHERE task_id=?').get(blockedId)!.n,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='task' AND owner_id=?").get(blockedId)!.n,1);
   assert.ok(String(db.prepare('SELECT result_json FROM task_records WHERE id=?').get(userTaskId)!.result_json).includes('User answer'));
-  assert.equal(db.prepare('SELECT count(*) n FROM task_evidence WHERE task_id=?').get(userTaskId)!.n,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='task' AND owner_id=?").get(userTaskId)!.n,1);
 });

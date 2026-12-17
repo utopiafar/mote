@@ -10,6 +10,7 @@ import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
+import {insertMemoryRow} from '../src/memory-storage-schema.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
@@ -55,8 +56,8 @@ function seedMemory(
     })),
     ...(opts.scopeRefs?{scopeRefs:opts.scopeRefs}:{}),
   });
-  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,opts.createdAt,JSON.stringify(value));
-  for(const record of records)store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,record.id);
+  insertMemoryRow(store.db,id,opts.createdAt,value);
+  for(const record of records)store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,record.id);
   return value;
 }
 

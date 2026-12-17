@@ -25,7 +25,7 @@ async function fixture(t:any){
     const ref={id:evidenceId,deviceId:record.deviceId,capturedAt:record.capturedAt,receivedAt:record.receivedAt,offset,length:quote.length,quote,contentHash:memoryEvidenceFingerprint(record),...overrides};
     const memory={version:1,domain:'personal',tier:'episode',kind:'episodic',id,title:'Generated lesson',statement:'Scoped generated lesson',uncertainty:'Generated evidence only',status:'published',createdAt:at,model:'fixture',runId:'fixture',fingerprint:'a'.repeat(64),evidenceIds:[evidenceId],evidence:[ref],admission:{layer:'memory',reason:'fixture',scope:'training',attribution:'user'}};
     store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,at,JSON.stringify(memory));
-    store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,evidenceId);
+    store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidenceId);
     return id;
   }
   return {store,sources,materials,diagnostics,reader,agent,saveMemory,originalId,text,at};

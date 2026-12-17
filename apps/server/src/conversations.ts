@@ -11,6 +11,8 @@ import {combineDependencies,resolveDependencies,historyEvidenceDependencies} fro
 import {SourceContextStore} from './source-context.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
+import {recordConversationLifecycleEvent} from './memory-lifecycle-events.js';
+import {onConversationTurnsDeleted} from './task-evidence.js';
 
 export type ConversationScope = Pick<QueryInput,'after'|'before'|'deviceId'|'timeZone'|'evidenceIds'|'anchorEvidenceIds'|'anchorMaterialRef'> & {kind?:'all'|'selection';sourceIds?:string[]};
 export type ConversationStatus = 'accepted'|'queued'|'running'|'completed'|'failed'|'cancelled';
@@ -59,6 +61,7 @@ export class Conversations {
         const growth=Buffer.byteLength(JSON.stringify({...turn,historyEvidenceDependencies:receipt}))-Buffer.byteLength(String(row.json));
         store.db.prepare("UPDATE conversation_turns SET json=json_set(json,'$.historyEvidenceDependencies',json(?)) WHERE id=?").run(JSON.stringify(receipt),row.id);
         store.db.prepare("UPDATE conversations SET json=json_set(json,'$.bytes',coalesce(json_extract(json,'$.bytes'),0)+?) WHERE id=?").run(growth,row.conversation_id);
+        recordConversationLifecycleEvent(store.db,String(row.conversation_id));
       }
       store.db.exec('RELEASE conversation_history_receipts');
     }catch(error){if(store.db.isTransaction){store.db.exec('ROLLBACK TO conversation_history_receipts; RELEASE conversation_history_receipts');}throw error;}
@@ -85,6 +88,7 @@ export class Conversations {
   private createEmpty():{id:string} {
     const id=randomUUID(),now=new Date().toISOString();
     this.store.db.prepare('INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES(?,?,?,?,?)').run(id,'',now,now,JSON.stringify({scope:{},turnCount:0,status:'completed',bytes:0,revision:0,nextSeq:0}));
+    recordConversationLifecycleEvent(this.store.db,id,now);
     return {id};
   }
   /** A stable, owner-local identity; deleting the conversation starts a new one. */
@@ -203,6 +207,7 @@ export class Conversations {
       const json=JSON.stringify(message),size=Buffer.byteLength(json);
       if(conversation)this.store.db.prepare("UPDATE conversations SET title=CASE WHEN title='' THEN ? ELSE title END,updated_at=?,json=json_set(json,'$.bytes',coalesce(json_extract(json,'$.bytes'),0)+?,'$.status','accepted','$.nextSeq',?) WHERE id=?").run(Array.from(question).slice(0,80).join(''),now,size,message.seq+1,conversationId);
       else this.store.db.prepare('INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES(?,?,?,?,?)').run(conversationId,Array.from(question).slice(0,80).join(''),now,now,JSON.stringify({scope,turnCount:0,status:'accepted',bytes:size,revision:0,nextSeq:message.seq+1}));
+      recordConversationLifecycleEvent(this.store.db,conversationId,now);
       this.store.db.prepare('INSERT INTO conversation_turns VALUES(?,?,?,?)').run(conversationId,message.seq,message.id,json);
       return {conversationId,...message};
     });
@@ -310,6 +315,7 @@ export class Conversations {
       }
       if(applied){
         this.store.db.prepare("UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id=?").run(row.conversation_id);
+        recordConversationLifecycleEvent(this.store.db,String(row.conversation_id));
         return {conversationId:row.conversation_id,...this.rewrite(row.conversation_id,cancelled,row.json)};
       }
       return {conversationId:row.conversation_id,...this.rewriteTerminal(row.conversation_id,cancelled,row.json)};
@@ -392,6 +398,7 @@ export class Conversations {
     const json=JSON.stringify(message),growth=Buffer.byteLength(json)-Buffer.byteLength(previous);
     this.store.db.prepare('UPDATE conversation_turns SET json=? WHERE id=?').run(json,message.id);
     this.store.db.prepare("UPDATE conversations SET json=json_set(json,'$.bytes',coalesce(json_extract(json,'$.bytes'),0)+?,'$.status',(SELECT coalesce(json_extract(json,'$.status'),'completed') FROM conversation_turns WHERE conversation_id=? ORDER BY idx DESC LIMIT 1)) WHERE id=?").run(growth,conversationId,conversationId);
+    recordConversationLifecycleEvent(this.store.db,conversationId);
     return message;
   }
   private rewriteTerminal(conversationId:string,message:ConversationTurn,previous:string){
@@ -399,6 +406,7 @@ export class Conversations {
     this.store.db.prepare('UPDATE conversation_turns SET json=? WHERE id=?').run(json,message.id);
     const currentScope=this.newestIndependentScope(conversationId)??JSON.stringify(message.scope);
     this.store.db.prepare("UPDATE conversations SET updated_at=?,json=json_set(json,'$.scope',json(?),'$.bytes',coalesce(json_extract(json,'$.bytes'),0)+?,'$.turnCount',coalesce(json_extract(json,'$.turnCount'),0)+1,'$.status',(SELECT coalesce(json_extract(json,'$.status'),'completed') FROM conversation_turns WHERE conversation_id=? ORDER BY idx DESC LIMIT 1),'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id=?").run(now,currentScope,growth,conversationId,conversationId);
+    recordConversationLifecycleEvent(this.store.db,conversationId,now);
     inheritRetiredConversationRoots(this.store,conversationId,message);
     if(message.status!=='cancelled')this.onTurnReceived?.(message.id,conversationId);
     return message;
@@ -425,6 +433,7 @@ export class Conversations {
       if(previous&&(!meta||meta.turnCount!==previous.turnCount||meta.revision!==previous.revision||existing!.updated_at!==previous.updatedAt))throw new StoreError('Conversation changed during this answer; reload and retry',409);
       const count=meta?.turnCount??0,seq=this.nextSeq(id),stored={...turn,seq} as ConversationTurn,json=JSON.stringify(stored),size=Buffer.byteLength(json);
       this.store.db.prepare("INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=CASE WHEN conversations.title='' THEN excluded.title ELSE conversations.title END,updated_at=excluded.updated_at,json=excluded.json").run(id,title,previous?.createdAt??now,now,JSON.stringify({scope:stored.scope,turnCount:count+1,status:stored.status,bytes:(meta?.bytes??0)+size,revision:(meta?.revision??0)+1,nextSeq:seq+1,...(meta?.workingContextStartSeq!==undefined?{workingContextStartSeq:meta.workingContextStartSeq}:{}),...(meta?.workingContextVersion!==undefined?{workingContextVersion:meta.workingContextVersion}:{})}));
+      recordConversationLifecycleEvent(this.store.db,id,now);
       this.store.db.prepare('INSERT INTO conversation_turns VALUES(?,?,?,?)').run(id,seq,stored.id,json);
       inheritRetiredConversationRoots(this.store,id,stored);
       this.onTurnReceived?.(stored.id,id);
@@ -447,6 +456,8 @@ export class Conversations {
       this.deleteOwnerMessageOriginals(id);
       // Public status messages can contain derived facts; remove them with the dialogue.
       if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='query_runs'").get())db.prepare("DELETE FROM query_runs WHERE json_extract(json,'$.conversationId')=?").run(id);
+      const turns=db.prepare('SELECT id,conversation_id FROM conversation_turns WHERE conversation_id=?').all(id) as Array<{id:string;conversation_id:string}>;
+      if(turns.length)onConversationTurnsDeleted(db,turns);
       const deleted=Number(db.prepare('DELETE FROM conversations WHERE id=?').run(id).changes);
       db.exec('DELETE FROM conversation_retired_roots WHERE NOT EXISTS(SELECT 1 FROM conversation_retired_turn_roots r WHERE r.evidence_id=conversation_retired_roots.id)');
       db.exec('RELEASE delete_conversation');return {deleted};

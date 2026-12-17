@@ -14,7 +14,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   }),
   'activity-services':Object.freeze({
     insight_runs:'length(CAST(json AS BLOB))',
-    owner_question_dependencies:'length(CAST(question_id AS BLOB))+length(CAST(evidence_id AS BLOB))+64',
     owner_question_replies:'length(CAST(question_id AS BLOB))+length(CAST(request_id AS BLOB))+length(CAST(request_hash AS BLOB))+128',
     owner_questions:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+length(CAST(identity AS BLOB))+256',
   }),
@@ -53,11 +52,9 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   'memory-record-repository':Object.freeze({
     memories:'length(CAST(json AS BLOB))',
     memory_batches:'length(CAST(json AS BLOB))',
-    memory_deletion_dependencies:'length(CAST(deletion_id AS BLOB))+length(CAST(evidence_id AS BLOB))+length(CAST(origin_keys AS BLOB))+length(CAST(lineage_keys AS BLOB))+128',
     memory_deletions:'length(CAST(json AS BLOB))',
     memory_input_authorizations:'length(CAST(source_id AS BLOB))+length(CAST(input_key AS BLOB))+length(CAST(scope AS BLOB))+COALESCE(length(CAST(binding_json AS BLOB)),0)+256',
     memory_input_plans:'length(CAST(json AS BLOB))',
-    memory_job_dependencies:'length(CAST(job_id AS BLOB))+length(CAST(evidence_id AS BLOB))+64',
     memory_jobs:'length(CAST(json AS BLOB))',
     memory_provider_evidence_revocations:'length(CAST(json AS BLOB))+length(CAST(id AS BLOB))+length(CAST(state AS BLOB))+136',
   }),
@@ -70,6 +67,7 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   }),
   'vault-platform':Object.freeze({
     assets:'bytes',
+    evidence_links:'length(CAST(owner_type AS BLOB))+length(CAST(owner_id AS BLOB))+length(CAST(target_type AS BLOB))+length(CAST(target_id AS BLOB))+length(CAST(role AS BLOB))+length(CAST(metadata_json AS BLOB))+64',
     items:'length(CAST(title AS BLOB))+length(CAST(body_text AS BLOB))+length(CAST(metadata_json AS BLOB))+COALESCE(length(embedding),0)+128',
     item_artifacts:'length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128',
     item_chunks:'length(CAST(text AS BLOB))+COALESCE(length(embedding),0)+length(CAST(metadata_json AS BLOB))+96',

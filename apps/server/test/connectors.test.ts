@@ -5,6 +5,7 @@ import {googleCalendarContext} from '../src/connectors/google-oauth.js';
 import {fixtureCaptureRefs} from './fixtures/evidence-refs.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
+import {insertMemoryRow} from '../src/memory-storage-schema.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile,stat,writeFile} from 'node:fs/promises';
@@ -61,8 +62,8 @@ function seedMemory(store:Store,id:string,evidenceIds:string[],createdAt:string,
   evidence:records.map(record=>({id:record.id,deviceId:record.deviceId,sourceId:record.provenance?.sourceId,externalId:record.provenance?.externalId,revision:record.provenance?.revision,
    capturedAt:record.capturedAt,receivedAt:record.receivedAt,offset:0,length:record.ocrText.length,quote:record.ocrText,contentHash:memoryEvidenceFingerprint(record)})),
   scopeRefs:records.flatMap(record=>{const c=record.provenance?.document?.coding;return c?[{sourceId:record.provenance?.sourceId,deviceId:record.deviceId,provider:c.provider,projectKey:c.projectKey,sessionId:c.sessionId}]:[]})});
- store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,createdAt,JSON.stringify(value));
- for(const evidenceId of evidenceIds)store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(id,evidenceId);
+ insertMemoryRow(store.db,id,createdAt,value);
+ for(const evidenceId of evidenceIds)store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(id,evidenceId);
  return value;
 }
 

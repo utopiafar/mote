@@ -335,15 +335,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private withdrawnMemoryIds(ids:readonly string[]){
     if(!ids.length)return new Set<string>();
     return new Set(this.store.db.prepare(`SELECT m.id FROM json_each(?) wanted JOIN memories m ON m.id=wanted.value
-      WHERE EXISTS(SELECT 1 FROM memory_dependencies d JOIN memory_provider_evidence_revocations r ON r.id=d.evidence_id
-        WHERE d.memory_id=m.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||m.id)=json_extract(m.json,'$.fingerprint'))`)
+      WHERE EXISTS(SELECT 1 FROM evidence_links d JOIN memory_provider_evidence_revocations r ON r.id=d.target_id
+        WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=m.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||m.id)=json_extract(m.json,'$.fingerprint'))`)
       .all(JSON.stringify(ids)).map(row=>String(row.id)));
   }
   hasWithdrawnMemory(ids:readonly string[]){return this.withdrawnMemoryIds(ids).size>0;}
   private memoryDependencyIds(ids:readonly string[]){
     const result=new Map<string,string[]>();
     if(!ids.length)return result;
-    for(const row of this.store.db.prepare('SELECT memory_id,evidence_id FROM memory_dependencies WHERE memory_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids))){
+    for(const row of this.store.db.prepare("SELECT owner_id AS memory_id,target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(ids))){
       const id=String(row.memory_id),dependencies=result.get(id)??[];
       dependencies.push(String(row.evidence_id));result.set(id,dependencies);
     }
@@ -353,14 +353,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!ids.length)return new Set<string>();
     // A source's saved grant is itself a write-time mark. Archive reads stay
     // available to the owner when a source is paused.
-    return new Set(this.store.db.prepare(`SELECT DISTINCT d.memory_id FROM memory_dependencies d
-      JOIN json_each(?) wanted ON wanted.value=d.memory_id
-      LEFT JOIN file_chunks chunk ON chunk.id=d.evidence_id
-      LEFT JOIN captures c ON c.id=coalesce(chunk.capture_id,d.evidence_id)
-      ${this.materials?'LEFT JOIN material_evidence e ON e.id=d.evidence_id LEFT JOIN material_heads h ON h.id=e.material_id':''}
+    return new Set(this.store.db.prepare(`SELECT DISTINCT d.owner_id AS memory_id FROM evidence_links d
+      JOIN json_each(?) wanted ON wanted.value=d.owner_id
+      LEFT JOIN file_chunks chunk ON chunk.id=d.target_id
+      LEFT JOIN captures c ON c.id=coalesce(chunk.capture_id,d.target_id)
+      ${this.materials?'LEFT JOIN material_evidence e ON e.id=d.target_id LEFT JOIN material_heads h ON h.id=e.material_id':''}
       JOIN source_connections s ON (s.id=json_extract(c.json,'$.provenance.sourceId') ${this.materials?'OR s.id=h.source_id':''})
-      WHERE json_extract(s.json,'$.enabled')=0
-       OR (json_extract(s.json,'$.retention')='reference' AND coalesce(json_extract(c.json,'$.provenance.layer'),'')!='reference')`)
+      WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
+       AND (json_extract(s.json,'$.enabled')=0
+        OR (json_extract(s.json,'$.retention')='reference' AND coalesce(json_extract(c.json,'$.provenance.layer'),'')!='reference'))`)
       .all(JSON.stringify(ids)).map(row=>String(row.memory_id)));
   }
   private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},cache?:Map<string,number>){
@@ -536,7 +537,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     this.releaseDerivedRead?.();this.releaseDerivedRead=undefined;
   }
   private memoryLineage(card:Memory){
-    const dependencyIds=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(card.id).map(row=>String(row.evidence_id));
+    const dependencyIds=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(card.id).map(row=>String(row.evidence_id));
     return {dependencyIds,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash,attributionContext:value.attributionContext})),scopeRefs:card.scopeRefs};
   }
   private memoryDetailVisible(id:string,scope:Range,ownerArchive:boolean,exposure:MemoryExposure,strictProof:boolean){
@@ -975,7 +976,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
    * Check their retained lineage against current source revocation. */
   deletionContextAllowed(id:string,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
     const record=this.memories.readEvidence([id])[0];if(!record){
-      if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletion_dependencies'").get()||!this.store.db.prepare('SELECT 1 FROM memory_deletion_dependencies WHERE evidence_id=? LIMIT 1').get(id))return false;
+      if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get()||!this.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=? LIMIT 1").get(id))return false;
       const release=releasedMemoryOriginal(this.store,id);if(!release||release.restoredArchive)return false;
       const sourceId=release.record.provenance?.sourceId;let kind=release.sourceKind;
       if(release.sourceRegistered){let source;try{source=this.sources.getSource(sourceId!);}catch{return false;}if(source.kind!==kind)return false;kind=source.kind;}
@@ -998,7 +999,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const remaining=new Set(ids),groups:string[][]=[],encoded=JSON.stringify([...remaining]);
     const paused=ownerChat?this.memorySourceRevokedIds(ids):undefined;
     for(const row of this.store.db.prepare('SELECT id FROM memories WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(encoded)){
-      const id=String(row.id),dependencies=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(id).map(row=>String(row.evidence_id));
+      const id=String(row.id),dependencies=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(id).map(row=>String(row.evidence_id));
       if(!paused?.has(id)&&!dependencies.some(id=>releasedMemoryOriginal(this.store,id)))continue;
       const group=[id,...dependencies];groups.push([...new Set(group)]);for(const member of group)remaining.delete(member);
     }
@@ -1060,7 +1061,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const withdrawn=ownerChatScope?this.withdrawnMemoryIds(selected):undefined;
     for(const row of (this.dependencyMemoriesStatement??=db.prepare('SELECT json FROM memories WHERE id IN (SELECT value FROM json_each(?))')).all(encoded)){
       const card=memorySchema.parse(JSON.parse(String(row.json)));
-      const dependencies=(this.memoryOriginalsStatement??=db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?')).all(card.id).map(row=>String(row.evidence_id));
+      const dependencies=(this.memoryOriginalsStatement??=db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?")).all(card.id).map(row=>String(row.evidence_id));
       if(ownerChatScope&&paused?.has(card.id)&&!withdrawn?.has(card.id)){
         if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card.id,this.memoryLineage(card),ownerChatScope,false,{policy,operation:'expand',[ownerChatMemory]:true}))return false;
         for(const id of dependencies)pausedClaims.add(id);
@@ -1658,7 +1659,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           return stats.summary;
         }}),ids=new Set<string>();let complete=true;
         const recordMemoryDeps=(memoryId:string)=>{
-          const dependencies=this.store.db.prepare('SELECT evidence_id FROM memory_dependencies WHERE memory_id=?').all(memoryId);
+          const dependencies=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(memoryId);
           if(!dependencies.length){complete=false;return;}
           ids.add(memoryId);for(const row of dependencies)for(const id of this.memories.dependencyIds(String(row.evidence_id)))ids.add(id);
         };

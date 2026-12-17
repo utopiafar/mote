@@ -404,11 +404,13 @@ export class MoteContextService extends Service implements MoteContextPort {
     const excluded = this.readExcluded();
     const excludedSet = new Set(excluded);
     const eventStartCol = this.hasColumn('memories', 'event_time_start') ? 'event_time_start' : 'event_start';
-    const depExclude = excluded.length && this.hasTable('memory_dependencies') && this.hasTable('captures')
-      ? ` AND NOT EXISTS (SELECT 1 FROM memory_dependencies md JOIN captures c ON c.id = md.evidence_id WHERE md.memory_id = memories.id AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
-      : excluded.length && this.hasTable('evidence_links') && this.hasTable('items')
-        ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el JOIN items i ON i.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type='item' AND i.source_id IN (${excluded.map(() => '?').join(',')}))`
-        : '';
+    const depExclude = excluded.length && this.hasTable('evidence_links') && this.hasTable('captures') && this.hasTable('items')
+      ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el LEFT JOIN captures c ON c.id = el.target_id LEFT JOIN items i ON i.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), CASE WHEN c.id IS NOT NULL THEN 'device:' || c.device_id END, i.source_id) IN (${excluded.map(() => '?').join(',')}))`
+      : excluded.length && this.hasTable('evidence_links') && this.hasTable('captures')
+        ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el JOIN captures c ON c.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
+        : excluded.length && this.hasTable('evidence_links') && this.hasTable('items')
+          ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el JOIN items i ON i.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND i.source_id IN (${excluded.map(() => '?').join(',')}))`
+          : '';
     const depParams = depExclude ? excluded : [];
     const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
     const rows = this.db.prepare(`

@@ -1,4 +1,5 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
+import {deleteSourceConnectionInTransaction} from './retirement-hooks.js';
 import { moteText } from './i18n.js';
 import {randomUUID} from 'node:crypto';
 import {readdir,lstat} from 'node:fs/promises';
@@ -564,7 +565,7 @@ export class ImportStore {
       const db=this.store.db;db.exec('BEGIN IMMEDIATE');try{
         this.store.revokeReleasedMemory({sourceId:job.sourceId});
         db.prepare('DELETE FROM source_heads WHERE source_id=?').run(job.sourceId);
-        db.prepare('DELETE FROM source_connections WHERE id=?').run(job.sourceId);db.exec('COMMIT');
+        deleteSourceConnectionInTransaction(db,job.sourceId);db.exec('COMMIT');
       }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     }
     removeOperationMembership(this.store,`import:${id}`);

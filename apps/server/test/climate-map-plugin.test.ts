@@ -13,6 +13,7 @@ import { buildApp } from '../src/app.js';
 import { conversationTurnsSchemaInstallation } from '../src/chat-storage-schema.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import { EvidenceStore } from '../src/evidence-store.js';
+import { insertMemoryRow } from '../src/memory-storage-schema.js';
 import { FeatureRoutes } from '../src/features/index.js';
 import { createQueryAgentClimateRunner } from '../src/plugins/climate-map/analyzer.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
@@ -348,8 +349,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
   // 5. Memories: one published valid, one proposed, one stale, one superseded
   const insertMemory = (status: string, extra: Record<string, unknown> = {}) => {
     const id = randomUUID();
-    store.db.prepare('INSERT INTO memories(id, created_at, json) VALUES(?,?,?)')
-      .run(id, '2026-12-05T07:00:00.000Z', JSON.stringify({ id, title: `Mem ${status}`, statement: `Statement ${status}`, status, ...extra }));
+    insertMemoryRow(store.db, id, '2026-12-05T07:00:00.000Z', { id, title: `Mem ${status}`, statement: `Statement ${status}`, status, ...extra } as any);
   };
   insertMemory('published');
   insertMemory('proposed');

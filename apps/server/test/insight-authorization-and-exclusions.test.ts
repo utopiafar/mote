@@ -161,10 +161,10 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
   const store = new EvidenceStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
 
-  // Ensure memories, memory_dependencies, and conversation_turns tables exist
+  // Ensure memories, evidence_links, and conversation_turns tables exist
   store.db.exec(`
     CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, json TEXT NOT NULL, sort_at INTEGER, event_start TEXT, event_end TEXT, event_time_basis TEXT);
-    CREATE TABLE IF NOT EXISTS memory_dependencies (memory_id TEXT NOT NULL, evidence_id TEXT NOT NULL, PRIMARY KEY(memory_id, evidence_id));
+    CREATE TABLE IF NOT EXISTS evidence_links (owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'evidence', metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, PRIMARY KEY(owner_type, owner_id, target_type, target_id, role)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS conversation_turns (id TEXT PRIMARY KEY, json TEXT NOT NULL);
   `);
 
@@ -205,7 +205,7 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
     'occurred',
   );
 
-  // Memory 2: excluded via memory_dependencies -> excluded capture
+  // Memory 2: excluded via evidence_links -> excluded capture
   const memExcludedDep = randomUUID();
   store.db.prepare('INSERT INTO memories(id, created_at, json, event_start, event_time_basis) VALUES(?,?,?,?,?)').run(
     memExcludedDep,
@@ -220,7 +220,7 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
     at,
     'occurred',
   );
-  store.db.prepare('INSERT INTO memory_dependencies(memory_id, evidence_id) VALUES(?, ?)').run(memExcludedDep, excludedCapId);
+  store.db.prepare("INSERT INTO evidence_links(owner_type, owner_id, target_type, target_id, role, metadata_json, created_at) VALUES('memory', ?, 'item', ?, 'evidence', '{}', ?)").run(memExcludedDep, excludedCapId, at);
 
   // Memory 3: allowed memory
   const memAllowed = randomUUID();

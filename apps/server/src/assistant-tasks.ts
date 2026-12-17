@@ -19,7 +19,7 @@ import type {SourceContextStore} from './source-context.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords,type TaskRecord} from './task-records.js';
 import type {ModelConnection} from './background-model-authorization.js';
-import {addTaskEvidence,retireTaskRecordsSql,taskEvidenceIds} from './task-evidence.js';
+import {addTaskEvidence,retireTaskRecordsByIds,taskEvidenceIds} from './task-evidence.js';
 import type {MaterialStore} from './materials.js';
 import {parseStoredJson} from './private-storage.js';
 import type {RoutineInput,RoutineRef} from './assistant-routines.js';
@@ -278,7 +278,7 @@ export class AssistantTasks implements BatchProductProjection {
   }catch{return false;}
  }
  private retire(task:TaskRecord){
-  if(task.state!=='stale'&&task.state!=='cancelled')this.store.db.prepare(retireTaskRecordsSql('SELECT id FROM task_records WHERE id=?')).run(task.id);
+  if(task.state!=='stale'&&task.state!=='cancelled')retireTaskRecordsByIds(this.store.db,[task.id]);
  }
  validateDraftVersion({command,draft}:AssistantDraftCommandContext){
   const prior=this.store.db.prepare('SELECT id FROM task_records WHERE request_id=?').get(command.requestId);

@@ -18,7 +18,7 @@ import type {CodingCheckpointLookup} from './coding-conversation.js';
 import {scopeContainsHistory} from './query-scope.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
-import {addTaskEvidence,retireTaskRecordsSql,taskEvidenceIds} from './task-evidence.js';
+import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
@@ -80,14 +80,7 @@ export class AssistantOnboarding {
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);
   store.db.exec(`DROP TABLE IF EXISTS assistant_onboarding_items;
    DROP TRIGGER IF EXISTS assistant_onboarding_forget;
-   CREATE TRIGGER assistant_onboarding_forget BEFORE DELETE ON material_heads BEGIN
-    ${retireTaskRecordsSql("SELECT json_extract(metadata_json,'$.selection_id') FROM item_artifacts WHERE kind='assistant_onboarding_item' AND content_text=old.id")}
-    DELETE FROM item_artifacts WHERE kind='assistant_onboarding_item' AND content_text=old.id;
-   END;
-   DROP TRIGGER IF EXISTS assistant_onboarding_task_delete;
-   CREATE TRIGGER assistant_onboarding_task_delete AFTER DELETE ON task_records BEGIN
-    DELETE FROM item_artifacts WHERE kind='assistant_onboarding_item' AND item_id=old.id;
-   END;`);
+   DROP TRIGGER IF EXISTS assistant_onboarding_task_delete;`);
  }
  /** The entrypoint supplies the existing services without altering the host's
   * follow-up construction. Only this product interprets these batch results. */
@@ -177,7 +170,7 @@ export class AssistantOnboarding {
    if(!(error instanceof StoreError&&error.statusCode===409)||task.state!=='stale'||!material||
     !this.memoryState(item).jobs.some(job=>job.continuationOf&&Object.values(job.materialRefs).includes(material.ref)))throw error;
    const pin=materialSourcePin(this.store,this.materials,material,this.archive);
-   if(pin.kind!=='source-item'||!this.store.db.prepare('SELECT 1 FROM task_evidence WHERE task_id=? AND evidence_id=?').get(task.id,pin.captureId)||
+   if(pin.kind!=='source-item'||!this.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_type='item' AND target_id=? AND role='evidence'").get(task.id,pin.captureId)||
     !this.reader.materialSourceCurrent(pin,item.material_id))throw error;
    selection={pin};
   }

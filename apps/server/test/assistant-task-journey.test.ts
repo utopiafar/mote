@@ -90,7 +90,7 @@ test('an uploaded file is read through the real draft command and its completed 
  assert.equal((await f.node.app.inject({url:originalPath})).statusCode,401);
  assert.equal((await f.node.app.inject({url:originalPath,headers:{authorization:'Bearer '+collector.token}})).statusCode,403);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get().n,1);
- assert.ok(f.node.store.db.prepare('SELECT 1 FROM task_evidence WHERE task_id=? AND evidence_id=?').get(first.taskId,fileId),'file origin is retained in result lineage');
+ assert.ok(f.node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(first.taskId,fileId),'file origin is retained in result lineage');
  await f.restart();const [recovered]=await f.read(turn);assert.equal(recovered.result.answer,before.result.answer);assert.equal(recovered.task.id,first.taskId);
  await f.note('Generated newly arrived original');const [preserved]=await f.read(turn);assert.equal(preserved.task.state,'completed','reading a completed task never retires its historical snapshot on new arrivals');assert.equal(preserved.result.answer,before.result.answer);
  const kept=f.node.store.db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(first.taskId)!;assert.ok(kept.input_json);assert.ok(kept.result_json);

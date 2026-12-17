@@ -200,10 +200,10 @@ test('uncited source context and a Todo changed during publication cannot escape
  assert.throws(()=>f.commitments.publish(pending,undefined,all,()=>{todos.update(todo.id,{version:todo.version,evidenceIds:[b.id]});}),conflict);
  assert.deepEqual(todos.get(todo.id).evidenceIds,[a.id],'failed publication rolls back an interleaved update in its transaction');
  assert.throws(()=>f.commitments.get(pending.commitmentId,all),missing);
- f.node.store.db.prepare('DELETE FROM source_connections WHERE id=?').run('generated-b');
+ f.node.sources.deleteSource('generated-b');
  assert.equal(f.node.store.db.prepare('SELECT private_json FROM assistant_commitment_events WHERE event_id=?').get(proposal.eventId)!.private_json,null);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_commitment_evidence WHERE event_id=?').get(proposal.eventId)!.n,0);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_commitment_context WHERE event_id=?').get(proposal.eventId)!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_commitment_event' AND owner_id=? AND role='evidence'").get(proposal.eventId)!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_commitment_event' AND owner_id=? AND role='context'").get(proposal.eventId)!.n,0);
 });
 
 test('encrypted timeline survives restart and a maintenance-only writer erases just the deleted evidence',async t=>{
@@ -256,7 +256,7 @@ test('a commitment event write failure leaves no partial commitment or evidence 
  const recover=rejectSqliteWrites(store,'assistant_commitment_events');store.db.exec('BEGIN IMMEDIATE');assert.throws(()=>service.publish(input,undefined,all,()=>{}),/Generated SQLite write failure/);assert.equal(store.db.isTransaction,true);store.db.exec('COMMIT');
  assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_commitments WHERE id=?').get(commitmentId)!.n,0);
  assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_commitment_events WHERE event_id=?').get(eventId)!.n,0);
- assert.equal(store.db.prepare('SELECT count(*) n FROM assistant_commitment_evidence WHERE event_id=?').get(eventId)!.n,0);recover();
+ assert.equal(store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='assistant_commitment_event' AND owner_id=? AND role='evidence'").get(eventId)!.n,0);recover();
 });
 
 test('the actual stored semantic producer and A5 reader provide original proof and full lineage to the commitment consumer',async t=>{

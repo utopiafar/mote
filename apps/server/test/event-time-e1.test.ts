@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveCaptureEventTime } from '@mote/shared';
 import { EvidenceStore } from '../src/evidence-store.js';
+import { insertMemoryRow } from '../src/memory-storage-schema.js';
 import { FactStreamReader } from '../src/fact-stream.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
 import { createSpendingLedgerPlugin } from '../src/plugins/spending-ledger/index.js';
@@ -78,17 +79,18 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
 
   // 2. Historical memory extracted on Dec 16 about Nov 20 event, with validUntil already expired before Dec 16
   const memId = randomUUID();
-  store.db.prepare('INSERT INTO memories(id, created_at, json) VALUES(?,?,?)').run(
+  insertMemoryRow(
+    store.db,
     memId,
     '2026-12-16T08:00:00.000Z',
-    JSON.stringify({
+    {
       id: memId,
       title: 'Nov 20 sprint launch',
       statement: 'Shipped milestone cleanly on Nov 20',
       status: 'published',
       validUntil: '2026-12-01T00:00:00.000Z',
       evidence: [{ id: randomUUID(), capturedAt: '2026-12-16T01:00:00.000Z', recordedAt: '2026-11-20T05:00:00.000Z', timeBasis: 'recorded' }],
-    }),
+    } as any,
   );
 
   // 3. Bulk undated imports (30 files) added on Dec 16 + 2 real notes on Dec 16

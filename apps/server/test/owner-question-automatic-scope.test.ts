@@ -81,7 +81,7 @@ for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'
  if(mutation==='explicit-cancel')assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);
  if(mutation==='recipe-revoke')assert.equal((await f.api('PUT','/api/memory-recipe-settings',{sourceId:'generated-auto',recipes:[{id:'mote.daily-event-memory',version:'2'}]})).statusCode,200);
  if(mutation==='delete-current'){
-  const dependency=f.node.store.db.prepare('SELECT evidence_id FROM owner_question_dependencies WHERE question_id=?').get(second.id);assert.ok(dependency);f.node.store.delete(String(dependency.evidence_id));
+  const dependency=f.node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND owner_id=? AND role='evidence'").get(second.id);assert.ok(dependency);f.node.store.delete(String(dependency.evidence_id));
  }
  if(mutation!=='none'){
   const currentActivity=(await f.api('GET','/api/work-activity/'+encodeURIComponent(card.id))).json();
@@ -95,7 +95,7 @@ for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'
 test('forgetting an answered original retires both its question and its private declaration',{timeout:30000},async t=>{
  const f=await fixture(t),question=f.pending[0],response=await f.reply(question);assert.equal(response.statusCode,200,response.body);const answered=response.json();await f.node.memoryPipeline.run(answered.continuationId.slice('memory:'.length));
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,1);
- const original=f.node.store.db.prepare('SELECT evidence_id FROM owner_question_dependencies WHERE question_id=?').get(question.id);assert.ok(original);f.node.store.delete(String(original.evidence_id));
+ const original=f.node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND owner_id=? AND role='evidence'").get(question.id);assert.ok(original);f.node.store.delete(String(original.evidence_id));
  const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'superseded');assert.equal(retired.messages.length,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,0);
  for(const row of f.node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').all(question.id))assert.doesNotMatch(String(row.json),/aes:|The first speaker corresponds/);
  const remaining=(await f.api('GET','/api/owner-questions/'+f.pending[1].id)).json();assert.equal(remaining.state,'open','forgetting one original preserves the other independent owner question');

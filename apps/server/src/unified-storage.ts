@@ -49,6 +49,39 @@ export const CONTEXT_ANNOTATIONS_DDL=`
   );
 `;
 
+export const EVIDENCE_LINKS_DDL=`
+  CREATE TABLE IF NOT EXISTS evidence_links(
+    owner_type TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'evidence',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(owner_type,owner_id,target_type,target_id,role)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS evidence_links_target ON evidence_links(target_type,target_id,owner_type,owner_id);
+  CREATE INDEX IF NOT EXISTS evidence_links_owner_role ON evidence_links(owner_type,owner_id,role,target_type,target_id);
+`;
+
+export const RETIRED_DEPENDENCY_TABLES=[
+  'memory_dependencies',
+  'memory_batch_dependencies',
+  'memory_job_dependencies',
+  'memory_deletion_dependencies',
+  'owner_question_dependencies',
+  'assistant_card_evidence',
+  'assistant_card_context',
+  'assistant_commitment_evidence',
+  'assistant_commitment_context',
+  'task_evidence',
+] as const;
+
+export const RETIRED_DEPENDENCY_TABLES_DROP_SQL=`
+  DROP TRIGGER IF EXISTS memory_phase_dependency_removed;
+  ${RETIRED_DEPENDENCY_TABLES.map(table=>`DROP TABLE IF EXISTS ${table};`).join('\n  ')}
+`;
+
 export function installUnifiedStorageSchema(db:DatabaseSync){
   db.exec(`
     CREATE TABLE IF NOT EXISTS assets(
@@ -181,12 +214,14 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS items_fts_keys_item ON items_fts_keys(item_id, kind);
     ${CONTEXT_ANNOTATIONS_DDL}
+    ${EVIDENCE_LINKS_DDL}
     DROP TRIGGER IF EXISTS capture_import_declaration_removed;
     DROP TABLE IF EXISTS capture_import_declarations;
     DROP TABLE IF EXISTS import_owner_declarations;
     DROP TABLE IF EXISTS record_context_declarations;
     DROP TABLE IF EXISTS source_context_declarations;
     DROP TABLE IF EXISTS material_owner_declarations;
+    ${RETIRED_DEPENDENCY_TABLES_DROP_SQL}
   `);
   // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
   if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){
@@ -269,17 +304,7 @@ export function installV2CoreOverlay(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS item_outputs_item ON item_outputs(item_id,kind,current);
     CREATE INDEX IF NOT EXISTS item_outputs_kind ON item_outputs(kind,updated_at DESC);
 
-    CREATE TABLE IF NOT EXISTS evidence_links(
-      owner_type TEXT NOT NULL,
-      owner_id TEXT NOT NULL,
-      target_type TEXT NOT NULL,
-      target_id TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'evidence',
-      metadata_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,
-      PRIMARY KEY(owner_type,owner_id,target_type,target_id,role)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS evidence_links_target ON evidence_links(target_type,target_id,owner_type,owner_id);
+    ${EVIDENCE_LINKS_DDL}
   `);
 
   const additions:Array<[string,string]>=[
@@ -452,17 +477,7 @@ export function installV2StorageSchema(db:DatabaseSync){
       INSERT INTO items_fts(rowid,title,content_text) SELECT new.rowid,new.title,new.content_text WHERE new.deleted_at IS NULL;
     END;
 
-    CREATE TABLE IF NOT EXISTS evidence_links(
-      owner_type TEXT NOT NULL,
-      owner_id TEXT NOT NULL,
-      target_type TEXT NOT NULL,
-      target_id TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'evidence',
-      metadata_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,
-      PRIMARY KEY(owner_type,owner_id,target_type,target_id,role)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS evidence_links_target ON evidence_links(target_type,target_id,owner_type,owner_id);
+    ${EVIDENCE_LINKS_DDL}
 
     CREATE TABLE IF NOT EXISTS jobs(
       id TEXT PRIMARY KEY,

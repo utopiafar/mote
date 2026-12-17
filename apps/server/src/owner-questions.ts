@@ -7,6 +7,7 @@ import type {ModelAuthorizationHost} from './model-authorization-host.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {ownerQuestionsSchemaInstallation} from './owner-questions-schema.js';
+import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks} from './evidence-links.js';
 import {parseStoredJson} from './private-storage.js';
 import {moteText} from './i18n.js';
 import {ownerQuestionAnswerSchema,ownerQuestionCreateSchema,ownerQuestionProviderInstallationSchema,type OwnerQuestionAnswer,type OwnerQuestionCreate,type OwnerQuestionProvider,type OwnerQuestionRecord,type ResolvedOwnerQuestionReply} from './owner-question-contract.js';
@@ -45,16 +46,6 @@ export class OwnerQuestions {
     UPDATE owner_questions SET json=json_set(json_remove(json,'$.ignoredAt'),'$.state','ignored') WHERE json_extract(json,'$.state') IN ('open','deferred') AND json_extract(json,'$.ignoredAt') IS NOT NULL;
     UPDATE owner_questions SET json=json_remove(json,'$.ignoredAt') WHERE json_extract(json,'$.ignoredAt') IS NOT NULL;`);
   });
-  const retire=(id:string,pendingOnly=false)=>`UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId','$.ignoredAt'),'$.state','superseded','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${pendingOnly?"json_extract(json,'$.state') IN ('open','deferred')":"json_extract(json,'$.state')!='superseded'"} AND id IN (SELECT question_id FROM owner_question_dependencies WHERE evidence_id=${id});`;
-  db.exec(`DROP TRIGGER IF EXISTS owner_question_original_deleted;
-   CREATE TRIGGER owner_question_original_deleted BEFORE DELETE ON captures BEGIN ${retire('old.id')} END;`);
-  for(const [table,event,condition] of [['file_chunks','BEFORE DELETE',''],['material_evidence','AFTER UPDATE OF invalidated',' WHEN new.invalidated=1']] as const){
-   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))db.exec(`DROP TRIGGER IF EXISTS owner_question_${table}_retired; CREATE TRIGGER owner_question_${table}_retired ${event} ON ${table}${condition} BEGIN ${retire(table==='material_evidence'?'new.id':'old.id',table==='material_evidence')} END;`);
-  }
-  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_heads'").get())db.exec(`DROP TRIGGER IF EXISTS owner_question_material_deleted;
-   CREATE TRIGGER owner_question_material_deleted BEFORE DELETE ON material_heads BEGIN
-   UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId','$.ignoredAt'),'$.state','superseded','$.revision',json_extract(json,'$.revision')+1),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE json_extract(json,'$.state')!='superseded' AND json_extract(json,'$.materialId')=old.id;
-  END;`);
  }
  register(provider:OwnerQuestionProvider){
   ownerQuestionProviderInstallationSchema.parse({id:provider.id,version:provider.version,installationEpoch:provider.installationEpoch});
@@ -112,7 +103,7 @@ export class OwnerQuestions {
    const record={question,context};if(!provider.validate(record))throw new StoreError('Owner question evidence or work changed',409);
    const json=this.encode(record,provider.installationEpoch);
    this.store.db.prepare('INSERT INTO owner_questions VALUES(?,?,?,?,?)').run(question.id,identity,at,at,json);
-   for(const dependency of dependencies)this.store.db.prepare('INSERT INTO owner_question_dependencies VALUES(?,?)').run(question.id,dependency);
+   addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.ownerQuestion,question.id,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:false,createdAt:at});
    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    return question;
   });

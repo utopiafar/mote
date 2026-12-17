@@ -18,6 +18,8 @@ import {SourceContextStore} from './source-context.js';
 import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 import type {LibraryMaterialType} from '@mote/shared';
 import {materialTypePredicate} from './material-type-filter.js';
+import {collectContextArtifactsForMaterials,onContextArtifactsDeleted,onMaterialsDeleted} from './retirement-hooks.js';
+import {reconcileRetiredTaskRecords} from './task-evidence.js';
 import {materialDerivationSchema,type MaterialDerivation} from './material-derivation.js';
 import {codingMessages,codingSessionRef,codingSessionRelationsSchema,type CodingSessionRelation} from './coding-session-context.js';
 
@@ -1015,6 +1017,10 @@ export class MaterialStore {
         for(const [index,member] of draft.members.entries())insertMember.run(id,revision,index,member.id,member.kind,member.ref,member.revision??null,member.locator?JSON.stringify(member.locator):null);
         db.prepare('UPDATE material_revisions SET text_length=?,asset_count=? WHERE material_id=? AND revision=?').run(offset,assetCount,id,revision);
         this.store.retireMaterialEvidenceRevisions(this.evidenceIds(id).filter(anchor=>!retained.has(anchor)));
+        if(head&&(head.revision!==revision||head.retired!==0)){
+          const stale=db.prepare("SELECT DISTINCT artifact_id FROM ctx_artifact_edges WHERE edge_kind='material' AND target_id=? AND target_revision!=?").all(id,revision).map(r=>String(r.artifact_id));
+          if(stale.length)onContextArtifactsDeleted(db,stale);
+        }
         db.prepare('UPDATE material_heads SET revision=?,sequence=?,kind=?,retired=0,device_id=?,first_at=?,last_at=?,updated_at=? WHERE id=?').run(revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,id);
         if(coding)this.replaceCodingRelations(id,draft.codingRelations,head?this.codingRelations(id,head.revision):undefined);
         this.setSearchable(id,searchable);
@@ -1102,6 +1108,10 @@ export class MaterialStore {
       for(const [index,member] of draft.members.entries())insertMember.run(draft.id,revision,index,member.id,member.kind,member.ref,member.revision??null,
         member.locator?JSON.stringify(member.locator):null);
       db.prepare('UPDATE material_revisions SET text_length=? WHERE material_id=? AND revision=?').run(offset,draft.id,revision);
+      if(head.revision!==revision||head.retired!==0){
+        const stale=db.prepare("SELECT DISTINCT artifact_id FROM ctx_artifact_edges WHERE edge_kind='material' AND target_id=? AND target_revision!=?").all(draft.id,revision).map(r=>String(r.artifact_id));
+        if(stale.length)onContextArtifactsDeleted(db,stale);
+      }
       db.prepare('UPDATE material_heads SET revision=?,sequence=?,kind=?,retired=0,device_id=?,first_at=?,last_at=?,updated_at=? WHERE id=?')
         .run(revision,sequence,draft.kind,draft.origin.deviceId??null,draft.origin.firstAt??null,draft.origin.lastAt??null,now,draft.id);
       this.replaceCodingRelations(draft.id,draft.codingRelations,priorBody.codingRelations);
@@ -1441,10 +1451,31 @@ export class MaterialStore {
       for(const anchor of this.evidenceIds(id))this.store.invalidateMemoryEvidence(anchor);
       const now=new Date().toISOString(),revision=hash(JSON.stringify(['retire',id,head.revision])),sequence=head.sequence+1;
       db.prepare('INSERT INTO material_revisions VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,revision,sequence,JSON.stringify({id,kind:head.kind,retired:true}),now,0,0,0,0,null);
+      const ctxArtifacts=collectContextArtifactsForMaterials(db,[id]);
+      if(ctxArtifacts.length)onContextArtifactsDeleted(db,ctxArtifacts);
       db.prepare('UPDATE material_heads SET revision=?,sequence=?,retired=1,updated_at=? WHERE id=?').run(revision,sequence,now,id);
       if(ownTransaction)db.exec('COMMIT');return {id,revision,retired:true};
     }catch(error){if(ownTransaction&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
   /** Explicit privacy erasure removes all revisions, payloads unique to them and asset refs. */
-  forget(id:string):boolean {parseId(id);forgetRetiredConversationRoots(this.store,{materialId:id});this.store.revokeReleasedMemory({materialId:id});this.setSearchable(id,false);for(const anchor of this.store.db.prepare('SELECT id FROM material_evidence WHERE material_id=?').all(id))this.store.invalidateMemoryEvidence(String(anchor.id),true);const result=this.store.db.prepare('DELETE FROM material_heads WHERE id=?').run(id);this.pruneIndexes();if(result.changes>0)this.invalidation.onItemsForgotten({materialIds:[id]});return result.changes>0;}
+  forget(id:string):boolean {
+    parseId(id);
+    const db=this.store.db,own=!db.isTransaction;
+    if(own)db.exec('BEGIN IMMEDIATE');
+    let deleted=false;
+    try{
+      forgetRetiredConversationRoots(this.store,{materialId:id});
+      this.store.revokeReleasedMemory({materialId:id});
+      this.setSearchable(id,false);
+      for(const anchor of db.prepare('SELECT id FROM material_evidence WHERE material_id=?').all(id))this.store.invalidateMemoryEvidence(String(anchor.id),true);
+      const {pendingChangeTasks}=onMaterialsDeleted(db,[id],{removeQuestionLinks:true,removeExports:true});
+      const result=db.prepare('DELETE FROM material_heads WHERE id=?').run(id);
+      if(pendingChangeTasks.length)reconcileRetiredTaskRecords(db,pendingChangeTasks);
+      this.pruneIndexes();
+      deleted=result.changes>0;
+      if(own)db.exec('COMMIT');
+    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+    if(deleted)this.invalidation.onItemsForgotten({materialIds:[id]});
+    return deleted;
+  }
 }

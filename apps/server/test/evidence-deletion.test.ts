@@ -37,7 +37,7 @@ async function fixture(t:TestContext){
  // A SQL failure in the last selected revision occurs after earlier invalidation
  // and deletion statements have already executed in the command.
  const order=store.db.prepare("SELECT capture_id FROM file_versions WHERE source_id='generated-files' AND external_id='selected'").all().map(row=>String(row.capture_id));
- const snapshot=()=>Object.fromEntries(['captures','source_versions','file_versions','file_forgotten','file_uploads','file_upload_scopes','material_heads','material_evidence','material_block_payloads','memories','memory_dependencies','memory_provider_evidence_revocations','conversation_turns','conversation_retired_roots','conversation_retired_turn_roots','changes'].map(table=>[table,store.db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()]));
+ const snapshot=()=>Object.fromEntries(['captures','source_versions','file_versions','file_forgotten','file_uploads','file_upload_scopes','material_heads','material_evidence','material_block_payloads','memories','evidence_links','memory_provider_evidence_revocations','conversation_turns','conversation_retired_roots','conversation_retired_turn_roots','changes'].map(table=>[table,store.db.prepare(table==='evidence_links'?'SELECT * FROM evidence_links ORDER BY owner_type,owner_id,target_type,target_id,role':'SELECT * FROM '+table+' ORDER BY rowid').all()]));
  return {directory,store,sources,files,materials,conversations,first,second,other,dependents,order,snapshot,beforeClose:(close:()=>unknown|Promise<unknown>)=>closers.push(close),reopen(){store.close();store=new Store(directory);return store;}};
 }
 

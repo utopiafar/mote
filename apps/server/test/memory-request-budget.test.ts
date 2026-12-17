@@ -603,7 +603,7 @@ test('owner retry coalesces over-fragmented untouched pending batches when rebas
    childIds.push(cid);
    const child={...origBatch,id:cid,index:i+1,status:'pending',attempts:0,memoryIds:[],chunks:[chunk],evidenceRanges:[{id:chunk.id,offset:chunk.offset,length:chunk.length}],coverage:origBatch.coverage?[origBatch.coverage[i]]:undefined};
    store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(cid,job.id,i+1,JSON.stringify(child));
-   store.db.prepare('INSERT INTO memory_batch_dependencies(batch_id,evidence_id) VALUES(?,?)').run(cid,chunk.id);
+   store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory_batch',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(cid,chunk.id);
    store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,available_at,lease_until,depends_on,slot,generation,active,optional,ancestors_json,created_at,updated_at,recovery_deadline,error) VALUES(?,?,'memory.batch','memory.batch',?,'blocked',0,0,0,'[]','','',1,0,'[]',1,1,0,'configuration_changed')").run(cid,'memory:'+job.id,JSON.stringify({jobId:job.id,batchId:cid,evidenceIds:[chunk.id]}));
   }
   origBatch.status='completed';

@@ -164,7 +164,7 @@ test('assistant followup cards on a multi-anchor Material bind cited anchor and 
   const cardId=result.cardIds[0]!;
   assert.ok(cardId,'expected one published card');
 
-  const storedEvidence=node.store.db.prepare('SELECT evidence_id FROM assistant_card_evidence WHERE card_id=?').all(cardId).map(r=>String(r.evidence_id));
+  const storedEvidence=node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND role LIKE 'evidence:%'").all(cardId).map(r=>String(r.evidence_id));
   assert.ok(storedEvidence.includes(cap.id),'card must remain bound to underlying capture member');
   assert.ok(storedEvidence.includes(allAnchors[0]!),'card must remain bound to cited anchor');
   assert.ok(storedEvidence.length<=10,`expected bounded card evidence (<=10), got ${storedEvidence.length} out of ${allAnchors.length} anchors`);
@@ -177,5 +177,5 @@ test('assistant followup cards on a multi-anchor Material bind cited anchor and 
   assert.equal(node.featureServices.assistantCards.get(cardId,all).id,cardId);
   node.store.delete(cap.id);
   assert.throws(()=>node.featureServices.assistantCards.get(cardId,all),/not found/i,'deleting the underlying capture must permanently retire the published card');
-  assert.equal(Number(node.store.db.prepare('SELECT COUNT(*) n FROM assistant_card_evidence WHERE card_id=?').get(cardId)!.n),0,'deletion must purge assistant_card_evidence rows');
+  assert.equal(Number(node.store.db.prepare("SELECT COUNT(*) n FROM evidence_links WHERE owner_type='assistant_card' AND owner_id=? AND role LIKE 'evidence:%'").get(cardId)!.n),0,'deletion must purge assistant_card_evidence rows');
 });

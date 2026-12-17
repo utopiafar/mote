@@ -211,7 +211,7 @@ test('the extended query authority check keeps delivered Memory pins current',as
   const original=node.store.evidence([evidenceId])[0];
   const memory={id:memoryId,version:1,title:'GENERATED_MEMORY',statement:'Generated memory statement',uncertainty:'Generated only',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:capturedAt,evidenceIds:[evidenceId],evidence:[{id:evidenceId,deviceId:original.deviceId,capturedAt,receivedAt:original.receivedAt,offset:0,length:quote.length,quote,contentHash:memoryEvidenceFingerprint(original)}],model:'fixture',runId:'fixture',fingerprint,admission:{layer:'memory',reason:'Generated',scope:'Generated',attribution:'observed'}};
   node.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,capturedAt,JSON.stringify(memory));
-  node.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memoryId,evidenceId);
+  node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(memoryId,evidenceId);
   const id=node.conversations.main().id;
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{conversationId:id,question:'Generated memory authority',after:'2026-09-01T00:00:00.000Z'}});
   assert.equal(response.statusCode,200,response.body);
