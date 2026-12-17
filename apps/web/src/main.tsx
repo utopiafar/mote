@@ -44,6 +44,8 @@ import { canonicalDestination,readWorkspaceRoute,workspaceHash } from './workspa
 import { webViewPage } from './deep-link';
 import { isSettingsContext,WorkspaceNavigation } from './WorkspaceNavigation';
 import { FEATURE_INVENTORY_POLL_MS,isNavManagedCollectionKey,readResource,resources,invalidateLibraryResources } from './resource-cache';
+import { offlineSwrCache, useOnlineStatus } from './offline-cache';
+import { getNativeBridge, notifyNativeTheme, readNativeAuth, registerNativeBackHandler } from './native-bridge';
 import {useResource} from './useResource';
 import { intakePlugin } from './plugins/intake/lifecycle';
 import { clearSession,persistSession,readPeriod,savePeriod,type Period,readSessionLifetime,readStoredSession,saveSessionLifetime,type SessionLifetime } from "./session";
@@ -90,7 +92,25 @@ function App() {
   const [connection, setConnection] = useState<Connection | null>(
     readConnection,
   );
+  const online = useOnlineStatus();
   useEffect(()=>{if(connection)log('auth.session_started','info');},[connection]);
+  useEffect(()=>{
+    if(connection)return;
+    let active=true;
+    void readNativeAuth().then(auth=>{
+      if(!active||!auth)return;
+      setConnection({token:auth.token,...(auth.baseUrl?{baseUrl:auth.baseUrl}:{}),...(auth.serverExpiresAt?{serverExpiresAt:auth.serverExpiresAt}:{}),viewScope:'native-shell'});
+    });
+    return()=>{active=false;};
+  },[connection]);
+  useEffect(()=>{
+    if(!getNativeBridge()||typeof MutationObserver==='undefined')return;
+    const syncTheme=()=>{const scheme=document.documentElement.dataset.colorScheme;if(scheme==='light'||scheme==='dark')notifyNativeTheme(scheme);};
+    syncTheme();
+    const observer=new MutationObserver(syncTheme);
+    observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-color-scheme']});
+    return()=>observer.disconnect();
+  },[]);
   const [sessionLifetime, setSessionLifetime] = useState<SessionLifetime>(readSessionLifetime);
   const connectionGeneration = useRef(0);
   const [clientLogin,setClientLogin]=useState(loginRequestId);
@@ -174,6 +194,7 @@ function App() {
   const [timelineRevision, setTimelineRevision] = useState(0);
   const clearConnection = useCallback(() => {
     connectionGeneration.current++;
+    if(apiRef.current)resources(apiRef.current).clear();
     clearSession();clearChatReloadDraft(apiRef.current??undefined);
     log('auth.session_cleared','info');
     setPeriod("week");
@@ -229,6 +250,7 @@ function App() {
       if (!connection) return null;
       const next = createApi(connection, unauthorized, () => generation === connectionGeneration.current);
       associateChatScope(next, connection.viewScope);
+      resources(next).setCacheScope(connection.viewScope ?? connection.baseUrl ?? 'default');
       return next;
     },
     [connection, unauthorized],
@@ -259,7 +281,18 @@ function App() {
     const disconnected=new Set(devicesRead.data?.disconnectedDeviceIds);
     return devicesRead.data?.items.map(device=>({...device,disconnected:disconnected.has(device.deviceId)}))??[];
   },[devicesRead.data]);
-  useEffect(()=>{if(navState.value)setVerified(true);},[navState.value]);
+  const cacheScope = connection ? (connection.viewScope ?? connection.baseUrl ?? 'default') : undefined;
+  useEffect(()=>{
+    if(!navState.value)return;
+    setVerified(true);
+    if(cacheScope&&typeof indexedDB!=='undefined')void offlineSwrCache.set(cacheScope,'/api/nav-state',navState.value);
+  },[navState.value,cacheScope]);
+  useEffect(()=>{
+    if(!connection||verified||online||!cacheScope||typeof indexedDB==='undefined')return;
+    let active=true;
+    void offlineSwrCache.get(cacheScope,'/api/nav-state').then(hit=>{if(active&&hit)setVerified(true);});
+    return()=>{active=false;};
+  },[connection,verified,online,cacheScope]);
   const verificationError=!verified&&navState.error?(navState.error instanceof ApiError&&navState.error.status===403?moteText("令牌无管理权限。用管理令牌登录。"):errorMessage(navState.error)):"";
   useEffect(()=>{
     const update=()=>{const resolved=readWorkspaceRoute(location.hash,readPage,collectionIds(),webViewPage);setPage(resolved.page);};
@@ -434,6 +467,15 @@ function App() {
   const workspaceReady=Boolean(connection&&verified);
   useEffect(()=>{if(!notesAvailable)setQuickNoteApi(null);},[notesAvailable]);
   const openQuickNote=useCallback(()=>{if(!webFeatures.page('notes')){setNotice(moteText('当前服务未提供此入口'));return;}if(api&&verified)setQuickNoteApi(api);else setShowConnect(true);},[api,verified]);
+  useEffect(()=>{
+    return registerNativeBackHandler(()=>{
+      if(showConnect){setShowConnect(false);return true;}
+      if(quickNoteApi){closeQuickNote();return true;}
+      if(evidenceId){setEvidenceId(null);return true;}
+      if(window.history.length>1&&pageRef.current!=='chat'){window.history.back();return true;}
+      return false;
+    });
+  },[showConnect,quickNoteApi,closeQuickNote,evidenceId,setEvidenceId]);
   return (
     <>
     <NavStateContext.Provider value={navState.value}>
@@ -472,6 +514,12 @@ function App() {
             )}
           </div>
           </div>
+      {!online && (
+            <div className="offline-banner" role="status">
+              <Info size={15} aria-hidden="true" />
+              <span>{moteText("当前处于离线状态，正在显示本地缓存内容。")}</span>
+            </div>
+          )}
       {clientLogin&&api&&verified&&<ClientLoginApproval id={clientLogin} api={api} done={outcome=>{removeLoginParameter('loginRequest');setClientLogin(undefined);setNotice(outcome==='approved'?moteText('客户端已登录，可返回客户端继续。'):moteText('已拒绝这次客户端登录。'));}}/>}
           {notice && (
             <div className="notice" role="status">

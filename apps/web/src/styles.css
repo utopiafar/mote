@@ -11,6 +11,9 @@
 * {
   box-sizing: border-box;
 }
+html,body {
+  overflow-x: clip;
+}
 body {
   margin: 0;
 }
@@ -1908,10 +1911,10 @@ h1[tabindex="-1"]:focus,h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus { outlin
 .app-shell[data-navigation] .sidebar>.brand { display:none; }
 .app-shell[data-navigation] .sidebar nav { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:0; height:100%; padding:4px 8px max(4px,env(safe-area-inset-bottom)); }
 .app-shell[data-navigation] .sidebar nav button { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; padding:4px 2px; min-height:48px; font-size:var(--mote-font-meta); text-align:center; }
-.app-shell[data-navigation]>.main { width:100%; margin:0; padding-bottom:calc(70px + env(safe-area-inset-bottom)); }
-.app-shell[data-navigation] .topbar { min-height:56px; padding:8px 16px; gap:8px; }
+.app-shell[data-navigation]>.main { width:100%; margin:0; overflow-x:clip; padding-bottom:calc(70px + env(safe-area-inset-bottom)); }
+.app-shell[data-navigation] .topbar { min-height:56px; padding:max(8px,env(safe-area-inset-top)) 16px 8px; gap:8px; }
 .app-shell[data-navigation] .topbar-actions { gap:6px; }
-.app-shell[data-navigation] .topbar .quick-note,.app-shell[data-navigation] .topbar .icon-button { min-height:40px; }
+.app-shell[data-navigation] .topbar .quick-note,.app-shell[data-navigation] .topbar .icon-button { min-height:44px; min-width:44px; }
 .app-shell[data-navigation] .content { padding:22px 16px; }
 .app-shell[data-navigation=top]>.sidebar { position:static; height:auto; }
 .app-shell[data-navigation=top] .sidebar nav { width:100%; }
@@ -2180,5 +2183,8 @@ h1[tabindex="-1"]:focus,h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus { outlin
     animation:loading-in 1ms steps(1,end) var(--mote-motion-loading-delay) both !important;
   }
 }
+.offline-banner { display:flex; align-items:center; gap:8px; margin:0 0 12px; padding:8px 12px; font-size:12px; color:var(--mote-muted); background:var(--mote-tint); border:1px solid var(--mote-hair); border-radius:var(--mote-radius-control); }
+.plugin-page-frame { display:block; width:100%; min-height:60dvh; border:0; background:var(--mote-background); }
 :root[data-embed="mobile"] .app-shell { grid-template-columns:minmax(0,1fr); }
-:root[data-embed="mobile"] .app-shell > .main > .content { padding:14px 16px 32px; max-width:100%; }
+:root[data-embed="mobile"] .app-shell > .main > .content { padding:max(14px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(32px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left)); max-width:100%; }
+:root[data-embed="shell"] .app-shell[data-navigation] .topbar { padding-top:max(10px,env(safe-area-inset-top)); }

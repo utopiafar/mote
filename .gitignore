@@ -1,5 +1,8 @@
 node_modules/
 dist/
+dist-embedded/
+apps/android/app/src/main/assets/mote-web/
+apps/ios/App/Resources/mote-web/
 release/
 artifacts/
 .env

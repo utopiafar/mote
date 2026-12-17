@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b --stopBuildOnErrors && vite build",
+    "build:embedded": "tsc -b --stopBuildOnErrors && MOTE_WEB_EMBEDDED=1 vite build",
     "typecheck": "tsc -b tsconfig.json --stopBuildOnErrors",
     "pretest": "tsc -b ../../packages/agent --stopBuildOnErrors",
     "test": "tsx --test test/*.test.ts",
