@@ -331,6 +331,11 @@ public struct CentralClient: Sendable {
         return try await request("GET", "/api/insights/\(encoded)")
     }
 
+    /// Server-declared plugin UI pages projected from Central without rebuilding the app.
+    public func pluginPages() async throws -> CentralPluginPagesSnapshot {
+        try await request("GET", "/api/ui/plugin-pages")
+    }
+
     func request<Response: Decodable>(_ method: String, _ path: String,
                                       query: [URLQueryItem] = [], authenticated: Bool = true) async throws -> Response {
         try await perform(try makeRequest(method, path, query: query, authenticated: authenticated))
