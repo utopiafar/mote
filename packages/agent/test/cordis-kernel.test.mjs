@@ -29,7 +29,7 @@ test('moteAgentPlugin mounts MoteAgentService, runtimes, and skills onto a Cordi
   await ctx.plugin(moteAgentPlugin);
 
   assert.ok(ctx.moteAgent instanceof MoteAgentService);
-  assert.deepEqual(ctx.moteAgent.listRuntimes().map(r => r.id).sort(), ['mote.runtime.codex', 'mote.runtime.dsh']);
+  assert.deepEqual(ctx.moteAgent.listRuntimes().map(r => r.id).sort(), ['mote.runtime.codex', 'mote.runtime.http']);
   assert.ok(ctx.moteAgent.listSkills().length >= 9);
   assert.equal(HTTP_RUNTIME_DESCRIPTOR.capabilities.tools, true);
   assert.equal(CODEX_RUNTIME_DESCRIPTOR.capabilities.nativeDelegation, false);
@@ -157,7 +157,7 @@ test('Cordis tool plugins register live read-only tools, emit lifecycle events, 
   assert.equal(calls, 1);
   assert.ok(seenToolNames.includes('generated_weather_note'), 'Cordis-registered tool was exposed to the model');
   assert.deepEqual(events, [
-    ['run-start', 'mote.runtime.dsh'],
+    ['run-start', 'mote.runtime.http'],
     ['tool-call', 'generated_weather_note'],
     ['tool-result', 'generated_weather_note', true],
     ['run-complete', 1],
@@ -185,4 +185,34 @@ test('createImportAgent resolves import runtimes through Cordis context and reje
     () => createImportAgent({ctx, protocol: 'codex-app-server', model: 'gpt-5'}),
     /No import capability/i,
   );
+});
+
+test('defaultImportCapabilities registers cli-plugin alongside http and codex', async () => {
+  const {defaultImportCapabilities, createImportAgent: createStandaloneImport} = await import('../dist/import-agent.js');
+  assert.equal(defaultImportCapabilities.descriptor('deepseek').id, 'http-import');
+  assert.equal(defaultImportCapabilities.descriptor('codex-app-server').id, 'codex-import');
+  assert.equal(defaultImportCapabilities.descriptor('cli-plugin').id, 'cli-import');
+
+  assert.throws(
+    () => createStandaloneImport({protocol: 'cli-plugin', model: 'mock-cli-model'}),
+    {name: 'AgentNotConfiguredError'},
+  );
+
+  const mockBinding = {
+    instanceId: 'mock-cli-1',
+    configuration: {},
+    driver: {
+      apiVersion: '1',
+      id: 'mock.cli',
+      name: 'Mock CLI',
+      version: '1.0.0',
+      capabilities: {importWorkspace: true, resumeRepair: false, streaming: false, mcpBridge: false, structuredOutput: false, images: false},
+      probe: async () => ({ok: true}),
+      listModels: async () => [],
+      buildInvocation: () => { throw new Error('not invoked in registration test'); },
+      parseStdoutLine: () => [],
+    },
+  };
+  const cliImport = createStandaloneImport({protocol: 'cli-plugin', model: 'mock-cli-model', cliRuntime: mockBinding});
+  await cliImport.close();
 });

@@ -63,6 +63,6 @@ try {
   const recovered=await fetch(base+`/api/captures/${id}/image`,{headers});assert.deepEqual(Buffer.from(await recovered.arrayBuffer()),image);
   const archive=await call('/api/export');assert.equal((await call('/api/import',archive)).duplicates,3);
   assert.equal((await call('/api/activity')).totalDurationMs,30000);
-  console.info('PASS: synthetic Mac + Android screenshots + explicit mood note → encrypted deduplicated vault → real DeepSeek Harness tool loop + fixture model → evidence → image → portable archive round trip. No real device screenshot or live-model quality was tested.');
+  console.info('PASS: synthetic Mac + Android screenshots + explicit mood note → encrypted deduplicated vault → real HTTP Direct tool loop + fixture model → evidence → image → portable archive round trip. No real device screenshot or live-model quality was tested.');
   if(process.argv.includes('--serve')) {console.info(`Synthetic-only UI test node: ${base}; fixture token: ${config.privateCredential!.token}; Ctrl+C stops and removes this disposable test vault.`);await new Promise<void>(r=>process.once('SIGINT',()=>r()));}
 }finally{await app.close();fixtureModel.closeAllConnections();await new Promise<void>(r=>fixtureModel.close(()=>r()));await rm(dir,{recursive:true,force:true});}

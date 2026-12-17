@@ -9,6 +9,7 @@ import {ActiveExecutionBudget, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from './activ
 import {ProviderFailure, type TokenUsage} from '@mote/shared';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {codexImportCapabilityDescriptor} from './codex-import.js';
+import {createCliImportAgent} from './runtime/cli/provider.js';
 import {
   IMPORT_CAPABILITY_API_VERSION,
   ImportCapabilityRegistry,
@@ -311,17 +312,29 @@ function createHttpImportAgent(options: Omit<AgentOptions, 'reader'>, _prepareLa
   };
 }
 
-export const dshImportCapabilityDescriptor = defineImportCapabilityDescriptor({
+export const httpImportCapabilityDescriptor = defineImportCapabilityDescriptor({
   apiVersion: IMPORT_CAPABILITY_API_VERSION,
-  id: 'dsh-import',
+  id: 'http-import',
   version: '1.0.0',
   protocols: ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'],
   create: (options: Omit<AgentOptions, 'reader'>, prepareLaunch?: ImportAgentLaunch) => createHttpImportAgent(options, prepareLaunch),
 });
 
+export const cliImportCapabilityDescriptor = defineImportCapabilityDescriptor({
+  apiVersion: IMPORT_CAPABILITY_API_VERSION,
+  id: 'cli-import',
+  version: '1.0.0',
+  protocols: ['cli-plugin'],
+  create: (options: Omit<AgentOptions, 'reader'>) => {
+    if (!options.cliRuntime) throw new AgentNotConfiguredError();
+    return createCliImportAgent(options, options.cliRuntime);
+  },
+});
+
 export const defaultImportCapabilities = new ImportCapabilityRegistry();
-defaultImportCapabilities.register(dshImportCapabilityDescriptor);
+defaultImportCapabilities.register(httpImportCapabilityDescriptor);
 defaultImportCapabilities.register(codexImportCapabilityDescriptor);
+defaultImportCapabilities.register(cliImportCapabilityDescriptor);
 
 /** Fixed-settings facade. Host transport configuration selects the registered
  * implementation; captured content and model output never choose a capability. */

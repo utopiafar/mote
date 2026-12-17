@@ -12,33 +12,38 @@ import type {HostRunDependencies} from '../../host/run-contracts.js';
 import {AgentYieldError} from '../../host-controls.js';
 import {ContextToolError} from '../../tool-errors.js';
 
-export const DSH_RUNTIME_ID = 'mote.runtime.dsh';
+export const HTTP_RUNTIME_ID = 'mote.runtime.http';
+export const LEGACY_DSH_RUNTIME_ID = 'mote.runtime.dsh';
 
-export class DshProfileError extends Error {
-  constructor(readonly code: 'dsh_profile_invalid') {
+export function isHttpRuntimeId(id: string): boolean {
+  return id === HTTP_RUNTIME_ID || id === LEGACY_DSH_RUNTIME_ID;
+}
+
+export class HttpProfileError extends Error {
+  constructor(readonly code: 'http_profile_invalid') {
     super(code);
-    this.name = 'DshProfileError';
+    this.name = 'HttpProfileError';
   }
 }
 
-export type DshModelAdapter = Omit<AgentOptions, 'reader' | 'codex' | 'runModel' | 'contextToolMode'>;
+export type HttpModelAdapter = Omit<AgentOptions, 'reader' | 'codex' | 'runModel' | 'contextToolMode'>;
 
-export function dshModelConfigured(options: DshModelAdapter): boolean {
+export function httpModelConfigured(options: HttpModelAdapter): boolean {
   const local = options.allowUnauthenticatedLocal && options.baseUrl && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(options.baseUrl).hostname);
   return Boolean(options.model?.trim() && (options.apiKey?.trim() || local));
 }
 
-export interface DshProviderOptions {
+export interface HttpProviderOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-export function prepareDshRun(
+export function prepareHttpRun(
   selection: ResolvedRunSelection,
   dependencies: Omit<HostRunDependencies, 'profile' | 'identity'> & {readonly runId: string},
   assembly: HostSessionAssembly,
 ) {
-  if (selection.runtime.runtimeId !== DSH_RUNTIME_ID || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) {
-    throw new DshProfileError('dsh_profile_invalid');
+  if (!isHttpRuntimeId(selection.runtime.runtimeId) || !isDeepStrictEqual(selection.modelSelection, dependencies.model.selection)) {
+    throw new HttpProfileError('http_profile_invalid');
   }
   const {runId, ...ports} = dependencies;
   const profile = selection.runtime;
@@ -62,15 +67,14 @@ export function prepareDshRun(
   );
 }
 
-/** Direct in-process HTTP runtime provider (Option A): replaces DSH child process
- * and dual loopback HTTP servers with a clean direct fetch tool-calling loop. */
-export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
+/** Direct in-process HTTP runtime provider using a fetch tool-calling loop. */
+export function createHttpRuntimeProvider(options: HttpProviderOptions = {}) {
   let accepting = true;
   let stopped = false;
   const handles = new Set<RuntimeHandle>();
   let closing: Promise<void> | undefined;
 
-  const provider: RuntimeProvider<RuntimeProfileConfiguration, DshModelAdapter> = {
+  const provider: RuntimeProvider<RuntimeProfileConfiguration, HttpModelAdapter> = {
     capabilities: Object.freeze({
       modelTransports: ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'],
       taskKinds: ['query'],
@@ -87,14 +91,14 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
         throw new AgentProviderError({category: 'blocked', code: 'runtime_unavailable', executionStarted: false});
       }
       if (typeof host.systemPrompt !== 'string' || !host.systemPrompt.trim()) {
-        throw new DshProfileError('dsh_profile_invalid');
+        throw new HttpProfileError('http_profile_invalid');
       }
       host.assertCurrent();
       model.assertCurrent();
       const adapter = structuredClone({...model.value, authorizeModelRequest: undefined});
       const authorize = model.value.authorizeModelRequest;
       validateModelOptions(adapter);
-      if (!dshModelConfigured(adapter)) throw new AgentNotConfiguredError();
+      if (!httpModelConfigured(adapter)) throw new AgentNotConfiguredError();
       if (
         adapter.model !== model.selection.modelId ||
         (adapter.protocol ?? 'deepseek') !== model.selection.transport ||
@@ -105,7 +109,7 @@ export function createDshRuntimeProvider(options: DshProviderOptions = {}) {
         host.identity.runtime.assemblyFingerprint !== profile.assemblyFingerprint ||
         !provider.capabilities.taskKinds.includes(profile.taskKind)
       ) {
-        throw new DshProfileError('dsh_profile_invalid');
+        throw new HttpProfileError('http_profile_invalid');
       }
 
       let active: RuntimeAttempt | undefined;

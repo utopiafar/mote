@@ -11,7 +11,7 @@ import {REPORT_FILE_TOOL_NAMES} from './host/report-files.js';
 import {hostOutputService, type HostRunEvent, type HostRunSession} from './host/run-contracts.js';
 import {assembleHostContext, settleHostCleanup} from './host/run-session.js';
 import {createContextToolSession} from './context-tool-session.js';
-import {dshImportCapabilityDescriptor} from './import-agent.js';
+import {httpImportCapabilityDescriptor} from './import-agent.js';
 import {codexImportCapabilityDescriptor} from './codex-import.js';
 import {estimateSerializedTokens} from './models/context-budget.js';
 import {contextToolPayload} from './models/http-runner.js';
@@ -23,7 +23,7 @@ import {CODEX_CONSERVATIVE_CONTEXT_WINDOW, codexContextCapacity} from './runtime
 import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
 import {runtimeService, type RuntimeCapabilities, type RuntimeProvider, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope, type DirectScope} from './runtime/direct-scope.js';
-import {DSH_RUNTIME_ID, createDshRuntimeProvider, dshModelConfigured, prepareDshRun, type DshModelAdapter} from './runtime/dsh/provider.js';
+import {HTTP_RUNTIME_ID, createHttpRuntimeProvider, httpModelConfigured, prepareHttpRun, type HttpModelAdapter} from './runtime/http/provider.js';
 import {ImportCapabilityRegistry, type ImportAgentLaunch, type ImportCapability, type ImportCapabilityDescriptor} from './runtime/import-capability.js';
 import {resolveRunSelection, type ResolvedRunSelection, type TrustedRuntimeLaunch} from './runtime/profile.js';
 import {bundledSkills, SKILL_VERSION} from './skills.js';
@@ -104,8 +104,8 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-type RuntimeDependencies = Parameters<typeof prepareDshRun>[1];
-type RuntimeAssembly = Parameters<typeof prepareDshRun>[2];
+type RuntimeDependencies = Parameters<typeof prepareHttpRun>[1];
+type RuntimeAssembly = Parameters<typeof prepareHttpRun>[2];
 
 export type ManagedRuntimeProvider = RuntimeProvider<any, any> & {
   quiesce(): void;
@@ -119,7 +119,7 @@ export interface AgentRuntimeDescriptor {
   readonly profile: {readonly id: string; readonly name: string};
   readonly capabilities: RuntimeCapabilities;
   readonly configured: (options: AgentOptions) => boolean;
-  readonly modelAdapter: (options: AgentOptions) => DshModelAdapter | CodexModelAdapter | CliModelAdapter;
+  readonly modelAdapter: (options: AgentOptions) => HttpModelAdapter | CodexModelAdapter | CliModelAdapter;
   readonly modelSettings: (options: AgentOptions) => ModelProfile['settings'];
   readonly launch: (options: AgentOptions) => TrustedRuntimeLaunch | undefined;
   readonly emitHostToolTrace: boolean;
@@ -143,9 +143,9 @@ class AgentClosedError extends Error {
 }
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const fixedModelService: ServiceContract<DshModelAdapter | CodexModelAdapter | CliModelAdapter> = {id: 'mote.agent.fixed-model', apiVersion: '1'};
+const fixedModelService: ServiceContract<HttpModelAdapter | CodexModelAdapter | CliModelAdapter> = {id: 'mote.agent.fixed-model', apiVersion: '1'};
 
-function dshAdapter(options: AgentOptions): DshModelAdapter {
+function httpAdapter(options: AgentOptions): HttpModelAdapter {
   const {ctx: _ctx, reader: _reader, runModel: _runModel, contextToolMode: _contextToolMode, codex: _codex, ...adapter} = options;
   return adapter;
 }
@@ -224,9 +224,9 @@ export function createCliRuntimeDescriptor(binding: CliRuntimeBinding): AgentRun
 }
 
 export const HTTP_RUNTIME_DESCRIPTOR: AgentRuntimeDescriptor = Object.freeze<AgentRuntimeDescriptor>({
-  id: DSH_RUNTIME_ID,
+  id: HTTP_RUNTIME_ID,
   version: '1.0.0',
-  profile: {id: 'fixed-dsh', name: 'HTTP'},
+  profile: {id: 'fixed-http', name: 'HTTP'},
   capabilities: Object.freeze({
     modelTransports: ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'],
     taskKinds: ['query'],
@@ -238,8 +238,8 @@ export const HTTP_RUNTIME_DESCRIPTOR: AgentRuntimeDescriptor = Object.freeze<Age
     recovery: 'same-process',
     replacement: 'restart',
   }),
-  configured: options => dshModelConfigured(dshAdapter(options)),
-  modelAdapter: dshAdapter,
+  configured: options => httpModelConfigured(httpAdapter(options)),
+  modelAdapter: httpAdapter,
   modelSettings: options => ({
     provider: options.provider ?? 'custom',
     protocol: options.protocol ?? 'deepseek',
@@ -256,8 +256,8 @@ export const HTTP_RUNTIME_DESCRIPTOR: AgentRuntimeDescriptor = Object.freeze<Age
   }),
   launch: () => undefined,
   emitHostToolTrace: true,
-  createProvider: () => createDshRuntimeProvider(),
-  prepare: (selection, dependencies, assembly) => prepareDshRun(selection, dependencies, assembly),
+  createProvider: () => createHttpRuntimeProvider(),
+  prepare: (selection, dependencies, assembly) => prepareHttpRun(selection, dependencies, assembly),
 });
 
 export const CODEX_RUNTIME_DESCRIPTOR: AgentRuntimeDescriptor = Object.freeze<AgentRuntimeDescriptor>({
@@ -1041,7 +1041,7 @@ export const httpRuntimePlugin: Plugin = {
   inject: ['moteAgent'],
   apply(ctx) {
     ctx.moteAgent.registerRuntime(HTTP_RUNTIME_DESCRIPTOR);
-    ctx.moteAgent.registerImportRuntime(dshImportCapabilityDescriptor);
+    ctx.moteAgent.registerImportRuntime(httpImportCapabilityDescriptor);
   },
 };
 
@@ -1079,7 +1079,7 @@ export function createDefaultAgentContext(): Context {
   const service = new MoteAgentService(root);
   service.registerRuntime(HTTP_RUNTIME_DESCRIPTOR);
   service.registerRuntime(CODEX_RUNTIME_DESCRIPTOR);
-  service.registerImportRuntime(dshImportCapabilityDescriptor);
+  service.registerImportRuntime(httpImportCapabilityDescriptor);
   service.registerImportRuntime(codexImportCapabilityDescriptor);
   for (const skill of bundledSkills) service.registerSkill(skill);
   return root;

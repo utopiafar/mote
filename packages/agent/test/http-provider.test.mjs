@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDshRuntimeProvider, DSH_RUNTIME_ID, prepareDshRun} from '@mote/agent/runtime/dsh';
+import {createHttpRuntimeProvider, HTTP_RUNTIME_ID, LEGACY_DSH_RUNTIME_ID, prepareHttpRun} from '@mote/agent/runtime/http';
 import {contextToolPayload} from '../dist/models/http-runner.js';
 import {runtimeService} from '../dist/runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope} from '../dist/runtime/direct-scope.js';
@@ -22,10 +22,10 @@ import {ProviderFailure} from '@mote/shared';
 import {ContextToolError} from '../dist/tool-errors.js';
 
 const scope = {packageId: 'generated.runtime', installationId: 'generated-install', instanceId: 'generated-instance', activationId: 'generated-active', host: {kind: 'central', id: 'generated-host'}};
-const profile = () => ({binding: {service: {id: 'mote.agent.runtime', apiVersion: '1'}, provider: {scope, contributionId: DSH_RUNTIME_ID}, revision: 1}, runtimeId: DSH_RUNTIME_ID, profileId: 'generated-profile', profileRevision: 1, assemblyFingerprint: 'b'.repeat(64), taskKind: 'query', configuration: {assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images'], launch: {}}});
+const profile = () => ({binding: {service: {id: 'mote.agent.runtime', apiVersion: '1'}, provider: {scope, contributionId: HTTP_RUNTIME_ID}, revision: 1}, runtimeId: HTTP_RUNTIME_ID, profileId: 'generated-profile', profileRevision: 1, assemblyFingerprint: 'b'.repeat(64), taskKind: 'query', configuration: {assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images'], launch: {}}});
 
-test('official HTTP (DSH) provider exposes capabilities, quiesces admissions and closes cleanly', async () => {
-  const provider = createDshRuntimeProvider();
+test('official HTTP provider exposes capabilities, quiesces admissions and closes cleanly', async () => {
+  const provider = createHttpRuntimeProvider();
   assert.ok(provider.capabilities.modelTransports.includes('deepseek'));
   assert.equal(provider.capabilities.replacement, 'restart');
   provider.quiesce();
@@ -35,7 +35,7 @@ test('official HTTP (DSH) provider exposes capabilities, quiesces admissions and
 });
 
 test('an unconfigured HTTP model fails cleanly before running', async t => {
-  const provider = createDshRuntimeProvider(); t.after(() => provider.close());
+  const provider = createHttpRuntimeProvider(); t.after(() => provider.close());
   const model = {value: {model: 'generated-model', apiKey: ''}, assertCurrent() {}};
   await assert.rejects(provider.prepare(profile(), model, {assertCurrent() {}, systemPrompt: 'Generated Host policy'}), {name: 'AgentNotConfiguredError'});
 });
@@ -79,13 +79,13 @@ async function selectedJourney(t, options = {}) {
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const model = {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: `http://127.0.0.1:${server.address().port}`, maxTokens: 1024, requestTimeoutMs: 10000};
   const hostIdentity = {kind: 'central', id: randomUUID()}, runtimeIdentity = {...scope, host: hostIdentity, activationId: randomUUID()}, foundationIdentity = {...runtimeIdentity, packageId: 'generated.foundation', activationId: randomUUID()};
-  const provider = createDshRuntimeProvider(); t.after(() => provider.close());
+  const provider = createHttpRuntimeProvider(); t.after(() => provider.close());
   const runtimeBinding = createDirectBinding(runtimeService, runtimeIdentity);
   const modelContract = {id: 'generated.model', apiVersion: '1'};
   const modelBinding = createDirectBinding(modelContract, foundationIdentity);
   const outputBinding = createDirectBinding(hostOutputService, foundationIdentity);
   const runtime = createDirectLease(provider, runtimeBinding), modelLease = createDirectLease(model, modelBinding), output = createDirectLease(createHostOutputProvider(), outputBinding);
-  const selection = resolveRunSelection({revision: 1, profile: {id: 'generated-dsh', name: 'Generated DSH', revision: 1, runtimeProviderId: DSH_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images', 'hostDelegation']}, providers: [{id: DSH_RUNTIME_ID, binding: runtimeBinding, capabilities: runtime.value.capabilities, availability: {state: 'active'}}], installedModules: [], model: {profile: {id: 'generated-model', name: 'Generated model', settings: {...model, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}}, requirements: {taskKind: 'query', capabilities: ['tools']}});
+  const selection = resolveRunSelection({revision: 1, profile: {id: 'generated-http', name: 'Generated HTTP', revision: 1, runtimeProviderId: HTTP_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools', 'images', 'hostDelegation']}, providers: [{id: HTTP_RUNTIME_ID, binding: runtimeBinding, capabilities: runtime.value.capabilities, availability: {state: 'active'}}], installedModules: [], model: {profile: {id: 'generated-model', name: 'Generated model', settings: {...model, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}}, requirements: {taskKind: 'query', capabilities: ['tools']}});
   const input = pinContextTools({question: 'Summarize the generated observatory review', skill: 'memory-extraction', ...(options.signal ? {signal: options.signal} : {}), validateOutput(answer) { validations++; assert.equal(answer.citations[0].id, record.id); }}, reader);
   const bridge = await startBridge(reader, input); let bridgeClosing;
   const closeBridge = () => bridgeClosing ??= bridge.close(); t.after(closeBridge);
@@ -99,7 +99,7 @@ async function selectedJourney(t, options = {}) {
       catch (error) { staged.discard(); throw error; }
     }, close: closeBridge, observe: event => events.push(event)};
   return {requests, record, context, bridge, input, events, model, selection, runtime, modelLease, output, runScope, assembly, get reads() { return reads; }, get validations() { return validations; },
-    prepare: () => prepareDshRun(selection, {runId: randomUUID(), scope: runScope, input, runtime, model: {...modelLease, selection: selection.modelSelection}, output, tools: {definitions, bindings: [], assertCurrent() {}}, commitFence: {assertCurrent() {}}, budget: {activeTimeoutMs: 15000}, activeBudget: new ActiveExecutionBudget(15000)}, assembly),
+    prepare: () => prepareHttpRun(selection, {runId: randomUUID(), scope: runScope, input, runtime, model: {...modelLease, selection: selection.modelSelection}, output, tools: {definitions, bindings: [], assertCurrent() {}}, commitFence: {assertCurrent() {}}, budget: {activeTimeoutMs: 15000}, activeBudget: new ActiveExecutionBudget(15000)}, assembly),
   };
 }
 
@@ -174,4 +174,19 @@ test('public admission and outbound authorization retain exact provider recovery
     await assert.rejects(f.agent.query(f.input), error => { assert.ok(error instanceof ProviderFailure); assert.deepEqual(error.details, details); return true; });
     assert.equal(f.requests.length, 0); assert.equal(f.validations, 0); await f.agent.close();
   }
+});
+
+test('legacy mote.runtime.dsh profile ID resolves cleanly to mote.runtime.http', async t => {
+  const hostIdentity = {kind: 'central', id: randomUUID()}, runtimeIdentity = {...scope, host: hostIdentity, activationId: randomUUID()};
+  const provider = createHttpRuntimeProvider(); t.after(() => provider.close());
+  const runtimeBinding = createDirectBinding(runtimeService, runtimeIdentity);
+  const selection = resolveRunSelection({
+    revision: 1,
+    profile: {id: 'legacy-profile', name: 'Legacy DSH', revision: 1, runtimeProviderId: LEGACY_DSH_RUNTIME_ID, providerRef: {service: runtimeService, revision: runtimeBinding.revision, provider: {instance: {packageId: runtimeIdentity.packageId, installationId: runtimeIdentity.installationId, instanceId: runtimeIdentity.instanceId}, contributionId: runtimeBinding.provider.contributionId}}, assembly: {packages: [], hooks: []}, allowedHostCapabilities: ['tools']},
+    providers: [{id: HTTP_RUNTIME_ID, binding: runtimeBinding, capabilities: provider.capabilities, availability: {state: 'active'}}],
+    installedModules: [],
+    model: {profile: {id: 'generated-model', name: 'Generated model', settings: {model: 'generated', protocol: 'deepseek', apiKey: 'generated-key', baseUrl: 'http://127.0.0.1:9', maxTokens: 1024, provider: 'custom', reasoningEffort: 'off', headers: {}, extraBody: {}, allowUnauthenticatedLocal: true, agentTimeoutMs: null, modelRequestTimeoutMs: 10000}}, profileRevision: 1, modelRevision: 1, connectionFingerprint: 'd'.repeat(64), capabilities: {tools: true, images: false}},
+    requirements: {taskKind: 'query', capabilities: ['tools']},
+  });
+  assert.equal(selection.runtime.runtimeId, HTTP_RUNTIME_ID);
 });
