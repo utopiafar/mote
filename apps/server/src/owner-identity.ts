@@ -6,6 +6,9 @@ import {
   type KnownPerson,type OwnerIdentityInference,type OwnerIdentityProfile,type OwnerIdentityUpdate,type OwnerIdentityView,
 } from '@mote/shared';
 import {parseCallRecordingFilename} from '@mote/shared';
+import {identityConfigDomain} from './config.js';
+import type {ConfigService} from './config-service.js';
+import {enqueueConfigDomainUpdate,tryReadDomain} from './config-migration.js';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
 import type {VoiceprintService} from './voiceprints.js';
 
@@ -48,6 +51,7 @@ function profileFingerprint(input:Omit<OwnerIdentityProfile,'fingerprint'|'updat
 
 export interface OwnerIdentityOptions {
   readonly voiceprints?:Pick<VoiceprintService,'ownerAnchorStatus'|'confirmOwnerAnchor'|'getCallAttributions'>;
+  readonly configService?:ConfigService;
   readonly onProfileChanged?:(profile:OwnerIdentityProfile)=>void;
   readonly now?:()=>string;
 }
@@ -93,6 +97,13 @@ export class OwnerIdentityService {
 
   get():OwnerIdentityProfile {
     if(this.cached)return structuredClone(this.cached);
+    const fromConfig=tryReadDomain(this.options.configService,identityConfigDomain);
+    if(fromConfig&&(fromConfig.version>0||fromConfig.confirmed||fromConfig.canonicalName||fromConfig.aliases.length||fromConfig.phoneNumbers.length||fromConfig.knownPeople.length)){
+      const fp=fromConfig.fingerprint&&/^[a-f0-9]{64}$/.test(fromConfig.fingerprint)?fromConfig.fingerprint:profileFingerprint(fromConfig);
+      const normalized=ownerIdentityProfileSchema.parse({...fromConfig,fingerprint:fp});
+      this.cached=normalized;
+      return structuredClone(normalized);
+    }
     const db=this.store.db;
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
       return this.defaultProfile();
@@ -142,8 +153,13 @@ export class OwnerIdentityService {
     const core={version,canonicalName,aliases,phoneNumbers,knownPeople,rules,confirmed,...(confirmedAt?{confirmedAt}:{})};
     const next=ownerIdentityProfileSchema.parse({...core,updatedAt:now,fingerprint:profileFingerprint(core)});
 
-    this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-      .run(SETTINGS_KEY,JSON.stringify(next));
+    if(this.options.configService&&tryReadDomain(this.options.configService,identityConfigDomain)){
+      void enqueueConfigDomainUpdate(this.options.configService,identityConfigDomain,()=>next);
+    }
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+      this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .run(SETTINGS_KEY,JSON.stringify(next));
+    }
     this.cached=next;
     this.changeEpoch++;
 

@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { parseDocument, stringify } from 'yaml';
+import { isMap, parseDocument, stringify } from 'yaml';
 import {z,type ZodType} from 'zod';
 import type { ConfigFieldMetadata, ConfigServiceView } from '@mote/shared';
 
@@ -359,7 +359,8 @@ export class ConfigService {
     return value;
   }
   private async persist(next: ConfigDocument, expectedText: string | null): Promise<boolean> {
-    let text:string;try{text=stringify(next,{aliasDuplicateObjects:false,lineWidth:0});}catch{throw new ConfigServiceError('config_invalid');}
+    let text:string;
+    try{text=stringifyPreservingComments(expectedText,next);}catch{throw new ConfigServiceError('config_invalid');}
     const temporary = join(dirname(this.path), `.mote-config-${randomUUID()}.tmp`);
     if (Buffer.byteLength(text) > MAX_BYTES) throw new ConfigServiceError('config_invalid');
     let renameAttempted = false;
@@ -541,5 +542,47 @@ export class ConfigService {
       this.closing = true;
       try { await this.quiesce(); } finally { this.listeners.clear(); }
     })();
+  }
+}
+
+function syncYamlNode(doc: ReturnType<typeof parseDocument>, path: string[], next: unknown): void {
+  const existing = path.length ? doc.getIn(path, true) : doc.contents;
+  if (next && typeof next === 'object' && !Array.isArray(next) && isMap(existing)) {
+    const nextObj = next as Record<string, unknown>;
+    const existingKeys = existing.items.map(pair => String((pair.key as { value?: unknown })?.value ?? pair.key));
+    for (const key of existingKeys) {
+      if (!Object.hasOwn(nextObj, key) || nextObj[key] === undefined) {
+        doc.deleteIn([...path, key]);
+      }
+    }
+    for (const [key, val] of Object.entries(nextObj)) {
+      if (val === undefined) continue;
+      syncYamlNode(doc, [...path, key], val);
+    }
+    return;
+  }
+  const currentJs = path.length ? doc.getIn(path, false) : doc.toJS({ maxAliasCount: 0 });
+  if (isDeepStrictEqual(currentJs, next)) return;
+  if (path.length === 0) doc.contents = doc.createNode(next);
+  else doc.setIn(path, doc.createNode(next));
+}
+
+/** Serialize `next` while preserving existing YAML comments when `expectedText` is valid YAML.
+ * Falls back to canonical `stringify` if parsing or round-trip equality fails. */
+export function stringifyPreservingComments(expectedText: string | null, next: ConfigDocument): string {
+  const plain = stringify(next, { aliasDuplicateObjects: false, lineWidth: 0 });
+  if (!expectedText || !expectedText.includes('#')) return plain;
+  try {
+    const doc = parseDocument(expectedText, { uniqueKeys: true, merge: false });
+    if (doc.errors.length || !isMap(doc.contents)) return plain;
+    syncYamlNode(doc, [], next);
+    const rendered = doc.toString({ lineWidth: 0 });
+    const reparsed = parseDocument(rendered, { uniqueKeys: true, merge: false });
+    if (reparsed.errors.length) return plain;
+    const expectedJs = parseDocument(plain, { uniqueKeys: true, merge: false }).toJS({ maxAliasCount: 0 });
+    const actualJs = reparsed.toJS({ maxAliasCount: 0 });
+    return isDeepStrictEqual(actualJs, expectedJs) ? rendered : plain;
+  } catch {
+    return plain;
   }
 }

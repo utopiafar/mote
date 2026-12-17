@@ -3,7 +3,7 @@ import { resolve, join, isAbsolute, dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { conversationSettingsSchema, capturePolicySchema } from '@mote/shared';
+import { conversationSettingsSchema, capturePolicySchema, ownerIdentityRulesSchema, knownPersonSchema } from '@mote/shared';
 import { parseConfigDocument as parseYaml, readConfigDocument as readYaml, isConfigSecretPath, serializeConfigDocument } from '@mote/shared/config-file';
 import { modelDomainSchema, modelsConfigDomain } from './model-settings.js';
 import { executionConfigSchema, diagnosticsConfigSchema, executionConfigDomain, diagnosticsConfigDomain } from './execution-settings.js';
@@ -125,6 +125,38 @@ export const processingConfigDomain = Object.freeze({id:'processing',schema:proc
 export const workflowConfigDomain = Object.freeze({id:'workflows',schema:workflowConfigurationSchema}) satisfies ConfigDomainReference<typeof workflowConfigurationSchema>;
 export const memoryConfigDomain = Object.freeze({id:'memory',schema:lifecycleSettingsSchema}) satisfies ConfigDomainReference<typeof lifecycleSettingsSchema>;
 
+export const audioConfigSchema = z.object({
+  auxiliaryAsr: z.object({
+    enabled: z.boolean().default(false),
+    endpoint: z.string().max(1024).default('http://127.0.0.1:9012/transcribe'),
+    engine: z.string().max(120).default('GLM-ASR-Nano-2512-8bit'),
+    apiKey: z.string().max(2048).default(''),
+  }).strict().default({}),
+  refinement: z.object({
+    mode: z.enum(['auto', 'always', 'manual', 'off']).default('auto'),
+  }).strict().default({}),
+  voiceprint: z.object({
+    enabled: z.boolean().default(true),
+  }).strict().default({}),
+}).strict();
+export type AudioConfiguration = z.infer<typeof audioConfigSchema>;
+export const audioConfigDomain = Object.freeze({id:'audio',schema:audioConfigSchema}) satisfies ConfigDomainReference<typeof audioConfigSchema>;
+
+export const identityConfigSchema = z.object({
+  version: z.number().int().min(0).default(0),
+  canonicalName: z.string().max(120).default(''),
+  aliases: z.array(z.string().max(120)).max(50).default([]),
+  phoneNumbers: z.array(z.string().max(40)).max(10).default([]),
+  knownPeople: z.array(knownPersonSchema).max(500).default([]),
+  rules: ownerIdentityRulesSchema.default({}),
+  confirmed: z.boolean().default(false),
+  confirmedAt: z.string().datetime().optional(),
+  updatedAt: z.string().datetime().default('1970-01-01T00:00:00.000Z'),
+  fingerprint: z.string().max(128).default(''),
+}).strict();
+export type IdentityConfiguration = z.infer<typeof identityConfigSchema>;
+export const identityConfigDomain = Object.freeze({id:'identity',schema:identityConfigSchema}) satisfies ConfigDomainReference<typeof identityConfigSchema>;
+
 function resolveDomainSecrets(id: string, value: unknown): unknown {
   return parseYaml(serializeConfigDocument({ version: 1, revision: 0, [id]: value })).document[id];
 }
@@ -200,6 +232,22 @@ export function configDocumentDomains(): ConfigDomainRegistration[] {
     definition(notificationsConfigDomain.id, notificationsConfigDomain.schema, false, [{path:'enabled',effect:'immediate'},{path:'timeZone',effect:'immediate'},{path:'quietHours',effect:'immediate'},{path:'minIntervalMinutes',effect:'immediate'}]),
     definition(assistantConfigDomain.id, assistantConfigDomain.schema, false, [{path:'backfillDays',effect:'immediate'},{path:'autoArchiveDays',effect:'immediate'},{path:'codingReviewIdeas',effect:'immediate'},{path:'codingMaxOpenPerRepo',effect:'immediate'},{path:'dedupCrossSourceContent',effect:'immediate'}]),
     definition(workflowConfigDomain.id, workflowConfigDomain.schema, false, Object.keys(workflowConfigurationSchema.parse({})).flatMap(path => [{ path: `${path}.enabled`, effect: 'immediate' as const }, { path: `${path}.concurrency`, effect: 'next-admission' as const }])),
+    definition(audioConfigDomain.id, audioConfigDomain.schema, false, [
+      { path: 'auxiliaryAsr.enabled', effect: 'immediate' },
+      { path: 'auxiliaryAsr.endpoint', effect: 'next-request' },
+      { path: 'auxiliaryAsr.engine', effect: 'next-request' },
+      { path: 'auxiliaryAsr.apiKey', sensitive: true, effect: 'next-request' },
+      { path: 'refinement.mode', effect: 'next-request' },
+      { path: 'voiceprint.enabled', effect: 'immediate' },
+    ]),
+    definition(identityConfigDomain.id, identityConfigDomain.schema, false, [
+      { path: 'canonicalName', effect: 'immediate' },
+      { path: 'aliases', effect: 'immediate' },
+      { path: 'phoneNumbers', effect: 'immediate' },
+      { path: 'knownPeople', effect: 'immediate' },
+      { path: 'rules', effect: 'immediate' },
+      { path: 'confirmed', effect: 'immediate' },
+    ]),
   ];
 }
 export function registerBuiltinDomains(service: ConfigService, privateOwnerToken?: string): void {

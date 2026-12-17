@@ -1,6 +1,9 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
+import {audioConfigDomain} from './config.js';
+import type {ConfigService} from './config-service.js';
+import {enqueueConfigDomainUpdate,tryReadDomain} from './config-migration.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {parseCallRecordingFilename} from '@mote/shared';
 import type {FunasrSpeakerEmbedding} from './funasr-contract.js';
@@ -122,10 +125,6 @@ export function installVoiceprintSchema(store:Store){
     );
     CREATE INDEX IF NOT EXISTS idx_voiceprint_samples_capture ON voiceprint_samples(capture_id, artifact_id);
     CREATE INDEX IF NOT EXISTS idx_voiceprint_samples_phone ON voiceprint_samples(phone_number);
-    CREATE TABLE IF NOT EXISTS voiceprint_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
   `);
 }
 
@@ -133,25 +132,36 @@ type ProfileRow={id:string;name:string;role:string;phone_number:string|null;conf
 type SampleRow={id:string;capture_id:string;artifact_id:string;speaker_label:string;phone_number:string|null;contact_hint:string|null;duration_ms:number;vector_json:string;assigned_profile_id:string|null;confidence:number|null;match_basis:string|null;created_at:string};
 
 export class VoiceprintService {
-  constructor(private readonly store:Store){
+  private cachedEnabled?:boolean;
+  constructor(private readonly store:Store,private readonly configService?:ConfigService){
     installVoiceprintSchema(store);
   }
 
   private getSetting(key:string):string|undefined {
-    const row=this.store.db.prepare('SELECT value FROM voiceprint_settings WHERE key=?').get(key) as {value:string}|undefined;
+    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return undefined;
+    const row=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(`audio.voiceprint.${key}`) as {value:string}|undefined;
     return row?.value;
   }
 
   private setSetting(key:string,value:string){
-    this.store.db.prepare('INSERT INTO voiceprint_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value);
+    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return;
+    this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(`audio.voiceprint.${key}`,value);
   }
 
   isEnabled():boolean {
+    if(this.cachedEnabled!==undefined)return this.cachedEnabled;
+    const dom=tryReadDomain(this.configService,audioConfigDomain);
+    if(dom)return dom.voiceprint.enabled;
     return this.getSetting('enabled')!=='false';
   }
 
   setEnabled(enabled:boolean):{enabled:boolean} {
-    this.setSetting('enabled',enabled?'true':'false');
+    this.cachedEnabled=enabled;
+    if(this.configService&&tryReadDomain(this.configService,audioConfigDomain)){
+      void enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,voiceprint:{...cur.voiceprint,enabled}}));
+    }else{
+      this.setSetting('enabled',enabled?'true':'false');
+    }
     return {enabled};
   }
 
@@ -508,7 +518,9 @@ export class VoiceprintService {
     try{
       const samples=Number(db.prepare('DELETE FROM voiceprint_samples').run().changes);
       const profiles=Number(db.prepare('DELETE FROM voiceprint_profiles').run().changes);
-      db.prepare("DELETE FROM voiceprint_settings WHERE key!='enabled'").run();
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+        db.prepare("DELETE FROM settings WHERE key LIKE 'audio.voiceprint.%' AND key!='audio.voiceprint.enabled'").run();
+      }
       if(own)db.exec('COMMIT');
       return {deletedProfiles:profiles,deletedSamples:samples};
     }catch(error){

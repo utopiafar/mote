@@ -8,6 +8,7 @@ import { profilePaths, initialize, loadProfile, isolatedEnvironment, inheritedPr
 const help = `Mote central profiles (Node 24+, default: dev; prod requires --profile prod)
   init [--profile dev|test|prod] [--home PATH] [--runtime native|docker] [--port N] [--image TAG] [--image-variant core|full] [--media-workers none|ocr|asr|ocr,asr] [--data-dir NATIVE_PATH | --volume DOCKER_VOLUME]
   start|run|stop|status|config|token|connectors-prepare [--profile NAME] [--home PATH]
+  config <get <path> | set <path> <json> | validate> [--profile NAME] [--home PATH] [--file PATH]
   log-retention --defaults [--profile dev] [--home PATH] (adopt DEV per-file default; restart separately)
   exec [--profile NAME] [--home PATH] -- COMMAND ARG...
   compose [--profile NAME] [--home PATH] -- build|ps|...
@@ -22,6 +23,31 @@ const help = `Mote central profiles (Node 24+, default: dev; prod requires --pro
   plugin-pack --manifest FILE --payload DIR --out DIR
   plugin-validate --manifest FILE --zip FILE [--host central] [--host-dependencies JSON]
 Prefix commands with: node scripts/mote.mjs`;
+if (process.argv[2] === 'config' && ['get', 'set', 'validate'].includes(process.argv[3])) {
+  const rest = process.argv.slice(3);
+  const fileIdx = rest.indexOf('--file');
+  let targetFile = fileIdx >= 0 ? rest[fileIdx + 1] : undefined;
+  const subArgs = [];
+  let prof = 'dev', home;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--file') { i++; continue; }
+    if (rest[i] === '--profile') { prof = rest[++i]; continue; }
+    if (rest[i] === '--home') { home = rest[++i]; continue; }
+    subArgs.push(rest[i]);
+  }
+  try {
+    if (!targetFile) {
+      const loaded = await loadProfile(profilePaths(prof, home));
+      targetFile = loaded.configFile;
+    }
+    const script = fileURLToPath(new URL('./config-cli.ts', import.meta.url));
+    await execute(process.execPath, ['--import', 'tsx', script, '--file', resolve(targetFile), ...subArgs], { cwd: process.cwd() });
+  } catch (error) {
+    console.error(`Mote: ${error.message}`);
+    process.exitCode = 1;
+  }
+  process.exit(process.exitCode ?? 0);
+}
 if (['plugin-pack','plugin-validate'].includes(process.argv[2])) {
   const script = fileURLToPath(new URL(`./${process.argv[2]}.mjs`, import.meta.url));
   try { await execute(process.execPath,[script,...process.argv.slice(3)],{cwd:process.cwd()}); }
