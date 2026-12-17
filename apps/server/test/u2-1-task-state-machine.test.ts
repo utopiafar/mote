@@ -126,9 +126,9 @@ test('startup recovery migrates legacy invalidated batches, failed-invalidated j
   store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated','$.errorCode','evidence_changed') WHERE id=?").run(batchId);
   store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','failed','$.errorCode','evidence_changed') WHERE id=?").run(job.id);
   store.db.prepare("UPDATE jobs SET state='stale' WHERE id=?").run(batchId);
-  store.db.prepare(`INSERT OR REPLACE INTO material_memory_requests(material_id,scope,revision,required_json,ready_at,job_id,error,input_key,auto_authorized,binding_json,context_time,source_required_json,input_fingerprint)
-    VALUES('mat-mig',?,1,'["material"]',?,?,'memory_job_input_invalidated','k1',1,NULL,'2026-12-17T08:00:00Z','["material"]',NULL)`)
-    .run(DEFAULT_MEMORY_INPUT_SCOPE,Number.MAX_SAFE_INTEGER,job.id);
+  store.db.prepare(`INSERT OR REPLACE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    VALUES(?,'mat-mig','material_memory_request',?,'k1',?,1,'2026-12-17T08:00:00Z','2026-12-17T08:00:00Z')`)
+    .run(`mmr:${JSON.stringify(['mat-mig',DEFAULT_MEMORY_INPUT_SCOPE])}`,DEFAULT_MEMORY_INPUT_SCOPE,JSON.stringify({material_id:'mat-mig',scope:DEFAULT_MEMORY_INPUT_SCOPE,revision:'1',required_json:'["material"]',ready_at:Number.MAX_SAFE_INTEGER,job_id:job.id,error:'memory_job_input_invalidated',input_key:'k1',auto_authorized:1,binding_json:null,context_time:'2026-12-17T08:00:00Z',source_required_json:'["material"]',input_fingerprint:null}));
   await pipeline.close();
   void work;
 
@@ -142,7 +142,7 @@ test('startup recovery migrates legacy invalidated batches, failed-invalidated j
   assert.equal(queue2.get(batchId)?.state,'superseded');
   assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(batchId)!.json)).status,'superseded');
   assert.equal(JSON.parse(String(store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json)).status,'superseded');
-  assert.equal(store.db.prepare("SELECT error FROM material_memory_requests WHERE material_id='mat-mig'").get()!.error,'memory_job_superseded');
+  assert.equal(store.db.prepare("SELECT json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id='mat-mig'").get()!.error,'memory_job_superseded');
 
   // ActivityProjection & Operations exclude superseded from attention/failed counts.
   const activity=new ActivityProjection(store,pipeline2,undefined,new Operations(store));

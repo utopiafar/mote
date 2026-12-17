@@ -315,10 +315,10 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     capturedAt: '2026-12-05T04:05:00.000Z',
     json: { source: 'note', windowTitle: 'Deleted note', ocrText: 'Deleted source body', privacy: { collection: 'content', excluded: false } },
   });
-  store.db.prepare('INSERT INTO source_versions(source_id, external_id, revision, capture_id, hash) VALUES(?,?,?,?,?)')
-    .run('src-1', 'ext-1', 'r1', tombstonedId, 'hash-1');
-  store.db.prepare('INSERT INTO source_heads(source_id, external_id, capture_id, observed_at, deleted) VALUES(?,?,?,?,?)')
-    .run('src-1', 'ext-1', tombstonedId, '2026-12-05T04:06:00.000Z', 1);
+  store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_version',?,?,?,1,?,?)")
+    .run('sv:' + JSON.stringify(['src-1', 'ext-1', 'r1']), 'src-1', 'ext-1', tombstonedId, JSON.stringify({ revision: 'r1', hash: 'hash-1' }), '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z');
+  store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_head',?,?,'{}',0,?,?)")
+    .run('sh:' + JSON.stringify(['src-1', 'ext-1']), 'src-1', 'ext-1', tombstonedId, '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z');
 
   // 3. Recording transcript imported on Dec 12 with recordedAt/context_at on Dec 5
   insertCapture({

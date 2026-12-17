@@ -95,7 +95,7 @@ test('actual SQLite FULL preserves pending input through restart and resumes aft
  pageLimit=undefined;f.node.store.db.exec('PRAGMA max_page_count=1073741823');await f.restart();
  assert.ok(Number(f.feed.coverage().cursor)>=cursor,'recovery never moves the source cursor backwards');
  assert.equal(f.node.store.evidence([id])[0]!.ocrText,'Generated version 1');
- f.feed.tick();const first=Number(f.node.store.db.prepare('SELECT min(first_at) n FROM assistant_change_work').get()!.n);f.advance(first+11-1000);
+ f.feed.tick();const first=Number(f.node.store.db.prepare("SELECT min(CAST(json_extract(metadata_json,'$.first_at') AS INTEGER)) n FROM pipeline_work_queue WHERE kind='assistant_change_work'").get()!.n);f.advance(first+11-1000);
  assert.equal(f.feed.ready().length,1);assert.equal(f.feed.ready()[0]!.input.captureId,id);
  f.feed.tick();assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.change'").get()!.n,1);
 });
@@ -152,7 +152,7 @@ test('continuous saves advance at the maximum wait even while the quiet interval
 test('enqueue and receipt claim roll back together, then survive restart without a second batch',async t=>{
  const f=await fixture(t);await f.createSource();f.command('on');const id=await f.upsert('atomic','1');f.feed.tick();f.advance(11);
  const ready=f.feed.ready()[0],request={operationId:'generated-atomic',requestId:'generated-atomic',items:[{question:'Inspect generated original',evidenceIds:[id]}]};
- f.node.store.db.exec("CREATE TEMP TRIGGER generated_batch_failure BEFORE UPDATE OF started_batch ON assistant_change_work BEGIN SELECT RAISE(ABORT,'generated batch failure'); END");
+ f.node.store.db.exec("CREATE TEMP TRIGGER generated_batch_failure BEFORE UPDATE OF revision ON pipeline_work_queue WHEN old.kind='assistant_change_work' BEGIN SELECT RAISE(ABORT,'generated batch failure'); END");
  assert.throws(()=>f.feed.submit(ready.task.id,request,f.node.batchProcessing),/generated batch failure/);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,0);
  assert.equal(f.feed.ready()[0].task.id,ready.task.id);
@@ -163,7 +163,7 @@ test('enqueue and receipt claim roll back together, then survive restart without
  await f.restart();f.feed.tick();
  assert.equal(f.feed.ready().length,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,1);
- assert.equal(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work').get()!.started_batch,batch.id);
+ assert.equal(f.node.store.db.prepare("SELECT NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work'").get()!.started_batch,batch.id);
 });
 
 test('coalesced ready originals claim one batch atomically and replay both work pointers without another receipt',async t=>{
@@ -172,8 +172,8 @@ test('coalesced ready originals claim one batch atomically and replay both work 
  const ready=f.feed.ready();assert.equal(ready.length,2);
  const request={operationId:'generated-group',requestId:'generated-group',items:[{question:'Review the two generated originals together',evidenceIds:[first,second]}]};
  const context={evidenceIds:[],taskIds:[ready[1].task.id]};
- f.node.store.db.exec(`CREATE TEMP TRIGGER generated_group_failure BEFORE UPDATE OF started_batch ON assistant_change_work
-  WHEN old.capture_id='${second}' BEGIN SELECT RAISE(ABORT,'generated group failure'); END`);
+ f.node.store.db.exec(`CREATE TEMP TRIGGER generated_group_failure BEFORE UPDATE OF revision ON pipeline_work_queue
+  WHEN old.kind='assistant_change_work' AND json_extract(old.metadata_json,'$.capture_id')='${second}' BEGIN SELECT RAISE(ABORT,'generated group failure'); END`);
  assert.throws(()=>f.feed.submit(ready[0].task.id,request,f.node.batchProcessing,context),/generated group failure/);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,0);
  assert.equal(f.feed.ready().length,2);
@@ -181,7 +181,7 @@ test('coalesced ready originals claim one batch atomically and replay both work 
  const batch=f.feed.submit(ready[0].task.id,request,f.node.batchProcessing,context);
  assert.equal(f.feed.submit(ready[0].task.id,request,f.node.batchProcessing,context).id,batch.id);
  assert.equal(f.feed.submit(ready[1].task.id,request,f.node.batchProcessing,{evidenceIds:[],taskIds:[ready[0].task.id]}).id,batch.id);
- assert.deepEqual(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work ORDER BY capture_id').all().map(row=>row.started_batch),[batch.id,batch.id]);
+ assert.deepEqual(f.node.store.db.prepare("SELECT NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' ORDER BY json_extract(metadata_json,'$.capture_id')").all().map(row=>row.started_batch),[batch.id,batch.id]);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,1);
  await f.restart();f.feed.tick();assert.equal(f.feed.ready().length,0);
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,1);
@@ -196,7 +196,7 @@ test('submitting one prepared group revalidates only its selected original tasks
  const batch=f.feed.submit(selected[0].task.id,{operationId:'generated-selected-group',requestId:'generated-selected-group',items:[{question:'Review the selected generated originals',evidenceIds:selected.flatMap(item=>item.input.evidenceIds)}]},f.node.batchProcessing,{evidenceIds:[],taskIds:[selected[1].task.id]});
  spy.mock.restore();
  assert.deepEqual(new Set(read),new Set(selected.map(item=>item.task.id)),'unrelated frozen inputs must not be reopened under the submit writer lock');
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE started_batch=?').get(batch.id)!.n,2);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").get(batch.id)!.n,2);
  assert.equal(f.feed.ready().length,4);
 });
 
@@ -212,7 +212,7 @@ test('background selection crosses metadata pages in retry order while leaving t
  const selected=await f.feed.selectReady(5,input=>allowed.has(input.captureId));await turn;
  assert.equal(yielded,true);assert.deepEqual(selected.map(item=>item.task.id),ordered.slice(-5).map(item=>item.task.id));
  assert.equal(f.feed.ready().length,37,'selection consumes no receipt or work pointer');
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE started_batch IS NOT NULL').get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision!=''").get()!.n,0);
 });
 
 test('withdrawal during background selection rejects submission without consuming its original',async t=>{
@@ -232,7 +232,7 @@ test('a real uploaded file waits for extraction and resumes the original receipt
  f.node.files.part(upload.uploadId,0,bytes,()=>{});const received=await f.node.files.commit(upload.uploadId,()=>{});
  f.feed.tick();f.advance(20);assert.equal(f.feed.ready().length,0);
  await f.node.materialOrganizer.tick(100);f.feed.tick();
- const pending=f.node.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE capture_id=?').get(received.id)!;
+ const pending=f.node.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id')=?").get(received.id)!;
  const pendingTask=new TaskRecords(f.node.store).get(String(pending.task_id));
  assert.equal(new TaskRecords(f.node.store).input<{readiness:string}>(pendingTask.id,pendingTask.revision,()=>{}).readiness,'pending');
  const settings={...f.node.processing.view().settings,enabled:true,summarize:false};
@@ -240,7 +240,7 @@ test('a real uploaded file waits for extraction and resumes the original receipt
  await f.node.processing.tick();
  await f.node.materialOrganizer.tick(100);
  // A lost callback does not matter: poll the committed feed after processing.
- f.feed.tick();const ready=f.feed.ready();assert.equal(ready.length,1,JSON.stringify({job:f.node.files.detail(received.id).job,material:f.node.materials.get(materialId('generated-files','generated.txt')),pending:f.node.store.db.prepare('SELECT * FROM assistant_change_work WHERE capture_id=?').get(received.id)}));
+ f.feed.tick();const ready=f.feed.ready();assert.equal(ready.length,1,JSON.stringify({job:f.node.files.detail(received.id).job,material:f.node.materials.get(materialId('generated-files','generated.txt')),pending:f.node.store.db.prepare("SELECT * FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id')=?").get(received.id)}));
  assert.equal(ready[0].input.root,'capture:'+received.id);
  assert.equal(ready[0].input.captureId,received.id);assert.equal(ready[0].input.readiness,'ready');
  assert.equal(ready[0].input.material?.ref,f.node.materials.get(materialId('generated-files','generated.txt'))?.ref);
@@ -263,7 +263,7 @@ test('derived publications do not mint new roots, late card updates conflict, an
  const card=cards.publish(publication,undefined,scope,()=>{});
  cards.feedback(cardId,{expectedRevision:card.revision,action:'correct',note:'Generated owner correction'},scope);
  assert.throws(()=>cards.publish({...publication,version:'late',body:'Late result'},card.revision,scope,()=>{}),{statusCode:409});
- assert.equal(f.node.store.db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(task.id)!.needs_review,0);
+ assert.equal(f.node.store.db.prepare("SELECT CASE WHEN current=0 THEN 1 ELSE 0 END AS needs_review FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=?").get(task.id)!.needs_review,0);
  assert.deepEqual(f.feed.ready().map(item=>item.task.id),[task.id],'card publication and owner feedback do not wedge waiting work');
  const originals=Number(f.node.store.db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='original'").get()!.n);
  f.node.store.archive.save(randomUUID(),'generated-summary','generated-v1',{kind:'summary',text:'Generated derived summary',metadata:{}},[{id,fingerprint:f.node.store.archive.fingerprint(id)!}],'generated.processor','1','generated-config');
@@ -313,7 +313,7 @@ test('an unavailable original is retried independently across restart without st
  const restarted=new AssistantChangeFeed(f.node.store,f.node.materials,f.node.modelAuthorization,assertCurrent,()=>1000,0,0);
  blocked=false;restarted.tick();
  assert.deepEqual(new Set(restarted.ready().map(item=>item.input.captureId)),new Set([first,second]));
- assert.equal(f.node.store.db.prepare("SELECT value FROM settings WHERE key='assistant-change-deferred'").get(),undefined);
+ assert.equal(f.node.store.db.prepare("SELECT value FROM runtime_state WHERE key='assistant-change-deferred'").get(),undefined);
 });
 
 test('deleting the original while K4 runs prevents a late result from publishing',async t=>{
@@ -376,12 +376,12 @@ test('forgetting an archive before organization clears its pending input and cha
  const at='2026-10-01T00:00:00Z';
  await f.node.sources.upsert('generated-forget-archive',{externalId:'generated-event',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Generated private input',
   document:{recordedAt:at,timeBasis:'recorded',contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-project',sessionId:'generated-session',eventId:'generated-event',role:'user',attribution:'human',part:0,parts:1}}});
- f.feed.tick();const taskId=String(f.node.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE source_id=?').get('generated-forget-archive')!.task_id);
+ f.feed.tick();const taskId=String(f.node.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND content_text=?").get('generated-forget-archive')!.task_id);
  f.node.sourcePipelines.forget('generated-forget-archive');
  assert.equal(new TaskRecords(f.node.store).get(taskId).state,'stale');
  assert.equal(f.node.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(taskId)!.input_json,null);
  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_log WHERE source_id=?').get('generated-forget-archive')!.n,0);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE source_id=?').get('generated-forget-archive')!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='assistant_change_work' AND content_text=?").get('generated-forget-archive')!.n,0);
 });
 
 test('initial retained history records coverage silently without manufacturing receipt eligibility',async t=>{
@@ -424,7 +424,7 @@ test('a blocked unclaimed original refreshes after its Material arrives and rema
  assert.equal(refreshed.task.id,ready.task.id);assert.equal(refreshed.task.state,'waiting');
  await f.restart();f.feed.tick();f.advance(11);
  assert.equal(f.feed.ready().find(value=>value.input.captureId===id)?.task.id,ready.task.id);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_change_work WHERE started_batch IS NOT NULL').get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision!=''").get()!.n,0);
 });
 
 test('selectReady caches unchanged pending revisions and applies acceptRow before decoding private inputs',async t=>{
@@ -479,7 +479,7 @@ test('upgrading a legacy vault retires dead feedback/review triggers and tables,
  `);
  db.prepare('INSERT INTO assistant_change_deferred VALUES(?,1)').run(deferredSeq);
  db.prepare("INSERT INTO assistant_change_log(kind,identity,source_id,object_id,previous_revision,at) VALUES('feedback','legacy:1',NULL,'card-1','1',1000)").run();
- db.prepare('UPDATE assistant_change_work SET needs_review=1 WHERE task_id=?').run(stuckTask.id);
+ db.prepare("UPDATE pipeline_work_queue SET current=0,metadata_json=json_set(metadata_json,'$.needs_review',1) WHERE kind='assistant_change_work' AND item_id=?").run(stuckTask.id);
  const feedbackTask=new TaskRecords(f.node.store).create({operationId:'legacy-feedback-op',kind:'assistant.feedback',requestId:'legacy-feedback-req',
   input:{cardId:'card-1',feedbackId:1},evidenceDependencies:{version:1,complete:true,ids:[stuckId]}},()=>{});
  const alreadyStaleTask=new TaskRecords(f.node.store).create({operationId:'legacy-stale-feedback-op',kind:'assistant.feedback',requestId:'legacy-stale-feedback-req',
@@ -497,7 +497,7 @@ test('upgrading a legacy vault retires dead feedback/review triggers and tables,
  },()=>1000,0,0);
  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('assistant_change_feedback_tasks','assistant_change_deferred','assistant_change_feedback','assistant_change_feedback_forget','assistant_change_card_review','assistant_change_memory_review')").all(),[]);
  assert.equal(db.prepare("SELECT count(*) n FROM assistant_change_log WHERE kind='feedback'").get()!.n,0);
- assert.equal(db.prepare('SELECT needs_review FROM assistant_change_work WHERE task_id=?').get(stuckTask.id)!.needs_review,0);
+ assert.equal(db.prepare("SELECT CASE WHEN current=0 THEN 1 ELSE 0 END AS needs_review FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=?").get(stuckTask.id)!.needs_review,0);
  for(const id of [feedbackTask.id,alreadyStaleTask.id]){
   const retiredTask=db.prepare('SELECT state,input_json,result_json FROM task_records WHERE id=?').get(id)!;
   assert.equal(retiredTask.state,'stale');assert.equal(retiredTask.input_json,null);assert.equal(retiredTask.result_json,null);
@@ -509,7 +509,7 @@ test('upgrading a legacy vault retires dead feedback/review triggers and tables,
  },()=>1000,0,0);
  restarted.tick();
  assert.deepEqual(new Set(restarted.ready().map(item=>item.input.captureId)),new Set([stuckId,deferredId]));
- assert.equal(db.prepare("SELECT value FROM settings WHERE key='assistant-change-deferred'").get(),undefined);
+ assert.equal(db.prepare("SELECT value FROM runtime_state WHERE key='assistant-change-deferred'").get(),undefined);
 });
 
 test('ready and selectReady order newest content first while keeping deferred work behind waiting work',async t=>{

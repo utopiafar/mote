@@ -58,7 +58,7 @@ test('control intent and receipt commit atomically; replay and CAS survive resta
   assert.equal(control.command('enable',input,()=>control.revision(),()=>applied++),false);assert.equal(applied,1);
   assert.throws(()=>control.command('disable',input,()=>control.revision(),()=>{}),{statusCode:409});
   const stale=command(1);assert.throws(()=>control.command('enable',stale,()=>control.revision(),()=>{}),{statusCode:409});assert.equal(control.receipt(stale.operationId),undefined);
-  const failed=command(2);assert.throws(()=>control.command('fail',failed,()=>control.revision(),()=>{store.db.prepare("UPDATE settings SET value='99' WHERE key='plugin-center-revision'").run();throw Error('fixture rollback');}),/fixture rollback/);
+  const failed=command(2);assert.throws(()=>control.command('fail',failed,()=>control.revision(),()=>{store.db.prepare("UPDATE runtime_state SET value='99' WHERE key='plugin-center-revision'").run();throw Error('fixture rollback');}),/fixture rollback/);
   assert.equal(control.revision(),2);assert.equal(control.receipt(failed.operationId),undefined);
   store.close();store=new Store(path);t.after(()=>store.close());control=testPluginControl(store);
   assert.deepEqual(control.receipt(input.operationId),receipt);assert.equal(control.command('enable',input,()=>control.revision(),()=>applied++),false);assert.equal(applied,1);

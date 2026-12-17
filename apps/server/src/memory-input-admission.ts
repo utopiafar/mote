@@ -45,7 +45,7 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
     if(!this.formalMaterialsEnabled())return false;
     const record=this.evidence.readEvidence([id])[0],sourceId=record?.provenance?.sourceId,externalId=record?.provenance?.externalId;
     if(!sourceId||!externalId||record.source==='screen'||record.source==='ui_page')return false;
-    return Boolean(this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId));
+    return Boolean(this.store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId));
   }
   currentMaterialRef(id:string):string|undefined {
     return this.currentMaterialRefs([id]).get(id);

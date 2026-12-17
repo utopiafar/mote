@@ -14,11 +14,11 @@ export const automaticMemoryGrantSchema=z.object({sourceId:z.string().min(1).max
 export type AutomaticMemoryGrant=z.infer<typeof automaticMemoryGrantSchema>;
 export type MemoryInputGrant={scope:string;binding?:MemoryRecipeBinding;contextTime:string;authorized:boolean};
 
-export const memoryInputAuthorizationSchemaInstallation={owner:'memory-input-authorization',requires:[],prerequisites:[{owner:'source',objects:[{type:'table',name:'source_connections'}]},{owner:'capture',objects:[{type:'table',name:'captures'}]}],install:memoryInputAuthorizationSchema} as const satisfies SchemaInstallation;
+export const memoryInputAuthorizationSchemaInstallation={owner:'memory-input-authorization',requires:[],prerequisites:[{owner:'unified-storage',objects:[{type:'table',name:'sources'}]},{owner:'capture',objects:[{type:'table',name:'captures'}]}],install:memoryInputAuthorizationSchema} as const satisfies SchemaInstallation;
 
 function memoryInputAuthorizationSchema(db:DatabaseSync){
   db.exec(`CREATE TABLE IF NOT EXISTS memory_input_authorizations(
-      source_id TEXT NOT NULL REFERENCES source_connections(id) ON DELETE CASCADE,
+      source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
       input_key TEXT NOT NULL,scope TEXT NOT NULL,capture_id TEXT REFERENCES captures(id) ON DELETE CASCADE,
       authorized INTEGER NOT NULL,received_at INTEGER NOT NULL,job_id TEXT,binding_json TEXT,revoked_at INTEGER,
       PRIMARY KEY(source_id,input_key,scope));

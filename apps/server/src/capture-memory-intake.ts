@@ -2,6 +2,7 @@ import type {CaptureInput} from '@mote/shared';
 import {screenImageSource} from './image-inputs.js';
 import type {MaterialMemoryWork} from './material-memory-work.js';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
+import {SOURCE_REGISTERED_SQL,upsertRegisteredSource} from './unified-storage.js';
 import {activityWindowCaptureSource,noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
 
 export {ACTIVITY_WINDOW_MS,activityWindowBucket,activityWindowCaptureSource,noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
@@ -29,9 +30,9 @@ export function isActivityWindowEligible(input:Pick<CaptureInput,'source'|'durat
 export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,onOriginal?:(input:CaptureInput)=>void){
   const ensureSource=(sourceId:string,input:CaptureInput)=>{
     const db=store.db,now=new Date().toISOString();
-    if(!db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId)){
+    if(!db.prepare(`SELECT 1 FROM sources WHERE id=? AND ${SOURCE_REGISTERED_SQL}`).get(sourceId)){
       const source={id:sourceId,name:input.deviceName||input.deviceId,kind:'custom',deviceId:input.deviceId,platform:input.platform,retention:'archive',enabled:true,createdAt:now,updatedAt:now};
-      db.prepare('INSERT INTO source_connections VALUES(?,?)').run(sourceId,JSON.stringify(source));
+      upsertRegisteredSource(db,source);
     }
   };
   const receive=(input:CaptureInput)=>{

@@ -21,8 +21,8 @@ export class MediaExecutionCalls {
  private nonce:string;
  constructor(private store:Store){
   installSchemaPlan(store.db,[mediaExecutionCallsSchemaInstallation]);
-  store.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('media-execution-nonce',?)").run(randomUUID()+randomUUID());
-  this.nonce=String(store.db.prepare("SELECT value FROM settings WHERE key='media-execution-nonce'").get()!.value);
+  store.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) VALUES('media-execution-nonce',?)").run(randomUUID()+randomUUID());
+  this.nonce=String(store.db.prepare("SELECT value FROM runtime_state WHERE key='media-execution-nonce'").get()!.value);
  }
  scope(stepId:string,generation:string,requestId:string){return sha256(JSON.stringify([this.nonce,stepId,generation,requestId]));}
  begin(input:{requestId:string;captureId:string;step:ExecutionStep;generation:string;configuration:string;stage:MediaStage}){

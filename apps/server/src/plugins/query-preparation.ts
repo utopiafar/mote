@@ -44,7 +44,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
   const queryImages=(ids:string[])=>ids.map(id=>{
     const detail=files.detail(id),version=files.version(id),mimeType=detail.item.mimeType;
     if(!detail.hasOriginal||!version.object_hash||!['image/png','image/jpeg','image/webp'].includes(mimeType??'')||detail.sizeBytes<1||detail.sizeBytes>8*1024*1024)throw new StoreError('Query attachment must be an archived image up to 8 MiB',400);
-    if(!store.evidence([id]).length||!fileAttachmentAvailable(store,id)||store.db.prepare('SELECT deleted FROM source_heads WHERE source_id=? AND external_id=?').get(version.source_id,version.external_id)?.deleted)throw new StoreError('Query attachment is no longer available',409);
+    if(!store.evidence([id]).length||!fileAttachmentAvailable(store,id)||store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current===0)throw new StoreError('Query attachment is no longer available',409);
     return {id,name:detail.item.title||'Attached image',mimeType:mimeType!,hash:version.object_hash,sizeBytes:detail.sizeBytes};
   });
   async function prepare(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress']):Promise<QueryInput>{
@@ -101,7 +101,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     const ownerChat=authority.ownerChatMemoryScope({question,...scope,traceContext:{operationId:work.operationId}});
     const openingReader=ownerChat?{memoryPageAsync:memoryReader.ownerChatMemoryPage.bind(memoryReader)}:memoryReader;
     const includeCodingStanding=Boolean(sourceIds?.length&&sourceIds.every(id=>{
-      const row=store.db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(id) as {kind?:unknown}|undefined;
+      const row=store.db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(id) as {kind?:unknown}|undefined;
       return row?.kind==='coding-agent';
     }));
     const opening=materialOnly?{leads:[],evidenceDependencies:{version:1 as const,complete:true,ids:[]}}:await openingMemoryContext({memories:async args=>{

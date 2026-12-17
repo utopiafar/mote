@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import sharp from 'sharp';
 import {formatEvidenceRef} from '@mote/shared';
 import {buildApp} from '../src/app.js';
-import {RETIRED_DEPENDENCY_TABLES} from '../src/unified-storage.js';
+import {RETIRED_DEPENDENCY_TABLES,RETIRED_U4_1_TABLES} from '../src/unified-storage.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {parse} from 'yaml';
@@ -18,16 +18,16 @@ const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/m
 test('fresh epoch 7 installs final schema and refuses an old epoch without changing its persisted rows',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-epoch4-contract-')),node=await buildApp(config(directory),{agent:inactive,backgroundWorker:false});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
- assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()!.value,'7');
+ assert.equal(node.store.db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()!.value,'7');
  assert.equal(node.store.db.prepare('PRAGMA user_version').get()!.user_version,7);
- for(const [table,column] of [['jobs','recovery_deadline'],['material_blocks','anchor_id'],['file_jobs','policy_json'],['evidence_links','metadata_json'],['material_memory_requests','scope']])assert.ok(node.store.db.prepare(`PRAGMA table_info(${table})`).all().some(row=>row.name===column),table+'.'+column);
- for(const retired of [...RETIRED_DEPENDENCY_TABLES,'item_artifacts','ctx_artifact_edges'])assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(retired),undefined,retired);
+ for(const [table,column] of [['jobs','recovery_deadline'],['material_blocks','anchor_id'],['file_jobs','policy_json'],['evidence_links','metadata_json'],['sources','config_json'],['runtime_state','value']])assert.ok(node.store.db.prepare(`PRAGMA table_info(${table})`).all().some(row=>row.name===column),table+'.'+column);
+ for(const retired of [...RETIRED_DEPENDENCY_TABLES,'item_artifacts','ctx_artifact_edges',...RETIRED_U4_1_TABLES])assert.equal(node.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(retired),undefined,retired);
  const triggers=(node.store.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all() as {name:string}[]).map(r=>r.name);
  assert.deepEqual(triggers.filter(name=>!/_fts_/.test(name)),[],'no non-FTS business triggers may remain on a fresh vault');
- node.store.db.prepare("INSERT INTO settings(key,value) VALUES('generated-preserved','yes')").run();node.store.db.prepare("UPDATE settings SET value='2' WHERE key='backend_epoch'").run();
+ node.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('generated-preserved','yes')").run();node.store.db.prepare("UPDATE runtime_state SET value='2' WHERE key='backend_epoch'").run();
  assert.throws(()=>new Store(directory),/epoch|backend/i);
- assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()!.value,'2');
- assert.equal(node.store.db.prepare("SELECT value FROM settings WHERE key='generated-preserved'").get()!.value,'yes');
+ assert.equal(node.store.db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()!.value,'2');
+ assert.equal(node.store.db.prepare("SELECT value FROM runtime_state WHERE key='generated-preserved'").get()!.value,'yes');
 });
 
 test('current resource IDs, typed readers, explicit policies and frozen Memory jobs have distinct strict contracts',async t=>{

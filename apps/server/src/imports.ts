@@ -20,6 +20,7 @@ import {SourceStore} from './sources.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {importIntakeOverridesSchemaInstallation,importJobsSchemaInstallation,importCreateRequestsSchemaInstallation} from './import-schema.js';
+import {importJobKey} from './unified-storage.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionGrant,type ExecutionStep} from './execution-engine.js';
 import {executionEnvelope} from '@mote/shared/execution';
 import {linkOperationParent,publishOperationChange,publishStepOperationChanges,readOperationProgress,removeOperationMembership} from './operation-projection.js';
@@ -80,14 +81,14 @@ export class ImportStore {
     installSchemaPlan(store.db,[importCreateRequestsSchemaInstallation]);
     this.ownsExecutor=!runtime.executor;this.executor=runtime.executor??new ExecutionEngine(store);
     for(const phase of ['prepare','commit'] as const)this.unregister.push(this.executor.register({kind:`imports.${phase}`,pool:`imports.${phase}`,concurrency:()=>1,policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,validate:step=>{
-      const row=store.db.prepare('SELECT json FROM import_jobs WHERE id=?').get(String(step.input.jobId)) as {json:string}|undefined;
+      const row=store.db.prepare('SELECT value AS json FROM runtime_state WHERE key=?').get(importJobKey(String(step.input.jobId))) as {json:string}|undefined;
       return Boolean(!this.closed&&row&&step.input.phase===phase&&step.id===this.phaseId(JSON.parse(row.json) as InternalJob,phase));
     },execute:async(step,signal,grant)=>{
       const result=await (phase==='prepare'?this.prepareNow(String(step.input.jobId),grant,signal):this.confirmNow(String(step.input.jobId),grant,signal));
       if(['failed','unsupported','needs_configuration'].includes(result.status))throw new ExecutionFailure(result.status==='needs_configuration'?'blocked':'permanent',result.status==='needs_configuration'?'model_unconfigured':result.status==='unsupported'?'unsupported_format':'import_failed');return result;
     },commit:(_step,result)=>{const job=this.load((result as ImportJob).id);if(phase==='prepare'&&job.status==='awaiting_confirmation')this.admitPhase(job,'commit','blocked','awaiting_confirmation');},project:step=>this.projectPhase(step),classify:()=>new ExecutionFailure('permanent','import_failed')}));
     // Paths are derived from this vault, never from a backed-up absolute workspace.
-    for(const row of store.db.prepare('SELECT id,json FROM import_jobs').all() as {id:string;json:string}[]){
+    for(const row of store.db.prepare("SELECT substr(key,12) AS id,value AS json FROM runtime_state WHERE key LIKE 'import_job:%'").all() as {id:string;json:string}[]){
       const job=JSON.parse(row.json) as InternalJob;
       if(!z.string().uuid().safeParse(row.id).success||job.id!==row.id)throw new StoreError('Invalid import job identity in the database',500);
       const workspace=join(this.directory,row.id),relocated=job.workspace!==workspace;job.workspace=workspace;
@@ -114,18 +115,18 @@ export class ImportStore {
       this.restoreOperation(job);
     }
   }
-  private load(id:string):InternalJob{const row=this.store.db.prepare('SELECT json FROM import_jobs WHERE id=?').get(id) as {json:string}|undefined;if(!row)throw new StoreError('Import job not found',404);return JSON.parse(row.json);}
+  private load(id:string):InternalJob{const row=this.store.db.prepare('SELECT value AS json FROM runtime_state WHERE key=?').get(importJobKey(id)) as {json:string}|undefined;if(!row)throw new StoreError('Import job not found',404);return JSON.parse(row.json);}
   private public(job:InternalJob):ImportJob{job.operationId=`import:${job.id}`;const operation=readOperationProgress(this.store,job.operationId);if(operation&&!job.resourceWait)job.execution=executionEnvelope({status:operation.state==='waiting'?'queued':operation.state,attempts:job.execution?.attempts??0,errorCode:job.status==='awaiting_confirmation'?'awaiting_confirmation':job.execution?.failure?.code});const {resourceWait,excludedFiles,containerIds,recordsProcessed,processing,sourcePackRevision,archiveWarnings,createFingerprint,preparationRevision,originalsPending,expansion,parserMode,workspace,inputs,manifestHash,failurePhase,memoryNotified,blockedArchive,...value}=job;if(value.media)value.media=value.media.map(item=>this.mediaProgress(job,item));value.memoryProgress=importMemoryProgress(this.store,value.captureIds);return value;}
-  private save(job:InternalJob){job.updatedAt=new Date().toISOString();const json=JSON.stringify(job);this.store.db.prepare('INSERT INTO import_jobs(id,created_at,updated_at,json) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,json=excluded.json').run(job.id,job.createdAt,job.updatedAt,json);if(job.createFingerprint)this.store.db.prepare('INSERT OR IGNORE INTO import_create_requests(request_id,fingerprint,job_id) VALUES(?,?,?)').run(job.id,job.createFingerprint,job.id);}
+  private save(job:InternalJob){job.updatedAt=new Date().toISOString();const json=JSON.stringify(job);this.store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').run(importJobKey(job.id),json,job.updatedAt);if(job.createFingerprint)this.store.db.prepare('INSERT OR IGNORE INTO import_create_requests(request_id,fingerprint,job_id) VALUES(?,?,?)').run(job.id,job.createFingerprint,job.id);}
   private mediaProgress(job:InternalJob,item:NonNullable<ImportJob['media']>[number]){
     if(!item.captureId||!this.runtime.fileStore)return item;
     const row=this.store.db.prepare('SELECT state,stage,error FROM file_jobs WHERE capture_id=?').get(item.captureId);
     if(!row)return {...item,processing:{state:'blocked',stage:'intake',error:'original_missing'},searchable:false};
     const searchable=Boolean(this.store.db.prepare('SELECT 1 FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND a.current=1 LIMIT 1').get(item.captureId));
     let memory:NonNullable<ImportJob['media']>[number]['memory'];
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_memory_requests'").get()){
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='pipeline_work_queue'").get()){
       const externalId=this.runtime.fileStore.version(item.captureId).external_id;
-      const requests=this.store.db.prepare('SELECT r.auto_authorized,r.job_id,r.error,j.json FROM material_memory_requests r LEFT JOIN memory_jobs j ON j.id=r.job_id WHERE r.material_id=?').all(materialId(job.sourceId,externalId));
+      const requests=this.store.db.prepare("SELECT r.current AS auto_authorized,json_extract(r.metadata_json,'$.job_id') AS job_id,json_extract(r.metadata_json,'$.error') AS error,j.json FROM pipeline_work_queue r LEFT JOIN memory_jobs j ON j.id=json_extract(r.metadata_json,'$.job_id') WHERE r.kind='material_memory_request' AND r.item_id=?").all(materialId(job.sourceId,externalId));
       const states=requests.map(r=>{if(r.json)return String(JSON.parse(String(r.json)).status);return r.error==='memory_job_superseded'||r.error==='shadowed_duplicate'?'superseded':r.error?'failed':r.auto_authorized?'waiting':'disabled';});
       const state=states.includes('failed')?'failed':states.includes('waiting_for_model')?'waiting_for_model':states.some(state=>['running','pausing'].includes(state))?'running':states.some(state=>['waiting','queued','waiting_for_input'].includes(state))?'waiting':states.includes('paused')?'paused':states.includes('cancelled')?'cancelled':states.includes('completed')?'completed':states.includes('superseded')?'superseded':requests.length?'disabled':'waiting';
       memory={state,jobIds:requests.flatMap(r=>r.job_id?[String(r.job_id)]:[])};
@@ -143,10 +144,10 @@ export class ImportStore {
     return {items,counts};
   }
   get(id:string):ImportJob{return this.public(this.load(id));}
-  list():ImportJob[]{return (this.store.db.prepare('SELECT json FROM import_jobs ORDER BY created_at DESC LIMIT 100').all() as {json:string}[]).map(r=>this.public(JSON.parse(r.json)));}
+  list():ImportJob[]{return (this.store.db.prepare("SELECT value AS json FROM runtime_state WHERE key LIKE 'import_job:%' ORDER BY json_extract(value,'$.createdAt') DESC LIMIT 100").all() as {json:string}[]).map(r=>this.public(JSON.parse(r.json)));}
   private createdRequest(requestId:string,fingerprint:string):ImportJob|undefined {
     const receipt=this.store.db.prepare('SELECT fingerprint,job_id FROM import_create_requests WHERE request_id=?').get(requestId) as {fingerprint:string;job_id:string}|undefined;
-    const row=this.store.db.prepare('SELECT json FROM import_jobs WHERE id=?').get(receipt?.job_id??requestId) as {json:string}|undefined;
+    const row=this.store.db.prepare('SELECT value AS json FROM runtime_state WHERE key=?').get(importJobKey(receipt?.job_id??requestId)) as {json:string}|undefined;
     const job=row?JSON.parse(row.json) as InternalJob:undefined;
     if((receipt||job)&&(receipt?.fingerprint??job?.createFingerprint)!==fingerprint)throw new StoreError('Import request ID already belongs to a different request',409);
     if(receipt&&!job)throw new StoreError('This import request was deleted; start a new import',410);
@@ -223,7 +224,7 @@ export class ImportStore {
     }
     job.sourceId=`import.${sha256(JSON.stringify(job.files.map(f=>[f.relativePath,f.hash]).sort())).slice(0,32)}`;
     // An explicit new upload may be reviewed again after deletion; old queued revisions remain tombstoned.
-    if(this.store.db.prepare('SELECT 1 FROM source_versions v LEFT JOIN captures c ON c.id=v.capture_id WHERE v.source_id=? AND c.id IS NULL LIMIT 1').get(job.sourceId))job.sourceId+=`.${id.slice(0,8)}`;
+    if(this.store.db.prepare("SELECT 1 FROM connector_sync_state v LEFT JOIN captures c ON c.id=v.content_text WHERE v.kind='source_version' AND v.item_id=? AND c.id IS NULL LIMIT 1").get(job.sourceId))job.sourceId+=`.${id.slice(0,8)}`;
     job.expansion={originalIds:job.files.map(file=>file.id),completedIds:[]};this.save(job);
     await this.expand(job,undefined,this.lifetime.signal);this.lifetime.signal.throwIfAborted();this.restoreOperation(job);return this.public(this.load(job.id));
   }
@@ -551,25 +552,25 @@ export class ImportStore {
   async retry(id:string):Promise<ImportJob>{const job=this.load(id);return job.failurePhase==='import'?this.confirm(id,true):this.prepare(id,true);}
   stop(){
     if(this.closing)return this.closing;this.closed=true;this.lifetime.abort();
-    const ids=this.store.db.prepare("SELECT e.id FROM jobs e JOIN import_jobs j ON j.id=json_extract(e.input,'$.jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running','blocked')").all().map(row=>String(row.id));
+    const ids=this.store.db.prepare("SELECT e.id FROM jobs e JOIN runtime_state j ON j.key='import_job:'||json_extract(e.input,'$.jobId') WHERE e.kind IN ('imports.prepare','imports.commit') AND e.state IN ('waiting','running','blocked')").all().map(row=>String(row.id));
     for(const id of ids){const step=this.executor.get(id)!,job=this.load(String(step.input.jobId));if(this.executor.closed&&step.state==='waiting'&&job.resourceWait){const waiters=this.phaseWaiters.get(id);this.phaseWaiters.delete(id);for(const resolve of waiters??[])resolve();continue;}if(this.executor.closed){if(['waiting','running'].includes(step.state))this.executor.fail(id,'interrupted');}else this.executor.cancel(id);}
     this.closing=(async()=>{try{await Promise.all(this.unregister.map(unregister=>unregister()));await this.executor.drain(ids);await Promise.allSettled([...this.creationJobs]);}finally{if(this.ownsExecutor)await this.executor.close();}})();return this.closing;
   }
   delete(id:string){
     const job=this.load(id);if(this.running.has(id)||this.isScheduled(id)||job.status==='preparing'||job.status==='importing')throw new StoreError('Wait for this import to stop before deleting it',409);
-    const otherJobs=(this.store.db.prepare('SELECT json FROM import_jobs WHERE id!=?').all(id) as {json:string}[]).map(row=>JSON.parse(row.json) as InternalJob);
+    const otherJobs=(this.store.db.prepare("SELECT value AS json FROM runtime_state WHERE key LIKE 'import_job:%' AND key!=?").all(importJobKey(id)) as {json:string}[]).map(row=>JSON.parse(row.json) as InternalJob);
     const retainedSharedSource=otherJobs.some(other=>other.sourceId===job.sourceId);let captures=0;
     if(!retainedSharedSource){
-      const records=this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=?').all(job.sourceId) as {capture_id:string}[];
+      const records=this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=?").all(job.sourceId) as {capture_id:string}[];
       for(const record of records)captures+=this.store.delete(record.capture_id).deleted;
       const db=this.store.db;db.exec('BEGIN IMMEDIATE');try{
         this.store.revokeReleasedMemory({sourceId:job.sourceId});
-        db.prepare('DELETE FROM source_heads WHERE source_id=?').run(job.sourceId);
+        db.prepare("DELETE FROM connector_sync_state WHERE kind='source_head' AND item_id=?").run(job.sourceId);
         deleteSourceConnectionInTransaction(db,job.sourceId);db.exec('COMMIT');
       }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     }
     removeOperationMembership(this.store,`import:${id}`);
-    this.store.db.prepare('DELETE FROM import_jobs WHERE id=?').run(id);rmSync(job.workspace,{recursive:true,force:true});
+    this.store.db.prepare('DELETE FROM runtime_state WHERE key=?').run(importJobKey(id));rmSync(job.workspace,{recursive:true,force:true});
     const retained=new Set(otherJobs.flatMap(other=>other.files.map(file=>file.id))),removed=this.files.removeUnreferenced(job.files.map(file=>file.id),retained);
     return {deleted:true,captures,files:removed.files,bytes:removed.bytes,retainedSharedSource};
   }

@@ -6,20 +6,28 @@ import {BackgroundModelAuthorization} from './background-model-authorization.js'
 import {BatchProcessing,type BatchRequest} from './batch-processing.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {retireTaskRecords,retireTaskRecordsByIds,retireTaskRecordsSql} from './task-evidence.js';
-import {installV2CoreOverlay} from './unified-storage.js';
+import {assistantChangeWorkId,installV2CoreOverlay,sourceRegisteredSql} from './unified-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 type ChangeRow={seq:number;kind:'original'|'material'|'feedback';identity:string;source_id:string|null;object_id:string|null;previous_revision:string|null;at:number};
 type WorkRow={key:string;root:string;source_id:string;capture_id:string|null;material_id:string|null;previous_revision:string|null;task_id:string;first_at:number;last_at:number;started_batch:string|null;needs_review:number};
+const parseWork=(raw:unknown):WorkRow=>JSON.parse(String(raw)) as WorkRow;
+const saveWork=(db:Store['db'],row:WorkRow)=>{
+ const nowIso=new Date().toISOString();
+ db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+  VALUES(?,?,'assistant_change_work',?,?,?,?,?,?)
+  ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=excluded.current,updated_at=excluded.updated_at`)
+  .run(assistantChangeWorkId(row.key),row.task_id,row.started_batch??'',row.source_id,JSON.stringify(row),row.needs_review?0:1,nowIso,nowIso);
+};
 type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
 type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null};
 const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'')";
 const ingestedTimeSql="COALESCE(c.captured_at,h.created_at,'')";
-const readyFrom=`FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id
- LEFT JOIN material_heads h ON h.id=w.material_id
- LEFT JOIN captures c ON c.id=w.capture_id
- LEFT JOIN source_connections s ON s.id=w.source_id`;
-const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,w.last_at DESC,w.key ASC`;
+const readyFrom=`FROM pipeline_work_queue w JOIN task_records t ON t.id=w.item_id
+ LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+ LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+ LEFT JOIN sources s ON s.id=w.content_text AND ${sourceRegisteredSql('s')}`;
+const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,CAST(json_extract(w.metadata_json,'$.last_at') AS INTEGER) DESC,json_extract(w.metadata_json,'$.key') ASC`;
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
 export type AssistantReadySqlFilter={requireMaterial?:boolean;excludeSourceKinds?:readonly string[];excludeSourceIds?:readonly string[];maxBackfillAgeMs?:number};
 export type AssistantChangeInput={root:string;sourceId:string;captureId?:string;observedAt?:string;sourceRevision?:string;document?:SourceDocument;
@@ -30,7 +38,7 @@ const LEGACY_CHANGE_TABLES=['assistant_change_feedback_tasks','assistant_change_
 const DEFERRED_SETTINGS_KEY='assistant-change-deferred';
 
 function readDeferred(db:Store['db']):Map<number,number>{
- const raw=db.prepare('SELECT value FROM settings WHERE key=?').get(DEFERRED_SETTINGS_KEY)?.value;
+ const raw=db.prepare('SELECT value FROM runtime_state WHERE key=?').get(DEFERRED_SETTINGS_KEY)?.value;
  if(typeof raw!=='string')return new Map();
  try{
   const parsed=JSON.parse(raw);
@@ -44,8 +52,8 @@ function readDeferred(db:Store['db']):Map<number,number>{
 }
 
 function writeDeferred(db:Store['db'],deferred:ReadonlyMap<number,number>){
- if(!deferred.size)db.prepare('DELETE FROM settings WHERE key=?').run(DEFERRED_SETTINGS_KEY);
- else db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(DEFERRED_SETTINGS_KEY,JSON.stringify([...deferred.entries()]));
+ if(!deferred.size)db.prepare('DELETE FROM runtime_state WHERE key=?').run(DEFERRED_SETTINGS_KEY);
+ else db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').run(DEFERRED_SETTINGS_KEY,JSON.stringify([...deferred.entries()]),new Date().toISOString());
 }
 
 /** Idempotently retire dead feedback-task, review-flag, and deferred-queue state on upgrade. */
@@ -59,8 +67,8 @@ export function retireLegacyAssistantChangeState(store:Store){
    &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(tableNames));
   const hasFeedbackLog=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_change_log'").get())
    &&Boolean(db.prepare("SELECT 1 FROM assistant_change_log WHERE kind='feedback' LIMIT 1").get());
-  const hasStuckReview=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_change_work'").get())
-   &&Boolean(db.prepare('SELECT 1 FROM assistant_change_work WHERE needs_review!=0 LIMIT 1').get());
+  const hasStuckReview=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_work_queue'").get())
+   &&Boolean(db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='assistant_change_work' AND current=0 LIMIT 1").get());
   const hasFeedbackTasks=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_records'").get())
    &&Boolean(db.prepare("SELECT 1 FROM task_records WHERE kind='assistant.feedback' AND (state!='stale' OR input_json IS NOT NULL OR result_json IS NOT NULL) LIMIT 1").get());
   return {triggers,tables,hasMeters,hasFeedbackLog,hasStuckReview,hasFeedbackTasks};
@@ -75,7 +83,7 @@ export function retireLegacyAssistantChangeState(store:Store){
   // Re-check under the writer lock so concurrent vault opens remain idempotent.
   const live=inspect();
   for(const name of live.triggers)db.exec(`DROP TRIGGER IF EXISTS main.${name}`);
-  if(live.tables.has('assistant_change_deferred')&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+  if(live.tables.has('assistant_change_deferred')&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
    const deferred=readDeferred(db);
    let merged=false;
    for(const row of db.prepare('SELECT seq,attempts FROM assistant_change_deferred').all()){
@@ -91,7 +99,7 @@ export function retireLegacyAssistantChangeState(store:Store){
   }
   if(live.hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(tableNames);
   if(live.hasFeedbackLog)db.exec("DELETE FROM assistant_change_log WHERE kind='feedback'");
-  if(live.hasStuckReview)db.exec('UPDATE assistant_change_work SET needs_review=0 WHERE needs_review!=0');
+  if(live.hasStuckReview)db.prepare("UPDATE pipeline_work_queue SET current=1,metadata_json=json_set(metadata_json,'$.needs_review',0),updated_at=? WHERE kind='assistant_change_work' AND current=0").run(new Date().toISOString());
   if(live.hasFeedbackTasks){
    retireTaskRecords(db,"SELECT id FROM task_records WHERE kind='assistant.feedback'");
    db.exec("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE kind='assistant.feedback' AND (input_json IS NOT NULL OR result_json IS NOT NULL)");
@@ -124,15 +132,7 @@ export class AssistantChangeFeed {
    CREATE INDEX IF NOT EXISTS assistant_change_log_identity ON assistant_change_log(kind,identity);
    CREATE TABLE IF NOT EXISTS assistant_change_state(id INTEGER PRIMARY KEY CHECK(id=1),cursor INTEGER NOT NULL,initial_captures INTEGER NOT NULL,initial_materials INTEGER NOT NULL,
     initial_complete INTEGER NOT NULL,initial_partial INTEGER NOT NULL,initial_pending INTEGER NOT NULL,initial_at TEXT NOT NULL);
-   CREATE TABLE IF NOT EXISTS assistant_change_work(
-    key TEXT PRIMARY KEY,root TEXT NOT NULL,source_id TEXT NOT NULL,capture_id TEXT,material_id TEXT,previous_revision TEXT,task_id TEXT NOT NULL REFERENCES task_records(id),
-    first_at INTEGER NOT NULL,last_at INTEGER NOT NULL,started_batch TEXT,needs_review INTEGER NOT NULL DEFAULT 0);
-   CREATE INDEX IF NOT EXISTS assistant_change_work_material ON assistant_change_work(material_id);
-   CREATE INDEX IF NOT EXISTS assistant_change_work_capture ON assistant_change_work(capture_id);
-   CREATE INDEX IF NOT EXISTS assistant_change_work_task ON assistant_change_work(task_id);
-   CREATE INDEX IF NOT EXISTS assistant_change_work_started ON assistant_change_work(started_batch) WHERE started_batch IS NOT NULL;
-   CREATE INDEX IF NOT EXISTS assistant_change_work_unclaimed ON assistant_change_work(last_at DESC,key) WHERE started_batch IS NULL AND needs_review=0;
-   CREATE INDEX IF NOT EXISTS assistant_change_work_unstarted ON assistant_change_work(source_id,material_id) WHERE started_batch IS NULL AND needs_review=0;
+   DROP TABLE IF EXISTS assistant_change_work;
    DROP TRIGGER IF EXISTS assistant_change_original;
    DROP TRIGGER IF EXISTS assistant_change_archive_supersede;
    DROP TRIGGER IF EXISTS assistant_change_material;
@@ -163,7 +163,7 @@ export class AssistantChangeFeed {
     const materialIds=db.prepare("SELECT h.id FROM material_heads h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.source_id AND json_extract(g.metadata_json,'$.codingSession.group')=h.external_id WHERE g.source_id=? AND g.revision=?").all(disclosure.sourceId,checkpoint).map(r=>String(r.id));
     if(materialIds.length){
      const idsJson=JSON.stringify(materialIds);
-     const taskRows=db.prepare('SELECT task_id,started_batch FROM assistant_change_work WHERE root!=? AND material_id IN (SELECT value FROM json_each(?))').all(identity,idsJson) as {task_id:string;started_batch:string|null}[];
+     const taskRows=db.prepare("SELECT item_id AS task_id,NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.root')!=? AND json_extract(metadata_json,'$.material_id') IN (SELECT value FROM json_each(?))").all(identity,idsJson) as {task_id:string;started_batch:string|null}[];
      const retire=new Set<string>();
      for(const item of taskRows){
       retire.add(item.task_id);
@@ -179,7 +179,6 @@ export class AssistantChangeFeed {
   store.registerStorage('assistant-change-feed',{
    assistant_change_log:'length(CAST(identity AS BLOB))+coalesce(length(CAST(source_id AS BLOB)),0)+coalesce(length(CAST(object_id AS BLOB)),0)+coalesce(length(CAST(previous_revision AS BLOB)),0)+96',
    assistant_change_state:'128',
-   assistant_change_work:'length(CAST(key AS BLOB))+length(CAST(root AS BLOB))+length(CAST(source_id AS BLOB))+coalesce(length(CAST(capture_id AS BLOB)),0)+coalesce(length(CAST(material_id AS BLOB)),0)+coalesce(length(CAST(previous_revision AS BLOB)),0)+length(CAST(task_id AS BLOB))+coalesce(length(CAST(started_batch AS BLOB)),0)+192',
   });
  }
  // Reserve the writer before reading an input snapshot. A top-level savepoint
@@ -226,23 +225,22 @@ export class AssistantChangeFeed {
    if(!group||sourceModelIdentity(sourceId,String(group.checkpoint))!==root)return;
    key=sha256(JSON.stringify(['archive',sourceId,row.object_id]));materialIdValue=materialId(sourceId,String(group.group_key));
   }
-  const previous=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE key=?').get(key) as WorkRow|undefined;
+  const prevRow=this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE id=? AND kind='assistant_change_work'").get(assistantChangeWorkId(key));
+  const previous=prevRow?parseWork(prevRow.metadata_json):undefined;
   if(previous?.root===root)return;
   const input=this.snapshot(root,sourceId,captureId,materialIdValue,row.previous_revision);if(!input)return;
   if(previous&&!previous.started_batch){const old=this.tasks.get(previous.task_id);if(!['stale','cancelled','succeeded','skipped'].includes(old.state))this.tasks.setState(old.id,old.revision,'stale');}
   const task=this.tasks.create({operationId:'assistant-change:'+key,kind:'assistant.change',requestId:'assistant-change:'+row.seq,input,
    evidenceDependencies:{version:1,complete:true,ids:input.evidenceIds}},this.assertCurrent);
   const at=this.now(),first=previous&&!previous.started_batch?previous.first_at:at;
-  this.store.db.prepare(`INSERT INTO assistant_change_work VALUES(?,?,?,?,?,?,?,?,?,NULL,0)
-   ON CONFLICT(key) DO UPDATE SET root=excluded.root,source_id=excluded.source_id,capture_id=excluded.capture_id,material_id=excluded.material_id,task_id=excluded.task_id,
-    previous_revision=excluded.previous_revision,first_at=excluded.first_at,last_at=excluded.last_at,started_batch=NULL,needs_review=0`).run(key,root,sourceId,captureId,materialIdValue,row.previous_revision,task.id,first,at);
+  saveWork(this.store.db,{key,root,source_id:sourceId,capture_id:captureId,material_id:materialIdValue,previous_revision:row.previous_revision,task_id:task.id,first_at:first,last_at:at,started_batch:null,needs_review:0});
  }
  private refreshMaterial(row:ChangeRow){
   const material=this.materials.get(row.identity);if(!material)return;
   // Direct capture-derived materials are linked by their existing member, never
   // by text, hash similarity or the model's opinion.
   const captures=this.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(material.id,material.revision).map(value=>String(value.ref).replace(/^capture:/,''));
-  const work=this.store.db.prepare(`SELECT * FROM assistant_change_work WHERE material_id=? OR (material_id IS NULL AND capture_id IN (SELECT value FROM json_each(?)))`).all(material.id,JSON.stringify(captures)) as WorkRow[];
+  const work=this.store.db.prepare(`SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND (json_extract(metadata_json,'$.material_id')=? OR (json_extract(metadata_json,'$.material_id') IS NULL AND json_extract(metadata_json,'$.capture_id') IN (SELECT value FROM json_each(?))))`).all(material.id,JSON.stringify(captures)).map(r=>parseWork(r.metadata_json));
   for(const item of work){
    if(item.started_batch)continue;
    const input=this.snapshot(item.root,item.source_id,item.capture_id,material.id,item.previous_revision);if(!input)continue;
@@ -255,11 +253,11 @@ export class AssistantChangeFeed {
     // invalidated task input; no receipt or model authorization is minted.
     const task=this.tasks.create({operationId:'assistant-change:'+item.key,kind:'assistant.change',requestId:'assistant-change-refresh:'+row.seq+':'+item.key,input,
      evidenceDependencies:{version:1,complete:true,ids:input.evidenceIds}},this.assertCurrent);
-    this.store.db.prepare('UPDATE assistant_change_work SET material_id=?,task_id=? WHERE key=?').run(material.id,task.id,item.key);
+    saveWork(this.store.db,{...item,material_id:material.id,task_id:task.id});
    }else if(old.state==='waiting'||old.state==='blocked'){
     const task=old.state==='blocked'?this.tasks.setState(old.id,old.revision,'waiting'):old;
     this.tasks.replaceWaitingInput(task.id,task.revision,input,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
-    this.store.db.prepare('UPDATE assistant_change_work SET material_id=? WHERE key=?').run(material.id,item.key);
+    saveWork(this.store.db,{...item,material_id:material.id});
    }
   }
  }
@@ -331,10 +329,10 @@ export class AssistantChangeFeed {
  /** No handler means no model request. A later consumer can use this list after it has
   * built its actual scoped request; unready roots remain here across restart. */
  ready(taskIds?:readonly string[]):ReadyChange[]{
-  const at=this.now();return (this.store.db.prepare(`SELECT w.* ${readyFrom}
-   WHERE w.started_batch IS NULL AND w.needs_review=0
-   ${taskIds?'AND w.task_id IN (SELECT value FROM json_each(?))':''}
-   ORDER BY ${readyOrder}`).all(...(taskIds?[JSON.stringify(taskIds)]:[])) as WorkRow[]).flatMap(row=>{const ready=this.readyInput(row,at);return ready?[ready]:[];});
+  const at=this.now();return this.store.db.prepare(`SELECT w.metadata_json ${readyFrom}
+   WHERE w.kind='assistant_change_work' AND w.revision='' AND w.current=1
+   ${taskIds?'AND w.item_id IN (SELECT value FROM json_each(?))':''}
+   ORDER BY ${readyOrder}`).all(...(taskIds?[JSON.stringify(taskIds)]:[])).flatMap(r=>{const ready=this.readyInput(parseWork(r.metadata_json),at);return ready?[ready]:[];});
  }
  private readyInput(row:WorkRow,at:number):ReadyChange|undefined{
   if(at<Math.min(row.last_at+this.settleMs,row.first_at+this.maximumWaitMs))return;
@@ -375,15 +373,15 @@ export class AssistantChangeFeed {
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
   assertActive();
-  const clauses:string[]=['w.started_batch IS NULL','w.needs_review=0'];
+  const clauses:string[]=["w.kind='assistant_change_work'","w.revision=''",'w.current=1'];
   const filterParams:(string|number)[]=[];
-  if(options?.requireMaterial)clauses.push('w.material_id IS NOT NULL');
+  if(options?.requireMaterial)clauses.push("json_extract(w.metadata_json,'$.material_id') IS NOT NULL");
   if(options?.excludeSourceKinds?.length){
-   clauses.push("COALESCE(json_extract(s.json,'$.kind'),'') NOT IN (SELECT value FROM json_each(?))");
+   clauses.push("COALESCE(s.kind,'') NOT IN (SELECT value FROM json_each(?))");
    filterParams.push(JSON.stringify([...new Set(options.excludeSourceKinds)]));
   }
   if(options?.excludeSourceIds?.length){
-   clauses.push('w.source_id NOT IN (SELECT value FROM json_each(?))');
+   clauses.push('w.content_text NOT IN (SELECT value FROM json_each(?))');
    filterParams.push(JSON.stringify([...new Set(options.excludeSourceIds)]));
   }
   if(options?.maxBackfillAgeMs!==undefined&&Number.isFinite(options.maxBackfillAgeMs)&&options.maxBackfillAgeMs>=0){
@@ -392,13 +390,13 @@ export class AssistantChangeFeed {
    clauses.push(`(${contentTimeSql}='' OR ${ingestedTimeSql}='' OR julianday(${ingestedTimeSql}) IS NULL OR julianday(${contentTimeSql}) IS NULL OR (julianday(${ingestedTimeSql})-julianday(${contentTimeSql}))<=?)`);
    filterParams.push(options.maxBackfillAgeMs/86_400_000+0.001);
   }
-  const rows=this.store.db.prepare(`SELECT w.*,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,json_extract(s.json,'$.kind') source_kind,
+  const rows=this.store.db.prepare(`SELECT w.metadata_json,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,s.kind source_kind,
    COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id,'') title_hint,
    COALESCE(json_extract(c.json,'$.provenance.modifiedAt'),'') modified_at,
    COALESCE(json_extract(c.json,'$.provenance.metadata.file.deviceTimeZone'),'') device_time_zone
    ${readyFrom} WHERE ${clauses.join(' AND ')}
    ORDER BY ${readyOrder}`)
-   .all(...filterParams) as ReadyRow[];
+   .all(...filterParams).map(r=>({...parseWork(r.metadata_json),blocked:Number(r.blocked),content_at:String(r.content_at),ingested_at:String(r.ingested_at),source_kind:r.source_kind==null?null:String(r.source_kind),title_hint:r.title_hint==null?null:String(r.title_hint),modified_at:r.modified_at==null?null:String(r.modified_at),device_time_zone:r.device_time_zone==null?null:String(r.device_time_zone)})) as ReadyRow[];
   const selected:ReadyChange[]=[];let skipped=0;
   for(const row of rows){
    assertActive();
@@ -423,14 +421,14 @@ export class AssistantChangeFeed {
   * that timer must not create a second review of the same inspected version. */
  covered(refs:readonly string[]):ReadyChange[]{
   const selected=new Map(refs.map(ref=>{const material=this.materials.get(ref);if(!material)throw new StoreError('Assistant material changed',409);return [material.id,ref];}));
-  return (this.store.db.prepare('SELECT * FROM assistant_change_work WHERE material_id IN (SELECT value FROM json_each(?)) AND started_batch IS NULL AND needs_review=0').all(JSON.stringify([...selected.keys()])) as WorkRow[])
-   .flatMap(row=>{const ready=this.readyInput(row,Number.MAX_SAFE_INTEGER);return ready&&ready.input.material?.ref===selected.get(row.material_id!)?[ready]:[];});
+  return this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.material_id') IN (SELECT value FROM json_each(?)) AND revision='' AND current=1").all(JSON.stringify([...selected.keys()]))
+   .flatMap(r=>{const row=parseWork(r.metadata_json),ready=this.readyInput(row,Number.MAX_SAFE_INTEGER);return ready&&ready.input.material?.ref===selected.get(row.material_id!)?[ready]:[];});
  }
  /** A preparation failure consumes no original receipt. Keep the frozen input
   * retryable, behind untouched work, rather than blocking the whole catalog. */
  defer(taskId:string){
   return this.transaction(()=>{
-   const row=this.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE task_id=?').get(taskId);
+   const row=this.store.db.prepare("SELECT NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=?").get(taskId);
    if(!row||row.started_batch)return;
    const task=this.tasks.get(taskId);if(!['waiting','blocked'].includes(task.state))return;
    this.tasks.setState(task.id,task.revision,'blocked');
@@ -440,10 +438,11 @@ export class AssistantChangeFeed {
   * execution steps and this work pointer commit or roll back together. */
  submit(taskId:string,request:BatchRequest,batch:BatchProcessing,context:{evidenceIds:readonly string[];taskIds:readonly string[]}={evidenceIds:[],taskIds:[]}){
   return this.transaction(()=>{
-   const row=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE task_id=?').get(taskId) as WorkRow|undefined;
+   const rawRow=this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=?").get(taskId);
+   const row=rawRow?parseWork(rawRow.metadata_json):undefined;
    if(!row)throw new StoreError('Assistant change is not ready',409);
    if(row.started_batch){
-    const roots=this.store.db.prepare('SELECT root FROM assistant_change_work WHERE started_batch=? ORDER BY root').all(row.started_batch).map(value=>String(value.root));
+    const roots=this.store.db.prepare("SELECT json_extract(metadata_json,'$.root') AS root FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=? ORDER BY root").all(row.started_batch).map(value=>String(value.root));
     const prior=batch.submit(request,{kind:'automatic',purpose:'assistant',roots});
     if(prior.id!==row.started_batch)throw new StoreError('Assistant change was already submitted',409);
     return prior;
@@ -454,7 +453,8 @@ export class AssistantChangeFeed {
    // the host's frozen context; validate their current version and full lineage
    // without waiting to analyze that same context again after its quiet timer.
    for(const id of taskIds.slice(1)){
-    const row=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE task_id=? AND started_batch IS NULL AND needs_review=0').get(id) as WorkRow|undefined;
+    const extraRaw=this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=? AND revision='' AND current=1").get(id);
+    const row=extraRaw?parseWork(extraRaw.metadata_json):undefined;
     const covered=row&&this.readyInput(row,Number.MAX_SAFE_INTEGER);
     if(covered&&covered.input.evidenceIds.every(id=>coveredIds.has(id)))ready.push(covered);
    }
@@ -464,20 +464,22 @@ export class AssistantChangeFeed {
    const allowed=new Set([...selected.flatMap(candidate=>candidate!.input.evidenceIds),...context.evidenceIds]);
    if(request.items.some(item=>!item.evidenceIds.length||item.evidenceIds.some(id=>!allowed.has(id))))throw new StoreError('Assistant batch exceeds its frozen input',409);
    const result=batch.submit(request,{kind:'automatic',purpose:'assistant',roots:selected.map(candidate=>candidate!.input.root)});
+   const nowIso=new Date().toISOString();
    for(const candidate of selected){const {task}=candidate!;
     this.tasks.setState(task.id,task.revision,'running');
-    this.store.db.prepare('UPDATE assistant_change_work SET started_batch=? WHERE task_id=?').run(result.id,task.id);
+    this.store.db.prepare("UPDATE pipeline_work_queue SET revision=?,metadata_json=json_set(metadata_json,'$.started_batch',?),updated_at=? WHERE kind='assistant_change_work' AND item_id=?").run(result.id,result.id,nowIso,task.id);
    }
    return result;
   });
  }
  complete(batchId:string,result:{cardIds:string[];commitmentIds:string[]}){
   this.transaction(()=>{
-   for(const row of this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId)){
+   const nowIso=new Date().toISOString();
+   for(const row of this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId)){
     const task=this.tasks.get(String(row.task_id));if(task.state!=='running')continue;
     const input=this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
     this.tasks.saveResult(task.id,task.revision,result,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
-    this.store.db.prepare('UPDATE assistant_change_work SET needs_review=0 WHERE task_id=?').run(task.id);
+    this.store.db.prepare("UPDATE pipeline_work_queue SET current=1,metadata_json=json_set(metadata_json,'$.needs_review',0),updated_at=? WHERE kind='assistant_change_work' AND item_id=?").run(nowIso,task.id);
    }
   });
  }
@@ -485,13 +487,13 @@ export class AssistantChangeFeed {
   * host inspection confirms it has no readable content or prior cards to review. */
  settleEmpty(taskId:string,result:{cardIds:string[];commitmentIds:string[]}={cardIds:[],commitmentIds:[]}){
   return this.transaction(()=>{
-   const row=this.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE task_id=?').get(taskId);
+   const row=this.store.db.prepare("SELECT NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=?").get(taskId);
    if(!row||row.started_batch)return false;
    const task=this.tasks.get(taskId);
    if(!['waiting','blocked'].includes(task.state))return false;
    const input=this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
    this.tasks.saveResult(task.id,task.revision,result,{version:1,complete:true,ids:input.evidenceIds},this.assertCurrent);
-   this.store.db.prepare('UPDATE assistant_change_work SET needs_review=0 WHERE task_id=?').run(task.id);
+   this.store.db.prepare("UPDATE pipeline_work_queue SET current=1,metadata_json=json_set(metadata_json,'$.needs_review',0),updated_at=? WHERE kind='assistant_change_work' AND item_id=?").run(new Date().toISOString(),task.id);
    return true;
   });
  }
@@ -499,7 +501,7 @@ export class AssistantChangeFeed {
   * receipt, trigger or batch, and rechecks the frozen input before projection. */
  resume(batchId:string){
   this.transaction(()=>{
-   for(const row of this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId)){
+   for(const row of this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId)){
     const task=this.tasks.get(String(row.task_id));
     if(task.state!=='blocked'&&task.state!=='running')throw new StoreError('Assistant change is not retryable',409);
     this.tasks.input<AssistantChangeInput>(task.id,task.revision,this.assertCurrent);
@@ -509,7 +511,7 @@ export class AssistantChangeFeed {
  }
  settle(batchId:string,state:'blocked'|'cancelled'|'stale'){
   this.transaction(()=>{
-   for(const row of this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId)){
+   for(const row of this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId)){
     const task=this.tasks.get(String(row.task_id));
     if(task.state==='running'||task.state==='blocked'&&state!=='blocked')this.tasks.setState(task.id,task.revision,state);
    }
@@ -523,14 +525,14 @@ export class AssistantChangeFeed {
   const workId='batch:'+batchId;
   if(this.control.isAutomaticWorkActive(workId))return [];
   const released=this.transaction(()=>{
-   const rows=this.store.db.prepare('SELECT task_id FROM assistant_change_work WHERE started_batch=?').all(batchId) as {task_id:string}[];
+   const rows=this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId) as {task_id:string}[];
    if(rows.length<=1)return [];
-   const ids:string[]=[];
+   const ids:string[]=[],nowIso=new Date().toISOString();
    for(const row of rows){
     const task=this.tasks.get(row.task_id);
     if(task.state!=='running'&&task.state!=='blocked')continue;
     if(task.state==='running')this.tasks.setState(task.id,task.revision,'blocked');
-    this.store.db.prepare('UPDATE assistant_change_work SET started_batch=NULL WHERE task_id=? AND started_batch=?').run(task.id,batchId);
+    this.store.db.prepare("UPDATE pipeline_work_queue SET revision='',metadata_json=json_set(metadata_json,'$.started_batch',NULL),updated_at=? WHERE kind='assistant_change_work' AND item_id=? AND revision=?").run(nowIso,task.id,batchId);
     ids.push(task.id);
    }
    if(ids.length)onRelease?.();
@@ -548,14 +550,14 @@ export class AssistantChangeFeed {
   if(this.control.isAutomaticWorkActive(workId))return [];
   let changed=false;
   const released=this.transaction(()=>{
-   const rows=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE started_batch=?').all(batchId) as WorkRow[];
+   const rows=this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId).map(r=>parseWork(r.metadata_json));
    if(!rows.length)return [];
-   const ids:string[]=[];
+   const ids:string[]=[],nowIso=new Date().toISOString();
    for(const row of rows){
     const task=this.tasks.get(row.task_id);
     if(task.state!=='blocked'&&task.state!=='running')continue;
     changed=true;
-    this.store.db.prepare('UPDATE assistant_change_work SET started_batch=NULL WHERE task_id=? AND started_batch=?').run(task.id,batchId);
+    this.store.db.prepare("UPDATE pipeline_work_queue SET revision='',metadata_json=json_set(metadata_json,'$.started_batch',NULL),updated_at=? WHERE kind='assistant_change_work' AND item_id=? AND revision=?").run(nowIso,task.id,batchId);
     if(eligibleTaskIds&&!eligibleTaskIds.has(task.id)){
      if(task.state==='running')this.tasks.setState(task.id,task.revision,'blocked');
      continue;
@@ -574,7 +576,8 @@ export class AssistantChangeFeed {
   return this.transaction(()=>{
    const ids:string[]=[];
    for(const taskId of taskIds){
-    const row=this.store.db.prepare('SELECT * FROM assistant_change_work WHERE task_id=? AND started_batch IS NULL').get(taskId) as WorkRow|undefined;
+    const rawRow=this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND item_id=? AND revision=''").get(taskId);
+    const row=rawRow?parseWork(rawRow.metadata_json):undefined;
     if(!row)continue;
     const task=this.tasks.get(row.task_id);
     if(task.state!=='blocked')continue;

@@ -85,7 +85,7 @@ test('imported authored messages retain distinct source times through organizati
 
 test('speech view distinguishes confirmed, unconfirmed provider labels (including same-name/relabeled speakers), and diarized speakers',async t=>{
   const {store,materials}=fixture(t),sourceId='generated-feishu-speaker-view';
-  store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(sourceId,JSON.stringify({
+  store.db.prepare("INSERT INTO sources(id,kind,name,device_id,platform,enabled,excluded,owner_account_json,config_json,created_at,updated_at) VALUES(?,'feishu.recordings','Feishu recordings',?,'import',1,0,?,?,'2026-09-27T00:00:00.000Z','2026-09-27T00:00:00.000Z')").run(sourceId,sourceId,JSON.stringify({provider:'feishu',name:'Generated Owner'}),JSON.stringify({
     id:sourceId,name:'Feishu recordings',kind:'feishu.recordings',deviceId:sourceId,platform:'import',retention:'archive',enabled:true,
     ownerAccount:{provider:'feishu',name:'Generated Owner'},createdAt:'2026-09-27T00:00:00.000Z',updatedAt:'2026-09-27T00:00:00.000Z',
   }));

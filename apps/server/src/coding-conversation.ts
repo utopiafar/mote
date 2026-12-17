@@ -1336,7 +1336,7 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
           ),
           memory: store.db
             .prepare(
-              `SELECT CASE WHEN j.id IS NOT NULL THEN json_extract(j.json,'$.status') WHEN w.error IN ('memory_job_superseded','shadowed_duplicate') THEN 'superseded' WHEN w.auto_authorized=0 THEN 'not_requested' WHEN w.error IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM material_memory_requests w JOIN material_heads h ON h.id=w.material_id LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE h.source_id=? AND h.retired=0 GROUP BY state`,
+              `SELECT CASE WHEN j.id IS NOT NULL THEN json_extract(j.json,'$.status') WHEN json_extract(w.metadata_json,'$.error') IN ('memory_job_superseded','shadowed_duplicate') THEN 'superseded' WHEN w.current=0 THEN 'not_requested' WHEN json_extract(w.metadata_json,'$.error') IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM pipeline_work_queue w JOIN material_heads h ON h.id=w.item_id LEFT JOIN memory_jobs j ON j.id=json_extract(w.metadata_json,'$.job_id') WHERE w.kind='material_memory_request' AND h.source_id=? AND h.retired=0 GROUP BY state`,
             )
             .all(source.id),
           pipeline: (() => {

@@ -16,7 +16,7 @@ import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
-import {deleteItemFts,insertItemFts} from './unified-storage.js';
+import {deleteItemFts,insertItemFts,SOURCE_REGISTERED_SQL,sourceCaptureCurrentSql,sourceHeadId,sourceVersionId,upsertRegisteredSource} from './unified-storage.js';
 
 /** Exact provider-field projection. Original transport JSON stays immutable;
  * all textual readers share this surface and its stable quotation offsets.
@@ -122,8 +122,8 @@ export class EvidenceStore {
     // populated schema has the new archive and visibility semantics.
     const priorTable=this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
     if(priorTable){
-      const settingsTable=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get();
-      const epoch=settingsTable?this.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value:undefined;
+      const stateTable=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get();
+      const epoch=stateTable?this.db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()?.value:undefined;
       if(epoch!=='7'){
         throw new StoreError('Unsupported Mote vault epoch. Backend epoch 7 requires a new empty data directory; existing data is retained.',409);
       }
@@ -145,7 +145,7 @@ export class EvidenceStore {
     // Register before installVaultSchema so ALTER TABLE migrations on existing vaults can re-parse captures triggers.
     this.db.function('mote_observation_key',{deterministic:true},json=>observationKey(JSON.parse(String(json))));
     installVaultSchema(this.db);
-    this.db.prepare("INSERT OR IGNORE INTO settings(key,value) VALUES('backend_epoch','7')").run();
+    this.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) VALUES('backend_epoch','7')").run();
     this.db.exec('PRAGMA user_version=7');
     this.assets=new AssetStore(this);
     this.archive=new EvidenceArchive(this);
@@ -179,7 +179,7 @@ export class EvidenceStore {
     return {...original,...(ocr?{ocrText:ocr.text??'',ocr:{status:'completed',updatedAt:ocr.generatedAt}}:ocrJob?{ocr:centralOcrState({state:String(ocrJob.state),error:ocrJob.error===null?null:String(ocrJob.error)},perceptionEnabled)}:{}),...(ocr?{perception:{results:[{kind:'ocr',...ocrMetadata,textLength:typeof ocrText==='string'?ocrText.length:0}],layers:['L1']}}:{}),...(row.blob_hash?{perceptionJobs:jobs}:{}),receivedAt:row.received_at,blobHash:row.blob_hash,imageMime:row.mime,indexingStatus:row.index_status,...(row.summary?{summary:row.summary}:{}),...(metadataOnly?{ocrText:''}:{})};
   }
   private perceptionEnabled():boolean {
-    return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM settings WHERE key='perception-effective'").get()?.enabled!==0;
+    return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled!==0;
   }
   private record(row:Row,metadataOnly=false,enabled?:boolean):CaptureRecord {
     const ocrRow=this.db.prepare(`SELECT ${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript')":"metadata_json"} json FROM item_outputs WHERE item_id=? AND kind='perception_result' AND revision='ocr' AND current=1`).get(row.id);
@@ -217,7 +217,7 @@ export class EvidenceStore {
     return rows.map(row=>this.assembleRecord(row,metadataOnly,ocrById.get(row.id),row.blob_hash?jobsById.get(row.id)??[]:[],snapshotById.get(row.id),enabled));
   }
   private clauses(range:Range={}) {
-    const clauses:string[]=["(NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0) OR id IN (SELECT capture_id FROM file_heads))"]; const values:(string|number)[]=[];
+    const clauses:string[]=[`(${sourceCaptureCurrentSql('captures.id')} OR id IN (SELECT capture_id FROM file_heads))`]; const values:(string|number)[]=[];
     clauses.push(`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=captures.id) OR ${readableFileSql('captures.id')})`);
     clauses.push(availableFileAttachmentSql(this.db,'captures.id'));
     // An excerpt created to cite a range is not another discovered file.
@@ -235,7 +235,7 @@ export class EvidenceStore {
     if(range.sources){clauses.push("json_extract(json,'$.source') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sources));}
     if(range.source) {clauses.push("json_extract(json,'$.source') = ?");values.push(range.source);}
     if(range.ocrStatus) {
-      clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM item_outputs pr WHERE pr.item_id=captures.id AND pr.kind='perception_result' AND pr.revision='ocr' AND pr.current=1) THEN 'completed' WHEN mote_ocr_status(json)='disabled' AND json_extract(json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM pipeline_work_queue pj WHERE pj.item_id=captures.id AND pj.kind='perception_job' AND pj.revision='ocr') THEN (SELECT mote_central_ocr_status(pj.content_text,json_extract(pj.metadata_json,'$.error'),COALESCE((SELECT json_extract(value,'$.enabled') FROM settings WHERE key='perception-effective'),1)) FROM pipeline_work_queue pj WHERE pj.item_id=captures.id AND pj.kind='perception_job' AND pj.revision='ocr') ELSE mote_ocr_status(json) END) = ?");
+      clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM item_outputs pr WHERE pr.item_id=captures.id AND pr.kind='perception_result' AND pr.revision='ocr' AND pr.current=1) THEN 'completed' WHEN mote_ocr_status(json)='disabled' AND json_extract(json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM pipeline_work_queue pj WHERE pj.item_id=captures.id AND pj.kind='perception_job' AND pj.revision='ocr') THEN (SELECT mote_central_ocr_status(pj.content_text,json_extract(pj.metadata_json,'$.error'),COALESCE((SELECT json_extract(value,'$.enabled') FROM runtime_state WHERE key='perception-effective'),1)) FROM pipeline_work_queue pj WHERE pj.item_id=captures.id AND pj.kind='perception_job' AND pj.revision='ocr') ELSE mote_ocr_status(json) END) = ?");
       values.push(range.ocrStatus);
     }
     if(range.collection==='activity')clauses.push("json_extract(json,'$.privacy.collection') = 'activity'");
@@ -416,9 +416,9 @@ export class EvidenceStore {
       const restored:string[]=[];for(const p of prepared){if(this.insert(p,false).duplicate)duplicates++;else{imported++;restored.push(p.input.id);}}
       for(const link of fileLinks)archivedFiles.attach(link.captureId,[link.fileId]);
       for(const id of restored){this.db.prepare("UPDATE pipeline_work_queue SET current=0,metadata_json=json_set(metadata_json,'$.auto_eligible',0) WHERE id=? AND kind='image_input'").run(`img_in:${id}`);this.db.prepare("UPDATE pipeline_work_queue SET content_text='cancelled' WHERE item_id=? AND kind='image_attachment_intent'").run(id);}
-      for(const c of connections){const prior=this.db.prepare('SELECT json FROM source_connections WHERE id=?').get(c.id) as {json:string}|undefined;if(prior){const original=JSON.parse(prior.json);if(original.deviceId!==c.deviceId||original.kind!==c.kind)throw new StoreError('Source identity conflict',409);}else this.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?)').run(c.id,JSON.stringify({...c,enabled:false}));}
-      for(const rawVersion of archive.sourceVersions??[]){const v=rawVersion as Record<string,unknown>;if(typeof v.capture_id!=='string'||typeof v.source_id!=='string'||typeof v.external_id!=='string'||typeof v.revision!=='string'||typeof v.hash!=='string'||!(/^[a-f0-9]{64}$/.test(v.hash)))throw new StoreError('Invalid source revision');const e=this.evidence([v.capture_id])[0];if(!e?.provenance||e.provenance.sourceId!==v.source_id||e.provenance.externalId!==v.external_id||e.provenance.revision!==v.revision||!this.db.prepare('SELECT id FROM source_connections WHERE id=?').get(v.source_id))throw new StoreError('Source revision evidence mismatch');const p=e.provenance;const {observedAt:_,...semantic}=sourceItemSchema.parse({externalId:p.externalId,revision:p.revision,observedAt:e.capturedAt,modifiedAt:p.modifiedAt,title:e.windowTitle,text:p.deleted||p.layer==='reference'?'':e.ocrText,uri:p.uri,kind:e.source,layer:p.layer,mimeType:p.mimeType,calendar:p.calendar,deleted:p.deleted,metadata:p.metadata,document:p.document});if(sha256(JSON.stringify(semantic))!==v.hash)throw new StoreError('Source revision checksum mismatch');this.db.prepare('INSERT OR IGNORE INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES(?,?,?,?,?)').run(v.source_id,v.external_id,v.revision,v.capture_id,v.hash);}
-      for(const rawHead of archive.sourceHeads??[]){const h=rawHead as Record<string,unknown>;if(typeof h.capture_id!=='string'||typeof h.source_id!=='string'||typeof h.external_id!=='string'||typeof h.observed_at!=='string'||!Number.isFinite(Date.parse(h.observed_at))||![0,1].includes(Number(h.deleted)))throw new StoreError('Invalid source pointer');const v=this.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? AND capture_id=?').get(h.source_id,h.external_id,h.capture_id);if(!v)throw new StoreError('Source pointer has no revision');const e=this.evidence([h.capture_id])[0];if(!e||Date.parse(h.observed_at)!==Date.parse(e.capturedAt)||Number(h.deleted)!==Number(e.provenance?.deleted))throw new StoreError('Source pointer metadata mismatch');const priorHead=this.db.prepare('SELECT capture_id,observed_at FROM source_heads WHERE source_id=? AND external_id=?').get(h.source_id,h.external_id) as {capture_id:string;observed_at:string}|undefined;if(priorHead&&Date.parse(priorHead.observed_at)===Date.parse(h.observed_at)&&priorHead.capture_id!==h.capture_id)throw new StoreError('Equal observation times contain conflicting source heads',409);const moved=this.db.prepare('INSERT INTO source_heads(source_id,external_id,capture_id,observed_at,deleted) VALUES(?,?,?,?,?) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,observed_at=excluded.observed_at,deleted=excluded.deleted WHERE excluded.observed_at>source_heads.observed_at').run(h.source_id,h.external_id,h.capture_id,new Date(h.observed_at).toISOString(),Number(h.deleted));if(moved.changes&&priorHead&&priorHead.capture_id!==h.capture_id){this.invalidateMemoryEvidence(priorHead.capture_id);if(h.deleted){this.invalidateConversationAnswers(this.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=?').all(h.source_id,h.external_id).map(row=>String(row.capture_id)),'retired');onSourceHeadMarkedDeleted(this.db,[priorHead.capture_id,h.capture_id]);}recordSupersedeChange(this.db,priorHead.capture_id);}}
+      for(const c of connections){const prior=this.db.prepare(`SELECT config_json AS json FROM sources WHERE id=? AND ${SOURCE_REGISTERED_SQL}`).get(c.id) as {json:string}|undefined;if(prior){const original=JSON.parse(prior.json);if(original.deviceId!==c.deviceId||original.kind!==c.kind)throw new StoreError('Source identity conflict',409);}else upsertRegisteredSource(this.db,{...c,enabled:false});}
+      for(const rawVersion of archive.sourceVersions??[]){const v=rawVersion as Record<string,unknown>;if(typeof v.capture_id!=='string'||typeof v.source_id!=='string'||typeof v.external_id!=='string'||typeof v.revision!=='string'||typeof v.hash!=='string'||!(/^[a-f0-9]{64}$/.test(v.hash)))throw new StoreError('Invalid source revision');const e=this.evidence([v.capture_id])[0];if(!e?.provenance||e.provenance.sourceId!==v.source_id||e.provenance.externalId!==v.external_id||e.provenance.revision!==v.revision||!this.db.prepare(`SELECT id FROM sources WHERE id=? AND ${SOURCE_REGISTERED_SQL}`).get(v.source_id))throw new StoreError('Source revision evidence mismatch');const p=e.provenance;const {observedAt:_,...semantic}=sourceItemSchema.parse({externalId:p.externalId,revision:p.revision,observedAt:e.capturedAt,modifiedAt:p.modifiedAt,title:e.windowTitle,text:p.deleted||p.layer==='reference'?'':e.ocrText,uri:p.uri,kind:e.source,layer:p.layer,mimeType:p.mimeType,calendar:p.calendar,deleted:p.deleted,metadata:p.metadata,document:p.document});if(sha256(JSON.stringify(semantic))!==v.hash)throw new StoreError('Source revision checksum mismatch');const observedIso=new Date(e.capturedAt).toISOString();this.db.prepare("INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_version',?,?,?,1,?,?)").run(sourceVersionId(v.source_id,v.external_id,v.revision),v.source_id,v.external_id,v.capture_id,JSON.stringify({revision:v.revision,hash:v.hash}),observedIso,observedIso);}
+      for(const rawHead of archive.sourceHeads??[]){const h=rawHead as Record<string,unknown>;if(typeof h.capture_id!=='string'||typeof h.source_id!=='string'||typeof h.external_id!=='string'||typeof h.observed_at!=='string'||!Number.isFinite(Date.parse(h.observed_at))||![0,1].includes(Number(h.deleted)))throw new StoreError('Invalid source pointer');const v=this.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND content_text=?").get(h.source_id,h.external_id,h.capture_id);if(!v)throw new StoreError('Source pointer has no revision');const e=this.evidence([h.capture_id])[0];if(!e||Date.parse(h.observed_at)!==Date.parse(e.capturedAt)||Number(h.deleted)!==Number(e.provenance?.deleted))throw new StoreError('Source pointer metadata mismatch');const priorHead=this.db.prepare("SELECT content_text AS capture_id,updated_at AS observed_at FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(h.source_id,h.external_id) as {capture_id:string;observed_at:string}|undefined;if(priorHead&&Date.parse(priorHead.observed_at)===Date.parse(h.observed_at)&&priorHead.capture_id!==h.capture_id)throw new StoreError('Equal observation times contain conflicting source heads',409);const observedIso=new Date(h.observed_at).toISOString();const moved=this.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_head',?,?,'{}',?,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,current=excluded.current,created_at=excluded.created_at,updated_at=excluded.updated_at WHERE excluded.updated_at>connector_sync_state.updated_at").run(sourceHeadId(h.source_id,h.external_id),h.source_id,h.external_id,h.capture_id,Number(h.deleted)?0:1,observedIso,observedIso);if(moved.changes&&priorHead&&priorHead.capture_id!==h.capture_id){this.invalidateMemoryEvidence(priorHead.capture_id);if(h.deleted){this.invalidateConversationAnswers(this.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=?").all(h.source_id,h.external_id).map(row=>String(row.capture_id)),'retired');onSourceHeadMarkedDeleted(this.db,[priorHead.capture_id,h.capture_id]);}recordSupersedeChange(this.db,priorHead.capture_id);}}
       const perceptionRows=z.array(z.object({capture_id:z.string().uuid(),kind:z.literal('ocr'),json:z.string().max(2000000),current:z.number().int().min(0).max(1)})).max(100000).parse(archive.perceptionResults??[]);
       for(const row of perceptionRows){
         const result=z.object({id:z.string().uuid(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),text:z.string().max(100000),inputHash:z.string(),engine:z.string().max(100),engineVersion:z.string().max(100),configRevision:z.string().max(128),generatedAt:z.string().datetime(),transcript:z.unknown()}).parse(JSON.parse(row.json));
@@ -496,12 +496,12 @@ export class EvidenceStore {
     return this.records(rows,true);
   }
   isCurrentEvidence(id:string):boolean {
-    return Boolean(this.db.prepare('SELECT id FROM captures WHERE id=? AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0))').get(id));
+    return Boolean(this.db.prepare(`SELECT id FROM captures WHERE id=? AND ${sourceCaptureCurrentSql('captures.id')}`).get(id));
   }
   currentEvidenceIds(ids:readonly string[]):Set<string> {
     if(!ids.length)return new Set();
     const unique=[...new Set(ids)],found=new Set<string>();
-    const stmt=this.db.prepare('SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?)) AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0))');
+    const stmt=this.db.prepare(`SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?)) AND ${sourceCaptureCurrentSql('captures.id')}`);
     for(let i=0;i<unique.length;i+=500){
       for(const row of stmt.all(JSON.stringify(unique.slice(i,i+500))))found.add(String(row.id));
     }
@@ -523,7 +523,7 @@ export class EvidenceStore {
     if(deleted&&retainPublishedMemory)for(const chunk of this.db.prepare('SELECT id FROM file_chunks WHERE capture_id=?').all(id))this.invalidateMemoryEvidence(String(chunk.id),true,preserveDialogue,true);
     const excerpts=this.db.prepare('SELECT capture_id FROM file_evidence_links WHERE parent_id=?').all(id) as {capture_id:string}[];
     this.db.prepare('DELETE FROM file_evidence_links WHERE parent_id=?').run(id);
-    for(const excerpt of excerpts){this.invalidateMemoryEvidence(excerpt.capture_id,deleted,preserveDialogue,retainPublishedMemory);this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(excerpt.capture_id);if(deleted){const prepared=prepareCaptureDeletion(this.db,[excerpt.capture_id]);this.db.prepare('DELETE FROM captures WHERE id=?').run(excerpt.capture_id);finishCaptureDeletion(this.db,prepared);}}
+    for(const excerpt of excerpts){this.invalidateMemoryEvidence(excerpt.capture_id,deleted,preserveDialogue,retainPublishedMemory);this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text=?").run(excerpt.capture_id);if(deleted){const prepared=prepareCaptureDeletion(this.db,[excerpt.capture_id]);this.db.prepare('DELETE FROM captures WHERE id=?').run(excerpt.capture_id);finishCaptureDeletion(this.db,prepared);}}
 
     // Ordinary revisions and ordinary single-record deletions preserve unrelated
     // insight reports. Explicit privacy erasure removes only reports referencing id.
@@ -608,7 +608,7 @@ export class EvidenceStore {
       ...(record.metadata?.media?{media:record.metadata.media}:{}),
       textPreview:(record.source==='media'?(record.metadata?.media?.sessions.map(s=>[s.title,s.artist,s.appName].filter(Boolean).join(' · ')).join(' / ')||({available:moteText("未观察到媒体会话"),disabled:moteText("媒体采集已关闭"),permission_required:moteText("媒体权限未授予"),unavailable:moteText("媒体信息暂不可用")}[record.metadata?.media?.status??'unavailable'])):record.source==='notification'||record.source==='device_event'?systemEventText(record.metadata):record.ocrText).slice(0,160)};}
   gallery(range:{after:string;before:string;deviceId?:string;appId?:string;cursor?:string;limit:number}, albums:boolean) {
-    const filters=["json_extract(json,'$.source')='screen'",'captured_at>=?','captured_at<?',"(NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id=captures.id) OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id=captures.id AND h.deleted=0) OR id IN (SELECT capture_id FROM file_heads))"];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
+    const filters=["json_extract(json,'$.source')='screen'",'captured_at>=?','captured_at<?',`(${sourceCaptureCurrentSql('captures.id')} OR id IN (SELECT capture_id FROM file_heads))`];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
     if(range.deviceId){filters.push('device_id=?');args.push(range.deviceId);}
     if(range.appId!==undefined){filters.push("COALESCE(json_extract(json,'$.appId'),'')=?");args.push(range.appId);}
     let cursor: {at:string;id:string}|{after:string;deviceId:string;appId:string}|undefined;
@@ -815,7 +815,7 @@ export class EvidenceStore {
     const times={firstCaptureAt:this.db.prepare('SELECT captured_at FROM captures ORDER BY captured_at LIMIT 1').get()?.captured_at??null,lastCaptureAt:this.db.prepare('SELECT captured_at FROM captures ORDER BY captured_at DESC LIMIT 1').get()?.captured_at??null};
     const blob=this.db.prepare('SELECT COUNT(*) blobs,COALESCE(SUM(bytes),0) imageBytes FROM assets WHERE hash IN (SELECT DISTINCT blob_hash FROM captures WHERE blob_hash IS NOT NULL)').get() as {blobs:number;imageBytes:number};
     const indexing=this.db.prepare('SELECT index_status status,COUNT(*) count FROM captures GROUP BY index_status HAVING COUNT(*)>0').all();
-    const physical=this.db.prepare("SELECT value FROM settings WHERE key='physical-storage-snapshot'").get();
+    const physical=this.db.prepare("SELECT value FROM runtime_state WHERE key='physical-storage-snapshot'").get();
     const snapshot=physical?JSON.parse(String(physical.value)):{bytes:0,asOf:null};
     const logicalBytes=this.logicalBytes(options);
     const assetBytes=this.ledger.tableBytes('assets',options),fileBytes=Number(this.db.prepare("SELECT COALESCE(SUM(a.bytes),0) AS n FROM assets a WHERE a.hash IN (SELECT DISTINCT asset_hash FROM items WHERE kind='archived_file' AND asset_hash IS NOT NULL)").get()!.n);
@@ -828,7 +828,7 @@ export class EvidenceStore {
     visit(join(this.directory,'files'));visit(join(this.directory,'source-archive'));
     for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=statSync(join(this.directory,name)).size;}catch{}
     const snapshot={bytes,asOf:new Date().toISOString()};
-    this.db.prepare("INSERT INTO settings VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));return snapshot;
+    this.db.prepare("INSERT INTO runtime_state(key,value) VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));return snapshot;
   }
   /** Non-blocking physical disk scan for the in-process maintenance loop. */
   async measurePhysicalStorageAsync(){
@@ -846,7 +846,7 @@ export class EvidenceStore {
     await visit(join(this.directory,'source-archive'));
     for(const name of ['mote.sqlite','mote.sqlite-wal'])try{bytes+=(await stat(join(this.directory,name))).size;}catch{}
     const snapshot={bytes,asOf:new Date().toISOString()};
-    if(this.db.isOpen)this.db.prepare("INSERT INTO settings VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));
+    if(this.db.isOpen)this.db.prepare("INSERT INTO runtime_state(key,value) VALUES('physical-storage-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(snapshot));
     return snapshot;
   }
   exportArchive(maxBytes:number) {
@@ -862,7 +862,7 @@ export class EvidenceStore {
     const captures=rows.map(row=>{const c=JSON.parse(row.json);return {...c,receivedAt:row.received_at,...(row.blob_hash?{imageMime:row.mime,imageBase64:this.readBlob(row.blob_hash).toString('base64')}:{}),blobHash:row.blob_hash};});
     const memoryDeletions=this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletions'").get()?exportMemoryDeletions(this,{read:ids=>this.evidence([...ids])}):[];
     const memoryOriginalReleases=releasedMemoryOriginalsSchema.parse(this.db.prepare("SELECT id,json FROM memory_provider_evidence_revocations WHERE json_type(json,'$.releasedOriginal')='object'").all().map(row=>({id:String(row.id),release:JSON.parse(String(row.json)).releasedOriginal})));
-    const archive={materials:exportPortableMaterials(this),memoryDeletions,memoryOriginalReleases,todos:this.db.prepare('SELECT json,request_hash FROM todos ORDER BY id').all().map(row=>({...JSON.parse(String(row.json)),requestHash:row.request_hash})),perceptionResults:this.db.prepare("SELECT item_id AS capture_id,revision AS kind,metadata_json AS json,current FROM item_outputs WHERE kind='perception_result' AND revision='ocr'").all(),version:2,exportedAt:new Date().toISOString(),captures,sources:(this.db.prepare('SELECT json FROM source_connections').all() as {json:string}[]).map(r=>JSON.parse(r.json)),sourceVersions:this.db.prepare('SELECT * FROM source_versions WHERE capture_id IN (SELECT id FROM captures)').all(),sourceHeads:this.db.prepare('SELECT * FROM source_heads WHERE capture_id IN (SELECT id FROM captures)').all(),memories:(this.db.prepare('SELECT json FROM memories').all() as {json:string}[]).map(r=>JSON.parse(r.json)),files:archivedFiles.exportPortable(),captureFiles:this.db.prepare("SELECT item_id AS captureId,content_text AS fileId FROM file_control_state WHERE kind='capture_file' ORDER BY item_id,content_text").all()};
+    const archive={materials:exportPortableMaterials(this),memoryDeletions,memoryOriginalReleases,todos:this.db.prepare('SELECT json,request_hash FROM todos ORDER BY id').all().map(row=>({...JSON.parse(String(row.json)),requestHash:row.request_hash})),perceptionResults:this.db.prepare("SELECT item_id AS capture_id,revision AS kind,metadata_json AS json,current FROM item_outputs WHERE kind='perception_result' AND revision='ocr'").all(),version:2,exportedAt:new Date().toISOString(),captures,sources:(this.db.prepare(`SELECT config_json AS json FROM sources WHERE ${SOURCE_REGISTERED_SQL}`).all() as {json:string}[]).map(r=>JSON.parse(r.json)),sourceVersions:this.db.prepare("SELECT item_id AS source_id,revision AS external_id,json_extract(metadata_json,'$.revision') AS revision,content_text AS capture_id,json_extract(metadata_json,'$.hash') AS hash FROM connector_sync_state WHERE kind='source_version' AND content_text IN (SELECT id FROM captures)").all(),sourceHeads:this.db.prepare("SELECT item_id AS source_id,revision AS external_id,content_text AS capture_id,updated_at AS observed_at,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND content_text IN (SELECT id FROM captures)").all(),memories:(this.db.prepare('SELECT json FROM memories').all() as {json:string}[]).map(r=>JSON.parse(r.json)),files:archivedFiles.exportPortable(),captureFiles:this.db.prepare("SELECT item_id AS captureId,content_text AS fileId FROM file_control_state WHERE kind='capture_file' ORDER BY item_id,content_text").all()};
     if(Buffer.byteLength(JSON.stringify(archive))>maxBytes)throw new StoreError('Expanded archive exceeds the export limit; use npm run backup',413);
     return archive;
   }
@@ -881,7 +881,7 @@ export class EvidenceStore {
     if(result.changes){
       this.db.prepare("DELETE FROM file_control_state WHERE item_id=? AND kind='capture_file'").run(id);
       this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,'delete',new Date().toISOString());
-      this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
+      this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text=?").run(id);
       onSourceHeadMarkedDeleted(this.db,[id]);
       bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);
     }
@@ -913,7 +913,7 @@ export class EvidenceStore {
       const prepared=prepareCaptureDeletion(this.db,removed.map(r=>r.id),{removeQuestionLinks:true,removeExports:true});
       this.db.prepare('DELETE FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions)').run(before);
       finishCaptureDeletion(this.db,prepared);
-      if(removed.length){this.db.exec('UPDATE source_heads SET deleted=1 WHERE capture_id NOT IN (SELECT id FROM captures)');onSourceHeadMarkedDeleted(this.db,removed.map(r=>r.id));bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);}this.db.exec('COMMIT');if(removed.length)this.invalidation.onItemsDeleted({captureIds:removed.map(r=>r.id)});this.sweep();this.archive.collect();return removed.length;
+      if(removed.length){this.db.exec("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text NOT IN (SELECT id FROM captures)");onSourceHeadMarkedDeleted(this.db,removed.map(r=>r.id));bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);}this.db.exec('COMMIT');if(removed.length)this.invalidation.onItemsDeleted({captureIds:removed.map(r=>r.id)});this.sweep();this.archive.collect();return removed.length;
     }catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}throw e;}
   }
   /** Context-history invalidation now runs explicitly inside

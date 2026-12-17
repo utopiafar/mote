@@ -11,7 +11,7 @@ function pluginControlSchema(db:DatabaseSync){db.exec(`
     DROP TABLE IF EXISTS plugin_commands;
     DROP TABLE IF EXISTS plugin_control_receipts;
     DROP TABLE IF EXISTS plugin_build_instances;
-    INSERT OR IGNORE INTO settings(key,value) VALUES('plugin-center-revision','1');
+    INSERT OR IGNORE INTO runtime_state(key,value) VALUES('plugin-center-revision','1');
   `);}
 
 /** One vault transaction owns CAS, intent identity and its acknowledgement.
@@ -19,8 +19,8 @@ function pluginControlSchema(db:DatabaseSync){db.exec(`
  * These feature-owned tables install before app.ready(). */
 class PluginControlStore {
   constructor(private readonly store:Store){installSchemaPlan(store.db,[pluginControlSchemaInstallation]);}
-  revision(){return Number(this.store.db.prepare("SELECT value FROM settings WHERE key='plugin-center-revision'").get()!.value);}
-  bump(){this.store.db.prepare("UPDATE settings SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='plugin-center-revision'").run();}
+  revision(){return Number(this.store.db.prepare("SELECT value FROM runtime_state WHERE key='plugin-center-revision'").get()!.value);}
+  bump(){this.store.db.prepare("UPDATE runtime_state SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='plugin-center-revision'").run();}
   command(kind:string,input:PluginCommand,revision:()=>number,apply:()=>void){
     const fingerprint=sha256(JSON.stringify({kind,...input})),db=this.store.db;db.exec('BEGIN IMMEDIATE');
     try{

@@ -66,8 +66,8 @@ function normalizePhone(value:string):string{
 }
 
 function parseMarks(db:DatabaseSync,fingerprint:string):Set<string>{
-  if(!tableExists(db,'settings'))return new Set();
-  const row=db.prepare('SELECT value FROM settings WHERE key=?').get(REPROCESS_MARKS_SETTINGS_KEY) as {value:string}|undefined;
+  if(!tableExists(db,'runtime_state'))return new Set();
+  const row=db.prepare('SELECT value FROM runtime_state WHERE key=?').get(REPROCESS_MARKS_SETTINGS_KEY) as {value:string}|undefined;
   if(!row?.value)return new Set();
   try{
     const parsed=JSON.parse(row.value) as Partial<ReprocessMarks>;
@@ -81,7 +81,7 @@ function parseMarks(db:DatabaseSync,fingerprint:string):Set<string>{
 /** Persist completed candidate keys for the given identity fingerprint.
  * Stored in `settings` (runtime/profile marker, never inside derived-output tables). */
 export function recordIdentityReprocessCompleted(db:DatabaseSync,fingerprint:string,keys:readonly string[]):void{
-  if(!keys.length||!tableExists(db,'settings'))return;
+  if(!keys.length||!tableExists(db,'runtime_state'))return;
   const existing=parseMarks(db,fingerprint);
   let changed=false;
   for(const key of keys){
@@ -92,7 +92,7 @@ export function recordIdentityReprocessCompleted(db:DatabaseSync,fingerprint:str
   }
   if(!changed)return;
   const payload:ReprocessMarks={fingerprint,completedKeys:[...existing].slice(-50000)};
-  db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+  db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(REPROCESS_MARKS_SETTINGS_KEY,JSON.stringify(payload));
 }
 
@@ -204,11 +204,11 @@ export function scanIdentityReprocessCandidates(
   const hasMaterialBlockPayloads=tableExists(db,'material_block_payloads')&&tableExists(db,'material_blocks');
   const hasCaptures=tableExists(db,'captures');
   const hasFileChunks=tableExists(db,'file_chunks');
-  const hasSources=tableExists(db,'source_connections');
+  const hasSources=tableExists(db,'sources');
 
   const sourceNames=new Map<string,string>();
   if(hasSources){
-    for(const row of db.prepare("SELECT id,json_extract(json,'$.name') AS name FROM source_connections").all() as {id:string;name:string|null}[]){
+    for(const row of db.prepare("SELECT id,json_extract(config_json,'$.name') AS name FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").all() as {id:string;name:string|null}[]){
       sourceNames.set(String(row.id),row.name?.trim()||String(row.id));
     }
   }

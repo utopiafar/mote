@@ -12,5 +12,5 @@ export const importCreateRequestsSchemaInstallation={owner:'import',requires:[],
 
 function importUploadsSchema(db:DatabaseSync){db.exec('DROP TABLE IF EXISTS import_upload_parts; DROP TABLE IF EXISTS import_uploads;');}
 function importIntakeOverridesSchema(db:DatabaseSync){installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS image_intake_overrides;');}
-function importJobsSchema(db:DatabaseSync){db.exec('CREATE TABLE IF NOT EXISTS import_jobs(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,json TEXT NOT NULL)');}
+function importJobsSchema(db:DatabaseSync){installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS import_jobs;');}
 function importCreateRequestsSchema(db:DatabaseSync){db.exec('CREATE TABLE IF NOT EXISTS import_create_requests(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,job_id TEXT NOT NULL)');}

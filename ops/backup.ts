@@ -76,8 +76,10 @@ try {
   try {
     const hasTableSrc=(name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
     const hasSettings=hasTableSrc('settings');
+    const hasRuntimeState=hasTableSrc('runtime_state');
     const isV2=hasTableSrc('schema_meta')&&db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value==='2';
-    const isEpoch7=hasSettings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7';
+    const isEpoch7=(hasRuntimeState&&db.prepare("SELECT value FROM runtime_state WHERE key='backend_epoch'").get()?.value==='7')
+      ||(hasSettings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7');
     if(!isV2&&!isEpoch7)throw new Error('Unsupported Mote vault epoch. Back up older vaults with their matching older binary or a stopped full-directory copy. Existing source data was preserved.');
     if(hasLegacyEncryptedSqliteState(db))throw new Error(LEGACY_ENCRYPTION_ERROR);
     const assets=hasTableSrc('asset_references')
@@ -116,6 +118,20 @@ try {
         // interrupted work can resume. Interactive model calls are never replayed.
         if(hasTable('execution_steps'))snapshot.exec("UPDATE execution_steps SET lease_until=0,fence=NULL WHERE state='running'");
         if(hasTable('run_execution_owners'))snapshot.exec('DELETE FROM run_execution_owners');
+        if(hasTable('runtime_state')){
+          const jobs = snapshot.prepare("SELECT key,value AS json FROM runtime_state WHERE key LIKE 'import_job:%'").all() as {key:string;json:string}[];
+          for (const row of jobs) {
+            const job=JSON.parse(row.json);
+            delete job.workspace;delete job.inputs;
+            if(job.status!=='completed'){
+              delete job.manifestHash;
+              job.status=job.blockedArchive?'failed':'queued';job.processingStatus=job.blockedArchive?'blocked':'archived';job.failurePhase='prepare';
+              job.progress={total:0,processed:0,imported:0,duplicates:0};delete job.preview;delete job.dispositions;
+              if(!job.blockedArchive)job.error='Restored backup: original files are retained. Analyze this import again and review a new preview before continuing.';
+            }
+            snapshot.prepare('UPDATE runtime_state SET value=? WHERE key=?').run(JSON.stringify(job),row.key);
+          }
+        }
         if(hasTable('import_jobs')){
           const jobs = snapshot.prepare('SELECT id,json FROM import_jobs').all() as {id:string;json:string}[];
           for (const row of jobs) {

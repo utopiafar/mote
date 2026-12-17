@@ -27,7 +27,7 @@ test('opening a current vault waits for an existing process lock before its firs
   const writer=spawn(process.execPath,['--input-type=module','-e',String.raw`
     import {DatabaseSync} from 'node:sqlite';
     const db=new DatabaseSync(process.argv[1]);db.exec('BEGIN EXCLUSIVE');
-    db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run('generated-open-lock','committed-before-open');
+    db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?)').run('generated-open-lock','committed-before-open');
     process.send('locked');
     process.once('message',()=>setTimeout(()=>{db.exec('COMMIT');db.close();process.disconnect();},100));
   `,path],{stdio:['ignore','ignore','pipe','ipc'],env:{PATH:process.env.PATH}});
@@ -39,11 +39,11 @@ test('opening a current vault waits for an existing process lock before its firs
     writer.once('error',reject);writer.once('exit',()=>reject(Error(stderr||'Generated writer exited before locking')));
   });
   const probe=new DatabaseSync(path);
-  try{assert.throws(()=>probe.prepare('SELECT value FROM settings').get(),{errcode:5});}finally{probe.close();}
+  try{assert.throws(()=>probe.prepare('SELECT value FROM runtime_state').get(),{errcode:5});}finally{probe.close();}
   // Release only after proving the lock is held. The new Store must wait on
   // that same lock rather than failing before its configured busy handler exists.
   writer.send('release');reopened=new Store(directory);
-  assert.equal(reopened.db.prepare('SELECT value FROM settings WHERE key=?').get('generated-open-lock')!.value,'committed-before-open');
+  assert.equal(reopened.db.prepare('SELECT value FROM runtime_state WHERE key=?').get('generated-open-lock')!.value,'committed-before-open');
   assert.equal(await exited,0,stderr);
 });
 test('pre-created storage and restored databases gain private permissions before use',t=>{
@@ -186,7 +186,7 @@ test('opening a legacy encrypted vault or reading an .aes object fails closed wi
   const objectDir=join(store.assets.directory,saved.blobHash!);
   rmSync(join(objectDir,'0.plain'));writeFileSync(join(objectDir,'0.aes'),Buffer.from('legacy-ciphertext'));
   assert.throws(()=>store.image(f.id),/decrypt-legacy-vault\.mjs/);
-  store.db.prepare("INSERT INTO settings(key,value) VALUES('content-key-id',?)").run('ab'.repeat(32));
+  store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('content-key-id',?)").run('ab'.repeat(32));
   store.close();
   assert.throws(()=>new Store(directory),/decrypt-legacy-vault\.mjs/);
 });

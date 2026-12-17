@@ -47,19 +47,19 @@ export class CaptureRawReader implements RawReader {
 
   private permitted(check:()=>boolean):boolean {try{return check()===true;}catch{return false;}}
   private sourceExists(sourceId:string):boolean {
-    return Boolean(this.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId));
+    return Boolean(this.store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId));
   }
   private currentByItem(sourceId:string,externalId:string):CurrentRow|undefined {
-    return this.store.db.prepare(`SELECT h.source_id,h.external_id,h.capture_id,h.observed_at,v.revision,v.hash,c.json,c.received_at
-      FROM source_heads h JOIN source_versions v ON v.source_id=h.source_id AND v.external_id=h.external_id AND v.capture_id=h.capture_id
-      JOIN captures c ON c.id=h.capture_id
-      WHERE h.source_id=? AND h.external_id=? AND h.deleted=0`).get(sourceId,externalId) as CurrentRow|undefined;
+    return this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.json,c.received_at
+      FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
+      JOIN captures c ON c.id=h.content_text
+      WHERE h.kind='source_head' AND h.item_id=? AND h.revision=? AND h.current=1`).get(sourceId,externalId) as CurrentRow|undefined;
   }
   private currentByCapture(captureId:string):CurrentRow|undefined {
-    return this.store.db.prepare(`SELECT h.source_id,h.external_id,h.capture_id,h.observed_at,v.revision,v.hash,c.json,c.received_at
-      FROM source_heads h JOIN source_versions v ON v.source_id=h.source_id AND v.external_id=h.external_id AND v.capture_id=h.capture_id
-      JOIN captures c ON c.id=h.capture_id
-      WHERE h.capture_id=? AND h.deleted=0`).get(captureId) as CurrentRow|undefined;
+    return this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.json,c.received_at
+      FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
+      JOIN captures c ON c.id=h.content_text
+      WHERE h.kind='source_head' AND h.content_text=? AND h.current=1`).get(captureId) as CurrentRow|undefined;
   }
   private authorized(row:CurrentRow):boolean {
     return this.sourceExists(row.source_id)&&this.permitted(()=>this.access.mayReadSource(row.source_id))&&
@@ -99,7 +99,7 @@ export class CaptureRawReader implements RawReader {
     if(request.length>MAX_RAW_READ_BYTES)return {status:'limit_exceeded',maxBytes:MAX_RAW_READ_BYTES};
     const id=captureRef.exec(ref)?.[1];if(!id)return {status:'missing'};
     const row=this.currentByCapture(id);
-    if(!row)return {status:this.store.db.prepare('SELECT 1 FROM source_versions WHERE capture_id=?').get(id)?'unavailable':'missing'};
+    if(!row)return {status:this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND content_text=?").get(id)?'unavailable':'missing'};
     if(!this.authorized(row))return {status:'unavailable'};
     const record=this.record(row);if(!record)return {status:'unavailable'};
     const bytes=Buffer.from(JSON.stringify(record)),totalBytes=bytes.length;
@@ -119,9 +119,9 @@ export class CaptureRawReader implements RawReader {
     const cursor=request.cursor?parseRawPageCursor(request.cursor):undefined;
     if(request.cursor&&!cursor||cursor&&cursor.collectionRef!==request.collectionRef)return {status:'invalid_cursor'};
     const offset=cursor?.offset??0,items:{ref:RawRef;observedAt:string}[]=[],hash=createHash('sha256').update(request.collectionRef);let total=0;
-    const rows=this.store.db.prepare(`SELECT h.source_id,h.external_id,h.capture_id,h.observed_at,v.revision,v.hash,c.json,c.received_at
-      FROM source_heads h JOIN source_versions v ON v.source_id=h.source_id AND v.external_id=h.external_id AND v.capture_id=h.capture_id
-      JOIN captures c ON c.id=h.capture_id WHERE h.source_id=? AND h.deleted=0 AND json_extract(c.json,'$.source')=? ORDER BY h.external_id`).iterate(collection.sourceId,collection.kind);
+    const rows=this.store.db.prepare(`SELECT h.item_id AS source_id,h.revision AS external_id,h.content_text AS capture_id,h.updated_at AS observed_at,json_extract(v.metadata_json,'$.revision') AS revision,json_extract(v.metadata_json,'$.hash') AS hash,c.json,c.received_at
+      FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.item_id=h.item_id AND v.revision=h.revision AND v.content_text=h.content_text
+      JOIN captures c ON c.id=h.content_text WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 AND json_extract(c.json,'$.source')=? ORDER BY h.revision`).iterate(collection.sourceId,collection.kind);
     for(const raw of rows){const row=raw as unknown as CurrentRow;
       if(!this.permitted(()=>this.access.mayReadGroup(row.source_id,row.external_id))||!this.record(row))continue;
       hash.update(JSON.stringify([row.external_id,row.capture_id,row.observed_at]));

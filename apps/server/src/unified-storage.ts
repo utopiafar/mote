@@ -111,6 +111,36 @@ export const RETIRED_ARTIFACT_TABLES_DROP_SQL=`
   DROP TABLE IF EXISTS item_artifacts;
 `;
 
+export const SOURCES_DDL=`
+  CREATE TABLE IF NOT EXISTS sources(
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    device_id TEXT,
+    platform TEXT NOT NULL DEFAULT 'other',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    excluded INTEGER NOT NULL DEFAULT 0,
+    owner_account_json TEXT,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sources_kind ON sources(kind);
+`;
+
+export const RETIRED_U4_1_TABLES=[
+  'source_connections',
+  'source_heads',
+  'source_versions',
+  'settings',
+  'import_jobs',
+  'action_jobs',
+  'assistant_change_work',
+  'material_memory_requests',
+] as const;
+
+export const RETIRED_U4_1_TABLES_DROP_SQL=RETIRED_U4_1_TABLES.map(table=>`DROP TABLE IF EXISTS ${table};`).join('\n  ');
+
 export const RUNTIME_STATE_DDL=`
   CREATE TABLE IF NOT EXISTS runtime_state(
     key TEXT PRIMARY KEY,
@@ -172,6 +202,7 @@ export const PIPELINE_WORK_QUEUE_KINDS=[
   'image_backfill',
   'material_index_request',
   'material_mem_revocation',
+  'material_memory_request',
   'source_pipeline_work',
   'ctx_dirty',
   'file_step',
@@ -180,6 +211,8 @@ export const PIPELINE_WORK_QUEUE_KINDS=[
   'mo_digest',
   'mo_backfill',
   'topic_batch',
+  'action_job',
+  'assistant_change_work',
 ] as const;
 
 export const CONNECTOR_SYNC_STATE_KINDS=[
@@ -189,6 +222,8 @@ export const CONNECTOR_SYNC_STATE_KINDS=[
   'source_pipeline_binding',
   'source_pipeline_config',
   'source_archive_version',
+  'source_head',
+  'source_version',
   'file_forgotten',
 ] as const;
 
@@ -269,8 +304,22 @@ const CONTROL_AND_QUEUE_TABLES_DDL=`
     CREATE INDEX IF NOT EXISTS pipeline_work_queue_pjob_active ON pipeline_work_queue(item_id,kind,content_text) WHERE kind='perception_job' AND content_text IN ('waiting','blocked','failed','stale');
     CREATE INDEX IF NOT EXISTS pipeline_work_queue_ctx_dirty_pending ON pipeline_work_queue(kind,content_text,updated_at) WHERE kind='ctx_dirty' AND content_text='';
     CREATE INDEX IF NOT EXISTS pipeline_work_queue_spw_active ON pipeline_work_queue(kind,revision,updated_at) WHERE kind='source_pipeline_work' AND revision IN ('pending','blocked','failed');
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_acw_material ON pipeline_work_queue(json_extract(metadata_json,'$.material_id')) WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.material_id') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_acw_capture ON pipeline_work_queue(json_extract(metadata_json,'$.capture_id')) WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_acw_started ON pipeline_work_queue(revision) WHERE kind='assistant_change_work' AND revision!='';
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_acw_unclaimed ON pipeline_work_queue(CAST(json_extract(metadata_json,'$.last_at') AS INTEGER) DESC,id) WHERE kind='assistant_change_work' AND revision='' AND current=1;
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_mmr_input ON pipeline_work_queue(content_text,revision,item_id) WHERE kind='material_memory_request';
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_mmr_job ON pipeline_work_queue(json_extract(metadata_json,'$.job_id')) WHERE kind='material_memory_request' AND json_extract(metadata_json,'$.job_id') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_mmr_due ON pipeline_work_queue(CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER),json_extract(metadata_json,'$.job_id')) WHERE kind='material_memory_request';
+    CREATE INDEX IF NOT EXISTS pipeline_work_queue_mmr_dormant_err ON pipeline_work_queue(CAST(json_extract(metadata_json,'$.ready_at') AS INTEGER),item_id,revision) WHERE kind='material_memory_request' AND current=1 AND json_extract(metadata_json,'$.job_id') IS NOT NULL AND json_extract(metadata_json,'$.error') IS NOT NULL;
   `)}
-  ${scopedRecordTable('connector_sync_state',CONNECTOR_SYNC_STATE_KINDS)}
+  ${scopedRecordTable('connector_sync_state',CONNECTOR_SYNC_STATE_KINDS,`
+    CREATE INDEX IF NOT EXISTS connector_sync_state_sh_capture ON connector_sync_state(content_text,current) WHERE kind='source_head';
+    CREATE INDEX IF NOT EXISTS connector_sync_state_sh_ext ON connector_sync_state(item_id,revision,current) WHERE kind='source_head';
+    CREATE UNIQUE INDEX IF NOT EXISTS connector_sync_state_sv_capture ON connector_sync_state(content_text) WHERE kind='source_version';
+    CREATE INDEX IF NOT EXISTS connector_sync_state_sv_ext ON connector_sync_state(item_id,revision) WHERE kind='source_version';
+    CREATE INDEX IF NOT EXISTS connector_sync_state_sv_rev ON connector_sync_state(item_id,revision,json_extract(metadata_json,'$.revision')) WHERE kind='source_version';
+  `)}
   ${scopedRecordTable('outbound_exports',OUTBOUND_EXPORTS_KINDS)}
   ${scopedRecordTable('memory_phase_drafts',['memory_phase_output'],`
     CREATE INDEX IF NOT EXISTS memory_phase_drafts_rev_content ON memory_phase_drafts(revision,content_text);
@@ -297,6 +346,7 @@ const CONTROL_AND_QUEUE_TABLES_DDL=`
 
 export function installUnifiedStorageSchema(db:DatabaseSync){
   db.exec(`
+    ${SOURCES_DDL}
     CREATE TABLE IF NOT EXISTS assets(
       hash TEXT PRIMARY KEY,
       bytes INTEGER NOT NULL,
@@ -373,6 +423,7 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     DROP TABLE IF EXISTS material_owner_declarations;
     ${RETIRED_DEPENDENCY_TABLES_DROP_SQL}
     ${RETIRED_ARTIFACT_TABLES_DROP_SQL}
+    ${RETIRED_U4_1_TABLES_DROP_SQL}
   `);
   // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
   if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){
@@ -382,6 +433,46 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
 
 export function ftsQuote(term:string):string{
   return '"'+term.replaceAll('"','""')+'"';
+}
+
+export const SOURCE_REGISTERED_SQL="json_extract(config_json,'$.id') IS NOT NULL";
+export const sourceRegisteredSql=(alias?:string)=>alias?`json_extract(${alias}.config_json,'$.id') IS NOT NULL`:SOURCE_REGISTERED_SQL;
+export const sourceHeadId=(sourceId:string,externalId:string)=>`sh:${JSON.stringify([sourceId,externalId])}`;
+export const sourceVersionId=(sourceId:string,externalId:string,revision:string)=>`sv:${JSON.stringify([sourceId,externalId,revision])}`;
+export const sourceCaptureCurrentSql=(captureExpr:string)=>
+  `(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=${captureExpr}) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=${captureExpr} AND h.current=1))`;
+export const IMPORT_JOB_KEY_PREFIX='import_job:';
+export const importJobKey=(id:string)=>`${IMPORT_JOB_KEY_PREFIX}${id}`;
+export const actionJobId=(key:string)=>`aj:${key}`;
+export const assistantChangeWorkId=(key:string)=>`acw:${key}`;
+export const materialMemoryRequestId=(materialId:string,scope:string)=>`mmr:${JSON.stringify([materialId,scope])}`;
+
+/** Upsert a registered SourceConnection into Clean v2 `sources` while preserving `excluded`. */
+export function upsertRegisteredSource(db:DatabaseSync,source:Record<string,unknown>):void{
+  const id=String(source.id);
+  const kind=String(source.kind??'custom');
+  const name=String(source.name??id);
+  const deviceId=typeof source.deviceId==='string'?source.deviceId:null;
+  const platform=String(source.platform??'other');
+  const enabled=source.enabled===false?0:1;
+  const ownerAccountJson=source.ownerAccount&&typeof source.ownerAccount==='object'?JSON.stringify(source.ownerAccount):null;
+  const now=new Date().toISOString();
+  const createdAt=typeof source.createdAt==='string'&&source.createdAt?source.createdAt:now;
+  const updatedAt=typeof source.updatedAt==='string'&&source.updatedAt?source.updatedAt:now;
+  const configJson=JSON.stringify(source);
+  db.prepare(`
+    INSERT INTO sources(id,kind,name,device_id,platform,enabled,excluded,owner_account_json,config_json,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,0,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET
+      kind=excluded.kind,
+      name=excluded.name,
+      device_id=excluded.device_id,
+      platform=excluded.platform,
+      enabled=excluded.enabled,
+      owner_account_json=excluded.owner_account_json,
+      config_json=excluded.config_json,
+      updated_at=excluded.updated_at
+  `).run(id,kind,name,deviceId,platform,enabled,ownerAccountJson,configJson,createdAt,updatedAt);
 }
 
 export function insertItemFts(db:DatabaseSync,itemId:string,kind:string,title:string,body:string){
@@ -426,20 +517,7 @@ export function installV2CoreOverlay(db:DatabaseSync){
       updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
 
-    CREATE TABLE IF NOT EXISTS sources(
-      id TEXT PRIMARY KEY,
-      kind TEXT NOT NULL,
-      name TEXT NOT NULL DEFAULT '',
-      device_id TEXT,
-      platform TEXT NOT NULL DEFAULT 'other',
-      enabled INTEGER NOT NULL DEFAULT 1,
-      excluded INTEGER NOT NULL DEFAULT 0,
-      owner_account_json TEXT,
-      config_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS sources_kind ON sources(kind);
+    ${SOURCES_DDL}
 
     CREATE TABLE IF NOT EXISTS item_outputs(
       id TEXT PRIMARY KEY,
@@ -521,20 +599,7 @@ export function installV2StorageSchema(db:DatabaseSync){
       created_at TEXT NOT NULL DEFAULT ''
     );
 
-    CREATE TABLE IF NOT EXISTS sources(
-      id TEXT PRIMARY KEY,
-      kind TEXT NOT NULL,
-      name TEXT NOT NULL DEFAULT '',
-      device_id TEXT,
-      platform TEXT NOT NULL DEFAULT 'other',
-      enabled INTEGER NOT NULL DEFAULT 1,
-      excluded INTEGER NOT NULL DEFAULT 0,
-      owner_account_json TEXT,
-      config_json TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS sources_kind ON sources(kind);
+    ${SOURCES_DDL}
 
     CREATE TABLE IF NOT EXISTS items(
       id TEXT PRIMARY KEY,

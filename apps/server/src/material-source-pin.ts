@@ -14,7 +14,7 @@ export const materialSourcePinSchema=z.discriminatedUnion('kind',[
 export type MaterialSourcePin=z.infer<typeof materialSourcePinSchema>;
 
 function sourceHead(store:Store,materials:MaterialStore,material:MaterialRecord):string|undefined {
-  const head=store.db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?')
+  const head=store.db.prepare("SELECT content_text AS capture_id,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?")
     .get(material.origin.sourceId,material.origin.externalId) as {capture_id:string;deleted:number}|undefined;
   if(!head||head.deleted||!store.isCurrentEvidence(head.capture_id))return;
   let found=false;const hasAttachments=Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get());

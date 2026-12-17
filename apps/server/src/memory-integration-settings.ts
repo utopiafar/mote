@@ -13,15 +13,15 @@ const settingKey='memory-integration-selection';
 export class MemoryIntegrationSettings {
   onApplied?:(through:number)=>void;
   constructor(private store:Store,private strategies:MemoryStrategies){
-    if(!store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(settingKey))this.save(this.newSelection(strategies.resolveIntegration(defaultMemoryIntegrationRecipe).binding));
+    if(!store.db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(settingKey))this.save(this.newSelection(strategies.resolveIntegration(defaultMemoryIntegrationRecipe).binding));
   }
   private latest(){
     if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'").get())return 0;
     return Number(this.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM memory_events WHERE kind='memory_event' AND revision='memory'").get()!.n);
   }
   private newSelection(binding:MemoryIntegrationSelection['binding']):MemoryIntegrationSelection{return {activation:randomUUID(),afterSequence:this.latest(),binding};}
-  private save(value:MemoryIntegrationSelection){const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingKey,json);}
-  selection(){return memoryIntegrationSelectionSchema.parse(JSON.parse(String(this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(settingKey)!.value)));}
+  private save(value:MemoryIntegrationSelection){const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingKey,json);}
+  selection(){return memoryIntegrationSelectionSchema.parse(JSON.parse(String(this.store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(settingKey)!.value)));}
   view(){const selection=this.selection();let available=false;if(selection.binding)try{this.strategies.resolvePinnedIntegration(selection.binding);available=true;}catch{}return {...selection,available};}
   current(selection:MemoryIntegrationSelection){return JSON.stringify(this.selection())===JSON.stringify(selection);}
   configure(raw:unknown){

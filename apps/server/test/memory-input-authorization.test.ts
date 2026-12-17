@@ -31,7 +31,7 @@ test('receipt grants are immutable, scoped, transactional and recover only their
   store.db.exec('BEGIN IMMEDIATE');grants.receive({sourceId:'source',inputKey:'rolled-back'});store.db.exec('ROLLBACK');
   assert.equal(grants.available('source','rolled-back'),false);
   store.logicalBytes();assert.ok(store.tableBytes('memory_input_authorizations')>0);
-  store.db.prepare('DELETE FROM source_connections WHERE id=?').run('source');
+  store.db.prepare('DELETE FROM sources WHERE id=?').run('source');
   assert.equal(store.db.prepare('SELECT count(*) n FROM memory_input_authorizations').get()!.n,0,'source erasure propagates to grants');
   assert.equal(store.tableBytes('memory_input_authorizations'),0);
 });

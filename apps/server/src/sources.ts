@@ -9,6 +9,7 @@ import {SourceContextStore} from './source-context.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
 import {deleteSourceConnectionInTransaction,onSourceConnectionChanged,onSourceHeadMarkedDeleted,recordSupersedeChange} from './retirement-hooks.js';
+import {SOURCE_REGISTERED_SQL,sourceHeadId,sourceVersionId,upsertRegisteredSource} from './unified-storage.js';
 
 const uuid=(text:string)=>{const h=createHash('sha256').update(text).digest('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;};
 type Head={capture_id:string;observed_at:string;deleted:number};
@@ -34,10 +35,10 @@ export class SourceStore {
     try{authorize?.();const result=write();authorize?.();if(own)db.exec('COMMIT');return result;}
     catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
-  listSources():SourceConnection[]{return (this.store.db.prepare('SELECT json FROM source_connections ORDER BY id').all() as {json:string}[]).map(r=>this.present(JSON.parse(r.json)));}
-  getSource(id:string):SourceConnection {const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(id) as {json:string}|undefined;if(!row)throw new StoreError('Source not found',404);return this.present(JSON.parse(row.json));}
+  listSources():SourceConnection[]{return (this.store.db.prepare(`SELECT config_json AS json FROM sources WHERE ${SOURCE_REGISTERED_SQL} ORDER BY id`).all() as {json:string}[]).map(r=>this.present(JSON.parse(r.json)));}
+  getSource(id:string):SourceConnection {const row=this.store.db.prepare(`SELECT config_json AS json FROM sources WHERE id=? AND ${SOURCE_REGISTERED_SQL}`).get(id) as {json:string}|undefined;if(!row)throw new StoreError('Source not found',404);return this.present(JSON.parse(row.json));}
   register(raw:unknown,authorize?:(source:SourceRegistration)=>void):SourceConnection {
-    const input=sourceConnectionSchema.parse(raw),row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(input.id) as {json:string}|undefined,existing=row?this.present(JSON.parse(row.json)):undefined;
+    const input=sourceConnectionSchema.parse(raw),row=this.store.db.prepare(`SELECT config_json AS json FROM sources WHERE id=? AND ${SOURCE_REGISTERED_SQL}`).get(input.id) as {json:string}|undefined,existing=row?this.present(JSON.parse(row.json)):undefined;
     return this.control(()=>{
     if(input.syncScopeVersion!==undefined||input.syncPolicyVersion!==undefined)throw new StoreError('Source synchronization version is read-only',403);
     if(input.ownerAccount)throw new StoreError('Source owner account is host-managed metadata',403);
@@ -107,7 +108,7 @@ export class SourceStore {
   }
   private save(value:SourceConnection,previous?:SourceConnection){
     const {capabilities,...persisted}=value;
-    this.store.db.prepare('INSERT INTO source_connections(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(value.id,JSON.stringify(persisted));
+    upsertRegisteredSource(this.store.db,persisted as unknown as Record<string,unknown>);
     if(previous)onSourceConnectionChanged(this.store.db,value.id,previous,persisted);
     bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     if(previous&&(previous.enabled!==value.enabled||previous.retention!==value.retention||previous.syncScopeVersion!==value.syncScopeVersion||
@@ -140,12 +141,12 @@ export class SourceStore {
     const p=c.provenance!;return {sourceId:p.sourceId,externalId:p.externalId,revision:p.revision,observedAt:c.capturedAt,modifiedAt:p.modifiedAt,title:c.windowTitle,text:p.layer==='reference'||p.deleted?'':c.ocrText,uri:p.uri,kind:c.source as SourceItem['kind'],layer:p.layer,calendar:p.calendar,mimeType:p.mimeType,deleted:p.deleted,metadata:p.metadata,document:p.document,captureId:c.id,receivedAt:c.receivedAt,current};
   }
   getItem(sourceId:string,externalId:string):SourceItemRecord|undefined {
-    const head=this.store.db.prepare('SELECT * FROM source_heads WHERE source_id=? AND external_id=?').get(sourceId,externalId) as Head|undefined;
+    const head=this.store.db.prepare("SELECT content_text AS capture_id,updated_at AS observed_at,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(sourceId,externalId) as Head|undefined;
     if(!head)return;const c=this.store.evidence([head.capture_id])[0];return c?{...this.item(c,true),deleted:Boolean(head.deleted)}:undefined;
   }
   history(sourceId:string,externalId:string):SourceItemRecord[] {
     const head=this.getItem(sourceId,externalId);
-    const rows=this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=? ORDER BY rowid DESC LIMIT 100').all(sourceId,externalId) as {capture_id:string}[];
+    const rows=this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? ORDER BY rowid DESC LIMIT 100").all(sourceId,externalId) as {capture_id:string}[];
     return this.store.evidence(rows.map(r=>r.capture_id)).map(c=>this.item(c,c.id===head?.captureId));
   }
   private async serialized<T>(sourceId:string,run:()=>Promise<T>):Promise<T> {
@@ -177,7 +178,7 @@ export class SourceStore {
     }
     const plans=items.map(item=>{
       const {observedAt,...semantic}=item,hash=sha256(JSON.stringify(semantic));
-      const prior=this.store.db.prepare('SELECT capture_id,hash FROM source_versions WHERE source_id=? AND external_id=? AND revision=?').get(sourceId,item.externalId,item.revision) as Version|undefined;
+      const prior=this.store.db.prepare("SELECT content_text AS capture_id,json_extract(metadata_json,'$.hash') AS hash FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(sourceId,item.externalId,item.revision) as Version|undefined;
       if(prior&&prior.hash!==hash)throw new StoreError('Revision already has different content',409);
       const id=prior?.capture_id??uuid(JSON.stringify([sourceId,item.externalId,item.revision]));
       const existing=prior?this.store.db.prepare('SELECT json FROM captures WHERE id=?').get(id):undefined;
@@ -188,12 +189,13 @@ export class SourceStore {
     const receipts=await this.store.ingestBatch(plans.map(p=>p.capture),(ack,index)=>{
       const {id,item,hash,prior}=plans[index];
       if(!prior){
-        const head=this.store.db.prepare('SELECT * FROM source_heads WHERE source_id=? AND external_id=?').get(sourceId,item.externalId) as Head|undefined;
-        this.store.db.prepare('INSERT INTO source_versions(source_id,external_id,revision,capture_id,hash) VALUES(?,?,?,?,?)').run(sourceId,item.externalId,item.revision,id,hash);
+        const head=this.store.db.prepare("SELECT content_text AS capture_id,updated_at AS observed_at,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(sourceId,item.externalId) as Head|undefined;
+        const observedIso=new Date(item.observedAt).toISOString();
+        this.store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_version',?,?,?,1,?,?)").run(sourceVersionId(sourceId,item.externalId,item.revision),sourceId,item.externalId,id,JSON.stringify({revision:item.revision,hash}),observedIso,observedIso);
         if(!ack.duplicate)this.memoryInputs?.receive({sourceId,inputKey:id,captureId:id},!item.deleted);
         if(!head||Date.parse(item.observedAt)>=Date.parse(head.observed_at)){
-          this.store.db.prepare('INSERT INTO source_heads(source_id,external_id,capture_id,observed_at,deleted) VALUES(?,?,?,?,?) ON CONFLICT(source_id,external_id) DO UPDATE SET capture_id=excluded.capture_id,observed_at=excluded.observed_at,deleted=excluded.deleted').run(sourceId,item.externalId,id,new Date(item.observedAt).toISOString(),Number(item.deleted));
-          if(head){this.store.invalidateMemoryEvidence(head.capture_id);if(item.deleted){this.store.invalidateConversationAnswers(this.store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=?').all(sourceId,item.externalId).map(row=>String(row.capture_id)),'retired');onSourceHeadMarkedDeleted(this.store.db,[head.capture_id,id]);}recordSupersedeChange(this.store.db,head.capture_id);}
+          this.store.db.prepare("INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_head',?,?,'{}',?,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,current=excluded.current,created_at=excluded.created_at,updated_at=excluded.updated_at").run(sourceHeadId(sourceId,item.externalId),sourceId,item.externalId,id,item.deleted?0:1,observedIso,observedIso);
+          if(head){this.store.invalidateMemoryEvidence(head.capture_id);if(item.deleted){this.store.invalidateConversationAnswers(this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=?").all(sourceId,item.externalId).map(row=>String(row.capture_id)),'retired');onSourceHeadMarkedDeleted(this.store.db,[head.capture_id,id]);}recordSupersedeChange(this.store.db,head.capture_id);}
         }
         bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       }
@@ -202,14 +204,14 @@ export class SourceStore {
     return {receipts:receipts.map((ack,index)=>({id:ack.id,sourceId,externalId:items[index].externalId,revision:items[index].revision,duplicate:ack.duplicate}))};
   }
   listItems(args:{sourceIds?:readonly string[];sourceId?:string;deviceId?:string;kind?:string;after?:string;before?:string;limit?:number;cursor?:string;includeDeleted?:boolean;collectedOrder?:boolean}={}) {
-    const clauses=['c.id=h.capture_id'],values:(string|number)[]=[];
+    const clauses=["h.kind='source_head'",'c.id=h.content_text'],values:(string|number)[]=[];
     clauses.push('(EXISTS(SELECT 1 FROM file_versions own WHERE own.capture_id=c.id) OR NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions parent ON parent.capture_id=l.parent_id WHERE l.capture_id=c.id))');
     clauses.push(`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=c.id) OR ${readableFileSql('c.id')})`);
     clauses.push(availableFileAttachmentSql(this.store.db,'c.id'));
-    if(args.sourceId){clauses.push('h.source_id=?');values.push(args.sourceId);}
-    if(args.sourceIds!==undefined){clauses.push('h.source_id IN (SELECT value FROM json_each(?))');values.push(JSON.stringify(args.sourceIds));}
+    if(args.sourceId){clauses.push('h.item_id=?');values.push(args.sourceId);}
+    if(args.sourceIds!==undefined){clauses.push('h.item_id IN (SELECT value FROM json_each(?))');values.push(JSON.stringify(args.sourceIds));}
     if(args.deviceId){clauses.push('c.device_id=?');values.push(args.deviceId);}
-    if(!args.includeDeleted)clauses.push('h.deleted=0');
+    if(!args.includeDeleted)clauses.push('h.current=1');
     if(args.kind){clauses.push("json_extract(c.json,'$.source')=?");values.push(args.kind);}
     // context_at / context_end are resolved centrally via resolveCaptureEventTime (including calendar schedules and inferred dates).
     const sort=args.collectedOrder?"c.captured_at":"c.context_at";
@@ -220,7 +222,7 @@ export class SourceStore {
     if(args.cursor){try{position=z.object({at:z.string().datetime(),id:z.string().uuid()}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid source cursor');}clauses.push(`(${sort}<? OR (${sort}=? AND c.id>?))`);values.push(position.at,position.at,position.id);}
     const limit=Math.max(1,Math.min(args.limit??50,200));
     const rows:{id:string;context_at:string;deleted:number}[]=[];
-    for(const value of this.store.db.prepare(`SELECT c.id,${sort} AS context_at,h.deleted,json_extract(v.manifest,'$.item.document.attachmentOf') AS attachment FROM captures c JOIN source_heads h ON c.id=h.capture_id LEFT JOIN file_versions v ON v.capture_id=c.id WHERE ${clauses.join(' AND ')} ORDER BY ${sort} DESC,c.id`).iterate(...values)){
+    for(const value of this.store.db.prepare(`SELECT c.id,${sort} AS context_at,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted,json_extract(v.manifest,'$.item.document.attachmentOf') AS attachment FROM captures c JOIN connector_sync_state h ON c.id=h.content_text AND h.kind='source_head' LEFT JOIN file_versions v ON v.capture_id=c.id WHERE ${clauses.join(' AND ')} ORDER BY ${sort} DESC,c.id`).iterate(...values)){
       if(value.attachment&&!fileAttachmentAvailable(this.store,String(value.id)))continue;
       rows.push({id:String(value.id),context_at:String(value.context_at),deleted:Number(value.deleted)});if(rows.length>limit)break;
     }

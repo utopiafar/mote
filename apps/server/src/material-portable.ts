@@ -130,7 +130,7 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
   if(portable?.annotations?.length){
     annotations.restore(portable.annotations);
     for(const row of portable.annotations){
-      if(row.targetType==='source'&&store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(row.targetId)){
+      if(row.targetType==='source'&&store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(row.targetId)){
         const current=annotations.get('source',row.targetId);
         if(current&&current.revision===row.revision)sourceContexts.syncSourceRecord(row.targetId);
       }

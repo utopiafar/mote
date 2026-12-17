@@ -356,7 +356,7 @@ export async function migrateVaultV1ToV2(
             row.device_id != null ? String(row.device_id) : null,
             String(row.platform ?? 'import'),
             Number(row.enabled ?? 1),
-            Number(row.excluded ?? (excludedFromAuth.has(id) ? 1 : 0)),
+            Number(row.excluded ?? 0) === 1 || excludedFromAuth.has(id) ? 1 : 0,
             row.owner_account_json != null ? String(row.owner_account_json) : null,
             String(row.config_json ?? '{}'),
             String(row.created_at ?? ts),
@@ -387,6 +387,11 @@ export async function migrateVaultV1ToV2(
           currentHeadIds.add(String(r.capture_id));
           if (Number(r.deleted)) deletedHeadIds.add(String(r.capture_id));
         }
+      } else if (hasTable(src, 'connector_sync_state')) {
+        for (const r of src.prepare("SELECT content_text AS capture_id,current FROM connector_sync_state WHERE kind='source_head'").iterate() as Iterable<{ capture_id: string; current: number }>) {
+          currentHeadIds.add(String(r.capture_id));
+          if (!Number(r.current)) deletedHeadIds.add(String(r.capture_id));
+        }
       }
       if (hasFileHeads) {
         for (const r of src.prepare('SELECT capture_id FROM file_heads').iterate() as Iterable<{ capture_id: string }>) {
@@ -396,6 +401,10 @@ export async function migrateVaultV1ToV2(
       const versionedIds = new Set<string>();
       if (hasSourceVersions) {
         for (const r of src.prepare('SELECT capture_id FROM source_versions').iterate() as Iterable<{ capture_id: string }>) {
+          versionedIds.add(String(r.capture_id));
+        }
+      } else if (hasTable(src, 'connector_sync_state')) {
+        for (const r of src.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version'").iterate() as Iterable<{ capture_id: string }>) {
           versionedIds.add(String(r.capture_id));
         }
       }

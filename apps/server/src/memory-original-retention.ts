@@ -28,7 +28,7 @@ export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string):Rele
  if(!raw&&!formal)return;
  if(raw?.privacy.excluded||formal&&(formal.invalidated||formal.retired||Number(formal.sequence)<Number(formal.min_visible_sequence)))return;
  const p=raw?.provenance;
- if(p?.sourceId&&p.externalId){const head=db.prepare('SELECT capture_id,deleted FROM source_heads WHERE source_id=? AND external_id=?').get(p.sourceId,p.externalId);if(head&&(head.deleted||head.capture_id!==raw!.id))return;}
+ if(p?.sourceId&&p.externalId){const head=db.prepare("SELECT content_text AS capture_id,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(p.sourceId,p.externalId);if(head&&(head.deleted||head.capture_id!==raw!.id))return;}
  const manifest=formal?JSON.parse(String(formal.manifest)):undefined;
  const record=(raw?{...raw,id,...(proof?{capturedAt:proof.capturedAt}:{}),privacy:{excluded:raw.privacy.excluded,redacted:raw.privacy.redacted,mode:raw.privacy.mode,...(raw.privacy.collection?{collection:raw.privacy.collection}:{})}}:{
   id,deviceId:String(formal!.device_id??formal!.source_id),source:'message',platform:'import',appId:'mote.material',capturedAt:proof?.capturedAt??String(formal!.created_at),receivedAt:proof?.receivedAt??String(formal!.created_at),durationMs:0,privacy:{excluded:false,redacted:false,mode:'none'},
@@ -37,7 +37,7 @@ export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string):Rele
  if(record.provenance&&'calendar' in record.provenance&&record.provenance.calendar==null){delete (record.provenance as {calendar?:unknown}).calendar;}
  if(record.provenance?.document?.coding){const value=record.provenance.document.coding;record.provenance.document.coding=Object.fromEntries(['provider','projectKey','repositoryKey','sessionId'].flatMap(key=>typeof value[key as keyof typeof value]==='string'?[[key,value[key as keyof typeof value]]]:[])) as typeof value;}
  if(record.metadata?.memoryCorrection){const value=record.metadata.memoryCorrection;record.metadata.memoryCorrection={memoryId:value.memoryId,domain:value.domain,scopeRefs:value.scopeRefs.map(({provider,projectKey,repositoryKey,sessionId})=>({provider,projectKey,repositoryKey,sessionId}))};}
- const sourceId=record.provenance?.sourceId,source=sourceId?db.prepare("SELECT json_extract(json,'$.kind') kind FROM source_connections WHERE id=?").get(sourceId):undefined;
+ const sourceId=record.provenance?.sourceId,source=sourceId?db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId):undefined;
  const sourceKind=source?String(source.kind):formal?formal.kind==='mote.screen-segment'?'screen':formal.kind==='mote.coding-session'?'coding-agent':'material':record.source==='screen'||record.source==='ui_page'?'screen':record.provenance?.document?.coding?'coding-agent':record.source;
  const file=db.prepare('SELECT source_id,external_id FROM file_versions WHERE capture_id=?').get(chunk?String(chunk.capture_id):id);
  const identity=openMemoryDeletions(store,{records:{read:ids=>store.evidence([...ids])}}).originalIdentity(id);
@@ -61,7 +61,7 @@ export function memoryWithOriginalAvailability(store:EvidenceStore,memory:Memory
 /** Existing explicit source/file/Material forget commands can still find the
  * retained dependencies after their original rows have been reclaimed. */
 export function releasedOriginalIdsForScope(store:EvidenceStore,scope:{sourceId?:string;materialId?:string;file?:{sourceId:string;externalId:string}}){
- const fileOrigins=new Set(scope.file?store.db.prepare('SELECT capture_id FROM source_versions WHERE source_id=? AND external_id=?').all(scope.file.sourceId,scope.file.externalId).map(row=>String(row.capture_id)):[]);
+ const fileOrigins=new Set(scope.file?store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=?").all(scope.file.sourceId,scope.file.externalId).map(row=>String(row.capture_id)):[]);
  return store.db.prepare("SELECT id,json FROM memory_provider_evidence_revocations WHERE json_type(json,'$.releasedOriginal')='object'").all().flatMap(row=>{const value=JSON.parse(String(row.json)).releasedOriginal as ReleasedMemoryOriginal;return scope.sourceId&&value.record.provenance?.sourceId===scope.sourceId||scope.materialId&&value.materialId===scope.materialId||scope.file&&(value.file?.sourceId===scope.file.sourceId&&value.file.externalId===scope.file.externalId||value.identity.origins.some(id=>fileOrigins.has(id)))?[String(row.id)]:[];});
 }
 

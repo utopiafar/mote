@@ -125,10 +125,10 @@ export class OwnerIdentityService {
       return structuredClone(normalized);
     }
     const db=this.store.db;
-    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
       return this.defaultProfile();
     }
-    const row=db.prepare('SELECT value FROM settings WHERE key=?').get(SETTINGS_KEY) as {value:string}|undefined;
+    const row=db.prepare('SELECT value FROM runtime_state WHERE key=?').get(SETTINGS_KEY) as {value:string}|undefined;
     if(!row?.value){
       const fallback=this.defaultProfile();
       this.cached=fallback;
@@ -179,8 +179,8 @@ export class OwnerIdentityService {
     if(this.options.configService&&tryReadDomain(this.options.configService,identityConfigDomain)){
       void enqueueConfigDomainUpdate(this.options.configService,identityConfigDomain,()=>next);
     }
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
-      this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
+      this.store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
         .run(SETTINGS_KEY,JSON.stringify(next));
       bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
     }
@@ -224,8 +224,8 @@ export class OwnerIdentityService {
     const accountNames:string[]=[];
     const evidenceSummary:string[]=[];
 
-    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_connections'").get()){
-      const rows=db.prepare("SELECT json_extract(json,'$.name') AS source_name, json_extract(json,'$.ownerAccount.name') AS acc_name, json_extract(json,'$.ownerAccount.provider') AS provider FROM source_connections WHERE json_extract(json,'$.ownerAccount.name') IS NOT NULL").all() as {source_name:string|null;acc_name:string|null;provider:string|null}[];
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").get()){
+      const rows=db.prepare("SELECT json_extract(config_json,'$.name') AS source_name, json_extract(config_json,'$.ownerAccount.name') AS acc_name, json_extract(config_json,'$.ownerAccount.provider') AS provider FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND json_extract(config_json,'$.ownerAccount.name') IS NOT NULL").all() as {source_name:string|null;acc_name:string|null;provider:string|null}[];
       for(const row of rows){
         if(row.acc_name?.trim()){
           accountNames.push(row.acc_name.trim());

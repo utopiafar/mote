@@ -95,11 +95,11 @@ export class Conversations {
   /** A stable, owner-local identity; deleting the conversation starts a new one. */
   main():{id:string} {
     return this.transaction(()=>{
-      const saved=this.store.db.prepare("SELECT value FROM settings WHERE key='main-conversation-id'").get();
+      const saved=this.store.db.prepare("SELECT value FROM runtime_state WHERE key='main-conversation-id'").get();
       const id=saved&&String(saved.value);
       if(id&&this.store.db.prepare('SELECT 1 FROM conversations WHERE id=?').get(id))return {id};
       const next=this.createEmpty();
-      this.store.db.prepare("INSERT INTO settings(key,value) VALUES('main-conversation-id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(next.id);
+      this.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('main-conversation-id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(next.id);
       return next;
     });
   }

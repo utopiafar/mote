@@ -16,7 +16,7 @@ export function gmailSyncState(store:Pick<Store,'db'>):GmailSyncState {
   const {db}=store;
   installSchemaPlan(db,[gmailStateSchemaInstallation]);
   return {
-    partIds:(sourceId,messageId)=>(db.prepare('SELECT external_id FROM source_heads WHERE source_id=? AND substr(external_id,1,?)=? AND deleted=0').all(sourceId,messageId.length+1,`${messageId}:`) as {external_id:string}[]).map(row=>row.external_id),
+    partIds:(sourceId,messageId)=>(db.prepare("SELECT revision AS external_id FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND substr(revision,1,?)=? AND current=1").all(sourceId,messageId.length+1,`${messageId}:`) as {external_id:string}[]).map(row=>row.external_id),
     forgetMember:(sourceId,messageId)=>{db.prepare("DELETE FROM plugin_kv WHERE plugin_id='gmail-sync' AND namespace=? AND key=?").run(sourceId,messageId);},
     touchMember:(sourceId,messageId,epoch)=>{const now=new Date().toISOString();db.prepare("INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES('gmail-sync',?,?,?,?) ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(sourceId,messageId,JSON.stringify({epoch}),now);},
     staleMembers:(sourceId,epoch)=>(db.prepare("SELECT key AS message_id FROM plugin_kv WHERE plugin_id='gmail-sync' AND namespace=? AND json_extract(value_json,'$.epoch')!=?").all(sourceId,epoch) as {message_id:string}[]).map(row=>row.message_id),

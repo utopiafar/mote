@@ -42,7 +42,7 @@ test('source context preserves old settings and exact private prose; collector/d
   const pin=sources.contexts.identity(sourceId)!;assert.equal(pin.fingerprint,saved.fingerprint);
   const current=sources.getSource(sourceId);for(const key of ['name','kind','deviceId','platform','retention','initialSync','enabled'] as const)assert.equal(current[key],old[key]);
   assert.deepEqual(current.sourceContext,{version:1,fingerprint:saved.fingerprint});
-  assert.ok(!JSON.stringify(current).includes(description));assert.ok(!String(store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId)!.json).includes(description));
+  assert.ok(!JSON.stringify(current).includes(description));assert.ok(!String(store.db.prepare('SELECT config_json AS json FROM sources WHERE id=?').get(sourceId)!.json).includes(description));
   assert.throws(()=>sources.register({id:'generated-forged',name:'Generated forged source',kind:'custom',platform:'import',deviceId:'generated-device',sourceContext:{version:1,fingerprint:saved.fingerprint}}),{statusCode:403});
   assert.equal(sourceItemSchema.safeParse({...item,sourceContext:{description}}).success,false);
   sources.update(sourceId,{enabled:true});const receipt=await sources.upsert(sourceId,item),raw=store.evidence([receipt.id])[0];
@@ -123,9 +123,9 @@ test('source description correction retains OCR/ASR and speaker evidence without
   store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifactId,receipt.id,'transcript','2026-10-01T00:00:00Z','fixture',JSON.stringify({complete:true,coverage:'full'}));
   store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunkId,artifactId,receipt.id,0,1000,'Generated transcript',JSON.stringify({speaker:'speaker-1',speakerAttribution:{name:'Generated visitor',isOwner:false}}));
   const formal=materials.publish({...draft(sourceId,receipt.id,'audio'),blocks:[{id:'body',kind:'text',format:'plain',text:'Generated transcript',memberIds:[receipt.id],evidenceIds:[chunkId]}]});
-  const chunks=store.db.prepare('SELECT * FROM file_chunks').all(),artifacts=store.db.prepare('SELECT * FROM file_artifacts').all(),versions=store.db.prepare('SELECT * FROM source_versions').all();
+  const chunks=store.db.prepare('SELECT * FROM file_chunks').all(),artifacts=store.db.prepare('SELECT * FROM file_artifacts').all(),versions=store.db.prepare("SELECT * FROM connector_sync_state WHERE kind='source_version'").all();
   sources.updateContext(sourceId,{expectedVersion:0,description});
-  assert.deepEqual(store.db.prepare('SELECT * FROM file_chunks').all(),chunks);assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),artifacts);assert.deepEqual(store.db.prepare('SELECT * FROM source_versions').all(),versions);
+  assert.deepEqual(store.db.prepare('SELECT * FROM file_chunks').all(),chunks);assert.deepEqual(store.db.prepare('SELECT * FROM file_artifacts').all(),artifacts);assert.deepEqual(store.db.prepare("SELECT * FROM connector_sync_state WHERE kind='source_version'").all(),versions);
   assert.equal(materials.read(materials.get(formal.id)!.ref).text,'Generated transcript\n');assert.equal(materials.input(formal.id,['body'])?.ready,true);
 });
 
@@ -143,7 +143,7 @@ test('portable backups retain source-only descriptions and version history; olde
   await assert.rejects(target.importArchive(metadataForgery),'a host query metadata pin cannot become an owner description pointer through portable input');assert.deepEqual(restoredSources.contexts.current(sourceId),current);
   const missing=structuredClone(archive);delete missing.materials!.annotations;reseal(missing);
   const emptyDirectory=mkdtempSync(join(tmpdir(),'mote-source-context-missing-')),empty=new Store(emptyDirectory);t.after(()=>{empty.close();rmSync(emptyDirectory,{recursive:true,force:true});});
-  await assert.rejects(empty.importArchive(missing),/missing or changed/);assert.equal(empty.db.prepare('SELECT count(*) n FROM source_connections').get()!.n,0);
+  await assert.rejects(empty.importArchive(missing),/missing or changed/);assert.equal(empty.db.prepare("SELECT count(*) n FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get()!.n,0);
 });
 
 test('portable materials restore their exact source declaration versions without paid intake grants',async t=>{
@@ -189,9 +189,9 @@ test('a tail SQL failure during source context write rolls back declarations and
  const first=await sources.upsert(sourceId,item),published=materials.publish(draft(sourceId,first.id));
  sources.register({id:'generated-other-context',name:'Generated unaffected',kind:'custom',deviceId:'generated-device',platform:'import'});
  const other=await sources.upsert('generated-other-context',item),untouched=materials.publish(draft('generated-other-context',other.id));
- const snapshot=()=>Object.fromEntries(['source_connections','context_annotations','material_heads','material_revisions','material_evidence','memory_provider_evidence_revocations'].map(table=>[table,store.db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()]));
+ const snapshot=()=>Object.fromEntries(['sources','context_annotations','material_heads','material_revisions','material_evidence','memory_provider_evidence_revocations'].map(table=>[table,store.db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()]));
  const before=snapshot();
- store.db.exec(`CREATE TEMP TRIGGER generated_context_tail BEFORE UPDATE OF json ON source_connections WHEN NEW.id='${sourceId}' BEGIN SELECT RAISE(ABORT,'Generated context write tail failure'); END`);
+ store.db.exec(`CREATE TEMP TRIGGER generated_context_tail BEFORE UPDATE OF config_json ON sources WHEN NEW.id='${sourceId}' BEGIN SELECT RAISE(ABORT,'Generated context write tail failure'); END`);
  assert.throws(()=>sources.updateContext(sourceId,{expectedVersion:0,description}),/Generated context write tail failure/);
  assert.deepEqual(snapshot(),before);assert.equal(store.db.isTransaction,false);assert.equal(materials.get(published.ref)?.revision,published.revision);assert.ok(materials.get(untouched.ref));
  store.db.exec('DROP TRIGGER generated_context_tail');

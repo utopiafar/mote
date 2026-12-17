@@ -504,7 +504,7 @@ export class AssistantTasks implements BatchProductProjection {
   return {items:rows.map(row=>this.view(this.tasks.get(String(row.task_id)),Number(row.draft_revision)))};
  }
  private isMainConversation(conversationId:string):boolean{
-  const saved=this.store.db.prepare("SELECT value FROM settings WHERE key='main-conversation-id'").get();
+  const saved=this.store.db.prepare("SELECT value FROM runtime_state WHERE key='main-conversation-id'").get();
   return Boolean(saved&&String(saved.value)===conversationId);
  }
  byConversation(conversationId:string):{items:ConversationTaskStatus[]}{

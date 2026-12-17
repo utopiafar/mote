@@ -4,7 +4,7 @@ import {installUnifiedStorageSchema} from './unified-storage.js';
 
 /** Source context annotations are stored in the unified `context_annotations` table. */
 export const sourceContextSchemaInstallation={owner:'source-context',requires:[],
- prerequisites:[{owner:'source',objects:[{type:'table',name:'source_connections'}]}],
+ prerequisites:[{owner:'unified-storage',objects:[{type:'table',name:'sources'}]}],
  install:(db:DatabaseSync)=>{installUnifiedStorageSchema(db);},
 } as const satisfies SchemaInstallation;
 

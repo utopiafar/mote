@@ -27,15 +27,15 @@ export class Operations {
   const sep=id.indexOf(':'),rawId=sep>=0?id.slice(sep+1):id;
   if(!rawId)return undefined;
   let value:unknown;
-  if(kind==='import'&&this.hasTable('import_jobs')){
-   value=(this.store.db.prepare("SELECT json_extract(json,'$.name') title FROM import_jobs WHERE id=?").get(rawId) as {title?:unknown}|undefined)?.title;
+  if(kind==='import'&&this.hasTable('runtime_state')){
+   value=(this.store.db.prepare("SELECT json_extract(value,'$.name') title FROM runtime_state WHERE key='import_job:'||?").get(rawId) as {title?:unknown}|undefined)?.title;
   }else if(kind==='file'&&this.hasTable('file_versions')){
    value=(this.store.db.prepare("SELECT COALESCE(NULLIF(json_extract(manifest,'$.item.title'),''),NULLIF(json_extract(manifest,'$.relativePath'),'')) title FROM file_versions WHERE capture_id=?").get(rawId) as {title?:unknown}|undefined)?.title;
   }else if(kind==='material-index'&&this.hasTable('material_heads')&&this.hasTable('material_revisions')){
    value=(this.store.db.prepare("SELECT json_extract(r.manifest,'$.title') title FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE h.id=?").get(rawId) as {title?:unknown}|undefined)?.title;
-  }else if((kind==='recording-sync'||kind==='material-organizer')&&this.hasTable('source_connections')){
+  }else if((kind==='recording-sync'||kind==='material-organizer')&&this.hasTable('sources')){
    const candidate=rawId.split(':')[0]??rawId;
-   value=(this.store.db.prepare("SELECT json_extract(json,'$.name') title FROM source_connections WHERE id IN (?,?) LIMIT 1").get(rawId,candidate) as {title?:unknown}|undefined)?.title;
+   value=(this.store.db.prepare("SELECT json_extract(config_json,'$.name') title FROM sources WHERE id IN (?,?) AND json_extract(config_json,'$.id') IS NOT NULL LIMIT 1").get(rawId,candidate) as {title?:unknown}|undefined)?.title;
   }else if(kind==='query'&&this.hasTable('query_runs')&&this.hasTable('conversation_turns')){
    value=(this.store.db.prepare("SELECT CASE WHEN COALESCE(json_extract(t.json,'$.evidenceDeleted'),0)=0 THEN json_extract(t.json,'$.question') END title FROM query_runs q JOIN conversation_turns t ON t.id=json_extract(q.json,'$.turnId') WHERE q.id=?").get(rawId) as {title?:unknown}|undefined)?.title;
   }

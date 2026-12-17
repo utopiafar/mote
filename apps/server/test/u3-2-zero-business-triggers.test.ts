@@ -312,17 +312,17 @@ test('U3-2: migrated stores and explicit lifecycle hooks preserve trigger semant
   db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','superseded') WHERE id=?").run(mbId);
   assert.throws(() => assertMemoryPhaseAuthority(db, mbId), /Memory phase authority retired/);
 
-  // 7. action_jobs status stays in sync with jobs for actions.extract steps.
+  // 7. action_job rows in pipeline_work_queue stay in sync with jobs for actions.extract steps.
   const jobKey = 'act-key-' + randomUUID();
-  db.prepare('INSERT INTO action_jobs(key,id,offset,length,fingerprint) VALUES(?,?,?,?,?)').run(jobKey, arcCap.id, 0, 10, 'fp-act');
+  db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('aj:'||?,?,'action_job','pending',?,?,1,?,?)").run(jobKey, arcCap.id, jobKey, JSON.stringify({ offset: 0, length: 10, fingerprint: 'fp-act', attempts: 0 }), now, now);
   const stepId = node.executor.enqueue('workflow:actions:' + jobKey, 'actions.extract', { jobKey }, {
     id: 'actions:' + jobKey,
     initial: { state: 'blocked', attempts: 2, availableAt: 0 },
   });
-  const synced1 = db.prepare('SELECT status, attempts FROM action_jobs WHERE key=?').get(jobKey) as { status: string; attempts: number };
+  const synced1 = db.prepare("SELECT revision AS status, CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts FROM pipeline_work_queue WHERE id=?").get('aj:' + jobKey) as { status: string; attempts: number };
   assert.deepEqual({ ...synced1 }, { status: 'blocked', attempts: 2 });
   node.executor.cancel(stepId);
-  const synced2 = db.prepare('SELECT status FROM action_jobs WHERE key=?').get(jobKey) as { status: string };
+  const synced2 = db.prepare("SELECT revision AS status FROM pipeline_work_queue WHERE id=?").get('aj:' + jobKey) as { status: string };
   assert.equal(synced2.status, 'cancelled');
 
   // 8. onActionEvidenceDeleted scrubs related.event before clearing evidence[].

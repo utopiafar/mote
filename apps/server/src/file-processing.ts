@@ -265,7 +265,7 @@ export class FileProcessing {
   currentSettings(){return structuredClone(this.saved.settings);}
   private publishImagePolicy(){
     const policy={...this.saved.policy,services:this.saved.policy.services.map(({apiKey,...service})=>service)};
-    this.files.store.db.prepare("INSERT INTO settings VALUES('image-file-policy-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({revision:this.saved.revision,policy}));
+    this.files.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('image-file-policy-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({revision:this.saved.revision,policy}));
   }
   private scopedPolicy(id:string,applied:AppliedFilePolicy){
     const row=this.files.store.db.prepare("SELECT metadata_json AS json FROM file_control_state WHERE id=? AND kind='file_diarization_override'").get(`fdo:${id}`);
@@ -1272,8 +1272,8 @@ const FUNASR_SLIM_KEY='file-artifacts-funasr-slim-v1';
  * on the extract transcript artifact and WAV previews stay in assets. */
 export function slimFunasrFileArtifacts(db:FileStore['store']['db']):number{
   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_artifacts'").get())return 0;
-  const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get());
-  if(hasSettings&&db.prepare('SELECT 1 FROM settings WHERE key=?').get(FUNASR_SLIM_KEY))return 0;
+  const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get());
+  if(hasSettings&&db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(FUNASR_SLIM_KEY))return 0;
   const ids=(db.prepare("SELECT id,kind FROM file_artifacts WHERE kind IN ('diarization','dialogue') AND json_extract(json,'$.output.type.id')=?").all(funasrDialogueOutput.id) as {id:string;kind:string}[]);
   let updated=0;
   const readRow=db.prepare('SELECT json FROM file_artifacts WHERE id=?');
@@ -1328,6 +1328,6 @@ export function slimFunasrFileArtifacts(db:FileStore['store']['db']):number{
       throw error;
     }
   }
-  if(hasSettings)db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(FUNASR_SLIM_KEY,'1');
+  if(hasSettings)db.prepare('INSERT OR REPLACE INTO runtime_state(key,value) VALUES(?,?)').run(FUNASR_SLIM_KEY,'1');
   return updated;
 }

@@ -25,7 +25,7 @@ export class SourceContextStore {
   }
   private source(sourceId:string):Record<string,unknown>{
     sourceContextDeclarationSchema.shape.sourceId.parse(sourceId);
-    const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
+    const row=this.store.db.prepare("SELECT config_json AS json FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
     if(!row)throw new StoreError('Source not found',404);
     return JSON.parse(String(row.json));
   }
@@ -116,7 +116,7 @@ export class SourceContextStore {
       else next.ownerRelation=nextRelation;
       next.ownerRelationVersion=(Number(source.ownerRelationVersion??0))+1;
     }
-    this.store.db.prepare('UPDATE source_connections SET json=? WHERE id=?').run(JSON.stringify(next),sourceId);
+    this.store.db.prepare('UPDATE sources SET config_json=?,updated_at=? WHERE id=?').run(JSON.stringify(next),String(next.updatedAt),sourceId);
     onSourceConnectionChanged(this.store.db,sourceId,source as unknown as Record<string,unknown>,next);
   }
   /** Caller owns the surrounding transaction. Repeating an acknowledged value is

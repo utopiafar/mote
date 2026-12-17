@@ -57,7 +57,7 @@ export class OwnerLibraryBrowse {
  private currentFacets(generation:string,ownerIdentity:string){
   // Head generation covers counts and visibility, but not source labels or
   // runtime renderer registration. Read these live before reusing metadata.
-  const sourceNames=JSON.stringify(this.store.db.prepare("SELECT id,json_extract(json,'$.name') name FROM source_connections ORDER BY id").all()),registryRevision=this.materials.catalog.registry.revision,cached=this.facets;
+  const sourceNames=JSON.stringify(this.store.db.prepare("SELECT id,json_extract(config_json,'$.name') name FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL ORDER BY id").all()),registryRevision=this.materials.catalog.registry.revision,cached=this.facets;
   if(cached&&cached.generation===generation&&cached.ownerIdentity===ownerIdentity&&cached.registryRevision===registryRevision&&cached.sourceNames===sourceNames)return structuredClone(cached.value);
   const {types,sources,sourcesTruncated}=this.materials.catalog.list({limit:1},ownerIdentity),value={types,sources,sourcesTruncated};
   this.facets={generation,ownerIdentity,registryRevision,sourceNames,value};return structuredClone(value);

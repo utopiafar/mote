@@ -13,8 +13,8 @@ function fixture(t:TestContext) {
   const store=new Store(directory);
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const admission=new MemoryInputAdmission(store,new MemoryStore(store));
-  const write=(key:string,value:string)=>store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?)').run(key,value);
-  const read=(key:string)=>store.db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
+  const write=(key:string,value:string)=>store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?)').run(key,value);
+  const read=(key:string)=>store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(key)?.value;
   return {db:store.db,admission,write,read};
 }
 
@@ -26,7 +26,7 @@ test('input admission preserves the original SQLite failure after SQLite has alr
     f.write('generated.pending','must roll back');
     try {
       // SQLite's ROLLBACK conflict policy ends the whole transaction before throwing.
-      f.db.prepare('INSERT OR ROLLBACK INTO settings(key,value) VALUES(?,?)').run('generated.existing','replacement');
+      f.db.prepare('INSERT OR ROLLBACK INTO runtime_state(key,value) VALUES(?,?)').run('generated.existing','replacement');
     } catch(error) {
       original=error;
       assert.equal(f.db.isTransaction,false);
@@ -34,7 +34,7 @@ test('input admission preserves the original SQLite failure after SQLite has alr
     }
   }),error=>{
     assert.ok(original instanceof Error);
-    assert.match(original.message,/UNIQUE constraint failed: settings.key/);
+    assert.match(original.message,/UNIQUE constraint failed: runtime_state.key/);
     assert.equal(error,original,'a redundant ROLLBACK must not replace the real database failure');
     return true;
   });

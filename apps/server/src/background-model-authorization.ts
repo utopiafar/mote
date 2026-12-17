@@ -77,7 +77,7 @@ export class BackgroundModelAuthorization {
   private hasTable(name:string){
     return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   }
-  private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare("SELECT value FROM settings WHERE key='background-model-authorization'").get()!.value));}
+  private state():State{if(this.closed)throw pending();return JSON.parse(String(this.store.db.prepare("SELECT value FROM runtime_state WHERE key='background-model-authorization'").get()!.value));}
   view():ModelAuthorityView{const {lastOperation:_,lastCommand:__,manualMemoryJobIds:___,automaticStepIds:____,...view}=this.state();return view;}
   private transaction<T>(write:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=write();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
   command(raw:unknown){
@@ -91,7 +91,7 @@ export class BackgroundModelAuthorization {
       else state.excludedSourceIds=[...input.excludedSourceIds!];
       state.revision++;state.lastOperation=input.operationId;state.lastCommand=encoded;
       const json=JSON.stringify(state);
-      this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(json);
+      this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='background-model-authorization'").run(json);
       bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
       if(input.action==='stop')this.stopBatches?.();
       return state;
@@ -468,7 +468,7 @@ export class BackgroundModelAuthorization {
     const state=this.state(),list=state.manualMemoryJobIds??[];
     if(list.includes(jobId))return;
     state.manualMemoryJobIds=[...list.slice(-255),jobId];
-    this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
+    this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
   }
   renewOwnerRetryAuthority(step:ExecutionStep){
     const current=this.context.getStore()?.work;
@@ -494,7 +494,7 @@ export class BackgroundModelAuthorization {
       const state=this.state(),list=state.automaticStepIds??[];
       if(!list.includes(step.id)){
         state.automaticStepIds=[...list.slice(-511),step.id];
-        this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
+        this.store.db.prepare("UPDATE runtime_state SET value=? WHERE key='background-model-authorization'").run(JSON.stringify(state));
       }
     }
   }

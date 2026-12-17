@@ -45,10 +45,10 @@ test('pause, retention and resume preserve accepted work pins; identity drift st
   const retained=catalog.resolveForSourceId('generated-source');assert.equal(retained.configFingerprint,before.configFingerprint);
   sources.update('generated-source',{enabled:true});
   assert.equal(catalog.resolveForSourceId('generated-source').configFingerprint,before.configFingerprint);
-  const row=store.db.prepare('SELECT json FROM source_connections WHERE id=?').get('generated-source') as {json:string};
-  store.db.prepare('UPDATE source_connections SET json=? WHERE id=?').run(JSON.stringify({...JSON.parse(row.json),kind:'custom'}),'generated-source');
+  const row=store.db.prepare('SELECT config_json AS json FROM sources WHERE id=?').get('generated-source') as {json:string};
+  store.db.prepare("UPDATE sources SET kind='custom',config_json=? WHERE id=?").run(JSON.stringify({...JSON.parse(row.json),kind:'custom'}),'generated-source');
   const after=catalog.resolveForSourceId('generated-source');
   assert.notEqual(after.recipeId,before.recipeId);assert.notEqual(after.configFingerprint,before.configFingerprint);
-  store.db.prepare('DELETE FROM source_connections WHERE id=?').run('generated-source');
+  store.db.prepare('DELETE FROM sources WHERE id=?').run('generated-source');
   assert.throws(()=>catalog.resolveForSourceId('generated-source'),/unavailable/);
 });

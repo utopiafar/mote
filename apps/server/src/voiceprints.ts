@@ -138,14 +138,14 @@ export class VoiceprintService {
   }
 
   private getSetting(key:string):string|undefined {
-    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return undefined;
-    const row=this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(`audio.voiceprint.${key}`) as {value:string}|undefined;
+    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return undefined;
+    const row=this.store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(`audio.voiceprint.${key}`) as {value:string}|undefined;
     return row?.value;
   }
 
   private setSetting(key:string,value:string){
-    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())return;
-    this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(`audio.voiceprint.${key}`,value);
+    if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())return;
+    this.store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(`audio.voiceprint.${key}`,value);
   }
 
   isEnabled():boolean {
@@ -518,8 +518,8 @@ export class VoiceprintService {
     try{
       const samples=Number(db.prepare('DELETE FROM voiceprint_samples').run().changes);
       const profiles=Number(db.prepare('DELETE FROM voiceprint_profiles').run().changes);
-      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
-        db.prepare("DELETE FROM settings WHERE key LIKE 'audio.voiceprint.%' AND key!='audio.voiceprint.enabled'").run();
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
+        db.prepare("DELETE FROM runtime_state WHERE key LIKE 'audio.voiceprint.%' AND key!='audio.voiceprint.enabled'").run();
       }
       if(own)db.exec('COMMIT');
       return {deletedProfiles:profiles,deletedSamples:samples};

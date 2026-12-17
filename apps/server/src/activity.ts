@@ -69,8 +69,8 @@ export function retireLegacyActivityState(store:Store){
  const existingTables=LEGACY_ACTIVITY_TABLES.filter(name=>existingTableSet.has(name));
  const hasMeters=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_ledger_meters'").get())
   &&Boolean(db.prepare('SELECT 1 FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?)) LIMIT 1').get(tableNames));
- const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get())
-  &&Boolean(db.prepare('SELECT 1 FROM settings WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1').get(JSON.stringify(LEGACY_SETTINGS_KEYS)));
+ const hasSettings=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get())
+  &&Boolean(db.prepare('SELECT 1 FROM runtime_state WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1').get(JSON.stringify(LEGACY_SETTINGS_KEYS)));
  const retiredSteps=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").get()
   ?db.prepare("SELECT id FROM jobs WHERE kind='activity.understand' AND state IN ('waiting','running','blocked')").all().map(row=>String(row.id))
   :[];
@@ -88,7 +88,7 @@ export function retireLegacyActivityState(store:Store){
    db.exec(`DROP TABLE IF EXISTS ${name}`);
   }
   if(hasMeters)db.prepare('DELETE FROM storage_ledger_meters WHERE name IN (SELECT value FROM json_each(?))').run(tableNames);
-  if(hasSettings)db.prepare('DELETE FROM settings WHERE key IN (SELECT value FROM json_each(?))').run(JSON.stringify(LEGACY_SETTINGS_KEYS));
+  if(hasSettings)db.prepare('DELETE FROM runtime_state WHERE key IN (SELECT value FROM json_each(?))').run(JSON.stringify(LEGACY_SETTINGS_KEYS));
   if(retiredSteps.length){
    const now=Date.now();
    for(const id of retiredSteps){
@@ -131,7 +131,8 @@ export class ActivityProjection {
  }
  private has(table:string){return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));}
  private json<T>(table:string,id:string):T|undefined {if(!this.has(table))return;const row=this.store.db.prepare(`SELECT json FROM ${table} WHERE id=?`).get(id);return row?JSON.parse(String(row.json)) as T:undefined;}
- private sourceName(sourceId:string){const source=this.json<{name?:string}>('source_connections',sourceId);return source?.name??moteText('历史资料');}
+ private importJob(id:string):ImportJob|undefined {if(!this.has('runtime_state'))return;const row=this.store.db.prepare("SELECT value AS json FROM runtime_state WHERE key='import_job:'||?").get(id);return row?JSON.parse(String(row.json)) as ImportJob:undefined;}
+ private sourceName(sourceId:string){if(!this.has('sources'))return moteText('历史资料');const row=this.store.db.prepare("SELECT name FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId) as {name?:string}|undefined;return row?.name||moteText('历史资料');}
 
  private pendingQuestionLookup(){
   if(!this.has('owner_questions'))return ()=>false;
@@ -249,7 +250,7 @@ export class ActivityProjection {
  private memoryGroupSummaries(groups:Map<string,MemoryGroupEntry>){
   if(!groups.size)return [] as Array<{id:string;updatedAt:string;rank:number}>;
   const candidateJobIds=[...groups.values()].flatMap(group=>group.jobIds);
-  const questions=this.has('owner_questions'),authorizations=this.has('memory_input_authorizations'),requests=this.has('material_memory_requests')&&this.has('material_heads');
+  const questions=this.has('owner_questions'),authorizations=this.has('memory_input_authorizations'),requests=this.has('pipeline_work_queue')&&this.has('material_heads');
   const pendingQuestion=authorityPendingQuestionSql(questions,authorizations,'br.id','lb.id');
   const jobRanks=new Map<string,number>();
   const rankRows=this.store.db.prepare(`WITH candidate(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
@@ -324,7 +325,7 @@ export class ActivityProjection {
   if(authorizations&&[...groups.values()].some(group=>group.sources.length>0)){
    const pendingRows=this.store.db.prepare(`SELECT DISTINCT a.source_id FROM memory_input_authorizations a
     WHERE a.authorized=1 AND a.revoked_at IS NULL AND a.job_id IS NULL
-    ${requests?'AND NOT EXISTS(SELECT 1 FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id=a.source_id AND r.input_key=a.input_key AND r.scope=a.scope AND r.job_id IS NOT NULL)':''}`).all() as Array<{source_id:string}>;
+    ${requests?"AND NOT EXISTS(SELECT 1 FROM pipeline_work_queue r JOIN material_heads h ON h.id=r.item_id WHERE r.kind='material_memory_request' AND h.source_id=a.source_id AND r.content_text=a.input_key AND r.revision=a.scope AND json_extract(r.metadata_json,'$.job_id') IS NOT NULL)":''}`).all() as Array<{source_id:string}>;
    for(const row of pendingRows)pendingSources.add(row.source_id);
   }
 
@@ -354,10 +355,10 @@ export class ActivityProjection {
 
  private computeCardStats(group:MemoryGroupEntry,captureIds:string[]=[]){
   const db=this.store.db,sources=group.sources;
-  const requests=this.has('material_memory_requests')&&this.has('material_heads'),authorizations=this.has('memory_input_authorizations');
-  const assigned=requests?`OR EXISTS(SELECT 1 FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id=a.source_id AND r.input_key=a.input_key AND r.scope=a.scope AND r.job_id IS NOT NULL)`:'';
+  const requests=this.has('pipeline_work_queue')&&this.has('material_heads'),authorizations=this.has('memory_input_authorizations');
+  const assigned=requests?`OR EXISTS(SELECT 1 FROM pipeline_work_queue r JOIN material_heads h ON h.id=r.item_id WHERE r.kind='material_memory_request' AND h.source_id=a.source_id AND r.content_text=a.input_key AND r.revision=a.scope AND json_extract(r.metadata_json,'$.job_id') IS NOT NULL)`:'';
   const sourceManifest=authorizations&&sources.length?`SELECT json_array(a.source_id,a.input_key) item_key,CASE WHEN a.job_id IS NULL AND NOT (0 ${assigned}) THEN 'waiting' ELSE NULL END state FROM memory_input_authorizations a WHERE a.source_id IN (SELECT value FROM json_each(?)) AND a.authorized=1 AND a.revoked_at IS NULL`:"SELECT NULL item_key,NULL state WHERE 0";
-  const requestManifest=requests&&sources.length?`SELECT json_array(h.source_id,r.input_key) item_key,NULL state FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE h.source_id IN (SELECT value FROM json_each(?)) AND r.auto_authorized=1`:"SELECT NULL item_key,NULL state WHERE 0";
+  const requestManifest=requests&&sources.length?`SELECT json_array(h.source_id,r.content_text) item_key,NULL state FROM pipeline_work_queue r JOIN material_heads h ON h.id=r.item_id WHERE r.kind='material_memory_request' AND h.source_id IN (SELECT value FROM json_each(?)) AND r.current=1`:"SELECT NULL item_key,NULL state WHERE 0";
   const imported=authorizations&&captureIds.length?`SELECT json_array(a.source_id,a.input_key) item_key,'waiting' state FROM memory_input_authorizations a WHERE a.authorized=1 AND a.revoked_at IS NULL AND a.job_id IS NULL AND a.capture_id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM job_items i WHERE i.ref=a.capture_id ${this.has('material_evidence_dependencies')?"OR EXISTS(SELECT 1 FROM material_evidence_dependencies d WHERE d.anchor_id=i.ref AND d.evidence_id=a.capture_id)":''})`:"SELECT NULL item_key,NULL state WHERE 0";
   const plans=!sources.length&&this.has('memory_input_plans')?`SELECT p.material_id||':pending' item_key,CASE WHEN s.status='cancelled' THEN 'cancelled' ELSE 'waiting' END state FROM memory_input_plans p JOIN selected s ON s.id=p.job_id WHERE coalesce(json_array_length(p.json,'$.resolvedInput.evidenceIds'),0)=0`:"SELECT NULL item_key,NULL state WHERE 0";
   const pendingQuestion=authorityPendingQuestionSql(this.has('owner_questions'),authorizations,'j.id','c.batch_id','c.idx');
@@ -568,10 +569,10 @@ export class ActivityProjection {
  }
 
  private memoryGroup(id:string,jobs:ActivityJob[],sources:string[]):WorkActivity {
-  const importId=id.startsWith('memory-import:')?id.slice('memory-import:'.length):undefined,imported=importId?this.json<ImportJob>('import_jobs',importId):undefined;
+  const importId=id.startsWith('memory-import:')?id.slice('memory-import:'.length):undefined,imported=importId?this.importJob(importId):undefined;
   const items=new Map<string,WorkState[]>(),branches:WorkBranch[]=[],memories=new Set<string>(),evidence=new Set<string>(),operations:string[]=[],pending=new Set<string>();
   const receiptKey=(sourceId:string,inputKey:string)=>JSON.stringify([sourceId,inputKey]);
-  const requests=this.has('material_memory_requests')&&this.has('material_heads')?this.store.db.prepare('SELECT r.material_id,r.input_key,r.scope,r.job_id,r.auto_authorized,h.source_id FROM material_memory_requests r JOIN material_heads h ON h.id=r.material_id WHERE r.job_id IN (SELECT value FROM json_each(?)) OR h.source_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(jobs.map(job=>job.id)),JSON.stringify(importId?[]:sources)):[];
+  const requests=this.has('pipeline_work_queue')&&this.has('material_heads')?this.store.db.prepare("SELECT r.item_id AS material_id,r.content_text AS input_key,r.revision AS scope,json_extract(r.metadata_json,'$.job_id') AS job_id,r.current AS auto_authorized,h.source_id FROM pipeline_work_queue r JOIN material_heads h ON h.id=r.item_id WHERE r.kind='material_memory_request' AND (json_extract(r.metadata_json,'$.job_id') IN (SELECT value FROM json_each(?)) OR h.source_id IN (SELECT value FROM json_each(?)))").all(JSON.stringify(jobs.map(job=>job.id)),JSON.stringify(importId?[]:sources)):[];
   const grantCaptures=new Map<string,string>();
   // Authorizations are the input manifest, so inputs not yet assigned to jobs remain visible.
   if(!importId&&this.has('memory_input_authorizations'))for(const sourceId of sources)for(const row of this.store.db.prepare('SELECT input_key,scope,job_id,capture_id FROM memory_input_authorizations WHERE source_id=? AND authorized=1 AND revoked_at IS NULL').all(sourceId)){const key=receiptKey(sourceId,String(row.input_key));items.set(key,[]);if(!row.job_id&&!requests.some(request=>request.source_id===sourceId&&request.input_key===row.input_key&&request.scope===row.scope&&request.job_id))pending.add(key);if(row.capture_id)grantCaptures.set(String(row.capture_id),key);}
@@ -637,7 +638,7 @@ export class ActivityProjection {
 
  private memoryList(group:MemoryGroupEntry):WorkActivity {
   const id=group.id,sources=group.sources;
-  const imported=id.startsWith('memory-import:')?this.json<ImportJob>('import_jobs',id.slice('memory-import:'.length)):undefined;
+  const imported=id.startsWith('memory-import:')?this.importJob(id.slice('memory-import:'.length)):undefined;
   const summary=this.cardStats(group,imported?.captureIds),status=({6:'running',5:'needs_input',4:'stale',3:'failed',2:'waiting',0:'completed','-1':'cancelled','-2':'excluded','-3':'superseded'} as Record<string,WorkState>)[summary.rank]??'waiting';
   return {id,kind:'memory',goal:imported?moteText('整理 {0} 的记忆',imported.name):sources.length?moteText('整理 {0} 的记忆',sources.map(source=>this.sourceName(source)).join(' · ')):moteText('整理所选资料的记忆'),state:status,createdAt:summary.createdAt,updatedAt:summary.updatedAt,
    progress:{mode:'determinate',unit:'records',total:summary.total,completed:summary.completed,failed:summary.failed,needsInput:summary.needsInput,excluded:summary.excluded},branches:[],branchCounts:{total:summary.branches,running:summary.runningBranches,completed:summary.completedBranches},
@@ -654,7 +655,7 @@ export class ActivityProjection {
    else if(operation.kind==='material-organizer')goal=moteText('整理 {0} 的资料',operation.title);
   }
   if(operation.kind==='import'){
-   const job=this.json<ImportJob>('import_jobs',rawId);if(job){goal=moteText('导入 {0}',job.name);status=state(job.status);progress=job.progress.total>0?{mode:'determinate',unit:'records',total:job.progress.total,completed:job.progress.processed,failed:job.status==='failed'?Math.max(0,job.progress.total-job.progress.processed):0,needsInput:job.status==='awaiting_confirmation'?Math.max(0,job.progress.total-job.progress.processed):0,excluded:0}:{mode:'semantic',stage:job.status==='preparing'?'planning':job.status==='completed'?'finished':'preparing'};refs=job.captureIds;artifacts=job.progress.imported?[{id:id+':records',kind:'import',title:moteText('已归档 {0} 条资料',job.progress.imported),count:job.progress.imported,ref:'imports'}]:[];}
+   const job=this.importJob(rawId);if(job){goal=moteText('导入 {0}',job.name);status=state(job.status);progress=job.progress.total>0?{mode:'determinate',unit:'records',total:job.progress.total,completed:job.progress.processed,failed:job.status==='failed'?Math.max(0,job.progress.total-job.progress.processed):0,needsInput:job.status==='awaiting_confirmation'?Math.max(0,job.progress.total-job.progress.processed):0,excluded:0}:{mode:'semantic',stage:job.status==='preparing'?'planning':job.status==='completed'?'finished':'preparing'};refs=job.captureIds;artifacts=job.progress.imported?[{id:id+':records',kind:'import',title:moteText('已归档 {0} 条资料',job.progress.imported),count:job.progress.imported,ref:'imports'}]:[];}
   }else if(operation.kind==='query'||operation.kind==='insight'){
    const run=this.json<{id:string;status:string;events:WorkQueryEvent[];turnId?:string;conversationId?:string;resultRunId?:string}> (operation.kind==='query'?'query_runs':'insight_runs',rawId);
    if(run){let resultSaved=false;runId=run.resultRunId??run.id;status=state(run.status);progress=queryWorkProgress(run.events,status==='completed');
@@ -690,7 +691,7 @@ export class ActivityProjection {
   const materials=this.has('material_heads')?'SELECT h.id FROM material_heads h,related_scope s WHERE h.id=s.material_id OR s.source_id IS NOT NULL AND h.source_id=s.source_id':'SELECT NULL id WHERE 0';
   const members=this.has('material_members')?"SELECT substr(m.ref,9) id FROM material_members m JOIN related_materials h ON h.id=m.material_id WHERE m.kind='capture' AND m.ref LIKE 'capture:%'":'SELECT NULL id WHERE 0';
   const captures=this.has('captures')?"SELECT c.id FROM captures c,related_scope s WHERE s.source_id IS NOT NULL AND json_extract(c.json,'$.provenance.sourceId')=s.source_id":'SELECT NULL id WHERE 0';
-  const imports=this.has('import_jobs')?" UNION SELECT 'import:'||j.id FROM import_jobs j,json_each(j.json,'$.captureIds') c WHERE c.value IN (SELECT id FROM related_captures)":'';
+  const imports=this.has('runtime_state')?" UNION SELECT 'import:'||substr(j.key,12) FROM runtime_state j,json_each(j.value,'$.captureIds') c WHERE j.key LIKE 'import_job:%' AND c.value IN (SELECT id FROM related_captures)":'';
   const baseCtes=`related_scope AS (SELECT ? material_id,? source_id),related_materials AS (${materials}),related_captures AS (${members} UNION ${captures})`;
   const parameters:[string|null,string|null]=[args.materialId??null,args.sourceId??null];
   const jobIds=new Set<string>();
@@ -702,7 +703,7 @@ export class ActivityProjection {
     "SELECT j.id job_id FROM memory_jobs j,json_each(j.json,'$.evidenceIds') e WHERE CAST(e.value AS TEXT) IN (SELECT id FROM related_evidence)",
     `SELECT j.id job_id FROM memory_jobs j,json_each(${grantArraySql('j')}) g,related_scope s WHERE s.source_id IS NOT NULL AND json_extract(g.value,'$.sourceId')=s.source_id`,
    ];
-   if(this.has('material_memory_requests'))jobQueries.push('SELECT r.job_id FROM material_memory_requests r JOIN related_materials m ON m.id=r.material_id WHERE r.job_id IS NOT NULL');
+   if(this.has('pipeline_work_queue'))jobQueries.push("SELECT json_extract(r.metadata_json,'$.job_id') FROM pipeline_work_queue r JOIN related_materials m ON m.id=r.item_id WHERE r.kind='material_memory_request' AND json_extract(r.metadata_json,'$.job_id') IS NOT NULL");
    for(const row of this.store.db.prepare(`WITH ${baseCtes},${relatedEvidenceCte},related_jobs AS (${jobQueries.join(' UNION ')}) SELECT DISTINCT job_id FROM related_jobs`).all(...parameters))jobIds.add(String(row.job_id));
   }
   return {
@@ -847,8 +848,8 @@ export class ActivityProjection {
    const row=db.prepare('SELECT state,attempts,error,available_at FROM file_jobs WHERE capture_id=?').get(subjectItemId) as {state:string;attempts:number;error:string|null;available_at:number}|undefined;
    if(row)merge('transcribe',{state:row.state==='complete'?'succeeded':row.state,attempts:row.attempts,error:row.error,nextRunAt:row.available_at,jobId:`file:${subjectItemId}`});
   }
-  if(this.has('assistant_change_work')){
-   const rows=db.prepare('SELECT task_id,last_at,needs_review,started_batch FROM assistant_change_work WHERE capture_id=? OR material_id=?').all(subjectItemId,subjectItemId) as Array<{task_id:string;last_at:number;needs_review:number;started_batch:string|null}>;
+  if(this.has('pipeline_work_queue')){
+   const rows=db.prepare("SELECT item_id AS task_id,CAST(json_extract(metadata_json,'$.last_at') AS INTEGER) AS last_at,CASE WHEN current=0 THEN 1 ELSE 0 END AS needs_review,NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND (json_extract(metadata_json,'$.capture_id')=? OR json_extract(metadata_json,'$.material_id')=?)").all(subjectItemId,subjectItemId) as Array<{task_id:string;last_at:number;needs_review:number;started_batch:string|null}>;
    for(const r of rows){
     merge('followup',{state:r.needs_review?'blocked':r.started_batch?'running':'waiting',jobId:r.task_id,updatedAt:r.last_at});
    }

@@ -147,7 +147,7 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       if(phase==='active')return;
       if(phase!=='prepared'&&phase!=='stopped')throw unavailable();
       phase='active';
-      for(const row of store.db.prepare("SELECT id FROM import_jobs WHERE json_extract(json,'$.status')='queued'").all() as {id:string}[])launchImport(row.id,()=>imports!.prepare(row.id));
+      for(const row of store.db.prepare("SELECT substr(key,12) AS id FROM runtime_state WHERE key LIKE 'import_job:%' AND json_extract(value,'$.status')='queued'").all() as {id:string}[])launchImport(row.id,()=>imports!.prepare(row.id));
     },
     quiesce(_reason?:StopReason){if(phase==='active')phase='quiescing';},
     async stop(_reason?:StopReason){

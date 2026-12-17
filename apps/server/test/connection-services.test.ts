@@ -92,14 +92,14 @@ test('CN1-02 an expired authorization changes state and the navigation badge',as
 test('CN1-03 a dry run returns the count without writing source state',async t=>{
   const {app,store,services}=await fixture(t);
   assert.equal((await app.inject({method:'POST',url:'/api/connectors/generated-connector/sync',headers,payload:{}})).statusCode,200);
-  const before={heads:store.db.prepare('SELECT COUNT(*) AS count FROM source_heads').get() as {count:number},
-    versions:store.db.prepare('SELECT COUNT(*) AS count FROM source_versions').get() as {count:number},
+  const before={heads:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_head'").get() as {count:number},
+    versions:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_version'").get() as {count:number},
     changes:store.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM changes').get() as {seq:number}};
   const dry=await app.inject({method:'POST',url:'/api/connections/services/'+encodeURIComponent(sourceKind)+'/dry-run',headers,payload:{}});
   assert.equal(dry.statusCode,200,dry.body);
   assert.deepEqual(dry.json(),{count:2});
-  const after={heads:store.db.prepare('SELECT COUNT(*) AS count FROM source_heads').get() as {count:number},
-    versions:store.db.prepare('SELECT COUNT(*) AS count FROM source_versions').get() as {count:number},
+  const after={heads:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_head'").get() as {count:number},
+    versions:store.db.prepare("SELECT COUNT(*) AS count FROM connector_sync_state WHERE kind='source_version'").get() as {count:number},
     changes:store.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM changes').get() as {seq:number}};
   assert.deepEqual(after,before);
   const item=(await services()).services.find(service=>service.id===sourceKind);

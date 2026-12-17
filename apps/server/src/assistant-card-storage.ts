@@ -54,8 +54,8 @@ function sourceEvidenceIds(db:DatabaseSync,sourceId:string):string[]{
   ).all(sourceId) as Array<{id:string}>;
   for(const row of rows)ids.add(row.id);
  }
- if(hasTable(db,'source_versions')){
-  for(const row of db.prepare('SELECT capture_id FROM source_versions WHERE source_id=?').all(sourceId) as Array<{capture_id:string}>){
+ if(hasTable(db,'connector_sync_state')){
+  for(const row of db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=?").all(sourceId) as Array<{capture_id:string}>){
    ids.add(row.capture_id);
   }
  }

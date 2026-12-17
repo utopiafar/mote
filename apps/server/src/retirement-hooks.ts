@@ -349,15 +349,15 @@ export function onCaptureInserted(db:DatabaseSync,captureId:string):void{
            'capture_id',?,'adapter','mote.capture-image','source_id','screen:'||mote_image_device_hash(?),
            'hash',?,'mime',?,'revision',?,'override_id',NULL,
            'app_id',?,'platform',?,
-           'screen_mode',mote_screen_image_mode((SELECT value FROM settings WHERE key='capture-policy-effective'),?,?),
+           'screen_mode',mote_screen_image_mode((SELECT value FROM runtime_state WHERE key='capture-policy-effective'),?,?),
            'auto_eligible',1,'generation',0,'reuse_allowed',1,
            'understanding_enabled',CASE
-            WHEN mote_screen_image_mode((SELECT value FROM settings WHERE key='capture-policy-effective'),?,?)='ocr_and_vlm'
-            THEN coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM settings WHERE key='perception-effective'),1)
+            WHEN mote_screen_image_mode((SELECT value FROM runtime_state WHERE key='capture-policy-effective'),?,?)='ocr_and_vlm'
+            THEN coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM runtime_state WHERE key='perception-effective'),1)
             ELSE 0
            END,
            'semantic_withdrawn',0,
-           'policy_json',mote_image_policy((SELECT value FROM settings WHERE key='image-file-policy-effective'),'screen:'||mote_image_device_hash(?),?,NULL),
+           'policy_json',mote_image_policy((SELECT value FROM runtime_state WHERE key='image-file-policy-effective'),'screen:'||mote_image_device_hash(?),?,NULL),
            'created_at',?
           ),1,?,?)`,
       ).run(
@@ -416,9 +416,9 @@ export function onFileVersionInserted(db:DatabaseSync,captureId:string):void{
          'hash',?,'mime',?,'revision',?,'override_id',?,
          'app_id','','platform','','screen_mode',NULL,'auto_eligible',1,
          'generation',0,'reuse_allowed',1,
-         'understanding_enabled',coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM settings WHERE key='perception-effective'),1),
+         'understanding_enabled',coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM runtime_state WHERE key='perception-effective'),1),
          'semantic_withdrawn',0,
-         'policy_json',mote_image_policy((SELECT value FROM settings WHERE key='image-file-policy-effective'),?,?,?),
+         'policy_json',mote_image_policy((SELECT value FROM runtime_state WHERE key='image-file-policy-effective'),?,?,?),
          'created_at',?
         ),1,?,?)`,
     ).run(
@@ -480,8 +480,8 @@ export function onActionEvidenceDeleted(db:DatabaseSync,evidenceIds:readonly str
        WHERE EXISTS(SELECT 1 FROM json_each(action_proposals.json,'$.evidence') e JOIN json_each(?) removed ON removed.value=json_extract(e.value,'$.id'))`,
     ).run(encoded);
   }
-  if(hasTable(db,'action_jobs')){
-    db.prepare('DELETE FROM action_jobs WHERE id IN (SELECT value FROM json_each(?))').run(encoded);
+  if(hasTable(db,'pipeline_work_queue')){
+    db.prepare("DELETE FROM pipeline_work_queue WHERE kind='action_job' AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
   }
 }
 
@@ -511,16 +511,16 @@ export function onMaterialHeadUpdated(
     db.prepare("INSERT INTO assistant_change_log(kind,identity,source_id,object_id,at) VALUES('material',?,?,NULL,?)")
       .run(materialId,sourceId,Date.now());
   }
-  if((retired===1||minVisibleSequence>sequence)&&hasTable(db,'assistant_change_work')){
-    const taskIds=db.prepare('SELECT task_id FROM assistant_change_work WHERE material_id=?').all(materialId).map(r=>String(r.task_id));
+  if((retired===1||minVisibleSequence>sequence)&&hasTable(db,'pipeline_work_queue')){
+    const taskIds=db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.material_id')=?").all(materialId).map(r=>String(r.task_id));
     if(taskIds.length)retireTaskRecordsByIds(db,taskIds);
-    db.prepare('DELETE FROM assistant_change_work WHERE material_id=?').run(materialId);
+    db.prepare("DELETE FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.material_id')=?").run(materialId);
   }
 }
 
 function retireAssistantChangeWorkForFilter(db:DatabaseSync,whereSql:string,params:readonly (string|number)[]):string[]{
-  if(!hasTable(db,'assistant_change_work'))return [];
-  const rows=db.prepare(`SELECT task_id,started_batch FROM assistant_change_work WHERE ${whereSql}`).all(...params) as Array<{task_id:string;started_batch:string|null}>;
+  if(!hasTable(db,'pipeline_work_queue'))return [];
+  const rows=db.prepare(`SELECT item_id AS task_id,NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND (${whereSql})`).all(...params) as Array<{task_id:string;started_batch:string|null}>;
   if(!rows.length)return [];
   const ids=new Set<string>();
   const batches:string[]=[];
@@ -537,7 +537,7 @@ function retireAssistantChangeWorkForFilter(db:DatabaseSync,whereSql:string,para
   }
   const all=[...ids];
   if(all.length)retireTaskRecordsByIds(db,all);
-  db.prepare(`DELETE FROM assistant_change_work WHERE ${whereSql}`).run(...params);
+  db.prepare(`DELETE FROM pipeline_work_queue WHERE kind='assistant_change_work' AND (${whereSql})`).run(...params);
   return all;
 }
 
@@ -548,7 +548,7 @@ export function onCodingItemsDeleted(db:DatabaseSync,items:ReadonlyArray<{source
   for(const {sourceId,externalId} of coding){
     const identities=db.prepare("SELECT identity FROM assistant_change_log WHERE kind='original' AND source_id=? AND object_id=?").all(sourceId,externalId).map(r=>String(r.identity));
     if(identities.length){
-      const retired=retireAssistantChangeWorkForFilter(db,'root IN (SELECT value FROM json_each(?))',[JSON.stringify(identities)]);
+      const retired=retireAssistantChangeWorkForFilter(db,"json_extract(metadata_json,'$.root') IN (SELECT value FROM json_each(?))",[JSON.stringify(identities)]);
       if(retired.length)reconcileRetiredTaskRecords(db,retired);
     }
     db.prepare("DELETE FROM assistant_change_log WHERE kind='original' AND source_id=? AND object_id=?").run(sourceId,externalId);
@@ -558,14 +558,14 @@ export function onCodingItemsDeleted(db:DatabaseSync,items:ReadonlyArray<{source
 /** Explicit replacement for `assistant_change_source_deleted` trigger. */
 export function onSourceHeadMarkedDeleted(db:DatabaseSync,captureIds:readonly (string|null|undefined)[]):void{
   const unique=[...new Set(captureIds.filter((id):id is string=>typeof id==='string'&&id.length>0))];
-  if(!unique.length||!hasTable(db,'assistant_change_work'))return;
+  if(!unique.length||!hasTable(db,'pipeline_work_queue'))return;
   const encoded=JSON.stringify(unique);
-  const taskIds=db.prepare('SELECT task_id FROM assistant_change_work WHERE capture_id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>String(r.task_id));
+  const taskIds=db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id') IN (SELECT value FROM json_each(?))").all(encoded).map(r=>String(r.task_id));
   if(taskIds.length){
     retireTaskRecordsByIds(db,taskIds);
     reconcileRetiredTaskRecords(db,taskIds);
   }
-  db.prepare('DELETE FROM assistant_change_work WHERE capture_id IN (SELECT value FROM json_each(?))').run(encoded);
+  db.prepare("DELETE FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id') IN (SELECT value FROM json_each(?))").run(encoded);
 }
 
 /** GC unreferenced `material_block_payloads` (replacing `material_block_payload_delete` / `material_block_version_delete`). */
@@ -639,26 +639,24 @@ export function onMaterialsDeleted(
   if(hasTable(db,'context_annotations')){
     db.prepare("DELETE FROM context_annotations WHERE target_type='item' AND target_id IN (SELECT value FROM json_each(?))").run(encoded);
   }
-  if(hasTable(db,'material_memory_requests')){
+  if(hasTable(db,'pipeline_work_queue')){
     const nowIso=new Date().toISOString();
-    if(hasTable(db,'pipeline_work_queue')){
-      db.prepare(
-        `INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-         SELECT 'mat_mr:'||job_id,material_id,'material_mem_revocation',revision,job_id,'{}',1,?,?
-         FROM material_memory_requests WHERE material_id IN (SELECT value FROM json_each(?)) AND job_id IS NOT NULL`,
-      ).run(nowIso,nowIso,encoded);
-    }
+    db.prepare(
+      `INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+       SELECT 'mat_mr:'||json_extract(metadata_json,'$.job_id'),item_id,'material_mem_revocation',json_extract(metadata_json,'$.revision'),json_extract(metadata_json,'$.job_id'),'{}',1,?,?
+       FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.job_id') IS NOT NULL`,
+    ).run(nowIso,nowIso,encoded);
     if(hasTable(db,'memory_input_authorizations')&&hasTable(db,'material_heads')){
       db.prepare(
         `DELETE FROM memory_input_authorizations WHERE EXISTS(
-           SELECT 1 FROM material_heads h JOIN material_memory_requests r ON r.material_id=h.id
+           SELECT 1 FROM material_heads h JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=h.id
            WHERE h.id IN (SELECT value FROM json_each(?))
              AND memory_input_authorizations.source_id=h.source_id
-             AND memory_input_authorizations.input_key=r.input_key
+             AND memory_input_authorizations.input_key=r.content_text
          )`,
       ).run(encoded);
     }
-    db.prepare('DELETE FROM material_memory_requests WHERE material_id IN (SELECT value FROM json_each(?))').run(encoded);
+    db.prepare("DELETE FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
   }
   if(hasTable(db,'assistant_control_state')){
     const selectionIds=db.prepare(
@@ -670,7 +668,7 @@ export function onMaterialsDeleted(
   if(hasTable(db,'outbound_exports')){
     db.prepare("DELETE FROM outbound_exports WHERE kind='outbound_export_item' AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
   }
-  const pendingChangeTasks=retireAssistantChangeWorkForFilter(db,'material_id IN (SELECT value FROM json_each(?))',[encoded]);
+  const pendingChangeTasks=retireAssistantChangeWorkForFilter(db,"json_extract(metadata_json,'$.material_id') IN (SELECT value FROM json_each(?))",[encoded]);
   if(hasTable(db,'assistant_change_log')){
     db.prepare("DELETE FROM assistant_change_log WHERE kind='material' AND identity IN (SELECT value FROM json_each(?))").run(encoded);
   }
@@ -725,18 +723,18 @@ export function onSourceConnectionDeleted(db:DatabaseSync,sourceId:string):strin
   if(hasTable(db,'memory_control_state')){
     db.prepare("DELETE FROM memory_control_state WHERE kind='memory_recipe_setting' AND item_id=?").run(sourceId);
   }
-  const retired=retireAssistantChangeWorkForFilter(db,'source_id=?',[sourceId]);
+  const retired=retireAssistantChangeWorkForFilter(db,'content_text=?',[sourceId]);
   if(hasTable(db,'assistant_change_log')){
     db.prepare('DELETE FROM assistant_change_log WHERE source_id=?').run(sourceId);
   }
   return retired;
 }
 
-/** Delete a `source_connections` row with explicit dependent retirement. */
+/** Delete a registered `sources` row with explicit dependent retirement. */
 export function deleteSourceConnectionInTransaction(db:DatabaseSync,sourceId:string):number{
   const pendingChangeTasks=onSourceConnectionDeleted(db,sourceId);
-  const res=hasTable(db,'source_connections')
-    ?db.prepare('DELETE FROM source_connections WHERE id=?').run(sourceId)
+  const res=hasTable(db,'sources')
+    ?db.prepare('DELETE FROM sources WHERE id=?').run(sourceId)
     :{changes:0};
   if(pendingChangeTasks.length)reconcileRetiredTaskRecords(db,pendingChangeTasks);
   deleteEvidenceLinksByTarget(db,EVIDENCE_LINK_TARGET.source,[sourceId]);
@@ -798,8 +796,8 @@ export function prepareCaptureDeletion(
   onActionEvidenceDeleted(db,[...unique,...chunkIds]);
 
   // Clean up assistant_change_work / assistant_change_log for deleted captures.
-  if(hasTable(db,'assistant_change_work')){
-    db.prepare('DELETE FROM assistant_change_work WHERE capture_id IN (SELECT value FROM json_each(?))').run(encoded);
+  if(hasTable(db,'pipeline_work_queue')){
+    db.prepare("DELETE FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.capture_id') IN (SELECT value FROM json_each(?))").run(encoded);
   }
   if(hasTable(db,'assistant_change_log')){
     db.prepare("DELETE FROM assistant_change_log WHERE kind='original' AND identity IN (SELECT 'capture:'||value FROM json_each(?))").run(encoded);

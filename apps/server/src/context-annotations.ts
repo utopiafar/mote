@@ -302,7 +302,7 @@ function emptySourceAnnotation(sourceId:string,ownerRelation:OwnerRelation|null)
 }
 
 function assertSourceExists(store:Store,sourceId:string){
-  const row=store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId);
+  const row=store.db.prepare("SELECT 1 FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
   if(!row)throw new StoreError('Source not found',404);
 }
 

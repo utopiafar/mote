@@ -373,7 +373,7 @@ export class IngestPipeline {
         enabled=excluded.enabled,
         excluded=excluded.excluded,
         owner_account_json=COALESCE(excluded.owner_account_json,sources.owner_account_json),
-        config_json=excluded.config_json,
+        config_json=CASE WHEN excluded.config_json='{}' AND sources.config_json!='{}' THEN sources.config_json ELSE excluded.config_json END,
         updated_at=excluded.updated_at
     `).run(
       input.id,

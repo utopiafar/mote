@@ -4,7 +4,6 @@ import {vaultSchemaInstallation} from './vault-schema.js';
 import {unifiedStorageSchemaInstallation} from './unified-storage.js';
 import {captureSchemaInstallation,captureProjectionSchemaInstallation} from './capture-schema.js';
 import {perceptionSchemaInstallation} from './perception-schema.js';
-import {sourceSchemaInstallation} from './source-schema.js';
 import {fileSchemaInstallation} from './file-schema.js';
 import {memoryStorageSchemaInstallation} from './memory-storage-schema.js';
 import {conversationSchemaInstallation} from './conversation-schema.js';
@@ -24,7 +23,6 @@ export const vaultSchemaInstallations:readonly SchemaInstallation[]=[
  unifiedStorageSchemaInstallation,
  captureSchemaInstallation,
  perceptionSchemaInstallation,
- sourceSchemaInstallation,
  fileSchemaInstallation,
  memoryStorageSchemaInstallation,
  conversationSchemaInstallation,
