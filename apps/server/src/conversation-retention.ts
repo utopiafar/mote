@@ -31,15 +31,15 @@ export function retainedConversationResult(result:QueryResult):QueryResult {
 }
 
 function identity(store:EvidenceStore,id:string):{root:RetiredConversationRoot;expiresAt:string|null}|undefined {
- const db=store.db,record=store.evidenceMetadata([id])[0],hasMaterials=table(store,'material_heads');
+ const db=store.db,record=store.evidenceMetadata([id])[0],hasMaterials=table(store,'material_state');
  const sourceKind=(sourceId:string|undefined,fallback:string)=>{
   const source=sourceId?db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId):undefined;
   return {kind:source?String(source.kind):fallback,registered:Boolean(source)};
  };
  const formal=hasMaterials?(record?.provenance?.sourceId&&record.provenance.externalId?
-  db.prepare('SELECT h.id,h.source_id,h.external_id,h.device_id,h.kind,r.manifest FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE h.source_id=? AND h.external_id=? AND h.retired=0').get(record.provenance.sourceId,record.provenance.externalId):
-  db.prepare('SELECT h.id,h.source_id,h.external_id,h.device_id,h.kind,r.manifest FROM material_evidence e JOIN material_heads h ON h.id=e.material_id JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE e.id=? AND h.retired=0').get(id)):undefined;
- const file=db.prepare('SELECT source_id,external_id FROM file_versions WHERE capture_id=?').get(id);
+  db.prepare("SELECT h.item_id AS id,h.content_text AS source_id,json_extract(h.metadata_json,'$.external_id') AS external_id,json_extract(h.metadata_json,'$.device_id') AS device_id,json_extract(h.metadata_json,'$.kind') AS kind,json_extract(r.metadata_json,'$.manifest') AS manifest FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE h.kind='material_head' AND h.content_text=? AND json_extract(h.metadata_json,'$.external_id')=? AND h.current=1").get(record.provenance.sourceId,record.provenance.externalId):
+  db.prepare("SELECT h.item_id AS id,h.content_text AS source_id,json_extract(h.metadata_json,'$.external_id') AS external_id,json_extract(h.metadata_json,'$.device_id') AS device_id,json_extract(h.metadata_json,'$.kind') AS kind,json_extract(r.metadata_json,'$.manifest') AS manifest FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE e.id='me:'||? AND e.kind='material_evidence' AND h.current=1").get(id)):undefined;
+ const file=db.prepare("SELECT json_extract(metadata_json,'$.source_id') AS source_id,json_extract(metadata_json,'$.external_id') AS external_id FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(id);
  const expiresAt=record&&!file?String(db.prepare('SELECT context_end FROM captures WHERE id=?').get(id)!.context_end):null;
  if(formal){
   const manifest=JSON.parse(String(formal.manifest)),sourceId=String(formal.source_id),source=sourceKind(sourceId,formal.kind==='mote.screen-segment'?'screen':formal.kind==='mote.coding-session'?'coding-agent':'material');
@@ -83,13 +83,13 @@ export function retiredConversationRoot(store:EvidenceStore,id:string):RetiredCo
 /** Presentation-only availability of saved citation/scope identities. This does
  * not change the owner's separate immutable-archive routes or grant model reads. */
 export function unavailableHistoryEvidence(store:EvidenceStore,ids:readonly string[]):string[]{
- const db=store.db,materials=table(store,'material_evidence');
+ const db=store.db,materials=table(store,'material_state');
  return [...new Set(ids)].filter(id=>{
   if(retiredConversationRoot(store,id))return true;
-  const chunk=db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id),captureId=chunk?String(chunk.capture_id):id;
+  const chunk=db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id),captureId=chunk?String(chunk.capture_id):id;
   const capture=store.evidenceMetadata([captureId])[0];
   if(capture){const p=capture.provenance;return Boolean(capture.privacy.excluded||p?.deleted||p?.sourceId&&p.externalId&&db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(p.sourceId,p.externalId)?.current===0);}
-  const anchor=materials?db.prepare('SELECT h.retired FROM material_evidence e JOIN material_heads h ON h.id=e.material_id WHERE e.id=?').get(id):undefined;
+  const anchor=materials?db.prepare("SELECT CASE WHEN h.current=0 THEN 1 ELSE 0 END AS retired FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE e.id='me:'||? AND e.kind='material_evidence'").get(id):undefined;
   return !anchor||Boolean(anchor.retired);
  });
 }

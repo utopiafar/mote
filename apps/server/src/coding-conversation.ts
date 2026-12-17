@@ -1329,14 +1329,14 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
           archiveBytes: Number(stats?.bytes ?? 0),
           work: [],
           materials: Number(
-            (store.db.prepare('SELECT count(*) AS n FROM material_heads WHERE source_id=? AND retired=0').get(source.id) as { n?: number } | undefined)?.n ?? 0,
+            (store.db.prepare("SELECT count(*) AS n FROM material_state WHERE kind='material_head' AND content_text=? AND current=1").get(source.id) as { n?: number } | undefined)?.n ?? 0,
           ),
           indexedMaterials: Number(
-            (store.db.prepare("SELECT count(*) AS n FROM material_state s JOIN material_heads h ON h.id=s.item_id WHERE s.kind='material_searchable' AND h.source_id=? AND h.retired=0").get(source.id) as { n?: number } | undefined)?.n ?? 0,
+            (store.db.prepare("SELECT count(*) AS n FROM material_state s JOIN material_state h ON h.id='mh:'||s.item_id AND h.kind='material_head' WHERE s.kind='material_searchable' AND h.content_text=? AND h.current=1").get(source.id) as { n?: number } | undefined)?.n ?? 0,
           ),
           memory: store.db
             .prepare(
-              `SELECT CASE WHEN j.id IS NOT NULL THEN json_extract(j.json,'$.status') WHEN json_extract(w.metadata_json,'$.error') IN ('memory_job_superseded','shadowed_duplicate') THEN 'superseded' WHEN w.current=0 THEN 'not_requested' WHEN json_extract(w.metadata_json,'$.error') IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM pipeline_work_queue w JOIN material_heads h ON h.id=w.item_id LEFT JOIN memory_jobs j ON j.id=json_extract(w.metadata_json,'$.job_id') WHERE w.kind='material_memory_request' AND h.source_id=? AND h.retired=0 GROUP BY state`,
+              `SELECT CASE WHEN j.id IS NOT NULL THEN json_extract(j.json,'$.status') WHEN json_extract(w.metadata_json,'$.error') IN ('memory_job_superseded','shadowed_duplicate') THEN 'superseded' WHEN w.current=0 THEN 'not_requested' WHEN json_extract(w.metadata_json,'$.error') IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM pipeline_work_queue w JOIN material_state h ON h.id='mh:'||w.item_id AND h.kind='material_head' LEFT JOIN memory_jobs j ON j.id=json_extract(w.metadata_json,'$.job_id') WHERE w.kind='material_memory_request' AND h.content_text=? AND h.current=1 GROUP BY state`,
             )
             .all(source.id),
           pipeline: (() => {

@@ -62,7 +62,7 @@ test('browse source ordering normalizes ISO offsets and equivalent millisecond t
 
 function observeBrowse(f:Awaited<ReturnType<typeof fixture>>){
  const reads={preflight:0,exact:0,exactCompiles:0,perItemVisibility:0,facets:0},db=f.node.store.db,prepare=db.prepare.bind(db),list=f.node.materials.list.bind(f.node.materials),catalog=f.node.materials.catalog.list.bind(f.node.materials.catalog);
- db.prepare=sql=>{const represented=sql.includes('r.member_count=1'),preflight=represented&&sql.includes('m.ref IN');if(represented&&!preflight)reads.exactCompiles++;return new Proxy(prepare(sql),{get(target,key){const value=Reflect.get(target,key,target);if(typeof value!=='function')return value;return (...args:unknown[])=>{if(key==='all'&&represented){if(preflight)reads.preflight++;else reads.exact++;}return value.apply(target,args);};}});};
+ db.prepare=sql=>{const represented=sql.includes("member_count') AS INTEGER)=1"),preflight=represented&&sql.includes('m.target_id IN');if(represented&&!preflight)reads.exactCompiles++;return new Proxy(prepare(sql),{get(target,key){const value=Reflect.get(target,key,target);if(typeof value!=='function')return value;return (...args:unknown[])=>{if(key==='all'&&represented){if(preflight)reads.preflight++;else reads.exact++;}return value.apply(target,args);};}});};
  f.node.materials.list=args=>{if(args?.id)reads.perItemVisibility++;return list(args);};
  f.node.materials.catalog.list=(...args)=>{reads.facets++;return catalog(...args);};
  return reads;
@@ -178,7 +178,7 @@ test('browsePreviews filters material blocks by requested revision in SQL instea
  const returnedBlockRows:Array<{revision:string}>=[];
  const spy=t.mock.method(f.node.store.db,'prepare',(sql:string)=>{
   const stmt=origPrepare(sql);
-  if(sql.includes('FROM req')&&sql.includes('material_blocks')){
+  if(sql.includes('FROM req')&&sql.includes("kind='material_block'")){
    const origAll=stmt.all.bind(stmt);
    stmt.all=((...args:Parameters<typeof origAll>)=>{
     const rows=origAll(...args) as Array<{revision:string}>;

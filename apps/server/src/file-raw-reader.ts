@@ -130,7 +130,7 @@ export class FileRawReader implements RawReader {
     if(request.cursor&&!cursor||cursor&&cursor.collectionRef!==request.collectionRef)return {status:'invalid_cursor'};
     const offset=cursor?.offset??0,items:{ref:RawRef;observedAt:string}[]=[],hash=createHash('sha256').update(request.collectionRef);let total=0;
     if(collection.kind==='source'){
-      const rows=this.store.db.prepare("SELECT capture_id,object_hash,json_extract(manifest,'$.item.observedAt') AS observed_at FROM file_versions WHERE source_id=? AND object_hash IS NOT NULL ORDER BY capture_id").iterate(collection.sourceId);
+      const rows=this.store.db.prepare("SELECT item_id AS capture_id,content_text AS object_hash,json_extract(metadata_json,'$.manifest.item.observedAt') AS observed_at FROM file_control_state WHERE kind='file_version' AND json_extract(metadata_json,'$.source_id')=? AND content_text!='' ORDER BY item_id").iterate(collection.sourceId);
       for(const row of rows){const id=String(row.capture_id),objectHash=String(row.object_hash);if(!this.permitted(()=>this.access.mayReadFileVersion(collection.sourceId,id)))continue;
         hash.update(JSON.stringify([id,objectHash,row.observed_at]));
         if(total>=offset&&items.length<limit)items.push({ref:fileOriginalRawRef(id,objectHash),observedAt:String(row.observed_at)});total++;

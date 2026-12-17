@@ -84,10 +84,10 @@ export class AssistantCommitments {
   if(selected.has(id))return true;
   if(seen.has(id))return false;seen.add(id);
   const db=this.store.db,parents:string[]=[];
-  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get())
-   parents.push(...db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(id).map(row=>String(row.evidence_id)));
-  const chunk=db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id);if(chunk)parents.push(String(chunk.capture_id));
-  parents.push(...db.prepare('SELECT parent_id FROM file_evidence_links WHERE capture_id=?').all(id).map(row=>String(row.parent_id)));
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get())
+   parents.push(...db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'").all(id).map(row=>String(row.evidence_id)));
+  const chunk=db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id);if(chunk)parents.push(String(chunk.capture_id));
+  parents.push(...db.prepare("SELECT owner_id AS parent_id FROM evidence_links WHERE owner_type='file' AND target_type='item' AND target_id=? AND role='file_evidence'").all(id).map(row=>String(row.parent_id)));
   return parents.length>0&&parents.every(parent=>this.selectionAllows(parent,selected,new Set(seen)));
  }
  private valid(ids:readonly string[],scope:QueryScope,historicalIds:readonly string[]=[]):boolean{
@@ -154,8 +154,8 @@ export class AssistantCommitments {
   const originals=new Map(this.reader.memories.readCurrentEvidence(input.evidence.map(item=>item.id)).map(item=>[item.id,item]));
   for(const item of input.evidence){
    const record=originals.get(item.id);
-   const material=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'").get()?
-    this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(item.id):undefined;
+   const material=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get()?
+    this.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(item.id):undefined;
    if(!record||record.provenance?.layer==='reference'||record.provenance?.document?.contentRole==='summary'||
     material&&['source-metadata','record-metadata'].includes(String(material.block_id))||
     record.ocrText.slice(item.offset,item.offset+item.quote.length)!==item.quote)

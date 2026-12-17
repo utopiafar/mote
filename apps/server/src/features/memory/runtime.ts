@@ -114,8 +114,8 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       // Expand their preferred artifacts deterministically before creating batches.
       const expanded=new Set<string>();
       for(const id of ids){
-        if(dependencies.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id)&&dependencies.store.evidence([id])[0]?.provenance?.document?.fileIndex?.mode!=='index'){
-          if(!dependencies.store.db.prepare('SELECT 1 FROM file_heads WHERE capture_id=?').get(id))throw new StoreError('Selected file revision is superseded',409);
+        if(dependencies.store.db.prepare("SELECT 1 FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(id)&&dependencies.store.evidence([id])[0]?.provenance?.document?.fileIndex?.mode!=='index'){
+          if(!dependencies.store.db.prepare("SELECT 1 FROM file_control_state WHERE item_id=? AND kind='file_head'").get(id))throw new StoreError('Selected file revision is superseded',409);
           for(let offset=0;;offset+=200){const chunks=dependencies.files.chunks(id,offset,200);for(const chunk of chunks)if(dependencies.files.isCurrentEvidence(chunk.id))expanded.add(chunk.id);if(expanded.size>20000)throw new StoreError('Choose a smaller range for memory extraction',413);if(chunks.length<200)break;}
         }else expanded.add(id);
         if(expanded.size>20000)throw new StoreError('Choose a smaller range for memory extraction',413);

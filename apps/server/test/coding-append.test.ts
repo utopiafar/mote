@@ -125,10 +125,10 @@ test('append reads only new refs, reuses prefix blocks and anchors, and keeps th
   const before=materials.list().items[0]!;assert.ok(before.blockCount>2);
   const base=materials.codingBase(materialId('coding',group))!;assert.ok(base.lastBlock!.text.length<11999);
   const oldIds=materials.evidenceIds(before.ref),oldTail=materials.read(before.ref,{offset:before.textLength-200,length:200}).text;
-  const blockRows=Number(store.db.prepare('SELECT count(*) n FROM material_block_versions').get()!.n);
+  const blockRows=Number(store.db.prepare("SELECT count(*) n FROM material_state WHERE kind='material_block_version'").get()!.n);
   await sources.upsertBatch('coding',Array.from({length:10},(_,i)=>event(301+i,`New append marker ${i}`)));await runtime.tick();
   const after=materials.list().items[0]!;assert.notEqual(after.revision,before.revision);
-  assert.ok(Number(store.db.prepare('SELECT count(*) n FROM material_block_versions').get()!.n)-blockRows<=2);
+  assert.ok(Number(store.db.prepare("SELECT count(*) n FROM material_state WHERE kind='material_block_version'").get()!.n)-blockRows<=2);
   assert.equal(materials.read(before.ref,{offset:before.textLength-200,length:200}).text,oldTail);
   assert.equal(materials.evidenceIds(after.ref)[0],oldIds[0]);assert.equal(materials.isCurrentEvidence(oldIds[0]!),true);
   assert.equal(materials.isCurrentEvidence(oldIds.at(-1)!),false);
@@ -342,7 +342,7 @@ test('chunk search finds boundary text and excludes superseded tails while pinne
   materials.forget(id);
   assert.equal(store.db.prepare("SELECT count(*) n FROM items_fts WHERE kind IN ('material','material_block')").get()!.n,0);
   assert.equal(store.db.prepare("SELECT count(*) n FROM items_fts_keys WHERE kind IN ('material','material_block')").get()!.n,0);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM material_block_payloads').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM material_state WHERE kind='material_payload'").get()!.n,0);
 });
 
 

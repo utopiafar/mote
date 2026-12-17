@@ -40,7 +40,7 @@ export function isSourceAccessRevoked(previous:Record<string,unknown>|undefined,
 }
 
 /** Collect all evidence IDs supplied by `sourceId` (captures, source_versions,
- * file_chunks, and optional material_evidence anchors). */
+ * item_chunks, and optional material evidence anchors). */
 function sourceEvidenceIds(db:DatabaseSync,sourceId:string):string[]{
  const ids=new Set<string>();
  if(hasTable(db,'captures')&&hasEvidenceLinksTable(db)){
@@ -59,13 +59,13 @@ function sourceEvidenceIds(db:DatabaseSync,sourceId:string):string[]{
    ids.add(row.capture_id);
   }
  }
- if(hasTable(db,'file_chunks')&&hasTable(db,'file_versions')){
-  for(const row of db.prepare('SELECT c.id FROM file_chunks c JOIN file_versions v ON v.capture_id=c.capture_id WHERE v.source_id=?').all(sourceId) as Array<{id:string}>){
+ if(hasTable(db,'item_chunks')&&hasTable(db,'file_control_state')){
+  for(const row of db.prepare("SELECT c.id FROM item_chunks c JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' WHERE json_extract(v.metadata_json,'$.source_id')=?").all(sourceId) as Array<{id:string}>){
    ids.add(row.id);
   }
  }
- if(hasTable(db,'material_evidence')&&hasTable(db,'material_heads')){
-  for(const row of db.prepare('SELECT e.id FROM material_evidence e JOIN material_heads h ON h.id=e.material_id WHERE h.source_id=?').all(sourceId) as Array<{id:string}>){
+ if(hasTable(db,'material_state')){
+  for(const row of db.prepare("SELECT e.content_text AS id FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE e.kind='material_evidence' AND h.content_text=?").all(sourceId) as Array<{id:string}>){
    ids.add(row.id);
   }
  }

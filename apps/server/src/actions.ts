@@ -52,7 +52,7 @@ export class Actions {
       classify:error=>this.closed?new ExecutionFailure('waiting','interrupted'):error instanceof ExecutionFailure?error:error instanceof StoreError?new ExecutionFailure(error.statusCode===409?'stale':error.statusCode>=500?'permanent':'blocked',error.statusCode===409?'evidence_changed':'invalid_action_output'):new ExecutionFailure('permanent','action_analysis_failed'),
     });
     let cursor=0;for(;;){const rows=store.db.prepare("SELECT rowid,content_text AS key,revision AS status,CAST(COALESCE(json_extract(metadata_json,'$.attempts'),0) AS INTEGER) AS attempts FROM pipeline_work_queue WHERE kind='action_job' AND rowid>? ORDER BY rowid LIMIT 500").all(cursor);if(!rows.length)break;for(const row of rows){this.admit(String(row.key),String(row.status),Number(row.attempts));cursor=Number(row.rowid);}}
-    if(!this.meta('chunksInitialized',false)){store.db.exec('INSERT INTO action_chunk_changes(id) SELECT id FROM file_chunks');this.setMeta('chunksInitialized',true);}
+    if(!this.meta('chunksInitialized',false)){store.db.exec("INSERT INTO action_chunk_changes(id) SELECT id FROM item_chunks WHERE json_extract(metadata_json,'$.artifact_id') IS NOT NULL");this.setMeta('chunksInitialized',true);}
     installSchemaPlan(store.db,[actionsRetirementSchemaInstallation]);
     // Publish the configuration callback only after this synchronous constructor
     // succeeds, so failure cannot replace a previously live owner's handler.
@@ -153,7 +153,7 @@ export class Actions {
   list(){return (this.store.db.prepare('SELECT json FROM action_proposals ORDER BY rowid DESC LIMIT 200').all() as {json:string}[]).map(r=>this.validate(JSON.parse(r.json)));}
   byEvidence(id:string){
     z.string().uuid().parse(id);
-    const rows=this.store.db.prepare(`SELECT p.json FROM action_proposals p WHERE EXISTS (SELECT 1 FROM json_each(p.json,'$.evidence') e WHERE json_extract(e.value,'$.id')=? OR json_extract(e.value,'$.id') IN (SELECT id FROM file_chunks WHERE capture_id=?)) ORDER BY p.rowid DESC LIMIT 21`).all(id,id);
+    const rows=this.store.db.prepare(`SELECT p.json FROM action_proposals p WHERE EXISTS (SELECT 1 FROM json_each(p.json,'$.evidence') e WHERE json_extract(e.value,'$.id')=? OR json_extract(e.value,'$.id') IN (SELECT id FROM item_chunks WHERE item_id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL)) ORDER BY p.rowid DESC LIMIT 21`).all(id,id);
     return {items:rows.slice(0,20).map(row=>this.validate(JSON.parse(String(row.json)))).map(({id,event,status,managed,resolution,kind})=>({id,title:event.title,status,managed,resolution,kind})),hasMore:rows.length>20};
   }
   page(cursor=0){
@@ -340,7 +340,7 @@ export class Actions {
     if(action.status==='approved'){action.status='dismissed';action.managed.state='cancelled';}else action.managed.state='cancel_requested';
     action.version++;return this.save(action);
   }
-  private enqueue(id:string){if(this.store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(id))return;const r=this.read([id])[0];if(!r||!this.current(id)||!actionEvidenceText(r).trim()||r.provenance?.layer==='reference')return;
+  private enqueue(id:string){if(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+id))return;const r=this.read([id])[0];if(!r||!this.current(id)||!actionEvidenceText(r).trim()||r.provenance?.layer==='reference')return;
     const hash=fingerprint(r),text=actionEvidenceText(r),nowIso=new Date().toISOString();for(let offset=0;offset<text.length;){let end=Math.min(offset+12000,text.length);if(end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]))end--;const length=end-offset,key=sha256(JSON.stringify([id,hash,offset,length,'calendar-v2']));this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'action_job','pending',?,?,1,?,?)").run(actionJobId(key),id,key,JSON.stringify({offset,length,fingerprint:hash,attempts:0}),nowIso,nowIso);if(end===text.length)break;offset=end-2000;if(/[\uDC00-\uDFFF]/.test(text[offset]))offset++;}
   }
   private job(key:string){const row=this.store.db.prepare("SELECT content_text AS key,item_id AS id,metadata_json FROM pipeline_work_queue WHERE id=? AND kind='action_job'").get(actionJobId(key)) as {key:string;id:string;metadata_json:string}|undefined;if(!row)return undefined;const meta=JSON.parse(row.metadata_json) as {offset:number;length:number;fingerprint:string};return {key:row.key,id:row.id,offset:meta.offset,length:meta.length,fingerprint:meta.fingerprint} as Job;}

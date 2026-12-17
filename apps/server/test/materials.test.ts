@@ -40,7 +40,7 @@ test('formal material revisions are immutable, independently readable, deduplica
   assert.notEqual(revised.revision,published.revision);
   assert.equal(materials.read(published.ref).text,'Generated first message\n');
   assert.equal(materials.read(revised.ref).text,'Generated first message\nGenerated second message\n');
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_block_payloads').get()!.n,2);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_payload'").get()!.n,2);
   assert.throws(()=>materials.publish(first,{expectedRevision:revised.revision}),{statusCode:409});
   const retired=materials.retire(first.id,{expectedRevision:revised.revision});
   assert.equal(retired.retired,true);
@@ -48,7 +48,7 @@ test('formal material revisions are immutable, independently readable, deduplica
   assert.equal(materials.get(published.ref),undefined);
   assert.deepEqual(materials.list().items,[]);
   assert.equal(materials.forget(first.id),true);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_block_payloads').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_payload'").get()!.n,0);
 });
 
 test('published blocks and artifact references are not rejected by fixed text, member or locator counts',t=>{
@@ -70,7 +70,7 @@ test('compiled Material metadata reads remain fresh across revisions, transactio
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const materials=new MaterialStore(store),prepares=new Map<string,number>(),prepare=store.db.prepare.bind(store.db);
   store.db.prepare=sql=>{
-    if(sql==='SELECT * FROM material_heads WHERE id=?'||sql.startsWith('SELECT revision,sequence,manifest,created_at AS version_created_at')||sql.startsWith('SELECT 1 FROM material_evidence e WHERE e.invalidated=1 AND e.material_id=?')||sql==='SELECT revision,state,error FROM material_index_requests WHERE material_id=?')prepares.set(sql,(prepares.get(sql)??0)+1);
+    if(sql.includes("FROM material_state h WHERE h.id=? AND h.kind='material_head'")||sql.includes("FROM material_state r WHERE r.id=? AND r.kind='material_revision'")||sql.startsWith("SELECT 1 FROM material_state e WHERE e.kind='material_evidence' AND e.current=0 AND e.item_id=?"))prepares.set(sql,(prepares.get(sql)??0)+1);
     return prepare(sql);
   };
   const captureId=randomUUID();await store.ingest({id:captureId,deviceId:'generated',deviceName:'Generated fixture',platform:'import',source:'note',capturedAt:'2026-10-13T00:00:00Z',durationMs:0,ocrText:'Generated source statement'});
@@ -83,7 +83,7 @@ test('compiled Material metadata reads remain fresh across revisions, transactio
   store.db.exec('BEGIN IMMEDIATE');materials.setSearchable(base.id,false);
   assert.equal(materials.get(base.id)?.indexing.state,'disabled','reads observe the current transaction');
   store.db.exec('ROLLBACK');assert.equal(materials.get(base.id)?.indexing.state,'pending','rollback is visible without invalidating a row cache');
-  store.db.exec('CREATE INDEX material_statement_fixture ON material_heads(external_id)');
+  store.db.exec("CREATE INDEX material_statement_fixture ON material_state(json_extract(metadata_json,'$.external_id')) WHERE kind='material_head'");
   assert.equal(materials.get(base.id)?.revision,second.revision,'SQLite recompiles handles after schema changes');
   store.invalidateMemoryEvidence(materials.evidenceIds(second.ref)[0]);
   assert.equal(materials.get(base.id)?.coverage.reason,'source_evidence_changed','revocation is read immediately');
@@ -124,12 +124,12 @@ test('block paging, exact lineage and material-held assets remain bounded and su
   assert.equal(second.spans.at(-1)?.asset?.hash,asset.hash);
   assert.equal(second.textRange.nextOffset,null);
   assert.equal(materials.members(record.ref,{limit:1}).items[0]?.locator?.message,1);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_blocks WHERE asset_hash=?').get(asset.hash)!.n,1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_block' AND json_extract(metadata_json,'$.asset_hash')=?").get(asset.hash)!.n,1);
   const reopened=new Store(directory);t.after(()=>reopened.close());
   const restarted=new MaterialStore(reopened);
   assert.equal(restarted.read(record.ref,{offset:first.textRange.nextOffset!}).spans.at(-1)?.asset?.hash,asset.hash);
   materials.forget(base.id);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_blocks WHERE asset_hash=?').get(asset.hash)!.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_block' AND json_extract(metadata_json,'$.asset_hash')=?").get(asset.hash)!.n,0);
 });
 
 test('deleting source capture purges derived material text and pinned revisions',async t=>{
@@ -142,7 +142,7 @@ test('deleting source capture purges derived material text and pinned revisions'
   const record=materials.publish(base);
   store.delete(captureId);
   assert.equal(materials.get(record.ref),undefined);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_block_payloads').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_payload'").get()!.n,0);
 });
 
 test('capture member text has revision-bound synthetic Memory evidence',async t=>{

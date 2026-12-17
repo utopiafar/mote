@@ -14,8 +14,8 @@ function acousticDiarization(store:Store,captureId:string,artifactId:string):str
   let frontier=[artifactId];
   const seen=new Set(frontier);
   for(let depth=0;depth<32&&frontier.length;depth++){
-    const rows=store.db.prepare(`SELECT id,kind,json_extract(json,'$.inputArtifact') AS input,json_extract(json,'$.inputArtifacts') AS inputs
-      FROM file_artifacts WHERE capture_id=? AND id IN (SELECT value FROM json_each(?))`).all(captureId,JSON.stringify(frontier)) as ArtifactRow[];
+    const rows=store.db.prepare(`SELECT id,revision AS kind,json_extract(metadata_json,'$.inputArtifact') AS input,json_extract(metadata_json,'$.inputArtifacts') AS inputs
+      FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND id IN (SELECT value FROM json_each(?))`).all(captureId,JSON.stringify(frontier)) as ArtifactRow[];
     for(const row of rows)if(row.kind==='diarization')return row.id;
     const next:string[]=[];
     for(const row of rows){
@@ -34,7 +34,7 @@ function acousticDiarization(store:Store,captureId:string,artifactId:string):str
  * a new diarization drops it. Legacy artifacts without a diarization record keep
  * the original exact-artifact binding. */
 export function readFileSpeakerAttributions(store:Store,captureId:string,artifactId:string){
-  const row=store.db.prepare("SELECT id,created_at,json FROM file_artifacts WHERE capture_id=? AND kind='speaker-names' AND current=1 ORDER BY rowid DESC LIMIT 1").get(captureId) as {id:string;created_at:string;json:string}|undefined;
+  const row=store.db.prepare("SELECT id,created_at,metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='speaker-names' AND current=1 ORDER BY rowid DESC LIMIT 1").get(captureId) as {id:string;created_at:string;json:string}|undefined;
   if(!row)return {};
   const data=JSON.parse(String(row.json)) as {confirmed?:unknown;names?:Record<string,string>;attributions?:Record<string,unknown>;inputArtifact?:unknown};
   if(data.confirmed!==true)return {};

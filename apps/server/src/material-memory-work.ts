@@ -154,7 +154,7 @@ export class MaterialMemoryWork {
     const {sourceId,inputKey,scope}=authorization;
     if(!this.automaticEnabled()||!this.inputs.available(sourceId,inputKey,jobId,scope))return false;
     const grant=this.inputs.list(sourceId,inputKey).find(g=>g.scope===scope);
-    const rawRow=this.store.db.prepare("SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_heads m ON m.id=r.item_id WHERE r.kind='material_memory_request' AND r.revision=? AND r.content_text=? AND json_extract(r.metadata_json,'$.job_id')=? AND m.source_id=?").get(scope,inputKey,jobId,sourceId);
+    const rawRow=this.store.db.prepare("SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_state m ON m.id='mh:'||r.item_id AND m.kind='material_head' WHERE r.kind='material_memory_request' AND r.revision=? AND r.content_text=? AND json_extract(r.metadata_json,'$.job_id')=? AND m.content_text=?").get(scope,inputKey,jobId,sourceId);
     const row=rawRow?parseMmr(rawRow.metadata_json):undefined;
     const selection=row&&this.selection(row);
     return Boolean(grant&&row?.auto_authorized&&selection?.ready&&selection.fingerprint===row.input_fingerprint&&(!this.recipes||grant.binding&&this.recipes.enabled(sourceId,grant.binding)));
@@ -229,9 +229,9 @@ export class MaterialMemoryWork {
     const catalog:MemoryWorkCandidate[]=[];
     // Interleave source queues before applying the metadata bound. This is
     // admission fairness, not a decision about which inputs belong together.
-    for(const rawRow of this.store.db.prepare(`SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_heads m ON m.id=r.item_id
+    for(const rawRow of this.store.db.prepare(`SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_state m ON m.id='mh:'||r.item_id AND m.kind='material_head'
       WHERE r.kind='material_memory_request' AND r.current=1 AND json_extract(r.metadata_json,'$.job_id') IS NULL AND CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER)<=?
-      ORDER BY row_number() OVER (PARTITION BY m.source_id ORDER BY CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision),CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision LIMIT ?`).all(this.now(),limit)){
+      ORDER BY row_number() OVER (PARTITION BY m.content_text ORDER BY CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision),CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision LIMIT ?`).all(this.now(),limit)){
       const row=parseMmr(rawRow.metadata_json);
       const material=this.materials.get(row.material_id),selection=this.selection(row);
       if(!material||material.revision!==row.revision||!selection?.ready||selection.fingerprint!==row.input_fingerprint||!allowed(material.id)||!this.available(row,material.origin.sourceId)){this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}

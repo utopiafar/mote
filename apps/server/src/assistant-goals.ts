@@ -291,11 +291,11 @@ export class AssistantGoals {
    if(Number.isFinite(progressMs)&&nowMs-progressMs<maxAgeMs)continue;
    const uuidDeps=item.evidenceDependencies.ids.filter(id=>uuid.safeParse(id).success);
    let capture=uuidDeps.length?this.store.evidenceMetadata(uuidDeps)[0]:undefined;
-   if(!capture&&uuidDeps.length&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'").get()){
-    const matRow=db.prepare(`SELECT SUBSTR(m.ref,9) AS capture_id
-     FROM material_evidence e
-     JOIN material_members m ON m.material_id=e.material_id AND m.revision=e.revision
-     WHERE e.id IN (SELECT value FROM json_each(?)) AND m.kind='capture' AND SUBSTR(m.ref,1,8)='capture:'
+   if(!capture&&uuidDeps.length&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get()&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get()){
+    const matRow=db.prepare(`SELECT SUBSTR(m.target_id,9) AS capture_id
+     FROM material_state e
+     JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=e.item_id||'@'||e.revision
+     WHERE e.kind='material_evidence' AND e.content_text IN (SELECT value FROM json_each(?)) AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'
      LIMIT 1`).get(JSON.stringify(uuidDeps)) as {capture_id:string}|undefined;
     if(matRow?.capture_id)capture=this.store.evidenceMetadata([matRow.capture_id])[0];
    }

@@ -98,7 +98,7 @@ export function registerCaptureBrowser(app:FastifyInstance,context:{store:Store;
   app.get('/api/capture-browser/:id',async req=>{
     const record=ownRecord(req);
     // Storage identity is authoritative; a native file can also come from an import source.
-    const file=store.db.prepare('SELECT capture_id FROM file_versions WHERE capture_id=?').get(record.id);
+    const file=store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+record.id);
     const provenance=record.provenance;
     const requiresMaterialForMemory=Boolean(provenance?.sourceId&&provenance.externalId&&
       record.source!=='screen'&&record.source!=='ui_page'&&

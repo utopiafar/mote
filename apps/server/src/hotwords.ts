@@ -474,9 +474,9 @@ export function registerBuiltinHotwordProviders(registry:HotwordRegistry,store:S
     defaultTier:'T1',
     collect(){
       const rows=store.db.prepare(`
-        SELECT DISTINCT json_extract(manifest,'$.item.title') AS title
-        FROM file_versions
-        WHERE json_extract(manifest,'$.item.mimeType') LIKE 'audio/%'
+        SELECT DISTINCT json_extract(metadata_json,'$.manifest.item.title') AS title
+        FROM file_control_state
+        WHERE kind='file_version' AND json_extract(metadata_json,'$.manifest.item.mimeType') LIKE 'audio/%'
         ORDER BY rowid DESC LIMIT 500
       `).all() as {title:string|null}[];
       const freq=new Map<string,number>();

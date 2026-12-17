@@ -339,7 +339,7 @@ function hasColumn(db: DatabaseSync, table: string, col: string): boolean {
 }
 
 /** Batch-hydrate derived text for capture/item IDs whose inline `ocrText` is empty.
- * Reads fused `items.content_text`, `item_outputs`, and legacy `file_artifacts`
+ * Reads fused `items.content_text` and `item_outputs` (including `kind='file_artifact'`)
  * so `FactStreamReader`, `spending-ledger`, `browsing-footprint`, and `climate-map`
  * never silently drop PDF bills or transcribed call recordings. */
 export function hydrateDerivedCaptureText(db: DatabaseSync, ids: readonly string[]): Map<string, string> {
@@ -350,7 +350,6 @@ export function hydrateDerivedCaptureText(db: DatabaseSync, ids: readonly string
   const chunkSize = 400;
   const hasItemsContent = hasTable(db, 'items') && hasColumn(db, 'items', 'content_text');
   const hasOutputs = hasTable(db, 'item_outputs');
-  const hasFileArtifacts = hasTable(db, 'file_artifacts');
 
   for (let i = 0; i < unique.length; i += chunkSize) {
     const batch = unique.slice(i, i + chunkSize);
@@ -370,7 +369,7 @@ export function hydrateDerivedCaptureText(db: DatabaseSync, ids: readonly string
     if (missingAfterItems.length && hasOutputs) {
       const m2 = missingAfterItems.map(() => '?').join(',');
       const rows = db.prepare(
-        `SELECT item_id, kind, content_text FROM item_outputs WHERE item_id IN (${m2}) AND current = 1 AND content_text != ''`,
+        `SELECT item_id, kind, content_text FROM item_outputs WHERE item_id IN (${m2}) AND kind != 'file_artifact' AND current = 1 AND content_text != ''`,
       ).all(...missingAfterItems) as Array<{ item_id: string; kind: string; content_text: string }>;
       const best = new Map<string, { rank: number; text: string }>();
       for (const r of rows) {
@@ -384,10 +383,10 @@ export function hydrateDerivedCaptureText(db: DatabaseSync, ids: readonly string
     }
 
     const missingAfterOutputs = batch.filter(id => !result.has(id));
-    if (missingAfterOutputs.length && hasFileArtifacts) {
+    if (missingAfterOutputs.length && hasOutputs) {
       const m3 = missingAfterOutputs.map(() => '?').join(',');
       const rows = db.prepare(
-        `SELECT capture_id, kind, json FROM file_artifacts WHERE capture_id IN (${m3}) AND current = 1`,
+        `SELECT item_id AS capture_id, revision AS kind, metadata_json AS json FROM item_outputs WHERE item_id IN (${m3}) AND kind = 'file_artifact' AND current = 1`,
       ).all(...missingAfterOutputs) as Array<{ capture_id: string; kind: string; json: string }>;
       const best = new Map<string, { rank: number; text: string }>();
       for (const r of rows) {
@@ -406,7 +405,7 @@ export function hydrateDerivedCaptureText(db: DatabaseSync, ids: readonly string
 }
 
 /** Return true if a capture/item ID is shadowed by a higher-precedence cross-source duplicate
- * (checks both `items.canonical_item_id` and legacy `file_versions.object_hash`). */
+ * (checks both `items.canonical_item_id` and `file_control_state` `file_version` object hash). */
 export function isCaptureShadowed(store: Store, captureId: string): boolean {
   if (hasTable(store.db, 'items') && hasColumn(store.db, 'items', 'canonical_item_id')) {
     const row = store.db.prepare('SELECT canonical_item_id FROM items WHERE id=? AND deleted_at IS NULL').get(captureId) as { canonical_item_id: string | null } | undefined;

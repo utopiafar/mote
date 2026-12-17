@@ -205,8 +205,8 @@ export class SourceStore {
   }
   listItems(args:{sourceIds?:readonly string[];sourceId?:string;deviceId?:string;kind?:string;after?:string;before?:string;limit?:number;cursor?:string;includeDeleted?:boolean;collectedOrder?:boolean}={}) {
     const clauses=["h.kind='source_head'",'c.id=h.content_text'],values:(string|number)[]=[];
-    clauses.push('(EXISTS(SELECT 1 FROM file_versions own WHERE own.capture_id=c.id) OR NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions parent ON parent.capture_id=l.parent_id WHERE l.capture_id=c.id))');
-    clauses.push(`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=c.id) OR ${readableFileSql('c.id')})`);
+    clauses.push("(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id='fv:'||c.id AND own.kind='file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id='fv:'||l.owner_id AND parent.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=c.id AND l.role='file_evidence'))");
+    clauses.push(`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||c.id AND v.kind='file_version') OR ${readableFileSql('c.id')})`);
     clauses.push(availableFileAttachmentSql(this.store.db,'c.id'));
     if(args.sourceId){clauses.push('h.item_id=?');values.push(args.sourceId);}
     if(args.sourceIds!==undefined){clauses.push('h.item_id IN (SELECT value FROM json_each(?))');values.push(JSON.stringify(args.sourceIds));}
@@ -222,7 +222,7 @@ export class SourceStore {
     if(args.cursor){try{position=z.object({at:z.string().datetime(),id:z.string().uuid()}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid source cursor');}clauses.push(`(${sort}<? OR (${sort}=? AND c.id>?))`);values.push(position.at,position.at,position.id);}
     const limit=Math.max(1,Math.min(args.limit??50,200));
     const rows:{id:string;context_at:string;deleted:number}[]=[];
-    for(const value of this.store.db.prepare(`SELECT c.id,${sort} AS context_at,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted,json_extract(v.manifest,'$.item.document.attachmentOf') AS attachment FROM captures c JOIN connector_sync_state h ON c.id=h.content_text AND h.kind='source_head' LEFT JOIN file_versions v ON v.capture_id=c.id WHERE ${clauses.join(' AND ')} ORDER BY ${sort} DESC,c.id`).iterate(...values)){
+    for(const value of this.store.db.prepare(`SELECT c.id,${sort} AS context_at,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') AS attachment FROM captures c JOIN connector_sync_state h ON c.id=h.content_text AND h.kind='source_head' LEFT JOIN file_control_state v ON v.id='fv:'||c.id AND v.kind='file_version' WHERE ${clauses.join(' AND ')} ORDER BY ${sort} DESC,c.id`).iterate(...values)){
       if(value.attachment&&!fileAttachmentAvailable(this.store,String(value.id)))continue;
       rows.push({id:String(value.id),context_at:String(value.context_at),deleted:Number(value.deleted)});if(rows.length>limit)break;
     }

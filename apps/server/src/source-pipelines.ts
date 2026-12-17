@@ -475,16 +475,16 @@ export class SourcePipelineRuntime {
             ? `SELECT id FROM memory_deletions WHERE id IN (
                 SELECT d.owner_id FROM evidence_links d
                 LEFT JOIN captures c ON c.id=d.target_id
-                LEFT JOIN material_evidence e ON e.id=d.target_id
-                LEFT JOIN material_heads m ON m.id=e.material_id
+                LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence'
+                LEFT JOIN material_state m ON m.id='mh:'||e.item_id AND m.kind='material_head'
                 WHERE d.owner_type='memory_deletion' AND d.target_type='item'
-                  AND (json_extract(c.json,'$.provenance.sourceId')=? OR m.source_id=?))
+                  AND (json_extract(c.json,'$.provenance.sourceId')=? OR m.content_text=?))
                 OR EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`
             : `SELECT id FROM memory_deletions WHERE EXISTS (SELECT 1 FROM json_each(memory_deletions.json,'$.derivationSourceIds') s WHERE s.value=?)`,
         ).all(...(hasLinks ? [sourceId, sourceId, sourceId] : [sourceId])).map(r => String(r.id));
         if (deletionIds.length) deleteMemoryDeletionsByIds(db, deletionIds);
       }
-      for (const row of db.prepare('SELECT id FROM material_heads WHERE source_id=?').all(sourceId) as Array<{ id: string }>) {
+      for (const row of db.prepare("SELECT item_id AS id FROM material_state WHERE kind='material_head' AND content_text=?").all(sourceId) as Array<{ id: string }>) {
         this.memoryWork.withdraw(String(row.id));
         this.materials.forget(String(row.id));
       }

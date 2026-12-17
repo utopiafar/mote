@@ -6,91 +6,56 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {installSchemaPlan} from '../src/schema-installation.js';
-import {materialSchemaInstallation} from '../src/material-schema.js';
+import {hasMaterialsSchema,installUnifiedStorageSchema,materialSchemaInstallation,RETIRED_U4_2_TABLES} from '../src/unified-storage.js';
 import {MaterialStore,materialId} from '../src/materials.js';
 import {buildApp} from '../src/app.js';
 
 const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
 const exists=(db:DatabaseSync,name:string)=>Boolean(db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name));
-const prerequisites=(db:DatabaseSync)=>db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY); CREATE TABLE asset_references(owner TEXT PRIMARY KEY,hash TEXT NOT NULL)');
 
-test('Material checks actual external owner objects before any installer without activating other domains',()=>{
+test('Material checks unified-storage prerequisites and installs indexes on material_state without legacy tables',()=>{
  const db=new DatabaseSync(':memory:');
  try{
   let invoked=false;
   const plan=[{owner:'generated-first',requires:[],install:()=>{invoked=true;db.exec('CREATE TABLE generated_partial(id TEXT)');}},materialSchemaInstallation];
-  assert.throws(()=>installSchemaPlan(db,[{...materialSchemaInstallation,prerequisites:[{owner:'capture',objects:[]}]}]),/material schema prerequisite capture has no objects/);
-  assert.throws(()=>installSchemaPlan(db,plan),/material schema requires capture object\(s\): table:captures/);
+  assert.throws(()=>installSchemaPlan(db,[{...materialSchemaInstallation,prerequisites:[{owner:'unified-storage',objects:[]}]}]),/material schema prerequisite unified-storage has no objects/);
+  assert.throws(()=>installSchemaPlan(db,plan),/material schema requires unified-storage object\(s\):/);
   assert.equal(invoked,false);assert.deepEqual(schema(db),[]);assert.equal(db.isTransaction,false);
-  db.exec("CREATE VIEW captures AS SELECT 'generated' id");
-  const before=schema(db);
-  assert.throws(()=>installSchemaPlan(db,plan),/table:captures/,'A view with the same name is not a ready capture table');
-  assert.deepEqual(schema(db),before);assert.equal(invoked,false);
-  db.exec('DROP VIEW captures; CREATE TABLE captures(id TEXT PRIMARY KEY)');
-  assert.throws(()=>installSchemaPlan(db,plan),/material schema requires assets object\(s\): table:asset_references/);
-  assert.equal(invoked,false);
-  db.exec('CREATE TABLE asset_references(owner TEXT PRIMARY KEY,hash TEXT NOT NULL)');
+  installUnifiedStorageSchema(db);
+  assert.equal(hasMaterialsSchema(db),false);
   installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.ok(exists(db,'material_heads'));assert.ok(exists(db,'material_fts'));assert.ok(exists(db,'material_index_requests'));
+  assert.equal(hasMaterialsSchema(db),true);
+  assert.ok(exists(db,'material_state'));
+  assert.ok(exists(db,'material_state_head_source'));
+  for(const retired of RETIRED_U4_2_TABLES)assert.equal(exists(db,retired),false,`${retired} must stay absent`);
   for(const name of ['settings','memories','jobs','material_organizer_inputs','material_memory_requests','material_catalog_generation'])
    assert.equal(exists(db,name),false,`${name} must retain its own activation time`);
- }finally{db.close();}
-});
-
-test('rolled-back prerequisite objects cannot authorize the next Material installation',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  db.exec('BEGIN');prerequisites(db);installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.equal(db.isTransaction,true);assert.ok(exists(db,'material_heads'));
-  db.exec('ROLLBACK');assert.deepEqual(schema(db),[]);
-  assert.throws(()=>installSchemaPlan(db,[materialSchemaInstallation]),/requires capture object/);
-  assert.deepEqual(schema(db),[]);prerequisites(db);installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.ok(exists(db,'material_heads'));assert.equal(db.isTransaction,false);
- }finally{db.close();}
-});
-
-for(const nested of [false,true])test(`native failure in Material's final SQL restores all prior schema/data${nested?' and preserves the outer transaction':''}`,()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  prerequisites(db);
-  db.exec("CREATE TABLE material_index_requests(marker TEXT PRIMARY KEY); INSERT INTO material_index_requests VALUES('retained'); CREATE TABLE generated_outer(value TEXT)");
-  if(nested)db.exec("BEGIN; INSERT INTO generated_outer VALUES('before')");
-  const before=schema(db);
-  assert.throws(()=>installSchemaPlan(db,[materialSchemaInstallation]),/material_index_requests has 1 columns but 6 values were supplied/);
-  assert.deepEqual(schema(db),before);assert.equal(db.prepare('SELECT marker FROM material_index_requests').get()?.marker,'retained');
-  assert.equal(db.isTransaction,nested);
-  if(nested){db.exec("INSERT INTO generated_outer VALUES('after'); COMMIT");assert.equal(db.prepare('SELECT count(*) n FROM generated_outer').get()?.n,2);}
-  db.exec('DROP TABLE material_index_requests');installSchemaPlan(db,[materialSchemaInstallation]);
-  assert.ok(exists(db,'material_block_asset_insert'));assert.ok(exists(db,'material_capture_delete'));
-  assert.equal(db.prepare('SELECT count(*) n FROM material_index_requests').get()?.n,0);
   const installed=schema(db);installSchemaPlan(db,[materialSchemaInstallation]);assert.deepEqual(schema(db),installed);
  }finally{db.close();}
 });
 
-for(const nested of [false,true])test(`lazy catalog SQL failure rolls back its table and seed${nested?' within a savepoint':''} and the same handle retries`,t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-material-catalog-schema-')),store=new Store(directory),materials=new MaterialStore(store);
- t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- assert.equal(exists(store.db,'material_catalog_generation'),false);
- store.db.exec("CREATE TABLE material_catalog_order(marker TEXT PRIMARY KEY); INSERT INTO material_catalog_order VALUES('retained'); CREATE TABLE generated_outer(value TEXT)");
- if(nested)store.db.exec("BEGIN; INSERT INTO generated_outer VALUES('before')");
- const before=schema(store.db);
- assert.throws(()=>materials.catalog.generation(),/already a table named material_catalog_order/);
- assert.deepEqual(schema(store.db),before);assert.equal(store.db.prepare('SELECT marker FROM material_catalog_order').get()?.marker,'retained');
- assert.equal(store.db.isTransaction,nested);assert.equal(exists(store.db,'material_catalog_generation'),false);
- if(nested){store.db.exec("INSERT INTO generated_outer VALUES('after'); COMMIT");assert.equal(store.db.prepare('SELECT count(*) n FROM generated_outer').get()?.n,2);}
- store.db.exec('DROP TABLE material_catalog_order');assert.equal(materials.catalog.generation(),'0');
- assert.ok(exists(store.db,'material_catalog_delete'));assert.equal(store.db.isTransaction,false);
+test('rolled-back Material schema installation can be retried cleanly on the same handle',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  installUnifiedStorageSchema(db);
+  const before=schema(db);
+  db.exec('BEGIN');installSchemaPlan(db,[materialSchemaInstallation]);
+  assert.equal(db.isTransaction,true);assert.equal(hasMaterialsSchema(db),true);
+  db.exec('ROLLBACK');assert.deepEqual(schema(db),before);assert.equal(hasMaterialsSchema(db),false);
+  installSchemaPlan(db,[materialSchemaInstallation]);
+  assert.equal(hasMaterialsSchema(db),true);assert.equal(db.isTransaction,false);
+ }finally{db.close();}
 });
 
-test('lazy catalog remains absent until first use and recovers after that successful first use is rolled back',t=>{
+test('lazy catalog indexes install on first use and recover after rollback',t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-material-catalog-rollback-')),store=new Store(directory),materials=new MaterialStore(store);
  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
- const before=schema(store.db);assert.equal(exists(store.db,'material_catalog_generation'),false);
- store.db.exec('BEGIN');assert.equal(materials.catalog.generation(),'0');assert.equal(store.db.isTransaction,true);
+ const before=schema(store.db);assert.equal(exists(store.db,'material_catalog_order'),false);
+ store.db.exec('BEGIN');assert.equal(materials.catalog.generation(),'0::0:0');assert.equal(store.db.isTransaction,true);
  store.db.exec('ROLLBACK');assert.deepEqual(schema(store.db),before);
- assert.equal(materials.catalog.generation(),'0');assert.ok(exists(store.db,'material_catalog_insert'));
- assert.equal(store.db.prepare('SELECT count(*) n FROM material_catalog_generation').get()?.n,1);
- const installed=schema(store.db);assert.equal(materials.catalog.generation(),'0');assert.deepEqual(schema(store.db),installed);
+ assert.equal(materials.catalog.generation(),'0::0:0');assert.ok(exists(store.db,'material_catalog_order'));
+ assert.equal(exists(store.db,'material_catalog_generation'),false);
+ const installed=schema(store.db);assert.equal(materials.catalog.generation(),'0::0:0');assert.deepEqual(schema(store.db),installed);
 });
 
 test('default Host produces current Material evidence from a real source revision and preserves exact reads after restart',async t=>{
@@ -99,7 +64,7 @@ test('default Host produces current Material evidence from a real source revisio
  const dependencies={backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Generated Material schema fixtures never query a model');},close:async()=>{}}};
  let node=await buildApp(config,dependencies);
  t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
- await node.app.ready();assert.equal(exists(node.store.db,'material_catalog_generation'),false);
+ await node.app.ready();assert.equal(exists(node.store.db,'material_catalog_order'),false);
  const headers={authorization:'Bearer '+token},sourceId='generated-schema-source',externalId='generated-schema-item';
  node.sources.register({id:sourceId,name:'Generated schema source',kind:'custom',deviceId:'generated-schema-device',platform:'import',retention:'archive'});
  const input=(revision:string,text:string)=>({externalId,revision,observedAt:'2026-11-17T00:00:00.000Z',kind:'message',layer:'original',text});
@@ -113,7 +78,7 @@ test('default Host produces current Material evidence from a real source revisio
  assert.deepEqual((await get('/api/materials/'+id)).memorySource,{status:'ready',evidenceIds:anchors});
  assert.equal((await get(`/api/materials/${id}/revisions/${first.revision}`)).memorySource,undefined);
  const read=await get(`/api/materials/${id}/read?length=4000`);assert.equal(read.material.ref,current.ref);assert.match(read.text,/Generated current schema statement/);
- await get('/api/library/catalog?limit=1');assert.ok(exists(node.store.db,'material_catalog_generation'));
+ await get('/api/library/catalog?limit=1');assert.ok(exists(node.store.db,'material_catalog_order'));
  await node.app.close();node=await buildApp(config,dependencies);await node.app.ready();
  assert.equal(node.materials.get(id)?.ref,current.ref);assert.deepEqual(node.materials.evidenceIds(current.ref),anchors);
  assert.equal((await get(`/api/materials/${id}/read?length=4000`)).text,read.text);

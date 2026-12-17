@@ -21,10 +21,10 @@ const saveWork=(db:Store['db'],row:WorkRow)=>{
 };
 type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
 type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null};
-const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'')";
+const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'')";
 const ingestedTimeSql="COALESCE(c.captured_at,h.created_at,'')";
 const readyFrom=`FROM pipeline_work_queue w JOIN task_records t ON t.id=w.item_id
- LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+ LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
  LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
  LEFT JOIN sources s ON s.id=w.content_text AND ${sourceRegisteredSql('s')}`;
 const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,CAST(json_extract(w.metadata_json,'$.last_at') AS INTEGER) DESC,json_extract(w.metadata_json,'$.key') ASC`;
@@ -145,22 +145,22 @@ export class AssistantChangeFeed {
   // Existing data is coverage, not evidence of a newly arrived original.
   db.prepare(`INSERT OR IGNORE INTO assistant_change_state
    SELECT 1,0,(SELECT count(*) FROM captures),count(*),
-    count(*) FILTER (WHERE json_extract(r.manifest,'$.coverage.state')='complete'),
-    count(*) FILTER (WHERE json_extract(r.manifest,'$.coverage.state')='partial'),
-    count(*) FILTER (WHERE json_extract(r.manifest,'$.coverage.state')='pending'),?
-   FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE h.retired=0`).run(new Date(now()).toISOString());
+    count(*) FILTER (WHERE json_extract(r.metadata_json,'$.manifest.coverage.state')='complete'),
+    count(*) FILTER (WHERE json_extract(r.metadata_json,'$.manifest.coverage.state')='partial'),
+    count(*) FILTER (WHERE json_extract(r.metadata_json,'$.manifest.coverage.state')='pending'),?
+   FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE h.kind='material_head' AND h.current=1`).run(new Date(now()).toISOString());
   control.onReceive('assistant-change-feed',(identity,disclosure,eligible)=>{
    const isSource=identity.startsWith('source:');
    const checkpoint=isSource?(()=>{try{const parsed=JSON.parse(identity.slice(7));return Array.isArray(parsed)?String(parsed[1]??''):undefined;}catch{return undefined;}})():undefined;
    if(eligible&&(identity.startsWith('capture:')||isSource)){
     const objectId=isSource&&checkpoint?db.prepare("SELECT external_id AS group_hash FROM items WHERE external_id LIKE 'coding-session:%' AND source_id=? AND revision=? LIMIT 1").get(disclosure.sourceId,checkpoint)?.group_hash??null:null;
-    const previousRevision=isSource&&checkpoint?db.prepare("SELECT h.revision FROM material_heads h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.source_id AND json_extract(g.metadata_json,'$.codingSession.group')=h.external_id WHERE g.source_id=? AND g.revision=? LIMIT 1").get(disclosure.sourceId,checkpoint)?.revision??null:null;
+    const previousRevision=isSource&&checkpoint?db.prepare("SELECT h.revision FROM material_state h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.content_text AND json_extract(g.metadata_json,'$.codingSession.group')=json_extract(h.metadata_json,'$.external_id') WHERE h.kind='material_head' AND g.source_id=? AND g.revision=? LIMIT 1").get(disclosure.sourceId,checkpoint)?.revision??null:null;
     db.prepare(`INSERT INTO assistant_change_log(kind,identity,source_id,object_id,previous_revision,at)
      SELECT 'original',?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM assistant_change_log WHERE kind='original' AND identity=?)`)
      .run(identity,disclosure.sourceId,objectId,previousRevision,Date.now(),identity);
    }
    if(isSource&&checkpoint){
-    const materialIds=db.prepare("SELECT h.id FROM material_heads h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.source_id AND json_extract(g.metadata_json,'$.codingSession.group')=h.external_id WHERE g.source_id=? AND g.revision=?").all(disclosure.sourceId,checkpoint).map(r=>String(r.id));
+    const materialIds=db.prepare("SELECT h.item_id AS id FROM material_state h JOIN items g ON g.external_id LIKE 'coding-session:%' AND g.source_id=h.content_text AND json_extract(g.metadata_json,'$.codingSession.group')=json_extract(h.metadata_json,'$.external_id') WHERE h.kind='material_head' AND g.source_id=? AND g.revision=?").all(disclosure.sourceId,checkpoint).map(r=>String(r.id));
     if(materialIds.length){
      const idsJson=JSON.stringify(materialIds);
      const taskRows=db.prepare("SELECT item_id AS task_id,NULLIF(revision,'') AS started_batch FROM pipeline_work_queue WHERE kind='assistant_change_work' AND json_extract(metadata_json,'$.root')!=? AND json_extract(metadata_json,'$.material_id') IN (SELECT value FROM json_each(?))").all(identity,idsJson) as {task_id:string;started_batch:string|null}[];
@@ -195,7 +195,7 @@ export class AssistantChangeFeed {
   const capture=captureId?this.store.evidence([captureId])[0]:undefined;
   if(captureId&&(!capture||!this.store.isCurrentEvidence(captureId)||capture.provenance?.deleted||capture.provenance?.layer==='derived'))return;
   let material=materialIdValue?this.materials.get(materialIdValue):undefined;
-  if(material&&captureId&&!this.store.db.prepare("SELECT 1 FROM material_members WHERE material_id=? AND revision=? AND kind='capture' AND ref=?").get(material.id,material.revision,'capture:'+captureId))material=undefined;
+  if(material&&captureId&&!this.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' AND target_id=?").get(material.id,material.revision,'capture:'+captureId))material=undefined;
   if(material&&!captureId){
    const checkpoint=JSON.parse(root.slice('source:'.length)) as [string,string];
    const base=this.materials.codingBase(material.id);
@@ -239,7 +239,7 @@ export class AssistantChangeFeed {
   const material=this.materials.get(row.identity);if(!material)return;
   // Direct capture-derived materials are linked by their existing member, never
   // by text, hash similarity or the model's opinion.
-  const captures=this.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(material.id,material.revision).map(value=>String(value.ref).replace(/^capture:/,''));
+  const captures=this.store.db.prepare("SELECT target_id AS ref FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture'").all(material.id,material.revision).map(value=>String(value.ref).replace(/^capture:/,''));
   const work=this.store.db.prepare(`SELECT metadata_json FROM pipeline_work_queue WHERE kind='assistant_change_work' AND (json_extract(metadata_json,'$.material_id')=? OR (json_extract(metadata_json,'$.material_id') IS NULL AND json_extract(metadata_json,'$.capture_id') IN (SELECT value FROM json_each(?))))`).all(material.id,JSON.stringify(captures)).map(r=>parseWork(r.metadata_json));
   for(const item of work){
    if(item.started_batch)continue;
@@ -391,7 +391,7 @@ export class AssistantChangeFeed {
    filterParams.push(options.maxBackfillAgeMs/86_400_000+0.001);
   }
   const rows=this.store.db.prepare(`SELECT w.metadata_json,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,s.kind source_kind,
-   COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id,'') title_hint,
+   COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id'),'') title_hint,
    COALESCE(json_extract(c.json,'$.provenance.modifiedAt'),'') modified_at,
    COALESCE(json_extract(c.json,'$.provenance.metadata.file.deviceTimeZone'),'') device_time_zone
    ${readyFrom} WHERE ${clauses.join(' AND ')}

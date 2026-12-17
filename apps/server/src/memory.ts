@@ -136,7 +136,7 @@ export class MemoryStore {
   }
   private materialEvidenceUris(records:readonly MemoryRecord[]):ReadonlyMap<string,string> {
     const ids=records.filter(record=>formalMaterialUri(record)!==undefined).map(record=>record.id);
-    if(!ids.length||!(this.materialEvidenceTableStatement??=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'")).get())return new Map();
+    if(!ids.length||!(this.materialEvidenceTableStatement??=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'")).get())return new Map();
     return (this.findMaterialEvidenceUris??=prepareMaterialEvidenceUriLookup(this.store.db))(ids);
   }
   private recordIsCurrent(record:MemoryRecord,current:ReadonlySet<string>|undefined,materialUris:ReadonlyMap<string,string>):boolean {
@@ -167,9 +167,9 @@ export class MemoryStore {
       const file=fileEvidenceSchema.safeParse(record.fileEvidence);
       if(file.success)values.add(file.data.captureId);
     }
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence_dependencies'").get()){
-      const rows=this.store.db.prepare(`SELECT anchor_id,evidence_id FROM material_evidence_dependencies
-        WHERE anchor_id IN (SELECT value FROM json_each(?)) ORDER BY anchor_id,evidence_id`).all(JSON.stringify(selected));
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get()){
+      const rows=this.store.db.prepare(`SELECT owner_id AS anchor_id,target_id AS evidence_id FROM evidence_links
+        WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?)) ORDER BY owner_id,target_id`).all(JSON.stringify(selected));
       for(const row of rows)parents.get(String(row.anchor_id))?.add(String(row.evidence_id));
     }
     return new Map([...parents].map(([id,values])=>[id,[...values]]));
@@ -195,17 +195,17 @@ export class MemoryStore {
       values.push(JSON.stringify(args.evidenceIds));
     }
     if(args.sourceIds!==undefined){
-      const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
-      const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.target_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
-      const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN captures c ON c.id=d.target_id LEFT JOIN file_chunks chunk ON chunk.id=d.target_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
+      const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
+      const materialJoin=materialTables?" LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' ":'';
+      const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
+      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN captures c ON c.id=d.target_id LEFT JOIN item_chunks chunk ON chunk.id=d.target_id LEFT JOIN captures parent ON parent.id=chunk.item_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
       values.push(JSON.stringify(args.sourceIds));
     }
     if(args.sourceId){
-      const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get());
-      const materialJoin=materialTables?' LEFT JOIN material_evidence e ON e.id=d.target_id LEFT JOIN material_heads h ON h.id=e.material_id ':'';
-      const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
-      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN captures c ON c.id=d.target_id LEFT JOIN file_chunks chunk ON chunk.id=d.target_id LEFT JOIN captures parent ON parent.id=chunk.capture_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
+      const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
+      const materialJoin=materialTables?" LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' ":'';
+      const source=materialTables?"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.json,'$.provenance.sourceId'),json_extract(parent.json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
+      conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN captures c ON c.id=d.target_id LEFT JOIN item_chunks chunk ON chunk.id=d.target_id LEFT JOIN captures parent ON parent.id=chunk.item_id ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
     }
     if(args.query?.trim()){
       const terms=args.query.trim().split(/\s+/u).slice(0,12),long=terms.filter(t=>Array.from(t).length>=3);

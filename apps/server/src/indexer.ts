@@ -36,7 +36,7 @@ export class Indexer {
     }));
   }
   private modelFingerprint(){return sha256(JSON.stringify([this.embedding.model,this.embedding.baseUrl,this.embedding.apiKey]));}
-  private fileInput(id:string){if(!this.files?.isCurrentEvidence(id))return;const row=this.store.db.prepare('SELECT c.id,c.capture_id,c.text,c.metadata,c.start_ms,c.end_ms,v.revision FROM file_chunks c JOIN file_versions v ON v.capture_id=c.capture_id JOIN file_jobs j ON j.capture_id=c.capture_id WHERE c.id=?').get(id);if(!row)return;return {id,captureId:String(row.capture_id),text:String(row.text),fingerprint:sha256(JSON.stringify([row.capture_id,row.text,row.metadata,row.start_ms,row.end_ms,row.revision]))};}
+  private fileInput(id:string){if(!this.files?.isCurrentEvidence(id))return;const row=this.store.db.prepare("SELECT c.id,c.item_id AS capture_id,c.text,COALESCE(json_extract(c.metadata_json,'$.metadata'),'{}') AS metadata,c.start_offset AS start_ms,c.end_offset AS end_ms,v.revision FROM item_chunks c JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE c.id=? AND json_extract(c.metadata_json,'$.artifact_id') IS NOT NULL").get(id);if(!row)return;return {id,captureId:String(row.capture_id),text:String(row.text),fingerprint:sha256(JSON.stringify([row.capture_id,row.text,row.metadata,row.start_ms,row.end_ms,row.revision]))};}
   private valid(step:ExecutionStep){if(step.input.modelFingerprint!==this.modelFingerprint())return false;const id=String(step.input.evidenceId);return step.kind==='embedding.file'?this.fileInput(id)?.fingerprint===step.input.fingerprint:this.store.archive.fingerprint(id)===step.input.fingerprint;}
   private inputText(step:ExecutionStep){const id=String(step.input.evidenceId);if(step.kind==='embedding.file')return this.fileInput(id)!.text;const item=this.store.evidence([id])[0];if(item.source==='notification')return [item.appName,notificationEmbeddingText(item)].filter(Boolean).join('\n');return [item.appName,item.windowTitle,item.ocrText,...(item.mood===undefined?[]:[`User-provided mood: ${item.mood}`])].join('\n');}
   private project(step:ExecutionStep){
@@ -45,7 +45,7 @@ export class Indexer {
     if(step.kind==='embedding.capture'){
       if(failed)this.store.db.prepare("UPDATE captures SET index_status='failed',index_error=?,attempts=? WHERE id=?").run(step.error??'embedding_failed',step.attempts,id);
       else if(retry)this.store.db.prepare("UPDATE captures SET index_status='pending',index_error=NULL WHERE id=?").run(id);
-    }else if(failed)this.store.db.prepare('UPDATE file_chunks SET index_error=? WHERE id=?').run(step.error??'embedding_failed',id);
+    }else if(failed)this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error',?) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL").run(step.error??'embedding_failed',id);
   }
   private enqueue(kind:'capture'|'file',id:string,captureId:string,fingerprint:string){
     const input={evidenceId:id,fingerprint,modelFingerprint:this.modelFingerprint()},stepId='embedding:'+sha256(JSON.stringify([kind,input]));

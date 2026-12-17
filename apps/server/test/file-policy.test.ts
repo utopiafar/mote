@@ -12,6 +12,7 @@ import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {removeContentFile} from '../src/private-storage.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
+import {fileJobId} from '../src/unified-storage.js';
 import {FileProcessing} from '../src/file-processing.js';
 import {FileProcessorRuntime,type ProcessorInput} from '../src/file-processors.js';
 import {createDefaultFilePolicy,parseFilePolicy} from '../src/file-policy.js';
@@ -99,9 +100,9 @@ test('completed results retain their policy until previewed reprocessing, and st
 });
 
 test('batch preview excludes Shadow, archive-only, superseded and active files and rejects changed file states',async t=>{
- const f=await fixture(t),policy=customPolicy(f);policy.rules.find(r=>r.type==='application/pdf')!.profileId='archive';f.save(policy);await f.upload('ref.wav','audio/wav','phone','reference');await f.upload('archive.pdf','application/pdf');const old=await f.upload('version.wav');const current=await f.upload('version.wav','audio/wav','phone','original','2','1');const running=await f.upload('running.wav');f.store.db.prepare("UPDATE file_jobs SET state='running' WHERE capture_id=?").run(running);
+ const f=await fixture(t),policy=customPolicy(f);policy.rules.find(r=>r.type==='application/pdf')!.profileId='archive';f.save(policy);await f.upload('ref.wav','audio/wav','phone','reference');await f.upload('archive.pdf','application/pdf');const old=await f.upload('version.wav');const current=await f.upload('version.wav','audio/wav','phone','original','2','1');const running=await f.upload('running.wav');f.store.db.prepare("UPDATE pipeline_work_queue SET revision='running' WHERE id=? AND kind='file_job'").run(fileJobId(running));
  const p=f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}});assert.deepEqual(p.items.map(x=>x.id),[current]);assert.equal(p.skipped,2);assert.ok(!p.items.some(x=>x.id===old));
- f.processing.retry(current);f.store.db.prepare("UPDATE file_jobs SET attempts=1 WHERE capture_id=?").run(current);assert.throws(()=>f.processing.reprocess({token:p.token}),{statusCode:409});
+ f.processing.retry(current);f.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.attempts',1) WHERE id=? AND kind='file_job'").run(fileJobId(current));assert.throws(()=>f.processing.reprocess({token:p.token}),{statusCode:409});
 });
 
 test('maintenance refuses a selected archived file whose retained original is no longer readable',async t=>{

@@ -154,18 +154,18 @@ export class EvidenceArchive {
     const db=this.store.db,records=inputs.map(i=>db.prepare("SELECT captured_at AS capturedAt,device_id AS deviceId,json_extract(json,'$.appId') AS appId,json_extract(json,'$.source') AS source FROM captures WHERE id=?").get(i.id)).filter(Boolean) as {capturedAt:string;deviceId:string;appId:string;source:string}[],upstream=parents.map(ref=>this.get(ref.id));
     if(materialInputs.length>32)throw new Error('material_input_limit');
     const materialHeads=materialInputs.map(ref=>{const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(ref.ref);if(!match||!Number.isSafeInteger(ref.offset)||ref.offset<0||!Number.isSafeInteger(ref.length)||ref.length<1||ref.length>12000)throw new Error('evidence_changed');
-      const head=db.prepare('SELECT id,first_at,last_at,created_at FROM material_heads WHERE id=? AND revision=? AND retired=0').get(match[1],match[2]) as {id:string;first_at:string|null;last_at:string|null;created_at:string}|undefined;
+      const head=db.prepare("SELECT item_id AS id,json_extract(metadata_json,'$.first_at') AS first_at,json_extract(metadata_json,'$.last_at') AS last_at,created_at FROM material_state WHERE id='mh:'||? AND kind='material_head' AND revision=? AND current=1").get(match[1],match[2]) as {id:string;first_at:string|null;last_at:string|null;created_at:string}|undefined;
       if(!head)throw new Error('evidence_changed');
       // Query indexes describe original captures, not the connector's logical
       // source ID. A material with unverifiable members remains unscoped here
       // and is rejected by EvidenceReader before model disclosure.
       const summary=db.prepare(`SELECT COUNT(*) AS members,
-        SUM(CASE WHEN m.kind='capture' AND c.id IS NOT NULL THEN 1 ELSE 0 END) AS captures,
+        SUM(CASE WHEN m.target_type='capture' AND c.id IS NOT NULL THEN 1 ELSE 0 END) AS captures,
         MIN(c.device_id) AS min_device,MAX(c.device_id) AS max_device,
         MIN(COALESCE(json_extract(c.json,'$.appId'),'')) AS min_app,MAX(COALESCE(json_extract(c.json,'$.appId'),'')) AS max_app,
         MIN(COALESCE(json_extract(c.json,'$.source'),'')) AS min_source,MAX(COALESCE(json_extract(c.json,'$.source'),'')) AS max_source
-        FROM material_members m LEFT JOIN captures c ON c.id=CASE WHEN m.kind='capture' AND substr(m.ref,1,8)='capture:' THEN substr(m.ref,9) WHEN m.kind='capture' THEN m.ref END
-        WHERE m.material_id=? AND m.revision=?`).get(head.id,match[2]) as {members:number;captures:number|null;min_device:string|null;max_device:string|null;min_app:string|null;max_app:string|null;min_source:string|null;max_source:string|null};
+        FROM evidence_links m LEFT JOIN captures c ON c.id=CASE WHEN m.target_type='capture' AND substr(m.target_id,1,8)='capture:' THEN substr(m.target_id,9) WHEN m.target_type='capture' THEN m.target_id END
+        WHERE m.owner_type='material_rev' AND m.owner_id=?||'@'||?`).get(head.id,match[2]) as {members:number;captures:number|null;min_device:string|null;max_device:string|null;min_app:string|null;max_app:string|null;min_source:string|null;max_source:string|null};
       const verified=summary.members>0&&summary.members===summary.captures;
       const only=(min:string|null,max:string|null)=>verified&&min!==null&&min===max?min:'';
       return {head,revision:match[2],scope:{deviceId:only(summary.min_device,summary.max_device),appId:only(summary.min_app,summary.max_app),source:only(summary.min_source,summary.max_source)}};});
@@ -205,12 +205,12 @@ export class EvidenceArchive {
     if(args.sourceIds!==undefined){
       // Filter complete source lineage before paging: a hidden artifact must
       // contribute neither a preview, cursor position nor a character count.
-      const materials=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get());
+      const materials=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
       where.push(`(WITH RECURSIVE lineage(id) AS (
         SELECT a.id UNION SELECT json_extract(p.value,'$.id') FROM item_outputs parent,json_each(parent.metadata_json,'$.parents') p JOIN lineage l ON parent.id=l.id WHERE parent.kind='ctx_artifact'
       ), origins(source_id) AS (
         SELECT COALESCE(json_extract(c.json,'$.provenance.sourceId'),'') FROM item_outputs ia,json_each(ia.metadata_json,'$._inputs') i JOIN lineage l ON ia.id=l.id LEFT JOIN captures c ON c.id=json_extract(i.value,'$.id') WHERE ia.kind='ctx_artifact'
-        ${materials?"UNION ALL SELECT h.source_id FROM item_outputs ia,json_each(ia.metadata_json,'$._materialDeps') m JOIN lineage l ON ia.id=l.id LEFT JOIN material_heads h ON h.id=json_extract(m.value,'$.materialId') WHERE ia.kind='ctx_artifact'":''}
+        ${materials?"UNION ALL SELECT h.content_text FROM item_outputs ia,json_each(ia.metadata_json,'$._materialDeps') m JOIN lineage l ON ia.id=l.id LEFT JOIN material_state h ON h.id='mh:'||json_extract(m.value,'$.materialId') AND h.kind='material_head' WHERE ia.kind='ctx_artifact'":''}
       ) SELECT COUNT(*)>0 AND MIN(COALESCE(source_id,'') IN (SELECT value FROM json_each(?))) FROM origins)`);
       values.push(JSON.stringify(args.sourceIds));
     }

@@ -162,24 +162,23 @@ export class MoteContextService extends Service implements MoteContextPort {
       clauses.push("COALESCE(json_extract(captures.json, '$.source'), 'screen') NOT IN ('activity', 'device_event')");
     }
     if (this.hasTable('connector_sync_state')) {
-      const fileHeadsBranch = this.hasTable('file_heads')
-        ? ' OR captures.id IN (SELECT capture_id FROM file_heads)'
+      const fileHeadsBranch = this.hasTable('file_control_state')
+        ? " OR captures.id IN (SELECT item_id FROM file_control_state WHERE kind = 'file_head')"
         : '';
       clauses.push(
         `(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = captures.id) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = captures.id AND h.current = 1)${fileHeadsBranch})`,
       );
     }
     if (
-      this.hasTable('file_versions') &&
-      this.hasTable('file_heads') &&
+      this.hasTable('file_control_state') &&
       this.hasTable('sources') &&
       this.hasTable('connector_sync_state')
     ) {
-      clauses.push(`(NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id = captures.id) OR ${readableFileSql('captures.id')})`);
+      clauses.push(`(NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id = 'fv:' || captures.id AND v.kind = 'file_version') OR ${readableFileSql('captures.id')})`);
       clauses.push(availableFileAttachmentSql(this.db, 'captures.id'));
-      if (this.hasTable('file_evidence_links')) {
+      if (this.hasTable('evidence_links')) {
         clauses.push(
-          '(EXISTS(SELECT 1 FROM file_versions own WHERE own.capture_id = captures.id) OR NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions parent ON parent.capture_id = l.parent_id WHERE l.capture_id = captures.id))',
+          "(EXISTS(SELECT 1 FROM file_control_state own WHERE own.id = 'fv:' || captures.id AND own.kind = 'file_version') OR NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state parent ON parent.id = 'fv:' || l.owner_id AND parent.kind = 'file_version' WHERE l.owner_type = 'file' AND l.target_type = 'item' AND l.target_id = captures.id AND l.role = 'file_evidence'))",
         );
       }
     }

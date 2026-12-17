@@ -3,9 +3,10 @@ import {evidenceDependenciesWithoutMaterialsInstallation,evidenceDependenciesWit
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {reconcileSupersededMemoryJobs} from './memory-evidence-revocation.js';
 import {onMemoriesUpdated,onMemoryBatchChanged} from './retirement-hooks.js';
+import {hasMaterialsSchema} from './unified-storage.js';
 export type EvidenceNode={kind:'capture'|'context_artifact'|'file_artifact'|'file_chunk'|'material_evidence'|'memory'|'memory_batch';id:string};
 function materialEvidenceInstalled(store:Store){
- return Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get());
+ return hasMaterialsSchema(store.db);
 }
 /** A projection over existing lineage, never another authoritative job or artifact store. */
 export function installEvidenceDependencies(store:Store){
@@ -21,16 +22,16 @@ export function invalidateRetiredFileEvidence(store:Store,captureId:string){
  // SQLite builds an index over the entire union view when it is used in this
  // recursive join. Seek the existing parent indexes from the affected frontier.
  const evidenceParent=materials
-  ? "(d.kind='material_evidence' OR (d.kind='file_chunk' AND NOT EXISTS(SELECT 1 FROM material_evidence WHERE id=d.id)))"
+  ? "(d.kind='material_evidence' OR (d.kind='file_chunk' AND NOT EXISTS(SELECT 1 FROM material_state WHERE id='me:'||d.id AND kind='material_evidence')))"
   : "d.kind='file_chunk'";
  const ids:Record<'file_chunk'|'material_evidence'|'memory'|'memory_batch',string[]>={file_chunk:[],material_evidence:[],memory:[],memory_batch:[]};
  const retired=db.prepare(`WITH RECURSIVE related_memory(parent_id,id) AS MATERIALIZED (
   SELECT p.value,m.id FROM memories m,json_each(m.json,'$.relatedMemoryIds') p
  ), descendants(kind,id) AS (
-  SELECT 'file_chunk',c.id FROM file_chunks c JOIN file_artifacts a ON a.id=c.artifact_id WHERE c.capture_id=? AND (
-   a.current=0 OR EXISTS(SELECT 1 FROM file_artifacts p WHERE p.capture_id=a.capture_id AND p.current=1 AND ((p.kind='corrected-dialogue' AND a.kind!='corrected-dialogue') OR (p.kind='refined-dialogue' AND a.kind NOT IN ('corrected-dialogue','refined-dialogue')) OR (p.kind='dialogue' AND a.kind IN ('transcript','text','image-text'))))
+  SELECT 'file_chunk',c.id FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.item_id=? AND (
+   a.current=0 OR EXISTS(SELECT 1 FROM item_outputs p WHERE p.item_id=a.item_id AND p.kind='file_artifact' AND p.current=1 AND ((p.revision='corrected-dialogue' AND a.revision!='corrected-dialogue') OR (p.revision='refined-dialogue' AND a.revision NOT IN ('corrected-dialogue','refined-dialogue')) OR (p.revision='dialogue' AND a.revision IN ('transcript','text','image-text'))))
   )
-  ${materials?`UNION SELECT 'material_evidence',e.anchor_id FROM descendants d JOIN material_evidence_dependencies e ON e.evidence_id=d.id WHERE ${evidenceParent}`:''}
+  ${materials?`UNION SELECT 'material_evidence',e.owner_id FROM descendants d JOIN evidence_links e ON e.owner_type='material_anchor' AND e.target_type='item' AND e.target_id=d.id AND e.role='evidence' WHERE ${evidenceParent}`:''}
   UNION SELECT 'memory',e.owner_id FROM descendants d JOIN evidence_links e ON e.target_id=d.id WHERE e.owner_type='memory' AND e.target_type IN ('item','capture') AND e.role='evidence' AND ${evidenceParent}
   UNION SELECT 'memory_batch',e.owner_id FROM descendants d JOIN evidence_links e ON e.target_id=d.id WHERE e.owner_type='memory_batch' AND e.target_type IN ('item','capture') AND e.role='evidence' AND ${evidenceParent}
   UNION SELECT 'memory',r.id FROM descendants d CROSS JOIN related_memory r ON r.parent_id=d.id WHERE d.kind='memory'

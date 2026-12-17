@@ -8,6 +8,7 @@ import {formatMaterialRef} from './materials.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {memoryEvidenceFingerprint} from './memory.js';
 import type {StatementSync} from 'node:sqlite';
+import {hasMaterialsSchema} from './unified-storage.js';
 
 export type MemoryAutomaticAuthority={id:string;automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[]};
 export type MemoryInputAdmissionOptions={
@@ -37,10 +38,9 @@ export interface MemoryInputAdmissionPort {
 /** Host input selection and currentness guards. This does not grant disclosure
  * through any model, HTTP or MCP reader; those retain their exposure policy. */
 export class MemoryInputAdmission implements MemoryInputAdmissionPort {
-  private materialTableStatement?:StatementSync;
   private materialRefsStatement?:StatementSync;
   constructor(private store:Store,private evidence:MemoryEvidenceLineage,private options:MemoryInputAdmissionOptions={},private resolveStrategy:(strategy:MemoryRecipeBinding)=>unknown=()=>{}){}
-  private formalMaterialsEnabled(){return Boolean((this.materialTableStatement??=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'")).get());}
+  private formalMaterialsEnabled(){return hasMaterialsSchema(this.store.db);}
   rawSourceItem(id:string):boolean {
     if(!this.formalMaterialsEnabled())return false;
     const record=this.evidence.readEvidence([id])[0],sourceId=record?.provenance?.sourceId,externalId=record?.provenance?.externalId;
@@ -54,9 +54,9 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
     if(!ids.length||!this.formalMaterialsEnabled())return new Map();
     // Drive the join from requested IDs; a head-first join scans all retained
     // material_evidence rows for a single anchor lookup.
-    const rows=(this.materialRefsStatement??=this.store.db.prepare(`SELECT e.id evidence_id,h.id,h.revision FROM json_each(?) wanted
-      CROSS JOIN material_evidence e ON e.id=wanted.value
-      CROSS JOIN material_heads h ON h.id=e.material_id WHERE h.retired=0`)).all(JSON.stringify([...new Set(ids)])) as {evidence_id:string;id:string;revision:string}[];
+    const rows=(this.materialRefsStatement??=this.store.db.prepare(`SELECT e.content_text evidence_id,h.item_id id,h.revision FROM json_each(?) wanted
+      CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
+      CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE h.current=1`)).all(JSON.stringify([...new Set(ids)])) as {evidence_id:string;id:string;revision:string}[];
     return new Map(rows.map(row=>[row.evidence_id,formatMaterialRef(row.id,row.revision)]));
   }
   sourceCurrent(pin:MaterialSourcePin,materialId:string){return Boolean(this.options.materialSourceCurrent?.(pin,materialId));}

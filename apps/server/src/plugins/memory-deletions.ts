@@ -55,14 +55,14 @@ export class MemoryDeletions {
       // A deleted Memory may quote the formal, structured projection of these
       // originals. Its routing dependencies intentionally resolve to captures,
       // while its exact quote remains an immutable Material block.
-      const inputs=JSON.stringify(value.dependencies),anchors=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence_dependencies'").get()?this.store.db.prepare(`SELECT anchor_id FROM material_evidence_dependencies
-        WHERE anchor_id IN (SELECT anchor_id FROM material_evidence_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) GROUP BY anchor_id
-        HAVING sum(CASE WHEN evidence_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END)=0`).all(inputs,inputs).map(row=>String(row.anchor_id)):[];
+      const inputs=JSON.stringify(value.dependencies),anchors=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get()?this.store.db.prepare(`SELECT owner_id AS anchor_id FROM evidence_links
+        WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND owner_id IN (SELECT owner_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence' AND target_id IN (SELECT value FROM json_each(?))) GROUP BY owner_id
+        HAVING sum(CASE WHEN target_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END)=0`).all(inputs,inputs).map(row=>String(row.anchor_id)):[];
       const ids=[...value.dependencies,...anchors],originals:string[]=[];
       // Archive verification must cover every proof through the same bounded
       // read API; a large Material cannot lose quotes after the first 200 IDs.
       for(let offset=0;offset<ids.length;offset+=200)originals.push(...this.read(ids.slice(offset,offset+200)).map(r=>r.ocrText));
-      for(const id of value.dependencies)originals.push(...this.store.db.prepare('SELECT text FROM file_chunks WHERE capture_id=?').all(id).map(row=>String(row.text)));
+      for(const id of value.dependencies)originals.push(...this.store.db.prepare('SELECT text FROM item_chunks WHERE item_id=?').all(id).map(row=>String(row.text)));
       if(value.originalTexts.some(text=>text&&!originals.some(original=>original.includes(text))))throw new StoreError('Memory deletion archive original text mismatch');
       const prior=this.store.db.prepare('SELECT json FROM memory_deletions WHERE id=?').get(value.id),json=JSON.stringify(value);
       if(prior&&prior.json!==json)throw new StoreError('Memory deletion archive conflicts with an existing intent',409);
@@ -89,10 +89,10 @@ export class MemoryDeletions {
   private origins(id:string,seen=new Set<string>()):string[]{
     if(seen.has(id))return [];seen.add(id);
     const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.origins;
-    const file=this.store.db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id);
+    const file=this.store.db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id);
     if(file)return this.origins(String(file.capture_id),seen);
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence_dependencies'").get()){
-      const dependencies=this.store.db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(id);
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_links'").get()){
+      const dependencies=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'").all(id);
       if(dependencies.length)return [...new Set(dependencies.flatMap(row=>this.origins(String(row.evidence_id),seen)))];
     }
     return [id];
@@ -100,7 +100,7 @@ export class MemoryDeletions {
   private keys(id:string){
     const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.originKeys;
     return this.origins(id).flatMap(origin=>{
-      const binary=this.store.db.prepare('SELECT object_hash FROM file_versions WHERE capture_id=?').get(origin)?.object_hash;
+      const binary=this.store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(origin)?.object_hash;
       if(typeof binary==='string'&&binary)return ['bytes:'+binary];
       const record=this.read([origin])[0];if(!record)return [];
       const p=record.provenance;
@@ -114,11 +114,11 @@ export class MemoryDeletions {
   private lineage(id:string){const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.lineageKeys;return this.origins(id).flatMap(origin=>{const record=this.read([origin])[0],p=record?.provenance;return p?.sourceId&&p.externalId?['source:'+sha256(JSON.stringify([p.sourceId,p.externalId]))]:[];});}
   originalIdentity(id:string){return {origins:this.origins(id),originKeys:this.keys(id),lineageKeys:this.lineage(id),sourceIds:this.sourceIds([id])};}
   private sourceIds(ids:string[]){
-    const hasMaterials=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_evidence'").get()),sources=new Set<string>();
+    const hasMaterials=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get()),sources=new Set<string>();
     for(const id of new Set(ids.flatMap(id=>[id,...this.origins(id)]))){
       for(const source of releasedMemoryOriginal(this.store,id)?.identity.sourceIds??[])sources.add(source);
       const raw=this.store.db.prepare("SELECT json_extract(json,'$.provenance.sourceId') source_id FROM captures WHERE id=?").get(id)?.source_id;
-      const material=hasMaterials?this.store.db.prepare('SELECT h.source_id FROM material_evidence e JOIN material_heads h ON h.id=e.material_id WHERE e.id=?').get(id)?.source_id:undefined;
+      const material=hasMaterials?this.store.db.prepare("SELECT h.content_text AS source_id FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE e.id='me:'||? AND e.kind='material_evidence'").get(id)?.source_id:undefined;
       for(const source of [raw,material])if(typeof source==='string')sources.add(source);
     }
     return [...sources].sort();

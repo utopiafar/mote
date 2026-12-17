@@ -672,16 +672,16 @@ export class AssistantFollowup {
    // never hashes, titles or semantic similarity. Earlier card revisions can
    // still depend on more than the immediately preceding file version.
    return this.store.db.prepare(`WITH RECURSIVE versions(capture_id,previous) AS (
-    SELECT capture_id,json_extract(manifest,'$.previousRevision') FROM file_versions WHERE capture_id=?
-    UNION SELECT v.capture_id,json_extract(v.manifest,'$.previousRevision') FROM file_versions v
-     JOIN connector_sync_state s ON s.kind='source_version' AND s.content_text=v.capture_id JOIN versions p ON json_extract(s.metadata_json,'$.revision')=p.previous
-     WHERE s.item_id=? AND s.revision=?) SELECT capture_id FROM versions WHERE capture_id!=?`)
+    SELECT item_id,json_extract(metadata_json,'$.manifest.previousRevision') FROM file_control_state WHERE id='fv:'||? AND kind='file_version'
+    UNION SELECT v.item_id,json_extract(v.metadata_json,'$.manifest.previousRevision') FROM file_control_state v
+     JOIN connector_sync_state s ON s.kind='source_version' AND s.content_text=v.item_id JOIN versions p ON json_extract(s.metadata_json,'$.revision')=p.previous
+     WHERE v.kind='file_version' AND s.item_id=? AND s.revision=?) SELECT capture_id FROM versions WHERE capture_id!=?`)
     .all(value.current.captureId,value.sourceId,value.externalId,value.current.captureId).map(row=>String(row.capture_id));
   })),historical:string[]=[],checkedRoots=new Set<string>();
   // A saved owner answer can supersede a Material's attribution without
   // replacing its original. Only the current scoped Material and that exact
   // validated answer authorize reading its earlier assistant interpretation.
-  const anchors=this.store.db.prepare('SELECT id,material_id FROM material_evidence WHERE id IN (SELECT value FROM json_each(?)) AND invalidated=1').all(JSON.stringify(ids));
+  const anchors=this.store.db.prepare("SELECT content_text AS id,item_id AS material_id FROM material_state WHERE kind='material_evidence' AND content_text IN (SELECT value FROM json_each(?)) AND current=0").all(JSON.stringify(ids));
   const declared=new Set<string>();
   for(const materialId of unique(anchors.map(row=>String(row.material_id)))){
    const material=this.materials.get(materialId);if(!material)continue;
@@ -732,9 +732,9 @@ export class AssistantFollowup {
    const record=records.get(id);
    if(!record||current.has(id))continue;
    let root=this.store.evidenceMetadata([id])[0]?.source==='file'?id:undefined;
-   root??=this.store.db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(id)?.capture_id as string|undefined;
-   if(!root){const members=this.store.db.prepare(`SELECT m.ref FROM material_evidence e JOIN material_members m
-     ON m.material_id=e.material_id AND m.revision=e.revision WHERE e.id=? AND m.kind='capture'`).all(id);
+   root??=this.store.db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id)?.capture_id as string|undefined;
+   if(!root){const members=this.store.db.prepare(`SELECT m.target_id AS ref FROM material_state e JOIN evidence_links m
+     ON m.owner_type='material_rev' AND m.owner_id=e.item_id||'@'||e.revision WHERE e.id='me:'||? AND e.kind='material_evidence' AND m.target_type='capture'`).all(id);
     if(members.length===1)root=String(members[0].ref).replace(/^capture:/,'');
    }
    if(!root||!predecessors.has(root))return;
@@ -869,12 +869,12 @@ export class AssistantFollowup {
  private targetBackoffStamp(target:{materialId:string|null;captureId:string|null}){
   const db=this.store.db;
   const material=target.materialId
-   ?db.prepare('SELECT revision,retired FROM material_heads WHERE id=?').get(target.materialId) as {revision:string;retired:number}|undefined
+   ?db.prepare("SELECT revision,CASE WHEN current=0 THEN 1 ELSE 0 END AS retired FROM material_state WHERE id='mh:'||? AND kind='material_head'").get(target.materialId) as {revision:string;retired:number}|undefined
    :undefined;
   const targetCaptureIds=new Set<string>();
   if(target.captureId)targetCaptureIds.add(target.captureId);
   if(target.materialId&&material&&!material.retired){
-   for(const row of db.prepare("SELECT substr(ref,9) AS id FROM material_members WHERE material_id=? AND revision=? AND kind='capture' AND substr(ref,1,8)='capture:'").all(target.materialId,material.revision) as {id:string}[]){
+   for(const row of db.prepare("SELECT substr(target_id,9) AS id FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' AND substr(target_id,1,8)='capture:'").all(target.materialId,material.revision) as {id:string}[]){
     if(row.id)targetCaptureIds.add(row.id);
    }
   }
@@ -1700,7 +1700,7 @@ export class AssistantFollowup {
    const viewMeta=verified.views.map(view=>{
     const productIds=view.products.map(product=>{const parsed=parseArtifactRef(product.ref);if(!parsed)throw new StoreError('Semantic product reference is invalid',409);return parsed.id;});
     const ownIds=new Set(taskEvidenceIds(this.store,deps(view.disclosureDependencies.ids)));
-    const anchors=(this.store.db.prepare('SELECT id FROM material_evidence WHERE material_id=? AND revision=? ORDER BY id').all(view.material.id,view.material.revision) as {id:string}[]).map(row=>row.id);
+    const anchors=(this.store.db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=? AND revision=? ORDER BY content_text").all(view.material.id,view.material.revision) as {id:string}[]).map(row=>row.id);
     const anchorSet=new Set(anchors),firstAnchorId=anchors[0];
     const nonAnchorDisclosureIds=view.disclosureDependencies.ids.filter(id=>!anchorSet.has(id));
     const observations=snapshot.observations.filter(observation=>ownIds.has(observation.current.captureId));
@@ -1941,19 +1941,19 @@ export class AssistantFollowup {
   const autoOn=this.control?.view().state==='on';
   const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,json_extract(w.metadata_json,'$.capture_id') AS capture_id,json_extract(w.metadata_json,'$.material_id') AS material_id,NULLIF(w.revision,'') AS started_batch,t.state task_state,
    f.state followup_state,
-   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
+   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'') content_at,
    COALESCE(c.captured_at,h.created_at,'') ingested_at,
    s.kind source_kind,
-   COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id) title_hint,
+   COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
    json_extract(c.json,'$.provenance.modifiedAt') modified_at,
    json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone,
    CASE WHEN h.id IS NOT NULL THEN 1 ELSE 0 END material_exists,
-   COALESCE(h.retired,0) material_retired,
-   CASE WHEN h.id IS NOT NULL AND h.sequence>=h.min_visible_sequence THEN 1 ELSE 0 END material_visible,
+   CASE WHEN h.id IS NOT NULL AND h.current=0 THEN 1 ELSE 0 END material_retired,
+   CASE WHEN h.id IS NOT NULL AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) THEN 1 ELSE 0 END material_visible,
    CASE WHEN json_extract(w.metadata_json,'$.capture_id') IS NOT NULL AND c.id IS NULL THEN 1 ELSE 0 END capture_missing
    FROM pipeline_work_queue w
    JOIN task_records t ON t.id=w.item_id
-   LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+   LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
    LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
    LEFT JOIN task_records b ON b.id=w.revision AND w.revision!=''
@@ -1999,14 +1999,14 @@ export class AssistantFollowup {
    WHERE w.kind='assistant_change_work' AND w.current=1 AND f.kind='assistant.followup' AND (c.state='blocked' OR f.state='blocked')`).all() as {followup_id:string;batch_id:string}[];
   for(const row of blockedBatches){
    const workItems=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
+    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'') content_at,
     COALESCE(c.captured_at,h.created_at,'') ingested_at,
     s.kind source_kind,
-    COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id) title_hint,
+    COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
     json_extract(c.json,'$.provenance.modifiedAt') modified_at,
     json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone
     FROM pipeline_work_queue w
-    LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+    LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
     LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
     LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE w.kind='assistant_change_work' AND w.revision=?`).all(row.batch_id) as {task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null}[];
@@ -2022,15 +2022,15 @@ export class AssistantFollowup {
    for(const id of released){addIsolated(id);retried++;}
   }
   const deferredRows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,c.context_at,c.captured_at)),'') content_at,
+   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'') content_at,
    COALESCE(c.captured_at,h.created_at,'') ingested_at,
    s.kind source_kind,
-   COALESCE(json_extract(c.json,'$.windowTitle'),h.external_id) title_hint,
+   COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
    json_extract(c.json,'$.provenance.modifiedAt') modified_at,
    json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone
    FROM pipeline_work_queue w
    JOIN task_records t ON t.id=w.item_id
-   LEFT JOIN material_heads h ON h.id=json_extract(w.metadata_json,'$.material_id')
+   LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
    LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
    WHERE w.kind='assistant_change_work' AND w.revision='' AND w.current=1 AND t.state='blocked'`).all() as {

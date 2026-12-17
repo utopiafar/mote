@@ -862,8 +862,8 @@ export class AssistantCards {
   const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
   const contexts=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
   const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
-  const materials=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_heads").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
-  const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};
+  const materials=hasTable('material_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_state WHERE kind='material_head'").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
+  const files=hasTable('file_control_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_control_state WHERE kind='file_version'").get() as {c:number;r:number}:{c:0,r:0};
   const accepted=hasTable('task_records')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r FROM task_records WHERE id IN (SELECT accepted_task_id FROM assistant_cards WHERE accepted_task_id IS NOT NULL)').get() as {c:number;r:number}:{c:0,r:0};
   const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
   const settings=hasTable('runtime_state')?db.prepare(`SELECT key,
@@ -1045,18 +1045,18 @@ export class AssistantCards {
   const direct=this.store.evidenceMetadata([candidateId])[0];
   if(direct)return direct;
   const db=this.store.db;
-  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_chunks'").get()){
-   const chunkRow=db.prepare('SELECT capture_id FROM file_chunks WHERE id=?').get(candidateId) as {capture_id:string}|undefined;
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_chunks'").get()){
+   const chunkRow=db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(candidateId) as {capture_id:string}|undefined;
    if(chunkRow?.capture_id){
     const meta=this.store.evidenceMetadata([chunkRow.capture_id])[0];
     if(meta)return meta;
    }
   }
-  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence'").get()){
-   const matRow=db.prepare(`SELECT SUBSTR(m.ref,9) AS capture_id
-    FROM material_evidence e
-    JOIN material_members m ON m.material_id=e.material_id AND m.revision=e.revision
-    WHERE e.id=? AND m.kind='capture' AND SUBSTR(m.ref,1,8)='capture:'
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get()&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get()){
+   const matRow=db.prepare(`SELECT SUBSTR(m.target_id,9) AS capture_id
+    FROM material_state e
+    JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=e.item_id||'@'||e.revision
+    WHERE e.id='me:'||? AND e.kind='material_evidence' AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'
     LIMIT 1`).get(candidateId) as {capture_id:string}|undefined;
    if(matRow?.capture_id){
     const meta=this.store.evidenceMetadata([matRow.capture_id])[0];

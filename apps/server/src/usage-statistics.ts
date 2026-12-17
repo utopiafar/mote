@@ -46,8 +46,8 @@ const captureKind = `CASE
 const visibleCapture = `json_extract(captures.json,'$.source') IN ('screen','ui_page','notification','device_event','activity','media','note','event')
   AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=captures.id)
     OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=captures.id AND h.current=1))
-  AND NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.capture_id=captures.id)
-  AND NOT EXISTS(SELECT 1 FROM file_evidence_links l JOIN file_versions v ON v.capture_id=l.parent_id WHERE l.capture_id=captures.id)`;
+  AND NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||captures.id AND v.kind='file_version')
+  AND NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state v ON v.id='fv:'||l.owner_id AND v.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=captures.id AND l.role='file_evidence')`;
 const turnAt = "json_extract(t.json,'$.createdAt')";
 const turnState = "coalesce(json_extract(t.json,'$.status'),'completed')";
 const processingAt = "json_extract(e.failure_json,'$.at')";

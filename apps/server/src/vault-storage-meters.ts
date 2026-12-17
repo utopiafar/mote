@@ -30,21 +30,10 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
   'execution-platform':Object.freeze({
     jobs:'length(CAST(input AS BLOB))+coalesce(length(CAST(payload_json AS BLOB)),0)+coalesce(length(CAST(failure_json AS BLOB)),0)+512',
   }),
-  'files-source':Object.freeze({
-    file_artifacts:'length(CAST(json AS BLOB))',
-    file_chunks:'length(CAST(text AS BLOB))+COALESCE(length(embedding),0)',
-    file_versions:'length(CAST(manifest AS BLOB))',
-  }),
+  'files-source':Object.freeze({}),
   'import-services':Object.freeze({}),
   'materials':Object.freeze({
     context_annotations:'length(CAST(target_id AS BLOB))+length(CAST(note AS BLOB))+128',
-    material_block_payloads:'length(CAST(text AS BLOB))',
-    material_block_versions:'256',
-    material_blocks:'256',
-    material_evidence:'128',
-    material_evidence_dependencies:'128',
-    material_members:'256',
-    material_revisions:'length(CAST(manifest AS BLOB))+256',
   }),
   'memory-record-repository':Object.freeze({
     memories:'length(CAST(json AS BLOB))',

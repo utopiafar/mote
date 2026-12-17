@@ -397,6 +397,10 @@ export async function migrateVaultV1ToV2(
         for (const r of src.prepare('SELECT capture_id FROM file_heads').iterate() as Iterable<{ capture_id: string }>) {
           currentHeadIds.add(String(r.capture_id));
         }
+      } else if (hasTable(src, 'file_control_state')) {
+        for (const r of src.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE kind='file_head'").iterate() as Iterable<{ capture_id: string }>) {
+          currentHeadIds.add(String(r.capture_id));
+        }
       }
       const versionedIds = new Set<string>();
       if (hasSourceVersions) {
@@ -411,6 +415,10 @@ export async function migrateVaultV1ToV2(
       const fileHashes = new Map<string, string>();
       if (hasFileVersions) {
         for (const r of src.prepare('SELECT capture_id,object_hash FROM file_versions WHERE object_hash IS NOT NULL').iterate() as Iterable<{ capture_id: string; object_hash: string }>) {
+          fileHashes.set(String(r.capture_id), String(r.object_hash));
+        }
+      } else if (hasTable(src, 'file_control_state')) {
+        for (const r of src.prepare("SELECT item_id AS capture_id,content_text AS object_hash FROM file_control_state WHERE kind='file_version' AND content_text!=''").iterate() as Iterable<{ capture_id: string; object_hash: string }>) {
           fileHashes.set(String(r.capture_id), String(r.object_hash));
         }
       }
@@ -604,6 +612,26 @@ export async function migrateVaultV1ToV2(
       if (hasTable(src, 'item_outputs')) {
         for (const r of src.prepare('SELECT * FROM item_outputs').iterate() as Iterable<Record<string, unknown>>) {
           const kind = String(r.kind ?? '');
+          if (kind === 'file_artifact') {
+            const mapped = mapFileArtifactKindToOutputKind(String(r.revision ?? ''));
+            if (!mapped) {
+              skippedNonOutputArtifacts++;
+              continue;
+            }
+            const payload = parseJsonSafe<unknown>(r.metadata_json, undefined);
+            const text = extractTranscriptText(undefined, payload);
+            if (!text) continue;
+            addOutput(
+              String(r.id),
+              String(r.item_id),
+              mapped,
+              String(r.content_text ?? '1'),
+              text,
+              { legacyKind: r.revision },
+              Number(r.current ?? 1) === 1,
+            );
+            continue;
+          }
           if (!ALLOWED_OUTPUT_SET.has(kind)) {
             skippedNonOutputArtifacts++;
             continue;
@@ -931,7 +959,11 @@ export async function migrateVaultV1ToV2(
       }
       if (hasTable(src, 'evidence_links')) {
         for (const r of src.prepare('SELECT owner_type,owner_id,target_type,target_id,role,metadata_json,created_at FROM evidence_links').iterate() as Iterable<Record<string, unknown>>) {
-          insLink.run(String(r.owner_type), String(r.owner_id), String(r.target_type), String(r.target_id), String(r.role ?? 'evidence'), String(r.metadata_json ?? '{}'), String(r.created_at ?? ts));
+          if (String(r.owner_type) === 'file' && String(r.role) === 'file_evidence') {
+            insLink.run('item', String(r.owner_id), 'item', String(r.target_id), 'attachment', '{}', String(r.created_at ?? ts));
+          } else {
+            insLink.run(String(r.owner_type), String(r.owner_id), String(r.target_type), String(r.target_id), String(r.role ?? 'evidence'), String(r.metadata_json ?? '{}'), String(r.created_at ?? ts));
+          }
         }
       }
       dst.exec('COMMIT');

@@ -20,7 +20,7 @@ export function firstDeviceData(store:Store,files:FileStore,reader:Pick<CaptureR
   return store.assets.get(version.object_hash).bytes===manifest.sizeBytes&&store.assets.retained(version.object_hash);
  };
  const retained=(record:CaptureRecord)=>{
-  const file=store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(record.id);
+  const file=store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+record.id);
   if(file)return fileAvailable(record.id);
   if(record.source==='screen'||record.blobHash){
    const image=reader.imageReference(formatEvidenceRef('capture',record.id));

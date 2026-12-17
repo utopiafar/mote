@@ -28,14 +28,21 @@ export function materialEvidenceLibraryVersion(store:Store,record:{id:string;ocr
   const uri=record.provenance?.uri,match=uri?.match(/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})#(.+)$/);
   if(!match)return;
   const [,materialId,revision,blockId]=match;
-  const anchor=store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(record.id);
+  const anchor=store.db.prepare("SELECT item_id AS material_id FROM material_state WHERE id=? AND kind='material_evidence'").get('me:'+record.id);
   if(anchor?.material_id!==materialId)return;
-  const blocks=store.db.prepare(`SELECT p.text FROM material_blocks b JOIN material_block_payloads p ON p.hash=b.payload_hash
-    WHERE b.material_id=? AND b.revision=? AND b.block_id=? AND b.anchor_id=?
-    UNION ALL SELECT p.text FROM material_block_versions b JOIN material_block_payloads p ON p.hash=b.payload_hash
-    JOIN material_revisions r ON r.material_id=b.material_id AND r.revision=?
-    WHERE b.material_id=? AND b.block_id=? AND b.anchor_id=? AND b.from_sequence<=r.sequence
-      AND (b.until_sequence IS NULL OR b.until_sequence>r.sequence)`)
+  const blocks=store.db.prepare(`SELECT COALESCE(sc.text,p.content_text,'') AS text
+    FROM material_state b
+    LEFT JOIN item_chunks sc ON sc.id=json_extract(b.metadata_json,'$.source_chunk_id')
+    LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
+    WHERE b.kind='material_block' AND b.item_id=? AND b.revision=? AND json_extract(b.metadata_json,'$.block_id')=? AND json_extract(b.metadata_json,'$.anchor_id')=?
+    UNION ALL SELECT COALESCE(sc.text,p.content_text,'') AS text
+    FROM material_state b
+    LEFT JOIN item_chunks sc ON sc.id=json_extract(b.metadata_json,'$.source_chunk_id')
+    LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
+    JOIN material_state r ON r.id='mr:'||b.item_id||'@'||? AND r.kind='material_revision'
+    WHERE b.kind='material_block_version' AND b.item_id=? AND json_extract(b.metadata_json,'$.block_id')=? AND json_extract(b.metadata_json,'$.anchor_id')=?
+      AND CAST(json_extract(b.metadata_json,'$.from_sequence') AS INTEGER)<=CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER)
+      AND (json_extract(b.metadata_json,'$.until_sequence') IS NULL OR CAST(json_extract(b.metadata_json,'$.until_sequence') AS INTEGER)>CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER))`)
     .all(materialId,revision,blockId,record.id,revision,materialId,blockId,record.id);
   return blocks.length===1&&blocks[0].text===record.ocrText?uri:undefined;
 }

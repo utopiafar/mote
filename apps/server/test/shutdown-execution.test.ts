@@ -82,10 +82,10 @@ test('app.close preserves 180 model waits, queues, retry deadlines and explicit 
  f.store.db.prepare("UPDATE jobs SET error='provider_unavailable',attempts=2,available_at=?,recovery_deadline=? WHERE id=?").run(deadline,deadline+3600000,retry.id);node.executor.project(retry.id);
  node.executor.fail(fileStep(node,failed).id,'generated_failure');node.processing.cancel(cancelled);
  assert.equal(fileStep(node,queued).state,'waiting');
- const before=f.store.db.prepare("SELECT * FROM jobs WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),jobs=f.store.db.prepare('SELECT * FROM file_jobs ORDER BY capture_id').all();
+ const before=f.store.db.prepare("SELECT * FROM jobs WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),jobs=f.store.db.prepare("SELECT * FROM pipeline_work_queue WHERE kind='file_job' ORDER BY item_id").all();
  await node.app.close();
  assert.deepEqual(f.store.db.prepare("SELECT * FROM jobs WHERE kind IN ('files.pipeline','files.summary') ORDER BY id").all(),before);
- assert.deepEqual(f.store.db.prepare('SELECT * FROM file_jobs ORDER BY capture_id').all(),jobs);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM pipeline_work_queue WHERE kind='file_job' ORDER BY item_id").all(),jobs);
  assert.throws(()=>node.executor.enqueue('late','files.pipeline',{}),{statusCode:503});assert.deepEqual(node.processing.prepare(),[]);
  ready=true;const next=await f.start();next.featureRoutes.stop();
  // tick() admits new work without waiting for older work. Include the separate

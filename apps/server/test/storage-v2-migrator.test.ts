@@ -72,14 +72,14 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
     windowTitle: 'call_backup.m4a', ocrText: '',
     provenance: { sourceId: 'manual-upload', externalId: 'call_backup.m4a', revision: '1', mimeType: 'audio/mp4' },
   }, audioHash);
-  store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,?)').run(idUploadCall, 'manual-upload', 'call_backup.m4a', '1', '{}', audioHash);
+  store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_version','1',?,?,1,'2026-10-10T12:00:00.000Z','2026-10-10T12:00:00.000Z')").run('fv:' + idUploadCall, idUploadCall, audioHash, JSON.stringify({ source_id: 'manual-upload', external_id: 'call_backup.m4a', revision: '1', manifest: {}, object_hash: audioHash }));
 
   insertCapture(idLocalCall, {
     deviceId: 'pixel', platform: 'android', source: 'file', capturedAt: '2026-10-10T12:05:00.000Z',
     windowTitle: '20261010_090000_Bob.m4a', ocrText: '',
     provenance: { sourceId: 'local-calls', externalId: '20261010_090000_Bob.m4a', revision: '1', mimeType: 'audio/mp4' },
   }, audioHash);
-  store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,?)').run(idLocalCall, 'local-calls', '20261010_090000_Bob.m4a', '1', '{}', audioHash);
+  store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_version','1',?,?,1,'2026-10-10T12:05:00.000Z','2026-10-10T12:05:00.000Z')").run('fv:' + idLocalCall, idLocalCall, audioHash, JSON.stringify({ source_id: 'local-calls', external_id: '20261010_090000_Bob.m4a', revision: '1', manifest: {}, object_hash: audioHash }));
 
   // PDF with empty ocrText and extracted file_artifacts + file_chunks
   insertCapture(idPdf, {
@@ -87,9 +87,9 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
     windowTitle: 'invoice.pdf', ocrText: '',
     provenance: { sourceId: 'local-calls', externalId: 'invoice.pdf', revision: '1', mimeType: 'application/pdf' },
   }, pdfHash);
-  store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,?)').run(idPdf, 'local-calls', 'invoice.pdf', '1', '{}', pdfHash);
-  store.db.prepare("INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES('fa-pdf',?,'text','2026-10-11T09:01:00Z','1',?,1)").run(idPdf, JSON.stringify({ text: 'BlueBottle Coffee total 128.50 RMB' }));
-  store.db.prepare("INSERT INTO file_chunks(id,artifact_id,capture_id,text,ordinal) VALUES('fc-1','fa-pdf',?,'BlueBottle Coffee total 128.50 RMB',0)").run(idPdf);
+  store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_version','1',?,?,1,'2026-10-11T09:00:00.000Z','2026-10-11T09:00:00.000Z')").run('fv:' + idPdf, idPdf, pdfHash, JSON.stringify({ source_id: 'local-calls', external_id: 'invoice.pdf', revision: '1', manifest: {}, object_hash: pdfHash }));
+  store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('fa-pdf',?,'file_artifact','text','1',?,1,'2026-10-11T09:01:00Z','2026-10-11T09:01:00Z')").run(idPdf, JSON.stringify({ text: 'BlueBottle Coffee total 128.50 RMB' }));
+  store.db.prepare("INSERT INTO item_chunks(id,item_id,seq,text,metadata_json,created_at) VALUES('fc-1',?,0,'BlueBottle Coffee total 128.50 RMB',?,'2026-10-11T09:01:00Z')").run(idPdf, JSON.stringify({ artifact_id: 'fa-pdf' }));
 
   // Undated file & file with modifiedAt >= 60s earlier
   insertCapture(idUndated, {

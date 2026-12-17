@@ -16,7 +16,7 @@ export function fileExportEntries(files:FileStore,id:string,maxBytes=64*1024*102
   // Export retained versions too: a human draft may refer to an earlier cleanup
   // setting, and a raw checkpoint can contain text absent from its projection.
   // Never use mutable chunk membership to reconstruct historical transcripts.
-  const retained=(db.prepare('SELECT id,kind,created_at,config_revision,current,json FROM file_artifacts WHERE capture_id=? ORDER BY created_at DESC,rowid DESC').all(id) as {id:string;kind:string;created_at:string;config_revision:string;current:number;json:string}[]).map(a=>{
+  const retained=(db.prepare("SELECT id,revision AS kind,created_at,content_text AS config_revision,current,metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='file_artifact' ORDER BY created_at DESC,rowid DESC").all(id) as {id:string;kind:string;created_at:string;config_revision:string;current:number;json:string}[]).map(a=>{
     // Internal cache receipts are not file evidence or a grant to disclose a
     // donor origin. Apply this to every export view, including retained JSON.
     const {reuse:_,...data}=JSON.parse(a.json);return {...a,data};
@@ -77,7 +77,7 @@ export function fileExportEntries(files:FileStore,id:string,maxBytes=64*1024*102
   add('locations.json',JSON.stringify({artifactId:selected.artifactId,segments:locations},null,2));
   const calendar=artifacts.find(a=>a.kind==='calendar-link')?.data,names=artifacts.find(a=>a.kind==='speaker-names')?.data;
   if(calendar)add(moteText("已确认场次.json"),JSON.stringify(calendar,null,2));if(names)add(moteText("已确认说话人.json"),JSON.stringify(names,null,2));
-  add('manifest.json',JSON.stringify({version:1,captureId:id,sourceId:file.sourceId,originalTitle:file.item.title,originalSha256:file.sha256,job:file.job,steps:file.steps,processingPolicy:(()=>{const json=db.prepare('SELECT policy_json FROM file_jobs WHERE capture_id=?').get(id)?.policy_json;return json?JSON.parse(String(json)):null;})(),uncorrectedPreserved:true,
+  add('manifest.json',JSON.stringify({version:1,captureId:id,sourceId:file.sourceId,originalTitle:file.item.title,originalSha256:file.sha256,job:file.job,steps:file.steps,processingPolicy:(()=>{const json=db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get('fj:'+id)?.policy_json;return json?JSON.parse(String(json)):null;})(),uncorrectedPreserved:true,
     selectedTranscript:{artifactId:selected.artifactId,kind:selected.kind,processingVersion:selected.processingVersion,locations:'locations.json'},
     cleanupVersions,artifacts:retained.map(({id,kind,current,created_at,config_revision})=>({id,kind,current:!!current,createdAt:created_at,configRevision:config_revision,path:`artifacts/${id}.json`})),calendarConfirmed:!!calendar,speakerNamesConfirmed:!!names},null,2));
   return entries;

@@ -9,6 +9,7 @@ import {privateDirectory,privateFile} from '../src/private-storage.js';
 import {resolveDefaultTimeZone} from '../src/timezone-resolution.js';
 import {parseCallRecordingFilename} from '@mote/shared';
 import {AUDIO_FAST_LANE_MAX_BYTES,orderFileJobsDualLane,selectDualLaneFileJobs} from '../src/file-processing.js';
+import {insertFileJob,insertFileVersion} from '../src/unified-storage.js';
 
 const syntheticDevice=(id:string,timeZone:string,lastSeenAt:string):DeviceRecord=>({
   deviceId:id,name:'Synthetic Phone',platform:'android',lastSeenAt,
@@ -65,20 +66,17 @@ test('selectDualLaneFileJobs prevents >100 older long audio jobs from starving f
   t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
   store.db.exec('PRAGMA foreign_keys = OFF');
 
-  const insertVersion=store.db.prepare('INSERT INTO file_versions(capture_id,source_id,external_id,revision,manifest,object_hash) VALUES(?,?,?,?,?,NULL)');
-  const insertJob=store.db.prepare("INSERT INTO file_jobs(capture_id,state,stage,attempts,available_at,auto_eligible) VALUES(?,'waiting','transcribe',0,0,1)");
-
   // Insert 105 older long audio jobs (>5 MB) first
   for(let i=0;i<105;i++){
     const id=`long-${i}`;
-    insertVersion.run(id,'src-1',`ext-long-${i}`,'r1',JSON.stringify({sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+4_000_000,item:{mimeType:'audio/mpeg'}}));
-    insertJob.run(id);
+    insertFileVersion(store.db,id,'src-1',`ext-long-${i}`,'r1',{sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+4_000_000,item:{mimeType:'audio/mpeg'}},null);
+    insertFileJob(store.db,id);
   }
   // Insert a fresh short audio call at row 106 AND a >5 MB file with null mimeType at row 107
-  insertVersion.run('short-fresh','src-1','ext-short-fresh','r1',JSON.stringify({sizeBytes:250_000,item:{mimeType:'audio/mpeg'}}));
-  insertJob.run('short-fresh');
-  insertVersion.run('doc-null-mime','src-1','ext-doc-null','r1',JSON.stringify({sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+1_000_000,item:{}}));
-  insertJob.run('doc-null-mime');
+  insertFileVersion(store.db,'short-fresh','src-1','ext-short-fresh','r1',{sizeBytes:250_000,item:{mimeType:'audio/mpeg'}},null);
+  insertFileJob(store.db,'short-fresh');
+  insertFileVersion(store.db,'doc-null-mime','src-1','ext-doc-null','r1',{sizeBytes:AUDIO_FAST_LANE_MAX_BYTES+1_000_000,item:{}},null);
+  insertFileJob(store.db,'doc-null-mime');
 
   const selected=selectDualLaneFileJobs(store.db,Date.now());
   const ordered=orderFileJobsDualLane(selected).map(j=>j.captureId);

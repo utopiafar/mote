@@ -29,10 +29,10 @@ export class Operations {
   let value:unknown;
   if(kind==='import'&&this.hasTable('runtime_state')){
    value=(this.store.db.prepare("SELECT json_extract(value,'$.name') title FROM runtime_state WHERE key='import_job:'||?").get(rawId) as {title?:unknown}|undefined)?.title;
-  }else if(kind==='file'&&this.hasTable('file_versions')){
-   value=(this.store.db.prepare("SELECT COALESCE(NULLIF(json_extract(manifest,'$.item.title'),''),NULLIF(json_extract(manifest,'$.relativePath'),'')) title FROM file_versions WHERE capture_id=?").get(rawId) as {title?:unknown}|undefined)?.title;
-  }else if(kind==='material-index'&&this.hasTable('material_heads')&&this.hasTable('material_revisions')){
-   value=(this.store.db.prepare("SELECT json_extract(r.manifest,'$.title') title FROM material_heads h JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE h.id=?").get(rawId) as {title?:unknown}|undefined)?.title;
+  }else if(kind==='file'&&this.hasTable('file_control_state')){
+   value=(this.store.db.prepare("SELECT COALESCE(NULLIF(json_extract(metadata_json,'$.manifest.item.title'),''),NULLIF(json_extract(metadata_json,'$.manifest.relativePath'),'')) title FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(rawId) as {title?:unknown}|undefined)?.title;
+  }else if(kind==='material-index'&&this.hasTable('material_state')){
+   value=(this.store.db.prepare("SELECT json_extract(r.metadata_json,'$.manifest.title') title FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE h.id='mh:'||? AND h.kind='material_head'").get(rawId) as {title?:unknown}|undefined)?.title;
   }else if((kind==='recording-sync'||kind==='material-organizer')&&this.hasTable('sources')){
    const candidate=rawId.split(':')[0]??rawId;
    value=(this.store.db.prepare("SELECT json_extract(config_json,'$.name') title FROM sources WHERE id IN (?,?) AND json_extract(config_json,'$.id') IS NOT NULL LIMIT 1").get(rawId,candidate) as {title?:unknown}|undefined)?.title;

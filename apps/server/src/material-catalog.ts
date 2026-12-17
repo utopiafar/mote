@@ -6,7 +6,7 @@ import type {MaterialStore} from './materials.js';
 import {StoreError} from './evidence-store.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,schemaObjectsExist,type SchemaInstallation,type SchemaObject} from './schema-installation.js';
-import {materialHeadsPrerequisite} from './material-schema.js';
+import {materialHeadsPrerequisite} from './unified-storage.js';
 
 const materialCatalogObjects=[
  {type:'index',name:'material_catalog_order'},
@@ -20,8 +20,8 @@ function materialCatalogSchema(db:DatabaseSync){
         DROP TRIGGER IF EXISTS material_catalog_update;
         DROP TRIGGER IF EXISTS material_catalog_delete;
         DROP TABLE IF EXISTS material_catalog_generation;
-        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_heads(retired,COALESCE(last_at,first_at,updated_at) DESC,id DESC);
-        CREATE INDEX IF NOT EXISTS material_catalog_source_order ON material_heads(retired,strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(last_at,first_at,updated_at)) DESC,id DESC);`);
+        CREATE INDEX IF NOT EXISTS material_catalog_order ON material_state(current,COALESCE(json_extract(metadata_json,'$.last_at'),json_extract(metadata_json,'$.first_at'),updated_at) DESC,item_id DESC) WHERE kind='material_head';
+        CREATE INDEX IF NOT EXISTS material_catalog_source_order ON material_state(current,strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(metadata_json,'$.last_at'),json_extract(metadata_json,'$.first_at'),updated_at)) DESC,item_id DESC) WHERE kind='material_head';`);
 }
 
 const anchor=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).refine(value=>!value.includes('://')&&!value.startsWith('/'),'Presentation anchors cannot be URLs or paths');
@@ -48,8 +48,8 @@ export class MaterialCatalog {
   generation(){
     const db=this.materials.store.db;
     if(!schemaObjectsExist(db,materialCatalogObjects))installSchemaPlan(db,[materialCatalogSchemaInstallation]);
-    const row=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u,COALESCE(SUM(sequence),0) s,COALESCE(SUM(retired),0) r FROM material_heads").get() as {n:number;u:string;s:number;r:number};
-    return `${row.n}:${row.u}:${row.s}:${row.r}`;
+    const row=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(updated_at),'') u,COALESCE(SUM(CAST(json_extract(metadata_json,'$.sequence') AS INTEGER)),0) s,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) r,COALESCE(SUM(CAST(COALESCE(json_extract(metadata_json,'$.min_visible_sequence'),1) AS INTEGER)),0) v FROM material_state WHERE kind='material_head'").get() as {n:number;u:string;s:number;r:number;v:number};
+    return `${row.n}:${row.u}:${row.s}:${row.r}:${row.v}`;
   }
   private seal(value:unknown){const payload=Buffer.from(JSON.stringify(value)).toString('base64url');return payload+'.'+createHmac('sha256',this.secret).update(payload).digest('base64url');}
   private open(cursor:string):{scope:string;generation:string;inner:string}{
@@ -68,7 +68,7 @@ export class MaterialCatalog {
     if(position&&(position.scope!==scope||position.generation!==generation))throw new StoreError('Library cursor changed; restart browsing',409);
     const page=this.materials.list({...filter,limit:filter.limit??24,cursor:position?.inner,order:'source'});
     // Metadata-only facets are bounded. Archived plugin labels fall back to stable source IDs.
-    const sources=this.materials.store.db.prepare(`SELECT h.source_id id,COUNT(*) count,json_extract(s.config_json,'$.name') label FROM material_heads h LEFT JOIN sources s ON s.id=h.source_id AND json_extract(s.config_json,'$.id') IS NOT NULL WHERE h.retired=0 AND h.sequence>=h.min_visible_sequence GROUP BY h.source_id ORDER BY h.source_id LIMIT 201`).all();
+    const sources=this.materials.store.db.prepare(`SELECT h.content_text id,COUNT(*) count,json_extract(s.config_json,'$.name') label FROM material_state h LEFT JOIN sources s ON s.id=h.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL WHERE h.kind='material_head' AND h.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) GROUP BY h.content_text ORDER BY h.content_text LIMIT 201`).all();
     const facets:LibrarySourceFacet[]=sources.slice(0,200).map(s=>({id:String(s.id),label:String(s.label??s.id).slice(0,120),count:Number(s.count)}));
     return {...this.registry.describe(),items:page.items,sources:facets,sourcesTruncated:sources.length>200,nextCursor:page.nextCursor?this.seal({scope,generation,inner:page.nextCursor}):null};
   }

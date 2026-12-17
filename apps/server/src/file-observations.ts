@@ -68,7 +68,7 @@ export class FileObservationReader {
     return record;
   }
   private manifest(id:string):FileRevision|undefined {
-    const row=this.store.db.prepare('SELECT manifest FROM file_versions WHERE capture_id=?').get(id);
+    const row=this.store.db.prepare("SELECT json_extract(metadata_json,'$.manifest') AS manifest FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+id);
     return row?JSON.parse(String(row.manifest)) as FileRevision:undefined;
   }
   private snapshot(record:CaptureRecord):Snapshot {

@@ -50,10 +50,10 @@ export class ModelAuthorizationHost {
       if(target)materialTargets.push({raw:id,...target});
       else rawIds.push(id);
     }
-    const hasCaptures=this.hasTable('captures'),hasChunks=this.hasTable('file_chunks');
-    const hasMaterials=this.hasTable('material_heads')&&this.hasTable('material_evidence');
+    const hasCaptures=this.hasTable('captures'),hasChunks=this.hasTable('item_chunks');
+    const hasMaterials=this.hasTable('material_state');
     const hasRequests=hasMaterials&&this.hasTable('pipeline_work_queue');
-    const hasDeps=hasMaterials&&this.hasTable('material_evidence_dependencies');
+    const hasDeps=hasMaterials&&this.hasTable('evidence_links');
     if(rawIds.length){
       const encoded=JSON.stringify(rawIds);
       if(hasCaptures){
@@ -62,34 +62,34 @@ export class ModelAuthorizationHost {
         }
       }
       if(hasCaptures&&hasChunks){
-        for(const row of db.prepare('SELECT fc.id,c.id AS capture_id FROM json_each(?) w JOIN file_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.capture_id').all(encoded) as {id:string;capture_id:string}[]){
+        for(const row of db.prepare('SELECT fc.id,c.id AS capture_id FROM json_each(?) w JOIN item_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.item_id').all(encoded) as {id:string;capture_id:string}[]){
           matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
         }
       }
       if(hasMaterials){
         if(hasRequests){
-          for(const row of db.prepare(`SELECT e.id,h.source_id,r.content_text AS input_key
-            FROM json_each(?) w JOIN material_evidence e ON e.id=w.value
-            JOIN material_heads h ON h.id=e.material_id AND h.retired=0
-            JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=e.material_id AND json_extract(r.metadata_json,'$.revision')=e.revision`).all(encoded) as {id:string;source_id:string;input_key:string}[]){
+          for(const row of db.prepare(`SELECT e.content_text AS id,h.content_text AS source_id,r.content_text AS input_key
+            FROM json_each(?) w JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence'
+            JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
+            JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=e.item_id AND json_extract(r.metadata_json,'$.revision')=e.revision`).all(encoded) as {id:string;source_id:string;input_key:string}[]){
             matched.add(row.id);result.add(sourceModelIdentity(row.source_id,row.input_key));
           }
         }
         if(hasDeps&&hasCaptures){
-          const withoutRequests=hasRequests?"AND NOT EXISTS(SELECT 1 FROM pipeline_work_queue r WHERE r.kind='material_memory_request' AND r.item_id=e.material_id AND json_extract(r.metadata_json,'$.revision')=e.revision)":'';
-          const chunkJoin=hasChunks?'LEFT JOIN file_chunks fc ON fc.id=d.evidence_id':'';
-          const captureExpr=hasChunks?'coalesce(fc.capture_id,d.evidence_id)':'d.evidence_id';
-          for(const row of db.prepare(`SELECT e.id,c.id AS capture_id
-            FROM json_each(?) w JOIN material_evidence e ON e.id=w.value
-            JOIN material_heads h ON h.id=e.material_id AND h.retired=0
-            JOIN material_evidence_dependencies d ON d.anchor_id=e.id
+          const withoutRequests=hasRequests?"AND NOT EXISTS(SELECT 1 FROM pipeline_work_queue r WHERE r.kind='material_memory_request' AND r.item_id=e.item_id AND json_extract(r.metadata_json,'$.revision')=e.revision)":'';
+          const chunkJoin=hasChunks?'LEFT JOIN item_chunks fc ON fc.id=d.target_id':'';
+          const captureExpr=hasChunks?'coalesce(fc.item_id,d.target_id)':'d.target_id';
+          for(const row of db.prepare(`SELECT e.content_text AS id,c.id AS capture_id
+            FROM json_each(?) w JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence'
+            JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
+            JOIN evidence_links d ON d.owner_type='material_anchor' AND d.owner_id=e.content_text AND d.target_type='item' AND d.role='evidence'
             ${chunkJoin}
             JOIN captures c ON c.id=${captureExpr}
-            WHERE e.revision!=h.revision AND e.invalidated=0 AND h.sequence>=h.min_visible_sequence ${withoutRequests}`).all(encoded) as {id:string;capture_id:string}[]){
+            WHERE e.revision!=h.revision AND e.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) ${withoutRequests}`).all(encoded) as {id:string;capture_id:string}[]){
             matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
           }
         }
-        for(const row of db.prepare('SELECT e.id FROM json_each(?) w CROSS JOIN material_evidence e ON e.id=w.value CROSS JOIN material_heads h ON h.id=e.material_id WHERE h.retired=0').all(encoded) as {id:string}[]){
+        for(const row of db.prepare("SELECT e.content_text AS id FROM json_each(?) w CROSS JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence' CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE h.current=1").all(encoded) as {id:string}[]){
           matched.add(row.id);
         }
       }
@@ -103,9 +103,9 @@ export class ModelAuthorizationHost {
       }
     }
     if(materialTargets.length&&hasRequests){
-      const stmt=db.prepare(`SELECT h.source_id,r.content_text AS input_key FROM material_heads h
-        JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=h.id AND json_extract(r.metadata_json,'$.revision')=coalesce(?,h.revision)
-        WHERE h.id=? AND h.retired=0`);
+      const stmt=db.prepare(`SELECT h.content_text AS source_id,r.content_text AS input_key FROM material_state h
+        JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=h.item_id AND json_extract(r.metadata_json,'$.revision')=coalesce(?,h.revision)
+        WHERE h.id='mh:'||? AND h.kind='material_head' AND h.current=1`);
       for(const target of materialTargets){
         for(const row of stmt.all(target.revision??null,target.id) as {source_id:string;input_key:string}[]){
           result.add(sourceModelIdentity(row.source_id,row.input_key));
@@ -140,14 +140,14 @@ export class ModelAuthorizationHost {
       for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN captures c ON c.id=w.value").all(encoded) as {source_id:string|null}[]){
         if(row.source_id)sources.add(row.source_id);
       }
-      if(this.hasTable('file_chunks')){
-        for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN file_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.capture_id").all(encoded) as {source_id:string|null}[]){
+      if(this.hasTable('item_chunks')){
+        for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN item_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.item_id").all(encoded) as {source_id:string|null}[]){
           if(row.source_id)sources.add(row.source_id);
         }
       }
     }
-    if(this.hasTable('material_evidence')&&this.hasTable('material_heads')){
-      for(const row of db.prepare('SELECT DISTINCT h.source_id FROM json_each(?) w CROSS JOIN material_evidence e ON e.id=w.value CROSS JOIN material_heads h ON h.id=e.material_id').all(encoded) as {source_id:string|null}[]){
+    if(this.hasTable('material_state')){
+      for(const row of db.prepare("SELECT DISTINCT h.content_text AS source_id FROM json_each(?) w CROSS JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence' CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'").all(encoded) as {source_id:string|null}[]){
         if(row.source_id)sources.add(row.source_id);
       }
     }

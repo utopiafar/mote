@@ -40,7 +40,7 @@ test('hundreds of long-period observations, import and directory original share 
  const session=files.begin({sourceId:'fixture-files',previousRevision:null,item:{externalId:'generated.png',revision:'1',observedAt:'2026-01-01T00:00:00Z',kind:'file',layer:'original',mimeType:'image/png'},relativePath:'generated.png',sizeBytes:bytes.length,sha256:hash},()=>{});
  files.part(session.uploadId,0,bytes,()=>{});const ack=await files.commit(session.uploadId,()=>{});
  assert.equal(store.db.prepare('SELECT count(*) n FROM assets').get()!.n,1);
- assert.equal(Number(store.db.prepare('SELECT count(*) n FROM captures WHERE blob_hash=?').get(hash)!.n)+Number(store.db.prepare("SELECT count(*) n FROM items WHERE kind='archived_file' AND asset_hash=?").get(hash)!.n)+Number(store.db.prepare('SELECT count(*) n FROM file_versions WHERE object_hash=?').get(hash)!.n),402);
+ assert.equal(Number(store.db.prepare('SELECT count(*) n FROM captures WHERE blob_hash=?').get(hash)!.n)+Number(store.db.prepare("SELECT count(*) n FROM items WHERE kind='archived_file' AND asset_hash=?").get(hash)!.n)+Number(store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='file_version' AND content_text=?").get(hash)!.n),402);
  for(const item of inputs)store.delete(item.id);
  assert.deepEqual(archived.read(imported.id),bytes);assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes);
  archived.removeUnreferenced([imported.id],new Set());assert.deepEqual(Buffer.concat([...files.bytes(ack.id)]),bytes);

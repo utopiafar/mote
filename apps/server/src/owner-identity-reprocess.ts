@@ -198,12 +198,12 @@ export function scanIdentityReprocessCandidates(
   ).all() as MemoryRow[];
   if(!memoryRows.length)return empty();
 
-  const hasMaterialEvidence=tableExists(db,'material_evidence');
-  const hasMaterialHeads=tableExists(db,'material_heads');
-  const hasMaterialMembers=tableExists(db,'material_members');
-  const hasMaterialBlockPayloads=tableExists(db,'material_block_payloads')&&tableExists(db,'material_blocks');
+  const hasMaterialEvidence=tableExists(db,'material_state');
+  const hasMaterialHeads=hasMaterialEvidence;
+  const hasMaterialMembers=tableExists(db,'evidence_links');
   const hasCaptures=tableExists(db,'captures');
-  const hasFileChunks=tableExists(db,'file_chunks');
+  const hasFileChunks=tableExists(db,'item_chunks');
+  const hasMaterialBlockPayloads=hasMaterialEvidence&&hasFileChunks;
   const hasSources=tableExists(db,'sources');
 
   const sourceNames=new Map<string,string>();
@@ -216,17 +216,18 @@ export function scanIdentityReprocessCandidates(
   const completedMarks=parseMarks(db,fingerprint);
   const inFlightEvidence=activeReprocessEvidenceIds(db,fingerprint);
 
-  const anchorToMaterialStmt=hasMaterialEvidence?db.prepare('SELECT material_id FROM material_evidence WHERE id=? LIMIT 1'):undefined;
-  const materialHeadStmt=hasMaterialHeads?db.prepare("SELECT h.id,h.source_id,json_extract(r.manifest,'$.title') AS title,h.revision,h.retired FROM material_heads h LEFT JOIN material_revisions r ON r.material_id=h.id AND r.revision=h.revision WHERE h.id=? LIMIT 1"):undefined;
-  const materialCapturesStmt=hasMaterialMembers?db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture' AND ref LIKE 'capture:%'"):undefined;
+  const anchorToMaterialStmt=hasMaterialEvidence?db.prepare("SELECT item_id AS material_id FROM material_state WHERE id='me:'||? AND kind='material_evidence' LIMIT 1"):undefined;
+  const materialHeadStmt=hasMaterialHeads?db.prepare("SELECT h.item_id AS id,h.content_text AS source_id,json_extract(r.metadata_json,'$.manifest.title') AS title,h.revision,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS retired FROM material_state h LEFT JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE h.id='mh:'||? AND h.kind='material_head' LIMIT 1"):undefined;
+  const materialCapturesStmt=hasMaterialMembers?db.prepare("SELECT target_id AS ref FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' AND target_id LIKE 'capture:%'"):undefined;
   const materialTextStmt=hasMaterialBlockPayloads
-    ?db.prepare(`SELECT substr(p.text,1,16000) AS text FROM material_blocks b
-        JOIN material_block_payloads p ON p.hash=b.payload_hash
-        WHERE b.material_id=? AND b.revision=? LIMIT 20`)
+    ?db.prepare(`SELECT substr(COALESCE(sc.text,p.content_text,''),1,16000) AS text FROM material_state b
+        LEFT JOIN item_chunks sc ON sc.id=json_extract(b.metadata_json,'$.source_chunk_id')
+        LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
+        WHERE b.kind='material_block' AND b.item_id=? AND b.revision=? LIMIT 20`)
     :undefined;
   const captureStmt=hasCaptures?db.prepare("SELECT id,json_extract(json,'$.windowTitle') AS title,json_extract(json,'$.ocrText') AS text,json_extract(json,'$.provenance.sourceId') AS source_id,json_extract(json,'$.appName') AS app_name FROM captures WHERE id=? LIMIT 1"):undefined;
-  const chunkTextStmt=hasFileChunks?db.prepare('SELECT capture_id,text FROM file_chunks WHERE id=? LIMIT 1'):undefined;
-  const captureChunksStmt=hasFileChunks?db.prepare('SELECT text FROM file_chunks WHERE capture_id=? LIMIT 20'):undefined;
+  const chunkTextStmt=hasFileChunks?db.prepare('SELECT item_id AS capture_id,text FROM item_chunks WHERE id=? LIMIT 1'):undefined;
+  const captureChunksStmt=hasFileChunks?db.prepare('SELECT text FROM item_chunks WHERE item_id=? LIMIT 20'):undefined;
 
   const groups=new Map<string,{
     key:string;
@@ -446,8 +447,8 @@ export function finalizeIdentityReprocessBatch(
   const completedKeys=new Set<string>();
   const scopeEvidenceIds=new Set<string>(batchEvidenceIds);
   const scopeMaterialIds=new Set<string>();
-  const hasMaterialEvidence=tableExists(db,'material_evidence');
-  const matStmt=hasMaterialEvidence?db.prepare('SELECT material_id FROM material_evidence WHERE id=? LIMIT 1'):undefined;
+  const hasMaterialEvidence=tableExists(db,'material_state');
+  const matStmt=hasMaterialEvidence?db.prepare("SELECT item_id AS material_id FROM material_state WHERE id='me:'||? AND kind='material_evidence' LIMIT 1"):undefined;
 
   for(const evId of batchEvidenceIds){
     completedKeys.add(evId);
@@ -461,7 +462,7 @@ export function finalizeIdentityReprocessBatch(
     }
   }
   if(hasMaterialEvidence&&scopeMaterialIds.size){
-    for(const row of db.prepare('SELECT id FROM material_evidence WHERE material_id IN (SELECT value FROM json_each(?))').all(JSON.stringify([...scopeMaterialIds])) as {id:string}[]){
+    for(const row of db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...scopeMaterialIds])) as {id:string}[]){
       scopeEvidenceIds.add(String(row.id));
     }
   }

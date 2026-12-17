@@ -86,11 +86,11 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    const prior=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey),ref=scope.member.materialRef;
    if(!ref)throw new StoreError('Memory continuation requires a current material',409);
    const old=materials.get(ref);if(!old)throw new StoreError('Material no longer available',409);
-   const affected=continuations.read(scope.jobId).batches.flatMap(batch=>batch.evidenceRanges.filter(range=>store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(range.id)?.material_id===old.id).map(range=>({...range,blockId:String(store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(range.id)!.block_id)})));
+   const affected=continuations.read(scope.jobId).batches.flatMap(batch=>batch.evidenceRanges.filter(range=>store.db.prepare("SELECT item_id AS material_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(range.id)?.material_id===old.id).map(range=>({...range,blockId:String(store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(range.id)!.block_id)})));
    const updated=materials.declareContext(old.id,old.revision,{id:record.question.id,question:record.question.prompt,answer:reply.answer!});
    // The declaration changes this Material's semantic snapshot. Remap only
    // ranges already authorized in this operation; other Materials stay independent.
-   const currentByBlock=new Map(materials.evidenceIds(updated.ref).map(id=>[String(store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(id)!.block_id),id]));
+   const currentByBlock=new Map(materials.evidenceIds(updated.ref).map(id=>[String(store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id)!.block_id),id]));
    const ranges=[...new Map(affected.map(range=>{const id=currentByBlock.get(range.blockId);if(!id)throw new StoreError('The clarified evidence range is no longer available',409);return [JSON.stringify([id,range.offset,range.length]),{id,offset:range.offset,length:range.length}] as const;})).values()];
    const evidenceIds=[...new Set(ranges.map(range=>range.id))];
    const raw=continuations.create({evidenceIds,evidenceRanges:ranges,
@@ -99,7 +99,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
     originKey:'owner-reply:'+record.question.id+':'+reply.requestId,batchCharacters:prior.job.batchCharacters});
    scope.continuationId=raw.id;scope.currentRef=updated.ref;scope.currentEvidenceIds=evidenceIds;
    record.question.materialRef=updated.ref;
-   record.question.evidence=record.question.evidence.map(span=>{const block=String(store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(span.id)?.block_id);return {...span,id:currentByBlock.get(block)??span.id,ref:updated.ref};});
+   record.question.evidence=record.question.evidence.map(span=>{const block=String(store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(span.id)?.block_id);return {...span,id:currentByBlock.get(block)??span.id,ref:updated.ref};});
    continuations.link(scope.jobId,scope.batchId,raw,scope.member.anchorKey);
    linkOperationParent(store,'memory:'+scope.jobId,'memory:'+raw.id);
    const direct=prior.strategy?.review===null;
@@ -124,7 +124,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    // Material prevents multi-segment transcript splits from spamming identical prompts.
    const existing=findActiveQuestion({materialId:material.id,state:['open','deferred']});
    if(existing)return existing.id;
-   const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare('SELECT 1 FROM material_evidence WHERE id=?').get(id));
+   const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare("SELECT 1 FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id));
    const {draftCacheKey:_draft,ambientContext:_ambient,...persistedMember}=member;
    const created=questions.create(provider,{key:member.anchorKey,operationId:'memory:'+job.id,workId:'memory:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
     prompt:question.prompt,reason:question.reason??member.reason,evidence:question.evidence.map(span=>({...span,ref:member.materialRef})),choices:question.choices,
