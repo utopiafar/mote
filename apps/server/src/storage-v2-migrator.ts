@@ -5,6 +5,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import type { CaptureInput } from '@mote/shared';
 import { captureToIngestEnvelope, extractTranscriptText, mapFileArtifactKindToOutputKind } from './ingest-adapters.js';
 import { IngestPipeline } from './ingest-pipeline.js';
+import { installCodingConversationSchema, migrateLegacyCodingSessions } from './coding-conversation.js';
 import {
   ALLOWED_ITEM_OUTPUT_KINDS,
   V2_SCHEMA_VERSION,
@@ -516,6 +517,66 @@ export async function migrateVaultV1ToV2(
       } catch (error) {
         if (dst.isTransaction) dst.exec('ROLLBACK');
         throw error;
+      }
+
+      if (migratedConversationsFromItems > 0) {
+        const hasEventsTable = hasTable(src, 'coding_session_events');
+        const hasRevsTable = hasTable(src, 'coding_session_revisions');
+        if (hasEventsTable || hasRevsTable) {
+          installCodingConversationSchema(dst);
+          dst.exec('BEGIN IMMEDIATE');
+          try {
+            if (hasEventsTable) {
+              const insEv = dst.prepare(
+                `INSERT OR IGNORE INTO coding_session_events(
+                  source_id,external_id,group_key,revision,observed_at,deleted,is_conversation,has_relations,item_json
+                ) VALUES(?,?,?,?,?,?,?,?,?)`,
+              );
+              for (const ev of src.prepare('SELECT * FROM coding_session_events ORDER BY rowid ASC').iterate() as Iterable<Record<string, unknown>>) {
+                insEv.run(
+                  String(ev.source_id),
+                  String(ev.external_id),
+                  String(ev.group_key),
+                  String(ev.revision),
+                  String(ev.observed_at),
+                  Number(ev.deleted ?? 0),
+                  Number(ev.is_conversation ?? 0),
+                  Number(ev.has_relations ?? 0),
+                  ev.item_json != null ? String(ev.item_json) : null,
+                );
+              }
+            }
+            if (hasRevsTable) {
+              const insRev = dst.prepare(
+                `INSERT OR IGNORE INTO coding_session_revisions(
+                  source_id,external_id,revision,group_key,content_hash,observed_at
+                ) VALUES(?,?,?,?,?,?)`,
+              );
+              for (const rv of src.prepare('SELECT * FROM coding_session_revisions').iterate() as Iterable<Record<string, unknown>>) {
+                insRev.run(
+                  String(rv.source_id),
+                  String(rv.external_id),
+                  String(rv.revision),
+                  String(rv.group_key),
+                  String(rv.content_hash),
+                  String(rv.observed_at),
+                );
+              }
+            }
+            dst.exec('COMMIT');
+          } catch (error) {
+            if (dst.isTransaction) dst.exec('ROLLBACK');
+            throw error;
+          }
+        } else {
+          // Extract any legacy inline codingSession.{events,revisions} from copied conversation items.
+          const hasLegacy = dst
+            .prepare(
+              "SELECT 1 FROM items WHERE external_id LIKE 'coding-session:%' AND (instr(metadata_json,'\"events\"')>0 OR instr(metadata_json,'\"revisions\"')>0) LIMIT 1",
+            )
+            .get();
+          if (hasLegacy) migrateLegacyCodingSessions(dst);
+        }
       }
     }
 
