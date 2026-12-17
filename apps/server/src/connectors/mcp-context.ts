@@ -53,7 +53,7 @@ export function mcpContext(context:ConnectorContext):McpContext {
   ...(materials?{materials:{get:materials.get.bind(materials)}}:{}),activity:{activity:store.activity.bind(store),mediaActivity:store.mediaActivity.bind(store)},
   assertFileCatalogSource:sourceId=>{
    const source=sources.getSource(sourceId),pipeline=sourcePipelines?.select(source);
-   if(source.kind==='coding-agent'||pipeline?.storage==='archive')throw new ConnectorError('source_query_exposure_denied',403);
+   if(source.kind==='coding-agent'||pipeline?.storage==='conversation')throw new ConnectorError('source_query_exposure_denied',403);
    const routes=materialOrganizers?.sourceItemRecipes.routesForSourceId(sourceId);
    if(routes&&!routes.some(route=>route.audience==='query'&&route.readProjection==='capture'))throw new ConnectorError('source_query_exposure_denied',403);
   },

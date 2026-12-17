@@ -60,6 +60,7 @@ export class IngressService {
   private mirrorSourceItem(sourceId:string,raw:unknown,id:string){
     try{
       const src=this.sources.getSource(sourceId);
+      if(src.kind==='coding-agent'&&this.sources.pipelines)return;
       const item=sourceItemSchema.parse(raw);
       this.pipeline.ingest(sourceItemToIngestEnvelope({id:src.id,kind:src.kind,deviceId:src.deviceId,platform:src.platform},item,id));
     }catch{/* keep legacy receipt contract intact */}
@@ -115,11 +116,13 @@ export class IngressService {
   async fileBegin(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     const upload=this.files.begin(input,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
+    if(ack&&!(ack as FileAck).duplicate)this.mirrorFileAck(ack as FileAck);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
   async fileRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     const upload=this.files.beginSnapshotRecovery(id,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
+    if(ack&&!(ack as FileAck).duplicate)this.mirrorFileAck(ack as FileAck);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
   fileUpload(id:string,authorize:(sourceId:string)=>void,afterPart=-1){
@@ -128,7 +131,10 @@ export class IngressService {
   }
   async fileManifests(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     const result=await this.files.manifestBatch(input,authorize,admitUpload);
-    return {results:(result.results as Array<{ack?:FileAck;upload?:{ack?:FileAck};[key:string]:unknown}>).map(entry=>('ack' in entry&&entry.ack?{...entry,ack:fileAcknowledgement(entry.ack)}:
-      'upload' in entry&&entry.upload&&entry.upload.ack?{...entry,upload:{...entry.upload,ack:fileAcknowledgement(entry.upload.ack as FileAck)}}:entry))};
+    return {results:(result.results as Array<{ack?:FileAck;upload?:{ack?:FileAck};[key:string]:unknown}>).map(entry=>{
+      if('ack' in entry&&entry.ack){if(!entry.ack.duplicate)this.mirrorFileAck(entry.ack);return {...entry,ack:fileAcknowledgement(entry.ack)};}
+      if('upload' in entry&&entry.upload&&entry.upload.ack){if(!entry.upload.ack.duplicate)this.mirrorFileAck(entry.upload.ack as FileAck);return {...entry,upload:{...entry.upload,ack:fileAcknowledgement(entry.upload.ack as FileAck)}};}
+      return entry;
+    })};
   }
 }

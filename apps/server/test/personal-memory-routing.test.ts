@@ -10,7 +10,6 @@ import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {MemoryStore} from '../src/memory.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
@@ -19,7 +18,7 @@ import {codingProjectContext} from '../src/coding-project.js';
 
 async function fixture(t:TestContext){
   const dir=mkdtempSync(join(tmpdir(),'mote-personal-routing-')),store=new Store(dir),materials=new MaterialStore(store);
-  const runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));await runtime.ready;
+  const runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));await runtime.ready;
   const sources=new SourceStore(store,runtime);
   sources.register({id:'generated',name:'Generated agent conversations',kind:'coding-agent',deviceId:'fixture',platform:'macos'});
   const memories=new MemoryStore(store,ids=>[...store.evidence(ids),...materials.evidence(ids)],id=>store.isCurrentEvidence(id)||materials.isCurrentEvidence(id));

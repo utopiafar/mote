@@ -8,6 +8,7 @@ import { EvidenceStore as Store, sha256 } from '../src/evidence-store.js';
 import { SourceStore } from '../src/sources.js';
 import { FileStore, type FileRevision } from '../src/files.js';
 import { IngressService } from '../src/ingress.js';
+import { IngestPipeline } from '../src/ingest-pipeline.js';
 import { FileProcessing } from '../src/file-processing.js';
 import { FactStreamReader } from '../src/fact-stream.js';
 import { ContextReadService } from '../src/context-read-service.js';
@@ -194,4 +195,105 @@ test('T3-3-02 FactStreamReader & MoteContextPort hydrate derived PDF/transcript 
   assert.equal(fileVis.length, 1);
   assert.match(fileVis[0]!.ocrText, /Starbucks receipt/);
   assert.equal(asrCalls, 0);
+});
+
+test('all 6 audio ingest paths unify into blob modality with dedup and pre-provided transcript skip', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mote-audio-6paths-'));
+  const store = new Store(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pipeline = new IngestPipeline(store.db);
+  const sharedHash = 'a'.repeat(64);
+  const baseAt = '2026-10-12T08:00:00.000Z';
+
+  // 1. Android call recording folder sync (local-files, precedence 0)
+  const androidSync = pipeline.ingest({
+    modality: 'blob',
+    sourceId: 'android-call-sync',
+    sourceKind: 'local-files',
+    externalId: 'calls/20261012_080000_Alice.m4a',
+    revision: '1',
+    deviceId: 'pixel-9',
+    platform: 'android',
+    observedAt: baseAt,
+    title: '20261012_080000_Alice.m4a',
+    text: '',
+    mimeType: 'audio/mp4',
+    blob: { assetHash: sharedHash, mimeType: 'audio/mp4', fileName: '20261012_080000_Alice.m4a' },
+  });
+  assert.equal(androidSync.shadowed, false);
+  assert.equal(androidSync.needsAsr, true);
+
+  // 2. ZIP upload of exact same audio (upload, precedence 2) -> shadowed, skips ASR
+  const zipUpload = pipeline.ingest({
+    modality: 'blob',
+    sourceId: 'zip-import-1',
+    sourceKind: 'upload',
+    externalId: 'archive/call.m4a',
+    revision: '1',
+    deviceId: 'import',
+    platform: 'import',
+    observedAt: baseAt,
+    title: 'call.m4a',
+    text: '',
+    mimeType: 'audio/mp4',
+    blob: { assetHash: sharedHash, mimeType: 'audio/mp4', fileName: 'call.m4a' },
+  });
+  assert.equal(zipUpload.shadowed, true);
+  assert.equal(zipUpload.canonicalItemId, androidSync.id);
+  assert.equal(zipUpload.needsAsr, false);
+
+  // 3. Cloud recording (Feishu/DingTalk) with pre-provided transcript -> blob + skips ASR
+  const cloudRec = pipeline.ingest({
+    modality: 'blob',
+    sourceId: 'feishu-recordings',
+    sourceKind: 'feishu-recordings',
+    externalId: 'rec-900',
+    revision: '1',
+    deviceId: 'cloud',
+    platform: 'import',
+    observedAt: baseAt,
+    title: 'Weekly sync',
+    text: '',
+    mimeType: 'audio/mpeg',
+    blob: {
+      assetHash: 'b'.repeat(64),
+      mimeType: 'audio/mpeg',
+      fileName: 'weekly.mp3',
+      transcript: { text: 'Alice: Ship the unified ingest pipeline.' },
+    },
+  });
+  assert.equal(cloudRec.needsAsr, false);
+  assert.equal(cloudRec.shadowed, false);
+
+  // 4. Mac meeting recording, 5. Android recorder uploader, 6. iOS recorder
+  for (const [sourceId, platform, hashChar] of [
+    ['mac-meeting', 'macos', 'c'],
+    ['android-rec', 'android', 'd'],
+    ['ios-rec', 'ios', 'e'],
+  ] as const) {
+    const res = pipeline.ingest({
+      modality: 'blob',
+      sourceId,
+      sourceKind: 'local-recording',
+      externalId: `${sourceId}-1.m4a`,
+      revision: '1',
+      deviceId: `${platform}-dev`,
+      platform,
+      observedAt: baseAt,
+      title: `${sourceId}-1.m4a`,
+      text: '',
+      mimeType: 'audio/mp4',
+      blob: { assetHash: hashChar.repeat(64), mimeType: 'audio/mp4', fileName: `${sourceId}-1.m4a` },
+    });
+    assert.equal(res.needsAsr, true);
+  }
+
+  const reader = new ContextReadService(store.db);
+  const all = reader.query({ modalities: ['blob'], limit: 20 });
+  assert.equal(all.length, 5, '5 distinct canonical audio blobs (ZIP duplicate collapsed)');
+  const cloudItem = all.find(i => i.id === cloudRec.id)!;
+  assert.match(cloudItem.contentText, /Ship the unified ingest pipeline/);
 });

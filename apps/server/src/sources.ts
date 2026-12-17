@@ -153,8 +153,8 @@ export class SourceStore {
     }};validate();
     if(this.pipelines){
       const selected=this.pipelines.select(source);
-      if(selected?.storage==='archive'){
-        if(transaction)throw new StoreError('Record transaction callbacks are unavailable for archive sources',409);
+      if(selected?.storage==='conversation'){
+        if(transaction)throw new StoreError('Record transaction callbacks are unavailable for conversation sources',409);
         return (await this.pipelines.receiveAsync(source,items,validate))!;
       }
     }

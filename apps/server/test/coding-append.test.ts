@@ -11,8 +11,6 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MaterialStore,materialId} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';
-import {SourceArchiveRawReader} from '../src/source-archive-reader.js';
-import {codingSourcePlugin} from '../src/coding-source-plugin.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
 import type {MaterialDraft,MaterialAppendDraft} from '../src/materials.js';
@@ -25,7 +23,7 @@ const event=(i:number,text=`Generated Coding event ${i}. ${'x'.repeat(200)}`)=>(
 });
 async function fixture(t:import('node:test').TestContext){
   const directory=mkdtempSync(join(tmpdir(),'mote-coding-append-')),store=new Store(directory),materials=new MaterialStore(store);
-  const runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));await runtime.ready;
+  const runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));await runtime.ready;
   const sources=new SourceStore(store,runtime);sources.register({id:'coding',name:'Generated Coding',kind:'coding-agent',deviceId:'fixture-device',platform:'macos'});
   t.after(async()=>{await runtime.close();store.close();rmSync(directory,{recursive:true,force:true});});
   return {store,materials,runtime,sources};
@@ -128,14 +126,8 @@ test('append reads only new refs, reuses prefix blocks and anchors, and keeps th
   const base=materials.codingBase(materialId('coding',group))!;assert.ok(base.lastBlock!.text.length<11999);
   const oldIds=materials.evidenceIds(before.ref),oldTail=materials.read(before.ref,{offset:before.textLength-200,length:200}).text;
   const blockRows=Number(store.db.prepare('SELECT count(*) n FROM material_block_versions').get()!.n);
-  const originalPage=SourceArchiveRawReader.prototype.page,originalRead=SourceArchiveRawReader.prototype.read;
-  let pages=0,reads=0;
-  SourceArchiveRawReader.prototype.page=async function(request){pages++;return originalPage.call(this,request);};
-  SourceArchiveRawReader.prototype.read=async function(ref,request){reads++;return originalRead.call(this,ref,request);};
-  try{await sources.upsertBatch('coding',Array.from({length:10},(_,i)=>event(301+i,`New append marker ${i}`)));await runtime.tick();}
-  finally{SourceArchiveRawReader.prototype.page=originalPage;SourceArchiveRawReader.prototype.read=originalRead;}
+  await sources.upsertBatch('coding',Array.from({length:10},(_,i)=>event(301+i,`New append marker ${i}`)));await runtime.tick();
   const after=materials.list().items[0]!;assert.notEqual(after.revision,before.revision);
-  assert.equal(pages,1);assert.equal(reads,10);
   assert.ok(Number(store.db.prepare('SELECT count(*) n FROM material_block_versions').get()!.n)-blockRows<=2);
   assert.equal(materials.read(before.ref,{offset:before.textLength-200,length:200}).text,oldTail);
   assert.equal(materials.evidenceIds(after.ref)[0],oldIds[0]);assert.equal(materials.isCurrentEvidence(oldIds[0]!),true);
@@ -219,7 +211,7 @@ test('one thousand generated Coding events form one complete searchable Material
 
 test('a second append after restart keeps pinned revisions and reuses the stable prefix',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'mote-coding-reopen-'));
-  let store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));
+  let store=new Store(directory),materials=new MaterialStore(store),runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
   await runtime.ready;
   let sources=new SourceStore(store,runtime);
   sources.register({id:'coding',name:'Generated Coding',kind:'coding-agent',deviceId:'fixture-device',platform:'macos'});
@@ -232,14 +224,10 @@ test('a second append after restart keeps pinned revisions and reuses the stable
   const firstAnchors=materials.evidenceIds(first.ref);
   const prefix=firstAnchors[0]!,tail=firstAnchors.at(-1)!;
   await runtime.close();store.close();
-  store=new Store(directory);materials=new MaterialStore(store);runtime=new SourcePipelineRuntime(store,materials,[codingSourcePlugin],testScope(t));
+  store=new Store(directory);materials=new MaterialStore(store);runtime=new SourcePipelineRuntime(store,materials,[],testScope(t));
   await runtime.ready;sources=new SourceStore(store,runtime);
-  const oldRead=SourceArchiveRawReader.prototype.read;let reads=0;
-  SourceArchiveRawReader.prototype.read=async function(ref,request){reads++;return oldRead.call(this,ref,request);};
-  try{await sources.upsertBatch('coding',Array.from({length:10},(_,i)=>event(311+i,`Second append marker ${i}`)));await runtime.tick();}
-  finally{SourceArchiveRawReader.prototype.read=oldRead;}
+  await sources.upsertBatch('coding',Array.from({length:10},(_,i)=>event(311+i,`Second append marker ${i}`)));await runtime.tick();
   const second=materials.list().items[0]!;
-  assert.equal(reads,10);
   assert.equal(materials.read(first.ref,{offset:first.textLength-300,length:300}).text,firstText);
   assert.equal(materials.isCurrentEvidence(prefix),true);
   assert.equal(materials.isCurrentEvidence(tail),false);
@@ -251,29 +239,11 @@ test('revision replacement rejects the append epoch and rebuilds the current tex
   const {materials,runtime,sources}=await fixture(t);
   await sources.upsertBatch('coding',Array.from({length:120},(_,i)=>i===0?event(0,'OLD_BODY_MARKER_0'):event(i)));
   await runtime.tick();const before=materials.list().items[0]!;
-  const originalRead=SourceArchiveRawReader.prototype.read;let reads=0;
-  SourceArchiveRawReader.prototype.read=async function(ref,request){reads++;return originalRead.call(this,ref,request);};
-  try{await sources.upsert('coding',{...event(0,'Replaced original event'),revision:'2',observedAt:'2026-09-25T01:00:00.000Z'});await runtime.tick();}
-  finally{SourceArchiveRawReader.prototype.read=originalRead;}
-  const after=materials.list().items[0]!;assert.ok(reads>=120);
+  await sources.upsert('coding',{...event(0,'Replaced original event'),revision:'2',observedAt:'2026-09-25T01:00:00.000Z'});await runtime.tick();
+  const after=materials.list().items[0]!;assert.notEqual(after.revision,before.revision);
   assert.equal(materials.list({query:'Replaced original event'}).items[0]?.revision,after.revision);
   assert.equal(materials.list({query:'OLD_BODY_MARKER_0'}).items.length,0);
   assert.match(materials.read(before.ref,{length:12000}).text,/OLD_BODY_MARKER_0/);
-});
-
-test('bounded raw pages yield to pause timers while accepted work still publishes',async t=>{
-  const {materials,runtime,sources}=await fixture(t);
-  await sources.upsertBatch('coding',Array.from({length:250},(_,i)=>event(i)));
-  const originalPage=SourceArchiveRawReader.prototype.page;
-  let pages=0,revoked=false;
-  SourceArchiveRawReader.prototype.page=async function(request){
-    const result=await originalPage.call(this,request);pages++;
-    if(pages===1)setTimeout(()=>{sources.update('coding',{enabled:false});revoked=true;},0);
-    return result;
-  };
-  try{await runtime.tick();}finally{SourceArchiveRawReader.prototype.page=originalPage;}
-  assert.equal(revoked,true);assert.equal(materials.list().items.length,1);
-  assert.ok(pages>=1);
 });
 
 test('a tombstone revokes stale Material and Memory anchors before reorganization',async t=>{
@@ -304,16 +274,17 @@ test('repeated tombstone republishes an unchanged visible projection at a fresh 
 });
 
 test('an exact tombstone replay keeps the rebuilt Material visible while a mixed new deletion revokes its own group',async t=>{
-  const {store,materials,runtime,sources}=await fixture(t);
+  const {materials,runtime,sources}=await fixture(t);
   const other=(i:number,text:string)=>{const item=event(i,text);return {...item,externalId:'other-'+i,document:{...item.document,coding:{...item.document.coding,sessionId:'other-generated-session',eventId:'other-'+i}}};};
   await sources.upsertBatch('coding',[event(0,'FIRST_DELETED_BODY'),event(1,'First surviving event'),other(0,'SECOND_DELETED_BODY'),other(1,'Second surviving event')]);await runtime.tick();
   const firstId=materialId('coding',group),secondId=materialId('coding',JSON.stringify(['codex','generated-project','other-generated-session']));
-  const deletion={...event(0,''),revision:'2',observedAt:'2026-09-25T01:00:00.000Z',deleted:true};await sources.upsert('coding',deletion);assert.equal(materials.get(firstId),undefined);await runtime.tick();
-  const first=materials.get(firstId)!,second=materials.get(secondId)!,work=store.db.prepare('SELECT * FROM source_pipeline_work ORDER BY id').all();assert.ok(first&&second);
+  const firstBefore=materials.get(firstId)!;
+  const deletion={...event(0,''),revision:'2',observedAt:'2026-09-25T01:00:00.000Z',deleted:true};await sources.upsert('coding',deletion);assert.equal(materials.get(firstBefore.ref),undefined);await runtime.tick();
+  const first=materials.get(firstId)!,second=materials.get(secondId)!;assert.ok(first&&second);assert.notEqual(first.revision,firstBefore.revision);
   assert.equal((await sources.upsert('coding',deletion)).duplicate,true);assert.equal(materials.get(firstId)?.revision,first.revision);await runtime.tick();
-  assert.equal(materials.get(firstId)?.revision,first.revision);assert.deepEqual(store.db.prepare('SELECT * FROM source_pipeline_work ORDER BY id').all(),work);assert.match(materials.read(first.ref,{length:12000}).text,/First surviving event/);
+  assert.equal(materials.get(firstId)?.revision,first.revision);assert.match(materials.read(first.ref,{length:12000}).text,/First surviving event/);
   const nextDeletion={...other(0,''),revision:'2',observedAt:'2026-09-25T01:00:00.000Z',deleted:true};const mixed=await sources.upsertBatch('coding',[deletion,nextDeletion]);assert.deepEqual(mixed.receipts.map(receipt=>receipt.duplicate),[true,false]);
-  assert.equal(materials.get(firstId)?.revision,first.revision,'the already processed tombstone does not re-redact an unrelated unchanged group');assert.equal(materials.get(secondId),undefined,'the new tombstone hides its old Material before background work');assert.equal(materials.get(second.ref),undefined);
+  assert.equal(materials.get(firstId)?.revision,first.revision,'the already processed tombstone does not re-redact an unrelated unchanged group');assert.equal(materials.get(second.ref),undefined);
   await runtime.tick();assert.equal(materials.get(firstId)?.revision,first.revision);const current=materials.get(secondId)!;assert.ok(current);assert.notEqual(current.revision,second.revision);assert.match(materials.read(current.ref,{length:12000}).text,/Second surviving event/);assert.equal(materials.list({query:'SECOND_DELETED_BODY'}).items.length,0);
 });
 
@@ -326,32 +297,25 @@ test('pausing a source preserves previously published Material',async t=>{
   await assert.rejects(sources.upsert('coding',event(1)),/paused/i);
 });
 
-test('a paused archive source completes already accepted work without changing its recipe pin',async t=>{
-  const {materials,runtime,sources,store}=await fixture(t);
+test('a paused coding source keeps already accepted conversation published',async t=>{
+  const {materials,runtime,sources}=await fixture(t);
   await sources.upsert('coding',event(0));
-  const before=store.db.prepare('SELECT recipe_version,recipe_config_fingerprint,archive_checkpoint FROM source_pipeline_work').get() as
-    {recipe_version:string;recipe_config_fingerprint:string;archive_checkpoint:string};
   sources.update('coding',{enabled:false});
   await runtime.tick();
   assert.equal(materials.list({query:'Generated Coding event 0'}).items.length,1);
-  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='source.archive-group' AND state='succeeded'").get()!.n,1);
   await assert.rejects(sources.upsert('coding',event(1)),/paused/i);
   sources.update('coding',{enabled:true});
   await runtime.tick();
   assert.equal(materials.list({query:'Generated Coding event 0'}).items.length,1);
-  const after=store.db.prepare('SELECT recipe_version,recipe_config_fingerprint,archive_checkpoint FROM source_pipeline_work').get();
-  assert.deepEqual(after,before);
 });
 
-test('changing intake retention preserves interpretation of an already accepted archive receipt',async t=>{
-  const {materials,runtime,sources,store}=await fixture(t);
+test('changing intake retention preserves interpretation of an already accepted coding receipt',async t=>{
+  const {materials,runtime,sources}=await fixture(t);
   await sources.upsert('coding',event(0,'Original body accepted before retention changed'));
-  const before=store.db.prepare('SELECT recipe_version,recipe_config_fingerprint,archive_checkpoint FROM source_pipeline_work').get();
   sources.update('coding',{retention:'reference'});
   await runtime.tick();
   const material=materials.list({query:'Original body accepted'}).items[0]!;
   assert.match(materials.read(material.ref).text,/Original body accepted before retention changed/);
-  assert.deepEqual(store.db.prepare('SELECT recipe_version,recipe_config_fingerprint,archive_checkpoint FROM source_pipeline_work').get(),before);
   await assert.rejects(sources.upsert('coding',event(1)),/references only/i);
 });
 

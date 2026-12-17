@@ -21,6 +21,7 @@ import {browseSourceContexts,parseSourceContextRef} from './source-context-catal
 import {SourceContextStore} from './source-context.js';
 import {browseSourceCatalog} from './source-catalog.js';
 import {defaultEvidenceExposurePolicy,type EvidenceExposurePolicy,type EvidenceExposureContext,type EvidenceOperation,type EvidencePhase,type EvidenceRepresentation,type RecipeExposureRoute} from './evidence-exposure.js';
+import {CODING_EXPOSURE_ROUTES} from './coding-conversation.js';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import type {SourceItemRecipeCatalog} from './source-item-recipe.js';
 import {createHash} from 'node:crypto';
@@ -250,14 +251,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return Boolean(material&&this.materialExposure(material,'memory',policy,undefined,true));
   }
   materialSourceCurrent(pin:MaterialSourcePin,id:string){
-    return Boolean(this.materials&&materialSourceCurrent(this.store,this.materials,pin,id,this.sourcePipelines?.archive));
+    return Boolean(this.materials&&materialSourceCurrent(this.store,this.materials,pin,id,this.sourcePipelines));
   }
   memoryPlanSelection(scope:Range,bindings:readonly MemoryRecipeBinding[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,evidenceIds?:readonly string[],maximum=20000){
     const manualPlans:ManualMemoryInputPlanRequest[]=[],raw=new Set<string>(),unavailable:string[]=[],materialOriginals=new Set<string>();
     const addMaterial=(material:MaterialRecord,allowList?:string[])=>{
       const scoped=this.scopedMaterial(material.ref,scope);
       if(!scoped||!this.materialPlanAllowed(material.id,policy)){unavailable.push(material.ref);return;}
-      const sourcePin=materialSourcePin(this.store,this.materials!,material,this.sourcePipelines?.archive);
+      const sourcePin=materialSourcePin(this.store,this.materials!,material,this.sourcePipelines);
       for(const strategy of bindings){
         const required=[...(strategy.requires??(allowList?this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
         manualPlans.push({materialId:material.id,selectedRef:material.ref,sourcePin,strategy,required,...(allowList?{evidenceAllowList:allowList}:{})});
@@ -961,11 +962,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     try{source=this.sources.getSource(sourceId);}catch{return runtime?.registry.declared(sourceKind)?[]:undefined;}
     try{
       const pipeline=runtime?.selectionForRead(source);
-      if(pipeline?.recipe){
-        const recipe=runtime!.recipes.resolve(pipeline.recipe.id,pipeline.recipe.version);
-        return recipe.definition.accepts.sourceKind===source.kind?recipe.definition.exposure.routes:[];
-      }
-      if(pipeline?.storage==='archive')return [];
+      if(pipeline?.storage==='conversation'&&source.kind==='coding-agent')return CODING_EXPOSURE_ROUTES;
+      if(pipeline?.storage==='conversation')return [];
       if(this.sourceItemRecipes)return this.sourceItemRecipes.routesForSourceId(sourceId);
       return runtime?.registry.declared(sourceKind)?[]:undefined;
     }catch{return [];}
@@ -1280,7 +1278,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           const source=this.sources.getSource(material.origin.sourceId),pipeline=this.sourcePipelines?.selectionForRead(source);
           if(!planning&&!required){
             if(pipeline&&!materialDependencyStatus(material,this.sourcePipelines!.options(source.id).memoryDependencies??pipeline.memoryDependencies??['material']).ready)return false;
-            if(!pipeline?.recipe&&pipeline?.storage!=='archive'&&!this.materialMemoryReady?.(material.ref))return false;
+            if(pipeline?.storage!=='conversation'&&!this.materialMemoryReady?.(material.ref))return false;
           }
         }catch{return false;}
       }
