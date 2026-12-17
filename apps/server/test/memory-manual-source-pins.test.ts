@@ -33,6 +33,6 @@ for(const phase of ['queued','running'] as const)test(`manual archive selection 
  assert.notEqual(materials.get(material.id)!.ref,material.ref,'new coding event published updated Material immediately');
  assert.equal(reader.materialSourceCurrent(selected.manualPlans[0].sourcePin,material.id),false,'original archive group changed');
  if(phase==='queued')pipeline.resume(job.id);else release();
- const result=await pipeline.run(job.id);assert.equal(result.status,'failed');assert.equal(result.batches[0].status,'invalidated');assert.equal(result.batches[0].errorCode,'evidence_changed');assert.equal(calls.length,phase==='queued'?0:1);
+ const result=await pipeline.run(job.id);assert.equal(result.status,'superseded');assert.equal(result.batches[0].status,'superseded');assert.equal(result.batches[0].errorCode,'evidence_changed');assert.equal(calls.length,phase==='queued'?0:1);
  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0,'stale result cannot publish a completed checkpoint');
 });

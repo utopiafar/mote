@@ -13,7 +13,7 @@ export interface ProcessingJobRouteDependencies {
  * installing a second route table. */
 export function registerProcessingJobRoutes(app:FastifyInstance,{store,processing,semanticFingerprint}:ProcessingJobRouteDependencies){
   app.get('/api/processing',async req=>{
-    const query=z.object({state:z.enum(['waiting','running','blocked','failed','cancelled','succeeded','stale']).optional(),cursor:z.coerce.number().int().positive().optional(),limit:z.coerce.number().int().min(1).max(100).optional()}).strict().parse(req.query);
+    const query=z.object({state:z.enum(['waiting','running','blocked','failed','cancelled','succeeded','superseded']).optional(),cursor:z.coerce.number().int().positive().optional(),limit:z.coerce.number().int().min(1).max(100).optional()}).strict().parse(req.query);
     return {archive:store.archive.stats(),...processing().view(query)};
   });
   app.put('/api/processing/settings',async req=>processing().save(req.body));

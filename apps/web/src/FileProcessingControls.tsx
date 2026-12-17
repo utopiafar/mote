@@ -12,7 +12,7 @@ import {useOperationUpdates} from './useOperationUpdates';
 type ProcessingFile={
  artifacts?:{id:string;kind:string;output?:{type:{id:string}}}[];
  cancellation?:{canCancel:boolean;wait:'running'|'unknown'|null};
- job:null|{state:string;summary_state:string};
+ job:null|{state:string;summary_state:string;error?:string|null};
  processingPolicy?:{capabilities?:{dialogue:boolean;summary:boolean};applied?:{profile?:{summarize?:boolean;processorId?:string}};current?:{profile?:{summarize?:boolean;processorId?:string}}};
 };
 
@@ -60,7 +60,7 @@ export function FileProcessingControls({api,id,mode='detail',disabled=false,onCh
   finally{if(request.current===controller){request.current=null;setBusy(false);}}
  }
  if(!file)return <>{readError&&<p className="error-banner" role="alert">{errorMessage(readError)}<button className="button" onClick={()=>{setError('');refresh();}}>{moteText('重新读取')}</button></p>}</>;
- if(file.job?.state==='skipped')return null;
+ if(file.job?.state==='skipped'||(file.job?.state==='superseded'&&file.job.error==='shadowed_duplicate'))return null;
  const locked=disabled||busy||loading||!!readError,waiting=file.cancellation?.wait==='running';
  const summaryDisabled=file.processingPolicy?.capabilities?.summary===false||(file.processingPolicy?.applied??file.processingPolicy?.current)?.profile?.summarize===false;
  const canRetry=mode==='detail'||['failed','blocked','cancelled'].includes(file.job?.state??'')||file.cancellation?.wait==='unknown';

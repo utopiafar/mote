@@ -1,7 +1,7 @@
 import {moteText} from '@mote/shared/i18n';
 import type {WorkProgress as Progress,WorkState} from '@mote/shared';
-export const workStateLabels:Record<WorkState,string>={waiting:'等待开始',running:'正在进行',needs_input:'需要处理',completed:'已完成',failed:'未能完成',cancelled:'已停止',stale:'资料变化，需要重新检查',excluded:'按设置跳过'};
-export function WorkStateBadge({state}:{state:WorkState}){return <span className={'badge '+(['failed','needs_input','stale'].includes(state)?'amber':state==='completed'?'green':'muted')}>{moteText(workStateLabels[state])}</span>;}
+export const workStateLabels:Record<WorkState,string>={waiting:'等待开始',running:'正在进行',needs_input:'需要处理',completed:'已完成',failed:'未能完成',cancelled:'已停止',stale:'资料变化，需要重新检查',superseded:'已更新至新版本',excluded:'按设置跳过'};
+export function WorkStateBadge({state}:{state:WorkState}){return <span className={'badge '+(['failed','needs_input'].includes(state)?'amber':state==='completed'?'green':'muted')}>{moteText(workStateLabels[state])}</span>;}
 const stages={preparing:'准备资料',planning:'组织工作',searching:'查找资料',checking:'交叉核对',organizing:'整理结果',saving:'保存成果',finished:'工作完成'};
 export function WorkProgress({progress,compact=false}:{progress:Progress;compact?:boolean}){
  if(progress.mode==='determinate'){

@@ -1159,7 +1159,6 @@
   "文件夹进度：当前没有需要发送的文件版本": "Folder progress: No file versions currently need sending",
   "文件夹进度：正在清点文件": "Folder progress: Listing files",
   "最近扫描：{0}": "Last scan: {0}",
-  "历史结果保留，查看当前资料版本。失效输入不能直接重试。": "Historical results are retained. Review the current source version; invalidated input cannot be retried directly.",
   "界面扩展已移除，已恢复内置方案。": "The interface extension was removed. The built-in presentation has been restored.",
   "自动发现我的文档活动": "Discover my document activity automatically",
   "首次回溯天数必须是正整数。": "Initial history in days must be a positive integer.",
@@ -2067,5 +2066,6 @@
   "新上下文": "Fresh context",
   "正在搜索…": "Searching…",
   "动态详情": "Activity detail",
-  "编辑事项": "Edit matter"
+  "编辑事项": "Edit matter",
+  "历史结果保留，查看当前资料版本。已替代任务无需重试。": "Earlier results are kept. View the current source version; superseded tasks do not need to be retried."
 }

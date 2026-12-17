@@ -2,7 +2,6 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
-import {isMemoryJobInputInvalidated} from './memory-pipeline.js';
 import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,resolveScreenImageProcessing,sourceContextPins,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {liveSourceContextPins} from './source-context-lineage.js';
@@ -185,7 +184,7 @@ export class ImageProcessing {
   const products=this.store.db.prepare("SELECT id,revision AS name,json_extract(metadata_json,'$.kind') AS kind,metadata_json AS json FROM item_artifacts WHERE item_id=? AND kind='image_product' AND current=1").all(id).map(p=>{const value=JSON.parse(String(p.json));return {id:String(p.id),name:String(p.name),kind:String(p.kind),text:p.kind==='ocr'?transcriptSchema.parse(value.payload).segments.map(s=>s.text).join('\n'):String(value.payload.text),generatedAt:value.generatedAt,evidence:value.evidence,regions:value.payload.regions};});
   const jobs=this.store.db.prepare("SELECT revision AS name,content_text AS state,json_extract(metadata_json,'$.error') AS error,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts FROM item_artifacts WHERE item_id=? AND kind='perception_job'").all(id);
   const materials=exists('material_members')?this.store.db.prepare(`SELECT DISTINCT h.id,r.content_text AS state FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision LEFT JOIN item_artifacts r ON r.id='mat_idx:'||h.id AND r.kind='material_index_request' WHERE m.ref=? AND h.retired=0`).all('capture:'+id):[];
-  const memory=exists('material_memory_requests')&&exists('memory_jobs')?materials.flatMap(m=>this.store.db.prepare('SELECT w.auto_authorized,w.job_id,w.error,j.json FROM material_memory_requests w LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE w.material_id=?').all(m.id).map(w=>{const job=w.json?JSON.parse(String(w.json)):undefined;const invalidated=Boolean(job?.status==='failed'&&w.job_id&&isMemoryJobInputInvalidated(this.store.db,String(w.job_id)));return {state:invalidated?'invalidated':job?.status??(w.auto_authorized?'waiting':'not_scheduled'),count:job?.memoryCount??job?.memoryIds?.length??0,error:w.error};})):[];
+  const memory=exists('material_memory_requests')&&exists('memory_jobs')?materials.flatMap(m=>this.store.db.prepare('SELECT w.auto_authorized,w.job_id,w.error,j.json FROM material_memory_requests w LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE w.material_id=?').all(m.id).map(w=>{const job=w.json?JSON.parse(String(w.json)):undefined;const superseded=job?.status==='superseded'||w.error==='memory_job_superseded'||w.error==='shadowed_duplicate';return {state:superseded?'superseded':job?.status??(w.auto_authorized?'waiting':'not_scheduled'),count:job?.memoryCount??job?.memoryIds?.length??0,error:superseded?null:w.error};})):[];
   let policy;try{policy=this.binding(row).applied;}catch{policy=row.policy_json?JSON.parse(row.policy_json):null;}
   return {id,exclusion:this.exclusion(id),wait:this.processing.imageProcessorWait(id),original:{state:this.original(row)?'ready':'unavailable',hash:row.hash,mimeType:row.mime},policy,automatic:Boolean(row.auto_eligible),understandingEnabled:Boolean(row.understanding_enabled&&this.settings().understandingEnabled),products,jobs,materials:materials.map(m=>({id:m.id,state:m.state??'pending'})),memory};
  }
@@ -265,7 +264,7 @@ export class ImageProcessing {
   for(const product of db.prepare("SELECT revision AS name FROM item_artifacts WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')!='ocr' AND current=1").all(id))semanticNames.add(String(product.name));
   for(const raw of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind IN ('images.understanding','images.derived')").all('image:'+id)){
    const step=this.engine.get(String(raw.id))!;semanticNames.add(String(step.input.name));
-   if(!['succeeded','cancelled','stale'].includes(step.state)){
+   if(!['succeeded','cancelled','superseded'].includes(step.state)){
     // Cancellation is part of the correction transaction. Immediate local abort
     // would survive rollback and turn a failed correction into another paid retry.
     this.engine.cancel(step.id,false);
@@ -341,7 +340,7 @@ export class ImageProcessing {
   if(db.prepare("SELECT 1 FROM jobs WHERE kind='images.ocr' AND error='ocr_worker_unavailable' AND state='waiting' LIMIT 1").get())return true;
   return Boolean(db.prepare(`SELECT 1 FROM item_artifacts i WHERE i.kind='image_input' AND i.current=1 AND (
     NOT EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job')
-    OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text IN ('waiting','blocked','failed','stale') AND coalesce(CAST(json_extract(j.metadata_json,'$.attempts') AS INTEGER),0)<4)) LIMIT 1`).get());
+    OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text IN ('waiting','blocked','failed','superseded') AND coalesce(CAST(json_extract(j.metadata_json,'$.attempts') AS INTEGER),0)<4)) LIMIT 1`).get());
  }
  /** Stop admitting newly discovered image work; accepted steps may still drain. */
  quiesce(){this.quiescing=true;}
@@ -353,7 +352,7 @@ export class ImageProcessing {
   const ids:string[]=[],db=this.store.db;
   const candidates=db.prepare(`SELECT i.rowid position,i.metadata_json FROM item_artifacts i WHERE i.kind='image_input' AND i.current=1 AND (
     NOT EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job')
-    OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text IN ('waiting','blocked','failed','stale') AND coalesce(CAST(json_extract(j.metadata_json,'$.attempts') AS INTEGER),0)<4 AND coalesce(CAST(json_extract(j.metadata_json,'$.available_at') AS INTEGER),0)<=?)) AND i.rowid>? ORDER BY i.rowid LIMIT 200`);
+    OR EXISTS(SELECT 1 FROM item_artifacts j WHERE j.item_id=i.item_id AND j.kind='perception_job' AND j.content_text IN ('waiting','blocked','failed','superseded') AND coalesce(CAST(json_extract(j.metadata_json,'$.attempts') AS INTEGER),0)<4 AND coalesce(CAST(json_extract(j.metadata_json,'$.available_at') AS INTEGER),0)<=?)) AND i.rowid>? ORDER BY i.rowid LIMIT 200`);
   let rows=candidates.all(Date.now(),this.prepareCursor);
   if(!rows.length&&this.prepareCursor){this.prepareCursor=0;rows=candidates.all(Date.now(),0);}
   for(const raw of rows){
@@ -429,7 +428,7 @@ export class ImageProcessing {
      const job=this.getJob(row.capture_id,stage.name)!;
      if(['succeeded','cancelled'].includes(job.state)||job.attempts>=4||job.available_at>Date.now())continue;
      if(stage.kind!=='ocr'&&understandingFingerprint!==currentUnderstanding){
-      for(const prior of this.engine.list({operationId:'image:'+row.capture_id,limit:100}).items)if(prior.kind!=='images.ocr'&&prior.input.generation===row.generation&&!['succeeded','cancelled','stale'].includes(prior.state))this.engine.cancel(prior.id,true,'input_changed');
+      for(const prior of this.engine.list({operationId:'image:'+row.capture_id,limit:100}).items)if(prior.kind!=='images.ocr'&&prior.input.generation===row.generation&&!['succeeded','cancelled','superseded'].includes(prior.state))this.engine.cancel(prior.id,true,'input_changed');
       db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','input_changed') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${stage.name}`);continue;
      }
      if(!settingsSchema.parse(this.settings()).enabled){db.prepare("UPDATE item_artifacts SET content_text='blocked',metadata_json=json_set(metadata_json,'$.error','processing_disabled') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${stage.name}`);continue;}
@@ -443,7 +442,7 @@ export class ImageProcessing {
      if(stage.kind!=='ocr'&&prior&&prior.input.fingerprint!==fingerprint&&prior.input.fingerprint!==this.fingerprint(row,stage,stage.dependsOn.map(()=>null))){this.engine.cancel(prior.id,true,'input_changed');continue;}
      linkOperationParent(this.store,(row.adapter==='mote.file-image'?'file:':'capture:')+row.capture_id,'image:'+row.capture_id);
      const stepId=this.engine.enqueue('image:'+row.capture_id,'images.'+stage.kind,input,{generation:{slot:stage.name,version:sha256(JSON.stringify([row.generation,fingerprint]))}}),step=this.engine.get(stepId)!;
-     if(['blocked','stale','cancelled'].includes(step.state)&&this.valid(step)&&!this.admit(step))this.engine.retry(stepId,false);
+     if(['blocked','superseded','cancelled'].includes(step.state)&&this.valid(step)&&!this.admit(step))this.engine.retry(stepId,false);
      ids.push(stepId);
     }
     this.projectFile(row);
@@ -528,7 +527,7 @@ export class ImageProcessing {
   this.store.invalidateConversationAnswers([row.capture_id]);
  }
  cancellation(id:string){return {canCancel:Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE item_id=? AND kind='perception_job' AND content_text IN ('waiting','running','blocked','failed')").get(id)),wait:this.processing.imageProcessorWait(id)};}
- cancel(id:string,releaseInput=true){if(!this.owns(id))throw new StoreError('Image not found',404);if(this.exclusion(id))return {state:'skipped'};for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(!['succeeded','stale','cancelled'].includes(step.state))this.engine.cancel(step.id);this.store.db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','cancelled') WHERE item_id=? AND kind='perception_job' AND content_text!='succeeded'").run(id);this.projectFile(this.row(id)!);if(releaseInput&&this.row(id)!.adapter==='mote.file-image')this.processing.files.releaseSnapshotInput(id);return {state:'cancelled'};}
+ cancel(id:string,releaseInput=true){if(!this.owns(id))throw new StoreError('Image not found',404);if(this.exclusion(id))return {state:'skipped'};for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(!['succeeded','superseded','cancelled'].includes(step.state))this.engine.cancel(step.id);this.store.db.prepare("UPDATE item_artifacts SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','cancelled') WHERE item_id=? AND kind='perception_job' AND content_text!='succeeded'").run(id);this.projectFile(this.row(id)!);if(releaseInput&&this.row(id)!.adapter==='mote.file-image')this.processing.files.releaseSnapshotInput(id);return {state:'cancelled'};}
  retry(id:string,recompute=true,confirmUnknown=false){return this.retryImage(id,recompute,confirmUnknown,true);}
  private retryImage(id:string,recompute:boolean,confirmUnknown:boolean,rememberIntent:boolean){
   const row=this.row(id);if(!row||!this.store.isCurrentEvidence(id))throw new StoreError('Image not found',404);

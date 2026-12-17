@@ -474,7 +474,7 @@ export class BackgroundModelAuthorization {
     const importPhase=typeof step.input.jobId==='string'&&step.operationId==='import:'+step.input.jobId&&
       (step.input.phase==='prepare'||step.input.phase==='commit')&&step.kind==='imports.'+step.input.phase;
     const retryable=memory?['failed','blocked','waiting'].includes(step.state):
-      importPhase&&['failed','blocked','waiting','cancelled','stale'].includes(step.state);
+      importPhase&&['failed','blocked','waiting','cancelled','superseded'].includes(step.state);
     if(!this.store.db.isTransaction||current?.kind!=='manual'||!same(current.roots,[step.operationId])||!retryable)throw new StoreError('Owner retry authority is unavailable',409);
     const priorId=this.stepWorks.get(step.id),prior=priorId?this.works.get(priorId):undefined;
     if(prior?.kind==='manual'&&prior.id===current.id){if(memory)this.markMemoryOwnerRetry(step.operationId);return;}

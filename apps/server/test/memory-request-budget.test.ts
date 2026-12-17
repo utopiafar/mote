@@ -352,8 +352,7 @@ for(const withdrawal of ['cancel','replace-original','change-model'] as const)te
  const stopped=await done;
  assert.equal(calls,0);assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
  assert.deepEqual(stopped.batches.map(batch=>batch.evidenceRanges),ranges,'withdrawal cannot erase the original target vector or publish planned replacement batches');
- assert.equal(stopped.status,withdrawal==='cancel'?'cancelled':withdrawal==='change-model'?'waiting_for_model':'failed');
- if(withdrawal==='replace-original')assert.equal(stopped.outcome,'input_invalidated');
+ assert.equal(stopped.status,withdrawal==='cancel'?'cancelled':withdrawal==='change-model'?'waiting_for_model':'superseded');
  if(withdrawal==='change-model')assert.equal(stopped.errorCode,'configuration_changed');
 });
 

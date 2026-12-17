@@ -40,7 +40,7 @@ export type BatchProductProjection={
   commit(step:ExecutionStep,result:QueryResult):void;
 };
 const deps=(ids:readonly string[]):EvidenceDependencies=>({version:1,complete:true,ids:[...new Set(ids)].sort()});
-const terminal=(state:string)=>['succeeded','cancelled','stale','skipped'].includes(state);
+const terminal=(state:string)=>['succeeded','cancelled','stale','superseded','skipped'].includes(state);
 const itemStep=(id:string,index:number)=>`batch:${id}:item:${index}`;
 const reduceStep=(id:string)=>`batch:${id}:reduce`;
 
@@ -73,7 +73,7 @@ export class BatchProcessing {
     // Reconcile persisted steps too: an invalidated admission may never have
     // entered execute(), including across a process restart.
     this.transaction(()=>{
-      for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND state IN ('failed','blocked','cancelled','stale')").all())this.project(this.engine.get(String(row.id))!);
+      for(const row of this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND state IN ('failed','blocked','cancelled','superseded')").all())this.project(this.engine.get(String(row.id))!);
     });
   }
   private transaction<T>(write:()=>T):T{
@@ -160,9 +160,9 @@ export class BatchProcessing {
     const update=(id:string,state:'waiting'|'running'|'blocked'|'failed'|'stale'|'cancelled')=>{
       const task=this.tasks.get(id);if(!terminal(task.state)&&task.state!==state)this.tasks.setState(id,task.revision,state);
     };
-    if(input.itemId&&step.state!=='succeeded')update(input.itemId,step.state);
+    if(input.itemId&&step.state!=='succeeded')update(input.itemId,step.state==='superseded'?'stale':step.state);
     const steps=this.steps(input.batchId);
-    const state=steps.some(value=>value.state==='stale')?'stale':steps.some(value=>value.state==='cancelled')?'cancelled':
+    const state=steps.some(value=>value.state==='superseded')?'stale':steps.some(value=>value.state==='cancelled')?'cancelled':
       steps.some(value=>value.state==='failed')?'failed':steps.some(value=>value.state==='blocked')?'blocked':steps.some(value=>value.state==='running')?'running':'waiting';
     update(input.batchId,state);
     this.product?.project(step);
@@ -299,7 +299,7 @@ export class BatchProcessing {
   }
   private stopAutomatic(){
     const rows=this.store.db.prepare(`SELECT DISTINCT json_extract(input,'$.batchId') AS id FROM jobs
-      WHERE kind IN ('batch.item','batch.reduce') AND state NOT IN ('succeeded','cancelled','stale') AND json_extract(input,'$.automatic')=1`).all();
+      WHERE kind IN ('batch.item','batch.reduce') AND state NOT IN ('succeeded','cancelled','superseded') AND json_extract(input,'$.automatic')=1`).all();
     for(const row of rows)this.cancelBatch(String(row.id),false);
   }
   retry(id:string){

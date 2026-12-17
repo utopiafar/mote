@@ -356,7 +356,7 @@ test('a source deletion during build revokes the old worker before publication',
   await store.ingest({id:captureId,deviceId:'fixture-device',deviceName:'Generated',platform:'import',source:'note',capturedAt:at(0),durationMs:0,ocrText:'Generated original'});
   await organizers.tick();
   assert.equal(materials.get(materialKey),undefined);
-  assert.equal(store.db.prepare("SELECT state FROM jobs WHERE kind='material.organizer' AND json_extract(input,'$.organizerId')='fixture.revoked'").get()?.state,'stale');
+  assert.equal(store.db.prepare("SELECT state FROM jobs WHERE kind='material.organizer' AND json_extract(input,'$.organizerId')='fixture.revoked'").get()?.state,'superseded');
   await organizers.tick();
   assert.equal(materials.get(materialKey),undefined);
 });

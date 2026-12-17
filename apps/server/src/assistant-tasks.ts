@@ -460,7 +460,7 @@ export class AssistantTasks implements BatchProductProjection {
  project(step:ExecutionStep){
   const task=this.taskForOperation(step.operationId);if(!task||task.state==='stale'||task.state==='cancelled'||task.state==='succeeded')return;
   if(step.input.batchId!==this.currentBatch(task.operationId))return;
-  if(step.state==='stale'){this.retire(task);return;}
+  if(step.state==='superseded'){this.retire(task);return;}
   if(['running','blocked','failed','cancelled','waiting'].includes(step.state)&&task.state!==step.state)
    this.tasks.setState(task.id,task.revision,step.state);
  }

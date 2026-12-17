@@ -212,7 +212,7 @@ class RecordingRuntime {
   let ownerRelation:RecordingStatus['ownerRelation'];
   if(sourceId)try{ownerRelation=this.ctx.sources.getSource(sourceId).ownerRelation;}catch{}
   return {provider:this.provider.id,connected:Boolean(this.saved.account),accountName:this.saved.account?.name,sourceId,...(ownerRelation?{ownerRelation}:{}),selection:this.saved.selection,
-   steps:all,stepsTotal:this.count(['waiting','running','succeeded','failed','blocked','cancelled','stale']),
+   steps:all,stepsTotal:this.count(['waiting','running','succeeded','failed','blocked','cancelled','superseded']),
    counts:{...counts,pending:this.count(['running','waiting']),failed:this.count(['failed','blocked'])},...(this.error?{error:this.error}:{})};
  }
  steps(args:{cursor?:number;limit?:number;problemsFirst?:boolean}={}){

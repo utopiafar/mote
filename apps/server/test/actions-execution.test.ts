@@ -90,12 +90,12 @@ for(const outcome of ['ready','changed','blocked'] as const)test(`action depende
  assert.equal(original.state,'waiting','A live semantic dependency is not changed evidence');assert.equal(actionCalls,0);assert.equal(node.actions.list().length,0);
  if(outcome==='changed')await node.sources.upsert('fixture',{externalId:'one',revision:'2',observedAt:'2026-01-02T00:00:00Z',kind:'message',layer:'original',text:'Generated changed appointment original.'});
  release.resolve();await running;
- assert.equal(node.executor.get(semantic)!.state,outcome==='blocked'?'blocked':outcome==='changed'?'stale':'succeeded');
+ assert.equal(node.executor.get(semantic)!.state,outcome==='blocked'?'blocked':outcome==='changed'?'superseded':'succeeded');
  // Let the existing bounded dependency wait expire; do not retry or rewrite its durable state.
  await new Promise(resolve=>setTimeout(resolve,Math.max(0,Number(original.available_at)-Date.now()+20)));
  if(outcome==='changed')await node.executor.drain([String(original.id)]);else await node.actions.tick();
  const settled=node.executor.get(String(original.id))!;
- assert.equal(settled.operationId,original.operation_id);assert.equal(settled.state,outcome==='ready'?'succeeded':outcome==='changed'?'stale':'blocked');
+ assert.equal(settled.operationId,original.operation_id);assert.equal(settled.state,outcome==='ready'?'succeeded':outcome==='changed'?'superseded':'blocked');
  if(outcome==='changed')assert.equal(settled.error,'input_changed','The original validity guard still rejects changed evidence before execution');
  if(outcome==='blocked')assert.equal(settled.error,'semantic_processing_blocked');
  assert.equal(semanticCalls,1);assert.equal(actionCalls,outcome==='ready'?1:0);assert.equal(node.actions.list().length,outcome==='ready'?1:0);

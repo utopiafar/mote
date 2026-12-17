@@ -141,7 +141,7 @@ test('formal material receipts count one record across synthetic evidence, parti
  let projection=activity.detail('memory-source:generated-source');assert.deepEqual(projection.progress,{mode:'determinate',unit:'records',total:2,completed:0,failed:0,needsInput:0,excluded:0});assert.equal(projection.branches.length,2);assert(!projection.branches.some(branch=>branch.id===parent.id));assert.doesNotMatch(JSON.stringify(projection),/PRIVATE ORIGINAL/);
  second.status='completed';second.coverage![0].state='no_candidates';store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(JSON.stringify(second),second.id);store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','completed') WHERE id=?").run(job.id);
  projection=activity.detail('memory-source:generated-source');assert.equal(projection.progress.mode==='determinate'&&projection.progress.completed,1,'all leaf spans are required and no-candidate review counts');assert.equal(projection.state,'waiting','unassigned input remains unfinished');assert.equal(activity.page().items.filter(item=>item.kind==='memory').length,1);
- store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated') WHERE id=?").run(second.id);const invalidated=activity.detail('memory-source:generated-source');assert.equal(invalidated.progress.mode==='determinate'&&invalidated.progress.completed,0,'stale batch state overrides an old checked receipt');assert.equal(invalidated.progress.mode==='determinate'&&invalidated.progress.failed,1);
+ store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','superseded') WHERE id IN ('first-leaf',?)").run(second.id);const superseded=activity.detail('memory-source:generated-source');assert.equal(superseded.progress.mode==='determinate'&&superseded.progress.completed,0,'superseded leaf batches do not count as completed');assert.equal(superseded.progress.mode==='determinate'&&superseded.progress.failed,0,'superseded leaf batches never count as failed');
  const page=activity.detail('memory-source:generated-source',0,1);assert.equal(page.branches.length,1);assert.equal(page.branchesNextCursor,1);
 });
 test('cross-source model work keeps both manifests and never uses step counts as item counts',t=>{
@@ -188,8 +188,11 @@ test('Activity pagination hydrates only selected public goals in a thousand-job 
  t.after(()=>{db.prepare=prepare;});
  const first=activity.page({state:'completed',limit:5});assert.equal(first.items.length,5);assert.equal(first.items[0].id,'memory:history-0999');assert.equal(first.nextCursor,5);assert.equal(payloadRows,0,'list cards summarize normalized metadata without loading job or batch payloads');assert.doesNotMatch(JSON.stringify(first),/private worker payload/);
  payloadRows=0;const second=activity.page({state:'completed',cursor:first.nextCursor!,limit:5});assert.equal(second.items[0].id,'memory:history-0994');assert.equal(payloadRows,0);assert.equal(new Set([...first.items,...second.items].map(item=>item.id)).size,10);
- store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated') WHERE id='leaf-history-0999'").run();
- const attention=activity.page({state:'attention',limit:5});assert.equal(attention.items[0].id,'memory:history-0999');assert.equal(attention.items[0].state,'stale','incremental metadata responds to product invalidation');
+ store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','superseded') WHERE id='leaf-history-0999'").run();
+ const attention=activity.page({state:'attention',limit:5});assert.equal(attention.items.some(item=>item.id==='memory:history-0999'),false,'superseded batch stays out of attention');
+ const completedAfter=activity.page({state:'completed',limit:10});assert.equal(completedAfter.items.find(item=>item.id==='memory:history-0999')?.state,'superseded','superseded batch settles quietly under completed');
+ store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','failed') WHERE id='leaf-history-0999'").run();
+ const failedAttention=activity.page({state:'attention',limit:5});assert.equal(failedAttention.items[0].id,'memory:history-0999');assert.equal(failedAttention.items[0].state,'failed','real batch failure surfaces in attention');
  store.logicalBytes();assert.ok(store.tableBytes('memory_jobs')>0);assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'activity_memory_%'").get()!.n,0);assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_temp_master WHERE name LIKE 'activity_memory_%'").get()!.n,0);
 });
 

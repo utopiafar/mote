@@ -12,7 +12,7 @@ import {EXECUTION_POLICIES,type ExecutionPolicy} from './execution-policy.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {linkOperation,operationProjectionSchemaInstallation,publishOperationChangeDb,publishStepOperationChanges,updateStepMembershipOptional,type OperationMembership} from './operation-projection.js';
 
-export type ExecutionState='waiting'|'running'|'blocked'|'succeeded'|'failed'|'cancelled'|'stale';
+export type ExecutionState='waiting'|'running'|'blocked'|'succeeded'|'failed'|'cancelled'|'superseded';
 export type ExecutionLane='background'|'interactive';
 export type ExecutionPoolAdmission={concurrency:Record<ExecutionLane,()=>number>;lane:(step:ExecutionStep)=>ExecutionLane};
 export type ExecutionStep={id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;state:ExecutionState;attempts:number;availableAt:number;subjectItemId?:string;error?:string};
@@ -94,6 +94,8 @@ export const executionSchemaInstallation={
   const cols=(db.prepare('PRAGMA table_info(jobs)').all() as Array<{name:string}>).map(c=>c.name);
   if(!cols.includes('subject_item_id'))db.exec('ALTER TABLE jobs ADD COLUMN subject_item_id TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS jobs_subject_item ON jobs(subject_item_id) WHERE subject_item_id IS NOT NULL');
+  // Migrate legacy 'stale' execution steps to canonical 'superseded'.
+  db.exec("UPDATE jobs SET state='superseded' WHERE state='stale'");
  },
 } as const satisfies SchemaInstallation;
 
@@ -413,12 +415,12 @@ export class JobQueue {
   const alias=this.cancellationAliases.get(id);
   if(alias){alias.cancelled=true;id=alias.stepId;}
   const db=this.store.db;
-  const changed=db.prepare("UPDATE jobs SET state='cancelled',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state!='succeeded'").run(reason,this.now(),id).changes;
+  const changed=db.prepare("UPDATE jobs SET state='cancelled',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','superseded')").run(reason,this.now(),id).changes;
   if(changed){publishStepOperationChanges(db,id);this.localEffect(()=>queueMicrotask(()=>notifyStepRevoked(this.vaultId,id)));}
   if(abortLocal)this.abortLocal(id);this.project(id);
  }
 
- /** Deactivate and mark stale any unclaimed waiting dynamic steps that are no
+ /** Deactivate and mark superseded any unclaimed waiting dynamic steps that are no
   * longer needed by their parent operation. Preserves durable phase artifacts. */
  retireWaitingSteps(ids:readonly string[],reason='superseded'){
   if(!ids.length)return 0;
@@ -429,7 +431,7 @@ export class JobQueue {
    const row=db.prepare('SELECT state,active FROM jobs WHERE id=?').get(id) as {state?:string;active?:number}|undefined;
    if(!row||row.state!=='waiting')continue;
    if(row.active)publishStepOperationChanges(db,id);
-   const changed=db.prepare("UPDATE jobs SET state='stale',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state='waiting'").run(reason,now,id).changes;
+   const changed=db.prepare("UPDATE jobs SET state='superseded',active=0,recovery_deadline=0,fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state='waiting'").run(reason,now,id).changes;
    if(changed)retired++;
   }
   return retired;
@@ -446,7 +448,7 @@ export class JobQueue {
   const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
   let changed=false;
   try{
-   if(db.prepare("UPDATE jobs SET state='failed',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','failed','cancelled','stale')").run(code,this.now(),id).changes){
+   if(db.prepare("UPDATE jobs SET state='failed',fence=NULL,lease_until=0,error=?,updated_at=? WHERE id=? AND state NOT IN ('succeeded','failed','cancelled','superseded')").run(code,this.now(),id).changes){
     changed=true;const step=this.get(id)!;
     this.retainFailure(step,'failed',new ExecutionFailure('permanent',code),context?retainFailureContext(new Error(),context):undefined);
     publishStepOperationChanges(db,id);
@@ -459,7 +461,7 @@ export class JobQueue {
 
  cancelKind(kind:string){
   for(;;){
-   const rows=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state NOT IN ('succeeded','cancelled','stale') LIMIT 500").all(kind);
+   const rows=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state NOT IN ('succeeded','cancelled','superseded') LIMIT 500").all(kind);
    if(!rows.length)return;
    for(const row of rows)this.cancel(String(row.id));
   }
@@ -579,7 +581,7 @@ export class JobQueue {
    }
    if(this.policy(handler,view(row)).maxRecoveryWindowMs===null){db.prepare('UPDATE jobs SET recovery_deadline=0 WHERE id=?').run(row.id);continue;}
    if(!handler.validate(view(row))){
-    if(db.prepare("UPDATE jobs SET state='stale',fence=NULL,error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
+    if(db.prepare("UPDATE jobs SET state='superseded',fence=NULL,error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
     this.project(row.id);
    }else this.fail(row.id,'recovery_window_exhausted');
   }
@@ -605,7 +607,7 @@ export class JobQueue {
    }
   }
   if(!externalParents.size)return [];
-  const blockedParents=this.store.db.prepare("SELECT id FROM jobs WHERE state IN ('failed','blocked','cancelled','stale') AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...externalParents])) as {id:string}[];
+  const blockedParents=this.store.db.prepare("SELECT id FROM jobs WHERE state IN ('failed','blocked','cancelled','superseded') AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...externalParents])) as {id:string}[];
   if(!blockedParents.length)return [];
   const queue=blockedParents.map(row=>row.id);
   const blockedWaiting=new Set<string>();
@@ -825,7 +827,7 @@ export class JobQueue {
  private async executeWithinTurn(row:Row,handler:ExecutionHandler,entry:ActiveExecution){
   const controller=entry.controller;
   if(!handler.validate(view(row))){
-   if(this.store.db.prepare("UPDATE jobs SET state='stale',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(this.now(),row.id).changes)publishStepOperationChanges(this.store.db,row.id);
+   if(this.store.db.prepare("UPDATE jobs SET state='superseded',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(this.now(),row.id).changes)publishStepOperationChanges(this.store.db,row.id);
    this.project(row.id);
    return;
   }
@@ -839,7 +841,7 @@ export class JobQueue {
    priorRecoveryDeadline=Number(waiting.recovery_deadline)||0;
    if(this.running(row.pool,lane)>=limit){db.exec('COMMIT');return;}
    if(!handler.validate(view(row))){
-    if(db.prepare("UPDATE jobs SET state='stale',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
+    if(db.prepare("UPDATE jobs SET state='superseded',error='input_changed',updated_at=? WHERE id=? AND state='waiting'").run(now,row.id).changes)publishStepOperationChanges(db,row.id);
     this.project(row.id);db.exec('COMMIT');return;
    }
    const resourceKeys=this.resourceKeysFor(view(row),handler);
@@ -927,7 +929,7 @@ export class JobQueue {
    const cause=failureContext(error),blockedChild=failure.category==='blocked'&&cause.causeState==='blocked'&&cause.causeStepId&&this.get(cause.causeStepId)?.state==='blocked';
    const unstartedBlock=(failure.category==='blocked'&&error instanceof ProviderFailure&&error.details.executionStarted===false)||Boolean(blockedChild);
    const capacityWait=failure.category==='waiting',attempts=Math.max(0,step.attempts-Number(capacityWait||unstartedBlock||stopping));
-   let state:ExecutionState=stopping?'waiting':failure.category==='blocked'?'blocked':failure.category==='stale'?'stale':capacityWait?'waiting':failure.category==='permanent'||attempts>=policy.maxAttempts?'failed':'waiting';
+   let state:ExecutionState=stopping?'waiting':failure.category==='blocked'?'blocked':failure.category==='stale'?'superseded':capacityWait?'waiting':failure.category==='permanent'||attempts>=policy.maxAttempts?'failed':'waiting';
    const at=this.now(),availableAt=stopping?0:at+Math.max(capacityWait?1:0,failure.retryAfterMs??(capacityWait?1000:Math.min(3600000,1000*2**(attempts-1))));
    const recoveryDeadline=capacityWait||policy.maxRecoveryWindowMs===null?0:failure.category==='transient'&&!stopping?(priorRecoveryDeadline||at+Math.max(1,policy.maxRecoveryWindowMs)):priorRecoveryDeadline;
    let code=stopping?'interrupted':failure.code;
@@ -975,7 +977,7 @@ export class JobQueue {
    this.enqueue(options.operationId,kind,options.input,{id:options.id,generation:options.generation,optional:options.optional,initial:{state:options.cached?'succeeded':'waiting',attempts:options.initialAttempts??0,availableAt:0}});
    const current=this.get(options.id)!;
    if(current.state==='succeeded'&&options.missingDurableResultCode&&options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
-   if(current.state==='blocked'||current.state==='succeeded'&&options.read()===undefined||current.state==='stale'&&(current.error==='superseded'||current.error==='orphaned'))this.retry(options.id,false);
+   if(current.state==='blocked'||current.state==='succeeded'&&options.read()===undefined||current.state==='superseded'&&(current.error==='superseded'||current.error==='orphaned'))this.retry(options.id,false);
    await this.drain([options.id]);options.signal.throwIfAborted();
    const step=this.get(options.id)!,value=step.state==='succeeded'?options.read():undefined;
    if(value!==undefined)return value;
@@ -986,7 +988,7 @@ export class JobQueue {
     if(remaining<=0&&this.currentStepId.getStore())waitStepMeta.set(waitError,{pool:options.pool,resourceKeys:options.resourceKeys??[]});
     throw waitError;
    }
-   if(step.state==='stale')throw new ExecutionFailure('stale','input_changed');
+   if(step.state==='superseded')throw new ExecutionFailure('stale','input_changed');
    if(step.state==='cancelled')throw new ExecutionFailure('permanent','cancelled');
    if(step.state==='blocked')throw retainFailureContext(new ExecutionFailure('blocked',step.error??'step_blocked'),{causeStepId:step.id,causeCode:step.error??'step_blocked',causeState:step.state});
    if(step.state==='failed')throw retainFailureContext(new ExecutionFailure('permanent',step.error??'step_failed',options.missingDurableResultCode?Math.max(0,step.availableAt-this.now()):undefined),{...failureContext(failure),causeStepId:step.id,causeCode:step.error??'step_failed',causeState:step.state});

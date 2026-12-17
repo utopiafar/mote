@@ -45,7 +45,7 @@ test('all nine generated document journeys use owner HTTP intake, automatic revi
     await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
     for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
     const jobs=node.memoryPipeline.list().map(job=>node.memoryPipeline.get(job.id));assert.ok(jobs.length);
-    const expectedInvalidation=(job:typeof jobs[number])=>baselineJobIds.has(job.id)&&job.status==='failed'&&job.batches.some(batch=>batch.status==='invalidated'&&batch.errorCode==='evidence_changed')&&job.batches.every(batch=>batch.status==='completed'||batch.status==='invalidated'&&batch.errorCode==='evidence_changed');
+    const expectedInvalidation=(job:typeof jobs[number])=>baselineJobIds.has(job.id)&&job.status==='superseded'&&job.batches.some(batch=>batch.status==='superseded'&&batch.errorCode==='evidence_changed')&&job.batches.every(batch=>batch.status==='completed'||batch.status==='superseded'&&batch.errorCode==='evidence_changed');
     assert.ok(jobs.every(job=>job.status==='completed'||expectedInvalidation(job)),JSON.stringify(jobs.map(job=>({id:job.id,status:job.status,batches:job.batches.map(batch=>({status:batch.status,errorCode:batch.errorCode}))}))));return jobs;
   };
   await request('POST','/api/connectors/lark/check');await request('POST','/api/connectors/lark/login');await connectorDone();

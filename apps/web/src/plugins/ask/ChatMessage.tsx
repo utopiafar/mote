@@ -97,7 +97,7 @@ function TaskAmendment({api, turn, cancelling, onCancel}: {api: Api; turn: ChatT
   const isActive = !read.error && (read.data === undefined || state === 'running' || state === 'waiting');
   useEffect(() => { setPollMs(isActive ? 2000 : 30_000); }, [isActive]);
   const labels = {completed: moteText('已完成'), running: moteText('正在进行'), waiting: moteText('排队中'),
-    stale: moteText('已失效'), cancelled: moteText('已取消'), failed: moteText('未完成'),
+    stale: moteText('已失效'), superseded: moteText('已更新至新版本'), cancelled: moteText('已取消'), failed: moteText('未完成'),
     needs_input: moteText('待补充'), excluded: moteText('未完成')};
   const canCancel = state && ['waiting', 'running', 'needs_input', 'failed'].includes(state) && receipt.state !== 'cancelled';
   const applied = receipt.state === 'accepted' || receipt.state === 'continuation' && turn.status === 'completed';

@@ -96,6 +96,6 @@ export class RunExecution {
  dispose(){this.unwatchRevocation?.();this.unwatchRevocation=undefined;this.unregister();}
 }
 export function runEnvelope(step:ExecutionStep):ExecutionEnvelope{
- const status=step.state==='waiting'?(step.error?'retry_wait':'queued'):step.state==='succeeded'?'completed':step.state==='blocked'||step.state==='stale'?'failed':step.state;
+ const status=step.state==='waiting'?(step.error?'retry_wait':'queued'):step.state==='succeeded'?'completed':step.state==='superseded'?'superseded':step.state==='blocked'?'failed':step.state;
  return executionEnvelope({status,attempts:step.attempts,errorCode:step.error,availableAt:step.availableAt});
 }

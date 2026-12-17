@@ -964,7 +964,7 @@ export class MaterialOrganizerRuntime {
     const db=this.store.db;
     if((db.prepare('SELECT COUNT(*) n FROM changes WHERE seq>?').get(this.cursor()) as {n:number}).n)return;
     if(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='mo_backfill' AND current=0 LIMIT 1").get())return;
-    const staleStat=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(rowid),0) max_rowid FROM jobs WHERE kind=? AND state='stale'").get(ORGANIZER_STEP) as {n:number;max_rowid:number};
+    const staleStat=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(rowid),0) max_rowid FROM jobs WHERE kind=? AND state='superseded'").get(ORGANIZER_STEP) as {n:number;max_rowid:number};
     if(!staleStat.n){this.lastRepairStaleSignature='0:0:';return;}
     const groupLatest=String((db.prepare("SELECT updated_at FROM item_artifacts WHERE kind='mo_group' ORDER BY updated_at DESC LIMIT 1").get() as {updated_at?:string}|undefined)?.updated_at??'');
     const signature=`${staleStat.n}:${staleStat.max_rowid}:${groupLatest}`;
@@ -973,7 +973,7 @@ export class MaterialOrganizerRuntime {
     // primary key instead of scanning mo_group against a concatenated join key.
     const rows=(db.prepare(`SELECT g.metadata_json FROM jobs e
       JOIN item_artifacts g ON g.id='mo_grp:'||substr(e.operation_id,20)
-      WHERE e.kind=? AND e.state='stale' AND g.kind='mo_group' AND g.current=1
+      WHERE e.kind=? AND e.state='superseded' AND g.kind='mo_group' AND g.current=1
         AND json_extract(e.input,'$.generation')=CAST(json_extract(g.metadata_json,'$.generation') AS INTEGER)
       ORDER BY e.rowid DESC LIMIT 500`).all(ORGANIZER_STEP) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as OrganizerGroupRow);
     if(!rows.length){this.lastRepairStaleSignature=signature;return;}
@@ -987,7 +987,7 @@ export class MaterialOrganizerRuntime {
         const attempt=`${prior.group_key}:${prior.generation}`;
         if(this.repairedGenerations.has(attempt))continue;
         const step=this.executor.get(digest([ORGANIZER_STEP,prior.group_key,prior.generation]));
-        if(step?.state!=='stale')continue;
+        if(step?.state!=='superseded')continue;
         const organizer=this.registry.get(prior.organizer_id);
         if(!organizer||organizer.version!==prior.version)continue;
         const group=canonicalGroup(JSON.parse(prior.group_json) as Record<string,string>);

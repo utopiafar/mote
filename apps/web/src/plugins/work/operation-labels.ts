@@ -8,6 +8,7 @@ export const operationStateLabels:Record<OperationState,string>={
   cancelled:'已取消',
   succeeded:'完成',
   stale:'来源变化待重验',
+  superseded:'已更新至新版本',
   skipped:'已跳过',
 };
 
@@ -73,7 +74,10 @@ export const operationReasonLabels:Record<string,string>={
   lease_expired:'运行中断，等待恢复',
   summary_disabled:'未安排摘要',
   awaiting_activation:'等待记忆任务启动',
-  input_changed:'来源变化待重验',
+  input_changed:'原始资料已更新，旧任务已由新版本替代',
+  superseded:'已更新至新版本，旧任务已自动替代',
+  memory_job_superseded:'已更新至新版本，旧任务已自动替代',
+  shadowed_duplicate:'已由其他来源的相同原件覆盖，无需重复处理',
   provider_not_configured:'配置模型服务',
   unsupported_format:'不支持此文件格式',
 };

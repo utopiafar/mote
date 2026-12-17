@@ -323,7 +323,7 @@ export class FileProcessing {
   private requeueChanged(id:string,phase:'pipeline'|'summary'){
     if(phase==='pipeline'&&this.retiredAudioVersion(id))return;
     const db=this.files.store.db;
-    for(const row of db.prepare("SELECT id,input FROM jobs WHERE operation_id=? AND kind=? AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id,'files.'+phase)){
+    for(const row of db.prepare("SELECT id,input FROM jobs WHERE operation_id=? AND kind=? AND state NOT IN ('succeeded','cancelled','superseded')").all('file:'+id,'files.'+phase)){
       const input=JSON.parse(String(row.input));if(!this.exists(id,String(input.revision),phase))this.engine.cancel(String(row.id));
     }
     if(phase==='pipeline'){
@@ -336,7 +336,7 @@ export class FileProcessing {
   private reconcileConfigurations(){
     const epoch=JSON.stringify([this.saved.revision,this.options.analysisRevision?.(),this.runtime.registry.list().map(processorContract),this.runtime.recipes.list(),this.runtime.outputs.list()]);if(this.reconciledEpoch===epoch)return;
     const db=this.files.store.db;
-    for(const row of db.prepare("SELECT kind,input FROM jobs WHERE kind IN ('files.pipeline','files.summary') AND state NOT IN ('succeeded','failed','cancelled','stale')").all()){
+    for(const row of db.prepare("SELECT kind,input FROM jobs WHERE kind IN ('files.pipeline','files.summary') AND state NOT IN ('succeeded','failed','cancelled','superseded')").all()){
       const input=JSON.parse(String(row.input)),phase=row.kind==='files.summary'?'summary':'pipeline';
       if(db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(input.captureId)&&!this.exists(input.captureId,String(input.revision),phase))this.requeueChanged(input.captureId,phase);
     }
@@ -441,7 +441,7 @@ export class FileProcessing {
       // Only an issued-call block may be released here. Configuration, model
       // authorization and capability waits keep their own explicit owners.
       const issuedCallError=job?.error===null||['processor_response_unknown','processor_still_running','processor_not_configured','interrupted'].includes(String(job?.error));
-      if(!wait||!step||!job||!issuedCallError||['running','succeeded','cancelled','stale'].includes(step.state)||['succeeded','cancelled'].includes(String(job.state))){if(own)db.exec('COMMIT');return;}
+      if(!wait||!step||!job||!issuedCallError||['running','succeeded','cancelled','superseded'].includes(step.state)||['succeeded','cancelled','superseded'].includes(String(job.state))){if(own)db.exec('COMMIT');return;}
       this.deleteProcessorWaitByToken(call.requestId);
       this.mediaCalls.settle(call.requestId);this.mediaCalls.cleanup(call.requestId);
       // An unknown worker fact cannot be erased remotely. Drop the local
@@ -492,7 +492,7 @@ export class FileProcessing {
       const current=this.mediaCalls.get(call.requestId),wait=this.hasProcessorWaitByToken(call.requestId),step=this.engine.get(call.stepId);
       if(!current||current.state!=='issued'){if(own)db.exec('COMMIT');return;}
       const valid=this.currentMediaAddress(call)&&this.mediaCallCurrent(call);
-      if(!wait||!valid||step&&['succeeded','failed','cancelled','stale'].includes(step.state)){
+      if(!wait||!valid||step&&['succeeded','failed','cancelled','superseded'].includes(step.state)){
         // Terminal physical proof can release only the owned wait/cleanup. It
         // cannot restore cancelled inputs or a missing body to publication.
         this.deleteProcessorWaitByToken(call.requestId);this.mediaCalls.cleanup(call.requestId);
@@ -530,7 +530,7 @@ export class FileProcessing {
     if(!this.cancellation(id).canCancel)return {state:job.state==='succeeded'&&job.summary_state!=='cancelled'?'completed':'cancelled',...this.cancellation(id)};
     // Revoke all unfinished steps for this file; completed raw artifacts remain intact.
     this.manualCancellation=true;try{
-    for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND state NOT IN ('succeeded','cancelled','stale')").all('file:'+id))this.engine.cancel(String(row.id));
+    for(const row of db.prepare("SELECT id FROM jobs WHERE operation_id=? AND state NOT IN ('succeeded','cancelled','superseded')").all('file:'+id))this.engine.cancel(String(row.id));
     }finally{this.manualCancellation=false;}
     db.prepare("UPDATE file_jobs SET state=CASE WHEN state='succeeded' THEN state ELSE 'cancelled' END,summary_state=CASE WHEN summary_state='succeeded' THEN summary_state ELSE 'cancelled' END,error='cancelled' WHERE capture_id=?").run(id);
     this.files.releaseSnapshotInput(id);this.log('file.cancelled',id,{operation:'file_process'});return {state:'cancelled',...this.cancellation(id)};
@@ -755,10 +755,10 @@ export class FileProcessing {
       if(state==='running'){if(!this.programRuns.has(step.id))this.programRuns.set(step.id,performance.now());}
       else if(this.programRuns.has(step.id)){
         const started=this.programRuns.get(step.id)!;this.programRuns.delete(step.id);
-        if(state!=='succeeded')this.log(state==='waiting'?'file.waiting':state==='blocked'?'file.blocked':state==='cancelled'||state==='stale'?'file.cancelled':'file.failed',id,{operation:phase==='summary'?'summary':'file_process',attempt:step.attempts,category:step.error??state,durationMs:performance.now()-started,...(state==='waiting'?{retryAfterMs:Math.max(0,step.availableAt-Date.now())}:{})},state==='failed'?'error':'info');
+        if(state!=='succeeded')this.log(state==='waiting'?'file.waiting':state==='blocked'?'file.blocked':state==='cancelled'||state==='superseded'?'file.cancelled':'file.failed',id,{operation:phase==='summary'?'summary':'file_process',attempt:step.attempts,category:step.error??state,durationMs:performance.now()-started,...(state==='waiting'?{retryAfterMs:Math.max(0,step.availableAt-Date.now())}:{})},state==='failed'?'error':'info');
       }
     }
-    if(['succeeded','failed','cancelled','stale'].includes(state)){
+    if(['succeeded','failed','cancelled','superseded'].includes(state)){
       const slot=phase==='summary'?'file-summary':'file-pipeline';
       const orphanIds=(db.prepare("SELECT id FROM jobs WHERE operation_id=? AND active=1 AND slot=? AND kind LIKE 'file-step.%' AND state='waiting'").all('file:'+id,slot) as {id:string}[]).map(r=>r.id);
       if(orphanIds.length)this.engine.retireWaitingSteps(orphanIds,'superseded');
@@ -766,7 +766,7 @@ export class FileProcessing {
     if(phase==='summary'){db.prepare('UPDATE file_jobs SET summary_state=?,error=? WHERE capture_id=?').run(state,['running','succeeded','blocked'].includes(state)&&step.error!=='processor_still_running'?null:step.error??null,id);return;}
     const previous=db.prepare('SELECT state FROM file_jobs WHERE capture_id=?').get(id)?.state;
     db.prepare('UPDATE file_jobs SET state=?,attempts=?,available_at=?,error=? WHERE capture_id=?').run(state,step.attempts,step.availableAt,step.error??null,id);
-    if(['failed','cancelled','stale'].includes(state)&&['unsupported_format','processing_limit','cancelled','input_changed'].includes(step.error??''))this.files.releaseSnapshotInput(id);
+    if(['failed','cancelled','superseded'].includes(state)&&['unsupported_format','processing_limit','cancelled','input_changed'].includes(step.error??''))this.files.releaseSnapshotInput(id);
     if(state==='succeeded'){const withdrawn=db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='file_semantic_withdrawal'").get(`fsw:${id}`);db.prepare("UPDATE file_jobs SET stage='indexed',summary_state=? WHERE capture_id=?").run(withdrawn?'cancelled':'waiting',id);if(previous!=='succeeded')this.invalidate(id);if(!withdrawn)this.enqueue(id,'summary',step.id);}
   }
   private optionalSummary(id:string){
@@ -808,7 +808,7 @@ export class FileProcessing {
     const inputFingerprint=phase==='summary'?fileSummaryInputFingerprint(this.files,id):undefined,ownerIntentId=this.modelIntent(id,phase);
     const existing=this.engine.list({operationId:'file:'+id,kind:'files.'+phase,limit:100}).items.find(step=>this.validStep(step,phase));
     const stepId=this.engine.enqueue('file:'+id,'files.'+phase,existing?.input??{captureId:id,revision,...(ownerIntentId?{ownerIntentId}:{}),...(inputFingerprint?{inputFingerprint}:{})},{id:existing?.id,generation:{slot:phase==='summary'?'file-summary':'file-pipeline',version:this.modelGeneration(id,phase,revision,inputFingerprint)},optional:phase==='summary'?this.optionalSummary(id):this.configuration(id,'pipeline').receipt.processorId==='archive',dependencies:parentId?[parentId]:[],initial:{state:(phase==='pipeline'?job.state:job.summary_state)==='failed'?'waiting':(phase==='pipeline'?job.state:job.summary_state) as import('./execution-engine.js').ExecutionState,attempts:phase==='pipeline'?Number(job.attempts):0,availableAt:Number(job.available_at)}});
-    if((phase==='pipeline'?job.state:job.summary_state)==='waiting'&&['succeeded','failed','cancelled','blocked','stale'].includes(this.engine.get(stepId)!.state))this.engine.retry(stepId);
+    if((phase==='pipeline'?job.state:job.summary_state)==='waiting'&&['succeeded','failed','cancelled','blocked','superseded'].includes(this.engine.get(stepId)!.state))this.engine.retry(stepId);
     return stepId;
   }
   private summaryDriftWatermark?:string;
@@ -858,7 +858,7 @@ export class FileProcessing {
     const ordered=orderFileJobsDualLane(selectDualLaneFileJobs(this.files.store.db,Date.now()).filter(job=>{
       if(this.imageControl?.owns(job.captureId))return false;
       if(isCaptureShadowed(this.files.store,job.captureId)){
-        this.files.store.db.prepare("UPDATE file_jobs SET state='skipped',summary_state='skipped',error='shadowed_duplicate' WHERE capture_id=?").run(job.captureId);
+        this.files.store.db.prepare("UPDATE file_jobs SET state='superseded',summary_state='superseded',error='shadowed_duplicate' WHERE capture_id=?").run(job.captureId);
         return false;
       }
       return true;

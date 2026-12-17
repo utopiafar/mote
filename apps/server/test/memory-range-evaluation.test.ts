@@ -474,7 +474,7 @@ test('a source replacement during independent review fences all selected candida
  const lines=facts(40),f=await fixture(t,[lines.join('\n')]);
  f.setGenerate(async input=>result(input,lines.map((quote,index)=>({member:work(input).members[0],quote,index}))));
  f.setReview(async(_input,draft)=>{await f.sources.upsert('generated-ranges',{externalId:'0',revision:'2',text:'Generated corrected source.',observedAt:'2026-10-13T01:00:00Z',kind:'file',layer:'original'});return {...draft,runId:'generated-obsolete-review'};});
- const failed=await f.pipeline.run(f.create().id);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'evidence_changed');assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+ const failed=await f.pipeline.run(f.create().id);assert.equal(failed.status,'superseded');assert.equal(failed.batches[0].errorCode,'evidence_changed');assert.equal(f.memories.list().length,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
 
 test('a pinned policy reviewer receives host repair after a capacity-limited inner validation failure without repeating extraction',async t=>{

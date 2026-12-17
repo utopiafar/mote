@@ -83,16 +83,16 @@ test('automatic control stays readable with 540 persisted jobs and keeps partial
  status(ids[2],'paused');store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=(SELECT id FROM memory_batches WHERE job_id=? ORDER BY idx LIMIT 1)").run(ids[2]);
  status(ids[3],'completed');batchStatus(ids[3],'completed');
  status(ids[4],'cancelled');
- status(ids[5],'completed');batchStatus(ids[5],'invalidated'); // A revoked completed job is failed, not silently dropped.
+ status(ids[5],'superseded');batchStatus(ids[5],'superseded'); // A superseded job is terminal and excluded from active/queued counts.
  status(ids[7],'completed');batchStatus(ids[7],'completed');store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','failed') WHERE id=(SELECT id FROM memory_batches WHERE job_id=? ORDER BY idx LIMIT 1)").run(ids[7]);
  status(ids[8],'waiting_for_model');status(ids[9],'waiting_for_input');status(ids[10],'pausing');status(ids[11],'failed');
  store.db.prepare('UPDATE memory_input_authorizations SET revoked_at=1 WHERE job_id=?').run(ids[6]);
  // Multiple receipt claims for the same job count once.
  store.db.exec('BEGIN IMMEDIATE');grants.receive({sourceId:'generated',inputKey:'duplicate-claim',scope:DEFAULT_MEMORY_INPUT_SCOPE});assert.equal(grants.claim('generated','duplicate-claim',ids[0]),true);store.db.exec('COMMIT');
- assert.deepEqual(control.counts(),{queued:533,running:2,checkpointed:2,resultUnknown:0});
+ assert.deepEqual(control.counts(),{queued:532,running:2,checkpointed:2,resultUnknown:0});
  store.db.exec('BEGIN IMMEDIATE');status(ids[0],'completed');batchStatus(ids[0],'completed');
- assert.deepEqual(control.counts(),{queued:533,running:1,checkpointed:2,resultUnknown:0});
+ assert.deepEqual(control.counts(),{queued:532,running:1,checkpointed:2,resultUnknown:0});
  store.db.exec('ROLLBACK');
- assert.deepEqual(control.counts(),{queued:533,running:2,checkpointed:2,resultUnknown:0},'a rolled-back batch transition cannot change control counts');
+ assert.deepEqual(control.counts(),{queued:532,running:2,checkpointed:2,resultUnknown:0},'a rolled-back batch transition cannot change control counts');
  t.diagnostic(`540 jobs, 261 frozen ranges per job: automatic state ${elapsed.toFixed(0)} ms`);
 });

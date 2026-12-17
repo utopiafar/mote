@@ -42,12 +42,12 @@ export function registerMemoryExtensions({integrationSettings,lifecycle,store,fi
     // A saved terminal child is an observation, never authorization to reopen
     // its complete attempt budget. Only the owner's retry entry point does that.
     if(job.status==='failed')throw new ExecutionFailure('permanent',job.errorCode??'memory_extraction_failed');
-    if(job.status!=='completed'&&providerCooldownCheck)try{providerCooldownCheck();}catch(error){if(error instanceof ProviderFailure)throw new ExecutionFailure('waiting',error.details.code,error.details.retryAfterMs);throw error;}
+    if(job.status!=='completed'&&job.status!=='superseded'&&providerCooldownCheck)try{providerCooldownCheck();}catch(error){if(error instanceof ProviderFailure)throw new ExecutionFailure('waiting',error.details.code,error.details.retryAfterMs);throw error;}
     const abort=()=>{if(!execution?.interrupted()&&pipeline.get(job!.id).status!=='cancelled')pipeline.cancel(job!.id);};execution?.signal.addEventListener('abort',abort,{once:true});let result;try{execution?.signal.throwIfAborted();result=await pipeline.run(job.id);}finally{execution?.signal.removeEventListener('abort',abort);}
     if(result.status==='waiting_for_model'||result.status==='waiting_for_input'||result.status==='paused'||result.status==='pausing')throw new ExecutionFailure('waiting',result.errorCode??'extraction_input_pending',result.availableAt?Math.max(0,result.availableAt-Date.now()):undefined);
     // Deleted/superseded inputs are intentionally retired; their new revisions
     // are later journal entries. Other failures retain this window for retry.
-    if(result.batches.some(b=>b.status!=='completed'&&b.status!=='invalidated')){
+    if(result.batches.some(b=>b.status!=='completed'&&b.status!=='superseded')){
       if(result.availableAt)throw new ExecutionFailure('waiting',result.errorCode??'provider_unavailable',Math.max(0,result.availableAt-Date.now()));
       throw new StoreError('Scheduled extraction is incomplete',503);
     }

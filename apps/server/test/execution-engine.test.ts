@@ -93,7 +93,7 @@ test('completion-driven admissions yield a turn while preserving all queued work
 test('retiring stale queued inputs yields to the event loop without executing or losing work',async t=>{
  const {engine}=await fixture(t);let current=true,retired=0,executed=0,committed=0;
  engine.register({...base,validate:()=>current,resourceKeys:()=>['generated-shared-resource'],
-  execute:async()=>{executed++;},commit:()=>{committed++;},project:step=>{if(step.state==='stale')retired++;}});
+  execute:async()=>{executed++;},commit:()=>{committed++;},project:step=>{if(step.state==='superseded')retired++;}});
  const ids=Array.from({length:80},(_,n)=>engine.enqueue('generated-stale','fixture',{n}));
  current=false;
  let retiredBeforeTurn=-1;
@@ -102,7 +102,7 @@ test('retiring stale queued inputs yields to the event loop without executing or
  assert.ok(retiredBeforeTurn>0&&retiredBeforeTurn<ids.length,'unrelated event-loop work runs before the stale backlog retires');
  await engine.drain(ids);
  assert.equal(retired,ids.length);assert.equal(executed,0);assert.equal(committed,0);
- for(const id of ids){const step=engine.get(id)!;assert.equal(step.state,'stale');assert.equal(step.error,'input_changed');assert.equal(step.attempts,0);}
+ for(const id of ids){const step=engine.get(id)!;assert.equal(step.state,'superseded');assert.equal(step.error,'input_changed');assert.equal(step.attempts,0);}
 });
 
 test('one engine fills slots, fairly interleaves operations and keeps one step per immutable input',async t=>{
@@ -144,7 +144,7 @@ test('cancel, stale inputs and failed commit transactions cannot save late resul
  engine.register({...base,validate:()=>current,execute:async()=>{enter();await held;return null;},commit:step=>{store.db.prepare('INSERT INTO fixture_outputs VALUES(?)').run(step.id);}});
  const id=engine.enqueue('cancelled','fixture',{}),run=engine.drain([id]);await entered;engine.cancel(id);await run;release();await new Promise(r=>setImmediate(r));
  assert.equal(engine.get(id)!.state,'cancelled');assert.equal(store.db.prepare('SELECT count(*) n FROM fixture_outputs').get()!.n,0);
- current=false;const stale=engine.enqueue('stale','fixture',{});await engine.drain([stale]);assert.equal(engine.get(stale)!.state,'stale');
+ current=false;const stale=engine.enqueue('stale','fixture',{});await engine.drain([stale]);assert.equal(engine.get(stale)!.state,'superseded');
  engine.register({...base,kind:'rollback',commit:step=>{store.db.prepare('INSERT INTO fixture_outputs VALUES(?)').run(step.id);throw new ExecutionFailure('permanent','bad_commit');}});
  const rollback=engine.enqueue('rollback','rollback',{});await engine.drain([rollback]);assert.equal(engine.get(rollback)!.state,'failed');assert.equal(store.db.prepare('SELECT count(*) n FROM fixture_outputs').get()!.n,0);
 });
@@ -309,7 +309,7 @@ test('in-memory resource locks serialize cross-pool steps and legacy execution_r
  await second.tick();
  assert.deepEqual(crossStarted,['engine1'],'a second ExecutionEngine on the same vault respects held resource exclusion');
  await reopened.drain([staleId]);
- assert.equal(reopened.get(staleId)!.state,'stale','throwing resourceKeys on a stale candidate retires it cleanly instead of aborting tick()');
+ assert.equal(reopened.get(staleId)!.state,'superseded','throwing resourceKeys on a stale candidate retires it cleanly instead of aborting tick()');
  releaseCross();await runC1;await second.drain([c2]);
  assert.deepEqual(crossStarted,['engine1','engine2']);assert.equal(second.get(c2)!.state,'succeeded');
  void dir;

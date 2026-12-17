@@ -56,10 +56,10 @@ Return JSON with reason, cards for ideas, and activities for updates. Each item 
 For ideas based on Coding transcripts, include codingNextStep {kind:"prepare" or "decision",goal,whyNow,request:{id,offset,quote}} with an exact user request from the supplied originals. For delegated work, use only a verified parent request. Leave historical status and unsupported claims in the conversation.`;
 const deps=(ids:readonly string[])=>({version:1 as const,complete:true as const,ids:[...new Set(ids)].sort()});
 const unavailable=(error:unknown)=>error instanceof StoreError&&(error.statusCode===404||error.statusCode===409);
-const finishedMemory=(job:MemoryJobDetail)=>job.status==='completed'&&job.outcome!=='input_invalidated'&&!job.invalidatedBatches&&!job.failedBatches&&
+const finishedMemory=(job:MemoryJobDetail)=>job.status==='completed'&&!job.supersededBatches&&!job.failedBatches&&
  !job.inputPlans.waiting&&!job.inputPlans.blocked&&!job.inputPlans.stale;
 const reviewedOwnerWait=(job:MemoryJobDetail)=>job.status==='waiting_for_input'&&job.errorCode==='memory_owner_input_required'&&
- job.totalBatches>0&&job.completedBatches===job.totalBatches&&job.outcome!=='input_invalidated'&&!job.invalidatedBatches&&!job.failedBatches&&
+ job.totalBatches>0&&job.completedBatches===job.totalBatches&&!job.supersededBatches&&!job.failedBatches&&
  !job.inputPlans.waiting&&!job.inputPlans.blocked&&!job.inputPlans.stale;
 
 /** Owner-authorized historical intake. Only selection metadata and child IDs live
@@ -531,8 +531,8 @@ export class AssistantOnboarding {
    }));return true;
   }
   const memory=this.memoryState(item),job=memory.job!;
-  if(!memory.reviewed&&(['failed','cancelled'].includes(job.status)||job.outcome==='input_invalidated')){
-   this.update(item,{error_code:job.outcome==='input_invalidated'?'understanding_input_changed':job.status==='cancelled'?'understanding_cancelled':job.errorCode??'memory_processing_failed'});return false;
+  if(!memory.reviewed&&['failed','cancelled','superseded'].includes(job.status)){
+   this.update(item,{error_code:job.status==='superseded'?'understanding_input_changed':job.status==='cancelled'?'understanding_cancelled':job.errorCode??'memory_processing_failed'});return false;
   }
   let analysis:ReturnType<AssistantOnboarding['analysis']>|undefined;
   if(item.followup_id){

@@ -13,13 +13,13 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
 
-/** Publication outcomes describe the current result; persisted status still owns scheduling. */
+/** Superseded tasks are persisted directly; only genuine processing failures offer retry. */
 internal object CentralMemoryJobPresentation {
     private val controls = listOf("pause" to "暂停", "resume" to "继续", "cancel" to "取消", "retry" to "重试")
-    fun invalidated(job: JSONObject) = job.optString("outcome") == "input_invalidated"
-    fun status(job: JSONObject) = if (invalidated(job)) MoteI18n.text("资料已更新，本次结果失效") else job.optString("state", job.optString("status"))
-    fun notice(job: JSONObject): String? = if (invalidated(job)) MoteI18n.text("历史结果保留，查看当前资料版本。失效输入不能直接重试。") else null
-    fun controls(job: JSONObject) = if (invalidated(job)) emptyList() else controls
+    fun superseded(job: JSONObject) = job.optString("status") == "superseded"
+    fun status(job: JSONObject) = if (superseded(job)) MoteI18n.text("已更新至新版本") else job.optString("state", job.optString("status"))
+    fun notice(job: JSONObject): String? = if (superseded(job)) MoteI18n.text("历史结果保留，查看当前资料版本。已替代任务无需重试。") else null
+    fun controls(job: JSONObject) = if (superseded(job)) emptyList() else controls
 }
 
 /** Common management uses native controls; explicitly selected advanced media
@@ -413,7 +413,7 @@ internal class CentralAdmin(
         if (path == "/api/memory-jobs") {
             val target = ui.card(); val api = client
             ui.work(MoteI18n.text("正在读取…"), { api.get(path + "/" + enc(id)) }) { job ->
-                if (CentralMemoryJobPresentation.invalidated(job)) {
+                if (CentralMemoryJobPresentation.superseded(job)) {
                     ui.text(CentralMemoryJobPresentation.status(job), 18f, target)
                     CentralMemoryJobPresentation.notice(job)?.let { ui.text(it, parent = target) }
                     ui.disclosure(MoteI18n.text("查看详情"), target) { values(job, it) }

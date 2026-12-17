@@ -139,7 +139,7 @@ export class ProcessingRuntime {
         this.engine.enqueue(operationId,'context-dag.'+job.lane,{jobId:job.id},{id:job.id,dependencies:job.dependencies,...(!state?{payloadJson:json}:{})});
         if(parentGrant&&state&&state!=='running'&&state!=='succeeded'&&state!=='failed'){
           db.prepare('UPDATE jobs SET payload_json=? WHERE id=?').run(json,job.id);
-          if(['stale','cancelled','blocked'].includes(state))this.engine.retry(job.id);
+          if(['superseded','cancelled','blocked'].includes(state))this.engine.retry(job.id);
         }
       }
       db.exec(own?'COMMIT':'RELEASE processing_enqueue');return Object.fromEntries(ids);
@@ -194,7 +194,7 @@ export class ProcessingRuntime {
   cancel(id:string){this.job(id);const state=this.engine.get(id)?.state;if(!state||state==='succeeded'||state==='cancelled')throw new StoreError('Workflow step cannot be cancelled in its current state',409);this.engine.cancel(id);}
   private job(id:string):Job{const row=this.store.db.prepare('SELECT payload_json AS json FROM jobs WHERE id=? AND payload_json IS NOT NULL').get(id);if(!row)throw new StoreError('Workflow step unavailable',404);return JSON.parse(String(row.json));}
   private project(step:ExecutionStep){
-    if(!['succeeded','failed','blocked','cancelled','stale'].includes(step.state))return;
+    if(!['succeeded','failed','blocked','cancelled','superseded'].includes(step.state))return;
     const row=this.store.db.prepare("SELECT json_extract(payload_json,'$.parentGrant.stepId') AS parent_id FROM jobs WHERE id=? AND payload_json IS NOT NULL").get(step.id) as {parent_id?:string|null}|undefined;
     if(typeof row?.parent_id==='string'&&row.parent_id){
       this.engine.wakeWaitingStep(row.parent_id,['semantic_processing_pending','background_model_authorization_required','interrupted']);
