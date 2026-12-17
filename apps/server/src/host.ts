@@ -16,6 +16,7 @@ import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
 import {queryModelBudget} from './query-model-budget.js';
 import {codexContextCapacity,moteAgentPlugin,resolveTaskBudget} from '@mote/agent';
 import type {ConversationSettings} from '@mote/shared';
+import {AmbientContextResolver,withAmbientContextReader} from './ambient-context.js';
 import {AssistantOnboarding} from './assistant-onboarding.js';
 import {AssistantCommitments} from './assistant-commitments.js';
 import {assertSourceContextDependencies} from './source-context-lineage.js';
@@ -220,6 +221,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assistantRoutines?:AssistantRoutines;
     assistantFollowup?:AssistantFollowup;
     assistantOnboarding?:AssistantOnboarding;
+    ambientContext?:AmbientContextResolver;
     refreshMemoryOwnerInputWait?:(jobId:string)=>void;
     tickAssistantFollowup:()=>void;
     playbackAuthorization:(req:FastifyRequest)=>boolean;
@@ -364,7 +366,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     currentGrantContext:()=>modelContext.getStore(),currentProcessingEvidence:()=>modelContext.getStore()?.processingEvidence,currentMaterialInputs:()=>modelContext.getStore()?.processingMaterialInputs});
   const historyRead=conversationHistoryReader({store,conversations,current:()=>modelContext.getStore(),assert:assertModelEvidence,historyBeforeSeq:workId=>late.historyBeforeSeq?.(workId)});
   const agentFeatures=await installAgentReadTools(backendContext,sourceScopedReader({...evidenceAgentReader,catalog:async args=>historyRead(args)??evidenceAgentReader.catalog?.(args)},querySources));
-  const archiveReader=agentFeatures.reader;
+  const archiveReader=withAmbientContextReader(agentFeatures.reader,()=>late.ambientContext);
   const directImage=(id:string)=>modelContext.getStore()?.directImages?.find(image=>image.id===id);
   const directImageAllowed=(id:string)=>{
     try{const image=directImage(id),version=files.version(id);
@@ -502,7 +504,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
   const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService});
-  materials.bindIdentityServices({ownerIdentity,voiceprints});
+  const ambientContext=new AmbientContextResolver({store,ownerIdentity,voiceprints});
+  late.ambientContext=ambientContext;
   ownerIdentity.onChange(profile=>{
     if(!profile.confirmed)return;
     const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?listShadowedCaptureIds(store):new Set<string>();
@@ -727,7 +730,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     return (JSON.parse(String(row.json)).outputs as string[]).map(id=>({id,revision:String(store.archive.revision(id)!)}));
     });
   };
-  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
+  const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,ambientContext,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
   late.refreshMemoryOwnerInputWait=id=>memoryPipeline.refreshOwnerInputWait(id);
 
@@ -873,6 +876,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     getSettings:()=>configService.current(assistantConfigDomain),
     contextRecall,
     ownerIdentity,
+    ambientContext,
   });
   const runAssistantLifecycleSweep=(nowIso?:string)=>{
     const cfg=configService.current(assistantConfigDomain);
@@ -906,7 +910,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:()=>assistantFollowup.retryBlocked(assistantChanges)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
-    assistantGoals:goalsAndIdeas.goals,assistantIdeas:goalsAndIdeas.ideas,ownerIdentity,contextRecall,runAssistantLifecycleSweep,
+    assistantGoals:goalsAndIdeas.goals,assistantIdeas:goalsAndIdeas.ideas,ownerIdentity,ambientContext,contextRecall,runAssistantLifecycleSweep,
     configService,runtimeSettings,availableModelConnections:()=>late.availableModelConnections(),assistantMatters,
     executor,providerAdmission,llmGate,diagnostics,serverVersion,
     sourcePipelines,sources,ingress,notesSource,files,fileEvidence,filesSource:{playback:filesPlayback},

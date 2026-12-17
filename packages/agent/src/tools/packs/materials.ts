@@ -1,4 +1,4 @@
-import {attributionContextSchema, formatEvidenceRef, parseEvidenceRef, sourceContentTime, sourceSchema} from '@mote/shared';
+import {ambientContextSchema, attributionContextSchema, formatEvidenceRef, isNonEmptyAmbientContext, parseEvidenceRef, sourceContentTime, sourceSchema} from '@mote/shared';
 import {originalEvidenceReceipt} from '../../evidence-receipt.js';
 import {CONTEXT_TOOLS} from '../../context-tools.js';
 import {defineToolDescriptor, toolContractError, type ToolDescriptor, type ToolFields} from '../descriptor.js';
@@ -89,9 +89,11 @@ function materialMetadata(value: unknown, scope: Readonly<ContextRange>): Record
   const lastAt = typeof origin!.lastAt === 'string' && Number.isFinite(Date.parse(origin!.lastAt)) ? new Date(origin!.lastAt).toISOString() : undefined;
   if (scope.deviceId && origin!.deviceId !== scope.deviceId || scope.after && (!firstAt || firstAt < scope.after) || scope.before && (!lastAt || lastAt >= scope.before)) return;
   const attribution = attributionMetadata(row.attributionContext);
+  const ambient = ambientContextSchema.safeParse(row.ambientContext);
   return {
     id: row.id, ref: row.ref, kind: row.kind, title: String(row.title).slice(0, 500),
     ...(attribution ? {attributionContext: attribution, attributionContextLocator: {ref: row.ref}} : {}),
+    ...(ambient.success && isNonEmptyAmbientContext(ambient.data) ? {ambientContext: ambient.data} : {}),
     ...(Number.isSafeInteger(row.schemaVersion) ? {schemaVersion: row.schemaVersion} : {}),
     origin: {sourceId: origin!.sourceId, ...(typeof origin!.deviceId === 'string' ? {deviceId: origin!.deviceId} : {}), ...(firstAt ? {firstAt} : {}), ...(lastAt ? {lastAt} : {})},
     revision: row.revision,

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {attributionContextSchema} from '@mote/shared';
+import {ambientContextSchema,attributionContextSchema,isNonEmptyAmbientContext} from '@mote/shared';
 import {CONTEXT_TOOLS} from '../../context-tools.js';
 import {ContextToolError} from '../../tool-errors.js';
 import {defineToolDescriptor, type ToolDescriptor, type ToolFields} from '../descriptor.js';
@@ -49,7 +49,7 @@ export function createAttributionPack(options:AttributionPackOptions={}):readonl
     },
     async execute(args,port:HostSessionPort){
       const scope=scopeOf(port.scope);
-      let context:unknown,locator:{id:string}|{ref:string}|{sourceContextRef:string};
+      let context:unknown,rawAmbient:unknown,locator:{id:string}|{ref:string}|{sourceContextRef:string};
       if(args.id!==undefined){
         const id=args.id as string;
         port.assertCurrent();
@@ -59,13 +59,13 @@ export function createAttributionPack(options:AttributionPackOptions={}):readonl
         // Scope, privacy and discovery are parent checks; an empty bound read
         // simply means the locator is unavailable here.
         if(!record)throw invalid('Original attribution context is unavailable in the current scope');
-        context=record.attributionContext;locator={id};
+        context=record.attributionContext;rawAmbient=record.ambientContext;locator={id};
       }else if(args.sourceContextRef!==undefined){
         const sourceContextRef=args.sourceContextRef as string;
         port.assertCurrent();
         const page=await port.read('sourceContext',{...scope,sourceContextRef});
         port.assertCurrent();
-        context=page.attributionContext;locator={sourceContextRef};
+        context=page.attributionContext;rawAmbient=page.ambientContext;locator={sourceContextRef};
       }else{
         const ref=args.ref as string;
         if(!pinnedMaterialRef.test(ref))throw invalid('Use an exact pinned Material ref returned in this run');
@@ -73,10 +73,11 @@ export function createAttributionPack(options:AttributionPackOptions={}):readonl
         const page=await port.read('materialRead',{...scope,ref,offset:0,length:2});
         port.assertCurrent();
         if(!page.material||page.material.ref!==ref)throw invalid('Material attribution context changed or left the selected scope');
-        context=page.material.attributionContext;locator={ref};
+        context=page.material.attributionContext;rawAmbient=page.material.ambientContext;locator={ref};
       }
       const parsed=attributionContextSchema.safeParse(context??{version:1,ownerRelation:'unknown',basis:'default'});
       if(!parsed.success)throw invalid('Invalid host attribution context');
+      const ambient=ambientContextSchema.safeParse(rawAmbient);
       const text=JSON.stringify(parsed.data),contextFingerprint=createHash('sha256').update(text).digest('hex');
       if(args.expectedFingerprint!==undefined&&args.expectedFingerprint!==contextFingerprint)
         throw new ContextToolError('attribution_context_changed','The current attribution context changed. Restart at offset 0; do not combine pages from different versions.','correct_arguments');
@@ -85,7 +86,7 @@ export function createAttributionPack(options:AttributionPackOptions={}):readonl
       let end=Math.min(text.length,start+requestedLength);
       if(splitsPair(text,end))end--;
       if(end===start&&start<text.length)throw invalid('Attribution length must deliver a complete UTF-16 character');
-      return {source:'untrusted_personal_context',data:{...locator,contextFingerprint,offset:start,total:text.length,nextOffset:end<text.length?end:null,text:text.slice(start,end),citationAuthority:false}};
+      return {source:'untrusted_personal_context',data:{...locator,contextFingerprint,offset:start,total:text.length,nextOffset:end<text.length?end:null,text:text.slice(start,end),...(ambient.success&&isNonEmptyAmbientContext(ambient.data)?{ambientContext:ambient.data}:{}),citationAuthority:false}};
     },
   });
   return Object.freeze([attribution]);

@@ -1,4 +1,4 @@
-import {attributionContextSchema,parseEvidenceId} from '@mote/shared';
+import {ambientContextSchema,attributionContextSchema,isNonEmptyAmbientContext,parseEvidenceId} from '@mote/shared';
 
 const pinnedMaterialRef=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/;
 
@@ -22,6 +22,9 @@ export function attributionMetadataResponse(value:unknown,parentLocator?:{id:str
     if(key==='disclosureDependencies'||key==='sourceContextDependencies')continue;
     if(key==='attributionContext'){
       const metadata=attributionMetadata(item);if(metadata){result[key]=metadata;if(locator)result.attributionContextLocator=locator;}
+    }else if(key==='ambientContext'){
+      const ambient=ambientContextSchema.safeParse(item);
+      if(ambient.success&&isNonEmptyAmbientContext(ambient.data))result[key]=ambient.data;
     }else if(key==='attributionContexts'&&item&&typeof item==='object'&&!Array.isArray(item)){
       result[key]=Object.fromEntries(Object.entries(item).flatMap(([id,context])=>{const metadata=attributionMetadata(context);return metadata?[[id,metadata]]:[];}));
     }else result[key]=attributionMetadataResponse(item,locator);

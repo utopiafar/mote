@@ -3,7 +3,7 @@ import { resolve, join, isAbsolute, dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { conversationSettingsSchema, capturePolicySchema, ownerIdentityRulesSchema, knownPersonSchema } from '@mote/shared';
+import { conversationSettingsSchema, capturePolicySchema, ownerIdentityConfigSchema, type OwnerIdentityConfig } from '@mote/shared';
 import { parseConfigDocument as parseYaml, readConfigDocument as readYaml, isConfigSecretPath, serializeConfigDocument } from '@mote/shared/config-file';
 import { modelDomainSchema, modelsConfigDomain } from './model-settings.js';
 import { executionConfigSchema, diagnosticsConfigSchema, executionConfigDomain, diagnosticsConfigDomain } from './execution-settings.js';
@@ -142,20 +142,8 @@ export const audioConfigSchema = z.object({
 export type AudioConfiguration = z.infer<typeof audioConfigSchema>;
 export const audioConfigDomain = Object.freeze({id:'audio',schema:audioConfigSchema}) satisfies ConfigDomainReference<typeof audioConfigSchema>;
 
-export const identityConfigSchema = z.object({
-  version: z.number().int().min(0).default(0),
-  attributionVersion: z.number().int().min(0).optional(),
-  canonicalName: z.string().trim().max(100).default(''),
-  aliases: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
-  phoneNumbers: z.array(z.string().trim().min(3).max(32)).max(10).default([]),
-  knownPeople: z.array(knownPersonSchema).max(200).default([]),
-  rules: ownerIdentityRulesSchema.default({}),
-  confirmed: z.boolean().default(false),
-  confirmedAt: z.string().datetime({ offset: true }).optional(),
-  updatedAt: z.string().datetime({ offset: true }).default('1970-01-01T00:00:00.000Z'),
-  fingerprint: z.union([z.literal(''), z.string().regex(/^[a-f0-9]{64}$/)]).default(''),
-}).strict();
-export type IdentityConfiguration = z.infer<typeof identityConfigSchema>;
+export const identityConfigSchema = ownerIdentityConfigSchema;
+export type IdentityConfiguration = OwnerIdentityConfig;
 export const identityConfigDomain = Object.freeze({id:'identity',schema:identityConfigSchema}) satisfies ConfigDomainReference<typeof identityConfigSchema>;
 
 function resolveDomainSecrets(id: string, value: unknown): unknown {

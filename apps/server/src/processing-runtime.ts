@@ -1,7 +1,7 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {MaterialConsumerRegistry} from './material-consumers.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep,type ExecutionState} from './execution-engine.js';
-import {hasMeaningfulAttribution,stripReadTimeAttribution,type ProcessingJobView} from '@mote/shared';
+import {hasMeaningfulAttribution,type ProcessingJobView} from '@mote/shared';
 import {createHash} from 'node:crypto';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import {z} from 'zod';
@@ -202,7 +202,7 @@ export class ProcessingRuntime {
   /** All execution ownership is in the shared engine, including dependency admission. */
   async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id,state FROM jobs WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY rowid LIMIT 1000").all().filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
   private attributionFingerprint(id:string){
-    const record=this.store.evidence([id])[0],context=stripReadTimeAttribution(record?this.materials?.contextForEvidence(record):undefined);
+    const record=this.store.evidence([id])[0],context=record?this.materials?.contextForEvidence(record):undefined;
     return fingerprint(context&&hasMeaningfulAttribution(context)?context:null);
   }
   private valid(job:Job){

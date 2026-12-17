@@ -37,6 +37,15 @@ export const ownerIdentityProfileSchema=z.object({
 }).strict();
 export type OwnerIdentityProfile=z.infer<typeof ownerIdentityProfileSchema>;
 
+/** Configuration-domain schema derived directly from `ownerIdentityProfileSchema`
+ * so `mote.yaml` defaults stay locked to the single shared contract. */
+export const ownerIdentityConfigSchema=ownerIdentityProfileSchema.extend({
+  version:ownerIdentityProfileSchema.shape.version.default(0),
+  updatedAt:ownerIdentityProfileSchema.shape.updatedAt.default('1970-01-01T00:00:00.000Z'),
+  fingerprint:z.union([z.literal(''),ownerIdentityProfileSchema.shape.fingerprint]).default(''),
+}).strict();
+export type OwnerIdentityConfig=z.infer<typeof ownerIdentityConfigSchema>;
+
 export const ownerIdentityUpdateSchema=z.object({
   canonicalName:z.string().trim().max(100).optional(),
   aliases:z.array(z.string().trim().min(1).max(100)).max(50).optional(),

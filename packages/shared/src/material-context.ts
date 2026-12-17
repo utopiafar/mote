@@ -39,52 +39,56 @@ export const attributionContextSchema=z.object({
   /** A frozen owner description of this exact original and its derived excerpts. */
   recordContextDeclarations:z.array(z.object({captureId:z.string().uuid(),version:z.literal(1),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).optional(),
   recordContextStatements:z.array(z.object({captureId:z.string().uuid(),version:z.literal(1),description:z.string().max(12000)}).strict()).optional(),
-  /** Confirmed Central owner identity profile snapshot (revocable via profile version/fingerprint). */
-  ownerIdentity:z.object({
-    version:z.number().int().nonnegative(),
-    fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
-    canonicalName:z.string().max(100).optional(),
-    aliases:z.array(z.string().max(100)).max(50).optional(),
-    confirmed:z.boolean(),
-    personalMonologueIsOwner:z.boolean().optional(),
-  }).strict().optional(),
-  /** Calibrated speaker attributions from Central voiceprints for this recording. */
-  voiceprintSpeakers:z.array(z.object({
-    speakerLabel:z.string().min(1).max(64),
-    name:z.string().min(1).max(100),
-    role:z.enum(['owner','contact']),
-    confidence:z.number().min(0).max(1),
-    matchBasis:z.string().min(1).max(64),
-  }).strict()).max(32).optional(),
-  /** Structured call-recording participant metadata derived from filename + owner identity rules. */
-  callParticipantContext:z.object({
-    isCallRecording:z.literal(true),
-    contactName:z.string().max(100).optional(),
-    phoneNumber:z.string().max(32).optional(),
-    isServiceNumber:z.boolean(),
-    ownerAlwaysPresent:z.boolean(),
-    knownPersonName:z.string().max(100).optional(),
-    knownPersonRelation:z.string().max(80).optional(),
-  }).strict().optional(),
 }).strict();
 export type AttributionContext=z.infer<typeof attributionContextSchema>;
 export const unknownAttributionContext=():AttributionContext=>({version:1,ownerRelation:'unknown',basis:'default'});
-/** Additive read-time Central enrichments attached when opening attribution
- * context. They must not alter persisted manifests, input pins, or evidence
- * fingerprints across identity/voiceprint updates. */
-export const READ_TIME_ATTRIBUTION_KEYS=['ownerIdentity','voiceprintSpeakers','callParticipantContext'] as const;
-export function stripReadTimeAttribution(context:AttributionContext):AttributionContext;
-export function stripReadTimeAttribution(context:AttributionContext|undefined):AttributionContext|undefined;
-export function stripReadTimeAttribution(context:AttributionContext|undefined):AttributionContext|undefined {
-  if(!context)return undefined;
-  if(context.ownerIdentity===undefined&&context.voiceprintSpeakers===undefined&&context.callParticipantContext===undefined)return context;
-  const {ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...stable}=context;
-  return stable;
+
+/** Confirmed Central owner identity snapshot attached strictly as read-time ambient context. */
+export const ambientOwnerIdentitySchema=z.object({
+  version:z.number().int().nonnegative(),
+  fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
+  canonicalName:z.string().max(100).optional(),
+  aliases:z.array(z.string().max(100)).max(50).optional(),
+  confirmed:z.boolean(),
+  personalMonologueIsOwner:z.boolean().optional(),
+}).strict();
+export type AmbientOwnerIdentity=z.infer<typeof ambientOwnerIdentitySchema>;
+
+/** Calibrated speaker attribution from Central voiceprints for a recording. */
+export const ambientVoiceprintSpeakerSchema=z.object({
+  speakerLabel:z.string().min(1).max(64),
+  name:z.string().min(1).max(100),
+  role:z.enum(['owner','contact']),
+  confidence:z.number().min(0).max(1),
+  matchBasis:z.string().min(1).max(64),
+}).strict();
+export type AmbientVoiceprintSpeaker=z.infer<typeof ambientVoiceprintSpeakerSchema>;
+
+/** Structured call-recording participant metadata derived from filename + owner identity rules. */
+export const ambientCallParticipantContextSchema=z.object({
+  isCallRecording:z.literal(true),
+  contactName:z.string().max(100).optional(),
+  phoneNumber:z.string().max(32).optional(),
+  isServiceNumber:z.boolean(),
+  ownerAlwaysPresent:z.boolean(),
+  knownPersonName:z.string().max(100).optional(),
+  knownPersonRelation:z.string().max(80).optional(),
+}).strict();
+export type AmbientCallParticipantContext=z.infer<typeof ambientCallParticipantContextSchema>;
+
+/** Dynamic read-time Central environment context. Never persisted in manifests,
+ * input pins, or AttributionContext, and excluded from stable input fingerprints. */
+export const ambientContextSchema=z.object({
+  ownerIdentity:ambientOwnerIdentitySchema.optional(),
+  voiceprintSpeakers:z.array(ambientVoiceprintSpeakerSchema).max(32).optional(),
+  callParticipantContext:ambientCallParticipantContextSchema.optional(),
+}).strict();
+export type AmbientContext=z.infer<typeof ambientContextSchema>;
+
+export function isNonEmptyAmbientContext(context:AmbientContext|undefined):context is AmbientContext {
+  return Boolean(context&&(context.ownerIdentity!==undefined||Boolean(context.voiceprintSpeakers?.length)||context.callParticipantContext!==undefined));
 }
-export function hasReadTimeAttribution(context:AttributionContext|undefined):boolean {
-  return Boolean(context&&(context.ownerIdentity!==undefined||context.voiceprintSpeakers!==undefined||context.callParticipantContext!==undefined));
-}
+
 export function hasMeaningfulAttribution(context:AttributionContext|undefined):boolean {
-  const stable=stripReadTimeAttribution(context);
-  return Boolean(stable&&(stable.basis!=='default'||stable.correction||stable.sourceDeclaration||stable.materialDeclarations||stable.declarations||stable.ownerStatements||stable.importDeclarations||stable.importStatements||stable.sourceContextDeclarations?.length||stable.sourceContextStatements?.length||stable.recordContextDeclarations?.length||stable.recordContextStatements?.length));
+  return Boolean(context&&(context.basis!=='default'||context.correction||context.sourceDeclaration||context.materialDeclarations||context.declarations||context.ownerStatements||context.importDeclarations||context.importStatements||context.sourceContextDeclarations?.length||context.sourceContextStatements?.length||context.recordContextDeclarations?.length||context.recordContextStatements?.length));
 }
