@@ -3355,5 +3355,7 @@
   " · 已更新至新版本 {0}": " · Superseded {0}",
   "已更新至新版本，旧任务结果保留且无需重试。": "Superseded by a newer version. Earlier results are kept and no retry is needed.",
   " · {0} 批已更新至新版本": " · {0} batches superseded",
-  " · {0} 项已更新至新版本": " · {0} inputs superseded"
+  " · {0} 项已更新至新版本": " · {0} inputs superseded",
+  "已忽略此问题，关联任务将按客观观察继续并结束等待。": "Question ignored. The linked task continues as an objective observation and exits waiting.",
+  "已根据确认的本人身份自动解决此问题。": "Automatically resolved using your confirmed owner identity."
 }

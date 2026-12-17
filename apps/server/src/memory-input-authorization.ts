@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {z} from 'zod';
+import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {memoryRecipeScope,type MemoryRecipeSettings} from './memory-recipe-settings.js';
 import {memoryRecipeBindingSchema,type MemoryRecipeBinding} from './memory-strategy-contract.js';
@@ -55,13 +56,14 @@ export class MemoryInputAuthorization {
     const value=identity.parse(raw);
     if(this.store.db.prepare('SELECT 1 FROM memory_input_authorizations WHERE source_id=? AND input_key=? AND scope=?').get(value.sourceId,value.inputKey,value.scope))return;
     const json=binding?JSON.stringify(binding):null;
-    this.store.db.prepare('INSERT OR IGNORE INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES(?,?,?,?,?,?,NULL,?)')
+    const inserted=this.store.db.prepare('INSERT OR IGNORE INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES(?,?,?,?,?,?,NULL,?)')
       .run(value.sourceId,value.inputKey,value.scope,value.captureId??null,Number(automatic&&this.enabled()),receivedAt,json);
+    if(inserted.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
   }
   list(sourceId:string,inputKey:string):MemoryInputGrant[]{return this.store.db.prepare('SELECT scope,binding_json,received_at,authorized,revoked_at FROM memory_input_authorizations WHERE source_id=? AND input_key=? ORDER BY rowid').all(sourceId,inputKey).map(row=>({scope:String(row.scope),binding:row.binding_json?memoryRecipeBindingSchema.parse(JSON.parse(String(row.binding_json))):undefined,contextTime:new Date(Number(row.received_at)).toISOString(),authorized:Boolean(row.authorized&&row.revoked_at===null)}));}
-  revokeDisabled(){if(!this.recipes)return;this.notifyInvalidated();for(const row of this.store.db.prepare('SELECT source_id,input_key,scope,binding_json FROM memory_input_authorizations WHERE authorized=1 AND revoked_at IS NULL').all()){
-    if(!row.binding_json||!this.recipes.enabled(String(row.source_id),memoryRecipeBindingSchema.parse(JSON.parse(String(row.binding_json)))))this.store.db.prepare('UPDATE memory_input_authorizations SET revoked_at=? WHERE source_id=? AND input_key=? AND scope=?').run(this.now(),row.source_id,row.input_key,row.scope);
-  }}
+  revokeDisabled(){if(!this.recipes)return;this.notifyInvalidated();let changed=false;for(const row of this.store.db.prepare('SELECT source_id,input_key,scope,binding_json FROM memory_input_authorizations WHERE authorized=1 AND revoked_at IS NULL').all()){
+    if(!row.binding_json||!this.recipes.enabled(String(row.source_id),memoryRecipeBindingSchema.parse(JSON.parse(String(row.binding_json))))){this.store.db.prepare('UPDATE memory_input_authorizations SET revoked_at=? WHERE source_id=? AND input_key=? AND scope=?').run(this.now(),row.source_id,row.input_key,row.scope);changed=true;}
+  }if(changed)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}
   available(sourceId:string,inputKey:string,jobId?:string,scopeId=DEFAULT_MEMORY_INPUT_SCOPE):boolean {
     const row=this.store.db.prepare('SELECT authorized,job_id,revoked_at FROM memory_input_authorizations WHERE source_id=? AND input_key=? AND scope=?')
       .get(sourceId,inputKey,scopeId) as {authorized:number;job_id:string|null;revoked_at:number|null}|undefined;
@@ -71,8 +73,10 @@ export class MemoryInputAuthorization {
   claim(sourceId:string,inputKey:string,jobId:string,scopeId=DEFAULT_MEMORY_INPUT_SCOPE):boolean {
     if(!this.store.db.isTransaction)throw Error('Memory authorization claim requires a queue transaction');
     z.string().min(1).max(128).parse(jobId);
-    return Boolean(this.store.db.prepare(`UPDATE memory_input_authorizations SET job_id=? WHERE source_id=? AND input_key=? AND scope=?
+    const ok=Boolean(this.store.db.prepare(`UPDATE memory_input_authorizations SET job_id=? WHERE source_id=? AND input_key=? AND scope=?
       AND authorized=1 AND revoked_at IS NULL AND (job_id IS NULL OR job_id=?)`).run(jobId,sourceId,inputKey,scopeId,jobId).changes);
+    if(ok)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
+    return ok;
   }
   /** Every member retains its own receipt. A failed claim cannot consume a prefix. */
   claimMany(grants:readonly AutomaticMemoryGrant[],jobId:string):boolean {
@@ -90,5 +94,5 @@ export class MemoryInputAuthorization {
     const row=this.store.db.prepare('SELECT authorized,revoked_at,job_id FROM memory_input_authorizations WHERE source_id=? AND input_key=? AND scope=?').get(grant.sourceId,grant.inputKey,grant.scope);
     if(!row?.authorized||row.revoked_at!==null||row.job_id!==jobId)throw Error('Memory input authorization is unavailable');
   }
-  forgetSource(sourceId:string):void {this.store.db.prepare('DELETE FROM memory_input_authorizations WHERE source_id=?').run(sourceId);this.notifyInvalidated();}
+  forgetSource(sourceId:string):void {const res=this.store.db.prepare('DELETE FROM memory_input_authorizations WHERE source_id=?').run(sourceId);if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);this.notifyInvalidated();}
 }

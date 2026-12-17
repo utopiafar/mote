@@ -11,6 +11,8 @@ import {identityConfigDomain} from './config.js';
 import type {ConfigService} from './config-service.js';
 import {enqueueConfigDomainUpdate,tryReadDomain} from './config-migration.js';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
+import type {InvalidationCoordinator} from './invalidation-coordinator.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {VoiceprintService} from './voiceprints.js';
 
 const SETTINGS_KEY='owner-identity-profile-v1';
@@ -66,6 +68,7 @@ function attributionSemanticFingerprint(input:Pick<OwnerIdentityProfile,'confirm
 export interface OwnerIdentityOptions {
   readonly voiceprints?:Pick<VoiceprintService,'ownerAnchorStatus'|'confirmOwnerAnchor'|'getCallAttributions'>;
   readonly configService?:ConfigService;
+  readonly invalidation?:InvalidationCoordinator;
   readonly onProfileChanged?:(profile:OwnerIdentityProfile)=>void;
   readonly now?:()=>string;
 }
@@ -177,6 +180,7 @@ export class OwnerIdentityService {
     if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
       this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
         .run(SETTINGS_KEY,JSON.stringify(next));
+      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
     }
     this.cached=next;
     this.changeEpoch++;
@@ -197,6 +201,9 @@ export class OwnerIdentityService {
       }
     }
 
+    if(this.options.invalidation){
+      try{this.options.invalidation.onIdentityUpdated({profile:structuredClone(next)});}catch{/* Never break profile save on listener error. */}
+    }
     for(const listener of this.listeners){
       try{listener(structuredClone(next));}catch{/* Never break profile save on listener error. */}
     }
@@ -258,7 +265,7 @@ export class OwnerIdentityService {
 
     let pendingOwnerQuestionsCount=0;
     if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_questions'").get()){
-      const row=db.prepare("SELECT COUNT(*) AS n FROM owner_questions WHERE json_extract(json,'$.state') IN ('open','deferred') AND json_extract(json,'$.ignoredAt') IS NULL").get() as {n:number}|undefined;
+      const row=db.prepare("SELECT COUNT(*) AS n FROM owner_questions WHERE json_extract(json,'$.state') IN ('open','deferred')").get() as {n:number}|undefined;
       pendingOwnerQuestionsCount=Number(row?.n??0);
     }
 

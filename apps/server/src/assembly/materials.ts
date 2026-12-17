@@ -22,6 +22,7 @@ import type {MemoryRecipeSettings} from '../memory-recipe-settings.js';
 import {modelConnection,type BackgroundModelAuthorization} from '../background-model-authorization.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import {MaterialStore} from '../materials.js';
+import type {InvalidationCoordinator} from '../invalidation-coordinator.js';
 import {MaterialMemoryWork} from '../material-memory-work.js';
 import {MaterialOrganizerRuntime} from '../material-organizers.js';
 import {Indexer} from '../indexer.js';
@@ -41,11 +42,12 @@ export interface MaterialInputDependencies {
   readonly resources:ServerResources;
   readonly memoryRecipeSettings:MemoryRecipeSettings;
   readonly newInputAdmission:()=>boolean;
+  readonly invalidation?:InvalidationCoordinator;
 }
 
 /** Construct the MaterialStore and MaterialMemoryWork directly. */
 export async function prepareMaterials(dependencies:MaterialInputDependencies){
-  const materials=new MaterialStore(dependencies.store);
+  const materials=new MaterialStore(dependencies.store,dependencies.invalidation);
   dependencies.resources.defer(()=>materials.index?.close());
   const materialMemoryWork=new MaterialMemoryWork(dependencies.store,materials,Date.now,()=>true,dependencies.memoryRecipeSettings,dependencies.newInputAdmission);
   dependencies.resources.defer(()=>materialMemoryWork.dispose());

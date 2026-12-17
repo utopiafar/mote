@@ -110,7 +110,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   let cursor:string|undefined;
   do{
    const page=questions.page({...filter,limit:100,cursor});
-   const active=page.items.find(item=>['open','deferred'].includes(item.state)&&!item.ignoredAt);
+   const active=page.items.find(item=>['open','deferred'].includes(item.state));
    if(active)return active;
    cursor=page.nextCursor??undefined;
   }while(cursor);
@@ -133,5 +133,24 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   },
   pending:jobId=>Boolean(findActiveQuestion({operationId:'memory:'+jobId,state:['open','deferred']}))
  });
- return ()=>{continuations.setQuestions(undefined);unregister();};
+ const unsubscribeResolved=questions.invalidation.subscribe('questionResolved',event=>{
+  if(event.question.provider.id!==provider.id)return;
+  const scope=event.providerContext as Context|undefined;
+  const jobId=scope?.jobId??(event.question.operationId.startsWith('memory:')?event.question.operationId.slice('memory:'.length):undefined);
+  if(!jobId)return;
+  if(event.resolution==='answered'){
+   const rawContinuation=event.continuationId??event.question.continuationId??(scope?.continuationId?`memory:${scope.continuationId}`:undefined);
+   const continuationJobId=rawContinuation?.startsWith('memory:')?rawContinuation.slice('memory:'.length):rawContinuation;
+   continuations.wakeResolved(jobId,continuationJobId);
+   return;
+  }
+  if((event.resolution==='ignored'||event.resolution==='auto_resolved_by_identity')&&scope?.batchId&&scope.member&&!scope.continuationId){
+   const reason=event.resolution==='auto_resolved_by_identity'
+    ?'Automatically resolved by confirmed owner identity.'
+    :'Owner ignored this clarification; retained as objective observation without owner attribution.';
+   try{continuations.closeGap(jobId,scope.batchId,scope.member.anchorKey,reason);}catch{/* Batch may already be removed or retired. */}
+  }
+  continuations.wakeResolved(jobId);
+ });
+ return ()=>{unsubscribeResolved();continuations.setQuestions(undefined);unregister();};
 }

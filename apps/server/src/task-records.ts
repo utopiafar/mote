@@ -3,6 +3,7 @@ import {operationStateSchema,type OperationState,type EvidenceDependencies} from
 import {z} from 'zod';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {parseStoredJson} from './private-storage.js';
+import {ASSISTANT_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {addTaskEvidence,taskEvidenceSchemaInstallation,retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import type {DatabaseSync} from 'node:sqlite';
@@ -103,6 +104,7 @@ export class TaskRecords {
       // bypass atomicity. The savepoint rolls every row back on a failed write.
       this.store.db.prepare(`INSERT INTO task_records VALUES(?,?,?,'waiting',1,?,?,?,NULL,?,?)`).run(id,operationId,kind,requestId,hash,encoded,now,now);
       addTaskEvidence(this.store,id,ids);
+      bumpProjectionRevision(this.store.db,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
       return metadata(this.row(id));
     });
   }
@@ -119,6 +121,7 @@ export class TaskRecords {
       const encoded=JSON.stringify(payload),hash=sha256(canonicalRecipeJson({operationId:row.operation_id,kind:row.kind,input:payload,evidenceDependencies:dependencies}));
       this.store.db.prepare('UPDATE task_records SET input_json=?,request_hash=?,revision=revision+1,updated_at=? WHERE id=?').run(encoded,hash,this.now(),id);
       this.store.db.prepare('DELETE FROM task_evidence WHERE task_id=?').run(id);addTaskEvidence(this.store,id,ids);
+      bumpProjectionRevision(this.store.db,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
       return this.get(id);
     });
   }
@@ -171,6 +174,7 @@ export class TaskRecords {
       if(state==='succeeded')throw new StoreError('Write a task result before marking success',409);
       if(state==='stale')this.store.db.prepare(retireTaskRecordsSql('SELECT id FROM task_records WHERE id=?')).run(id);
       else this.store.db.prepare('UPDATE task_records SET state=?,revision=revision+1,updated_at=? WHERE id=?').run(state,this.now(),id);
+      bumpProjectionRevision(this.store.db,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
       return this.get(id);
     });
   }
@@ -183,6 +187,7 @@ export class TaskRecords {
       const encoded=JSON.stringify(this.normalize(result));
       this.store.db.prepare("UPDATE task_records SET result_json=?,state='succeeded',revision=revision+1,updated_at=? WHERE id=?").run(encoded,this.now(),id);
       addTaskEvidence(this.store,id,ids);
+      bumpProjectionRevision(this.store.db,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
       return this.get(id);
     });
   }

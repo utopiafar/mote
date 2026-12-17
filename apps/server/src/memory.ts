@@ -6,6 +6,7 @@ import {codingProjectIdentity} from './coding-project.js';
 import {randomUUID} from 'node:crypto';
 import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type QueryInput} from '@mote/agent';
 import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
@@ -322,7 +323,7 @@ export class MemoryStore {
       SELECT ? UNION SELECT m.id FROM memories m JOIN affected a
         JOIN json_each(m.json,'$.relatedMemoryIds') parent ON parent.value=a.id
     ) SELECT id FROM affected`).all(id).map(row=>String(row.id));
-    if(rows.length>1)this.store.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT value FROM json_each(?)) AND id!=?").run(JSON.stringify(rows),id);
+    if(rows.length>1){this.store.db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed') WHERE id IN (SELECT value FROM json_each(?)) AND id!=?").run(JSON.stringify(rows),id);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);}
     this.store.invalidateConversationAnswers(rows,deleted);
     // Insight reports retain their own bodies across non-destructive edits.
     // On explicit deletion, remove only reports directly referencing deleted rows.
@@ -518,6 +519,7 @@ export class MemoryStore {
         if(duplicate){const existing=JSON.parse(duplicate.json) as Memory;if(existing.status==='proposed'&&publish){existing.reviewReceipt=receipt;existing.reviewRunId=receipt!.reviewRunId;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(existing),existing.id);items.push(this.publish(existing.id,existing.version,now));}else items.push(existing);continue;}
         const value:Memory={...m,integration:options.integration,strategy:options.strategy,version:1,id:randomUUID(),tier:options.tier??'episode',kind:m.kind??'episodic',relatedMemoryIds:m.relatedMemoryIds,reviewRunId:options.reviewRunId,reviewReceipt:options.reviewReceipt,createdAt:now,status:'proposed',model:options.reviewReceipt?.model??result.usage?.model??model,runId:result.runId,skillVersion:options.skillVersion??MEMORY_SKILL_VERSION,fingerprint};
         this.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(value.id,now,JSON.stringify(value));
+        bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
         for(const id of new Set(value.evidenceIds.flatMap(id=>this.dependencyIds(id))))this.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(value.id,id);
         items.push(publish?this.publish(value.id,value.version,now):value);
       }
@@ -535,7 +537,7 @@ export class MemoryStore {
       for(const relation of m.relations??[]){const target=this.get(relation.memoryId);if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||target.evidenceIds.some(id=>!this.isCurrentEvidence(id)))throw new StoreError('Related memory changed; review the relationship again',409);
         if(relation.kind==='supersedes'){target.supersededBy=m.id;target.supersededAt=m.validFrom??m.reviewReceipt?.contextTime??at;target.version=target.version+1;target.updatedAt=at;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(target),target.id);this.invalidateInterpretation(target.id);}
       }
-      m.status='published';m.version=m.version+1;m.updatedAt=at;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(m),id);if(own)this.store.db.exec('COMMIT');return m;
+      m.status='published';m.version=m.version+1;m.updatedAt=at;this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(m),id);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);if(own)this.store.db.exec('COMMIT');return m;
     }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
   }
   /** An explicit owner correction is original user evidence, never an automatic model overwrite. */
@@ -554,6 +556,7 @@ export class MemoryStore {
       if(persist){
         this.store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memoryId,now,JSON.stringify(saved));this.store.db.prepare('INSERT INTO memory_dependencies(memory_id,evidence_id) VALUES(?,?)').run(memoryId,noteId);
         this.store.db.prepare('UPDATE memories SET json=? WHERE id=?').run(JSON.stringify(current),id);
+        bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
         this.invalidateInterpretation(id);
         committed?.();
       }return [saved!,current];

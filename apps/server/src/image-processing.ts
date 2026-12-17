@@ -101,7 +101,8 @@ export class ImageProcessing {
   }));
   processing.imageControl=this;
   const materials=this.materials();if(materials){
-   const previous=materials.onContextChanged;materials.onContextChanged=(id,cause)=>{previous?.(id,cause);if(cause!=='derived')this.invalidateAttribution(id);};
+   const unsubscribe=materials.invalidation.subscribe('itemUpdated',event=>{if(event.materialId&&event.cause!=='derived')this.invalidateAttribution(event.materialId);});
+   this.unregister.push(async()=>{unsubscribe();});
   }
   for(const kind of ['ocr','understanding','derived'])this.unregister.push(engine.register({kind:'images.'+kind,pool:'images.'+kind,concurrency:()=>this.settings().concurrency,policy:kind==='ocr'?EXECUTION_POLICIES.localProcessing:kind==='understanding'?EXECUTION_POLICIES.modelCall:EXECUTION_POLICIES.deterministic,timeoutMs:()=>kind==='ocr'?this.processing.currentSettings().timeoutMs:kind==='derived'?900000:null,
    resourceKeys:step=>{const endpoint=this.processorEndpoint(step);return ['image-product:'+String(step.input.fingerprint),...(endpoint&&this.processorAdmission.resourceKey(endpoint)===this.processorAdmission.resourceKey(this.media.ocrEndpoint)?[this.processorAdmission.resourceKey(endpoint)]:[])];},validate:step=>this.valid(step),

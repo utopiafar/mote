@@ -29,7 +29,7 @@ data class OwnerQuestion(
 
 object OwnerQuestionModel {
     private val uuid = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-    private val states = setOf("open", "deferred", "answered", "closed", "obsolete")
+    private val states = setOf("open", "deferred", "answered", "closed", "ignored", "auto_resolved_by_identity", "superseded")
 
     private fun keys(obj: JSONObject, allowed: Set<String>, path: String) {
         for (key in obj.keys()) require(key in allowed) { "$path: unknown field '$key'" }
@@ -149,7 +149,9 @@ object OwnerQuestionModel {
         "deferred" -> "稍后处理"
         "answered" -> "已回答"
         "closed" -> "已结束"
-        "obsolete" -> "已失效"
+        "ignored" -> "已忽略"
+        "auto_resolved_by_identity" -> "已按本人身份自动解决"
+        "superseded" -> "已失效"
         else -> state
     }
 }

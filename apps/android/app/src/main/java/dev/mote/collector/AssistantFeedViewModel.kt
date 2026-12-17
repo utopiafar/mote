@@ -228,6 +228,6 @@ internal sealed interface AssistantOpen {
 internal data class AssistantQuestionLink(val id: String, val workId: String, val title: String, val state: String) {
     companion object {
         fun read(row: JSONObject) = AssistantQuestionLink(AssistantJson.id(row), AssistantJson.string(row, "workId").also { require(MoteLink.runId(it)) },
-            AssistantJson.string(row, "title"), AssistantJson.state(row, "state", setOf("open", "deferred", "answered", "closed", "obsolete")))
+            AssistantJson.string(row, "title"), AssistantJson.state(row, "state", setOf("open", "deferred", "answered", "closed", "ignored", "auto_resolved_by_identity", "superseded")))
     }
 }

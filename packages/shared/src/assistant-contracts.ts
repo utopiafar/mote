@@ -64,11 +64,13 @@ export const ownerQuestionProviderRefSchema=z.object({id:z.string().min(1).max(1
 export const ownerQuestionChoiceSchema=z.object({id:z.string().min(1).max(128),label:z.string().min(1).max(500),answer:z.string().min(1).max(6000)}).strict();
 export const ownerQuestionChoicesSchema=z.array(ownerQuestionChoiceSchema).max(8).refine(choices=>new Set(choices.map(choice=>choice.id)).size===choices.length,'Choice IDs must be unique');
 export const ownerQuestionEvidenceSchema=z.object({id:z.string().min(1).max(256),quote:z.string().min(1).max(2000),offset:z.number().int().nonnegative().optional(),ref:z.string().min(1).max(512).optional()}).strict();
-export const ownerQuestionStateSchema=z.enum(['open','deferred','answered','closed','obsolete']);
+export const ownerQuestionResolutionSchema=z.enum(['answered','ignored','auto_resolved_by_identity','superseded']);
+export type OwnerQuestionResolution=z.infer<typeof ownerQuestionResolutionSchema>;
+export const ownerQuestionStateSchema=z.enum(['open','deferred','answered','closed','ignored','auto_resolved_by_identity','superseded']);
 export const ownerQuestionSchema=z.object({
  id:z.string().uuid(),provider:ownerQuestionProviderRefSchema,operationId:z.string().min(1).max(512),workId:z.string().min(1).max(512),
  materialId:z.string().min(1).max(256).optional(),materialRef:z.string().min(1).max(512).optional(),title:z.string().max(500),prompt:z.string().max(6000),reason:z.string().max(2000).optional(),
- evidence:z.array(ownerQuestionEvidenceSchema).max(20),choices:ownerQuestionChoicesSchema,state:ownerQuestionStateSchema,revision:z.number().int().positive(),createdAt:z.string().datetime({offset:true}),updatedAt:z.string().datetime({offset:true}),ignoredAt:z.string().datetime({offset:true}).optional(),
+ evidence:z.array(ownerQuestionEvidenceSchema).max(20),choices:ownerQuestionChoicesSchema,state:ownerQuestionStateSchema,revision:z.number().int().positive(),createdAt:z.string().datetime({offset:true}),updatedAt:z.string().datetime({offset:true}),
  messages:z.array(z.object({role:z.enum(['assistant','user']),text:z.string().max(6000),createdAt:z.string().datetime({offset:true})}).strict()),continuationId:z.string().min(1).max(512).optional(),outcome:z.string().max(6000).optional(),
 }).strict();
 export type OwnerQuestion=z.infer<typeof ownerQuestionSchema>;

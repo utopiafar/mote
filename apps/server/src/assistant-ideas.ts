@@ -20,6 +20,7 @@ import {readOperationProgress} from './operation-projection.js';
 import type {OwnerIdentityService} from './owner-identity.js';
 import type {OwnerQuestions} from './owner-questions.js';
 import {IdeasProjectionRevisions} from './projection-revisions.js';
+import type {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {taskEvidenceIds} from './task-evidence.js';
 import {TaskRecords} from './task-records.js';
@@ -91,10 +92,10 @@ export class AssistantIdeas{
  constructor(
   private readonly store:EvidenceStore,
   private readonly cards:Pick<AssistantCards,'ideaCandidates'|'feedback'>&Partial<Pick<AssistantCards,'startedIdeaCandidates'|'listAutoArchived'|'restoreAutoArchivedCard'>>,
-  private readonly questions:Pick<OwnerQuestions,'page'|'ignoreAll'|'ignoreView'|'markSurfaced'>&Partial<Pick<OwnerQuestions,'authorityEpoch'>>,
+  private readonly questions:Pick<OwnerQuestions,'page'|'ignoreAll'|'ignoreView'|'markSurfaced'>&Partial<Pick<OwnerQuestions,'invalidation'>>,
   private readonly tasks:Pick<AssistantTasks,'get'>,
   private readonly reader:EvidenceReader,
-  private readonly externalAuthorityEpoch?:()=>string,
+  private readonly invalidation?:InvalidationCoordinator,
   private readonly extras?:{
    getSettings?:()=>AssistantSettings;
    ownerIdentity?:Pick<OwnerIdentityService,'get'|'view'|'epoch'>;
@@ -106,11 +107,13 @@ export class AssistantIdeas{
  }
 
  ensureProjectionRevisions():void{
-  this.revisions.ensureTriggers();
+  this.revisions.ensure();
  }
 
  private authorityEpoch():string{
-  return `${this.store.deletionRevision()}:${this.questions.authorityEpoch?.()??0}:${this.reader.authorityEpoch()}:${this.externalAuthorityEpoch?.()??''}:${this.extras?.ownerIdentity?.epoch()??''}`;
+  const coordVersion=this.invalidation?.authorityVersion()??0;
+  const qCoord=this.questions.invalidation&&this.questions.invalidation!==this.invalidation?this.questions.invalidation.authorityVersion():0;
+  return `${this.store.deletionRevision()}:${coordVersion}:${qCoord}:${this.reader.authorityEpoch()}`;
  }
 
  private revisionState(){
@@ -172,7 +175,7 @@ export class AssistantIdeas{
    let cursor:string|undefined;
    do{
     const page=this.questions.page({state:['open','deferred'],limit:100,cursor});
-    const active=page.items.filter(question=>!question.ignoredAt);
+    const active=page.items;
     if(active.length){
      const depsByQuestion=new Map<string,string[]>();
      for(const row of batchDepsStmt.all(JSON.stringify(active.map(question=>question.id))) as {question_id:string;evidence_id:string}[]){

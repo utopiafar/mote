@@ -331,7 +331,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
                 }
             }
             if (!OwnerQuestionModel.canReply(question.state)) {
-                text(MoteI18n.text(if (question.state == "obsolete") "这个问题已失效" else OwnerQuestionModel.stateLabel(question.state)), parent = card)
+                text(MoteI18n.text(if (question.state == "superseded") "这个问题已失效" else OwnerQuestionModel.stateLabel(question.state)), parent = card)
                 continue
             }
             var choiceId: String? = null
@@ -386,7 +386,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
             try {
                 val updated = OwnerQuestionModel.parse(raw)
                 questionAttempts.remove(question.id)
-                if (updated.state == "obsolete") ui.notice(MoteI18n.text("这个问题已失效"))
+                if (updated.state == "superseded") ui.notice(MoteI18n.text("这个问题已失效"))
                 else ui.notice(MoteI18n.text("回答已记录"))
                 detail(workId)
             } catch (error: Exception) {

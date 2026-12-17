@@ -57,7 +57,7 @@ async function resolveChatAbout(api:Api,ref:AboutRef,signal:AbortSignal):Promise
       const question = await api.request<OwnerQuestion>(
         '/api/owner-questions/' + encodeURIComponent(ref.id),{signal});
       if (question.id !== ref.id) throw new Error('Question reference changed');
-      if (question.state === 'obsolete') return {status:'expired',ref};
+      if (question.state === 'superseded') return {status:'expired',ref};
       const prompt = question.prompt?.trim() || undefined;
       const title = question.title?.trim() || prompt || moteText('需要你补充');
       return {status:'ready',ref,title,...(prompt ? {detail:prompt} : {}),question,
@@ -159,7 +159,9 @@ const questionStateLabel = (state:OwnerQuestion['state']) => ({
   deferred: moteText('稍后处理'),
   answered: moteText('已回答'),
   closed: moteText('已结束'),
-  obsolete: moteText('已失效'),
+  ignored: moteText('已忽略'),
+  auto_resolved_by_identity: moteText('已按本人身份自动解决'),
+  superseded: moteText('已失效'),
 }[state]);
 
 /** The reference itself is not a conversation turn; it only appears at the top

@@ -131,7 +131,7 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  assert.equal(node.working.get(node.conversations.get(main.id)),undefined);
  assert.deepEqual((await call('GET','/api/assistant-cards?'+scoped)).items,[]);
  assert.deepEqual((await call('GET','/api/assistant-notifications?'+scoped)).items,[]);
- const currentQuestion=await call('GET','/api/owner-questions/'+question.id);assert.equal(currentQuestion.state,'obsolete');assert.doesNotMatch(JSON.stringify(currentQuestion),/Generated private question/);
+ const currentQuestion=await call('GET','/api/owner-questions/'+question.id);assert.equal(currentQuestion.state,'superseded');assert.doesNotMatch(JSON.stringify(currentQuestion),/Generated private question/);
  const retired=node.store.db.prepare('SELECT id,state,input_json,result_json FROM task_records WHERE operation_id IN (?,?)').all(analysis.operationId,operationId);
  assert.ok(retired.length>=6,'both product snapshots and every batch/item copy must be checked');
  for(const task of retired){

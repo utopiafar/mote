@@ -3,6 +3,7 @@ import type {EvidenceStore as Store} from './evidence-store.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {databaseSavepoints,observeDatabaseTransactions} from './sqlite-database.js';
+import {IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {MEMORY_CHANGE_TABLE,ensureMemoryOperationChangeHook,isMemoryOperationChangeHookInstalled} from './memory-storage-schema.js';
 
 export const operationProjectionSchemaInstallation={
@@ -165,6 +166,11 @@ export function publishStepOperationChanges(db:DatabaseSync,stepId:string){
  const row=db.prepare('SELECT operation_id,ancestors_json,active FROM jobs WHERE id=?').get(stepId) as {operation_id?:string;ancestors_json?:string;active?:number}|undefined;
  if(!row?.operation_id||!row.active)return;
  publishOperationChangeDb(db,row.operation_id);
+ if(row.operation_id.startsWith('assistant-task:')||row.operation_id.startsWith('workflow:assistant:')||row.operation_id.startsWith('task:')){
+  bumpProjectionRevision(db,IDEAS_STARTED_REVISION);
+ }else if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_cards'").get()&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_records'").get()&&db.prepare('SELECT 1 FROM assistant_cards c JOIN task_records t ON t.id=c.accepted_task_id WHERE c.accepted_task_id IS NOT NULL AND t.operation_id=? LIMIT 1').get(row.operation_id)){
+  bumpProjectionRevision(db,IDEAS_STARTED_REVISION);
+ }
  for(const anc of parseAncestors(row.ancestors_json))publishOperationChangeDb(db,anc.op);
 }
 export function currentOperationChangeCursor(store:Store):number{

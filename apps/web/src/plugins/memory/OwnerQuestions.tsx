@@ -34,7 +34,7 @@ function useQuestionForeground(api:Api,path:string){
   return()=>document.removeEventListener('visibilitychange',visibility);
  },[api,path]);
 }
-const stateLabel=(state:OwnerQuestion['state'])=>({open:moteText('待回答'),deferred:moteText('稍后处理'),answered:moteText('已回答'),closed:moteText('已结束'),obsolete:moteText('已失效')}[state]);
+const stateLabel=(state:OwnerQuestion['state'])=>({open:moteText('待回答'),deferred:moteText('稍后处理'),answered:moteText('已回答'),closed:moteText('已结束'),ignored:moteText('已忽略'),auto_resolved_by_identity:moteText('已按本人身份自动解决'),superseded:moteText('已失效')}[state]);
 
 export function OwnerQuestionWorkspace({api,id,onOpen}:{api:Api;id:string;onOpen:(ref:string)=>void}){
   useEffect(()=>()=>{queueMicrotask(()=>{if(readOwnerQuestion(window.location.hash)===null)clearOwnerQuestionListOrigin(api);});},[api]);
@@ -50,7 +50,7 @@ export function OwnerQuestionLinks({api,workId,materialId,operationIds,history=f
   const cursor=paging.api===api&&paging.scope===scope?paging.cursor:undefined;
   const setCursor=(cursor?:string)=>{setPaging({api,scope,cursor});if(standalone)questionVisits.set(api,{filter,cursor});};
   useEffect(()=>{if(standalone)questionVisits.set(api,{filter,cursor});},[api,standalone,filter,cursor]);
-  const path=ownerQuestionListPath({...(workId?{workId}:{}),...(materialId?{materialId}:{}),...(operationScope?{operationIds:JSON.parse(operationScope) as string[]}:{})},cursor,history?(filter==='pending'?'open,deferred':'open,deferred,answered,closed,obsolete'):'open,deferred,closed,answered');
+  const path=ownerQuestionListPath({...(workId?{workId}:{}),...(materialId?{materialId}:{}),...(operationScope?{operationIds:JSON.parse(operationScope) as string[]}:{})},cursor,history?(filter==='pending'?'open,deferred':'open,deferred,answered,closed,ignored,auto_resolved_by_identity,superseded'):'open,deferred,closed,answered');
   const page=useResource<QuestionPage>(api,path,5000);
   useQuestionForeground(api,path);
   const items=page.error===undefined&&Array.isArray(page.data?.items)?page.data.items:[];
@@ -132,7 +132,7 @@ export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:
     {question&&<>
       <div className="owner-question-status">{stateLabel(question.state)}{standalone&&question.materialRef&&<> · <QuestionSource api={api} reference={question.materialRef}/></>}</div>
       {question.reason&&!standalone&&<p className="owner-question-reason">{question.reason}</p>}
-      {(evidence.length>0||question.materialRef)&&<details className="owner-question-evidence"><summary>{moteText(question.state==='obsolete'?'当时引用的片段':'相关原文')}</summary>{standalone&&question.reason&&<p className="owner-question-reason">{question.reason}</p>}{evidence.map(item=><div key={item.id}><blockquote className="owner-question-quote">{item.quote}</blockquote>{item.ref&&<button className="text-button" type="button" onClick={()=>onOpen(item.ref!)}>{moteText('查看原始记录')}<ArrowRight size={14}/></button>}</div>)}{question.materialRef&&<button className="text-button" type="button" onClick={()=>onOpen(question.materialRef!)}>{moteText('打开来源资料')}<ArrowRight size={14}/></button>}</details>}
+      {(evidence.length>0||question.materialRef)&&<details className="owner-question-evidence"><summary>{moteText(question.state==='superseded'?'当时引用的片段':'相关原文')}</summary>{standalone&&question.reason&&<p className="owner-question-reason">{question.reason}</p>}{evidence.map(item=><div key={item.id}><blockquote className="owner-question-quote">{item.quote}</blockquote>{item.ref&&<button className="text-button" type="button" onClick={()=>onOpen(item.ref!)}>{moteText('查看原始记录')}<ArrowRight size={14}/></button>}</div>)}{question.materialRef&&<button className="text-button" type="button" onClick={()=>onOpen(question.materialRef!)}>{moteText('打开来源资料')}<ArrowRight size={14}/></button>}</details>}
       <div className="owner-question-dialogue" aria-live="polite">
         {(question.messages.length?question.messages:question.prompt.trim()?[{role:'assistant' as const,text:question.prompt,createdAt:question.createdAt}]:[]).map((message,index)=><article className={'owner-question-message '+message.role} key={index}><span className="owner-question-role">{message.role==='user'?moteText('你'):'Mote'}</span><p>{message.text}</p></article>)}
       </div>
@@ -141,7 +141,9 @@ export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:
       {question.state==='answered'&&<div className="owner-question-notice" role="status"><strong>{moteText('回答已记录')}</strong>{!assistantTask&&<p>{moteText('回答已记录。到动态查看后续处理。成果通过校验后才会保存。')}</p>}</div>}
       {question.state==='deferred'&&<p className="owner-question-notice" role="status">{moteText('已放到稍后处理，其他工作继续；回来后仍可回答。')}</p>}
       {question.state==='closed'&&<p className="owner-question-notice" role="status">{moteText('已保留资料和不确定性，本次不再追问。')}</p>}
-      {question.state==='obsolete'&&<div className="owner-question-notice" role="status"><strong>{moteText('这个问题已失效')}</strong><p>{moteText(assistantTask?'任务已取消或范围已变，问题已关闭。':'来源或处理版本已变化，这个问题不再接受回答。')}</p></div>}
+      {question.state==='ignored'&&<p className="owner-question-notice" role="status">{moteText('已忽略此问题，关联任务将按客观观察继续并结束等待。')}</p>}
+      {question.state==='auto_resolved_by_identity'&&<p className="owner-question-notice" role="status">{moteText('已根据确认的本人身份自动解决此问题。')}</p>}
+      {question.state==='superseded'&&<div className="owner-question-notice" role="status"><strong>{moteText('这个问题已失效')}</strong><p>{moteText(assistantTask?'任务已取消或范围已变，问题已关闭。':'来源或处理版本已变化，这个问题不再接受回答。')}</p></div>}
       {question.state==='closed'&&!reopened&&<div className="owner-question-actions"><button className="button subtle" type="button" onClick={()=>setReopened(true)}>{moteText('我有新信息了')}</button></div>}
       {showComposer&&<form className="owner-question-form" onSubmit={event=>{event.preventDefault();void reply('answer');}}>
         <div className="owner-question-choices">{question.choices.map(choice=><button type="button" className="button subtle" key={choice.id} disabled={!canReply} aria-pressed={choiceId===choice.id} onClick={()=>{setChoiceId(choice.id);setDraft(choice.answer);}}>{choice.label}</button>)}</div>

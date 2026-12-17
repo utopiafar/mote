@@ -35,7 +35,7 @@ test('unknown stays readable; owner correction changes all projections and fence
   assert.equal(first.attributionContext?.ownerRelation,'unknown');assert.equal(materials.input(first.ref,['body'])?.ready,true);
   const oldAnchors=materials.evidenceIds(first.ref),oldPin=materials.input(first.ref,['body'])!.fingerprint;
   const raw=store.evidence([receipt.id])[0],payloads=store.db.prepare('SELECT hash FROM material_block_payloads').all();
-  const fileArtifacts=store.db.prepare('SELECT * FROM file_artifacts').all();let withdrawn=0;materials.onContextChanged=()=>withdrawn++;
+  const fileArtifacts=store.db.prepare('SELECT * FROM file_artifacts').all();let withdrawn=0;materials.invalidation.subscribe('itemUpdated',()=>withdrawn++);
   const corrected=materials.correctContext(first.id,first.revision,'third_party');
   assert.equal(withdrawn,1);assert.equal(corrected.attributionContext?.basis,'owner_material');assert.equal(corrected.attributionContext?.correction?.version,1);
   assert.equal(materials.read(corrected.ref).text,draft.blocks[0]!.kind==='text'?draft.blocks[0].text+'\n':'');

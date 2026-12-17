@@ -12,6 +12,7 @@ import {requestLocale} from '../i18n.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import {OwnerQuestions,registerOwnerQuestionRoutes} from '../owner-questions.js';
+import type {InvalidationCoordinator} from '../invalidation-coordinator.js';
 import {createInsightServices} from '../plugins/insight-services.js';
 import {insightServiceInputs} from '../insight-service-inputs.js';
 import {insightAssistantFeature,insightFeature} from '../features/insights.js';
@@ -31,10 +32,11 @@ export interface WorkInputDependencies {
   readonly credential:(request:FastifyRequest)=>unknown;
   readonly modelAuthorization:Pick<ModelAuthorizationHost,'manual'>;
   readonly availableModelConnections:()=>ModelConnection[];
+  readonly invalidation?:InvalidationCoordinator;
 }
 
 export function workInputs(dependencies:WorkInputDependencies){
-  const ownerQuestions=new OwnerQuestions(dependencies.store);
+  const ownerQuestions=new OwnerQuestions(dependencies.store,undefined,dependencies.invalidation);
   let quiescing=false,closed=false;
   const inflight=new Set<Promise<unknown>>();
   const runWrite=<T>(task:()=>Promise<T>)=>{

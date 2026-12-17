@@ -348,8 +348,8 @@ test('ID2-04 bulk ignore dismisses the clarifications the surface has seen',asyn
  assert.equal((await f.nav()).count,0);
  const detail=await f.app.inject({url:'/api/owner-questions/'+question.id,headers});
  assert.equal(detail.statusCode,200,detail.body);
- assert.equal(detail.json().state,'open','ignoring the Ideas row does not answer the work question');
- assert.ok(detail.json().ignoredAt);
+ assert.equal(detail.json().state,'ignored','ignoring the Ideas row resolves the question as ignored');
+ assert.equal('ignoredAt' in detail.json(),false);
  assert.deepEqual(f.cards.get(card.id,all).feedback.map(value=>value.action),['ignore']);
 });
 
@@ -373,7 +373,8 @@ test('ID2-04 a clarification created after the read stays even in the same milli
  assert.equal((await f.nav()).count,1);
  const detail=await f.app.inject({url:'/api/owner-questions/'+unseen.id,headers});
  assert.equal(detail.statusCode,200,detail.body);
- assert.equal(detail.json().ignoredAt,undefined);
+ assert.equal(detail.json().state,'open');
+ assert.equal('ignoredAt' in detail.json(),false);
 });
 
 test('ID2-04 two views at the same watermark cannot widen each other\'s bulk ignore',async t=>{
@@ -400,10 +401,10 @@ test('ID2-04 two views at the same watermark cannot widen each other\'s bulk ign
  assert.equal(nav.count,1);
  const shown=await f.app.inject({url:'/api/owner-questions/'+seen.id,headers});
  assert.equal(shown.statusCode,200,shown.body);
- assert.ok(shown.json().ignoredAt);
+ assert.equal(shown.json().state,'ignored');
  const hidden=await f.app.inject({url:'/api/owner-questions/'+unseen.id,headers});
  assert.equal(hidden.statusCode,200,hidden.body);
- assert.equal(hidden.json().ignoredAt,undefined);
+ assert.equal(hidden.json().state,'open');
 });
 
 test('ID2-04 the latest view can dismiss the complete list it displayed',async t=>{
@@ -431,7 +432,7 @@ test('ID2-04 the latest view can dismiss the complete list it displayed',async t
  for(const id of [seen.id,unseen.id]){
   const detail=await f.app.inject({url:'/api/owner-questions/'+id,headers});
   assert.equal(detail.statusCode,200,detail.body);
-  assert.ok(detail.json().ignoredAt);
+  assert.equal(detail.json().state,'ignored');
  }
 });
 
@@ -465,7 +466,8 @@ test('ID2-04 a clarification retained by an older view can be dismissed after re
  assert.equal((await f.nav()).count,0);
  const detail=await f.app.inject({url:'/api/owner-questions/'+unseen.id,headers});
  assert.equal(detail.statusCode,200,detail.body);
- assert.equal(detail.json().ignoredAt,new Date(at+60_000).toISOString());
+ assert.equal(detail.json().state,'ignored');
+ assert.equal(detail.json().updatedAt,new Date(at+60_000).toISOString());
 });
 
 test('ID1-04 a snoozed card stays out of both views until tomorrow at 09:00',async t=>{

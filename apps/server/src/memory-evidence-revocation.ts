@@ -1,6 +1,7 @@
 import type {StoreDatabase} from './sqlite-database.js';
 import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {publishStepOperationChanges} from './operation-projection.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 
 /** Persist terminal `superseded` (or `failed` when another batch genuinely failed)
  * directly onto affected `memory_jobs` and non-running `jobs` rows in the same transaction,
@@ -37,13 +38,14 @@ export function reconcileSupersededMemoryJobs(db:StoreDatabase,batchIds:readonly
       if(activeInput)continue;
     }
     if(hasQuestions){
-      const pendingQuestion=db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=? AND json_extract(json,'$.state') IN ('open','deferred') AND json_extract(json,'$.ignoredAt') IS NULL LIMIT 1").get('memory:'+jobId);
+      const pendingQuestion=db.prepare("SELECT 1 FROM owner_questions WHERE json_extract(json,'$.operationId')=? AND json_extract(json,'$.state') IN ('open','deferred') LIMIT 1").get('memory:'+jobId);
       if(pendingQuestion)continue;
     }
     const failedInput=hasJobs&&Boolean(db.prepare("SELECT 1 FROM jobs WHERE operation_id=? AND kind='memory.input' AND state IN ('blocked','failed','cancelled') LIMIT 1").get('memory:'+jobId));
     if(Number(counts.failed)>0||failedInput){
       if(jobRow.status!=='failed'){
         db.prepare("UPDATE memory_jobs SET json=json_set(json_remove(json,'$.waitReason'),'$.status','failed','$.updatedAt',?) WHERE id=?").run(nowIso,jobId);
+        bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
       }
       continue;
     }
@@ -51,6 +53,7 @@ export function reconcileSupersededMemoryJobs(db:StoreDatabase,batchIds:readonly
       const nextError=jobRow.error_code&&jobRow.error_code.length?jobRow.error_code:reason;
       if(jobRow.status!=='superseded'||jobRow.error_code!==nextError){
         db.prepare("UPDATE memory_jobs SET json=json_set(json_remove(json,'$.waitReason'),'$.status','superseded','$.errorCode',?,'$.updatedAt',?) WHERE id=?").run(nextError,nowIso,jobId);
+        bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
       }
     }
   }

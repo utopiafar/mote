@@ -53,9 +53,9 @@ class OwnerQuestionModelTest {
     }
 
     @Test fun `obsolete and malformed questions are stated without inventing a default`() {
-        val obsolete = OwnerQuestionModel.parse(question("obsolete"))
-        assertEquals("已失效", OwnerQuestionModel.stateLabel(obsolete.state))
-        assertFalse(OwnerQuestionModel.canReply(obsolete.state))
+        val superseded = OwnerQuestionModel.parse(question("superseded"))
+        assertEquals("已失效", OwnerQuestionModel.stateLabel(superseded.state))
+        assertFalse(OwnerQuestionModel.canReply(superseded.state))
         val unknown = question().put("state", "pending")
         assertThrows(IllegalArgumentException::class.java) { OwnerQuestionModel.parse(unknown) }
         val duplicate = question().put("choices", JSONArray()
