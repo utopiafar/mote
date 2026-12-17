@@ -93,8 +93,8 @@ export interface InsightAutoTarget {
   readonly pluginId: string;
   readonly isActive: () => boolean;
   readonly getAutoConfig: () => CommonInsightAutoConfig;
-  readonly resolveTimeZone: () => string;
-  readonly planDay: (date: string, timeZone: string) => InsightAutoDayPlan;
+  readonly resolveTimeZone: () => Promise<string> | string;
+  readonly planDay: (date: string, timeZone: string) => Promise<InsightAutoDayPlan> | InsightAutoDayPlan;
   readonly runAutoDay: (input: {
     date: string;
     timeZone: string;
@@ -180,7 +180,7 @@ export class InsightAutoAnalyzer {
         if (!this.isBackgroundAuthorized()) {
           throw new ExecutionFailure('waiting', 'background_model_authorization_required', BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS);
         }
-        const plan = target.planDay(date, timeZone);
+        const plan = await target.planDay(date, timeZone);
         if (!plan.hasEvidence || plan.ownerLocked) return { skipped: true, reason: 'no_work' };
         if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) return { skipped: true, reason: 'unchanged' };
         try {
@@ -227,14 +227,14 @@ export class InsightAutoAnalyzer {
     if (this.enabled) {
       const intervalMs = Math.max(60_000, options.tickIntervalMs ?? 15 * 60_000);
       this.timer = setInterval(() => {
-        this.scanAll(false);
+        void this.scanAll(false).catch(() => {});
       }, intervalMs);
       this.timer.unref();
 
       const delayMs = Math.max(100, options.startupDelayMs ?? 10_000);
       this.startupTimer = setTimeout(() => {
         this.startupTimer = null;
-        if (!this.closed) this.scanAll(false);
+        if (!this.closed) void this.scanAll(false).catch(() => {});
       }, delayMs);
       this.startupTimer.unref();
     }
@@ -283,12 +283,12 @@ export class InsightAutoAnalyzer {
     return {
       notifyConfigured: () => {
         if (this.enabled && !this.closed && target.isActive() && target.getAutoConfig().autoAnalyze) {
-          this.scanPlugin(target.pluginId, true);
+          void this.scanPlugin(target.pluginId, true).catch(() => {});
         }
       },
       notifyEnabled: () => {
         if (this.enabled && !this.closed && target.getAutoConfig().autoAnalyze) {
-          this.scanPlugin(target.pluginId, false);
+          void this.scanPlugin(target.pluginId, false).catch(() => {});
         }
       },
       notifyDisabled: () => {
@@ -306,17 +306,17 @@ export class InsightAutoAnalyzer {
   }
 
   /** Scan all registered active insight plugins and enqueue due days. Returns count of newly enqueued steps. */
-  scanAll(forceScan = false): number {
+  async scanAll(forceScan = false): Promise<number> {
     if (this.closed) return 0;
     let total = 0;
     for (const pluginId of this.targets.keys()) {
-      total += this.scanPlugin(pluginId, forceScan);
+      total += await this.scanPlugin(pluginId, forceScan);
     }
     return total;
   }
 
   /** Scan one insight plugin across its configured `backfillDays` window (default 30 days). */
-  scanPlugin(pluginId: string, forceScan = false): number {
+  async scanPlugin(pluginId: string, forceScan = false): Promise<number> {
     if (this.closed) return 0;
     const target = this.targets.get(pluginId);
     if (!target || !target.isActive()) return 0;
@@ -336,15 +336,17 @@ export class InsightAutoAnalyzer {
       }
     }
 
-    const timeZone = normalizeTimeZone(target.resolveTimeZone());
+    const timeZone = normalizeTimeZone(await target.resolveTimeZone());
+    if (this.closed || !target.isActive()) return 0;
     const today = localDateKey(new Date(nowMs), timeZone);
     const totalDays = Math.max(1, Math.min(365, cfg.backfillDays));
     let enqueued = 0;
     const operationId = `insight-auto:${pluginId}:${today}`;
 
     for (let offset = 0; offset < totalDays && enqueued < MAX_ENQUEUE_PER_SCAN; offset++) {
+      if (this.closed || !target.isActive()) break;
       const date = offset === 0 ? today : shiftDateKey(today, -offset);
-      const plan = target.planDay(date, timeZone);
+      const plan = await target.planDay(date, timeZone);
       if (!plan.hasEvidence || plan.ownerLocked) continue;
       if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) continue;
       const digest = createHash('sha256').update(`${pluginId}:${date}:${plan.inputHash}`).digest('hex').slice(0, 24);

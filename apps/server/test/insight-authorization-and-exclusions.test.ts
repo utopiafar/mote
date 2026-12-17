@@ -16,6 +16,8 @@ import { FactStreamReader } from '../src/fact-stream.js';
 import { ExecutionEngine } from '../src/execution-engine.js';
 import { InsightAutoAnalyzer } from '../src/plugins/insight-auto-analyzer.js';
 import { ClimateMapStore } from '../src/plugins/climate-map/store.js';
+import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
+import { PluginStorageEngine } from '../src/plugins/plugin-storage.js';
 
 function insertCapture(
   store: EvidenceStore,
@@ -154,7 +156,7 @@ test('T1-0-02 FactStreamReader.windows() buckets records by occurredAt rather th
   assert.equal(windows[0]?.facts[0]?.id, historicalId);
 });
 
-test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, conversation_turns, and memories', t => {
+test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, conversation_turns, and memories', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t1-0-climate-'));
   const store = new EvidenceStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -237,13 +239,21 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
   );
 
   let excludedIds: string[] = ['excluded-src', moteConversationSourceId];
-  const climateStore = new ClimateMapStore(store.db, () => 'UTC', () => excludedIds);
+  const climateStore = new ClimateMapStore(
+    new PluginStorageEngine(store.db).scope('mote.climate-map'),
+    createMoteContextPort({
+      db: store.db,
+      facts: new FactStreamReader(store, { getExcludedSourceIds: () => excludedIds }),
+      defaultTimeZone: () => 'UTC',
+      getExcludedSourceIds: () => excludedIds,
+    }),
+  );
   const allOn = { notes: true, chat: true, calendar: true, recordings: true, captures: true, memories: true };
 
-  const counts = climateStore.countEvidenceByDate('2026-12-10', '2026-12-10', 'UTC', allOn);
+  const counts = await climateStore.countEvidenceByDate('2026-12-10', '2026-12-10', 'UTC', allOn);
   assert.equal(counts.get('2026-12-10'), 2, 'only allowed capture + allowed memory are counted');
 
-  const snapshot = climateStore.gatherDayContext('2026-12-10', 'UTC', allOn);
+  const snapshot = await climateStore.gatherDayContext('2026-12-10', 'UTC', allOn);
   const refs = snapshot.evidence.map(e => e.ref);
   assert.equal(refs.length, 2);
   assert.ok(refs.includes(`capture:${allowedCapId}`));
@@ -256,7 +266,7 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
 
   // Clearing exclusions makes all 6 items visible again (2 captures + 1 turn + 3 memories)
   excludedIds = [];
-  const unfiltered = climateStore.gatherDayContext('2026-12-10', 'UTC', allOn);
+  const unfiltered = await climateStore.gatherDayContext('2026-12-10', 'UTC', allOn);
   assert.equal(unfiltered.evidence.length, 6);
 });
 
@@ -291,7 +301,7 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
     runAutoDay: async () => { runAutoDayCalls++; },
   });
 
-  const queued = analyzer.scanPlugin('test.insight.guard', true);
+  const queued = await analyzer.scanPlugin('test.insight.guard', true);
   assert.equal(queued, 1);
   const stepIds = executor.list({ kind: 'plugin.insight.analyze' }).items.map(s => s.id);
   await executor.drain(stepIds);

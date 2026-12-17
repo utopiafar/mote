@@ -192,7 +192,9 @@ test('P2-02 bundled insight plugins run as real Cordis fibers with atomic route/
     'moteAgent',
     'moteConnectors',
     'moteOutboundExport',
-    'moteFactStream',
+    'moteContext',
+    'moteStorage',
+    'moteIngest',
     'motePluginModel',
     'motePluginJobs',
     'motePluginPages',
@@ -269,7 +271,7 @@ test('P2-02 bundled insight plugins run as real Cordis fibers with atomic route/
   assert.equal((await node.app.inject({ url: '/api/climate-map/month?year=2026&month=12', headers })).statusCode, 503);
   assert.ok(!moteAgent.listTools().some(tool => tool.name === 'climate_map_summary'));
   assert.ok(!node.featureServices.archiveReader.contextTools!({}).flatMap(p => p.descriptors.map(d => d.name)).includes('climate_map_summary'));
-  assert.equal(node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true), 0);
+  assert.equal(await node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true), 0);
 
   const uiPagesDisabled = (await node.app.inject({ url: '/api/ui/plugin-pages', headers })).json() as {
     pages: Array<{ pageId: string; enabled: boolean }>;

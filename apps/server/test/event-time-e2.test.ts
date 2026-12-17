@@ -6,10 +6,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { resolveCaptureEventTime } from '@mote/shared';
 import { EvidenceStore } from '../src/evidence-store.js';
+import { FactStreamReader } from '../src/fact-stream.js';
 import { initializeReadModels } from '../src/read-models.js';
 import { MemoryStore, openMemoryRecords } from '../src/memory.js';
 import { normalizeModelEventTime } from '../src/memory-validation.js';
 import { ClimateMapStore } from '../src/plugins/climate-map/store.js';
+import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
+import { PluginStorageEngine } from '../src/plugins/plugin-storage.js';
 
 function makeTempStore(t: test.TestContext): EvidenceStore {
   const dir = mkdtempSync(join(tmpdir(), 'mote-e2-'));
@@ -157,7 +160,7 @@ test('initializeReadModels idempotently upgrades previously unknown call-recordi
   assert.equal(row.context_at, '2025-04-10T11:30:22.000Z');
 });
 
-test('Memory independent eventTime normalizes partial precisions, supports overlap queries without weakening strict disclosure after/before, and places memories accurately in Climate Map', t => {
+test('Memory independent eventTime normalizes partial precisions, supports overlap queries without weakening strict disclosure after/before, and places memories accurately in Climate Map', async t => {
   const store = makeTempStore(t);
   const memories: MemoryStore = openMemoryRecords(store);
 
@@ -312,14 +315,17 @@ test('Memory independent eventTime normalizes partial precisions, supports overl
 
   // Climate Map places inferred file + inferred memory on 2026-03-04 (not import date 2026-03-20),
   // and places m1 on 2026-03-08 (via independent eventTime, despite validFrom 2026-03-15)!
-  const climate = new ClimateMapStore(store.db, () => 'Asia/Shanghai');
-  const mar04 = climate.getDay('2026-03-04', 'Asia/Shanghai');
+  const climate = new ClimateMapStore(
+    new PluginStorageEngine(store.db).scope('mote.climate-map'),
+    createMoteContextPort({ db: store.db, facts: new FactStreamReader(store), defaultTimeZone: () => 'Asia/Shanghai' }),
+  );
+  const mar04 = await climate.getDay('2026-03-04', 'Asia/Shanghai');
   assert.ok(mar04.evidence.some(e => e.ref === `capture:${capInferred}` && e.timeBasis === 'inferred'), 'inferred file appears on 2026-03-04 with inferred basis');
   assert.ok(mar04.evidence.some(e => e.ref === `memory:${m3.id}` && e.timeBasis === 'inferred'), 'memory from inferred file appears on 2026-03-04 with inferred basis');
 
-  const mar20 = climate.getDay('2026-03-20', 'Asia/Shanghai');
+  const mar20 = await climate.getDay('2026-03-20', 'Asia/Shanghai');
   assert.ok(!mar20.evidence.some(e => e.ref === `capture:${capInferred}`), 'inferred file does not pile onto import day 2026-03-20');
 
-  const mar08 = climate.getDay('2026-03-08', 'Asia/Shanghai');
+  const mar08 = await climate.getDay('2026-03-08', 'Asia/Shanghai');
   assert.ok(mar08.evidence.some(e => e.ref === `memory:${m1.id}` && e.timeBasis === 'occurred'), 'memory with independent eventTime appears on 2026-03-08');
 });

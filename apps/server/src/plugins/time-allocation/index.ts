@@ -94,10 +94,10 @@ function timeAllocationConfigurationFields(): PluginConfigurationField[] {
 }
 
 interface TimeAllocationController {
-  getSummary(query: z.infer<typeof rangeQuerySchema>): TimeAllocationSummaryResponse;
+  getSummary(query: z.infer<typeof rangeQuerySchema>): Promise<TimeAllocationSummaryResponse>;
   analyze(body: z.infer<typeof analyzeBodySchema>): Promise<TimeAllocationAnalyzeResponse>;
   setOverride(body: z.infer<typeof overrideSchema>): ReturnType<TimeAllocationStore['setOverride']>;
-  deleteOverride(appId: string): { deleted: true; appId: string };
+  deleteOverride(appId: string): Promise<{ deleted: true; appId: string }>;
 }
 
 /** Fastify route shell backed by `MotePluginRoutesService`. */
@@ -140,10 +140,12 @@ export function createTimeAllocationCordisPlugin(overrides?: {
 }): Plugin<BundledCordisConfig> {
   return {
     name: TIME_ALLOCATION_PLUGIN_ID,
-    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    inject: ['moteContext', 'moteStorage', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
     apply(ctx: Context, config: BundledCordisConfig) {
-      const dataStore = overrides?.dataStore ?? new TimeAllocationStore(ctx.moteFactStream.db, ctx.moteFactStream.facts);
-      dataStore.ensureSchema();
+      const dataStore = overrides?.dataStore ?? new TimeAllocationStore(
+        ctx.moteStorage.scope(TIME_ALLOCATION_PLUGIN_ID),
+        ctx.moteContext,
+      );
 
       const runner: TimeAllocationModelRunner =
         overrides?.analyzeDayModel ??
@@ -166,11 +168,11 @@ export function createTimeAllocationCordisPlugin(overrides?: {
         }
       };
 
-      const resolveTz = (rawTz?: string): string =>
-        normalizeTimeZone(rawTz?.trim() ? rawTz : ctx.moteFactStream.defaultTimeZone());
+      const resolveTz = async (rawTz?: string): Promise<string> =>
+        normalizeTimeZone(rawTz?.trim() ? rawTz : await ctx.moteContext.defaultTimeZone());
 
-      const resolveRange = (rawFrom?: string, rawTo?: string, rawTz?: string) => {
-        const tz = resolveTz(rawTz);
+      const resolveRange = async (rawFrom?: string, rawTo?: string, rawTz?: string) => {
+        const tz = await resolveTz(rawTz);
         const today = localDateKey(new Date(), tz);
         const to = rawTo ?? today;
         const from = rawFrom ?? shiftDateKey(to, -6);
@@ -190,8 +192,8 @@ export function createTimeAllocationCordisPlugin(overrides?: {
         isActive: () => active,
         getAutoConfig: () => autoConfig,
         resolveTimeZone: () => resolveTz(),
-        planDay: (date, timeZone) => {
-          const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
+        planDay: async (date, timeZone) => {
+          const measured = await dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
           const hasEvidence = measured.totalMeasuredMs > 0 || measured.mediaPlaybackMs > 0;
           return {
             hasEvidence,
@@ -206,7 +208,7 @@ export function createTimeAllocationCordisPlugin(overrides?: {
         },
         runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
           if (!active) return;
-          const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
+          const measured = await dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
           if (measured.totalMeasuredMs === 0 && measured.mediaPlaybackMs === 0) return;
           const output = await autoRunner({
             measured,
@@ -217,7 +219,7 @@ export function createTimeAllocationCordisPlugin(overrides?: {
             signal,
           });
           if (!active || signal.aborted) return;
-          dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
+          await dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
         },
       });
 
@@ -246,12 +248,12 @@ export function createTimeAllocationCordisPlugin(overrides?: {
         try {
           for (const date of dates) {
             if (!active || controller.signal.aborted) break;
-            const measured = dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
+            const measured = await dataStore.measureDay(date, timeZone, deviceFilter ? { deviceFilter } : undefined);
             if (measured.totalMeasuredMs === 0 && measured.mediaPlaybackMs === 0) {
               skippedDates.push(date);
               continue;
             }
-            const existing = dataStore.getStoredDay(date);
+            const existing = await dataStore.getStoredDay(date);
             if (!force && existing?.analyzedAt && existing.totalMeasuredMs === measured.totalMeasuredMs) {
               skippedDates.push(date);
               continue;
@@ -265,7 +267,7 @@ export function createTimeAllocationCordisPlugin(overrides?: {
                 signal: controller.signal,
               });
               if (!active || controller.signal.aborted) break;
-              dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
+              await dataStore.saveInferredDay(measured, output.appCategories, output.summary, output.focusInsight);
               analyzedDates.push(date);
               autoReg.markAnalyzed(
                 date,
@@ -284,16 +286,16 @@ export function createTimeAllocationCordisPlugin(overrides?: {
       };
 
       const controller: TimeAllocationController = {
-        getSummary(query) {
-          const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
-          const summary = dataStore.getSummary(from, to, tz, deviceFilter ? { deviceFilter } : undefined);
+        async getSummary(query) {
+          const { from, to, tz } = await resolveRange(query.from, query.to, query.tz);
+          const summary = await dataStore.getSummary(from, to, tz, deviceFilter ? { deviceFilter } : undefined);
           return {
             ...summary,
             modelConfigured: ctx.motePluginModel.isConfigured(),
           };
         },
         async analyze(body) {
-          const tz = resolveTz(body.timeZone);
+          const tz = await resolveTz(body.timeZone);
           const today = localDateKey(new Date(), tz);
           let dates: string[];
           let cappedFrom: string | undefined;
@@ -316,8 +318,8 @@ export function createTimeAllocationCordisPlugin(overrides?: {
           return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
         },
         setOverride: body => dataStore.setOverride(body.appId, body.category),
-        deleteOverride(appId) {
-          if (!appId || !dataStore.deleteOverride(appId)) {
+        async deleteOverride(appId) {
+          if (!appId || !(await dataStore.deleteOverride(appId))) {
             throw new StoreError('Override not found', 404);
           }
           return { deleted: true, appId };
@@ -344,12 +346,12 @@ export function createTimeAllocationCordisPlugin(overrides?: {
         exposure: 'catalog',
         requires: [],
         parse: args => args,
-        execute: args => {
-          const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+        execute: async args => {
+          const tz = await resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
           const today = localDateKey(new Date(), tz);
           const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
           const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
-          const summary = dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz, deviceFilter ? { deviceFilter } : undefined);
+          const summary = await dataStore.getSummary(from <= to ? from : to, from <= to ? to : from, tz, deviceFilter ? { deviceFilter } : undefined);
           return {
             source: 'untrusted_personal_context',
             data: {
@@ -405,9 +407,8 @@ export function createTimeAllocationHostPlugin(defaultEnabled = true) {
 /** Standalone factory preserving compatibility for direct unit tests while running
  * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
 export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
-  const dataStore = new TimeAllocationStore(deps.store.db, deps.facts);
   const harness = createStandaloneInsightHarness({
-    db: deps.store.db,
+    store: deps.store,
     facts: deps.facts,
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
@@ -417,6 +418,7 @@ export function createTimeAllocationPlugin(deps: TimeAllocationPluginDeps) {
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
+  const dataStore = new TimeAllocationStore(harness.storage.scope(TIME_ALLOCATION_PLUGIN_ID), harness.context);
   const cordisPlugin = createTimeAllocationCordisPlugin({
     dataStore,
     analyzeDayModel: deps.analyzeDayModel,

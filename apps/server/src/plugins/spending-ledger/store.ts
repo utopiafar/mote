@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import {
   SPENDING_CATEGORIES,
   SPENDING_ENTRY_STATUSES,
@@ -9,8 +8,10 @@ import {
   type SpendingEntryStatus,
   type SpendingLedgerEntry,
 } from '@mote/shared/spending-ledger';
-import type { FactStreamReader, NormalizedFact } from '../../fact-stream.js';
+import type { NormalizedFact } from '../../fact-stream.js';
 import { localDateKey, normalizeTimeZone } from '../insight-dates.js';
+import type { MoteContextPort } from '../plugin-context-service.js';
+import type { PluginStorageOp, PluginStorageScope } from '../plugin-storage.js';
 
 export interface SpendingEntryDraft {
   occurredAt: string;
@@ -23,6 +24,17 @@ export interface SpendingEntryDraft {
   evidenceId: string | null;
   evidenceExcerpt: string;
 }
+
+interface StoredSpendingDay {
+  date: string;
+  timeZone: string;
+  analyzedAt: string | null;
+  updatedAt: string;
+}
+
+const NS_ENTRIES = 'entries';
+const NS_ENTRY_INDEX = 'entry_index';
+const NS_DAYS = 'days';
 
 function stableEntryId(date: string, draft: SpendingEntryDraft): string {
   const h = createHash('sha256')
@@ -37,48 +49,46 @@ function stableEntryId(date: string, draft: SpendingEntryDraft): string {
   return 'sp_' + h.slice(0, 24);
 }
 
+function normalizeEntry(raw: SpendingLedgerEntry): SpendingLedgerEntry {
+  const category: SpendingCategory = SPENDING_CATEGORIES.includes(raw.category) ? raw.category : 'other';
+  const status: SpendingEntryStatus = SPENDING_ENTRY_STATUSES.includes(raw.status) ? raw.status : 'detected';
+  return {
+    id: String(raw.id),
+    date: String(raw.date),
+    occurredAt: String(raw.occurredAt),
+    merchant: String(raw.merchant),
+    itemSummary: String(raw.itemSummary ?? ''),
+    amount: Number(raw.amount ?? 0),
+    currency: String(raw.currency ?? 'CNY'),
+    category,
+    channel: String(raw.channel ?? ''),
+    status,
+    evidenceId: raw.evidenceId ? String(raw.evidenceId) : null,
+    evidenceExcerpt: String(raw.evidenceExcerpt ?? ''),
+    source: raw.source === 'owner' ? 'owner' : 'inferred',
+    ownerNote: String(raw.ownerNote ?? ''),
+    createdAt: String(raw.createdAt ?? ''),
+    updatedAt: String(raw.updatedAt ?? ''),
+  };
+}
+
 export class SpendingLedgerStore {
-  private schemaReady = false;
   constructor(
-    private readonly db: DatabaseSync,
-    private readonly facts: FactStreamReader,
+    private readonly storage: PluginStorageScope,
+    private readonly context: MoteContextPort,
   ) {}
 
   ensureSchema(): void {
-    if (this.schemaReady) return;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS plugin_spending_ledger_entries (
-        id TEXT PRIMARY KEY,
-        date TEXT NOT NULL,
-        occurred_at TEXT NOT NULL,
-        merchant TEXT NOT NULL,
-        item_summary TEXT NOT NULL DEFAULT '',
-        amount REAL NOT NULL,
-        currency TEXT NOT NULL DEFAULT 'CNY',
-        category TEXT NOT NULL DEFAULT 'other',
-        channel TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'detected',
-        evidence_id TEXT,
-        evidence_excerpt TEXT NOT NULL DEFAULT '',
-        source TEXT NOT NULL DEFAULT 'inferred',
-        owner_note TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_plugin_sp_entries_date ON plugin_spending_ledger_entries(date, occurred_at DESC);
-      CREATE TABLE IF NOT EXISTS plugin_spending_ledger_days (
-        date TEXT PRIMARY KEY,
-        time_zone TEXT NOT NULL,
-        analyzed_at TEXT,
-        updated_at TEXT NOT NULL
-      );
-    `);
-    this.schemaReady = true;
+    // Backed by host-managed `moteStorage`; no plugin-owned SQLite schema.
   }
 
-  gatherDayFacts(date: string, timeZone: string, options?: { undatedImportPolicy?: 'annotated' | 'exclude' }): NormalizedFact[] {
+  async gatherDayFacts(
+    date: string,
+    timeZone: string,
+    options?: { undatedImportPolicy?: 'annotated' | 'exclude' },
+  ): Promise<NormalizedFact[]> {
     const tz = normalizeTimeZone(timeZone);
-    const { dated, undated } = this.facts.queryDay({
+    const { dated, undated } = await this.context.queryDayFacts({
       date,
       timeZone: tz,
       sources: ['notification', 'ui_page', 'screen', 'note', 'file'],
@@ -89,115 +99,122 @@ export class SpendingLedgerStore {
     return [...dated, ...undated].filter(fact => Boolean(fact.text.trim()));
   }
 
-  isDateAnalyzed(date: string): boolean {
-    this.ensureSchema();
-    const row = this.db
-      .prepare('SELECT analyzed_at FROM plugin_spending_ledger_days WHERE date = ?')
-      .get(date) as { analyzed_at: string | null } | undefined;
-    return Boolean(row?.analyzed_at);
+  async isDateAnalyzed(date: string): Promise<boolean> {
+    const row = await this.storage.get<StoredSpendingDay>(date, NS_DAYS);
+    return Boolean(row?.analyzedAt);
   }
 
-  saveInferredDay(date: string, timeZone: string, drafts: readonly SpendingEntryDraft[], options?: { minAmount?: number }): number {
-    this.ensureSchema();
+  async saveInferredDay(
+    date: string,
+    timeZone: string,
+    drafts: readonly SpendingEntryDraft[],
+    options?: { minAmount?: number },
+  ): Promise<number> {
     const now = new Date().toISOString();
     const minAmount = options?.minAmount && Number.isFinite(options.minAmount) && options.minAmount > 0 ? options.minAmount : 0;
-    let added = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    const existing = await this.storage.list<SpendingLedgerEntry>({
+      namespace: NS_ENTRIES,
+      prefix: `${date}/`,
+      limit: 10_000,
+    });
+    const ops: PluginStorageOp[] = [];
+    const preservedIds = new Set<string>();
+    for (const entry of existing) {
+      const value = normalizeEntry(entry.value);
       // Remove unconfirmed auto-detected entries for this date before inserting fresh detections,
       // while strictly preserving owner-created, confirmed, or ignored entries.
-      this.db.prepare(
-        "DELETE FROM plugin_spending_ledger_entries WHERE date = ? AND source = 'inferred' AND status = 'detected'",
-      ).run(date);
-
-      const existsStmt = this.db.prepare('SELECT 1 FROM plugin_spending_ledger_entries WHERE id = ?');
-      const insertStmt = this.db.prepare(`
-        INSERT INTO plugin_spending_ledger_entries
-        (id, date, occurred_at, merchant, item_summary, amount, currency, category, channel, status, evidence_id, evidence_excerpt, source, owner_note, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'detected', ?, ?, 'inferred', '', ?, ?)
-      `);
-
-      for (const draft of drafts) {
-        if (!Number.isFinite(draft.amount) || draft.amount <= 0 || draft.amount < minAmount) continue;
-        const id = stableEntryId(date, draft);
-        if (existsStmt.get(id)) continue;
-        const category: SpendingCategory = SPENDING_CATEGORIES.includes(draft.category) ? draft.category : 'other';
-        insertStmt.run(
-          id,
-          date,
-          draft.occurredAt,
-          draft.merchant,
-          draft.itemSummary,
-          Math.round(draft.amount * 100) / 100,
-          draft.currency.toUpperCase() || 'CNY',
-          category,
-          draft.channel,
-          draft.evidenceId,
-          draft.evidenceExcerpt,
-          now,
-          now,
-        );
-        added++;
+      if (value.source === 'inferred' && value.status === 'detected') {
+        ops.push({ type: 'delete', namespace: NS_ENTRIES, key: entry.key });
+        ops.push({ type: 'delete', namespace: NS_ENTRY_INDEX, key: value.id });
+      } else {
+        preservedIds.add(value.id);
       }
-
-      this.db.prepare(`
-        INSERT INTO plugin_spending_ledger_days (date, time_zone, analyzed_at, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(date) DO UPDATE SET
-          time_zone = excluded.time_zone,
-          analyzed_at = excluded.analyzed_at,
-          updated_at = excluded.updated_at
-      `).run(date, normalizeTimeZone(timeZone), now, now);
-
-      this.db.exec('COMMIT');
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
     }
+
+    let added = 0;
+    const insertedIds = new Set<string>();
+    for (const draft of drafts) {
+      if (!Number.isFinite(draft.amount) || draft.amount <= 0 || draft.amount < minAmount) continue;
+      const id = stableEntryId(date, draft);
+      if (preservedIds.has(id) || insertedIds.has(id)) continue;
+      const category: SpendingCategory = SPENDING_CATEGORIES.includes(draft.category) ? draft.category : 'other';
+      const record: SpendingLedgerEntry = {
+        id,
+        date,
+        occurredAt: draft.occurredAt,
+        merchant: draft.merchant,
+        itemSummary: draft.itemSummary,
+        amount: Math.round(draft.amount * 100) / 100,
+        currency: draft.currency.toUpperCase() || 'CNY',
+        category,
+        channel: draft.channel,
+        status: 'detected',
+        evidenceId: draft.evidenceId,
+        evidenceExcerpt: draft.evidenceExcerpt,
+        source: 'inferred',
+        ownerNote: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+      ops.push({ type: 'set', namespace: NS_ENTRIES, key: `${date}/${id}`, value: record });
+      ops.push({ type: 'set', namespace: NS_ENTRY_INDEX, key: id, value: date });
+      insertedIds.add(id);
+      added++;
+    }
+
+    const dayRecord: StoredSpendingDay = {
+      date,
+      timeZone: normalizeTimeZone(timeZone),
+      analyzedAt: now,
+      updatedAt: now,
+    };
+    ops.push({ type: 'set', namespace: NS_DAYS, key: date, value: dayRecord });
+    await this.storage.batch(ops);
     return added;
   }
 
-  createOwnerEntry(input: SpendingEntryCreateRequest): SpendingLedgerEntry {
-    this.ensureSchema();
+  async createOwnerEntry(input: SpendingEntryCreateRequest): Promise<SpendingLedgerEntry> {
     const now = new Date().toISOString();
     const id = 'sp_own_' + randomUUID().replace(/-/g, '').slice(0, 18);
     const occurredAt = input.occurredAt ?? `${input.date}T12:00:00.000Z`;
     const category: SpendingCategory = input.category && SPENDING_CATEGORIES.includes(input.category) ? input.category : 'other';
     const currency = (input.currency ?? 'CNY').trim().toUpperCase() || 'CNY';
     const amount = Math.round(input.amount * 100) / 100;
-
-    this.db.prepare(`
-      INSERT INTO plugin_spending_ledger_entries
-      (id, date, occurred_at, merchant, item_summary, amount, currency, category, channel, status, evidence_id, evidence_excerpt, source, owner_note, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', NULL, '', 'owner', ?, ?, ?)
-    `).run(
+    const record: SpendingLedgerEntry = {
       id,
-      input.date,
+      date: input.date,
       occurredAt,
-      input.merchant.trim(),
-      (input.itemSummary ?? '').trim(),
+      merchant: input.merchant.trim(),
+      itemSummary: (input.itemSummary ?? '').trim(),
       amount,
       currency,
       category,
-      (input.channel ?? 'manual').trim(),
-      (input.ownerNote ?? '').trim(),
-      now,
-      now,
-    );
-    return this.getEntry(id)!;
+      channel: (input.channel ?? 'manual').trim(),
+      status: 'confirmed',
+      evidenceId: null,
+      evidenceExcerpt: '',
+      source: 'owner',
+      ownerNote: (input.ownerNote ?? '').trim(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.storage.batch([
+      { type: 'set', namespace: NS_ENTRIES, key: `${record.date}/${id}`, value: record },
+      { type: 'set', namespace: NS_ENTRY_INDEX, key: id, value: record.date },
+    ]);
+    return record;
   }
 
-  getEntry(id: string): SpendingLedgerEntry | null {
-    this.ensureSchema();
-    const row = this.db
-      .prepare('SELECT * FROM plugin_spending_ledger_entries WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapEntry(row) : null;
+  async getEntry(id: string): Promise<SpendingLedgerEntry | null> {
+    if (!id) return null;
+    const date = await this.storage.get<string>(id, NS_ENTRY_INDEX);
+    if (!date) return null;
+    const row = await this.storage.get<SpendingLedgerEntry>(`${date}/${id}`, NS_ENTRIES);
+    return row ? normalizeEntry(row) : null;
   }
 
-  patchEntry(id: string, patch: SpendingEntryPatchRequest): SpendingLedgerEntry | null {
-    this.ensureSchema();
-    const current = this.getEntry(id);
+  async patchEntry(id: string, patch: SpendingEntryPatchRequest): Promise<SpendingLedgerEntry | null> {
+    const current = await this.getEntry(id);
     if (!current) return null;
     const now = new Date().toISOString();
     const next: SpendingLedgerEntry = {
@@ -211,32 +228,39 @@ export class SpendingLedgerStore {
       ownerNote: patch.ownerNote !== undefined ? patch.ownerNote.trim() : current.ownerNote,
       updatedAt: now,
     };
-    this.db.prepare(`
-      UPDATE plugin_spending_ledger_entries
-      SET merchant = ?, item_summary = ?, amount = ?, currency = ?, category = ?, status = ?, owner_note = ?, updated_at = ?
-      WHERE id = ?
-    `).run(next.merchant, next.itemSummary, next.amount, next.currency, next.category, next.status, next.ownerNote, now, id);
+    await this.storage.set(`${current.date}/${id}`, next, NS_ENTRIES);
     return next;
   }
 
-  deleteEntry(id: string): boolean {
-    this.ensureSchema();
-    return Number(this.db.prepare('DELETE FROM plugin_spending_ledger_entries WHERE id = ?').run(id).changes) > 0;
+  async deleteEntry(id: string): Promise<boolean> {
+    if (!id) return false;
+    const date = await this.storage.get<string>(id, NS_ENTRY_INDEX);
+    if (!date) return false;
+    const deleted = await this.storage.delete(`${date}/${id}`, NS_ENTRIES);
+    await this.storage.delete(id, NS_ENTRY_INDEX);
+    return deleted;
   }
 
-  listEntries(from: string, to: string, includeIgnored = true): SpendingLedgerEntry[] {
-    this.ensureSchema();
-    const sql = includeIgnored
-      ? 'SELECT * FROM plugin_spending_ledger_entries WHERE date >= ? AND date <= ? ORDER BY occurred_at DESC, id ASC'
-      : "SELECT * FROM plugin_spending_ledger_entries WHERE date >= ? AND date <= ? AND status != 'ignored' ORDER BY occurred_at DESC, id ASC";
-    const rows = this.db.prepare(sql).all(from, to) as Record<string, unknown>[];
-    return rows.map(row => this.mapEntry(row));
+  async listEntries(from: string, to: string, includeIgnored = true): Promise<SpendingLedgerEntry[]> {
+    const rows = await this.storage.list<SpendingLedgerEntry>({
+      namespace: NS_ENTRIES,
+      gte: `${from}/`,
+      lte: `${to}/\uffff`,
+      limit: 20_000,
+    });
+    const out: SpendingLedgerEntry[] = [];
+    for (const row of rows) {
+      const entry = normalizeEntry(row.value);
+      if (!includeIgnored && entry.status === 'ignored') continue;
+      out.push(entry);
+    }
+    out.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || a.id.localeCompare(b.id));
+    return out;
   }
 
-  getSummary(from: string, to: string, timeZone?: string) {
-    this.ensureSchema();
+  async getSummary(from: string, to: string, timeZone?: string) {
     const tz = normalizeTimeZone(timeZone);
-    const entries = this.listEntries(from, to, true);
+    const entries = await this.listEntries(from, to, true);
     const activeEntries = entries.filter(e => e.status !== 'ignored');
 
     const currencyMap = new Map<string, { currency: string; total: number; count: number }>();
@@ -279,29 +303,6 @@ export class SpendingLedgerStore {
       topMerchants: [...merchantMap.values()].sort((a, b) => b.total - a.total).slice(0, 12),
       dailyTotals: [...dailyMap.values()].sort((a, b) => a.date.localeCompare(b.date)),
       entries,
-    };
-  }
-
-  private mapEntry(row: Record<string, unknown>): SpendingLedgerEntry {
-    const rawCat = String(row.category ?? 'other') as SpendingCategory;
-    const rawStatus = String(row.status ?? 'detected') as SpendingEntryStatus;
-    return {
-      id: String(row.id),
-      date: String(row.date),
-      occurredAt: String(row.occurred_at),
-      merchant: String(row.merchant),
-      itemSummary: String(row.item_summary ?? ''),
-      amount: Number(row.amount ?? 0),
-      currency: String(row.currency ?? 'CNY'),
-      category: SPENDING_CATEGORIES.includes(rawCat) ? rawCat : 'other',
-      channel: String(row.channel ?? ''),
-      status: SPENDING_ENTRY_STATUSES.includes(rawStatus) ? rawStatus : 'detected',
-      evidenceId: row.evidence_id ? String(row.evidence_id) : null,
-      evidenceExcerpt: String(row.evidence_excerpt ?? ''),
-      source: row.source === 'owner' ? 'owner' : 'inferred',
-      ownerNote: String(row.owner_note ?? ''),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
     };
   }
 }

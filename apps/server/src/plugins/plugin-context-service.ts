@@ -89,11 +89,39 @@ function memoryTouchesExcluded(memoryJson: string, excluded: ReadonlySet<string>
   return false;
 }
 
+export interface MoteContextPort {
+  defaultTimeZone(explicit?: string): Promise<string>;
+  excludedSourceIds(): Promise<readonly string[]>;
+  queryFacts(query?: FactStreamQuery): Promise<NormalizedFact[]>;
+  queryDayFacts(query: FactDayQuery): Promise<FactDayResult>;
+  durationFacts(args: { after: string; before: string }): Promise<DurationFact[]>;
+  durationFactsByDay(args: { from: string; to: string; timeZone: string }): Promise<Array<DurationFact & { date: string }>>;
+  factWindows(args?: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number }): Promise<FactWindow[]>;
+  summarizeFactRange(args: { after: string; before: string; deviceId?: string; windowMinutes?: number }): Promise<FactRangeSummary>;
+  queryVisibleCaptures(args: {
+    readonly after: string;
+    readonly before: string;
+    readonly excludeActivityAndDeviceEvents?: boolean;
+    readonly includeText?: boolean;
+    readonly limit?: number;
+  }): Promise<VisibleCaptureSummary[]>;
+  queryConversationTurns(args: {
+    readonly after: string;
+    readonly before: string;
+    readonly limit?: number;
+  }): Promise<ConversationTurnSummary[]>;
+  queryHistoricalMemories(args: {
+    readonly after: string;
+    readonly before: string;
+    readonly limit?: number;
+  }): Promise<HistoricalMemorySummary[]>;
+}
+
 /** Pure async, JSON-serializable, policy-enforcing read-only context facade for
  * Cordis plugins. Enforces `excludedSourceIds`, privacy flags, and currentness
  * without ever exposing a raw SQLite handle. In Phase 2 (T4-2), its internals
  * switch directly to `ContextReadService` with zero plugin API changes. */
-export class MoteContextService extends Service {
+export class MoteContextService extends Service implements MoteContextPort {
   private readonly db: DatabaseSync;
   private readonly facts: FactStreamReader;
   private readonly resolveTz: (explicit?: string) => string;
@@ -184,19 +212,54 @@ export class MoteContextService extends Service {
     readonly after: string;
     readonly before: string;
     readonly excludeActivityAndDeviceEvents?: boolean;
+    readonly includeText?: boolean;
     readonly limit?: number;
   }): Promise<VisibleCaptureSummary[]> {
     if (!this.hasTable('captures')) return [];
     const excluded = this.readExcluded();
     const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
+    const includeText = args.includeText !== false;
     const clauses = this.visibleCaptureClauses(excludeActivity);
     const params: (string | number)[] = [args.after, args.before];
     if (excluded.length) {
       clauses.push(`COALESCE(json_extract(captures.json, '$.provenance.sourceId'), 'device:' || captures.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
       params.push(...excluded);
     }
-    const limit = Math.max(1, Math.min(20000, args.limit ?? 10000));
+    const limit = Math.max(1, Math.min(100_000, args.limit ?? 10_000));
     params.push(limit);
+    if (!includeText) {
+      const rows = this.db.prepare(`
+        SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis,
+          json_extract(json, '$.source') AS src, mime,
+          json_extract(json, '$.provenance.document.contentRole') AS content_role
+        FROM captures
+        WHERE COALESCE(context_end, context_at, captured_at) >= ?
+          AND COALESCE(context_at, captured_at) < ?
+          AND ${clauses.join(' AND ')}
+        ORDER BY COALESCE(context_at, captured_at) ASC
+        LIMIT ?
+      `).all(...params) as Array<{
+        id: string;
+        ts: string;
+        basis: string | null;
+        src: string | null;
+        mime: string | null;
+        content_role: string | null;
+      }>;
+      return rows.map(row => ({
+        id: row.id,
+        timestamp: row.ts,
+        eventTimeBasis: normalizeBasis(row.basis, 'observed'),
+        source: row.src ?? 'screen',
+        mime: row.mime,
+        contentRole: row.content_role,
+        appName: '',
+        windowTitle: '',
+        ocrText: '',
+        summary: null,
+        mood: '',
+      }));
+    }
     const stmt = this.db.prepare(`
       SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, mime, summary, json
       FROM captures
@@ -253,7 +316,7 @@ export class MoteContextService extends Service {
   }): Promise<ConversationTurnSummary[]> {
     const excluded = new Set(this.readExcluded());
     if (excluded.has(moteConversationSourceId) || !this.hasTable('conversation_turns')) return [];
-    const limit = Math.max(1, Math.min(5000, args.limit ?? 2000));
+    const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
     const rows = this.db.prepare(`
       SELECT id, json_extract(json, '$.createdAt') AS ts, json
       FROM conversation_turns
@@ -294,7 +357,7 @@ export class MoteContextService extends Service {
       ? ` AND NOT EXISTS (SELECT 1 FROM memory_dependencies md JOIN captures c ON c.id = md.evidence_id WHERE md.memory_id = memories.id AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
       : '';
     const depParams = depExclude ? excluded : [];
-    const limit = Math.max(1, Math.min(5000, args.limit ?? 2000));
+    const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
     const rows = this.db.prepare(`
       SELECT id, created_at, sort_at, event_start, event_time_basis,
         json_extract(json, '$.eventTime.start') AS event_time_start,
@@ -342,4 +405,11 @@ export class MoteContextService extends Service {
     }
     return out;
   }
+}
+
+/** Create a standalone `MoteContextPort` bound to a fresh ephemeral Cordis `Context`
+ * for unit tests and direct plugin harnesses without exposing `DatabaseSync` to plugins. */
+export function createMoteContextPort(deps: MoteContextServiceDeps): MoteContextPort {
+  const ctx = new Context();
+  return new MoteContextService(ctx, deps);
 }

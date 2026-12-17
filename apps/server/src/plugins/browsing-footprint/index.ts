@@ -97,10 +97,10 @@ function browsingConfigurationFields(): PluginConfigurationField[] {
 }
 
 interface BrowsingFootprintController {
-  getSummary(query: z.infer<typeof rangeQuerySchema>): BrowsingFootprintSummaryResponse;
-  listItems(query: z.infer<typeof rangeQuerySchema>): { items: ReturnType<BrowsingFootprintStore['listItems']> };
+  getSummary(query: z.infer<typeof rangeQuerySchema>): Promise<BrowsingFootprintSummaryResponse>;
+  listItems(query: z.infer<typeof rangeQuerySchema>): Promise<{ items: Awaited<ReturnType<BrowsingFootprintStore['listItems']>> }>;
   analyze(body: z.infer<typeof analyzeBodySchema>): Promise<BrowsingAnalyzeResponse>;
-  deleteItem(id: string): { deleted: true; id: string };
+  deleteItem(id: string): Promise<{ deleted: true; id: string }>;
 }
 
 /** Fastify route shell backed by `MotePluginRoutesService`. */
@@ -143,10 +143,12 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
 }): Plugin<BundledCordisConfig> {
   return {
     name: BROWSING_FOOTPRINT_PLUGIN_ID,
-    inject: ['moteFactStream', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
+    inject: ['moteContext', 'moteStorage', 'motePluginModel', 'motePluginRoutes', 'motePluginPages', 'motePluginJobs', 'moteAgent'],
     apply(ctx: Context, config: BundledCordisConfig) {
-      const dataStore = overrides?.dataStore ?? new BrowsingFootprintStore(ctx.moteFactStream.db, ctx.moteFactStream.facts);
-      dataStore.ensureSchema();
+      const dataStore = overrides?.dataStore ?? new BrowsingFootprintStore(
+        ctx.moteStorage.scope(BROWSING_FOOTPRINT_PLUGIN_ID),
+        ctx.moteContext,
+      );
 
       const runner: BrowsingModelRunner =
         overrides?.analyzeDayModel ??
@@ -171,11 +173,11 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
         }
       };
 
-      const resolveTz = (rawTz?: string): string =>
-        normalizeTimeZone(rawTz?.trim() ? rawTz : ctx.moteFactStream.defaultTimeZone());
+      const resolveTz = async (rawTz?: string): Promise<string> =>
+        normalizeTimeZone(rawTz?.trim() ? rawTz : await ctx.moteContext.defaultTimeZone());
 
-      const resolveRange = (rawFrom?: string, rawTo?: string, rawTz?: string) => {
-        const tz = resolveTz(rawTz);
+      const resolveRange = async (rawFrom?: string, rawTo?: string, rawTz?: string) => {
+        const tz = await resolveTz(rawTz);
         const today = localDateKey(new Date(), tz);
         const to = rawTo ?? today;
         const from = rawFrom ?? shiftDateKey(to, -6);
@@ -195,8 +197,8 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
         isActive: () => active,
         getAutoConfig: () => autoConfig,
         resolveTimeZone: () => resolveTz(),
-        planDay: (date, timeZone) => {
-          const dayFacts = dataStore.gatherDayFacts(date, timeZone, { includeMedia, excludedApps });
+        planDay: async (date, timeZone) => {
+          const dayFacts = await dataStore.gatherDayFacts(date, timeZone, { includeMedia, excludedApps });
           return {
             hasEvidence: dayFacts.length > 0,
             evidenceIds: dayFacts.map(f => f.id),
@@ -205,7 +207,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
         },
         runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
           if (!active) return;
-          const dayFacts = dataStore.gatherDayFacts(date, timeZone, { includeMedia, excludedApps });
+          const dayFacts = await dataStore.gatherDayFacts(date, timeZone, { includeMedia, excludedApps });
           if (!dayFacts.length) return;
           const output = await autoRunner({
             date,
@@ -218,9 +220,9 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
             signal,
           });
           if (!active || signal.aborted) return;
-          dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest);
+          await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest);
           const cutoff = shiftDateKey(localDateKey(new Date(), timeZone), -retentionDays);
-          dataStore.pruneOlderThan(cutoff);
+          await dataStore.pruneOlderThan(cutoff);
         },
       });
 
@@ -253,12 +255,12 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
         try {
           for (const date of dates) {
             if (!active || controller.signal.aborted) break;
-            const existing = dataStore.getDigest(date);
+            const existing = await dataStore.getDigest(date);
             if (!force && existing?.analyzedAt) {
               skippedDates.push(date);
               continue;
             }
-            const dayFacts = dataStore.gatherDayFacts(date, timeZone, { includeMedia, excludedApps });
+            const dayFacts = await dataStore.gatherDayFacts(date, timeZone, { includeMedia, excludedApps });
             if (!dayFacts.length) {
               skippedDates.push(date);
               continue;
@@ -276,7 +278,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
                   })
                 : inferBrowsingHeuristic(dayFacts);
               if (!active || controller.signal.aborted) break;
-              const saved = dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest);
+              const saved = await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest);
               itemsSaved += saved.length;
               analyzedDates.push(date);
               autoReg.markAnalyzed(
@@ -296,20 +298,20 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
       };
 
       const controller: BrowsingFootprintController = {
-        getSummary(query) {
-          const { from, to, tz } = resolveRange(query.from, query.to, query.tz);
-          const summary = dataStore.getSummary(from, to, tz);
+        async getSummary(query) {
+          const { from, to, tz } = await resolveRange(query.from, query.to, query.tz);
+          const summary = await dataStore.getSummary(from, to, tz);
           return {
             ...summary,
             modelConfigured: ctx.motePluginModel.isConfigured(),
           };
         },
-        listItems(query) {
-          const { from, to } = resolveRange(query.from, query.to, query.tz);
-          return { items: dataStore.listItems({ from, to, appId: query.appId, kind: query.kind, limit: query.limit }) };
+        async listItems(query) {
+          const { from, to } = await resolveRange(query.from, query.to, query.tz);
+          return { items: await dataStore.listItems({ from, to, appId: query.appId, kind: query.kind, limit: query.limit }) };
         },
         async analyze(body) {
-          const tz = resolveTz(body.timeZone);
+          const tz = await resolveTz(body.timeZone);
           const today = localDateKey(new Date(), tz);
           let dates: string[];
           let cappedFrom: string | undefined;
@@ -331,8 +333,8 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
           const res = await analyzeDates(dates, tz, Boolean(body.force));
           return truncatedDays > 0 ? { ...res, cappedFrom, truncatedDays } : res;
         },
-        deleteItem(id) {
-          if (!id || !dataStore.deleteItem(id)) {
+        async deleteItem(id) {
+          if (!id || !(await dataStore.deleteItem(id))) {
             throw new StoreError('Browsing footprint item not found', 404);
           }
           return { deleted: true, id };
@@ -361,19 +363,19 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
         exposure: 'catalog',
         requires: [],
         parse: args => args,
-        execute: args => {
-          const tz = resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
+        execute: async args => {
+          const tz = await resolveTz(typeof args.timeZone === 'string' ? args.timeZone : undefined);
           const today = localDateKey(new Date(), tz);
           const to = typeof args.to === 'string' && isValidDateKey(args.to) ? args.to : today;
           const from = typeof args.from === 'string' && isValidDateKey(args.from) ? args.from : shiftDateKey(to, -6);
           const start = from <= to ? from : to;
           const end = from <= to ? to : from;
-          const summary = dataStore.getSummary(start, end, tz);
+          const summary = await dataStore.getSummary(start, end, tz);
           const kind = typeof args.kind === 'string' && (BROWSING_ITEM_KINDS as readonly string[]).includes(args.kind)
             ? (args.kind as BrowsingItemKind)
             : undefined;
           const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.min(100, Math.trunc(args.limit))) : 40;
-          const items = dataStore.listItems({ from: start, to: end, kind, limit });
+          const items = await dataStore.listItems({ from: start, to: end, kind, limit });
           return {
             source: 'untrusted_personal_context',
             data: {
@@ -430,9 +432,8 @@ export function createBrowsingFootprintHostPlugin(defaultEnabled = true) {
 /** Standalone factory preserving compatibility for direct unit tests while running
  * the exact same Cordis plugin and `fiber.dispose()` lifecycle locally. */
 export function createBrowsingFootprintPlugin(deps: BrowsingFootprintPluginDeps) {
-  const dataStore = new BrowsingFootprintStore(deps.store.db, deps.facts);
   const harness = createStandaloneInsightHarness({
-    db: deps.store.db,
+    store: deps.store,
     facts: deps.facts,
     defaultTimeZone: deps.defaultTimeZone,
     owner: deps.owner,
@@ -442,6 +443,7 @@ export function createBrowsingFootprintPlugin(deps: BrowsingFootprintPluginDeps)
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
+  const dataStore = new BrowsingFootprintStore(harness.storage.scope(BROWSING_FOOTPRINT_PLUGIN_ID), harness.context);
   const cordisPlugin = createBrowsingFootprintCordisPlugin({
     dataStore,
     analyzeDayModel: deps.analyzeDayModel,
