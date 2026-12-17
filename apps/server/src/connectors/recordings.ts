@@ -1,3 +1,4 @@
+import {scheduler} from '../scheduler.js';
 import {EXECUTION_POLICIES} from '../execution-policy.js';
 import {recordingResources,type RecordingContext} from './recording-context.js';
 import {z} from 'zod';
@@ -36,7 +37,7 @@ class RecordingRuntime {
  private readonly file:PrivateFile<Saved>;
  private readonly execution:RecordingContext['engine'];
  private disposers:(()=>Promise<void>)[]=[];
- private timer?:ReturnType<typeof setInterval>;
+ private timer?:()=>void;
  private initialized=false;private syncIntervalMs?:number;
  private closed=false;private closePromise?:Promise<void>;private tasks=new Set<Promise<unknown>>();
  private error?:string;private bindingRevision=0;private bindingController=new AbortController();private bindingMutations:Promise<unknown>=Promise.resolve();
@@ -77,9 +78,9 @@ class RecordingRuntime {
   // This wake also drives durable retries; retain the existing five-minute ceiling.
   const interval=Math.max(1000,Math.min(intervalMs,300000));
   if(this.timer&&this.syncIntervalMs===interval)return;
-  if(this.timer)clearInterval(this.timer);this.timer=undefined;this.syncIntervalMs=interval;
+  this.timer?.();this.timer=undefined;this.syncIntervalMs=interval;
   if(!this.initialized||this.closed)return;
-  this.timer=setInterval(()=>{void this.tick().catch(()=>{this.error='recording_sync_failed';});},interval);this.timer.unref();
+  this.timer=scheduler.register(`connector.recordings.${this.provider.id}`,interval,()=>{return this.tick().catch(()=>{this.error='recording_sync_failed';});});
  }
  private observe(phase:Phase|'decode'|'publish',state:'started'|'completed'|'failed',step:ExecutionStep,extra:{count?:number;bytes?:number;durationMs?:number}={}){
   this.ctx.diagnostics?.record(`source.${state}`,{operation:`recording_${phase}`,attempt:step.attempts,...extra},state==='failed'?'warn':'info');
@@ -233,7 +234,7 @@ class RecordingRuntime {
  close(){
   if(this.closePromise)return this.closePromise;
   this.closed=true;this.closePromise=Promise.resolve().then(()=>this.finishClose());
-  this.bindingRevision++;this.bindingController.abort();clearInterval(this.timer);this.timer=undefined;
+  this.bindingRevision++;this.bindingController.abort();this.timer?.();this.timer=undefined;
   return this.closePromise;
  }
  private async finishClose(){

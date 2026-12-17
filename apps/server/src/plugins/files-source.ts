@@ -1,3 +1,4 @@
+import {scheduler} from '../scheduler.js';
 import {randomBytes} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
@@ -137,13 +138,13 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
   if(!Number.isSafeInteger(sweepIntervalMs)||sweepIntervalMs<0)throw new StoreError('Invalid file sweep interval');
   let phase:'created'|'prepared'|'active'|'quiescing'|'stopped'|'disposed'='created';
   let files:FileStore|undefined,evidence:FileEvidence|undefined,attachments:FileAttachments|undefined,reader:FileRawReader|undefined;
-  let playback:PlaybackGrants|undefined,timer:ReturnType<typeof setInterval>|undefined,closing:Promise<void>|undefined,mounted=false;
+  let playback:PlaybackGrants|undefined,timer:(()=>void)|undefined,closing:Promise<void>|undefined,mounted=false;
   const unavailable=()=>new StoreError('Files source is unavailable',503);
   const currentAssembly=()=>{
     if(!files||!playback)throw unavailable();
     return {files,playback};
   };
-  const stopTimer=()=>{if(timer){clearInterval(timer);timer=undefined;}};
+  const stopTimer=()=>{if(timer){timer();timer=undefined;}};
   const closeOnce=()=>closing??=(async()=>{
     stopTimer();playback?.retire();
     const errors:unknown[]=[];
@@ -183,8 +184,7 @@ export function createFilesSource(dependencies:FilesSourceDependencies,options:F
       if(phase!=='prepared')throw unavailable();
       phase='active';
       if(sweepIntervalMs>0){
-        timer=setInterval(()=>{try{files?.sweep();}catch{/* the next tick retries; failures stay observable at close/health */}},sweepIntervalMs);
-        (timer as unknown as {unref?:()=>unknown}).unref?.();
+        timer=scheduler.register('plugin.files-source.sweep',sweepIntervalMs,()=>{files?.sweep();});
       }
     },
     quiesce(_reason?:StopReason){

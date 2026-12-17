@@ -1,3 +1,4 @@
+import {scheduler} from '../scheduler.js';
 import { moteText } from '../i18n.js';
 import {createHash,randomBytes} from 'node:crypto';
 import type {Credentials} from 'google-auth-library';
@@ -83,7 +84,7 @@ export class GoogleCalendarConnector {
   private pending=new Map<string,{verifier:string;expires:number;mode:'read'|'write'}>();
   private running?:Promise<{imported:number;duplicates:number;calendars:number}>;
   private sequence:Promise<unknown>=Promise.resolve();
-  private closed=false;private timer?:ReturnType<typeof setInterval>;private abort=new AbortController();
+  private closed=false;private timer?:()=>void;private abort=new AbortController();
   private calendarGeneration=0;private calendarAbort=new AbortController();private calendarChanging=0;
   private calendarWrites=new Set<Promise<ConnectorActionReceipt>>();
   private initialized=false;private syncIntervalMs?:number;
@@ -119,9 +120,9 @@ export class GoogleCalendarConnector {
   configureSyncInterval(intervalMs:number){
     const interval=Math.max(60000,intervalMs);
     if(this.timer&&this.syncIntervalMs===interval)return;
-    if(this.timer)clearInterval(this.timer);this.timer=undefined;this.syncIntervalMs=interval;
+    this.timer?.();this.timer=undefined;this.syncIntervalMs=interval;
     if(!this.initialized||this.closed||!this.configured)return;
-    this.timer=setInterval(()=>{if(this.saved.calendars.length&&!this.closed)void this.sync().catch(()=>{});},interval);this.timer.unref();
+    this.timer=scheduler.register('connector.google-calendar.sync',interval,()=>{if(this.saved.calendars.length&&!this.closed)return this.sync();});
   }
   private oauth():GoogleOAuth {
     return createGoogleOAuth(this.ctx.configuration,this.dependencies);
@@ -403,5 +404,5 @@ export class GoogleCalendarConnector {
     }catch(error){this.code=error instanceof ConnectorError?error.code:'google_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';for(const c of this.saved.calendars)if(this.ctx.sources.getSource(this.sourceId(c.id)).enabled)this.ctx.sources.reportStatus(this.sourceId(c.id),{state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError('google_sync_failed',502);}
   }
   disconnect(){return this.changeCalendarScope(async()=>{for(const c of this.saved.calendars)this.ctx.sources.update(this.sourceId(c.id),{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{},calendars:[],checkpoints:{}};this.state='idle';this.code=undefined;return this.status();});}
-  async close(){this.closed=true;this.invalidateCalendarActions();if(this.timer)clearInterval(this.timer);this.timer=undefined;this.pending.clear();this.abort.abort();await this.sequence;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}
+  async close(){this.closed=true;this.invalidateCalendarActions();this.timer?.();this.timer=undefined;this.pending.clear();this.abort.abort();await this.sequence;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}
 }
