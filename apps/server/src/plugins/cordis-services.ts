@@ -10,6 +10,9 @@ import type { FeatureRoute } from '../features/index.js';
 import type { ServerRouteRegistry } from '../foundation.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
 import type { InsightAutoAnalyzer, InsightAutoRegistration, InsightAutoTarget } from './insight-auto-analyzer.js';
+import { MoteContextService } from './plugin-context-service.js';
+import type { PluginCircuitBreaker } from './plugin-guardrails.js';
+import { MotePluginStorageService } from './plugin-storage.js';
 import type { OutboundExportDescriptor } from './service-plugin-loader.js';
 
 export interface CordisPluginPageEntry {
@@ -52,15 +55,63 @@ export interface CordisFactStreamDeps {
   readonly getExcludedSourceIds?: () => readonly string[];
 }
 
+export interface PluginHttpRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly query: Readonly<Record<string, string | readonly string[] | undefined>>;
+  readonly body: unknown;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+}
+
+export interface PluginHttpResponse {
+  readonly status?: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+}
+
+export interface PluginEndpointRegistration {
+  readonly method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  readonly path: string;
+  readonly handler: (request: PluginHttpRequest) => Promise<PluginHttpResponse> | PluginHttpResponse;
+}
+
 export interface CordisPluginRoutesDeps {
   readonly ownerGuard: (request: FastifyRequest) => void;
   readonly routeRegistry?: Pick<ServerRouteRegistry, 'add'>;
+  readonly circuitBreaker?: PluginCircuitBreaker;
+}
+
+export interface CordisPluginIngestDeps {
+  readonly submitCapture?: (input: Record<string, unknown>) => Promise<{ readonly id: string; readonly duplicate: boolean }>;
+}
+
+/** Pure async, JSON-serializable ingest port for Cordis plugins.
+ * In Phase 2 (T4-1), this forwards directly to `IngestPipeline.ingest()`. */
+export class MotePluginIngestService extends Service {
+  private readonly deps: CordisPluginIngestDeps;
+
+  constructor(ctx: Context, deps: CordisPluginIngestDeps = {}) {
+    super(ctx, 'moteIngest');
+    this.deps = deps;
+  }
+
+  async submitCapture(input: Record<string, unknown>): Promise<{ readonly id: string; readonly duplicate: boolean }> {
+    if (!this.deps.submitCapture) {
+      throw new StoreError('Plugin ingest service is unavailable', 503);
+    }
+    return this.deps.submitCapture(input);
+  }
 }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     moteConnectors: MoteConnectorsService;
     moteOutboundExport: MoteOutboundExportService;
+    moteContext: MoteContextService;
+    moteStorage: MotePluginStorageService;
+    moteIngest: MotePluginIngestService;
+    /** Legacy service retained temporarily until T2-2 migrates the 4 bundled insight plugins to `moteContext` + `moteStorage`. */
     moteFactStream: MoteFactStreamService;
     motePluginModel: MotePluginModelService;
     motePluginJobs: MotePluginJobsService;
@@ -245,10 +296,12 @@ export class MotePluginModelService extends Service {
 /** Cordis host service wrapping `InsightAutoAnalyzer` with automatic `ctx.effect` teardown. */
 export class MotePluginJobsService extends Service {
   private readonly analyzer?: InsightAutoAnalyzer;
+  private readonly circuitBreaker?: PluginCircuitBreaker;
 
-  constructor(ctx: Context, analyzer?: InsightAutoAnalyzer) {
+  constructor(ctx: Context, analyzer?: InsightAutoAnalyzer, circuitBreaker?: PluginCircuitBreaker) {
     super(ctx, 'motePluginJobs');
     this.analyzer = analyzer;
+    this.circuitBreaker = circuitBreaker;
   }
 
   registerInsightAuto(target: InsightAutoTarget): InsightAutoRegistration {
@@ -261,7 +314,14 @@ export class MotePluginJobsService extends Service {
         dispose() {},
       };
     }
-    const registration = this.analyzer.register(target);
+    const breaker = this.circuitBreaker;
+    const guardedTarget: InsightAutoTarget = breaker
+      ? {
+          ...target,
+          runAutoDay: input => breaker.run(target.pluginId, 'insight.auto', () => target.runAutoDay(input)),
+        }
+      : target;
+    const registration = this.analyzer.register(guardedTarget);
     this.ctx.effect(() => () => {
       registration.dispose();
     }, `motePluginJobs:${target.pluginId}`);
@@ -308,11 +368,46 @@ export class MotePluginPagesService extends Service {
 export class MotePluginRoutesService extends Service {
   private readonly activeFeatures = new Set<string>();
   private readonly controllers = new Map<string, unknown>();
+  private readonly endpoints = new Map<string, { readonly pluginId: string; readonly registration: PluginEndpointRegistration }>();
   private readonly deps: CordisPluginRoutesDeps;
 
   constructor(ctx: Context, deps: CordisPluginRoutesDeps) {
     super(ctx, 'motePluginRoutes');
     this.deps = deps;
+  }
+
+  /** Register a pure async, serializable HTTP endpoint scoped to the plugin's fiber
+   * and guarded by the host's `PluginCircuitBreaker` (no raw Fastify handles). */
+  registerEndpoint(pluginId: string, registration: PluginEndpointRegistration): () => void {
+    const key = `${registration.method}:${registration.path}`;
+    const entry = { pluginId, registration };
+    return this.ctx.effect(() => {
+      this.endpoints.set(key, entry);
+      return () => {
+        if (this.endpoints.get(key) === entry) {
+          this.endpoints.delete(key);
+        }
+      };
+    }, `motePluginRoutes:endpoint:${pluginId}:${key}`);
+  }
+
+  listEndpoints(pluginId?: string): readonly PluginEndpointRegistration[] {
+    const out: PluginEndpointRegistration[] = [];
+    for (const entry of this.endpoints.values()) {
+      if (!pluginId || entry.pluginId === pluginId) out.push(entry.registration);
+    }
+    return Object.freeze(out);
+  }
+
+  async invokeEndpoint(request: PluginHttpRequest): Promise<PluginHttpResponse> {
+    const key = `${request.method.toUpperCase()}:${request.path}`;
+    const entry = this.endpoints.get(key);
+    if (!entry) {
+      throw new StoreError('Plugin endpoint not found', 404);
+    }
+    const breaker = this.deps.circuitBreaker;
+    const run = () => entry.registration.handler(request);
+    return breaker ? breaker.run(entry.pluginId, `route:${key}`, run) : run();
   }
 
   ownerGuard(request: FastifyRequest): void {
@@ -388,10 +483,15 @@ export interface InsightCordisServiceDeps {
   readonly model: CordisHostModelDeps;
   readonly autoAnalyzer?: InsightAutoAnalyzer;
   readonly routes: CordisPluginRoutesDeps;
+  readonly ingest?: CordisPluginIngestDeps;
+  readonly circuitBreaker?: PluginCircuitBreaker;
 }
 
-/** Stage 2: install bundled-plugin Cordis services (FactStream, Model, Jobs, Pages, Routes). */
+/** Stage 2: install bundled-plugin Cordis services (Context, Storage, Ingest, FactStream, Model, Jobs, Pages, Routes). */
 export async function installInsightCordisHostServices(ctx: Context, deps: InsightCordisServiceDeps) {
+  let context!: MoteContextService;
+  let storage!: MotePluginStorageService;
+  let ingest!: MotePluginIngestService;
   let factStream!: MoteFactStreamService;
   let model!: MotePluginModelService;
   let jobs!: MotePluginJobsService;
@@ -400,14 +500,17 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
   await ctx.plugin({
     name: 'mote.host.insight-cordis-services',
     apply(child) {
+      context = new MoteContextService(child, deps.factStream);
+      storage = new MotePluginStorageService(child, deps.factStream.db);
+      ingest = new MotePluginIngestService(child, deps.ingest);
       factStream = new MoteFactStreamService(child, deps.factStream);
       model = new MotePluginModelService(child, deps.model);
-      jobs = new MotePluginJobsService(child, deps.autoAnalyzer);
+      jobs = new MotePluginJobsService(child, deps.autoAnalyzer, deps.circuitBreaker);
       pages = new MotePluginPagesService(child);
-      routes = new MotePluginRoutesService(child, deps.routes);
+      routes = new MotePluginRoutesService(child, { ...deps.routes, circuitBreaker: deps.circuitBreaker ?? deps.routes.circuitBreaker });
     },
   });
-  return Object.freeze({ factStream, model, jobs, pages, routes });
+  return Object.freeze({ context, storage, ingest, factStream, model, jobs, pages, routes });
 }
 
 export interface StandaloneInsightHarnessDeps {
@@ -427,6 +530,13 @@ export interface StandaloneInsightHarnessDeps {
  * Cordis plugin `apply(ctx, config)` and `fiber.dispose()` lifecycle as production Central. */
 export function createStandaloneInsightHarness(deps: StandaloneInsightHarnessDeps) {
   const ctx = new Context();
+  new MoteContextService(ctx, {
+    db: deps.db,
+    facts: deps.facts,
+    defaultTimeZone: deps.defaultTimeZone,
+  });
+  new MotePluginStorageService(ctx, deps.db);
+  new MotePluginIngestService(ctx);
   new MoteFactStreamService(ctx, {
     db: deps.db,
     facts: deps.facts,

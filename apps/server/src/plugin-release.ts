@@ -13,6 +13,7 @@ import {
   type ManifestDependency, type PackageManifest,
 } from '@mote/plugin-api';
 import {StoreError} from './evidence-store.js';
+import {assertNoNativeAddons} from './plugins/plugin-guardrails.js';
 import {isOfficialLocalPluginRepository,officialLocalPluginEntry,type OfficialPluginCatalogEntry} from './official-plugin-catalog.js';
 export type {OfficialPluginCatalogEntry};
 
@@ -65,12 +66,13 @@ const publicTransport:PluginReleaseTransport=async url=>{
 };
 const parseJson=(bytes:Uint8Array)=>JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 
+const supportedServiceSurfaces=new Set(['ingress','processing','agent','page','command','action','panel','settings']);
 function assertSupportedManifest(manifest:PluginManifest){
   if(manifest.runtime==='service'){
     const contributions=manifest.contributions??[];
-    const surfaces=new Set(contributions.map(contribution=>contribution.surface));
-    // Central activates ingress, processing and agent CLI service packages.
-    if((!surfaces.has('ingress')&&!surfaces.has('processing')&&!surfaces.has('agent'))||contributions.some(declaration=>!['ingress','processing','agent'].includes(declaration.surface)||declaration.runtime!=='service'))throw new StoreError('This release requires a service runtime that this host does not provide',422);
+    // Central activates unified Cordis service packages across supported surfaces.
+    // Retired `data` (domainService), `runtime: 'host'` (webPresentation), and `runtime: 'native'` remain rejected.
+    if(!contributions.length||contributions.some(declaration=>!supportedServiceSurfaces.has(declaration.surface)||declaration.runtime!=='service'))throw new StoreError('This release requires a service runtime that this host does not provide',422);
     return;
   }
   if(!manifest.capabilities.length||!manifest.capabilities.every(value=>value==='calendar.manage'))throw new StoreError('This release requires a Memory worker runtime that this host does not provide',422);
@@ -125,6 +127,7 @@ export function validatePluginArchive(bytes:Uint8Array,manifest:PluginManifest){
     if(!relativePath.safeParse(file.name.endsWith('/')?file.name.slice(0,-1):file.name).success)throw new StoreError('Invalid package path',422);return true;
   }});}catch(error){if(error instanceof StoreError)throw error;throw new StoreError('The adapter archive is invalid',422);}
   for(const path of Object.keys(entries))if(!path.endsWith('/'))relativePath.parse(path);
+  assertNoNativeAddons(Object.keys(entries));
   if(!entries[manifest.entry])throw new StoreError('The adapter entry is missing from its archive',422);
   for(const contribution of manifest.contributions??[])if(contribution.entry&&!entries[contribution.entry])throw new StoreError('A contribution entry is missing from its archive',422);
   return entries;

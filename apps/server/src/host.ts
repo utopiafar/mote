@@ -954,6 +954,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     enabled:dependencies?.backgroundWorker!==false,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
+  pluginCenter.onPluginStall=(pluginId,durationMs,label)=>{
+    diagnostics.record('request.event_loop_stall',{category:'timeout',reason:'plugin_sync_stall',problem:`${pluginId}:${label}`,durationMs:Math.round(durationMs)},'warn');
+  };
   const factStream=new FactStreamReader(store,{getExcludedSourceIds});
   const insightCordisServices=await installInsightCordisHostServices(backendContext,{
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
@@ -964,6 +967,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     },
     autoAnalyzer:insightAutoAnalyzer,
     routes:{ownerGuard:pluginOwner,routeRegistry:routes},
+    circuitBreaker:pluginCenter.circuitBreaker,
   });
   for(const insightPlugin of [
     createClimateMapHostPlugin(store.db,ownerDefaultTimeZone,true,getExcludedSourceIds),

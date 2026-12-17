@@ -41,7 +41,7 @@ function makeManifest(overrides: Partial<PluginManifest> = {}): PluginManifest {
   });
 }
 
-test('P2-01 capability-gated Cordis mounting blocks undeclared inject, ctx.get, direct host services, internals, and nested plugins', async t => {
+test('P2-01 unified B2 Cordis mounting grants external service plugins B2 service parity while rejecting legacy raw-DB moteFactStream', async t => {
   const root = new Context();
   t.after(() => root.fiber.dispose());
   await root.plugin(moteAgentPlugin);
@@ -49,77 +49,42 @@ test('P2-01 capability-gated Cordis mounting blocks undeclared inject, ctx.get, 
 
   const manifest = makeManifest();
 
-  // 1. Disallowed array inject -> 422
+  // 1. Legacy raw-DB moteFactStream is rejected for external service packages (422)
   await assert.rejects(
     probeScopedCordisService(
-      { name: 'bad.inject', inject: ['moteAgent', 'moteFactStream'], apply() {} },
+      { name: 'bad.legacy-db', inject: ['moteAgent', 'moteFactStream'], apply() {} },
       { manifest },
     ),
     err => err instanceof StoreError && err.statusCode === 422 && /moteFactStream/.test(err.message),
   );
 
-  // 2. Disallowed object-style inject -> 422
+  // 2. Object-style inject referencing legacy moteFactStream is also rejected (422)
   await assert.rejects(
     mountScopedCordisService(
       root,
-      { name: 'bad.obj-inject', inject: { required: ['moteAgent'], optional: ['motePluginRoutes'] }, apply() {} },
+      { name: 'bad.obj-inject', inject: { required: ['moteAgent'], optional: ['moteFactStream'] }, apply() {} },
       { instanceId: 'inst-1', packageId: manifest.id, instanceName: 'Bad', manifest, configuration: {} },
-    ),
-    err => err instanceof StoreError && err.statusCode === 422 && /motePluginRoutes/.test(err.message),
-  );
-
-  // 3. Disallowed ctx.get('motePluginModel') inside apply -> 422
-  await assert.rejects(
-    mountScopedCordisService(
-      root,
-      {
-        name: 'bad.get',
-        inject: ['moteAgent'],
-        apply(ctx: Context) {
-          ctx.get('motePluginModel');
-        },
-      },
-      { instanceId: 'inst-2', packageId: manifest.id, instanceName: 'Bad', manifest, configuration: {} },
-    ),
-    err => err instanceof StoreError && err.statusCode === 422 && /motePluginModel/.test(err.message),
-  );
-
-  // 4. Direct property access to host service or internal Cordis root/reflect -> 422
-  for (const prop of ['moteFactStream', 'motePluginRoutes', 'moteConnectors', 'root', 'reflect', 'registry'] as const) {
-    await assert.rejects(
-      mountScopedCordisService(
-        root,
-        {
-          name: `bad.prop.${prop}`,
-          inject: ['moteAgent'],
-          apply(ctx: Record<string, unknown>) {
-            void ctx[prop];
-          },
-        },
-        { instanceId: `inst-prop-${prop}`, packageId: manifest.id, instanceName: 'Bad', manifest, configuration: {} },
-      ),
-      err => err instanceof StoreError && err.statusCode === 422,
-      `direct access to ctx.${prop} must be rejected with 422`,
-    );
-  }
-
-  // 5. Nested ctx.plugin attempting to escalate to moteFactStream -> 422
-  await assert.rejects(
-    mountScopedCordisService(
-      root,
-      {
-        name: 'bad.nested',
-        inject: ['moteAgent'],
-        apply(ctx: Context) {
-          ctx.plugin({ name: 'escalate', inject: ['moteFactStream'], apply() {} } as never);
-        },
-      },
-      { instanceId: 'inst-nested', packageId: manifest.id, instanceName: 'Bad', manifest, configuration: {} },
     ),
     err => err instanceof StoreError && err.statusCode === 422 && /moteFactStream/.test(err.message),
   );
 
-  // 6. Authorized agent.tools Cordis plugin mounts cleanly and disposes cleanly via fiber.dispose()
+  // 3. B2 async services (moteContext, moteStorage, motePluginRoutes, motePluginPages, etc.) are permitted with full parity
+  const probedParity = await probeScopedCordisService(
+    {
+      name: 'good.b2-parity',
+      inject: ['moteContext', 'moteStorage', 'motePluginModel', 'motePluginJobs', 'motePluginPages', 'motePluginRoutes', 'moteAgent'],
+      apply(ctx: Context) {
+        assert.ok(ctx.get('moteContext'));
+        assert.ok(ctx.get('moteStorage'));
+        assert.ok(ctx.get('motePluginPages'));
+        assert.ok(ctx.get('motePluginRoutes'));
+      },
+    },
+    { manifest },
+  );
+  assert.equal(probedParity.isCordisPlugin, true);
+
+  // 4. Authorized agent.tools Cordis plugin mounts cleanly, receives { configuration, onReconfigure }, and disposes via fiber.dispose()
   const goodModule = {
     name: 'good.agent.tools',
     inject: ['moteAgent'],

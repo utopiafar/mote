@@ -5,14 +5,15 @@ import { defineToolDescriptor, validateCliRuntimeDriver, type CliRuntimeDriver, 
 import type { ConnectorManifest } from '../connectors/registry.js';
 import type { ConnectorActivation } from '../connectors/types.js';
 import { StoreError } from '../evidence-store.js';
-import type { PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
+import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
 import type { PluginManifest } from '../plugin-release.js';
 import type { PluginCliRuntimeHost } from './cli-runtime-host.js';
-import { validateConnectorManifest, validateOutboundExportDescriptor } from './cordis-services.js';
+import { validateConnectorManifest, validateOutboundExportDescriptor, type CordisPluginPageEntry, type PluginEndpointRegistration } from './cordis-services.js';
+import { assertNoNativeAddons } from './plugin-guardrails.js';
 
-/** Load a trusted installed service package entry. Official packages have host
- * privileges; the installer never runs npm/shell lifecycle scripts. */
+/** Load an installed service package entry (pure JS/ESM; native `.node` addons are forbidden). */
 export async function loadServicePackageModule(directory: string, manifest: PluginManifest) {
+  assertNoNativeAddons([manifest.entry]);
   const entry = join(directory, manifest.entry);
   try {
     return await import(pathToFileURL(entry).href);
@@ -27,60 +28,50 @@ interface CordisPluginShape {
   readonly apply: (ctx: unknown, config?: unknown) => unknown;
 }
 
-const KNOWN_HOST_SERVICES = new Set([
+/** Supported B2 Cordis host services shared with full parity by bundled and external plugins.
+ * Every service in this set is async and serializable; raw SQLite `db` handles are never exposed. */
+export const B2_PLUGIN_HOST_SERVICES = Object.freeze(new Set<string>([
   'moteConnectors',
   'moteOutboundExport',
-  'moteAgent',
-  'moteFactStream',
+  'moteContext',
+  'moteStorage',
+  'moteIngest',
   'motePluginModel',
   'motePluginJobs',
   'motePluginPages',
   'motePluginRoutes',
-  'moteContextProcessors',
-  'moteMaterialConsumers',
-  'moteFileProcessors',
-  'moteFileOutputs',
-  'moteFileRecipes',
-  'moteImportIntake',
-  'moteImageInputs',
-  'moteImageRecipes',
-  'moteHotwordProviders',
-]);
+  'moteAgent',
+]));
 
-const ALLOWED_CORDIS_CONTEXT_KEYS = new Set([
-  'effect',
-  'on',
-  'once',
-  'off',
-  'emit',
-  'parallel',
-  'serial',
-  'waterfall',
-  'bail',
-  'logger',
-  'config',
-  'fiber',
-  'scope',
-  'setTimeout',
-  'setInterval',
-  'dispose',
-  'isActive',
-  'decline',
-  'plugin',
-  'extend',
-  'get',
-]);
+/** Supported contribution surfaces for unified `runtime: 'service'` packages. */
+export const SUPPORTED_SERVICE_SURFACES = Object.freeze(new Set<string>([
+  'ingress',
+  'processing',
+  'agent',
+  'page',
+  'command',
+  'action',
+  'panel',
+  'settings',
+]));
 
-const BLOCKED_CORDIS_INTERNALS = new Set([
-  'root',
-  'reflect',
-  'registry',
-  'provide',
-  'inject',
-  'mixin',
-  'alias',
-  'lifecycle',
-]);
+function extractOptionalInjectSet(inject: unknown): ReadonlySet<string> {
+  if (!inject || typeof inject !== 'object' || Array.isArray(inject)) return new Set();
+  const record = inject as Record<string, unknown>;
+  const optional = new Set<string>();
+  if (Array.isArray(record.optional)) {
+    for (const item of record.optional) {
+      if (typeof item === 'string' && item.trim()) optional.add(item);
+    }
+    return optional;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (value === false || (value && typeof value === 'object' && (value as { required?: unknown }).required === false)) {
+      optional.add(key);
+    }
+  }
+  return optional;
+}
 
 /** Extract all declared Cordis `inject` dependency names regardless of array or object syntax. */
 export function extractDeclaredInjectNames(inject: unknown): string[] {
@@ -118,12 +109,13 @@ export function extractDeclaredInjectNames(inject: unknown): string[] {
   throw new StoreError('Service plugin declares an invalid inject specification', 422);
 }
 
-/** Assert that every Cordis `inject` service requested by a plugin is explicitly allowed by its manifest. */
+/** Assert that declared Cordis `inject` dependencies target supported B2 host services
+ * (rejects legacy raw-DB handles such as `moteFactStream` for external packages). */
 export function assertAllowedInject(inject: unknown, allowedServices: ReadonlySet<string>): string[] {
   const declared = extractDeclaredInjectNames(inject);
   for (const dep of declared) {
     if (!allowedServices.has(dep)) {
-      throw new StoreError(`Service plugin requests unauthorized host service "${dep}"`, 422);
+      throw new StoreError(`Service plugin requests unsupported host service "${dep}"`, 422);
     }
   }
   return declared;
@@ -152,86 +144,26 @@ function extractCordisPlugin(module: Record<string, unknown>): CordisPluginShape
   return undefined;
 }
 
-/** Build a strict capability-gated proxy over a real Cordis `Context`.
- * Any `ctx.get(name)` or direct property access to an unauthorized host service or
- * internal Cordis registry/root property throws `StoreError(..., 422)`. */
-export function createScopedCordisContext(
-  ctx: Context,
-  ports: Readonly<Record<string, unknown>>,
-  allowedServices: ReadonlySet<string>,
-): Context {
-  const scopedPlugin = (childPlugin: unknown, childConfig?: unknown) => {
-    const shape = extractCordisPlugin(
-      typeof childPlugin === 'function'
-        ? { apply: childPlugin }
-        : (childPlugin && typeof childPlugin === 'object' ? (childPlugin as Record<string, unknown>) : {}),
-    );
-    if (!shape) {
-      throw new StoreError('Nested plugin export is invalid', 422);
-    }
-    assertAllowedInject(shape.inject, allowedServices);
-    return ctx.plugin(
-      {
-        name: shape.name ?? 'scoped-child-plugin',
-        inject: [],
-        apply: (nestedCtx: Context, cfg?: unknown) =>
-          shape.apply(createScopedCordisContext(nestedCtx, ports, allowedServices), cfg),
-      } as Plugin,
-      childConfig,
-    );
-  };
-
-  return new Proxy(ctx, {
-    get(target, prop) {
-      if (prop === 'then') return undefined;
-      if (typeof prop === 'string') {
-        if (Object.hasOwn(ports, prop)) {
-          return ports[prop];
-        }
-        if (prop === 'get') {
-          return (name: string) => {
-            if (typeof name !== 'string' || !allowedServices.has(name) || !Object.hasOwn(ports, name)) {
-              throw new StoreError(`Service plugin is not authorized to access host service "${String(name)}"`, 422);
-            }
-            return ports[name];
-          };
-        }
-        if (prop === 'plugin') {
-          return scopedPlugin;
-        }
-        if (prop === 'extend') {
-          return (meta?: Record<string, unknown>) =>
-            createScopedCordisContext(target.extend(meta), ports, allowedServices);
-        }
-        if (BLOCKED_CORDIS_INTERNALS.has(prop)) {
-          throw new StoreError(`Service plugin may not access restricted Cordis property "${prop}"`, 422);
-        }
-        if (KNOWN_HOST_SERVICES.has(prop)) {
-          throw new StoreError(`Service plugin is not authorized to access host service "${prop}"`, 422);
-        }
-        if (!ALLOWED_CORDIS_CONTEXT_KEYS.has(prop)) {
-          let serviceExists = false;
-          try {
-            serviceExists = target.get(prop) !== undefined;
-          } catch {
-            serviceExists = false;
-          }
-          if (serviceExists) {
-            throw new StoreError(`Service plugin is not authorized to access host service "${prop}"`, 422);
-          }
-        }
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-    has(target, prop) {
-      if (typeof prop === 'string') {
-        if (Object.hasOwn(ports, prop)) return true;
-        if (BLOCKED_CORDIS_INTERNALS.has(prop) || KNOWN_HOST_SERVICES.has(prop)) return false;
-      }
-      return Reflect.has(target, prop);
-    },
+/** Attach instance-scoped port bindings directly onto a child Cordis `Context`
+ * without wrapping it in a JS Proxy. */
+function attachInstancePorts(ctx: Context, ports: Readonly<Record<string, unknown>>): Context {
+  const instanceCtx = ctx.extend();
+  for (const [key, value] of Object.entries(ports)) {
+    Object.defineProperty(instanceCtx, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: false,
+    });
+  }
+  const baseGet = ctx.get.bind(ctx);
+  Object.defineProperty(instanceCtx, 'get', {
+    value: (name: string) => (Object.hasOwn(ports, name) ? ports[name] : baseGet(name)),
+    enumerable: false,
+    configurable: true,
+    writable: false,
   });
+  return instanceCtx;
 }
 
 /** An outbound package declares presentation choices only. The Central host
@@ -251,42 +183,33 @@ export const isAgentToolsCapability = (id: string) => id === 'agent.tools' || id
 /** Surfaces this Central host can activate for service-runtime packages. */
 export function servicePackageSurfaces(manifest: PluginManifest) {
   const surfaces = new Set((manifest.contributions ?? []).map(contribution => contribution.surface));
-  return {
-    ingress: surfaces.has('ingress'),
-    processing: surfaces.has('processing'),
-    agent: surfaces.has('agent'),
-  };
+  const ingress = surfaces.has('ingress');
+  const processing = surfaces.has('processing');
+  const agent = surfaces.has('agent');
+  const page = surfaces.has('page') || surfaces.has('panel') || surfaces.has('settings');
+  const command = surfaces.has('command') || surfaces.has('action');
+  const hasAnySupported = [...surfaces].some(surface => SUPPORTED_SERVICE_SURFACES.has(surface));
+  return { ingress, processing, agent, page, command, hasAnySupported };
 }
 
 export function unsupportedServiceContributions(manifest: PluginManifest) {
   return (manifest.contributions ?? []).filter(
-    declaration => !['ingress', 'processing', 'agent'].includes(declaration.surface) || declaration.runtime !== 'service',
+    declaration => !SUPPORTED_SERVICE_SURFACES.has(declaration.surface) || declaration.runtime !== 'service',
   );
 }
 
 export function assertServicePackageSupported(manifest: PluginManifest) {
   if (manifest.runtime !== 'service') return;
   const surfaces = servicePackageSurfaces(manifest);
-  if ((!surfaces.ingress && !surfaces.processing && !surfaces.agent) || unsupportedServiceContributions(manifest).length > 0) {
+  if (!surfaces.hasAnySupported || unsupportedServiceContributions(manifest).length > 0) {
     throw new StoreError('This release requires a service runtime that this host does not provide', 422);
   }
 }
 
-/** Derive the strict Cordis service allowlist permitted for a given service package manifest. */
-export function allowedCordisServicesForManifest(manifest: PluginManifest): ReadonlySet<string> {
-  const allowed = new Set<string>();
-  const surfaces = servicePackageSurfaces(manifest);
-  if (surfaces.ingress) allowed.add('moteConnectors');
-  if (surfaces.processing && manifest.capabilities.some(isOutboundExportCapability)) {
-    allowed.add('moteOutboundExport');
-  }
-  if (
-    surfaces.agent &&
-    (manifest.capabilities.some(isAgentRuntimeCapability) || manifest.capabilities.some(isAgentToolsCapability))
-  ) {
-    allowed.add('moteAgent');
-  }
-  return allowed;
+/** Return the unified B2 Cordis service set available to a service package manifest.
+ * External and bundled plugins share full service parity under the single-owner trust model. */
+export function allowedCordisServicesForManifest(_manifest: PluginManifest): ReadonlySet<string> {
+  return B2_PLUGIN_HOST_SERVICES;
 }
 
 export function processingPluginFromModule(module: Record<string, unknown>): Plugin {
@@ -304,10 +227,49 @@ export interface CordisServiceProbeResult {
   readonly outboundExports: readonly OutboundExportDescriptor[];
   readonly cliDrivers: readonly CliRuntimeDriver[];
   readonly agentToolsCount: number;
+  readonly pagesCount: number;
+  readonly endpointsCount: number;
 }
 
-/** Probe a service package inside a real ephemeral Cordis `Context` with strict
- * manifest-capability-gated ports. Never mutates live host state; always disposes the probe fiber. */
+function createNoopStorageScope() {
+  return Object.freeze({
+    get: async () => null,
+    set: async () => {},
+    delete: async () => false,
+    list: async () => [],
+    deleteRange: async () => 0,
+    clear: async () => 0,
+    batch: async () => {},
+  });
+}
+
+function createNoopContextPort() {
+  return Object.freeze({
+    defaultTimeZone: async (explicit?: string) => explicit?.trim() || 'UTC',
+    excludedSourceIds: async () => [],
+    queryFacts: async () => [],
+    queryDayFacts: async () => ({ dated: [], undated: [], totalMatched: 0 }),
+    durationFacts: async () => [],
+    durationFactsByDay: async () => [],
+    factWindows: async () => [],
+    summarizeFactRange: async (args: { after: string; before: string }) => ({
+      after: args.after,
+      before: args.before,
+      totalFacts: 0,
+      countsBySource: {},
+      appDurations: [],
+      totalActiveDurationMs: 0,
+      totalMediaPlaybackMs: 0,
+      windowCount: 0,
+    }),
+    queryVisibleCaptures: async () => [],
+    queryConversationTurns: async () => [],
+    queryHistoricalMemories: async () => [],
+  });
+}
+
+/** Probe a service package inside an ephemeral Cordis `Context` using the full B2
+ * async service contract. Never mutates live host state; always disposes the probe fiber. */
 export async function probeScopedCordisService(
   module: Record<string, unknown>,
   options: {
@@ -325,92 +287,133 @@ export async function probeScopedCordisService(
   const outboundExports: OutboundExportDescriptor[] = [];
   const cliDrivers: CliRuntimeDriver[] = [];
   let agentToolsCount = 0;
+  let pagesCount = 0;
+  let endpointsCount = 0;
 
   const cordis = extractCordisPlugin(module);
   if (cordis) {
     assertAllowedInject(cordis.inject, allowedServices);
     const probeRoot = new Context();
     try {
-      const ports: Record<string, unknown> = {};
-      if (allowedServices.has('moteConnectors')) {
-        ports.moteConnectors = Object.freeze({
+      const storageScope = createNoopStorageScope();
+      const ports: Record<string, unknown> = {
+        moteConnectors: Object.freeze({
           register(value: unknown) {
             connectors.push(validateConnectorManifest(value));
             return () => {};
           },
-        });
-      }
-      if (allowedServices.has('moteOutboundExport')) {
-        ports.moteOutboundExport = Object.freeze({
+          list: () => Object.freeze([...connectors]),
+        }),
+        moteOutboundExport: Object.freeze({
           register(value: unknown) {
             outboundExports.push(validateOutboundExportDescriptor(value));
             return () => {};
           },
-        });
-      }
-      if (allowedServices.has('moteAgent')) {
-        const agentPort: Record<string, unknown> = {};
-        if (hasAgentRuntime) {
-          agentPort.registerCliDriver = (value: unknown) => {
+          list: () => Object.freeze([...outboundExports]),
+        }),
+        moteContext: createNoopContextPort(),
+        moteStorage: Object.freeze({
+          ...storageScope,
+          scope: () => storageScope,
+        }),
+        moteIngest: Object.freeze({
+          submitCapture: async () => {
+            throw new StoreError('Plugin ingest is unavailable during capability probe', 503);
+          },
+        }),
+        motePluginModel: Object.freeze({
+          isConfigured: () => false,
+          queryInteractive: async () => {
+            throw new StoreError('Model execution is unavailable during capability probe', 503);
+          },
+          queryAutomatic: async () => {
+            throw new StoreError('Model execution is unavailable during capability probe', 503);
+          },
+        }),
+        motePluginJobs: Object.freeze({
+          registerInsightAuto: () => ({
+            notifyConfigured() {},
+            notifyEnabled() {},
+            notifyDisabled() {},
+            markAnalyzed() {},
+            dispose() {},
+          }),
+        }),
+        motePluginPages: Object.freeze({
+          registerPage: (_page: CordisPluginPageEntry) => {
+            pagesCount++;
+            return () => {};
+          },
+          listActive: () => Object.freeze([]),
+          isPageActive: () => false,
+        }),
+        motePluginRoutes: Object.freeze({
+          registerEndpoint: (_pluginId: string, _registration: PluginEndpointRegistration) => {
+            endpointsCount++;
+            return () => {};
+          },
+          listEndpoints: () => Object.freeze([]),
+          activateFeature: () => () => {},
+          isFeatureActive: () => false,
+        }),
+        moteAgent: Object.freeze({
+          registerCliDriver: (value: unknown) => {
             try {
               cliDrivers.push(validateCliRuntimeDriver(value));
             } catch (error) {
               throw new StoreError(error instanceof Error ? error.message : 'Service package has no valid CLI runtime driver export', 422);
             }
             return () => {};
-          };
-        }
-        if (hasAgentTools) {
-          agentPort.registerTool = (value: ToolDescriptor) => {
+          },
+          registerTool: (value: ToolDescriptor) => {
             defineToolDescriptor(value);
             agentToolsCount++;
             return () => {};
-          };
-          agentPort.registerTools = (values: readonly ToolDescriptor[]) => {
+          },
+          registerTools: (values: readonly ToolDescriptor[]) => {
             for (const tool of values) {
               defineToolDescriptor(tool);
               agentToolsCount++;
             }
             return () => {};
-          };
-          agentPort.registerSkill = (_skill: SkillDescriptor) => () => {};
-          agentPort.listTools = () => Object.freeze([]);
-          agentPort.listSkills = () => Object.freeze([]);
-        }
-        ports.moteAgent = Object.freeze(agentPort);
-      }
+          },
+          registerSkill: (_skill: SkillDescriptor) => () => {},
+          listTools: () => Object.freeze([]),
+          listSkills: () => Object.freeze([]),
+        }),
+      };
 
+      const configArg: BundledCordisConfig = {
+        configuration: Object.freeze({ ...(options.configuration ?? {}) }),
+        onReconfigure: () => {},
+      };
       const fiber = probeRoot.plugin(
         {
           name: cordis.name ?? `${options.manifest.id}:probe`,
           inject: [],
           apply: async (ctx: Context, cfg?: unknown) => {
-            const scoped = createScopedCordisContext(ctx, ports, allowedServices);
-            await cordis.apply(scoped, cfg);
+            await cordis.apply(attachInstancePorts(ctx, ports), cfg);
           },
         } as Plugin,
-        { ...(options.configuration ?? {}) },
+        configArg,
       );
       await fiber;
     } finally {
       await probeRoot.fiber.dispose();
     }
-    return { isCordisPlugin: true, connectors, outboundExports, cliDrivers, agentToolsCount };
+    return { isCordisPlugin: true, connectors, outboundExports, cliDrivers, agentToolsCount, pagesCount, endpointsCount };
   }
 
-  // Backward-compatible legacy named-export fallback for older fixtures/packages without Cordis `apply`.
+  // Backward-compatible legacy named-export fallback for older packages without Cordis `apply`.
   if (surfaces.ingress) {
-    const candidate = module.connector ?? module.default;
-    connectors.push(validateConnectorManifest(candidate));
+    connectors.push(validateConnectorManifest(module.connector ?? module.default));
   }
   if (hasOutbound) {
-    const candidate = module.outboundExport ?? module.default;
-    outboundExports.push(validateOutboundExportDescriptor(candidate));
+    outboundExports.push(validateOutboundExportDescriptor(module.outboundExport ?? module.default));
   }
   if (hasAgentRuntime) {
-    const candidate = module.cliRuntimeDriver ?? module.default;
     try {
-      cliDrivers.push(validateCliRuntimeDriver(candidate));
+      cliDrivers.push(validateCliRuntimeDriver(module.cliRuntimeDriver ?? module.default));
     } catch (error) {
       throw new StoreError(error instanceof Error ? error.message : 'Service package has no valid CLI runtime driver export', 422);
     }
@@ -418,7 +421,7 @@ export async function probeScopedCordisService(
   if (hasAgentTools) {
     throw new StoreError('Service package has no valid Cordis agent plugin export', 422);
   }
-  return { isCordisPlugin: false, connectors, outboundExports, cliDrivers, agentToolsCount };
+  return { isCordisPlugin: false, connectors, outboundExports, cliDrivers, agentToolsCount, pagesCount, endpointsCount };
 }
 
 export interface MountScopedCordisServiceOptions {
@@ -441,12 +444,14 @@ export interface MountedCordisService {
   readonly connectorIds: readonly string[];
   readonly outboundDescriptors: readonly OutboundExportDescriptor[];
   readonly cliDrivers: readonly CliRuntimeDriver[];
+  readonly supportsReconfigure: boolean;
+  reconfigure(next: Readonly<Record<string, string | number | boolean>>): Promise<boolean>;
   dispose(): Promise<void>;
 }
 
-/** Mount a service package onto a live Cordis `Context` inside a strict capability-gated
- * child fiber. Every registered connector, outbound export, CLI driver, or Agent tool is
- * bound to `ctx.effect(...)` so calling `dispose()` tears down the entire instance cleanly. */
+/** Mount a service package onto a live Cordis `Context` using the exact same
+ * `{ configuration, onReconfigure }` contract and B2 async services as bundled plugins.
+ * Every registration binds to `ctx.effect(...)` so `dispose()` tears down cleanly. */
 export async function mountScopedCordisService(
   parentContext: Context,
   module: Record<string, unknown>,
@@ -459,141 +464,185 @@ export async function mountScopedCordisService(
   const hasAgentTools = surfaces.agent && options.manifest.capabilities.some(isAgentToolsCapability);
 
   const cordis = extractCordisPlugin(module);
+  let declaredInject: string[] = [];
+  let optionalInject: ReadonlySet<string> = new Set();
   if (cordis) {
-    assertAllowedInject(cordis.inject, allowedServices);
+    declaredInject = assertAllowedInject(cordis.inject, allowedServices);
+    optionalInject = extractOptionalInjectSet(cordis.inject);
   } else if (hasAgentTools) {
     throw new StoreError('Service package has no valid Cordis agent plugin export', 422);
+  }
+
+  // Forward non-port-overridden declared services to Cordis `inject` so direct property
+  // access (`ctx.moteContext`, `ctx.motePluginPages`, etc.) works and binds `this.ctx.effect`
+  // onto this plugin's fiber. Fail fast (503) instead of hanging when a required service is absent.
+  const portOverridden = new Set(['moteConnectors', 'moteOutboundExport', 'moteAgent']);
+  const wrapperInject: string[] = [];
+  for (const dep of declaredInject) {
+    if (portOverridden.has(dep)) continue;
+    if (dep === 'moteStorage') {
+      if (parentContext.get('moteStorage') === undefined && !optionalInject.has(dep)) {
+        throw new StoreError('Host service "moteStorage" is unavailable', 503);
+      }
+      continue;
+    }
+    if (parentContext.get(dep) !== undefined) {
+      wrapperInject.push(dep);
+    } else if (!optionalInject.has(dep)) {
+      throw new StoreError(`Host service "${dep}" is unavailable`, 503);
+    }
   }
 
   const connectorIds: string[] = [];
   const outboundDescriptors: OutboundExportDescriptor[] = [];
   const cliDrivers: CliRuntimeDriver[] = [];
   const disposalErrors: unknown[] = [];
+  let reconfigureHandler: ((next: Readonly<Record<string, string | number | boolean>>) => Promise<void> | void) | undefined;
 
-  const buildLivePorts = (ctx: Context, pendingActivations: Promise<void>[]): Record<string, unknown> => {
+  const buildInstancePorts = (ctx: Context, pendingActivations: Promise<void>[]): Record<string, unknown> => {
     const ports: Record<string, unknown> = {};
 
-    if (allowedServices.has('moteConnectors')) {
-      ports.moteConnectors = Object.freeze({
-        register(value: unknown) {
-          const valid = validateConnectorManifest(value);
-          const host = options.connectorHost ?? ctx.get('moteConnectors')?.host();
-          if (!host) throw new StoreError('Connector host is unavailable', 503);
-          const activation = options.connectorActivation?.();
-          const svcReg = ctx.get('moteConnectors')?.register(valid);
-          const effectHandle = ctx.effect(async () => {
-            const known = host.known?.(valid.id) ?? host.inventory().some(entry => entry.id === valid.id);
-            if (known) await host.restart(valid.id, activation);
-            else await host.install(valid, activation);
-            connectorIds.push(valid.id);
-            options.onConnectorMounted?.(valid.id);
-            return async () => {
-              options.onConnectorDisposed?.(valid.id);
-              if (!options.hasOtherConnectorOwner?.(valid.id) && typeof host.stop === 'function') {
-                try {
-                  await host.stop(valid.id);
-                } catch (error) {
-                  disposalErrors.push(error);
-                }
-              }
-            };
-          }, `service-connector:${valid.id}`);
-          pendingActivations.push(Promise.resolve(effectHandle).then(() => {}));
-          return () => {
-            svcReg?.();
-            return effectHandle();
-          };
-        },
-      });
-    }
-
-    if (allowedServices.has('moteOutboundExport')) {
-      ports.moteOutboundExport = Object.freeze({
-        register(value: unknown) {
-          const descriptor = validateOutboundExportDescriptor(value);
-          const host = options.outboundHost ?? ctx.get('moteOutboundExport')?.host();
-          if (!host) throw new StoreError('Outbound export host is unavailable', 503);
-          outboundDescriptors.push(descriptor);
-          const svcReg = ctx.get('moteOutboundExport')?.register(descriptor);
-          const effectHandle = ctx.effect(async () => {
-            await host.activate(options.instanceId, { descriptor, configuration: { ...options.configuration } });
-            return async () => {
+    ports.moteConnectors = Object.freeze({
+      register(value: unknown) {
+        const valid = validateConnectorManifest(value);
+        const host = options.connectorHost ?? ctx.get('moteConnectors')?.host();
+        if (!host) throw new StoreError('Connector host is unavailable', 503);
+        const activation = options.connectorActivation?.();
+        const svcReg = ctx.get('moteConnectors')?.register(valid);
+        const effectHandle = ctx.effect(async () => {
+          const known = host.known?.(valid.id) ?? host.inventory().some(entry => entry.id === valid.id);
+          if (known) await host.restart(valid.id, activation);
+          else await host.install(valid, activation);
+          connectorIds.push(valid.id);
+          options.onConnectorMounted?.(valid.id);
+          return async () => {
+            options.onConnectorDisposed?.(valid.id);
+            if (!options.hasOtherConnectorOwner?.(valid.id) && typeof host.stop === 'function') {
               try {
-                await host.deactivate(options.instanceId);
+                await host.stop(valid.id);
               } catch (error) {
                 disposalErrors.push(error);
               }
-            };
-          }, `service-outbound:${descriptor.id}`);
-          pendingActivations.push(Promise.resolve(effectHandle).then(() => {}));
-          return () => {
-            svcReg?.();
-            return effectHandle();
+            }
           };
-        },
-      });
-    }
-
-    if (allowedServices.has('moteAgent')) {
-      const agentPort: Record<string, unknown> = {};
-      if (hasAgentRuntime) {
-        agentPort.registerCliDriver = (value: unknown) => {
-          let driver: CliRuntimeDriver;
-          try {
-            driver = validateCliRuntimeDriver(value);
-          } catch (error) {
-            throw new StoreError(error instanceof Error ? error.message : 'Service package has no valid CLI runtime driver export', 422);
-          }
-          const host = options.cliRuntimeHost;
-          if (!host) throw new StoreError('CLI runtime host is unavailable', 503);
-          cliDrivers.push(driver);
-          const effectHandle = ctx.effect(async () => {
-            await host.activate(options.instanceId, {
-              packageId: options.packageId,
-              name: options.instanceName,
-              driver,
-              configuration: { ...options.configuration },
-            });
-            return async () => {
-              try {
-                await host.deactivate(options.instanceId);
-              } catch (error) {
-                disposalErrors.push(error);
-              }
-            };
-          }, `service-cli-driver:${driver.id}`);
-          pendingActivations.push(Promise.resolve(effectHandle).then(() => {}));
-          return () => effectHandle();
+        }, `service-connector:${valid.id}`);
+        pendingActivations.push(Promise.resolve(effectHandle).then(() => {}));
+        return () => {
+          svcReg?.();
+          return effectHandle();
         };
-      }
-      if (hasAgentTools) {
-        const liveAgent = ctx.get('moteAgent');
-        if (!liveAgent) throw new StoreError('Agent Cordis context is unavailable', 503);
-        agentPort.registerTool = (descriptor: ToolDescriptor) => liveAgent.registerTool(descriptor);
-        agentPort.registerTools = (descriptors: readonly ToolDescriptor[]) => liveAgent.registerTools(descriptors);
-        agentPort.registerSkill = (skill: SkillDescriptor) => liveAgent.registerSkill(skill);
-        agentPort.listTools = () => liveAgent.listTools();
-        agentPort.listSkills = () => liveAgent.listSkills();
-      }
-      ports.moteAgent = Object.freeze(agentPort);
+      },
+      list: () => ctx.get('moteConnectors')?.list() ?? Object.freeze([]),
+    });
+
+    ports.moteOutboundExport = Object.freeze({
+      register(value: unknown) {
+        const descriptor = validateOutboundExportDescriptor(value);
+        const host = options.outboundHost ?? ctx.get('moteOutboundExport')?.host();
+        if (!host) throw new StoreError('Outbound export host is unavailable', 503);
+        outboundDescriptors.push(descriptor);
+        const svcReg = ctx.get('moteOutboundExport')?.register(descriptor);
+        const effectHandle = ctx.effect(async () => {
+          await host.activate(options.instanceId, { descriptor, configuration: { ...options.configuration } });
+          return async () => {
+            try {
+              await host.deactivate(options.instanceId);
+            } catch (error) {
+              disposalErrors.push(error);
+            }
+          };
+        }, `service-outbound:${descriptor.id}`);
+        pendingActivations.push(Promise.resolve(effectHandle).then(() => {}));
+        return () => {
+          svcReg?.();
+          return effectHandle();
+        };
+      },
+      list: () => ctx.get('moteOutboundExport')?.list() ?? Object.freeze([]),
+    });
+
+    const liveStorage = ctx.get('moteStorage');
+    if (liveStorage) {
+      const scoped = liveStorage.scope(options.manifest.id);
+      ports.moteStorage = Object.freeze({
+        ...scoped,
+        scope: (id?: string) => liveStorage.scope(id?.trim() || options.manifest.id),
+      });
     }
+
+    const liveAgent = ctx.get('moteAgent');
+    const agentPort: Record<string, unknown> = {
+      registerCliDriver: (value: unknown) => {
+        let driver: CliRuntimeDriver;
+        try {
+          driver = validateCliRuntimeDriver(value);
+        } catch (error) {
+          throw new StoreError(error instanceof Error ? error.message : 'Service package has no valid CLI runtime driver export', 422);
+        }
+        const host = options.cliRuntimeHost;
+        if (!host) throw new StoreError('CLI runtime host is unavailable', 503);
+        cliDrivers.push(driver);
+        const effectHandle = ctx.effect(async () => {
+          await host.activate(options.instanceId, {
+            packageId: options.packageId,
+            name: options.instanceName,
+            driver,
+            configuration: { ...options.configuration },
+          });
+          return async () => {
+            try {
+              await host.deactivate(options.instanceId);
+            } catch (error) {
+              disposalErrors.push(error);
+            }
+          };
+        }, `service-cli-driver:${driver.id}`);
+        pendingActivations.push(Promise.resolve(effectHandle).then(() => {}));
+        return () => effectHandle();
+      },
+    };
+    if (liveAgent) {
+      agentPort.registerTool = (descriptor: ToolDescriptor) => {
+        const dispose = liveAgent.registerTool(descriptor);
+        return ctx.effect(() => () => { void dispose(); }, `service-tool:${descriptor.name}`);
+      };
+      agentPort.registerTools = (descriptors: readonly ToolDescriptor[]) => {
+        const dispose = liveAgent.registerTools(descriptors);
+        return ctx.effect(() => () => { void dispose(); }, `service-tools:${options.instanceId}`);
+      };
+      agentPort.registerSkill = (skill: SkillDescriptor) => {
+        const dispose = liveAgent.registerSkill(skill);
+        return ctx.effect(() => () => { void dispose(); }, `service-skill:${skill.id}`);
+      };
+      agentPort.listTools = () => liveAgent.listTools();
+      agentPort.listSkills = () => liveAgent.listSkills();
+    } else if (hasAgentTools) {
+      throw new StoreError('Agent Cordis context is unavailable', 503);
+    }
+    ports.moteAgent = Object.freeze(agentPort);
 
     return ports;
+  };
+
+  const configArg: BundledCordisConfig = {
+    configuration: Object.freeze({ ...options.configuration }),
+    onReconfigure: handler => {
+      reconfigureHandler = handler;
+    },
   };
 
   // Unique `apply` closure prevents Cordis registry deduplication across concurrent instances.
   const fiber = parentContext.plugin(
     {
       name: cordis?.name ?? `${options.manifest.id}:${options.instanceId}`,
-      inject: [],
+      inject: wrapperInject,
       apply: async (ctx: Context, cfg?: unknown) => {
         const pendingActivations: Promise<void>[] = [];
-        const ports = buildLivePorts(ctx, pendingActivations);
-        const scoped = createScopedCordisContext(ctx, ports, allowedServices);
+        const ports = buildInstancePorts(ctx, pendingActivations);
+        const instanceCtx = attachInstancePorts(ctx, ports);
         if (cordis) {
-          await cordis.apply(scoped, cfg);
+          await cordis.apply(instanceCtx, cfg);
         } else {
-          // Legacy named-export adapter: drives the exact same Cordis effect lifecycle.
           if (surfaces.ingress) {
             (ports.moteConnectors as { register(v: unknown): void }).register(module.connector ?? module.default);
           }
@@ -618,7 +667,7 @@ export async function mountScopedCordisService(
         }
       },
     } as Plugin,
-    { ...options.configuration },
+    configArg,
   );
 
   try {
@@ -638,9 +687,18 @@ export async function mountScopedCordisService(
     connectorIds,
     outboundDescriptors,
     cliDrivers,
+    get supportsReconfigure() {
+      return typeof reconfigureHandler === 'function';
+    },
+    async reconfigure(next) {
+      if (disposed || !reconfigureHandler) return false;
+      await reconfigureHandler(Object.freeze({ ...next }));
+      return true;
+    },
     async dispose() {
       if (disposed) return;
       disposed = true;
+      reconfigureHandler = undefined;
       await fiber.dispose();
       if (disposalErrors.length) {
         const errors = disposalErrors.splice(0);
@@ -650,8 +708,7 @@ export async function mountScopedCordisService(
   };
 }
 
-/** Synchronous contract-inspection helper for standalone unit tests & validators.
- * Enforces the same single-service `inject` restriction as live Cordis mounting. */
+/** Synchronous contract-inspection helper for standalone unit tests & validators. */
 function inspectDeclarativeCordisExport<T>(
   module: Record<string, unknown>,
   serviceName: 'moteConnectors' | 'moteOutboundExport' | 'moteAgent',
@@ -659,7 +716,7 @@ function inspectDeclarativeCordisExport<T>(
 ): T | undefined {
   const plugin = extractCordisPlugin(module);
   if (!plugin) return undefined;
-  assertAllowedInject(plugin.inject, new Set([serviceName]));
+  assertAllowedInject(plugin.inject, B2_PLUGIN_HOST_SERVICES);
   let captured: T | undefined;
   const service: Record<string, unknown> = {
     [methodName]: (value: T) => {
@@ -667,33 +724,20 @@ function inspectDeclarativeCordisExport<T>(
       return () => {};
     },
   };
-  const probeCtx = new Proxy(
-    {
-      [serviceName]: service,
-      get(key: string) {
-        if (key !== serviceName) {
-          throw new StoreError(`Service plugin is not authorized to access host service "${key}"`, 422);
-        }
-        return service;
-      },
-      effect(fn: () => unknown) {
-        fn();
-        return () => {};
-      },
-      on() {
-        return () => {};
-      },
+  const probeCtx: Record<string, unknown> = {
+    [serviceName]: service,
+    get(key: string) {
+      return key === serviceName ? service : undefined;
     },
-    {
-      get(target, prop) {
-        if (typeof prop === 'string' && KNOWN_HOST_SERVICES.has(prop) && prop !== serviceName) {
-          throw new StoreError(`Service plugin is not authorized to access host service "${prop}"`, 422);
-        }
-        return Reflect.get(target, prop, target);
-      },
+    effect(fn: () => unknown) {
+      fn();
+      return () => {};
     },
-  );
-  plugin.apply(probeCtx, {});
+    on() {
+      return () => {};
+    },
+  };
+  plugin.apply(probeCtx, { configuration: {}, onReconfigure: () => {} });
   return captured;
 }
 
@@ -717,27 +761,15 @@ export function cliDriverFromModule(module: Record<string, unknown>): CliRuntime
   }
 }
 
-/** Extract a standard Cordis Agent plugin (`inject: ['moteAgent']`, `apply(ctx, config)`)
- * wrapped with a capability-gated `ctx` proxy so it can only access `moteAgent`. */
+/** Extract a standard Cordis Agent plugin (`apply(ctx, config)`) directly on the
+ * live Cordis `Context` (no JS Proxy wrapper). */
 export function agentCordisPluginFromModule(module: Record<string, unknown>): Plugin {
   const plugin = extractCordisPlugin(module);
   if (!plugin) throw new StoreError('Service package has no valid Cordis agent plugin export', 422);
-  const allowed = new Set(['moteAgent']);
-  assertAllowedInject(plugin.inject ?? ['moteAgent'], allowed);
+  assertAllowedInject(plugin.inject ?? ['moteAgent'], B2_PLUGIN_HOST_SERVICES);
   return {
     name: plugin.name ?? 'installed-agent-plugin',
     inject: ['moteAgent'],
-    apply: (ctx: Context, config?: unknown) => {
-      const liveAgent = ctx.get('moteAgent');
-      if (!liveAgent) throw new StoreError('Agent Cordis context is unavailable', 503);
-      const scopedAgent = Object.freeze({
-        registerTool: (descriptor: ToolDescriptor) => liveAgent.registerTool(descriptor),
-        registerTools: (descriptors: readonly ToolDescriptor[]) => liveAgent.registerTools(descriptors),
-        registerSkill: (skill: SkillDescriptor) => liveAgent.registerSkill(skill),
-        listTools: () => liveAgent.listTools(),
-        listSkills: () => liveAgent.listSkills(),
-      });
-      return plugin.apply(createScopedCordisContext(ctx, { moteAgent: scopedAgent }, allowed), config);
-    },
+    apply: (ctx: Context, config?: unknown) => plugin.apply(ctx, config),
   } as Plugin;
 }
