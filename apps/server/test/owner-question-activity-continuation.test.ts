@@ -82,7 +82,7 @@ test('cancelling the current assistant task erases its question and rejects late
  const f=await assistantQuestionFixture(t),taskId=await f.start(),question=await f.question(),tasks=new TaskRecords(f.node.store),current=tasks.get(taskId);
  tasks.setState(taskId,current.revision,'cancelled');
  const saved=String(f.node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(saved,/aes:|Which generated option/,'cancellation scrubs prose without waiting for a question read');
- const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'obsolete');assert.deepEqual(retired.messages,[]);
+ const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'superseded');assert.deepEqual(retired.messages,[]);
  assert.equal((await f.read(taskId)).task.state,'cancelled');
  assert.equal((await f.api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'answer',choiceId:'first'})).statusCode,409);
  assert.equal(f.continued,0);
@@ -92,7 +92,7 @@ test('the question is pinned to the blocked assistant task revision',async t=>{
  const f=await assistantQuestionFixture(t),taskId=await f.start(),question=await f.question(),tasks=new TaskRecords(f.node.store),current=tasks.get(taskId);
  tasks.setState(taskId,current.revision,'blocked');
  const answer=await f.api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'answer',choiceId:'first'});
- assert.equal(answer.statusCode,409,answer.body);assert.equal((await f.questions())[0].state,'obsolete');assert.equal(f.continued,0);
+ assert.equal(answer.statusCode,409,answer.body);assert.equal((await f.questions())[0].state,'superseded');assert.equal(f.continued,0);
 });
 
 test('withdrawing evidence while an answered task runs erases the question and prevents a late result',async t=>{
@@ -104,10 +104,10 @@ test('withdrawing evidence while an answered task runs erases the question and p
  const steps=f.node.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND kind='batch.item'").all(question.operationId);
  await until(()=>steps.every(step=>!f.node.executor.isActiveStep(String(step.id))));
  const view=await f.read(taskId);assert.equal(view.task.state,'stale');assert.equal(view.result,undefined);
- const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'obsolete');assert.deepEqual(retired.messages,[]);assert.equal(retired.continuationId,undefined);
+ const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'superseded');assert.deepEqual(retired.messages,[]);assert.equal(retired.continuationId,undefined);
  const work=f.node.store.db.prepare('SELECT input_json,result_json FROM task_records WHERE operation_id=?').all(question.operationId);
  assert.ok(work.every(row=>row.input_json===null&&row.result_json===null));
- assert.equal((await f.api('POST','/api/owner-questions/'+question.id+'/reply',body)).json().state,'obsolete','a replay reports current retirement rather than reviving the saved answer');
+ assert.equal((await f.api('POST','/api/owner-questions/'+question.id+'/reply',body)).json().state,'superseded','a replay reports current retirement rather than reviving the saved answer');
 });
 
 test('a failed assistant continuation admission rolls back the answer receipt and task transition together',async t=>{

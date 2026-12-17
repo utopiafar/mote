@@ -27,11 +27,12 @@ export class AssistantTaskQuestions {
   this.tasks=new TaskRecords(store);
   // Cancellation/retirement must erase dependent question prose even when no
   // owner-question view or running worker is present.
-  store.db.exec(`CREATE TRIGGER IF NOT EXISTS assistant_task_question_retired AFTER UPDATE OF state ON task_records
+  store.db.exec(`DROP TRIGGER IF EXISTS assistant_task_question_retired;
+   CREATE TRIGGER assistant_task_question_retired AFTER UPDATE OF state ON task_records
    WHEN new.kind='assistant.task' AND new.state IN ('stale','cancelled') BEGIN
-    UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId'),'$.state','obsolete','$.revision',json_extract(json,'$.revision')+1),
+    UPDATE owner_questions SET json=json_set(json_remove(json,'$.private','$.continuationId','$.ignoredAt'),'$.state','superseded','$.revision',json_extract(json,'$.revision')+1),
      updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-    WHERE json_extract(json,'$.provider.id')='${provider.id}' AND json_extract(json,'$.operationId')=new.operation_id AND json_extract(json,'$.state')!='obsolete';
+    WHERE json_extract(json,'$.provider.id')='${provider.id}' AND json_extract(json,'$.operationId')=new.operation_id AND json_extract(json,'$.state')!='superseded';
    END;`);
   this.unregister=questions.register({...provider,installationEpoch:'mote.assistant-task-question@1',
    validate:record=>{

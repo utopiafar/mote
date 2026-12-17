@@ -202,7 +202,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const foundation=await createServerFoundation({configuration,...(dependencies?.configService?{configService:dependencies.configService}:{}),...(dependencies?.store?{store:dependencies.store}:{}),...(dependencies?.backgroundWorker!==undefined?{backgroundWorker:dependencies.backgroundWorker}:{})});
   resources.defer(()=>foundation.close());
   const routes=new ServerRouteRegistry();
-  const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap;
+  const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap,invalidation=store.invalidation;
+  resources.defer(configService.onChange(()=>{invalidation.bumpAuthority('config');}));
   const config=configService.current(serverConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
   const readFeatureInventory=()=>{
     const snapshot=foundation.pluginHost.snapshot();
@@ -223,7 +224,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assistantFollowup?:AssistantFollowup;
     assistantOnboarding?:AssistantOnboarding;
     ambientContext?:AmbientContextResolver;
-    refreshMemoryOwnerInputWait?:(jobId:string)=>void;
     tickAssistantFollowup:()=>void;
     playbackAuthorization:(req:FastifyRequest)=>boolean;
   }={
@@ -241,7 +241,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assertModelEvidence:input=>assertModelEvidence(input)});
   const startDispatch=executor.deferStartupDispatch();
   const {memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,memoryAutomation,memoryBindingControl,openRecords,topics}=memoryInputs({store,configService,resources});
-  const {materials,materialMemoryWork}=await prepareMaterials({store,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting()});
+  resources.defer(memoryStrategies.onChange(()=>{invalidation.bumpAuthority('memory-strategies');}));
+  const {materials,materialMemoryWork}=await prepareMaterials({store,resources,memoryRecipeSettings,newInputAdmission:()=>memoryBindingControl.accepting(),invalidation});
   let backendContext!:Context;
   const backend=foundation.pluginHost.context.plugin((context:Context)=>{backendContext=context;});
   resources.defer(()=>backend.dispose());
@@ -336,7 +337,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
-  const {ownerQuestions}=workInputs({store,routes,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections()});
+  const {ownerQuestions}=workInputs({store,routes,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),invalidation});
   routes.add('mote.models',(app:FastifyInstance)=>authorizationPlatform.modelAuthorizationRoutes(app,{credential}));
   const context=(records:CaptureRecord[])=>evidenceReader.context(records);
   const modelEvidenceAuthority=createModelEvidenceAuthority({resolveLineage:value=>resolveDependencies(store,value),
@@ -504,36 +505,33 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Fastify/Pino request and Error serializers may contain raw URLs, bodies or SDK text.
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
-  const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService});
+  const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService,invalidation});
   const ambientContext=new AmbientContextResolver({store,ownerIdentity,voiceprints});
   late.ambientContext=ambientContext;
-  ownerIdentity.onChange(profile=>{
+  resources.defer(invalidation.subscribe('identityUpdated',({profile})=>{
     if(!profile.confirmed)return;
     const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?listShadowedCaptureIds(store):new Set<string>();
-    const affectedJobs=new Set<string>();
-    const mark=(question:{operationId?:string})=>{if(question.operationId?.startsWith('memory:'))affectedJobs.add(question.operationId.slice('memory:'.length));return true;};
-    ownerQuestions.ignoreWhere(question=>{
+    ownerQuestions.resolveWhere(question=>{
       if(question.provider.id!=='mote.memory-owner-question')return false;
       let mat:ReturnType<typeof materials.get>|undefined;
       if(question.materialId){try{mat=materials.get(question.materialId);}catch{mat=undefined;}}
       const callCtx=mat?ownerIdentity.resolveCallContext(mat.title):undefined;
-      if(callCtx?.ownerAlwaysPresent)return mark(question);
+      if(callCtx?.ownerAlwaysPresent)return true;
       const text=`${question.title}\n${question.prompt}\n${question.reason??''}`;
-      if(profile.canonicalName&&text.includes(profile.canonicalName))return mark(question);
-      if(profile.aliases.some(alias=>alias.length>=2&&text.includes(alias)))return mark(question);
+      if(profile.canonicalName&&text.includes(profile.canonicalName))return true;
+      if(profile.aliases.some(alias=>alias.length>=2&&text.includes(alias)))return true;
       if(profile.rules.personalRecordingMonologueIsOwner&&mat&&(mat.title.includes('录音')||mat.origin.sourceId.includes('recordings'))&&!callCtx){
-        return /(?:是不是你|是否是您|是否本人|为你本人|说话人|发言人|哪一位是你|主讲人)/.test(text)?mark(question):false;
+        return /(?:是不是你|是否是您|是否本人|为你本人|说话人|发言人|哪一位是你|主讲人)/.test(text);
       }
-      if(shadowed.size>0&&question.evidence.length>0&&question.evidence.every(e=>shadowed.has(e.id)))return mark(question);
+      if(shadowed.size>0&&question.evidence.length>0&&question.evidence.every(e=>shadowed.has(e.id)))return true;
       return false;
-    });
-    for(const affectedJobId of affectedJobs)late.refreshMemoryOwnerInputWait?.(affectedJobId);
-  });
+    },'auto_resolved_by_identity');
+  }));
   const resolveAssistantTimeZone=()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
   const goalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({
     store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,
     reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks,
-    authorityEpoch:()=>`${configService.revision}:${memoryStrategies.authorityEpoch()}:${ownerIdentity.epoch()}`,
+    invalidation,
     ideasExtras:{getSettings:()=>configService.current(assistantConfigDomain),ownerIdentity,defaultTimeZone:resolveAssistantTimeZone},
   });
   goalsAndIdeasRef=goalsAndIdeas;
@@ -733,7 +731,6 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,ambientContext,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
-  late.refreshMemoryOwnerInputWait=id=>memoryPipeline.refreshOwnerInputWait(id);
 
   const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
@@ -1011,8 +1008,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     annotations:materials.annotations,
     owner:ownerAudioGuard,
     syncSourceRecord:sourceId=>{sources.contexts.syncSourceRecord(sourceId);},
-    refreshMaterial:materialId=>materials.refreshItemAnnotation(materialId),
-    refreshSourceMaterials:sourceId=>materials.refreshSourceAnnotation(sourceId),
+    refreshMaterial:materialId=>{const ref=materials.refreshItemAnnotation(materialId);invalidation.onItemAnnotated({targetType:'item',targetId:materialId,materialId,changed:Boolean(ref)});return ref;},
+    refreshSourceMaterials:sourceId=>{const ids=materials.refreshSourceAnnotation(sourceId);invalidation.onSourceAnnotated({sourceId,materialIds:ids});return ids;},
     findMaterialsForCapture:captureId=>materials.findMaterialIdsForCapture(captureId),
     getSourceOwnerRelation:sourceId=>{try{return sources.getSource(sourceId).ownerRelation??null;}catch{return null;}},
     reprocess:async({materialIds,captureIds,originKey})=>{

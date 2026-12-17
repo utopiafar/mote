@@ -63,21 +63,21 @@ test('identical replies share preparation and transactional effects, and durable
 test('provider uninstall does not resume work and a different installation epoch retires the old question',async t=>{
  const {questions,provider,input}=await fixture(t);const dispose=questions.register(provider),question=questions.create(provider,input);dispose();
  assert.equal(questions.get(question.id).state,'open');await assert.rejects(questions.reply(question.id,answer(1)),/unavailable/);
- questions.register({...provider,installationEpoch:'replacement-installation'});const retired=questions.get(question.id);assert.equal(retired.state,'obsolete');assert.equal(retired.messages.length,0);assert.equal(retired.prompt,'');await assert.rejects(questions.reply(question.id,answer(retired.revision)),/obsolete/);
+ questions.register({...provider,installationEpoch:'replacement-installation'});const retired=questions.get(question.id);assert.equal(retired.state,'superseded');assert.equal(retired.messages.length,0);assert.equal(retired.prompt,'');await assert.rejects(questions.reply(question.id,answer(retired.revision)),/superseded/);
  assert.notEqual(questions.create(provider,input).id,question.id,'new installation has independent durable question identity');
 });
 
 test('dependency deletion immediately scrubs private prose and fences an in-flight reply',async t=>{
  const {store,id,questions,provider,input}=await fixture(t);let release!:()=>void,effects=0;
  const pending=new Promise<void>(resolve=>{release=resolve;});provider.answer=async()=>{await pending;return {kind:'continued',continuationId:'must-not-run'};};provider.commit=()=>{effects++;};questions.register(provider);const question=questions.create(provider,input),reply=questions.reply(question.id,answer(1));
- store.delete(id);const raw=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(raw,/aes:|Generated question|Private provider context/);assert.equal(JSON.parse(raw).state,'obsolete');
+ store.delete(id);const raw=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(raw,/aes:|Generated question|Private provider context/);assert.equal(JSON.parse(raw).state,'superseded');
  release();await assert.rejects(reply,/changed/);assert.equal(effects,0);assert.equal(questions.get(question.id).evidence.length,0);
 });
 
 test('changed provider validation fences prepared answers',async t=>{
  const {questions,provider,input}=await fixture(t);let valid=true,release!:()=>void,effects=0;
  provider.validate=()=>valid;provider.answer=async()=>{await new Promise<void>(resolve=>{release=resolve;});return {kind:'continued',continuationId:'must-not-run'};};provider.commit=()=>{effects++;};questions.register(provider);const question=questions.create(provider,input),reply=questions.reply(question.id,answer(1));
- valid=false;release();await assert.rejects(reply,/changed/);assert.equal(questions.get(question.id).state,'obsolete');assert.equal(effects,0);
+ valid=false;release();await assert.rejects(reply,/changed/);assert.equal(questions.get(question.id).state,'superseded');assert.equal(effects,0);
 });
 
 test('a concurrent defer revision prevents a previously prepared continuation from committing',async t=>{
@@ -116,7 +116,7 @@ test('lazy validation skips retired first candidates without hiding a later pend
  const {store,questions,provider,input}=await fixture(t);const invalid=new Set<string>();provider.validate=record=>!invalid.has(record.question.id);questions.register(provider);
  const older=questions.create(provider,{...input,key:'older-valid'}),newer=questions.create(provider,{...input,key:'newer-invalid'});
  store.db.prepare("UPDATE owner_questions SET updated_at='2026-09-01T00:00:00Z' WHERE id=?").run(older.id);store.db.prepare("UPDATE owner_questions SET updated_at='2026-09-02T00:00:00Z' WHERE id=?").run(newer.id);invalid.add(newer.id);
- const page=questions.page({operationId:input.operationId,state:['open','deferred'],limit:1});assert.equal(page.items.length,1);assert.equal(page.items[0].id,older.id);assert.equal(page.nextCursor,null);assert.equal(questions.get(newer.id).state,'obsolete');
+ const page=questions.page({operationId:input.operationId,state:['open','deferred'],limit:1});assert.equal(page.items.length,1);assert.equal(page.items[0].id,older.id);assert.equal(page.nextCursor,null);assert.equal(questions.get(newer.id).state,'superseded');
 });
 
 test('aggregated operation ID filters apply on the server before cursor pagination',async t=>{
@@ -145,7 +145,7 @@ test('material declarations survive reopen without changing attribution identity
  const {store,questions,provider,input}=await fixture(t);const materials=new MaterialStore(store),material=materials.publish({id:materialId('generated','private-declaration'),kind:'mote.file',schemaVersion:1,title:'Generated private material',origin:{sourceId:'generated',externalId:'private-declaration'},members:[],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated unanchored original.',memberIds:[]}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  const id=randomUUID(),updated=materials.declareContext(material.id,material.revision,{id,question:'Generated private declaration question',answer:'Generated private owner declaration'});
  const restarted=new MaterialStore(store);assert.equal(restarted.get(material.id)!.revision,updated.revision);assert.equal(restarted.get(material.id)!.attributionContext?.itemAnnotations?.[0].note,'Generated private owner declaration');
- const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/Generated question|Private provider context/);assert.equal(host.get(question.id).state,'obsolete');assert.equal(store.db.prepare('SELECT count(*) n FROM context_annotations').get()!.n,0);
+ const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/Generated question|Private provider context/);assert.equal(host.get(question.id).state,'superseded');assert.equal(store.db.prepare('SELECT count(*) n FROM context_annotations').get()!.n,0);
 });
 
 test('non-destructive material evidence invalidation retires open questions while preserving answered questions and declarations',async t=>{
@@ -161,7 +161,7 @@ test('non-destructive material evidence invalidation retires open questions whil
  assert.equal((await host.reply(answeredQ.id,answer(1))).state,'answered');
  materials.declareContext(material.id,material.revision,{id:answeredQ.id,question:'Generated source question',answer:'Generated preserved declaration'});
  store.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(anchorIds[0]);
- assert.equal(host.get(openQ.id).state,'obsolete','unanswered questions still retire when evidence updates');
+ assert.equal(host.get(openQ.id).state,'superseded','unanswered questions still retire when evidence updates');
  assert.equal(host.get(answeredQ.id).state,'answered','already-answered questions remain historical snapshots');
  assert.equal(store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(material.id)!.n,1,'owner annotations are preserved across non-destructive invalidation');
 });

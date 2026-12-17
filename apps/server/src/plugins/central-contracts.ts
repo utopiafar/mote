@@ -168,7 +168,7 @@ export interface MemoryTopics {
 }
 /** The durable owner-question ledger and provider registry. Explanations and continuation
  * writes stay with their installed providers; this port never interprets text. */
-export type OwnerQuestionsPort = Pick<OwnerQuestions, 'register' | 'create' | 'get' | 'page' | 'reply' | 'obsolete'>;
+export type OwnerQuestionsPort = Pick<OwnerQuestions, 'register' | 'create' | 'get' | 'page' | 'reply' | 'ignore' | 'supersede' | 'resolveWhere' | 'invalidation'>;
 
 export const centralServices = {
   pluginControlRead: serviceContract<PluginControlRead>('mote.central.plugin-control-read', '1'),

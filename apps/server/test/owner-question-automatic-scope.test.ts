@@ -33,7 +33,7 @@ test('withdrawn assistant question evidence cannot be restored by a fresh owner 
  assert.equal((await f.api('DELETE','/api/captures/'+f.evidenceId)).statusCode,200);
  const response=await f.api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'answer',choiceId:'first'});
  assert.equal(response.statusCode,409,response.body);assert.equal((await f.read(taskId)).task.state,'stale');assert.equal(f.continued,0);
- const current=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(current.state,'obsolete');assert.deepEqual(current.evidence,[]);
+ const current=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(current.state,'superseded');assert.deepEqual(current.evidence,[]);
 });
 
 async function fixture(t:import('node:test').TestContext){
@@ -89,14 +89,14 @@ for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'
  }
  const result=await f.reply(current.json());assert.equal(result.statusCode,mutation==='none'?200:409,result.body);
  if(mutation==='none')assert.equal(result.json().state,'answered');
- else assert.equal((await f.api('GET','/api/owner-questions/'+second.id)).json().state,'obsolete');
+ else assert.equal((await f.api('GET','/api/owner-questions/'+second.id)).json().state,'superseded');
 });
 
 test('forgetting an answered original retires both its question and its private declaration',{timeout:30000},async t=>{
  const f=await fixture(t),question=f.pending[0],response=await f.reply(question);assert.equal(response.statusCode,200,response.body);const answered=response.json();await f.node.memoryPipeline.run(answered.continuationId.slice('memory:'.length));
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,1);
  const original=f.node.store.db.prepare('SELECT evidence_id FROM owner_question_dependencies WHERE question_id=?').get(question.id);assert.ok(original);f.node.store.delete(String(original.evidence_id));
- const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'obsolete');assert.equal(retired.messages.length,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,0);
+ const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'superseded');assert.equal(retired.messages.length,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,0);
  for(const row of f.node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').all(question.id))assert.doesNotMatch(String(row.json),/aes:|The first speaker corresponds/);
  const remaining=(await f.api('GET','/api/owner-questions/'+f.pending[1].id)).json();assert.equal(remaining.state,'open','forgetting one original preserves the other independent owner question');
 });
@@ -113,7 +113,7 @@ test('an owner-authorized continuation remains running in its original Activity 
 test('explicit cancellation of a completed unknown evaluation prevents later new information from resuming it',{timeout:30000},async t=>{
  const f=await fixture(t);for(const question of f.pending){const response=await f.api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'unknown'});assert.equal(response.statusCode,200,response.body);}
  await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(f.node.memoryPipeline.get(f.job.id).status,'completed');assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);
- const closed=(await f.api('GET','/api/owner-questions/'+f.pending[0].id)).json();assert.equal(closed.state,'obsolete');assert.equal((await f.reply(closed)).statusCode,409);
+ const closed=(await f.api('GET','/api/owner-questions/'+f.pending[0].id)).json();assert.equal(closed.state,'superseded');assert.equal((await f.reply(closed)).statusCode,409);
 });
 
 for(const cause of ['owner','authority'] as const)test(`${cause} parent cancellation fences a late continuation review according to its independent authority`,{timeout:30000},async t=>{

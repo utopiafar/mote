@@ -74,17 +74,18 @@ export class MemoryStrategies {
   private integrators=new Map<string,MemoryIntegrationStrategy>();
   private integrationRecipes=new Map<string,ReturnType<typeof memoryIntegrationRecipeSchema.parse>>();
   private identities=new Map<string,string>();
-  private revision=0;
+  private readonly listeners=new Set<()=>void>();
   constructor(contributions:readonly MemoryStrategyContribution[]=[defaultMemoryStrategyContribution]){
     for(const contribution of contributions)installMemoryStrategyContribution(this,contribution);
   }
-  authorityEpoch():number{return this.revision;}
+  onChange(listener:()=>void):()=>void{this.listeners.add(listener);return ()=>{this.listeners.delete(listener);};}
+  private notify(){for(const listener of [...this.listeners])listener();}
   private install<T extends MemoryStrategyRef>(kind:string,map:Map<string,T>,value:T):()=>void {
     const id=key(value),identity=kind+':'+id,fingerprint=recipeFingerprint(value);
     if(map.has(id))throw Error(`Memory ${kind} ${id} is already installed`);
     if(this.identities.has(identity)&&this.identities.get(identity)!==fingerprint)throw Error(`Memory ${kind} ${id} changed without a new version`);
-    const frozen=freezeRecipe(value) as T;this.identities.set(identity,fingerprint);map.set(id,frozen);this.revision++;
-    return ()=>{if(map.get(id)===frozen){map.delete(id);this.revision++;}};
+    const frozen=freezeRecipe(value) as T;this.identities.set(identity,fingerprint);map.set(id,frozen);this.notify();
+    return ()=>{if(map.get(id)===frozen){map.delete(id);this.notify();}};
   }
   private pin(kind:string,value:MemoryStrategyRef):MemoryStrategyPin {
     // Only installed, frozen definitions reach this method. Reuse the hash

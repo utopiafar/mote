@@ -72,7 +72,8 @@ export function createMemoryOwnerContinuations(pipeline:MemoryPipeline):MemoryOw
     assertCurrent:(jobId,ref,ids)=>pipeline.assertOwnerContinuationCurrent(jobId,ref,ids),
     create:input=>view(pipeline.create(input).id),
     link:(jobId,batchId,continuation,key)=>pipeline.continuedOwnerQuestion(jobId,batchId,continuation,key),
-    closeGap:(jobId,batchId,key)=>pipeline.closeOwnerQuestion(jobId,batchId,key),
+    closeGap:(jobId,batchId,key,reason)=>pipeline.closeOwnerQuestion(jobId,batchId,key,reason),
+    wakeResolved:(jobId,continuationJobId)=>pipeline.wakeOwnerQuestion(jobId,continuationJobId),
     dependencies:ids=>pipeline.evidenceDependencies(ids),
     setQuestions:handler=>pipeline.setOwnerQuestionHandler(handler),
   };

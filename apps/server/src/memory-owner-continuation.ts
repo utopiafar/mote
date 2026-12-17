@@ -19,7 +19,8 @@ export interface MemoryOwnerContinuationPort {
   assertCurrent(jobId:string,ref:string,ids:readonly string[]):void;
   create(input:MemoryOwnerContinuationRequest):MemoryOwnerContinuationView;
   link(jobId:string,batchId:string,continuation:MemoryOwnerContinuationView,memberKey:string):void;
-  closeGap(jobId:string,batchId:string,key:string):void;
+  closeGap(jobId:string,batchId:string,key:string,reason?:string):void;
+  wakeResolved(jobId:string,continuationJobId?:string):void;
   dependencies(ids:readonly string[]):string[];
   setQuestions(handler?:MemoryOwnerQuestionHandler):void;
 }

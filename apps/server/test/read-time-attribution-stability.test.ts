@@ -320,7 +320,7 @@ test('ignoring or obsoleting memory owner questions unblocks waiting_for_input w
   assert.equal(node.memoryPipeline.get(jobId).status,'waiting_for_input');
 
   // Once the remaining question is obsoleted, tickInputs clears the stale waiting_for_input status.
-  questions.obsolete(qOther.id);
+  questions.supersede(qOther.id);
   await node.memoryPipeline.tickInputs();
   assert.equal(node.memoryPipeline.get(jobId).status,'completed');
 

@@ -11,7 +11,7 @@ import {EvidenceStore} from '../src/evidence-store.js';
 import {materialId} from '../src/materials.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
 import type {OwnerQuestionProvider} from '../src/owner-question-contract.js';
-import {IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION} from '../src/projection-revisions.js';
+import {IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision} from '../src/projection-revisions.js';
 import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 
 const token='generated-perf-ideas-owner',headers={authorization:'Bearer '+token,'x-mote-ingress-version':'2'};
@@ -200,6 +200,7 @@ test('batch owner-question validation matches live semantics, preserves cancel d
   const authorityCancelTarget=seeded[1]!;
   store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','cancelled','$.cancellationCause','owner') WHERE id=?").run(ownerCancelTarget.jobId);
   store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','cancelled','$.cancellationCause','authority') WHERE id=?").run(authorityCancelTarget.jobId);
+  bumpProjectionRevision(store.db,IDEAS_BASE_REVISION);
 
   // Old ETag must NOT return 304 after job cancellation!
   const afterCancel=await app.inject({url:ideasUrl(),headers:{...headers,'if-none-match':warmEtag1}});
@@ -297,6 +298,7 @@ test('Ideas & Nav cache security matrix: compensating privacy, source disable, s
   store.db.exec('BEGIN IMMEDIATE');
   store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(capA);
   store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('false')) WHERE id=?").run(capB);
+  bumpProjectionRevision(store.db,IDEAS_BASE_REVISION);
   store.db.exec('COMMIT');
   const rComp=await app.inject({url:ideasUrl(),headers:{...headers,'if-none-match':etag1}});
   assert.equal(rComp.statusCode,200,'compensating privacy swap must invalidate old ETag');
@@ -306,6 +308,7 @@ test('Ideas & Nav cache security matrix: compensating privacy, source disable, s
 
   // Restore capA so cardA and customQ return.
   store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('false')) WHERE id=?").run(capA);
+  bumpProjectionRevision(store.db,IDEAS_BASE_REVISION);
   const rRestored=await app.inject({url:ideasUrl(),headers});
   assert.equal(rRestored.json().mine.length,1);
   assert.equal(rRestored.json().yours.length,2);
@@ -386,10 +389,12 @@ test('Ideas & Nav cache security matrix: compensating privacy, source disable, s
   const grantRowCount=Number((store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='memory_input_authorizations'").get() as {n:number}).n);
   if(grantRowCount>0){
     const baseBeforeGrant=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_BASE_REVISION) as {value:number}).value);
-    store.db.prepare("INSERT INTO memory_input_authorizations(source_id,input_key,scope,authorized,received_at,revoked_at) VALUES(?,'k','all',1,1000,NULL)").run(sourceId);
+    store.db.exec('BEGIN IMMEDIATE');
+    try{node.materialMemoryWork.inputs.receive({sourceId,inputKey:'k',scope:'all'},true);store.db.exec('COMMIT');}
+    catch(error){if(store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
     const baseAfterGrantInsert=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_BASE_REVISION) as {value:number}).value);
     assert.ok(baseAfterGrantInsert>baseBeforeGrant,'memory_input_authorizations insert bumps ideas-base');
-    store.db.prepare("UPDATE memory_input_authorizations SET revoked_at=2000 WHERE source_id=? AND input_key='k'").run(sourceId);
+    node.materialMemoryWork.inputs.forgetSource(sourceId);
     const baseAfterGrantRevoke=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_BASE_REVISION) as {value:number}).value);
     assert.ok(baseAfterGrantRevoke>baseAfterGrantInsert,'memory_input_authorizations revoke bumps ideas-base');
   }
@@ -427,6 +432,7 @@ test('Ideas & Nav cache security matrix: compensating privacy, source disable, s
   const baseBeforeStarted=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_BASE_REVISION) as {value:number}).value);
   const startedBefore=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_STARTED_REVISION) as {value:number}).value);
   store.db.prepare("UPDATE task_records SET state='succeeded',revision=revision+1,updated_at=? WHERE id=?").run(new Date(Date.now()+1000).toISOString(),taskId);
+  bumpProjectionRevision(store.db,IDEAS_STARTED_REVISION);
   const baseAfterStarted=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_BASE_REVISION) as {value:number}).value);
   const startedAfter=Number((store.db.prepare('SELECT value FROM projection_revisions WHERE name=?').get(IDEAS_STARTED_REVISION) as {value:number}).value);
   assert.equal(baseAfterStarted,baseBeforeStarted,'task_records update must NOT bump ideas-base');

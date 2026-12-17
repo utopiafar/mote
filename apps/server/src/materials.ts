@@ -12,6 +12,8 @@ import {materialDependencyStatus,materialRequirementsSchema,type MaterialInputPi
 import {materialIndexRuntime,type MaterialIndexRuntime,type MaterialIndexStatus} from './material-index.js';
 import type {ExecutionEngine} from './execution-engine.js';
 import {ContextAnnotationStore} from './context-annotations.js';
+import {InvalidationCoordinator} from './invalidation-coordinator.js';
+import {IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {SourceContextStore} from './source-context.js';
 import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 import type {LibraryMaterialType} from '@mote/shared';
@@ -168,7 +170,7 @@ export class MaterialStore {
   private snapshotEvidenceMetaStatement?:StatementSync;
   private codingEvidenceMetaStatement?:StatementSync;
   index?:MaterialIndexRuntime;
-  onContextChanged?:(materialId:string,cause?:'attribution'|'derived')=>void;
+  readonly invalidation:InvalidationCoordinator;
   /** Trusted host event journal hook. It runs inside the publication
    * transaction and must never perform network I/O. */
   onPublished?:(event:MaterialPublicationEvent)=>void;
@@ -177,7 +179,8 @@ export class MaterialStore {
   readonly catalog=new MaterialCatalog(this);
   readonly annotations:ContextAnnotationStore;
   private readonly sourceContexts:SourceContextStore;
-  constructor(readonly store:Store){
+  constructor(readonly store:Store,invalidation?:InvalidationCoordinator){
+    this.invalidation=invalidation??new InvalidationCoordinator(store.db);
     this.annotations=new ContextAnnotationStore(store);
     this.sourceContexts=new SourceContextStore(store,this.annotations);
     installSchemaPlan(store.db,[materialSchemaInstallation]);
@@ -392,14 +395,15 @@ export class MaterialStore {
       const captures=this.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(material.id,material.revision).map(member=>String(member.ref).slice('capture:'.length));
       this.invalidateCaptureSemantics(captures);
     }
-    this.onContextChanged?.(material.id,cause);
+    this.invalidation.onItemUpdated({materialId:material.id,cause,sourceId:material.origin.sourceId,revision:material.revision});
     const rawSnapshot=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${material.id}:${material.revision}`) as {metadata_json:string}|undefined;
     const snapshot=rawSnapshot?JSON.parse(rawSnapshot.metadata_json) as {archive_checkpoint:string|null;append_epoch:number|null;head_count:number|null}:undefined;
     const invalidatedBlocks=new Set(this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id IN (SELECT value FROM json_each(?)) AND invalidated=1').all(JSON.stringify(this.evidenceIds(material.ref))).map(row=>String(row.block_id)));
     const result=this.publish(this.contextDraft(material),{expectedRevision:material.revision,...(snapshot?.archive_checkpoint!=null&&snapshot.append_epoch!=null&&snapshot.head_count!=null?{codingSnapshot:{checkpoint:String(snapshot.archive_checkpoint),appendEpoch:Number(snapshot.append_epoch),headCount:Number(snapshot.head_count)}}:{})});
     if(result.changed){
       if(invalidatedBlocks.size)for(const anchor of this.evidenceIds(result.ref)){const row=this.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(anchor);if(row&&invalidatedBlocks.has(String(row.block_id)))this.store.invalidateMemoryEvidence(anchor);}
-      this.store.db.prepare('UPDATE material_heads SET min_visible_sequence=? WHERE id=?').run(result.sequence,material.id);}
+      this.store.db.prepare('UPDATE material_heads SET min_visible_sequence=? WHERE id=?').run(result.sequence,material.id);
+      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);}
     if(cause==='attribution')this.refreshRetiredImageMaterials(material.id);
     return {...this.get(result.ref)!,changed:result.changed};
   }
@@ -897,6 +901,7 @@ export class MaterialStore {
   /** A host event journal failure must not roll back the authoritative material
    * publication. Callers record their own delivery status separately. */
   private notifyPublished(event:MaterialPublicationEvent){
+    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     try{this.onPublished?.(event);}catch{}
   }
   /** Same draft is idempotent. A changed head requires explicit compare-and-swap. */
@@ -1441,5 +1446,5 @@ export class MaterialStore {
     }catch(error){if(ownTransaction&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
   /** Explicit privacy erasure removes all revisions, payloads unique to them and asset refs. */
-  forget(id:string):boolean {parseId(id);forgetRetiredConversationRoots(this.store,{materialId:id});this.store.revokeReleasedMemory({materialId:id});this.setSearchable(id,false);for(const anchor of this.store.db.prepare('SELECT id FROM material_evidence WHERE material_id=?').all(id))this.store.invalidateMemoryEvidence(String(anchor.id),true);const result=this.store.db.prepare('DELETE FROM material_heads WHERE id=?').run(id);this.pruneIndexes();return result.changes>0;}
+  forget(id:string):boolean {parseId(id);forgetRetiredConversationRoots(this.store,{materialId:id});this.store.revokeReleasedMemory({materialId:id});this.setSearchable(id,false);for(const anchor of this.store.db.prepare('SELECT id FROM material_evidence WHERE material_id=?').all(id))this.store.invalidateMemoryEvidence(String(anchor.id),true);const result=this.store.db.prepare('DELETE FROM material_heads WHERE id=?').run(id);this.pruneIndexes();if(result.changes>0)this.invalidation.onItemsForgotten({materialIds:[id]});return result.changes>0;}
 }

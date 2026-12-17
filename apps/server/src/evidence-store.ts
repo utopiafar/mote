@@ -60,6 +60,8 @@ import {installAssistantCards,invalidateAssistantCardEvidence} from './assistant
 import {installAssistantCommitments,invalidateAssistantCommitmentEvidence} from './assistant-commitment-storage.js';
 import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,releasedMemoryOriginal,releasedMemoryOriginalsSchema,type ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
+import {InvalidationCoordinator} from './invalidation-coordinator.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 
 export class StoreError extends Error { constructor(message:string, public statusCode=400, options?:ErrorOptions) {super(message,options);} }
 export const sha256 = (v:Buffer|string) => createHash('sha256').update(v).digest('hex');
@@ -79,6 +81,7 @@ export class EvidenceStore {
   db:DatabaseSync;
   readonly archive:EvidenceArchive;
   readonly assets:AssetStore;
+  readonly invalidation=new InvalidationCoordinator();
   private ledger!:StorageLedger;
   private evidenceInvalidationListeners=new Set<(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void>();
   onEvidenceInvalidated(listener:(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void):()=>void{
@@ -90,6 +93,7 @@ export class EvidenceStore {
     privateSqliteFile(join(directory,'mote.sqlite'),true);
     for(const suffix of ['-wal','-shm','-journal'])privateSqliteFile(join(directory,`mote.sqlite${suffix}`));
     this.db=new StoreDatabase(join(directory,'mote.sqlite'));
+    this.invalidation.attachDatabase(this.db);
     try {
     // Initial schema reads can contend with another process recovering the WAL.
     // Install the existing wait policy before any access to the vault schema.
@@ -292,6 +296,7 @@ export class EvidenceStore {
         if(isStateExtension(previous,p.input)){
           const json=JSON.stringify(p.input);
           this.db.prepare('UPDATE captures SET json=?,fingerprint=? WHERE id=?').run(json,p.fingerprint,p.input.id);
+          bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
           return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
         }
         if(isStateExtension(p.input,previous))return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
@@ -329,6 +334,7 @@ export class EvidenceStore {
     const receivedAt=p.receivedAt??new Date().toISOString();
     this.db.prepare('INSERT INTO captures(id,device_id,captured_at,received_at,json,fingerprint,blob_hash,mime,index_status) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(p.input.id,p.input.deviceId,p.input.capturedAt,receivedAt,json,p.fingerprint,p.hash,imageMime??null,status);
+    bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     if(automatic)this.captureInputReceived?.(p.input);
     this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(p.input.id,'upsert',new Date().toISOString());
     const device=this.db.prepare('SELECT json FROM devices WHERE id=?').get(p.input.deviceId) as {json:string}|undefined;
@@ -495,7 +501,8 @@ export class EvidenceStore {
   invalidateMemoryEvidence(id:string,deleted=false,preserveDialogue=false,retainPublishedMemory=false) {
     const released=deleted&&retainPublishedMemory?prepareMemoryOriginalRelease(this,id):undefined;
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get()){
-      this.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(id);
+      const inv=this.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(id);
+      if(inv.changes)bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       const derived=this.db.prepare(`SELECT e.id FROM material_evidence_dependencies d JOIN material_evidence e ON e.id=d.anchor_id
         WHERE d.evidence_id=? AND (e.invalidated=0 OR ?)`).all(id,Number(deleted));
       for(const anchor of derived)this.invalidateMemoryEvidence(String(anchor.id),deleted,preserveDialogue,retainPublishedMemory);
@@ -853,6 +860,7 @@ export class EvidenceStore {
       this.db.prepare("DELETE FROM item_artifacts WHERE item_id=? AND kind='capture_file'").run(id);
       this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(id,'delete',new Date().toISOString());
       this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
+      bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);
     }
     return {deleted:Number(result.changes)};
   }
@@ -866,6 +874,7 @@ export class EvidenceStore {
     let result:{deleted:number};
     try{assertCurrent?.();result=this.deleteInTransaction(id,true,true);this.db.exec('COMMIT');}
     catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw error;}
+    if(result.deleted>0)this.invalidation.onItemsDeleted({captureIds:[id]});
     this.collectDeletedEvidence();return result;
   }
   prune(before:string) {
@@ -879,7 +888,7 @@ export class EvidenceStore {
       const expiredHistory=this.db.prepare('SELECT id FROM conversation_retired_roots WHERE expires_at<?').all(before).map(row=>String(row.id));
       if(expiredHistory.length)this.invalidateConversationAnswers(expiredHistory,true);
       this.db.prepare('DELETE FROM captures WHERE context_end < ? AND id NOT IN (SELECT capture_id FROM file_versions)').run(before);
-      if(removed.length)this.db.exec('UPDATE source_heads SET deleted=1 WHERE capture_id NOT IN (SELECT id FROM captures)');this.db.exec('COMMIT');this.sweep();this.archive.collect();return removed.length;
+      if(removed.length){this.db.exec('UPDATE source_heads SET deleted=1 WHERE capture_id NOT IN (SELECT id FROM captures)');bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);}this.db.exec('COMMIT');if(removed.length)this.invalidation.onItemsDeleted({captureIds:removed.map(r=>r.id)});this.sweep();this.archive.collect();return removed.length;
     }catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}throw e;}
   }
   /** Persist the lifecycle in SQLite so offline snapshot writers need no host

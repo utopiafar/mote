@@ -675,11 +675,12 @@ export class FileStore {
   forget(id:string){return this.removeOriginal(id,false,true,false);}
   private removeOriginal(id:string,preserveDialogue:boolean,forgetFuture:boolean,retainPublishedMemory:boolean){
     const db=this.store.db;db.exec('BEGIN IMMEDIATE');
-    let ids:{capture_id:string}[],uploads:{id:string;manifest:string}[];
+    let ids:{capture_id:string}[],uploads:{id:string;manifest:string}[],removedSourceId:string|undefined;
     try{
       const retired=!preserveDialogue&&retiredConversationRoot(this.store,id)?.file;
       const released=forgetFuture?db.prepare("SELECT source_id,external_id FROM source_versions v WHERE capture_id=? AND EXISTS(SELECT 1 FROM memory_provider_evidence_revocations r WHERE json_extract(r.json,'$.releasedOriginal.file.sourceId')=v.source_id AND json_extract(r.json,'$.releasedOriginal.file.externalId')=v.external_id)").get(id):undefined;
       const version=retired?{source_id:retired.sourceId,external_id:retired.externalId}:released?{source_id:String(released.source_id),external_id:String(released.external_id)}:this.version(id);
+      removedSourceId=version.source_id;
       if(!preserveDialogue)forgetRetiredConversationRoots(this.store,{file:{sourceId:version.source_id,externalId:version.external_id}},retainPublishedMemory);
       if(!retainPublishedMemory)this.store.revokeReleasedMemory({file:{sourceId:version.source_id,externalId:version.external_id}});
       if(forgetFuture){const nowIso=new Date().toISOString();db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_forgotten',?,'','{}',1,?,?)").run(`ffg:${version.source_id}:${version.external_id}`,version.source_id,version.external_id,nowIso,nowIso);}
@@ -690,6 +691,11 @@ export class FileStore {
       for(const row of ids)this.store.deleteInTransaction(row.capture_id,preserveDialogue,retainPublishedMemory);
       db.exec('COMMIT');
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
+    if(ids.length||forgetFuture){
+      const captureIds=ids.map(row=>row.capture_id);
+      if(forgetFuture)this.store.invalidation.onItemsForgotten({captureIds,sourceId:removedSourceId});
+      else this.store.invalidation.onItemsDeleted({captureIds,sourceId:removedSourceId});
+    }
     for(const row of uploads)this.deleteUpload(row.id);
     this.store.collectDeletedEvidence();this.sweep();return {deleted:ids.length};
   }

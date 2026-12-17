@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {MaterialStore} from './materials.js';
 import {materialRequirementsSchema} from './material-readiness.js';
 import {DEFAULT_MEMORY_INPUT_SCOPE,MemoryInputAuthorization,type AutomaticMemoryGrant} from './memory-input-authorization.js';
@@ -29,14 +30,12 @@ export class MaterialMemoryWork {
   private readonly active=new Set<string>();
   private planning=false;
   private dormantCursor:[string,string]=['',''];
-  private readonly priorContextChanged?:(materialId:string,cause?:'attribution'|'derived')=>void;
-  private readonly contextChanged=(id:string,cause?:'attribution'|'derived')=>{this.priorContextChanged?.(id,cause);this.withdraw(id);};
+  private readonly unsubscribeContext:()=>void;
   private memorySelection?:MemoryInputSelection;
   private disposed=false;
   readonly inputs:MemoryInputAuthorization;
   constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly now=Date.now,private readonly automaticEnabled=()=>true,private readonly recipes?:MemoryRecipeSettings,private readonly newInputAdmission=automaticEnabled){
-    this.priorContextChanged=materials.onContextChanged;
-    materials.onContextChanged=this.contextChanged;
+    this.unsubscribeContext=materials.invalidation.subscribe('itemUpdated',event=>{if(event.materialId)this.withdraw(event.materialId);});
     try{
       this.inputs=new MemoryInputAuthorization(store,newInputAdmission,now,recipes);
       const db=store.db;
@@ -60,7 +59,7 @@ export class MaterialMemoryWork {
       db.exec("UPDATE material_memory_requests SET error='memory_job_superseded' WHERE error='memory_job_input_invalidated';");
       });
     }catch(error){
-      if(materials.onContextChanged===this.contextChanged)materials.onContextChanged=this.priorContextChanged;
+      this.unsubscribeContext();
       throw error;
     }
   }
@@ -73,16 +72,16 @@ export class MaterialMemoryWork {
   dispose(){
     if(this.disposed)return;
     this.disposed=true;
-    if(this.materials.onContextChanged===this.contextChanged)this.materials.onContextChanged=this.priorContextChanged;
+    this.unsubscribeContext();
   }
   private rows(id:string){return this.store.db.prepare('SELECT * FROM material_memory_requests WHERE material_id=?').all(id) as WorkRow[];}
   private transaction<T>(run:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=run();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
-  private update(row:WorkRow,set:string,values:(string|number|null)[]=[]){return this.store.db.prepare(`UPDATE material_memory_requests SET ${set} WHERE material_id=? AND scope=? AND revision=?`).run(...values,row.material_id,row.scope,row.revision);}
+  private update(row:WorkRow,set:string,values:(string|number|null)[]=[]){const res=this.store.db.prepare(`UPDATE material_memory_requests SET ${set} WHERE material_id=? AND scope=? AND revision=?`).run(...values,row.material_id,row.scope,row.revision);if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);return res;}
   private failedEnqueue(row:WorkRow,error:unknown){
     const tooLarge=error instanceof StoreError&&error.statusCode===413;
     this.update(row,'error=?,ready_at=?',[tooLarge?'memory_input_too_large':'memory_enqueue_failed',tooLarge?TERMINAL_AT:this.now()+RETRY_DELAY_MS]);
   }
-  private revoke(row:WorkRow){if(row.job_id){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_mem_revocation',?,?,'{}',1,?,?)").run(`mat_mr:${row.job_id}`,row.material_id,row.revision,row.job_id,nowIso,nowIso);}}
+  private revoke(row:WorkRow){if(row.job_id){const nowIso=new Date().toISOString();const res=this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_mem_revocation',?,?,'{}',1,?,?)").run(`mat_mr:${row.job_id}`,row.material_id,row.revision,row.job_id,nowIso,nowIso);if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}}
   private available(row:WorkRow,sourceId:string,jobId?:string){
     if(row.binding_json){const binding=memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json));if(!this.recipes?.enabled(sourceId,binding))return false;}
     else if(this.recipes)return false;

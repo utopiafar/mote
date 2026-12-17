@@ -242,7 +242,7 @@ class AssistantFeedViewModelTest {
         val disk = store()
         val api = api { _, url, _ ->
             assertTrue(url.contains("workId=assistant.task%3Agenerated"))
-            200 to f.page(*listOf("open", "deferred", "answered", "closed", "obsolete").map { state ->
+            200 to f.page(*listOf("open", "deferred", "answered", "closed", "ignored", "auto_resolved_by_identity", "superseded").map { state ->
                 JSONObject().put("id", java.util.UUID.randomUUID().toString()).put("workId", if (foreign) "other-work" else "assistant.task:generated")
                     .put("title", "Generated question").put("state", state)
             }.toTypedArray())

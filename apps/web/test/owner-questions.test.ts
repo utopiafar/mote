@@ -78,7 +78,7 @@ test('assistant task questions explain the unchanged scope and retire the compos
  const api={request:async()=>current} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api,id:generated.id,onOpen:()=>{}})));
  assert.match(d.body.textContent!,/继续当前任务，资料范围和行动授权保持不变/);assert.equal(send(d).disabled,true,'no default answer is selected');
- current={...current,state:'obsolete',revision:2,prompt:'',evidence:[],messages:[]};
+ current={...current,state:'superseded',revision:2,prompt:'',evidence:[],messages:[]};
  await clock.tick(3000);
  assert.match(d.body.textContent!,/任务已取消或范围已变/);assert.equal(d.querySelector('textarea'),null);assert.equal(d.querySelector('form'),null);
 });
@@ -212,11 +212,11 @@ test('server capability removal closes the question view and capability fetch er
 
 test('final history filters retain the host scope and reset pending pagination before showing all record states',async t=>{
  const {root,d}=await fixture(t),reads:string[]=[];
- const completed={...generated,id:'00000000-0000-4000-8000-000000000002',title:'Generated answered source',state:'answered' as const},obsolete={...generated,id:'00000000-0000-4000-8000-000000000003',title:'',state:'obsolete' as const};
- const api={request:async(path:string)=>{reads.push(path);const q=new URLSearchParams(path.split('?')[1]);return {items:q.get('state')!.includes('obsolete')?[generated,completed,obsolete]:[generated],nextCursor:q.get('cursor')||q.get('state')!.includes('obsolete')?null:'pending-next'};}} as Api;
+ const completed={...generated,id:'00000000-0000-4000-8000-000000000002',title:'Generated answered source',state:'answered' as const},obsolete={...generated,id:'00000000-0000-4000-8000-000000000003',title:'',state:'superseded' as const};
+ const api={request:async(path:string)=>{reads.push(path);const q=new URLSearchParams(path.split('?')[1]);return {items:q.get('state')!.includes('superseded')?[generated,completed,obsolete]:[generated],nextCursor:q.get('cursor')||q.get('state')!.includes('superseded')?null:'pending-next'};}} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionLinks,{api,history:true,materialId:'generated-material'})));
  await act(async()=>button(d,'继续展开').click());assert.equal(new URLSearchParams(reads.at(-1)!.split('?')[1]).get('cursor'),'pending-next');
- await act(async()=>button(d,'全部记录').click());const all=new URLSearchParams(reads.at(-1)!.split('?')[1]);assert.equal(all.get('materialId'),'generated-material');assert.equal(all.get('cursor'),null);assert.deepEqual(all.get('state')!.split(','),['open','deferred','answered','closed','obsolete']);
+ await act(async()=>button(d,'全部记录').click());const all=new URLSearchParams(reads.at(-1)!.split('?')[1]);assert.equal(all.get('materialId'),'generated-material');assert.equal(all.get('cursor'),null);assert.deepEqual(all.get('state')!.split(','),['open','deferred','answered','closed','ignored','auto_resolved_by_identity','superseded']);
  assert.equal(d.querySelectorAll('.owner-question-history a').length,3);assert.match(d.querySelector('.owner-question-history')!.textContent!,/已失效/);assert.equal(button(d,'全部记录').getAttribute('aria-pressed'),'true');
  await act(async()=>button(d,'待回答').click());assert.equal(new URLSearchParams(reads.at(-1)!.split('?')[1]).get('state'),'open,deferred');assert.equal(d.querySelectorAll('.owner-question-history a').length,1);
 });
@@ -235,7 +235,7 @@ test('late work lookups cannot navigate after the question revision changes',asy
  const {root,d,w}=await fixture(t),read=deferred();let current={...generated,state:'answered' as const,revision:2},signal:AbortSignal|undefined;
  const api={request:async(path:string,init?:RequestInit)=>{if(path.startsWith('/api/work-activity/')){signal=init?.signal as AbortSignal;return read.promise;}return current;}} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api,id:generated.id,onOpen:()=>{}})));await act(async()=>button(d,'查看后续处理').click());
- const hash=w.location.hash;current={...current,state:'obsolete' as any,revision:3};await act(async()=>resources(api).get('/api/owner-questions/'+generated.id).refresh());assert.equal(signal?.aborted,true);assert.equal(d.querySelector('textarea'),null);assert.match(d.body.textContent!,/这个问题已失效/);
+ const hash=w.location.hash;current={...current,state:'superseded' as any,revision:3};await act(async()=>resources(api).get('/api/owner-questions/'+generated.id).refresh());assert.equal(signal?.aborted,true);assert.equal(d.querySelector('textarea'),null);assert.match(d.body.textContent!,/这个问题已失效/);
  await act(async()=>read.resolve({id:generated.workId}));assert.equal(w.location.hash,hash);assert.equal(d.querySelector('.owner-question-followup'),null);
 });
 
@@ -248,7 +248,7 @@ test('supplemental replies use explicit form actions and initially folded eviden
 
 
 test('retired private question renders no empty fallback message',async t=>{
- const {root,d}=await fixture(t),api={request:async()=>({...generated,state:'obsolete',prompt:'',title:'',messages:[],evidence:[]})} as Api;
+ const {root,d}=await fixture(t),api={request:async()=>({...generated,state:'superseded',prompt:'',title:'',messages:[],evidence:[]})} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api,id:generated.id,onOpen:()=>{}})));
  assert.equal(d.querySelectorAll('.owner-question-message').length,0);assert.equal(d.querySelector('textarea'),null);assert.match(d.body.textContent!,/这个问题已失效/);
 });
@@ -324,7 +324,7 @@ test('foreground terminal question recheck observes remote obsolescence and reta
  const {root,d}=await fixture(t),clock=questionClock(t,d),reads:string[]=[];let current:OwnerQuestion={...generated,state:'closed',revision:2};
  const api={request:async(path:string)=>{reads.push(path);return current;}} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api,id:generated.id,onOpen:()=>{}})));assert.ok(button(d,'我有新信息了'));
- await clock.visibility(true);await clock.tick(60000);assert.equal(reads.length,1);current={...current,state:'obsolete',revision:3};
+ await clock.visibility(true);await clock.tick(60000);assert.equal(reads.length,1);current={...current,state:'superseded',revision:3};
  await clock.visibility(false);await clock.tick();assert.equal(reads.length,2);assert.match(d.body.textContent!,/这个问题已失效/);assert.equal(Boolean(button(d,'我有新信息了')),false);assert.equal(Boolean(d.querySelector('textarea')),false);
  await clock.tick(2999);assert.equal(reads.length,2);await clock.tick(1);assert.equal(reads.length,3,'terminal questions still discover remote state changes');
 });

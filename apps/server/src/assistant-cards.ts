@@ -6,6 +6,7 @@ import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js
 import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
@@ -433,6 +434,7 @@ export class AssistantCards {
    this.store.db.prepare('INSERT INTO assistant_card_versions(card_id,version,request_hash,state,private_json,created_at) VALUES(?,?,?,?,?,?)').run(input.id,input.version,hash,input.state,body,at);
    const insert=this.store.db.prepare('INSERT INTO assistant_card_evidence(card_id,version,evidence_id) VALUES(?,?,?)');for(const id of ids)insert.run(input.id,input.version,id);
    const insertSource=this.store.db.prepare('INSERT INTO assistant_card_context(card_id,version,source_id) VALUES(?,?,?)');for(const sourceId of sourceIds)insertSource.run(input.id,input.version,sourceId);
+   bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    return this.view(this.row(input.id),scope);
   });
  }
@@ -722,6 +724,7 @@ export class AssistantCards {
       AND e.evidence_id IN (SELECT evidence_id FROM assistant_card_evidence WHERE card_id=?))
      AND kind IN ('assistant.followup','batch','batch.item')`)).run(id);
     this.store.db.prepare('UPDATE assistant_cards SET revision=revision+1,updated_at=? WHERE id=?').run(at,id);
+    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    }
    return this.view(this.row(id),scope);
   });
@@ -737,6 +740,7 @@ export class AssistantCards {
    tasks.evidenceDependencies(taskId,task.revision,ids=>this.assertValid(ids,scope));
    if(row.accepted_task_id===taskId)return this.view(row,scope);
    this.store.db.prepare('UPDATE assistant_cards SET accepted_task_id=?,revision=revision+1,updated_at=? WHERE id=?').run(taskId,this.now(),id);
+   bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
    return this.view(this.row(id),scope);
   });
  }
@@ -1069,6 +1073,7 @@ export class AssistantCards {
    const at=options.nowIso??this.now();
    const nextRevision=row.revision+1;
    this.store.db.prepare("UPDATE assistant_cards SET state='resolved',revision=?,updated_at=? WHERE id=?").run(nextRevision,at,row.id);
+   bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    const title=body.title.replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,200)||row.id;
    const cleanReason=reason.replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,240);
    const metadata=JSON.stringify({
@@ -1187,6 +1192,7 @@ export class AssistantCards {
    const at=this.now();
    const nextRevision=row.revision+1;
    this.store.db.prepare("UPDATE assistant_cards SET state='open',revision=?,updated_at=? WHERE id=?").run(nextRevision,at,id);
+   bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
    this.store.db.prepare("UPDATE item_artifacts SET current=0,metadata_json=json_set(metadata_json,'$.restoredAt',?),updated_at=? WHERE id=?").run(at,at,artifactId);
    return {id,entityKind:'card' as const,restored:true as const,revision:nextRevision};
   });

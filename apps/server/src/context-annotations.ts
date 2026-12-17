@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {DatabaseSync} from 'node:sqlite';
 import {z} from 'zod';
+import {IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {
   annotationTargetIdSchema,
   annotationTargetTypeSchema,
@@ -121,6 +122,7 @@ export class ContextAnnotationStore {
     if(nextRelation===null&&nextNote===''){
       if(!existing)return {annotation:undefined,changed:false};
       this.store.db.prepare('DELETE FROM context_annotations WHERE target_type=? AND target_id=?').run(targetType,targetId);
+      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       return {annotation:undefined,changed:true};
     }
     if(existing&&existing.ownerRelation===nextRelation&&existing.note===nextNote){
@@ -136,6 +138,7 @@ export class ContextAnnotationStore {
         note=excluded.note,
         revision=excluded.revision,
         updated_at=excluded.updated_at`).run(targetType,targetId,relationColumn,nextNote,revision,updatedAt);
+    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     return {
       annotation:{targetType,targetId,ownerRelation:nextRelation,note:nextNote,revision,updatedAt},
       changed:true,
@@ -145,6 +148,7 @@ export class ContextAnnotationStore {
     annotationTargetTypeSchema.parse(targetType);
     annotationTargetIdSchema.parse(targetId);
     const result=this.store.db.prepare('DELETE FROM context_annotations WHERE target_type=? AND target_id=?').run(targetType,targetId);
+    if(Number(result.changes)>0)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     return Number(result.changes)>0;
   }
   /** Bind or update a capture's owner description during ingress (duplicates allowed; no 409). */
@@ -174,16 +178,19 @@ export class ContextAnnotationStore {
       this.store.db.prepare(
         'INSERT INTO context_annotations(target_type,target_id,owner_relation,note,revision,updated_at) VALUES(?,?,?,?,0,?)',
       ).run(targetType,targetId,relationColumn,'',new Date().toISOString());
+      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       return;
     }
     if(existing.ownerRelation===ownerRelation)return;
     if(ownerRelation===null&&existing.note===''&&existing.revision===0){
       this.store.db.prepare('DELETE FROM context_annotations WHERE target_type=? AND target_id=?').run(targetType,targetId);
+      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
       return;
     }
     this.store.db.prepare(
       'UPDATE context_annotations SET owner_relation=?,updated_at=? WHERE target_type=? AND target_id=?',
     ).run(relationColumn,new Date().toISOString(),targetType,targetId);
+    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
   }
   /** Merge an answered owner question into an item's unified annotation note,
    * preserving exact leading/trailing whitespace of the owner's reply. */

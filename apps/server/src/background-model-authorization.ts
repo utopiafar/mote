@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {moteConversationSourceId,ProviderFailure} from '@mote/shared';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {ExecutionStep} from './execution-engine.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {backgroundModelAuthorizationSchemaInstallation} from './background-model-authorization-schema.js';
@@ -91,6 +92,7 @@ export class BackgroundModelAuthorization {
       state.revision++;state.lastOperation=input.operationId;state.lastCommand=encoded;
       const json=JSON.stringify(state);
       this.store.db.prepare("UPDATE settings SET value=? WHERE key='background-model-authorization'").run(json);
+      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
       if(input.action==='stop')this.stopBatches?.();
       return state;
     });

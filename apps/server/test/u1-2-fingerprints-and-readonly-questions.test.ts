@@ -346,19 +346,19 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
   valid=false;
   store.db.exec('PRAGMA query_only=ON');
   const got=questions.get(q.id);
-  assert.equal(got.state,'obsolete');
+  assert.equal(got.state,'superseded');
   assert.equal(got.prompt,'');
   const pagedOpen=questions.page({state:['open','deferred']});
   assert.equal(pagedOpen.items.length,0);
   const pagedAll=questions.page({});
   assert.equal(pagedAll.items.length,1);
-  assert.equal(pagedAll.items[0]!.state,'obsolete');
+  assert.equal(pagedAll.items[0]!.state,'superseded');
   const httpList=await app.inject({url:'/api/owner-questions?state=open,deferred'});
   assert.equal(httpList.statusCode,200);
   assert.equal(httpList.json().items.length,0);
   const httpGet=await app.inject({url:`/api/owner-questions/${q.id}`});
   assert.equal(httpGet.statusCode,200);
-  assert.equal(httpGet.json().state,'obsolete');
+  assert.equal(httpGet.json().state,'superseded');
   store.db.exec('PRAGMA query_only=OFF');
 
   // Persisted SQLite row and associated declaration are 100% untouched after GET/list/page.
@@ -371,15 +371,15 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
   unregister();
   questions.register({...provider,installationEpoch:'epoch-2',validate:()=>true});
   store.db.exec('PRAGMA query_only=ON');
-  assert.equal(questions.get(q.id).state,'obsolete');
+  assert.equal(questions.get(q.id).state,'superseded');
   store.db.exec('PRAGMA query_only=OFF');
   assert.deepEqual(store.db.prepare('SELECT json,updated_at FROM owner_questions WHERE id=?').get(q.id),rowBefore);
 
   // Explicit write path (reply) still retires the obsolete question and rejects with 409.
   await assert.rejects(
     questions.reply(q.id,{requestId:randomUUID(),expectedRevision:q.revision,action:'unknown'}),
-    /obsolete/,
+    /superseded/,
   );
   const persistedAfterReply=JSON.parse(String((store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(q.id) as {json:string}).json)) as {state:string};
-  assert.equal(persistedAfterReply.state,'obsolete');
+  assert.equal(persistedAfterReply.state,'superseded');
 });
