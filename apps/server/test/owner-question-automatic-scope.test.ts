@@ -43,9 +43,9 @@ async function fixture(t:import('node:test').TestContext){
  const generate=async(input:QueryInput):Promise<QueryResult>=>{
   const topic=fixtureTopicResult(input);if(topic)return topic;
   const members=(input.taskContext?.memoryWork as {members:MemoryWorkMember[]}|undefined)?.members;assert.ok(members,'the generated fixture exercises real extraction and independent review');
-  if(members.some(member=>member.attributionContext?.ownerStatements?.length))await control.beforeDeclared?.(input);
+  if(members.some(member=>member.attributionContext?.itemAnnotations?.length))await control.beforeDeclared?.(input);
   const memories:any[]=[],coverage=members.map(member=>{
-   if(member.attributionContext?.ownerStatements?.length){const index=memories.length;memories.push({domain:'personal',title:'Generated uncertainty',statement:`The owner felt uncertain [${member.id}]`,uncertainty:'This generated conversation only.',admission:{layer:'memory',reason:'A generated expressed personally meaningful experience',scope:'This generated conversation only',attribution:'user'},evidenceIds:[member.id],evidence:[{id:member.id,quote:'I felt uncertain.'}]});return {key:member.key,state:'checked',candidateIndexes:[index]};}
+   if(member.attributionContext?.itemAnnotations?.length){const index=memories.length;memories.push({domain:'personal',title:'Generated uncertainty',statement:`The owner felt uncertain [${member.id}]`,uncertainty:'This generated conversation only.',admission:{layer:'memory',reason:'A generated expressed personally meaningful experience',scope:'This generated conversation only',attribution:'user'},evidenceIds:[member.id],evidence:[{id:member.id,quote:'I felt uncertain.'}]});return {key:member.key,state:'checked',candidateIndexes:[index]};}
    return {key:member.key,state:'needs_owner_input',candidateIndexes:[],question:{prompt:'Which generated speaker corresponds to you?',choices:[{id:'first',label:'First speaker',answer:'The first speaker corresponds to me.'}],evidence:[{id:member.id,quote:'I felt uncertain.'}]}};
   });
   return {runId:'generated-'+randomUUID(),citations:memories.flatMap(memory=>memory.evidenceIds.map((id:string)=>({id,capturedAt:'2026-09-01T00:00:00Z',appName:'Generated',excerpt:''}))),trace:[],answer:JSON.stringify({memories,coverage,...fixtureMemoryCapacity(input)})};
@@ -69,7 +69,7 @@ async function fixture(t:import('node:test').TestContext){
 for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'] as const)test(`automatic pooled owner questions retain independent scope after another reply: ${mutation}`,{timeout:30000},async t=>{
  const f=await fixture(t),first=f.pending[0],second=f.pending[1];
  const answered=await f.reply(first);assert.equal(answered.statusCode,200,answered.body);const continuation=await f.node.memoryPipeline.run(answered.json().continuationId.slice('memory:'.length));assert.equal(continuation.status,'completed',JSON.stringify(continuation.batches));
- const retired=f.node.store.db.prepare("SELECT json FROM memory_batches WHERE job_id=? AND json_extract(json,'$.privateRetired')=1").all(f.job.id);assert.ok(retired.length);for(const row of retired)assert.doesNotMatch(String(row.json),/aes:|ownerStatements|\"question\":/,'updating replacement metadata cannot restore retired private prose');
+ const retired=f.node.store.db.prepare("SELECT json FROM memory_batches WHERE job_id=? AND json_extract(json,'$.privateRetired')=1").all(f.job.id);assert.ok(retired.length);for(const row of retired)assert.doesNotMatch(String(row.json),/aes:|itemAnnotations|\"question\":/,'updating replacement metadata cannot restore retired private prose');
  // Drain the durable revocation caused by the first material's declaration.
  await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,false);
  assert.equal(f.node.memoryPipeline.get(f.job.id).cancellationCause,'authority');
@@ -94,9 +94,9 @@ for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'
 
 test('forgetting an answered original retires both its question and its private declaration',{timeout:30000},async t=>{
  const f=await fixture(t),question=f.pending[0],response=await f.reply(question);assert.equal(response.statusCode,200,response.body);const answered=response.json();await f.node.memoryPipeline.run(answered.continuationId.slice('memory:'.length));
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM material_owner_declarations WHERE id=?').get(question.id)!.n,1);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,1);
  const original=f.node.store.db.prepare('SELECT evidence_id FROM owner_question_dependencies WHERE question_id=?').get(question.id);assert.ok(original);f.node.store.delete(String(original.evidence_id));
- const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'obsolete');assert.equal(retired.messages.length,0);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM material_owner_declarations WHERE id=?').get(question.id)!.n,0);
+ const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'obsolete');assert.equal(retired.messages.length,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,0);
  for(const row of f.node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').all(question.id))assert.doesNotMatch(String(row.json),/aes:|The first speaker corresponds/);
  const remaining=(await f.api('GET','/api/owner-questions/'+f.pending[1].id)).json();assert.equal(remaining.state,'open','forgetting one original preserves the other independent owner question');
 });

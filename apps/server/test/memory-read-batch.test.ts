@@ -8,7 +8,7 @@ import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
-import {RecordContextStore} from '../src/record-context.js';
+import {ContextAnnotationStore} from '../src/context-annotations.js';
 import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
@@ -21,14 +21,14 @@ import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
 
 test('reading a recording batch resolves each exact original context once while keeping segment attribution and fresh revocation',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-recording-context-batch-')),store=new Store(directory),sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store),contexts=new RecordContextStore(store);
+ const directory=mkdtempSync(join(tmpdir(),'mote-recording-context-batch-')),store=new Store(directory),sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store),contexts=new ContextAnnotationStore(store);
  t.after(async()=>{await files.close();store.close();rmSync(directory,{recursive:true,force:true});});
  sources.register({id:'generated-recording-context',name:'Generated recordings',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'});
  const originals=[];
  for(const [index,count] of [40,80].entries()){
   const transcript={durationMs:count*1000,coverage:'full' as const,engine:'generated',segments:Array.from({length:count},(_,n)=>({startMs:n*1000,endMs:(n+1)*1000,speaker:'Generated speaker',text:'Generated segment '+index+'/'+n}))};
   const original=await files.transcriptRevision('generated-recording-context',{externalId:'generated-recording-'+index,kind:'file',title:'Generated recording '+index,observedAt:'2026-10-13T00:00:00Z'},'Generated recording export '+index,transcript,()=>{});
-  contexts.bind(original.id,'Generated owner description '+index,false);
+  contexts.bindCaptureDescription(original.id,'Generated owner description '+index);
   originals.push({id:original.id,chunks:files.chunks(original.id,0,200)});
  }
  const chunkIds=originals.flatMap(original=>original.chunks.map(chunk=>chunk.id)),expectedChunks=chunkIds.flatMap(id=>files.evidence([id]));
@@ -59,7 +59,7 @@ test('reading a recording batch resolves each exact original context once while 
  const records=reader.memories.readEvidence(ids);spy.mock.restore();
  assert.equal(records.length,120);assert.deepEqual(records,individual,'batched reads preserve every segment and exact original declaration');
  for(const [index,original] of originals.entries())for(const record of records.slice(index===0?0:40,index===0?40:120)){
-  assert.deepEqual(record.attributionContext?.recordContextStatements?.map(statement=>({id:statement.captureId,text:statement.description})),[{id:original.id,text:'Generated owner description '+index}]);
+  assert.deepEqual(record.attributionContext?.itemAnnotations?.map(statement=>({id:statement.targetId,text:statement.note})),[{id:original.id,text:'Generated owner description '+index}]);
  }
  assert.ok(contextReads<=4,`a two-original batch must not resolve original context for every segment (${contextReads} reads)`);
  const output={answer:'{"memories":[]}',citations:[],trace:[],runId:'generated-recording-validation'},options={validateOnly:true,expectedFingerprints:Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]))};
@@ -75,13 +75,13 @@ test('reading a recording batch resolves each exact original context once while 
  store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(originals[1].id,originals[0].chunks[0].id);
  const selected=[ids[0],ids[1],ids[40]],linked=reader.memories.readEvidence(selected);
  assert.deepEqual(linked,selected.flatMap(id=>reader.memories.readEvidence([id])),'an explicit chunk-parent link must not reuse a sibling context');
- assert.deepEqual(linked[0].attributionContext?.recordContextStatements?.map(statement=>statement.description).sort(),['Generated owner description 0','Generated owner description 1']);
- assert.deepEqual(linked[1].attributionContext?.recordContextStatements?.map(statement=>statement.description),['Generated owner description 0']);
+ assert.deepEqual(linked[0].attributionContext?.itemAnnotations?.map(statement=>statement.note).sort(),['Generated owner description 0','Generated owner description 1']);
+ assert.deepEqual(linked[1].attributionContext?.itemAnnotations?.map(statement=>statement.note),['Generated owner description 0']);
  assert.throws(()=>reader.memories.extract(output,'generated',options),/Memory evidence changed/,'the next validation must observe changed original attribution');
  store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(originals[1].id,originals[0].id);
  const changedRaw=reader.memories.readEvidence(originals[0].chunks.map(chunk=>chunk.id));
- assert.ok(changedRaw.every(record=>record.attributionContext?.recordContextStatements?.length===2),'the next raw read observes a new exact ancestor for every sibling');
- assert.deepEqual(reader.memories.readEvidence([originals[1].chunks[0].id])[0].attributionContext?.recordContextStatements?.map(statement=>statement.description),['Generated owner description 1'],'an independent original never borrows a sibling cache');
+ assert.ok(changedRaw.every(record=>record.attributionContext?.itemAnnotations?.length===2),'the next raw read observes a new exact ancestor for every sibling');
+ assert.deepEqual(reader.memories.readEvidence([originals[1].chunks[0].id])[0].attributionContext?.itemAnnotations?.map(statement=>statement.note),['Generated owner description 1'],'an independent original never borrows a sibling cache');
  store.delete(originals[0].id);
  assert.equal(reader.memories.readCurrentEvidence(ids).length,0,'the next guard must observe deletion of a combined Material member');
  assert.equal(reader.memories.readCurrentEvidence(originals[1].chunks.map(chunk=>chunk.id)).length,80,'the independent surviving original stays current');
@@ -138,7 +138,7 @@ test('batch Memory guards reuse formal metadata while preserving exact originals
  assert.equal(pipeline['validMany'](chunks),false,'a new owner declaration is freshly observed by the next guard');
  assert.equal(reader.memories.readCurrentEvidence(first.ids).length,0,'old inactive anchors are still rejected');
  assert.equal((await agent.evidence({ids:first.ids})).length,0,'old processing pins cannot borrow fresh owner attribution');
- const currentIds=materials.evidenceIds(changed.ref),current=reader.memories.readCurrentEvidence(currentIds);assert.equal(current.length,40);assert.ok(current.every(record=>record.attributionContext?.ownerStatements?.[0].answer.includes('synthetic paragraphs')));
+ const currentIds=materials.evidenceIds(changed.ref),current=reader.memories.readCurrentEvidence(currentIds);assert.equal(current.length,40);assert.ok(current.every(record=>record.attributionContext?.itemAnnotations?.[0].note?.includes('synthetic paragraphs')));
  assert.deepEqual(reader.memories.readEvidenceIfCurrent([...first.ids,...currentIds])?.map(record=>record.id),currentIds,'the resolver still omits unavailable original IDs');
  const staleProof=t.mock.method(reader.memories,'readEvidence',()=>[batch[0],current[0]]);
  const rejected=reader.memories.readEvidenceIfCurrent([first.ids[0],currentIds[0]]);staleProof.mock.restore();

@@ -8,7 +8,7 @@ import type {EvidenceStore} from './evidence-store.js';
 import {externalCalendarCreateSchema,type ExternalCalendarCreate,type ExternalCalendarReceipt} from './external-calendar-contract.js';
 import {moteText} from './i18n.js';
 import type {ActionCapabilities} from './plugins/action-capabilities.js';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {recipeFingerprint} from './recipe-contract.js';
 
 export interface ExternalCalendarAuthority {
@@ -72,7 +72,7 @@ export class ExternalCalendarActions {
   }
   private read(origin:ExternalCalendarOrigin){
     const row=this.store.db.prepare('SELECT json FROM action_meta WHERE key=?').get(receiptKey(origin));
-    return row?decodeMemoryPrivate<Admission>(this.store,JSON.parse(String(row.json)).private):undefined;
+    return row?parseStoredJson<Admission>(JSON.parse(String(row.json)).private):undefined;
   }
   private present(origin:ExternalCalendarOrigin,record:Admission):ExternalCalendarReceipt{
     const action=this.actions.get(record.actionId);
@@ -115,7 +115,7 @@ export class ExternalCalendarActions {
         return {receipt,created:false};
       }
       if(!isDeepStrictEqual(grant,this.grant(origin.connectionId))||!this.targetCurrent(grant)||calendarExpired(event))throw unavailable();
-      db.prepare('INSERT INTO action_meta VALUES(?,?)').run(receiptKey(origin),JSON.stringify({private:encodeMemoryPrivate(this.store,record)}));
+      db.prepare('INSERT INTO action_meta VALUES(?,?)').run(receiptKey(origin),JSON.stringify({private:JSON.stringify(record)}));
       const action=this.actions.proposeExternalCalendar(record.actionId,event,grant.target,origin);
       this.actions.confirm(action.id,{version:action.version,event:action.event,target:action.target});
       const receipt=this.present(origin,record);

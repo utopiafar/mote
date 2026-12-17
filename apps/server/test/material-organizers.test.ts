@@ -49,7 +49,7 @@ test('retained uploaded recording moves from pending through blocked to pending 
   files.part(upload.uploadId,0,bytes,()=>{});const receipt=await files.commit(upload.uploadId,()=>{});
   await organizers.tick(20);const id=materialId('fixture-readiness','recording'),pending=materials.get(id)!,anchors=materials.evidenceIds(id);
   assert.equal(pending.coverage.state,'pending');
-  assert.equal(pending.attributionContext?.sourceContextStatements?.[0]?.description,'Generated owner recording declaration. Preserve other speakers.');
+  assert.equal(pending.attributionContext?.sourceContexts?.[0]?.description,'Generated owner recording declaration. Preserve other speakers.');
   store.db.prepare("UPDATE file_jobs SET state='blocked',error='processor_still_running' WHERE capture_id=?").run(receipt.id);
   await organizers.tick(20);const blocked=materials.get(id)!;assert.equal(blocked.coverage.state,'partial');
   store.db.prepare("UPDATE file_jobs SET state='waiting',error=NULL WHERE capture_id=?").run(receipt.id);
@@ -58,7 +58,7 @@ test('retained uploaded recording moves from pending through blocked to pending 
   assert.notEqual(resumed.revision,pending.revision);assert.equal(resumed.sequence,blocked.sequence+1);
   assert.equal(materials.get(blocked.ref)?.coverage.state,'partial');assert.deepEqual(materials.evidenceIds(id),anchors);
   assert.ok(materials.read(id).spans.some(span=>span.asset?.hash===sha256(bytes)));assert.equal(organizers.status().pendingSteps,0);
-  assert.deepEqual(resumed.attributionContext?.sourceContextDeclarations,pending.attributionContext?.sourceContextDeclarations);
+  assert.deepEqual(resumed.attributionContext?.sourceContexts,pending.attributionContext?.sourceContexts);
   const revision=resumed.revision;assert.equal(await organizers.tick(20),0);assert.equal(materials.get(id)?.revision,revision);
 });
 

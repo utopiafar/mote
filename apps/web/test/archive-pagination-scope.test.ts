@@ -29,7 +29,7 @@ const page=(view:View,id:string,nextCursor:string|null=null)=>({revision:1,items
 function apiWith(view:View,read:(path:string,init?:RequestInit)=>unknown,withSource=false):Api{return {request:async(path:string,init?:RequestInit)=>{
  if(path.startsWith(prefix(view)))return read(path,init);
  if(path==='/api/sources')return {items:withSource?[{id:'generated-filter',name:'Generated filter source',kind:'custom',enabled:true}]:[]};
- if(path==='/api/sources/generated-filter/context')return {sourceId:'generated-filter',version:1,description:''};
+ if(path==='/api/annotations/source/generated-filter')return {targetType:'source',targetId:'generated-filter',ownerRelation:null,note:'',revision:1};
  if(path==='/api/connectors/status')return {};
  if(path.startsWith('/api/operations/changes'))return {ids:[],cursor:0,hasMore:false,reset:false};
  throw new Error('Unexpected generated archive request '+path);

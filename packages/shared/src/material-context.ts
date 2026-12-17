@@ -6,8 +6,37 @@ export type OwnerRelation=z.infer<typeof ownerRelationSchema>;
 /** Host-verified connected account identity for a source. Never decoded from captured prose. */
 export const sourceOwnerAccountSchema=z.object({provider:z.string().min(1).max(64),name:z.string().trim().min(1).max(200)}).strict();
 export type SourceOwnerAccount=z.infer<typeof sourceOwnerAccountSchema>;
-/** Source-scoped exact owner prose lives in private storage; persisted evidence
- * carries only its immutable host-owned identity. Empty prose is a versioned clear. */
+/** Unified two-level owner annotation target (`source` default vs `item` override). */
+export const annotationTargetTypeSchema=z.enum(['source','item']);
+export type AnnotationTargetType=z.infer<typeof annotationTargetTypeSchema>;
+export const annotationTargetIdSchema=z.string().min(1).max(256);
+export const contextAnnotationSchema=z.object({
+  targetType:annotationTargetTypeSchema,
+  targetId:annotationTargetIdSchema,
+  ownerRelation:ownerRelationSchema.nullable(),
+  note:z.string().max(12000),
+  revision:z.number().int().nonnegative(),
+  updatedAt:z.string().datetime({offset:true}).optional(),
+}).strict();
+export type ContextAnnotation=z.infer<typeof contextAnnotationSchema>;
+export const contextAnnotationUpdateSchema=z.object({
+  ownerRelation:ownerRelationSchema.nullable().optional(),
+  note:z.string().max(12000).optional(),
+}).strict();
+export type ContextAnnotationUpdate=z.infer<typeof contextAnnotationUpdateSchema>;
+export const sourceAnnotationUpdateSchema=contextAnnotationUpdateSchema.extend({
+  reprocessExisting:z.boolean().optional(),
+}).strict();
+export type SourceAnnotationUpdate=z.infer<typeof sourceAnnotationUpdateSchema>;
+export const resolvedContextAnnotationSchema=z.object({
+  ownerRelation:ownerRelationSchema,
+  basis:z.enum(['item','source','default']),
+  note:z.string().max(12000),
+  item:contextAnnotationSchema.nullable(),
+  source:contextAnnotationSchema.nullable(),
+}).strict();
+export type ResolvedContextAnnotation=z.infer<typeof resolvedContextAnnotationSchema>;
+/** Source-scoped version pin stored in source_connections and lineage receipts. */
 export const sourceDescriptionDeclarationSchema=z.object({sourceId:z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/),version:z.number().int().positive(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
 /** Query host receipts may additionally pin connection metadata. They are never
  * owner description pointers or attribution declarations. */
@@ -16,6 +45,26 @@ export type SourceContextDeclaration=z.infer<typeof sourceContextDeclarationSche
 export const sourceContextSnapshotSchema=z.object({sourceId:sourceContextDeclarationSchema.shape.sourceId,version:z.number().int().nonnegative(),description:z.string().max(12000),fingerprint:sourceContextDeclarationSchema.shape.fingerprint.optional(),updatedAt:z.string().datetime({offset:true}).optional()}).strict();
 export type SourceContextSnapshot=z.infer<typeof sourceContextSnapshotSchema>;
 export const sourceContextUpdateSchema=z.object({expectedVersion:z.number().int().nonnegative(),description:z.string().max(12000)}).strict();
+/** Unified single-form source context entry (merges former *Declarations + *Statements). */
+export const sourceContextEntrySchema=z.object({
+  sourceId:sourceDescriptionDeclarationSchema.shape.sourceId,
+  version:z.number().int().positive(),
+  fingerprint:sourceDescriptionDeclarationSchema.shape.fingerprint,
+  description:z.string().max(12000).optional(),
+  /** A capture-channel source is scoped to these exact originals in a mixed Material. */
+  captureIds:z.array(z.string().uuid()).min(1).optional(),
+}).strict();
+export type SourceContextEntry=z.infer<typeof sourceContextEntrySchema>;
+/** Unified single-form item annotation entry (covers material notes, owner question
+ * replies, capture descriptions, and import instructions mapped onto each item). */
+export const itemAnnotationEntrySchema=z.object({
+  targetId:annotationTargetIdSchema,
+  revision:z.number().int().positive(),
+  fingerprint:sourceDescriptionDeclarationSchema.shape.fingerprint,
+  ownerRelation:ownerRelationSchema.nullable().optional(),
+  note:z.string().max(12000).optional(),
+}).strict();
+export type ItemAnnotationEntry=z.infer<typeof itemAnnotationEntrySchema>;
 export const attributionContextSchema=z.object({
   version:z.literal(1),ownerRelation:ownerRelationSchema,
   basis:z.enum(['owner_material','owner_source','connector','default']),
@@ -25,23 +74,30 @@ export const attributionContextSchema=z.object({
   /** Conflicting current Material declarations; bounded display, complete lineage digest. */
   materialDeclarations:z.object({items:z.array(z.object({materialId:z.string().regex(/^mat_[a-f0-9]{64}$/),revision:z.string().regex(/^[a-f0-9]{64}$/),ownerRelation:ownerRelationSchema}).strict()).max(32),total:z.number().int().nonnegative(),digest:z.string().regex(/^[a-f0-9]{64}$/)}).strict().optional(),
   correction:z.object({version:z.number().int().positive(),ownerRelation:ownerRelationSchema.nullable()}).strict().optional(),
-  /** Host-owned declaration identities are persisted; prose is opened only for authorized reads. */
-  declarations:z.array(z.object({id:z.string().uuid(),version:z.number().int().positive(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).optional(),
-  ownerStatements:z.array(z.object({id:z.string().uuid(),question:z.string().max(2000),answer:z.string().max(8000)}).strict()).optional(),
-  /** Exact owner-entered import context, limited to these original captures.
-   * It is separate from a reply to a Material question and does not set ownerRelation. */
-  importDeclarations:z.array(z.object({id:z.string().uuid(),version:z.number().int().positive(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),captureIds:z.array(z.string().uuid()).min(1)}).strict()).optional(),
-  importStatements:z.array(z.object({id:z.string().uuid(),version:z.number().int().positive(),instruction:z.string().max(12000),captureIds:z.array(z.string().uuid()).min(1)}).strict()).optional(),
-  sourceContextDeclarations:z.array(sourceDescriptionDeclarationSchema).optional(),
-  sourceContextStatements:z.array(z.object({sourceId:sourceContextDeclarationSchema.shape.sourceId,version:z.number().int().positive(),description:z.string().max(12000),
-    /** A capture-channel source is scoped to these exact originals in a mixed Material. */
-    captureIds:z.array(z.string().uuid()).min(1).optional()}).strict()).optional(),
-  /** A frozen owner description of this exact original and its derived excerpts. */
-  recordContextDeclarations:z.array(z.object({captureId:z.string().uuid(),version:z.literal(1),fingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict()).optional(),
-  recordContextStatements:z.array(z.object({captureId:z.string().uuid(),version:z.literal(1),description:z.string().max(12000)}).strict()).optional(),
+  /** Source-level annotations (plaintext prose omitted in compact metadata projections). */
+  sourceContexts:z.array(sourceContextEntrySchema).optional(),
+  /** Item-level annotations for this material and its ancestor captures. */
+  itemAnnotations:z.array(itemAnnotationEntrySchema).optional(),
 }).strict();
 export type AttributionContext=z.infer<typeof attributionContextSchema>;
 export const unknownAttributionContext=():AttributionContext=>({version:1,ownerRelation:'unknown',basis:'default'});
+
+/** Single shared projection stripping long plaintext prose (`description`/`note`)
+ * from `AttributionContext` for manifests and compact catalog metadata responses. */
+export function attributionContextMetadata(context:AttributionContext):AttributionContext {
+  const sourceContexts=context.sourceContexts?.map(({description:_description,...pin})=>pin);
+  const itemAnnotations=context.itemAnnotations?.map(({note:_note,...pin})=>pin);
+  return {
+    ...context,
+    ...(sourceContexts!==undefined?{sourceContexts}:{}),
+    ...(itemAnnotations!==undefined?{itemAnnotations}:{}),
+  };
+}
+
+/** Extract source-context lineage pins (`SourceContextDeclaration[]`) from an `AttributionContext`. */
+export function sourceContextPins(context:AttributionContext|undefined):SourceContextDeclaration[] {
+  return (context?.sourceContexts??[]).map(({sourceId,version,fingerprint})=>({sourceId,version,fingerprint}));
+}
 
 /** Confirmed Central owner identity snapshot attached strictly as read-time ambient context. */
 export const ambientOwnerIdentitySchema=z.object({

@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation,SchemaPrerequisite} from './schema-installation.js';
+import {installUnifiedStorageSchema} from './unified-storage.js';
 
 /** Material's persisted heads, immutable revisions, evidence and search state.
  * Asset bytes and original captures retain their existing owners. */
@@ -14,6 +15,7 @@ export const materialSchemaInstallation={
 export const materialHeadsPrerequisite={owner:'material',objects:[{type:'table',name:'material_heads'}]} as const satisfies SchemaPrerequisite;
 
 function materialSchema(db:DatabaseSync){
+ installUnifiedStorageSchema(db);
  db.exec(`
       DROP TABLE IF EXISTS material_searchable;
       CREATE TABLE IF NOT EXISTS material_evidence(id TEXT PRIMARY KEY,material_id TEXT NOT NULL,revision TEXT NOT NULL,block_id TEXT NOT NULL,invalidated INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(material_id,revision) REFERENCES material_revisions(material_id,revision) ON DELETE CASCADE);
@@ -35,7 +37,8 @@ function materialSchema(db:DatabaseSync){
       CREATE TRIGGER material_search_delete BEFORE DELETE ON material_heads BEGIN
         DELETE FROM items_fts WHERE rowid IN (SELECT fts_rowid FROM items_fts_keys WHERE kind='material' AND item_id=old.id);
         DELETE FROM items_fts_keys WHERE kind='material' AND item_id=old.id;
-        DELETE FROM item_artifacts WHERE item_id=old.id AND kind IN ('material_searchable','material_index_request','material_coding_snapshot','material_coding_relation','material_owner_decl');
+        DELETE FROM item_artifacts WHERE item_id=old.id AND kind IN ('material_searchable','material_index_request','material_coding_snapshot','material_coding_relation');
+        DELETE FROM context_annotations WHERE target_type='item' AND target_id=old.id;
       END;
       CREATE INDEX IF NOT EXISTS material_heads_source ON material_heads(source_id,updated_at DESC,id DESC);
       CREATE INDEX IF NOT EXISTS material_heads_recent ON material_heads(retired,updated_at DESC,id DESC);
@@ -54,6 +57,7 @@ function materialSchema(db:DatabaseSync){
         DELETE FROM item_artifacts WHERE id='mat_ec:'||old.id AND kind='material_evidence_ctx';
       END;
       DROP TABLE IF EXISTS material_owner_declarations;
+      DELETE FROM item_artifacts WHERE kind='material_owner_decl';
       DROP TABLE IF EXISTS material_coding_snapshots;
       CREATE TABLE IF NOT EXISTS material_block_payloads(hash TEXT PRIMARY KEY,text TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS material_block_versions(

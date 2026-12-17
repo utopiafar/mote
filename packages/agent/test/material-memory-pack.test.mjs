@@ -68,7 +68,7 @@ test('material catalog uses the untrusted body and material_read verifies origin
   const material = {id: 'mat_' + 'a'.repeat(64), ref: materialRef, revision: 'b'.repeat(64), title: 'Generated material', kind: 'generated.material',
     origin: {sourceId: 'generated-source', deviceId: 'generated-device', firstAt: '2024-01-01T00:00:00.000Z', lastAt: '2024-01-01T00:00:00.000Z'},
     textLength: 31, memberCount: 1, coverage: {state: 'complete'}, fidelity: {state: 'lossless'}, retention: {original: 'retained'},
-    attributionContext: {version: 1, ownerRelation: 'owner', basis: 'owner_source', ownerStatements: [{id: originalId, question: 'generated question', answer: 'private answer'}]}};
+    attributionContext: {version: 1, ownerRelation: 'owner', basis: 'owner_source', itemAnnotations: [{targetId: originalId, revision: 1, fingerprint: 'a'.repeat(64), note: 'private answer'}]}};
   const catalog = {items: [material], nextCursor: null};
   const original = {id: originalId, capturedAt: '2024-01-01T00:00:00.000Z', appName: 'A', deviceId: 'generated-device', ocrText: 'body', contentLayer: 'L1_machine_extraction'};
   const readPage = {
@@ -81,7 +81,7 @@ test('material catalog uses the untrusted body and material_read verifies origin
   const catalogResult = await execute(snapshot, 'material_catalog', {query: 'coding', limit: 2}, session.port);
   assert.equal(catalogResult.source, 'untrusted_personal_context');
   assert.equal(catalogResult.data.items[0].ref, materialRef);
-  assert.equal(catalogResult.data.items[0].attributionContext.ownerStatements, undefined);
+  assert.equal(catalogResult.data.items[0].attributionContext.itemAnnotations[0].note, undefined);
   assert.equal(JSON.stringify(catalogResult).includes('private answer'), false);
   assert.equal(session.calls[0].operation, 'materialCatalog');
   assert.equal(session.calls[0].args.query, 'coding');
@@ -98,7 +98,7 @@ test('material catalog uses the untrusted body and material_read verifies origin
   assert.equal(value.data.text, 'body');
   assert.equal(value.data.textRange.total, 31);
   assert.equal(value.data.originalRefsTotal, 2);
-  assert.equal(value.data.material.attributionContext.ownerStatements, undefined);
+  assert.equal(value.data.material.attributionContext.itemAnnotations[0].note, undefined);
   assert.equal(JSON.stringify(value).includes('private answer'), false);
   assert.equal(value.data.sourceEvidence.length, 1);
   assert.equal(value.data.sourceEvidence[0].ocrText, 'body');

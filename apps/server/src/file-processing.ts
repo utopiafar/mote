@@ -580,7 +580,8 @@ export class FileProcessing {
   }
   private withAttribution(records:CaptureRecord[]):ContextRecord[]{
     return records.map(record=>{const pin=record.provenance?.sourceId?this.files.sources.contexts.identity(record.provenance.sourceId):undefined;
-      const attributionContext=this.options.contextForEvidence?.(record)??{version:1 as const,ownerRelation:'unknown' as const,basis:'default' as const,...(pin?{sourceContextDeclarations:[pin],sourceContextStatements:this.files.sources.contexts.open([pin])}:{})};
+      const opened=pin?this.files.sources.contexts.open([pin]):[];
+      const attributionContext=this.options.contextForEvidence?.(record)??{version:1 as const,ownerRelation:'unknown' as const,basis:'default' as const,...(pin?{sourceContexts:opened.length?opened:[pin]}:{})};
       return {...record,attributionContext};
     });
   }

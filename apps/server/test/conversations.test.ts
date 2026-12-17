@@ -71,7 +71,7 @@ test('new answers receive bounded visible memory leads and respect explicit arch
   assert.ok(seen[0].openingMemories!.every(item=>!('evidence' in item)));
   assert.deepEqual(seen[0].openingMemories?.map(item=>item.admission),[{scope:'Generated project',attribution:'user'}]);
   assert.equal(seen[0].openingMemories![0].validFrom,validity.validFrom);assert.equal(seen[0].openingMemories![0].validUntil,validity.validUntil);
-  assert.ok(seen[0].openingMemories!.every(item=>!('evidenceIds' in item)&&!('attributionContext' in item)&&!('ownerStatements' in item)));
+  assert.ok(seen[0].openingMemories!.every(item=>!('evidenceIds' in item)&&!('attributionContext' in item)&&!('itemAnnotations' in item)));
   assert.equal((await app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Only later records',after:'2026-09-19T00:00:00Z'}})).statusCode,200);
   assert.deepEqual(seen[1].openingMemories,[]);
   store.delete(published.original.id);

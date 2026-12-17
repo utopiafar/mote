@@ -116,7 +116,7 @@ test('real bridge image ACK and attribution disclosures alone determine both fix
   const sourceReader = {...reader,
     materialRead: async () => { throw new Error('This source-context fixture must not read a material'); },
     sources: async () => ({items: [{id: pin.sourceId, name: 'Generated source', sourceContextRef: ref}], nextCursor: null}),
-    sourceContext: async () => ({attributionContext: {version: 1, ownerRelation: 'unknown', basis: 'default', sourceContextDeclarations: [pin], sourceContextStatements: [{sourceId: pin.sourceId, version: 1, description: 'Generated owner statement'}]}}),
+    sourceContext: async () => ({attributionContext: {version: 1, ownerRelation: 'unknown', basis: 'default', sourceContexts: [{...pin, description: 'Generated owner statement'}]}}),
     readImage: async () => ({mimeType: 'image/png', data: bytes.toString('base64'), imageView: {
       original: {sha256: hash, width: 1, height: 1, mimeType: 'image/png', orientation: 1, pages: 1}, coordinateSpace: 'encoded-raster-pixels-v1', region: null, transform: 'original-bytes@1',
       viewId: digest(JSON.stringify([hash, 'encoded-raster-pixels-v1', null, 'original-bytes@1'])), output: {sha256: hash, width: 1, height: 1, mimeType: 'image/png', sizeBytes: bytes.length},

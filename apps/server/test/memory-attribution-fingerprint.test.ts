@@ -20,9 +20,9 @@ test('default unknown keeps legacy evidence fingerprints while explicit correcti
   const {id}=await sources.upsert('generated',{externalId:'interview',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'I retained the completed interview transcript.'});
   const original=store.evidence([id])[0],unknown={version:1 as const,ownerRelation:'unknown' as const,basis:'default' as const};
   assert.equal(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:unknown}));
-  assert.equal(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:{...unknown,sourceContextDeclarations:[],sourceContextStatements:[]}}));
-  assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:{...unknown,sourceContextDeclarations:[{sourceId:'generated',version:1,fingerprint:'a'.repeat(64)}]}}));
-  assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:{...unknown,sourceContextStatements:[{sourceId:'generated',version:1,description:'Generated source description'}]}}));
+  assert.equal(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:{...unknown,sourceContexts:[]}}));
+  assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:{...unknown,sourceContexts:[{sourceId:'generated',version:1,fingerprint:'a'.repeat(64)}]}}));
+  assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint({...original,attributionContext:{...unknown,sourceContexts:[{sourceId:'generated',version:1,fingerprint:'a'.repeat(64),description:'Generated source description'}]}}));
   const attributionContext={version:1 as const,ownerRelation:'mixed' as const,basis:'owner_material' as const,correction:{version:1,ownerRelation:'mixed' as const}};
   const record={...original,attributionContext};
   assert.notEqual(memoryEvidenceFingerprint(original),memoryEvidenceFingerprint(record));
@@ -59,7 +59,7 @@ test('description-only source changes fence in-flight raw and ASR Memory extract
   const current=memories.readEvidence(ids);
   for(const record of current){
     assert.equal(record.attributionContext?.ownerRelation,'unknown');assert.equal(record.attributionContext?.basis,'default');
-    assert.equal(record.attributionContext?.sourceContextDeclarations?.[0].version,1);
+    assert.equal(record.attributionContext?.sourceContexts?.[0].version,1);
     assert.notEqual(memoryEvidenceFingerprint(record),fingerprints[record.id]);assert.equal(memories.isCurrentEvidence(record.id),true);
   }
   for(let index=0;index<ids.length;index++)assert.throws(()=>memories.extract(pending[index],'fixture',{expectedFingerprints:{[ids[index]]:fingerprints[ids[index]]}}),{statusCode:409,message:'Memory evidence changed during extraction'});

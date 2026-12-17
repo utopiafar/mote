@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from '../src/schema-installation.js';
 import {fileDiarizationOverridesSchemaInstallation,fileSummaryPagesSchemaInstallation,fileSemanticWithdrawalsSchemaInstallation,fileProcessingMediaIntentsSchemaInstallation,mediaExecutionCallsSchemaInstallation} from '../src/file-processing-schema.js';
-import {importAttributionSchemaInstallation,importIntakeOverridesSchemaInstallation,importUploadsSchemaInstallation} from '../src/import-schema.js';
+import {importIntakeOverridesSchemaInstallation,importUploadsSchemaInstallation} from '../src/import-schema.js';
 
 const exists=(db:DatabaseSync,name:string)=>Boolean(db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name));
 const catalog=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
@@ -41,23 +41,16 @@ test('file processing plans roll back the whole group on a late real failure',()
  }finally{db.close();}
 });
 
-test('import owners keep upload staging independent and require captures before attribution or intake overrides',()=>{
+test('import owners drop legacy upload staging and intake/attribution declaration tables',()=>{
  const db=new DatabaseSync(':memory:');
  try{
+  db.exec('CREATE TABLE import_uploads(id TEXT); CREATE TABLE import_upload_parts(id TEXT); CREATE TABLE captures(id TEXT PRIMARY KEY); CREATE TABLE import_owner_declarations(id TEXT); CREATE TABLE capture_import_declarations(capture_id TEXT);');
   installSchemaPlan(db,[importUploadsSchemaInstallation]);
-  assert.equal(exists(db,'import_uploads'),true);assert.equal(exists(db,'import_upload_parts'),true);
-  assert.throws(()=>installSchemaPlan(db,[importAttributionSchemaInstallation]),/import schema requires capture object\(s\): table:captures/);
-  assert.throws(()=>installSchemaPlan(db,[importIntakeOverridesSchemaInstallation]),/import schema requires capture object\(s\): table:captures/);
-  assert.equal(exists(db,'import_owner_declarations'),false);assert.equal(exists(db,'image_intake_overrides'),false);
-  db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY)');
-  for(const installation of [importAttributionSchemaInstallation,importIntakeOverridesSchemaInstallation])installSchemaPlan(db,[installation]);
-  for(const name of ['import_owner_declarations','capture_import_declarations','capture_import_declarations_parent','capture_import_declaration_removed','image_intake_overrides'])assert.equal(exists(db,name),true,name);
-  db.exec('DROP TRIGGER capture_import_declaration_removed; DROP TABLE capture_import_declarations; DROP TABLE import_owner_declarations');
-  db.exec('BEGIN');
-  installSchemaPlan(db,[importAttributionSchemaInstallation]);
-  db.exec('ROLLBACK');
-  assert.equal(exists(db,'import_owner_declarations'),false,'an outer rollback leaves no cached installation receipt');
-  installSchemaPlan(db,[importAttributionSchemaInstallation]);
-  assert.equal(exists(db,'import_owner_declarations'),true);
+  assert.equal(exists(db,'import_uploads'),false);assert.equal(exists(db,'import_upload_parts'),false);
+  installSchemaPlan(db,[importIntakeOverridesSchemaInstallation]);
+  assert.equal(exists(db,'image_intake_overrides'),false);
+  assert.equal(exists(db,'import_owner_declarations'),false);
+  assert.equal(exists(db,'capture_import_declarations'),false);
+  assert.equal(exists(db,'context_annotations'),true);
  }finally{db.close();}
 });

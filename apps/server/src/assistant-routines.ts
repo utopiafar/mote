@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {queryScopeSchema,sourceIdSchema,type QueryScope,type Routine} from '@mote/shared';
 import {z} from 'zod';
 import {BackgroundModelAuthorization,routineModelIdentity} from './background-model-authorization.js';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {nextRoutineOccurrence,routineScheduleSchema,type RoutineCalendarEvent,type RoutineSchedule} from './routines-time.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
@@ -47,7 +47,7 @@ export class AssistantRoutines {
   const row=this.store.db.prepare('SELECT * FROM assistant_routines WHERE id=?').get(id) as Row|undefined;
   if(!row)throw new StoreError('Routine not found',404);return row;
  }
- private payload(row:Row):Payload{return payloadSchema.parse(decodeMemoryPrivate(this.store,row.json));}
+ private payload(row:Row):Payload{return payloadSchema.parse(parseStoredJson(row.json));}
  private calendar(payload:Payload){return payload.event?this.event(payload.event,payload.scope):undefined;}
  private next(payload:Payload,at:number){
   const event=this.calendar(payload);if(payload.event&&!event)return null;
@@ -75,7 +75,7 @@ export class AssistantRoutines {
    if(payload.matterId&&!this.matterActive(payload.matterId,payload.scope))throw new StoreError('Routine matter is unavailable or paused',409);
    const event=this.calendar(payload);if(payload.event&&!event)throw new StoreError('Routine calendar event is unavailable',409);
    const next=this.next(payload,this.now()),id=randomUUID();
-   this.store.db.prepare('INSERT INTO assistant_routines VALUES(?,?,?,1,1,?,?,?,?)').run(id,input.requestId,hash,next?.scheduledAt??null,event?.revision??null,encodeMemoryPrivate(this.store,payload),Number(Boolean(payload.event)));
+   this.store.db.prepare('INSERT INTO assistant_routines VALUES(?,?,?,1,1,?,?,?,?)').run(id,input.requestId,hash,next?.scheduledAt??null,event?.revision??null,JSON.stringify(payload),Number(Boolean(payload.event)));
    return this.get(id);
   });
  }
@@ -96,7 +96,7 @@ export class AssistantRoutines {
    if(enabled&&payload.event&&!event)throw new StoreError('Routine calendar event is unavailable',409);
    const next=enabled?this.next(payload,this.now()):null;
    this.store.db.prepare('UPDATE assistant_routines SET revision=?,enabled=?,next_due=?,event_revision=?,json=?,event_rule=? WHERE id=? AND revision=?')
-    .run(revision,Number(enabled),next?.scheduledAt??null,event?.revision??null,encodeMemoryPrivate(this.store,payload),Number(Boolean(payload.event)),row.id,row.revision);
+    .run(revision,Number(enabled),next?.scheduledAt??null,event?.revision??null,JSON.stringify(payload),Number(Boolean(payload.event)),row.id,row.revision);
    return this.get(row.id);
   });
  }

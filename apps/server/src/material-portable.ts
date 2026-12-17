@@ -1,12 +1,9 @@
 import {z} from 'zod';
+import {contextAnnotationSchema,sourceContextPins,type ContextAnnotation} from '@mote/shared';
 import {MaterialStore,materialId,materialManifestSchema,materialEvidenceContextSchema} from './materials.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
-import {ImportAttributionStore} from './import-attribution.js';
-import {portableImportAttributionSchema,type PortableImportAttribution} from './import-attribution-contract.js';
+import {ContextAnnotationStore,sourceAnnotationFingerprint} from './context-annotations.js';
 import {SourceContextStore} from './source-context.js';
-import {portableSourceContextSchema,type PortableSourceContext} from './source-context-contract.js';
-import {RecordContextStore} from './record-context.js';
-import {portableRecordContextSchema,type PortableRecordContext} from './record-context-contract.js';
 import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 
 const hash=z.string().regex(/^[a-f0-9]{64}$/),id=z.string().regex(/^mat_[a-f0-9]{64}$/),uuid=z.string().uuid();
@@ -35,9 +32,9 @@ const keys={heads:['id'],revisions:['material_id','revision'],blocks:['material_
   members:['material_id','revision','idx'],payloads:['hash'],evidence:['id'],contexts:['anchor_id'],dependencies:['anchor_id','evidence_id'],
   codingSnapshots:['material_id','revision'],indexing:['material_id']} as const;
 const sectionSchema=z.object({version:z.literal(1),...Object.fromEntries(Object.entries(schemas).map(([key,schema])=>[key,z.array(schema).max(400000)])),
-  assets:z.array(z.object({hash,bytes:integer,dataBase64:z.string()}).strict()).max(20000),importAttribution:portableImportAttributionSchema.optional(),sourceContext:portableSourceContextSchema.optional(),recordContext:portableRecordContextSchema.optional(),checksum:hash}).strict();
+  assets:z.array(z.object({hash,bytes:integer,dataBase64:z.string()}).strict()).max(20000),annotations:z.array(contextAnnotationSchema).max(200000).optional(),checksum:hash}).strict();
 type Name=keyof typeof schemas;
-type Portable=Record<Name,Record<string,string|number|null>[]> & {version:1;assets:{hash:string;bytes:number;dataBase64:string}[];importAttribution?:PortableImportAttribution;sourceContext?:PortableSourceContext;recordContext?:PortableRecordContext;checksum:string};
+type Portable=Record<Name,Record<string,string|number|null>[]> & {version:1;assets:{hash:string;bytes:number;dataBase64:string}[];annotations?:ContextAnnotation[];checksum:string};
 const names=Object.keys(schemas) as Name[];
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonical(item)])):value;
 const digest=(value:unknown)=>sha256(JSON.stringify(canonical(value)));
@@ -47,14 +44,12 @@ function groupRows(rows:Portable[Name],key:(row:Portable[Name][number])=>string)
 }
 
 export function portableMaterialEstimate(store:Store){
-  const imports=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='import_owner_declarations'").get()?Number(store.db.prepare('SELECT coalesce(sum(length(CAST(json AS BLOB))),0) n FROM import_owner_declarations').get()!.n):0;
-  const contexts=Number(store.db.prepare("SELECT coalesce(sum(length(CAST(metadata_json AS BLOB))),0) n FROM item_artifacts WHERE kind='source_context_declaration'").get()!.n);
-  const records=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='record_context_declarations'").get()?Number(store.db.prepare('SELECT coalesce(sum(length(CAST(json AS BLOB))),0) n FROM record_context_declarations').get()!.n):0;
-  if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get())return imports+contexts+records;
+  const annotations=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='context_annotations'").get()?Number(store.db.prepare('SELECT coalesce(sum(length(CAST(note AS BLOB))+length(CAST(target_id AS BLOB))+64),0) n FROM context_annotations').get()!.n):0;
+  if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get())return annotations;
   const payload=Number(store.db.prepare('SELECT coalesce(sum(length(CAST(text AS BLOB))),0) n FROM material_block_payloads').get()!.n);
   const assets=Number(store.db.prepare(`SELECT coalesce(sum(a.bytes),0) n FROM assets a WHERE a.hash IN
     (SELECT asset_hash FROM material_blocks UNION SELECT asset_hash FROM material_block_versions)`).get()!.n);
-  return payload+Math.ceil(assets*4/3)+imports+contexts+records;
+  return payload+Math.ceil(assets*4/3)+annotations;
 }
 function readPortableSection(db:Store['db'],name:Name):Portable[Name]{
   if(name==='contexts')return db.prepare("SELECT item_id AS anchor_id,metadata_json AS json FROM item_artifacts WHERE kind='material_evidence_ctx' ORDER BY item_id").all() as Portable[Name];
@@ -88,24 +83,16 @@ function insertPortableSection(db:Store['db'],name:Name,rows:Portable[Name]){
 
 export function exportPortableMaterials(store:Store):Portable|undefined{
   if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_heads'").get()){
-    const imports=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='capture_import_declarations'").get()&&store.db.prepare('SELECT 1 FROM capture_import_declarations LIMIT 1').get();
-    const contexts=store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_context_declaration' LIMIT 1").get();
-    const records=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='record_context_declarations'").get()&&store.db.prepare('SELECT 1 FROM record_context_declarations LIMIT 1').get();
-    if(!imports&&!contexts&&!records)return undefined;
+    const hasAnnotations=store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='context_annotations'").get()&&store.db.prepare('SELECT 1 FROM context_annotations LIMIT 1').get();
+    if(!hasAnnotations)return undefined;
     new MaterialStore(store);
   }
   const body={version:1} as Omit<Portable,'checksum'>;
   for(const name of names)body[name]=readPortableSection(store.db,name);
   const assets=store.db.prepare('SELECT DISTINCT asset_hash hash FROM material_blocks WHERE asset_hash IS NOT NULL UNION SELECT DISTINCT asset_hash hash FROM material_block_versions WHERE asset_hash IS NOT NULL').all();
   body.assets=assets.map(row=>{const bytes=store.assets.read(String(row.hash));return {hash:String(row.hash),bytes:bytes.length,dataBase64:bytes.toString('base64')};});
-  if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='capture_import_declarations'").get()){
-    const importAttribution=new ImportAttributionStore(store).export();if(importAttribution.captures.length)body.importAttribution=importAttribution;
-  }
-  if(store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='source_context_declaration' LIMIT 1").get()){
-    const sourceContext=new SourceContextStore(store).export();if(sourceContext.declarations.length)body.sourceContext=sourceContext;
-  }
-  if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='record_context_declarations'").get()){
-    const recordContext=new RecordContextStore(store).export();if(recordContext.declarations.length)body.recordContext=recordContext;
+  if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='context_annotations'").get()){
+    const annotations=new ContextAnnotationStore(store).export();if(annotations.length)body.annotations=annotations;
   }
   return {...body,checksum:digest(body)};
 }
@@ -125,15 +112,31 @@ export function preparePortableMaterials(raw:unknown):Portable|undefined{
 
 /** Restores immutable proof before Memory and rebuilds only the search
  * projection. Runs inside EvidenceStore's all-or-nothing import transaction. */
-export function restorePortableMaterials(store:Store,portable:Portable|undefined){
-  const sourceContexts=new SourceContextStore(store);
-  sourceContexts.restore(portable?.sourceContext??{declarations:[]});
+export function restorePortableMaterials(store:Store,portable:Portable|undefined,archiveSources?:readonly {id:string;sourceContext?:{version:number;fingerprint:string}}[]){
+  const annotations=new ContextAnnotationStore(store);
+  const sourceContexts=new SourceContextStore(store,annotations);
+  const incomingSourceAnnotations=new Map((portable?.annotations??[]).filter(row=>row.targetType==='source').map(row=>[row.targetId,row]));
+  for(const source of archiveSources??[]){
+    if(!source.sourceContext)continue;
+    const match=incomingSourceAnnotations.get(source.id);
+    if(!match){
+      throw new StoreError('Source context declaration is missing or changed');
+    }
+    if(match.revision!==source.sourceContext.version||sourceAnnotationFingerprint({sourceId:source.id,version:match.revision,description:match.note})!==source.sourceContext.fingerprint){
+      throw new StoreError('Invalid portable source context declaration');
+    }
+  }
+  if(portable?.annotations?.length){
+    annotations.restore(portable.annotations);
+    for(const row of portable.annotations){
+      if(row.targetType==='source'&&store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(row.targetId)){
+        const current=annotations.get('source',row.targetId);
+        if(current&&current.revision===row.revision)sourceContexts.syncSourceRecord(row.targetId);
+      }
+    }
+  }
   if(!portable)return undefined;
   const materials=new MaterialStore(store),db=store.db;
-  const importAttribution=new ImportAttributionStore(store);
-  if(portable.importAttribution)importAttribution.restore(portable.importAttribution);
-  const recordContexts=new RecordContextStore(store);
-  if(portable.recordContext)recordContexts.restore(portable.recordContext);
   const heads=new Map(portable.heads.map(row=>[row.id,row])),revisions=new Map(portable.revisions.map(row=>[revisionKey(row),row]));
   const revisionSequences=new Set(portable.revisions.map(row=>JSON.stringify([row.material_id,row.sequence])));
   if(revisionSequences.size!==portable.revisions.length)throw new StoreError('Material archive contains duplicate history sequences');
@@ -152,20 +155,16 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
     const manifest=JSON.parse(String(revision.manifest));
     if(manifest.retired===true){if(manifest.id!==head.id||revision.block_count!==0||revision.member_count!==0)throw new StoreError('Invalid retired material revision');continue;}
     const normalized=materialManifestSchema.parse(manifest);
-    if(normalized.attributionContext?.recordContextStatements!==undefined)throw new StoreError('Material archive contains private record descriptions outside their declaration store');
-    if(normalized.attributionContext?.sourceContextStatements!==undefined)throw new StoreError('Material archive contains private source context prose outside its declaration store');
+    if(normalized.attributionContext?.sourceContexts?.some(entry=>entry.description!==undefined)||normalized.attributionContext?.itemAnnotations?.some(entry=>entry.note!==undefined)){
+      throw new StoreError('Material archive contains annotation prose outside context_annotations');
+    }
     if(normalized.id!==head.id||normalized.origin.sourceId!==head.source_id||normalized.origin.externalId!==head.external_id)throw new StoreError('Material revision source identity mismatch');
     const members=(membersByRevision.get(revisionKey(revision))??[]).sort((a,b)=>Number(a.idx)-Number(b.idx));
     if(members.length!==revision.member_count||members.some((row,i)=>row.idx!==i))throw new StoreError('Material member layout mismatch');
     for(const member of members){if(member.kind==='capture'&&(member.ref!=='capture:'+member.id||!store.evidence([String(member.id)]).length))throw new StoreError('Material archive is missing its original capture');}
     const channelMembers=captureContextMembers(store,members.filter(member=>member.kind==='capture').map(member=>String(member.id)));
-    for(const pin of normalized.attributionContext?.sourceContextDeclarations??[]){
-      if((isCaptureContextSourceId(pin.sourceId)?!channelMembers.has(pin.sourceId):pin.sourceId!==normalized.origin.sourceId)||!sourceContexts.getAtVersion(pin.sourceId,pin.version,pin.fingerprint))throw new StoreError('Material source context declaration has unrelated or missing source scope');
-    }
-    if(digest(normalized.attributionContext?.recordContextDeclarations??[])!==digest(recordContexts.identities(members.filter(member=>member.kind==='capture').map(member=>String(member.id)))))throw new StoreError('Material record description has unrelated or missing original scope');
-    if(normalized.attributionContext?.importDeclarations?.length){
-      const expected=importAttribution.identities(members.filter(member=>member.kind==='capture').map(member=>String(member.id)));
-      if(digest(normalized.attributionContext.importDeclarations)!==digest(expected))throw new StoreError('Material import declaration has unrelated original scope');
+    for(const pin of sourceContextPins(normalized.attributionContext)){
+      if((isCaptureContextSourceId(pin.sourceId)?!channelMembers.has(pin.sourceId):pin.sourceId!==normalized.origin.sourceId))throw new StoreError('Material source context declaration has unrelated or missing source scope');
     }
     const coding=codingRevisions.has(revisionKey(revision));
     const blocks=(coding?(versionsByMaterial.get(String(revision.material_id))??[]).filter(row=>Number(row.from_sequence)<=Number(revision.sequence)&&(row.until_sequence===null||Number(row.until_sequence)>Number(revision.sequence))):(blocksByRevision.get(revisionKey(revision))??[])).sort((a,b)=>Number(a.idx)-Number(b.idx));
@@ -204,18 +203,15 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
   }
   for(const row of portable.dependencies)if(!anchors.has(row.anchor_id))throw new StoreError('Material dependency has no anchor');
   for(const row of portable.contexts){
-    const context=materialEvidenceContextSchema.parse(JSON.parse(String(row.json)));
-    if(context.attributionContext?.recordContextStatements!==undefined)throw new StoreError('Material evidence archive contains private record descriptions outside their declaration store');
-    if(digest(context.attributionContext?.recordContextDeclarations??[])!==digest(recordContexts.identities(dependencies.get(String(row.anchor_id))??[])))throw new StoreError('Material evidence record description has unrelated or missing original scope');
-  }
-  for(const row of portable.contexts){
     if(!anchors.has(row.anchor_id))throw new StoreError('Material context has no anchor');
     const context=materialEvidenceContextSchema.parse(JSON.parse(String(row.json)));
-    if(context.attributionContext?.sourceContextStatements!==undefined)throw new StoreError('Material evidence archive contains private source context prose outside its declaration store');
+    if(context.attributionContext?.sourceContexts?.some(entry=>entry.description!==undefined)||context.attributionContext?.itemAnnotations?.some(entry=>entry.note!==undefined)){
+      throw new StoreError('Material evidence archive contains annotation prose outside context_annotations');
+    }
     const channelMembers=captureContextMembers(store,dependencies.get(String(row.anchor_id))??[]);
-    for(const pin of context.attributionContext?.sourceContextDeclarations??[]){
+    for(const pin of sourceContextPins(context.attributionContext)){
       const anchor=anchors.get(row.anchor_id)!,head=heads.get(anchor.material_id)!;
-      if((isCaptureContextSourceId(pin.sourceId)?!channelMembers.has(pin.sourceId):pin.sourceId!==head.source_id)||!sourceContexts.getAtVersion(pin.sourceId,pin.version,pin.fingerprint))throw new StoreError('Material evidence source context declaration has unrelated or missing source scope');
+      if((isCaptureContextSourceId(pin.sourceId)?!channelMembers.has(pin.sourceId):pin.sourceId!==head.source_id))throw new StoreError('Material evidence source context declaration has unrelated or missing source scope');
     }
   }
   for(const row of portable.codingSnapshots)if(!revisions.has(revisionKey(row)))throw new StoreError('Coding material snapshot has no revision');

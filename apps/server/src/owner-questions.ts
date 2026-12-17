@@ -7,7 +7,7 @@ import type {ModelAuthorizationHost} from './model-authorization-host.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {ownerQuestionsSchemaInstallation} from './owner-questions-schema.js';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {moteText} from './i18n.js';
 import {ownerQuestionAnswerSchema,ownerQuestionCreateSchema,ownerQuestionProviderInstallationSchema,type OwnerQuestionAnswer,type OwnerQuestionCreate,type OwnerQuestionProvider,type OwnerQuestionRecord,type ResolvedOwnerQuestionReply} from './owner-question-contract.js';
 
@@ -54,13 +54,13 @@ export class OwnerQuestions {
  private row(id:string):Row{const row=this.store.db.prepare('SELECT id,identity,json FROM owner_questions WHERE id=?').get(id) as Row|undefined;if(!row)throw new StoreError('Owner question not found',404);return row;}
  private decode(row:Row):{record:OwnerQuestionRecord;stored:StoredQuestion}{
   const stored=JSON.parse(row.json) as StoredQuestion,{private:encoded,installationEpoch:_epoch,...metadata}=stored;
-  const payload=encoded?decodeMemoryPrivate<PrivatePayload>(this.store,encoded):undefined;
+  const payload=encoded?parseStoredJson<PrivatePayload>(encoded):undefined;
   const question=ownerQuestionSchema.parse({...metadata,title:payload?.title??'',prompt:payload?.prompt??'',evidence:payload?.evidence??[],choices:payload?.choices??[],messages:payload?.messages??[],...(payload?.reason!==undefined?{reason:payload.reason}:{}),...(payload?.outcome!==undefined?{outcome:payload.outcome}:{}),updatedAt:stored.state==='obsolete'?(row.updated_at??String(this.store.db.prepare('SELECT updated_at FROM owner_questions WHERE id=?').get(row.id)!.updated_at)):metadata.updatedAt});
   return {record:{question,context:payload?.context},stored};
  }
  private encode(record:OwnerQuestionRecord,installationEpoch:string):string{
   const {title,prompt,reason,evidence,choices,messages,outcome,...metadata}=ownerQuestionSchema.parse(record.question);
-  return JSON.stringify({...metadata,installationEpoch,...(metadata.state==='obsolete'?{}:{private:encodeMemoryPrivate(this.store,{title,prompt,reason,evidence,choices,messages,outcome,context:record.context})})});
+  return JSON.stringify({...metadata,installationEpoch,...(metadata.state==='obsolete'?{}:{private:JSON.stringify({title,prompt,reason,evidence,choices,messages,outcome,context:record.context})})});
  }
  private save(record:OwnerQuestionRecord,installationEpoch:string){
   const json=this.encode(record,installationEpoch);

@@ -6,6 +6,12 @@ import {LEGACY_ENCRYPTION_ERROR} from './legacy-encryption-check.mjs';
 
 export {LEGACY_ENCRYPTION_ERROR};
 
+/** Parse stored plaintext JSON, rejecting legacy `aes:` envelopes and stripping optional `json:` prefix. */
+export function parseStoredJson<T>(value:string):T {
+  if(value.startsWith('aes:'))throw new Error(LEGACY_ENCRYPTION_ERROR);
+  return JSON.parse(value.startsWith('json:')?value.slice(5):value) as T;
+}
+
 /** Create private owner directory with 0o700 mode; allows symlinks (e.g. external SSDs). */
 export function privateDirectory(directory:string) {
   mkdirSync(directory,{recursive:true,mode:0o700});

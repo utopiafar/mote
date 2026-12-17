@@ -5,7 +5,7 @@ import type {QueryInput} from '@mote/agent';
 import {assistantBatchContext,assistantQueryWithinCapacity,assistantRequestBreakdown,assistantRequestUsage,type AssistantRequestCapacity} from './assistant-request-budget.js';
 import {activityUpdate,assistantActivityEvidenceRef,assistantCardActionabilityIssue,assistantCardProposal,assistantOriginalQuote as proof,assistantOutputText as text,assistantWorkEvidenceRef,containsExactAssistantQuote,indexedAssistantWorkEvidence,
  isVerifiedCodingNextStepRequest,readAssistantCardOutput,resolveAssistantOriginalQuote,resolveAssistantWorkEvidence,withAssistantCardOutput,withCodingRequestEvidence,type AssistantCheckIssue} from './assistant-card-output.js';
-import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,type CaptureRecord,type FeedFollowupRetryResult,type FeedFollowupStatus,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
+import {fileEvidenceSchema,formatEvidenceRef,parseArtifactRef,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,sourceContextPins,type CaptureRecord,type FeedFollowupRetryResult,type FeedFollowupStatus,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {AssistantCards,type AssistantCardPublication} from './assistant-cards.js';
 import {DEFAULT_ASSISTANT_SETTINGS,type AssistantSettings} from './assistant-configuration.js';
 import {AssistantCommitments,commitmentProposalSchema} from './assistant-commitments.js';
@@ -30,7 +30,6 @@ import {assertSourceContextDependencies,combineSourceContextDependencies,liveSou
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
-import {encodeMemoryPrivate} from './plugins/memory-private-storage.js';
 import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
 
@@ -340,7 +339,7 @@ export class AssistantFollowup {
   try{
    db.prepare("UPDATE task_records SET input_json=NULL,result_json=NULL WHERE operation_id=? AND kind IN ('batch','batch.item') AND (input_json IS NOT NULL OR result_json IS NOT NULL)").run(operationId);
    if(head.state==='succeeded'&&parsed&&!parsed.settled&&parsed.input&&parsed.admission&&typeof parsed.batchId==='string'){
-    const compact=encodeMemoryPrivate(this.store,{settled:true,input:parsed.input,admission:parsed.admission,batchId:parsed.batchId});
+    const compact=JSON.stringify({settled:true,input:parsed.input,admission:parsed.admission,batchId:parsed.batchId});
     db.prepare('UPDATE task_records SET input_json=? WHERE id=?').run(compact,head.id);
    }else if(head.state!=='succeeded'){
     db.prepare('UPDATE task_records SET input_json=NULL,result_json=NULL WHERE id=? AND (input_json IS NOT NULL OR result_json IS NOT NULL)').run(head.id);
@@ -623,7 +622,7 @@ export class AssistantFollowup {
   if(views.some(view=>!view.disclosureDependencies.complete))throw new StoreError('Assistant material lineage is incomplete',409);
   const memoryRecords=this.reader.memories.readEvidence(unique(mergedMemories.flatMap(memory=>memory.evidenceIds)));
   const pins=liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
-   ...this.materials.contextsForEvidence(memoryRecords).map(context=>context.sourceContextDeclarations)]));
+   ...this.materials.contextsForEvidence(memoryRecords).map(context=>sourceContextPins(context))]));
   const timeZone=this.resolveTimeZone(undefined,scope.timeZone);
   this.prepareRequest(withAssistantCardOutput({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},outputSchema,followupOutputFormat),originals,capacity,input.materialRefs.length===1,currentRecords);
   await yieldTurn();assertActive();
@@ -688,10 +687,8 @@ export class AssistantFollowup {
    const material=this.materials.get(materialId);if(!material)continue;
    let view:ReturnType<AssistantUnderstandingReader['read']>;
    try{view=this.understanding.read({ref:material.ref,scope,limit:1});}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
-   for(const statement of view.material.attributionContext?.ownerStatements??[]){
-    const question=this.questions?.get(statement.id);
-    if(question?.state==='answered'&&question.materialId===materialId&&question.materialRef===material.ref&&question.continuationId){declared.add(materialId);break;}
-   }
+   const answered=this.questions?.page({materialId,state:'answered'}).items??[];
+   if(answered.some(question=>question.materialRef===material.ref&&question.continuationId)){declared.add(materialId);}
   }
   const declaredAnchors=new Set(anchors.filter(row=>declared.has(String(row.material_id))).map(row=>String(row.id)));
   // Retain the old interpretation's original lineage with its retired anchor.
@@ -1232,7 +1229,7 @@ export class AssistantFollowup {
   let hasOwnerStatements=false;
   for(const ref of refs){
    const material=this.materials.get(ref);if(!material)continue;
-   if(material.attributionContext?.ownerStatements?.length)hasOwnerStatements=true;
+   if(material.attributionContext?.itemAnnotations?.some(entry=>Boolean(entry.note?.length)))hasOwnerStatements=true;
    if(includeCatalog){
     const requests=this.materials.codingContext(material)?.requests.slice(0,4)??[];
     for(const request of requests)if(this.allowsAutomatic([request.id]))selected.push(request.id);
@@ -1734,7 +1731,7 @@ export class AssistantFollowup {
     }
     if(lineageInput.evidenceIds.length){
      const seedRecords=this.reader.memories.readEvidence(unique(lineageInput.evidenceIds));
-     for(const context of this.materials.contextsForEvidence(seedRecords))if(context.sourceContextDeclarations?.length)pins.push(...context.sourceContextDeclarations);
+     for(const context of this.materials.contextsForEvidence(seedRecords)){const sc=sourceContextPins(context);if(sc.length)pins.push(...sc);}
     }
     for(const cardId of lineageInput.cardIds??[]){
      const priorCard=cardById.get(cardId);
@@ -1763,7 +1760,7 @@ export class AssistantFollowup {
     }
     if(matchedMemoryEvidence.length){
      const records=this.reader.memories.readEvidence(unique(matchedMemoryEvidence));
-     for(const context of this.materials.contextsForEvidence(records))if(context.sourceContextDeclarations?.length)pins.push(...context.sourceContextDeclarations);
+     for(const context of this.materials.contextsForEvidence(records)){const sc=sourceContextPins(context);if(sc.length)pins.push(...sc);}
     }
     const expanded=raw.size?taskEvidenceIds(this.store,deps([...raw])):[];
     const itemDeps=expanded.filter(id=>allowedSet.has(id));

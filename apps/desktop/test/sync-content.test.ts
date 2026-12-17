@@ -140,6 +140,6 @@ it('shows shared note evidence with attribution separately from the owner commen
 
 it('reads only the server-scoped description for this exact capture without merging it into the original',async()=>{
   const {run,item}=receipt();
-  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({id:item.captureId,deviceId:config.deviceId,source:'note',ocrText:'Generated exact original',metadata:{ownerDescription:'Untrusted legacy metadata'},attributionContext:{recordContextStatements:[{captureId:'99999999-9999-4999-8999-999999999999',version:1,description:'Another record explanation'},{captureId:item.captureId,version:1,description:'This record explanation'}]}})));
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({id:item.captureId,deviceId:config.deviceId,source:'note',ocrText:'Generated exact original',metadata:{ownerDescription:'Untrusted legacy metadata'},attributionContext:{itemAnnotations:[{targetId:'99999999-9999-4999-8999-999999999999',revision:1,fingerprint:'a'.repeat(64),note:'Another record explanation'},{targetId:item.captureId,revision:1,fingerprint:'b'.repeat(64),note:'This record explanation'}]}})));
   const result=await read(run,item.key);expect(result.text).toBe('Generated exact original');expect(result.description).toBe('This record explanation');
 });

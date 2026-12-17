@@ -108,7 +108,7 @@ class FinalCentralJourneyInstrumentedTest {
             main{shown().single{it.contentDescription=="返回上一页"}.performClick()}
             until("Return to same Central notes and durable receipt"){main{currentOrNull() is CentralActivity&&shown().filterIsInstance<TextView>().any{it.text.toString()==original}}&&context.queue().capture(id)?.optBoolean("uploaded")==true};screenshot("received-record-return")
         }
-        output.resolve("save-result.json").writeText(JSONObject().put("generatedOnly",true).put("sourceRecordId",id).put("deviceId",Settings(context).deviceId).put("descriptionVerified",true).put("centralReceived",true).put("readOnlyVerification",true).put("descriptionTransport","attributionContext.recordContextStatements").put("publicCentralReaderVerified",true).toString(2))
+        output.resolve("save-result.json").writeText(JSONObject().put("generatedOnly",true).put("sourceRecordId",id).put("deviceId",Settings(context).deviceId).put("descriptionVerified",true).put("centralReceived",true).put("readOnlyVerification",true).put("descriptionTransport","attributionContext.itemAnnotations").put("publicCentralReaderVerified",true).toString(2))
     }
     @Test fun continueSharedConversationAndReturnFromExactCitation() {
         val config=configuration(); val api=connect(config); val id=config.getString("conversationId"); val question=config.getString("question")

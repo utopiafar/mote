@@ -1,4 +1,4 @@
-import {ambientContextSchema, attributionContextSchema, formatEvidenceRef, isNonEmptyAmbientContext, parseEvidenceRef, sourceContentTime, sourceSchema} from '@mote/shared';
+import {ambientContextSchema, attributionContextMetadata, attributionContextSchema, formatEvidenceRef, isNonEmptyAmbientContext, parseEvidenceRef, sourceContentTime, sourceSchema} from '@mote/shared';
 import {originalEvidenceReceipt} from '../../evidence-receipt.js';
 import {CONTEXT_TOOLS} from '../../context-tools.js';
 import {defineToolDescriptor, toolContractError, type ToolDescriptor, type ToolFields} from '../descriptor.js';
@@ -74,8 +74,7 @@ function materialCatalogPage(value: unknown): {items: unknown[]; nextCursor: str
 function attributionMetadata(value: unknown) {
   const parsed = attributionContextSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  const {ownerStatements: _owner, importStatements: _import, sourceContextStatements: _source, recordContextStatements: _record, ...metadata} = parsed.data;
-  return metadata;
+  return attributionContextMetadata(parsed.data);
 }
 
 function materialMetadata(value: unknown, scope: Readonly<ContextRange>): Record<string, unknown> | undefined {
@@ -175,12 +174,9 @@ export function createMaterialReadPack(input: ReadPackInputs = {}): readonly Too
             !Number.isSafeInteger(materialRange.start) || !Number.isSafeInteger(materialRange.end) ||
             Number(materialRange.start) < 0 || Number(materialRange.end) < Number(materialRange.start)) invalid('Invalid material span');
           const pageBounds = pageRange as {start: number; end: number}, materialBounds = materialRange as {start: number; end: number};
-          const attribution = attributionContextSchema.safeParse(span.attributionContext);
-          const attributionMetadata = attribution.success
-            ? (({ownerStatements: _owner, importStatements: _import, sourceContextStatements: _source, recordContextStatements: _record, ...metadata}) => metadata)(attribution.data)
-            : undefined;
+          const spanAttribution = attributionMetadata(span.attributionContext);
           return {
-            blockId: span.blockId, kind: span.kind, ...(attributionMetadata ? {attributionContext: attributionMetadata} : {}),
+            blockId: span.blockId, kind: span.kind, ...(spanAttribution ? {attributionContext: spanAttribution} : {}),
             ...(typeof span.format === 'string' && span.format.length <= 128 ? {format: span.format} : {}),
             pageRange: {start: pageBounds.start, end: pageBounds.end},
             materialRange: {start: materialBounds.start, end: materialBounds.end}, memberIds: span.memberIds,

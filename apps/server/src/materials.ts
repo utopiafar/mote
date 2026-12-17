@@ -3,8 +3,7 @@ import type {StatementSync} from 'node:sqlite';
 import {MaterialCatalog} from './material-catalog.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {materialSchemaInstallation} from './material-schema.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
-import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema,attributionContextSchema,ownerRelationSchema,sourceContextPins,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord,type SourceContextEntry} from '@mote/shared';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -12,8 +11,7 @@ import {installEvidenceDependencies} from './evidence-dependencies.js';
 import {materialDependencyStatus,materialRequirementsSchema,type MaterialInputPin} from './material-readiness.js';
 import {materialIndexRuntime,type MaterialIndexRuntime,type MaterialIndexStatus} from './material-index.js';
 import type {ExecutionEngine} from './execution-engine.js';
-import {ImportAttributionStore} from './import-attribution.js';
-import {RecordContextStore} from './record-context.js';
+import {ContextAnnotationStore} from './context-annotations.js';
 import {SourceContextStore} from './source-context.js';
 import {captureContextMembers,isCaptureContextSourceId} from './capture-context.js';
 import type {LibraryMaterialType} from '@mote/shared';
@@ -125,7 +123,7 @@ export function prepareMaterialEvidenceUriLookup(db:Store['db']){
 type BlockRow={block_id:string;anchor_id?:string|null;kind:'text'|'asset';format:string|null;payload:string;asset_hash:string|null;mime_type:string|null;member_ids:string;locator:string|null;start_offset:number;end_offset:number};
 const canonicalContext=(value:unknown):unknown=>Array.isArray(value)?value.map(canonicalContext):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonicalContext(item)])):value;
 /** Catalogs and range descriptors carry authority identities, never declaration prose. */
-const contextMetadata=(context:AttributionContext):AttributionContext=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return metadata;};
+const contextMetadata=attributionContextMetadata;
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const parseId=(id:string)=>materialIdSchema.parse(id);
 const parseRevision=(revision:string)=>revisionSchema.parse(revision);
@@ -177,13 +175,11 @@ export class MaterialStore {
   private pendingDerivation?:{id:string;value:MaterialDerivation};
   private derivedRead?:(material:MaterialRecord,derivation:MaterialDerivation)=>boolean;
   readonly catalog=new MaterialCatalog(this);
-  private readonly importAttribution:ImportAttributionStore;
+  readonly annotations:ContextAnnotationStore;
   private readonly sourceContexts:SourceContextStore;
-  private readonly recordContexts:RecordContextStore;
   constructor(readonly store:Store){
-    this.importAttribution=new ImportAttributionStore(store);
-    this.sourceContexts=new SourceContextStore(store);
-    this.recordContexts=new RecordContextStore(store);
+    this.annotations=new ContextAnnotationStore(store);
+    this.sourceContexts=new SourceContextStore(store,this.annotations);
     installSchemaPlan(store.db,[materialSchemaInstallation]);
     installEvidenceDependencies(store);
   }
@@ -223,34 +219,37 @@ export class MaterialStore {
   }
   private assertDerivedRead(material:MaterialRecord){if(!this.derivedAllowed(material))throw new StoreError('Derived Material context is no longer available',409);}
 
-  /** The current manifest owns overrides; source prose never enters this resolver. */
+  /** The current `context_annotations` row and source record own attribution. */
   private resolveContext(id:string,sourceId:string,correction?:AttributionContext['correction']):AttributionContext {
     const row=this.store.db.prepare('SELECT json FROM source_connections WHERE id=?').get(sourceId);
     const source=row?JSON.parse(String(row.json)):undefined;
-    const declaration=source&&(source.ownerRelation!==undefined||source.ownerRelationVersion)?{sourceId,version:source.ownerRelationVersion??1,ownerRelation:source.ownerRelation===undefined?null:ownerRelationSchema.parse(source.ownerRelation)}:undefined;
+    const sourceAnnotation=this.annotations.get('source',sourceId);
+    const sourceOwnerRel=sourceAnnotation?.ownerRelation!==undefined&&sourceAnnotation.ownerRelation!==null
+      ?sourceAnnotation.ownerRelation
+      :(source?.ownerRelation!==undefined?ownerRelationSchema.parse(source.ownerRelation):null);
+    const declaration=(source&&(source.ownerRelation!==undefined||source.ownerRelationVersion))||sourceAnnotation?.ownerRelation!=null
+      ?{sourceId,version:Math.max(Number(source?.ownerRelationVersion??0),sourceAnnotation?.revision??0,1),ownerRelation:sourceOwnerRel}
+      :undefined;
     const ownerAccount=source?.ownerAccount!==undefined?sourceOwnerAccountSchema.parse(source.ownerAccount):undefined;
-    const previous=this.head(id),manifest=previous&&this.version(id,previous.revision);
-    const savedContext=manifest?JSON.parse(manifest.manifest).attributionContext:undefined;
-    const saved=savedContext?.correction;
-    const effectiveCorrection=correction??(this.pendingCorrection?.id===id?this.pendingCorrection.correction:undefined)??saved;
+    const itemAnnotation=id?this.annotations.get('item',id):undefined;
+    const effectiveCorrection=correction
+      ??(itemAnnotation?.ownerRelation!=null?{version:itemAnnotation.revision,ownerRelation:itemAnnotation.ownerRelation}:undefined);
     const sourceContext=source?this.sourceContexts.identity(sourceId):undefined;
-    return attributionContextSchema.parse({version:1,ownerRelation:effectiveCorrection?.ownerRelation??declaration?.ownerRelation??'unknown',
+    return attributionContextSchema.parse({
+      version:1,
+      ownerRelation:effectiveCorrection?.ownerRelation??declaration?.ownerRelation??'unknown',
       basis:effectiveCorrection?.ownerRelation!=null?'owner_material':declaration?.ownerRelation!=null?'owner_source':'default',
       ...(ownerAccount?{ownerAccount}:{}),
-      ...(declaration?{sourceDeclaration:declaration}:{}),...(effectiveCorrection?{correction:effectiveCorrection}:{}),
-      ...(sourceContext?{sourceContextDeclarations:[sourceContext]}:{}),
-      ...((this.pendingDeclarations?.id===id?this.pendingDeclarations.values:savedContext?.declarations)?.length?{declarations:this.pendingDeclarations?.id===id?this.pendingDeclarations.values:savedContext.declarations}:{})});
+      ...(declaration?{sourceDeclaration:declaration}:{}),
+      ...(effectiveCorrection?{correction:effectiveCorrection}:{}),
+      ...(sourceContext?{sourceContexts:[sourceContext]}:{}),
+    });
   }
   private withContext<T extends MaterialDraft|MaterialAppendDraft>(draft:T):T {
-    const attributionContext=this.withImportContext(this.resolveContext(draft.id,draft.origin.sourceId),draft.members.filter(member=>member.kind==='capture'&&member.ref.startsWith('capture:')).map(member=>member.ref.slice('capture:'.length)));
-    // A reply to an old dialogue is not an identity grant for replacement text.
-    if(attributionContext.declarations?.length&&this.pendingDeclarations?.id!==draft.id){
-      const prior=this.get(draft.id);
-      const basis=(value:MaterialDraft|MaterialAppendDraft)=>JSON.stringify(value.blocks.map(block=>block.kind==='text'?[block.id,block.text]:[block.id,block.hash]));
-      if(!prior||basis(this.contextDraft(prior))!==basis(draft))delete attributionContext.declarations;
-    }
+    const allCaptureIds=draft.members.filter(member=>member.kind==='capture'&&member.ref.startsWith('capture:')).map(member=>member.ref.slice('capture:'.length));
+    const attributionContext=this.withAnnotations(this.resolveContext(draft.id,draft.origin.sourceId),draft.id,allCaptureIds,false,true);
     return {...draft,attributionContext,blocks:draft.blocks.map(block=>block.kind==='text'&&block.evidenceContext?{...block,
-      evidenceContext:{...block.evidenceContext,attributionContext:this.withImportContext(attributionContext,draft.members.filter(member=>member.kind==='capture'&&block.memberIds.includes(member.id)).map(member=>member.ref.slice('capture:'.length)))}}:block)};
+      evidenceContext:{...block.evidenceContext,attributionContext:this.withAnnotations(attributionContext,draft.id,draft.members.filter(member=>member.kind==='capture'&&block.memberIds.includes(member.id)).map(member=>member.ref.slice('capture:'.length)),false,true)}}:block)};
   }
   /** Host-owned projection for originals as well as formal evidence. */
   contextForEvidence(record:CaptureRecord):AttributionContext {
@@ -291,7 +290,7 @@ export class MaterialStore {
     if(id!==undefined){
       if(contexts&&!contexts.materials.has(id))contexts.materials.set(id,this.get(id)?.attributionContext);
       const context=(contexts?contexts.materials.get(id):this.get(id)?.attributionContext)??unknownAttributionContext();
-      if(!contexts){const inputs=this.store.db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(record.id).map(row=>String(row.evidence_id));return this.withImportContext(context,inputs,true,false);}
+      if(!contexts){const inputs=this.store.db.prepare('SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?').all(record.id).map(row=>String(row.evidence_id));return this.withAnnotations(context,id,inputs,true,false);}
       const inputs=contexts.inputs.get(record.id)??[];
       // Sibling transcript anchors have different chunk IDs but the same exact
       // original declarations. Resolve those once in this synchronous read.
@@ -299,7 +298,7 @@ export class MaterialStore {
       // capture-channel context; an unusual explicit link still gets its own key.
       const key=JSON.stringify([id,[...new Set(inputs.filter(row=>row.declaration_seed).map(row=>row.evidence_id))].sort(),[...new Set(inputs.flatMap(row=>row.chunk_capture_id?[row.chunk_capture_id]:[]))].sort()]);
       const cached=contexts.originals.get(key);if(cached)return cached;
-      const scoped=this.withImportContext(context,inputs.map(row=>row.evidence_id),true,false);
+      const scoped=this.withAnnotations(context,id,inputs.map(row=>row.evidence_id),true,false);
       contexts.originals.set(key,scoped);return scoped;
     }
     const capture=contexts?contexts.chunks.get(record.id):this.contextChunkParents([record.id])[0]?.capture_id;
@@ -321,42 +320,55 @@ export class MaterialStore {
       WHERE h.retired=0 AND h.sequence>=h.min_visible_sequence ORDER BY h.id`).iterate(captureId);
     let first:AttributionContext|undefined,firstJson:string|undefined,conflict=false,total=0;
     const digest=createHash('sha256'),items:NonNullable<AttributionContext['materialDeclarations']>['items']=[];
-    const sourceContexts=new Map<string,NonNullable<AttributionContext['sourceContextDeclarations']>[number]>();
+    const sourceContexts=new Map<string,SourceContextEntry>();
     for(const parent of parents){
-      const context=this.withImportContext(this.openContext(String(parent.id),attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),[captureId],true,false);
-      for(const pin of context.sourceContextDeclarations??[])sourceContexts.set(JSON.stringify([pin.sourceId,pin.version,pin.fingerprint]),pin);
+      const parentId=String(parent.id);
+      const context=this.withAnnotations(this.openContext(parentId,attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),parentId,[captureId],true,false);
+      for(const pin of sourceContextPins(context))sourceContexts.set(JSON.stringify([pin.sourceId,pin.version,pin.fingerprint]),pin);
       const contextJson=JSON.stringify(canonicalContext(context));
       if(firstJson===undefined){first=context;firstJson=contextJson;}else if(firstJson!==contextJson)conflict=true;
       total++;digest.update(JSON.stringify([parent.id,parent.revision,contextJson])+'\n');
-      if(items.length<32)items.push({materialId:String(parent.id),revision:String(parent.revision),ownerRelation:context.ownerRelation});
+      if(items.length<32)items.push({materialId:parentId,revision:String(parent.revision),ownerRelation:context.ownerRelation});
     }
-    if(first)return remember(conflict?this.withImportContext({...unknownAttributionContext(),materialDeclarations:{items,total,digest:digest.digest('hex')},...(sourceContexts.size?{sourceContextDeclarations:[...sourceContexts.values()]}:{})},[captureId],true,false):first);
+    if(first)return remember(conflict?this.withAnnotations({...unknownAttributionContext(),materialDeclarations:{items,total,digest:digest.digest('hex')},...(sourceContexts.size?{sourceContexts:[...sourceContexts.values()]}:{})},undefined,[captureId],true,false):first);
     const imageSource=this.store.db.prepare("SELECT revision AS source_id FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${captureId}`);
     const sourceId=record.provenance?.sourceId??(imageSource?String(imageSource.source_id):undefined);
-    return remember(this.withImportContext(sourceId?this.resolveContext('',sourceId):unknownAttributionContext(),[captureId],true));
+    return remember(this.withAnnotations(sourceId?this.resolveContext('',sourceId):unknownAttributionContext(),undefined,[captureId],true,true));
   }
-  private withImportContext(context:AttributionContext,captureIds:string[],open=false,liveCaptureChannels=true):AttributionContext {
-    const {importDeclarations:_,importStatements:__,sourceContextStatements:___,recordContextDeclarations:____,recordContextStatements:_____,sourceContextDeclarations:______,...base}=context,importDeclarations=this.importAttribution.identities(captureIds);
-    const recordContextDeclarations=this.recordContexts.identities(captureIds),recordContextStatements=open?this.recordContexts.open(recordContextDeclarations):[];
-    const channelMembers=captureContextMembers(this.store,captureIds);
-    const sourceContextDeclarations=liveCaptureChannels
-      ?[...(context.sourceContextDeclarations??[]).filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...[...channelMembers.keys()].sort().flatMap(id=>{const pin=this.sourceContexts.identity(id);return pin?[pin]:[];})]
-      :[...(context.sourceContextDeclarations??[]).filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];
-    const importStatements=open?this.importAttribution.open(importDeclarations):[];
-    const sourceContextStatements=open?this.scopedSourceStatements(sourceContextDeclarations,channelMembers):[];
-    return {...base,...(sourceContextDeclarations.length?{sourceContextDeclarations}:{}),...(recordContextDeclarations.length?{recordContextDeclarations}:{}),...(recordContextStatements.length?{recordContextStatements}:{}),...(importDeclarations.length?{importDeclarations}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
-  }
-  private scopedSourceStatements(pins:NonNullable<AttributionContext['sourceContextDeclarations']>,members:Map<string,string[]>):NonNullable<AttributionContext['sourceContextStatements']>{
-    return this.sourceContexts.open(pins).flatMap(value=>{
-      if(!isCaptureContextSourceId(value.sourceId))return [value];
-      const captureIds=members.get(value.sourceId);return captureIds?.length?[{...value,captureIds}]:[];
+  private hydrateSourceContexts(pins:readonly SourceContextEntry[],members:Map<string,string[]>,open:boolean):SourceContextEntry[]{
+    return pins.map(pin=>{
+      const base:SourceContextEntry={sourceId:pin.sourceId,version:pin.version,fingerprint:pin.fingerprint};
+      if(!open)return base;
+      const snapshot=this.sourceContexts.getAtVersion(pin.sourceId,pin.version,pin.fingerprint);
+      const captureIds=isCaptureContextSourceId(pin.sourceId)?members.get(pin.sourceId):undefined;
+      return {
+        ...base,
+        ...(snapshot&&snapshot.description.length?{description:snapshot.description}:{}),
+        ...(captureIds?.length?{captureIds}:{}),
+      };
     });
   }
+  private withAnnotations(context:AttributionContext,targetMaterialId:string|undefined,captureIds:string[],open=false,liveCaptureChannels=true):AttributionContext {
+    const {sourceContexts:_sc,itemAnnotations:_ia,...base}=context;
+    const channelMembers=captureContextMembers(this.store,captureIds);
+    const existingPins=sourceContextPins(context);
+    const pins=liveCaptureChannels
+      ?[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...[...channelMembers.keys()].sort().flatMap(id=>{const pin=this.sourceContexts.identity(id);return pin?[pin]:[];})]
+      :[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];
+    const sourceContexts=this.hydrateSourceContexts(pins,channelMembers,open);
+    const itemAnnotations=this.annotations.itemEntriesWithLineage(targetMaterialId||undefined,captureIds,open);
+    return {
+      ...base,
+      ...(sourceContexts.length?{sourceContexts}:{}),
+      ...(itemAnnotations.length?{itemAnnotations}:{}),
+    };
+  }
   private rangeContext(material:MaterialRecord,memberIds:string[]):AttributionContext {
-    const context=contextMetadata(material.attributionContext??unknownAttributionContext());if(!context.importDeclarations?.length&&!context.recordContextDeclarations?.length&&!context.sourceContextDeclarations?.some(pin=>isCaptureContextSourceId(pin.sourceId)))return context;
+    const context=contextMetadata(material.attributionContext??unknownAttributionContext());
+    if(!context.itemAnnotations?.length&&!context.sourceContexts?.some(pin=>isCaptureContextSourceId(pin.sourceId)))return context;
     const captureIds=this.store.db.prepare(`SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'
       AND id IN (SELECT value FROM json_each(?))`).all(material.id,material.revision,JSON.stringify(memberIds)).map(row=>String(row.ref).slice('capture:'.length));
-    return this.withImportContext(context,captureIds,false,false);
+    return this.withAnnotations(context,material.id,captureIds,false,false);
   }
   private contextDraft(material:MaterialRecord):MaterialDraft {
     const {ref:_,revision:__,sequence:___,createdAt:____,updatedAt:_____,blockCount:______,memberCount:_______,textLength:________,assetCount:_________,indexing:__________,...manifest}=material;
@@ -411,36 +423,53 @@ export class MaterialStore {
     try{
       const material=this.get(id);if(!material)throw new StoreError('Material not found',404);
       if(material.revision!==expectedRevision)throw new StoreError('Material revision changed; refresh and retry',409);
-      if(material.attributionContext?.correction?.ownerRelation===ownerRelation){if(own)db.exec('COMMIT');return material;}
-      const correction={version:(material.attributionContext?.correction?.version??0)+1,ownerRelation};
-      // A temporary host resolver override is local to this synchronous transaction.
-      this.pendingCorrection={id,correction};
+      const saved=this.annotations.set('item',id,{ownerRelation});
+      if(!saved.changed&&(material.attributionContext?.correction?.ownerRelation??null)===ownerRelation){
+        if(own)db.exec('COMMIT');return material;
+      }
       const result=this.republishContext(material);if(own)db.exec('COMMIT');return result;
-    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}finally{this.pendingCorrection=undefined;}
+    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
-  private pendingCorrection?:{id:string;correction:NonNullable<AttributionContext['correction']>};
-  private pendingDeclarations?:{id:string;values:NonNullable<AttributionContext['declarations']>};
-  /** Owner-only exact replies, scoped to one material. No historic model grant is issued here. */
+  /** Owner-only exact replies, saved directly into unified `context_annotations`. */
   declareContext(id:string,expectedRevision:string,input:{id:string;question:string;answer:string}):MaterialRecord {
     const declaration=z.object({id:z.string().uuid(),question:z.string().trim().min(1).max(2000),answer:z.string().min(1).max(8000).refine(value=>Boolean(value.trim()))}).strict().parse(input);
     const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
       const material=this.get(id);if(!material)throw new StoreError('Material not found',404);
       if(material.revision!==expectedRevision)throw new StoreError('Material revision changed; refresh and retry',409);
-      const values=material.attributionContext?.declarations??[],prior=values.find(value=>value.id===declaration.id),fingerprint=hash(JSON.stringify(declaration));
-      if(prior?.fingerprint===fingerprint){if(own)db.exec('COMMIT');return material;}
-      const version=(prior?.version??0)+1,json=JSON.stringify({private:encodeMemoryPrivate(this.store,{question:declaration.question,answer:declaration.answer})});
-      const nowIso=new Date().toISOString();
-      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_owner_decl',?,?,?,1,?,?)").run(`mat_od:${id}:${declaration.id}:${version}`,id,declaration.id,String(version),json,nowIso,nowIso);
-      this.pendingDeclarations={id,values:[...values.filter(value=>value.id!==declaration.id),{id:declaration.id,version,fingerprint}]};
+      const saved=this.annotations.appendItemNote(id,declaration.answer);
+      if(!saved.changed){if(own)db.exec('COMMIT');return material;}
       const result=this.republishContext(material);if(own)db.exec('COMMIT');return result;
-    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}finally{this.pendingDeclarations=undefined;}
+    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+  }
+  /** Republish one active material after its item annotation changed. */
+  refreshItemAnnotation(id:string):string|undefined {
+    const material=this.get(id);
+    if(!material)return undefined;
+    return this.republishContext(material).ref;
+  }
+  /** Republish all active materials under a source when `reprocessExisting` is requested. */
+  refreshSourceAnnotation(sourceId:string):string[] {
+    const rows=this.store.db.prepare('SELECT id FROM material_heads WHERE source_id=? AND retired=0 ORDER BY id').all(sourceId) as {id:string}[];
+    const refreshed:string[]=[];
+    for(const row of rows){
+      const material=this.get(String(row.id));
+      if(!material)continue;
+      this.republishContext(material);
+      refreshed.push(String(row.id));
+    }
+    return refreshed;
+  }
+  /** Return active material IDs whose current revision references `capture:<captureId>`. */
+  findMaterialIdsForCapture(captureId:string):string[] {
+    const rows=this.store.db.prepare(`SELECT DISTINCT h.id FROM material_heads h
+      JOIN material_members m ON m.material_id=h.id AND m.revision=h.revision
+      WHERE h.retired=0 AND m.kind='capture' AND m.ref=? ORDER BY h.id`).all(`capture:${captureId}`) as {id:string}[];
+    return rows.map(row=>String(row.id));
   }
   private openContext(id:string,context:AttributionContext):AttributionContext {
-    const ownerStatements=(context.declarations??[]).flatMap(value=>{const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='material_owner_decl'").get(`mat_od:${id}:${value.id}:${value.version}`);if(!row)return [];const body=decodeMemoryPrivate<{question:string;answer:string}>(this.store,JSON.parse(String(row.json)).private);return [{id:value.id,...body}];});
     const members=(this.contextMembersStatement??=this.store.db.prepare("SELECT m.ref FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE h.id=? AND m.kind='capture'")).all(id).map(row=>String(row.ref).slice('capture:'.length));
-    const {importStatements:_,sourceContextStatements:__,recordContextStatements:___,...base}=context,recordContextStatements=this.recordContexts.open(context.recordContextDeclarations??[]),importStatements=this.importAttribution.open(context.importDeclarations??[]),sourceContextStatements=this.scopedSourceStatements(context.sourceContextDeclarations??[],captureContextMembers(this.store,members));
-    return {...base,...(recordContextStatements.length?{recordContextStatements}:{}),...(ownerStatements.length?{ownerStatements}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})};
+    return this.withAnnotations(context,id,members,true,false);
   }
   /** Semantic dependencies follow original and excerpt lineage without revoking either original. */
   private invalidateCaptureSemantics(captureIds:string|readonly string[]){

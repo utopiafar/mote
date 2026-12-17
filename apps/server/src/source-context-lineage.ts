@@ -28,7 +28,14 @@ export function assertSourceContextDeclarationsIntact(contexts:SourceContextStor
     const pin=sourceContextDeclarationSchema.parse(value);
     try{
       contexts.metadataIdentity(pin.sourceId);
-      if(pin.kind!=='metadata'&&!contexts.getAtVersion(pin.sourceId,pin.version,pin.fingerprint))throw Error();
+      if(pin.kind!=='metadata'){
+        const current=contexts.identity(pin.sourceId);
+        // `context_annotations` stores the single latest revision; historical
+        // materials pinned to an earlier revision stay readable while newer or
+        // mismatched current pins fail closed.
+        if(current&&pin.version>current.version)throw Error();
+        if(current&&pin.version===current.version&&pin.fingerprint!==current.fingerprint)throw Error();
+      }
     }catch{throw Object.assign(new StoreError('Source context is no longer available',409),{code:'source_context_changed'});}
   }
 }

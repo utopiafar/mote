@@ -65,8 +65,8 @@ export async function readCentralContent(config:Config,item:SyncContent['item'],
   item.observedAt=typeof record.capturedAt==='string'?record.capturedAt:item.observedAt;
   const provenance = record.provenance as Record<string, unknown> | undefined;
   if (item.sourceId && provenance?.sourceId !== item.sourceId) throw Error(moteText('记录不属于当前设备'));
-  const descriptions=(record.attributionContext as {recordContextStatements?:{captureId:string;description:string}[]}|undefined)?.recordContextStatements;
-  const description=Array.isArray(descriptions)?descriptions.find(statement=>statement.captureId===item.captureId&&typeof statement.description==='string'&&statement.description.length<=12000)?.description:undefined;
+  const annotations=(record.attributionContext as {itemAnnotations?:{targetId:string;note?:string}[]}|undefined)?.itemAnnotations;
+  const description=Array.isArray(annotations)?annotations.find(entry=>entry.targetId===item.captureId&&typeof entry.note==='string'&&entry.note.length<=12000)?.note:undefined;
   const result: SyncContent = { truncated:recordText(item.source,record).length>100000,item, location: 'central', captureId: item.captureId, text:recordText(item.source,record).slice(0,100000),description, metadataOnly: item.layer === 'reference'||provenance?.layer==='reference', metadata: JSON.stringify({ capturedAt: record.capturedAt, appName: record.appName, provenance, metadata: record.metadata }, null, 2).slice(0, 100000) };
   const ocr = record.ocr as { status?: string } | undefined;
   result.processing = ocr?.status === 'pending';

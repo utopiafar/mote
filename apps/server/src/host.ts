@@ -7,6 +7,7 @@ import {AssistantFollowup} from './assistant-followup.js';
 import {ContextRecallService} from './context-recall.js';
 import {listShadowedCaptureIds} from './cross-source-dedup.js';
 import {OwnerIdentityService,registerOwnerIdentityRoutes} from './owner-identity.js';
+import {registerContextAnnotationRoutes} from './context-annotations.js';
 import {schedulePeriodicTask} from './periodic-poller.js';
 import {resolveDefaultTimeZone} from './timezone-resolution.js';
 import {registerHotwordRoutes} from './hotwords.js';
@@ -1005,6 +1006,51 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,uiPagesConfig:()=>({revision:configService.view().revision,pinnedPages:configService.current(uiConfigDomain).pinnedPages}),owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
   registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard);
+  registerContextAnnotationRoutes(app,{
+    store,
+    annotations:materials.annotations,
+    owner:ownerAudioGuard,
+    syncSourceRecord:sourceId=>{sources.contexts.syncSourceRecord(sourceId);},
+    refreshMaterial:materialId=>materials.refreshItemAnnotation(materialId),
+    refreshSourceMaterials:sourceId=>materials.refreshSourceAnnotation(sourceId),
+    findMaterialsForCapture:captureId=>materials.findMaterialIdsForCapture(captureId),
+    getSourceOwnerRelation:sourceId=>{try{return sources.getSource(sourceId).ownerRelation??null;}catch{return null;}},
+    reprocess:async({materialIds,captureIds,originKey})=>{
+      const evidenceIds=new Set<string>();
+      for(const matId of materialIds){
+        const mat=materials.get(matId);
+        if(!mat||mat.coverage.state!=='complete')continue;
+        for(const id of materials.evidenceIds(mat.ref))evidenceIds.add(id);
+      }
+      for(const capId of captureIds??[])evidenceIds.add(capId);
+      const allIds=[...evidenceIds];
+      if(!allIds.length)return [];
+      const profile=modelSettings.select('memory');
+      const runAutomatically=agent.configuredFor(profile.id);
+      const jobIds:string[]=[];
+      const chunkSize=200;
+      for(let offset=0;offset<allIds.length;offset+=chunkSize){
+        const chunk=allIds.slice(offset,offset+chunkSize);
+        const key=allIds.length>chunkSize?`${originKey}:${offset/chunkSize}`:originKey;
+        try{
+          const created=await modelAuthorizationHost.manual('owner-annotation:'+randomUUID(),late.availableModelConnections(),async()=>{
+            const job=memoryPipeline.create({
+              evidenceIds:chunk,
+              originKey:key,
+              modelProfileId:profile.id,
+              modelOverride:modelSettings.view().defaultModels?.memory,
+            });
+            if(runAutomatically)void memoryPipeline.run(job.id).catch(()=>{});
+            return job;
+          });
+          jobIds.push(created.id);
+        }catch{
+          // Saving an owner annotation must never fail when a material is not ready or models are unconfigured.
+        }
+      }
+      return jobIds;
+    },
+  });
   registerHotwordRoutes(app,hotwords,ownerAudioGuard);
   registerVoiceprintRoutes(app,voiceprints,ownerAudioGuard);
   registerRefinementRoutes(app,refinement,ownerAudioGuard);

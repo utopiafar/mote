@@ -307,8 +307,6 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
     text:'Generated speaker line.',kind:'file',layer:'original',
   });
   const questions=new OwnerQuestions(store);
-  // Install the exact trigger that retires material_owner_decl on state='obsolete' updates.
-  store.db.exec("CREATE TRIGGER IF NOT EXISTS memory_owner_declaration_retired AFTER UPDATE OF json ON owner_questions WHEN json_extract(new.json,'$.state')='obsolete' BEGIN DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision=new.id; END;");
   t.after(()=>{store.db.exec('PRAGMA query_only=OFF');store.close();rmSync(dir,{force:true,recursive:true});});
 
   let valid=true;
@@ -341,7 +339,7 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
   registerOwnerQuestionRoutes(app,questions,{modelAuthorization:modelAuthHost,availableModelConnections:()=>[],credential:()=>false});
 
   const rowBefore=store.db.prepare('SELECT json,updated_at FROM owner_questions WHERE id=?').get(q.id) as {json:string;updated_at:string};
-  const declCountBefore=Number((store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='material_owner_decl' AND revision=?").get(q.id) as {n:number}).n);
+  const declCountBefore=Number((store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(mat.id) as {n:number}).n);
   assert.equal(declCountBefore,1);
 
   // Flip provider validation to false, enable SQLite query_only=ON, and exercise all GET/read paths.
@@ -365,9 +363,9 @@ test('OwnerQuestions GET/list/page are strictly read-only and never call obsolet
 
   // Persisted SQLite row and associated declaration are 100% untouched after GET/list/page.
   const rowAfter=store.db.prepare('SELECT json,updated_at FROM owner_questions WHERE id=?').get(q.id) as {json:string;updated_at:string};
-  const declCountAfter=Number((store.db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='material_owner_decl' AND revision=?").get(q.id) as {n:number}).n);
+  const declCountAfter=Number((store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(mat.id) as {n:number}).n);
   assert.deepEqual(rowAfter,rowBefore,'GET/page must not write obsolete to SQLite');
-  assert.equal(declCountAfter,1,'GET/page must not trigger retirement of material_owner_decl');
+  assert.equal(declCountAfter,1,'GET/page must not remove context_annotations');
 
   // Also test replaced installationEpoch stays read-only on GET.
   unregister();

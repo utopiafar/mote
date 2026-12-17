@@ -42,7 +42,9 @@ export class SourceStore {
     if(input.sourceContext)throw new StoreError('Source context is owner control plane metadata; use the source context API',403);
     if(!this.capabilities.has(input.kind))throw new StoreError('Source adapter is not installed',409);
     if(existing){if(existing.kind!==input.kind||existing.deviceId!==input.deviceId||existing.platform!==input.platform)throw new StoreError('Source identity cannot be changed',409);return existing;}
-    const now=new Date().toISOString(),value={...input,syncScopeVersion:0,syncPolicyVersion:0,ownerRelationVersion:input.ownerRelation?1:undefined,createdAt:now,updatedAt:now};this.save(value);return this.present(value);
+    const now=new Date().toISOString(),value={...input,syncScopeVersion:0,syncPolicyVersion:0,ownerRelationVersion:input.ownerRelation?1:undefined,createdAt:now,updatedAt:now};this.save(value);
+    if(input.ownerRelation)this.contexts.annotations.syncOwnerRelation('source',input.id,input.ownerRelation);
+    return this.present(value);
     },()=>authorize?.(input));
   }
   /** Source descriptions apply forward-only to subsequent Materials and new
@@ -67,6 +69,9 @@ export class SourceStore {
     // Source ownerRelation updates apply forward-only; existing Materials and
     // published Memories preserve the attribution under which they were created.
     try{authorize?.(existing);this.save(value,existing);
+      if('ownerRelation' in patch&&patch.ownerRelation!==(existing.ownerRelation??null)){
+        this.contexts.annotations.syncOwnerRelation('source',id,patch.ownerRelation??null);
+      }
       authorize?.(value);if(own)db.exec('COMMIT');return this.present(value);
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }

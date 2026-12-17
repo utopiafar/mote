@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {currentOwnerCalendarFixture,calendarEvent,calendarInstruction} from './fixtures/current-owner-calendar.js';
 import {gate,until} from './fixtures/current-owner-instruction.js';
-import {decodeMemoryPrivate} from '../src/plugins/memory-private-storage.js';
+import {parseStoredJson} from '../src/private-storage.js';
 const containsText=(value:unknown,text:string):boolean=>typeof value==='string'?value.includes(text):Boolean(value&&typeof value==='object'&&Object.values(value).some(item=>containsText(item,text)));
 
 test('a real explicit owner calendar instruction executes one installed connector Action and consumes its original receipt without a second confirmation',{timeout:30000},async t=>{
@@ -23,7 +23,7 @@ for(const failureAt of ['action-publication','query-terminal'] as const)test(`a 
  const f=await currentOwnerCalendarFixture(t,async({envelope})=>{entered.release();await release.promise;return proposal(envelope);});proposal=f.actionProposal;
  const accepted=await f.post();await entered.promise;f.node.store.db.exec(failureAt==='action-publication'?"CREATE TRIGGER generated_owner_action_failure BEFORE INSERT ON action_proposals BEGIN SELECT RAISE(ABORT,'Generated owner Action commit failure'); END":"CREATE TRIGGER generated_owner_action_failure BEFORE UPDATE ON query_runs WHEN json_extract(NEW.json,'$.status')='completed' BEGIN SELECT RAISE(ABORT,'Generated query terminal commit failure'); END");release.release();
  const message=await f.settled(accepted.message.id);assert.equal(message.status,'failed');assert.equal(message.result,undefined);assert.equal(f.calls.length,0);assert.equal(f.effects.size,0);assert.equal(f.node.actions.list().length,0);
- const rows=f.node.store.db.prepare("SELECT json FROM action_meta WHERE key LIKE 'owner-calendar:%'").all();assert.equal(rows.length,1);const receipt=decodeMemoryPrivate<{phase:string}>(f.node.store,JSON.parse(String(rows[0]!.json)).private);assert.equal(receipt.phase,'proposed');
+ const rows=f.node.store.db.prepare("SELECT json FROM action_meta WHERE key LIKE 'owner-calendar:%'").all();assert.equal(rows.length,1);const receipt=parseStoredJson<{phase:string}>(JSON.parse(String(rows[0]!.json)).private);assert.equal(receipt.phase,'proposed');
  f.node.store.db.exec('DROP TRIGGER generated_owner_action_failure');await f.restart();await f.node.actionsServices.poll();assert.equal(f.calls.length,0);assert.equal(f.node.actions.list().length,0);
 });
 

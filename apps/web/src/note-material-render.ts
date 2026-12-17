@@ -9,10 +9,14 @@ export function noteMaterialPage(page:NoteReadText){
  const quoteSpans=plain.filter(span=>span.blockId==='shared-original').map(span=>({span,text:body(span)}));
  return {quoteSpans,quotes:quoteSpans.map(item=>item.text),records:plain.filter(span=>span.blockId==='record').map(body),other:plain.filter(span=>!['record','shared-original'].includes(span.blockId)).map(body),assets:valid.filter(span=>span.kind==='asset'),descriptions:recordDescriptions(page.material?.attributionContext)};
 }
-/** 资料说明: the owner's words, kept only where the host declared the record version they describe. */
+/** 资料说明: the owner's unified item annotations (capture descriptions, import notes, material notes). */
 export function recordDescriptions(context?:AttributionContext):string[]{
  const descriptions=new Map<string,string>();
- for(const item of context?.recordContextStatements??[])if(item.version===1&&context?.recordContextDeclarations?.some(pin=>pin.captureId===item.captureId&&pin.version===item.version&&/^[a-f0-9]{64}$/.test(pin.fingerprint))&&typeof item.description==='string'&&item.description.length)descriptions.set(JSON.stringify([item.captureId,item.version,item.description]),item.description);
+ for(const item of context?.itemAnnotations??[]){
+  if(item.revision>=1&&/^[a-f0-9]{64}$/.test(item.fingerprint)&&typeof item.note==='string'&&item.note.length){
+   descriptions.set(JSON.stringify([item.targetId,item.revision,item.note]),item.note);
+  }
+ }
  return [...descriptions.values()];
 }
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;

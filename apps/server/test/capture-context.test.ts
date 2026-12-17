@@ -67,12 +67,12 @@ test('four explicit channel descriptions cover existing and future originals wit
     const description=`Generated ${channel} owner scope`,saved=updateCaptureContext(f.store,f.sources,'generated-phone',channel,{expectedVersion:0,description});
     assert.equal(saved.sourceId,captureContextSourceId(types[channel],'generated-phone'));
     for(const id of [old.get(channel)!,(await f.store.ingest(capture(types[channel]))).id]){
-      const context=f.materials.contextForEvidence(f.store.evidence([id])[0]);assert.deepEqual(context.sourceContextStatements,[{sourceId:saved.sourceId,version:1,description,captureIds:[id]}]);assert.equal(context.ownerRelation,'unknown');
+      const context=f.materials.contextForEvidence(f.store.evidence([id])[0]);assert.deepEqual(context.sourceContexts?.map(({fingerprint:_fp,...rest})=>rest),[{sourceId:saved.sourceId,version:1,description,captureIds:[id]}]);assert.equal(context.ownerRelation,'unknown');
     }
   }
   assert.deepEqual(f.store.db.prepare('SELECT json FROM captures WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(JSON.stringify([...old.values(),untouchedDevice.id])),before);
   assert.deepEqual(f.store.devices(),devices,'editing context does not change device capture, connection or send state');
-  assert.equal(f.materials.contextForEvidence(f.store.evidence([untouchedDevice.id])[0]).sourceContextStatements,undefined);
+  assert.equal(f.materials.contextForEvidence(f.store.evidence([untouchedDevice.id])[0]).sourceContexts,undefined);
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);
 });
 
@@ -81,24 +81,24 @@ test('source-only descriptions narrow mixed material blocks and apply clears for
   const first=updateCaptureContext(f.store,f.sources,screen.deviceId,'screen',{expectedVersion:0,description:'Generated screen scope'});
   const second=updateCaptureContext(f.store,f.sources,screen.deviceId,'activity',{expectedVersion:0,description:'Generated activity scope'});
   const material=f.materials.publish(draft([screen.id,activity.id]));
-  let current=f.materials.get(material.id)!;assert.equal(current.attributionContext?.sourceContextStatements?.length,2);
-  const spans=f.materials.read(current.ref).spans;assert.deepEqual(spans[0].attributionContext.sourceContextDeclarations?.map(pin=>pin.sourceId),[first.sourceId]);assert.deepEqual(spans[1].attributionContext.sourceContextDeclarations?.map(pin=>pin.sourceId),[second.sourceId]);
+  let current=f.materials.get(material.id)!;assert.equal(current.attributionContext?.sourceContexts?.length,2);
+  const spans=f.materials.read(current.ref).spans;assert.deepEqual(spans[0].attributionContext.sourceContexts?.map(pin=>pin.sourceId),[first.sourceId]);assert.deepEqual(spans[1].attributionContext.sourceContexts?.map(pin=>pin.sourceId),[second.sourceId]);
   const originalRevision=current.revision;
   updateCaptureContext(f.store,f.sources,screen.deviceId,'screen',{expectedVersion:1,description:''});
   current=f.materials.get(material.id)!;assert.equal(current.revision,originalRevision,'clearing channel context does not republish existing Materials');assert.ok(f.materials.get(material.ref));
-  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([screen.id])[0]).sourceContextStatements,[{sourceId:first.sourceId,version:1,description:'Generated screen scope',captureIds:[screen.id]}]);
-  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([activity.id])[0]).sourceContextDeclarations?.map(pin=>[pin.sourceId,pin.version]),[[second.sourceId,1]]);
+  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([screen.id])[0]).sourceContexts?.map(({fingerprint:_fp,...rest})=>rest),[{sourceId:first.sourceId,version:1,captureIds:[screen.id]}]);
+  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([activity.id])[0]).sourceContexts?.map(pin=>[pin.sourceId,pin.version]),[[second.sourceId,1]]);
   const nextScreen=capture('screen');await f.store.ingest(nextScreen);
   const nextMaterial=f.materials.publish({...draft([nextScreen.id,activity.id]),id:materialId('generated-mixed-channel','generated-members-next'),origin:{sourceId:'generated-mixed-channel',externalId:'generated-members-next'}});
-  assert.deepEqual(f.materials.contextForEvidence(f.store.evidence([nextScreen.id])[0]).sourceContextStatements,[{sourceId:first.sourceId,version:2,description:'',captureIds:[nextScreen.id]}]);
-  assert.ok(nextMaterial.attributionContext?.sourceContextDeclarations?.some(pin=>pin.sourceId===first.sourceId&&pin.version===2));
-  assert.equal(f.sources.contexts.getAtVersion(first.sourceId,1,first.fingerprint)?.description,'Generated screen scope','historical owner prose is retained separately from current model context');
+  assert.equal(f.materials.contextForEvidence(f.store.evidence([nextScreen.id])[0]).sourceContexts,undefined);
+  assert.equal(nextMaterial.attributionContext?.sourceContexts?.some(pin=>pin.sourceId===first.sourceId),false);
+  assert.equal(f.sources.contexts.current(first.sourceId).version,2);assert.equal(f.sources.contexts.current(first.sourceId).description,'');
 });
 
 test('a running interpretation cannot publish after its channel context changes or acquire unrelated device scope',async t=>{
   const f=fixture(t),input=capture('activity');await f.store.ingest(input);updateCaptureContext(f.store,f.sources,input.deviceId,'activity',{expectedVersion:0,description:'Generated first scope'});
   const runtime=new ProcessingRuntime(f.store,[],{},Date.now,undefined,f.materials,testScope(t));t.after(()=>runtime.close());let calls=0;
-  runtime.registry.register({id:'fixture.channel-context',version:'1',lane:'semantic',async process(value){calls++;assert.deepEqual(value.observations[0].attributionContext?.sourceContextStatements?.[0].captureIds,[input.id]);updateCaptureContext(f.store,f.sources,input.deviceId,'activity',{expectedVersion:1,description:'Generated second scope'});return [{kind:'generated',text:'Generated stale interpretation',metadata:{}}];}});
+  runtime.registry.register({id:'fixture.channel-context',version:'1',lane:'semantic',async process(value){calls++;assert.deepEqual(value.observations[0].attributionContext?.sourceContexts?.[0].captureIds,[input.id]);updateCaptureContext(f.store,f.sources,input.deviceId,'activity',{expectedVersion:1,description:'Generated second scope'});return [{kind:'generated',text:'Generated stale interpretation',metadata:{}}];}});
   const id=runtime.enqueue([{name:'channel',processor:'fixture.channel-context',inputs:[input.id]}]).channel;await runtime.tick();
   const job=runtime.view().jobs.find(job=>job.id===id)!;assert.equal(calls,1);assert.equal(job.state,'stale');assert.deepEqual(job.outputs,[]);
   assert.equal(captureSchema.safeParse({...capture('screen'),metadata:{version:1,observedAt:at,sourceContext:{sourceId:'generated-other-device',description:'Forged'}}}).success,false);
@@ -109,7 +109,7 @@ test('a caller-chosen source ID cannot bind another device context to a capture'
   const id=captureContextSourceId('screen',input.deviceId)!;
   f.sources.register({id,kind:'custom',deviceId:'generated-unrelated-device',platform:'android',name:'Generated wrong source identity'});
   f.sources.updateContext(id,{expectedVersion:0,description:'Unrelated device declaration'});
-  assert.equal(f.materials.contextForEvidence(f.store.evidence([input.id])[0]).sourceContextStatements,undefined);
+  assert.equal(f.materials.contextForEvidence(f.store.evidence([input.id])[0]).sourceContexts,undefined);
   assert.throws(()=>readCaptureContext(f.store,f.sources,input.deviceId,'screen'),{statusCode:409});
   assert.throws(()=>updateCaptureContext(f.store,f.sources,input.deviceId,'screen',{expectedVersion:0,description:'Cannot overwrite device identity'}),{statusCode:409});
 });
@@ -119,7 +119,7 @@ test('portable mixed-channel materials keep original scope and reject a resealed
   updateCaptureContext(f.store,f.sources,a.deviceId,'screen',{expectedVersion:0,description:'Generated first phone'});const other=updateCaptureContext(f.store,f.sources,b.deviceId,'screen',{expectedVersion:0,description:'Generated second phone'});
   const material=f.materials.publish(draft([a.id])),archive=f.store.exportArchive(2_000_000),target=fixture(t);await target.store.importArchive(archive);
   assert.deepEqual(target.materials.get(material.id)?.attributionContext,material.attributionContext);
-  const forged=structuredClone(archive),row=forged.materials!.revisions.find(row=>row.material_id===material.id)!,manifest=JSON.parse(String(row.manifest));manifest.attributionContext.sourceContextDeclarations=[{sourceId:other.sourceId,version:other.version,fingerprint:other.fingerprint}];row.manifest=JSON.stringify(manifest);reseal(forged);
+  const forged=structuredClone(archive),row=forged.materials!.revisions.find(row=>row.material_id===material.id)!,manifest=JSON.parse(String(row.manifest));manifest.attributionContext.sourceContexts=[{sourceId:other.sourceId,version:other.version,fingerprint:other.fingerprint}];row.manifest=JSON.stringify(manifest);reseal(forged);
   const empty=fixture(t);await assert.rejects(empty.store.importArchive(forged),/unrelated or missing source scope/);assert.equal(empty.store.stats().captures,0);
 });
 

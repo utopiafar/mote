@@ -1,4 +1,4 @@
-import {ambientContextSchema,attributionContextSchema,isNonEmptyAmbientContext,parseEvidenceId} from '@mote/shared';
+import {ambientContextSchema,attributionContextMetadata,attributionContextSchema,isNonEmptyAmbientContext,parseEvidenceId} from '@mote/shared';
 
 const pinnedMaterialRef=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/;
 
@@ -6,8 +6,7 @@ const pinnedMaterialRef=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/;
  * opened attribution statements use the dedicated authorized read path. */
 export function attributionMetadata(value:unknown){
   const parsed=attributionContextSchema.safeParse(value);if(!parsed.success)return undefined;
-  const {ownerStatements:_owner,importStatements:_import,sourceContextStatements:_source,recordContextStatements:_record,...metadata}=parsed.data;
-  return metadata;
+  return attributionContextMetadata(parsed.data);
 }
 export function attributionMetadataResponse(value:unknown,parentLocator?:{id:string}|{ref:string}):unknown {
   if(Array.isArray(value))return value.map(item=>attributionMetadataResponse(item,parentLocator));

@@ -35,23 +35,18 @@ function normalizePhoneToken(value:string):string {
   return value.replace(/[\s\-()+]/g,'').trim();
 }
 
-/** Single shared 12-field check for whether persisted `AttributionContext`
- * carries any non-default semantic attribution or declaration. */
+/** Single shared check for whether persisted `AttributionContext`
+ * carries any non-default semantic attribution or annotation. */
 export function hasMeaningfulAttribution(context:AttributionContext|undefined):boolean {
   return Boolean(
     context&&(
+      context.ownerRelation!=='unknown'||
       context.basis!=='default'||
       context.correction||
       context.sourceDeclaration||
       context.materialDeclarations||
-      context.declarations||
-      context.ownerStatements||
-      context.importDeclarations||
-      context.importStatements||
-      context.sourceContextDeclarations?.length||
-      context.sourceContextStatements?.length||
-      context.recordContextDeclarations?.length||
-      context.recordContextStatements?.length
+      context.sourceContexts?.length||
+      context.itemAnnotations?.length
     ),
   );
 }

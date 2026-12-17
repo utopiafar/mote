@@ -118,11 +118,6 @@
     },
     {
       "type": "table",
-      "name": "capture_import_declarations",
-      "fingerprint": "8d8da929df4558a93cab7be56c2dc10b31f3c670d070ab312514454deaa5950c"
-    },
-    {
-      "type": "table",
       "name": "captures",
       "fingerprint": "1d7c78d2c18fc90cf861f2b37b71259b7cf80438d2b390d4448b22827482d279"
     },
@@ -130,6 +125,11 @@
       "type": "table",
       "name": "changes",
       "fingerprint": "f3080eaa96e710968dc2772e6ed159e910eb8ba8b273cb7ef48438654ab2b910"
+    },
+    {
+      "type": "table",
+      "name": "context_annotations",
+      "fingerprint": "46af02a3e19d00ea34168fca93fae506cdd7e9f72df1906f9bb7102bf84cf9e7"
     },
     {
       "type": "table",
@@ -203,11 +203,6 @@
     },
     {
       "type": "table",
-      "name": "import_owner_declarations",
-      "fingerprint": "0ae2bc95ddc37cf2c56a025a0020c86241da59f12ac37b41b7ce5dd4723f9c34"
-    },
-    {
-      "type": "table",
       "name": "insights",
       "fingerprint": "bdcc9215a0247f91d2fb85b8a8a206bbf3db80d6b10bd8f6a4125d8a2780fad5"
     },
@@ -240,11 +235,6 @@
       "type": "table",
       "name": "material_members",
       "fingerprint": "f7ecc549bcd466df4dc95ad55897cb0e96f683632c91c601225c85efb685a3eb"
-    },
-    {
-      "type": "table",
-      "name": "material_owner_declarations",
-      "fingerprint": "41f58397f2ff85e1c8267de2c9a2bfde186e4eeb7cb1e7d25c1e2cd3b009c13b"
     },
     {
       "type": "table",
@@ -318,11 +308,6 @@
     },
     {
       "type": "table",
-      "name": "record_context_declarations",
-      "fingerprint": "cb49a7201a32d768c2922b46c06d3ab6879866d02791f0a615bab18265f1cf94"
-    },
-    {
-      "type": "table",
       "name": "recording_media",
       "fingerprint": "6cab2c98feb8a3a9d4764014763dcd5e577f0ce3d2cce139544ac06d75dd833a"
     },
@@ -335,11 +320,6 @@
       "type": "table",
       "name": "source_connections",
       "fingerprint": "b075afc73246f1a0ab345afac4869e2397014bf55b00972f26623877b1d7358e"
-    },
-    {
-      "type": "table",
-      "name": "source_context_declarations",
-      "fingerprint": "f018e2d6a213c8c62a803731c16359854e16fca648fc8688c95f99b1bcba7909"
     },
     {
       "type": "table",

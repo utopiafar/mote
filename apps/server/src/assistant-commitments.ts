@@ -3,7 +3,7 @@ import {z} from 'zod';
 import {evidenceDependenciesSchema,ownerQuestionEvidenceSchema,parseEvidenceId,queryScopeSchema,sourceContextDeclarationSchema,type QueryScope,type Commitment} from '@mote/shared';
 import {AssistantMatters} from './assistant-matters.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {combineSourceContextDependencies,sourceContextDependenciesCurrent,assertSourceContextDependencies} from './source-context-lineage.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
@@ -72,7 +72,7 @@ export class AssistantCommitments {
  private ids(id:string){return this.store.db.prepare('SELECT evidence_id FROM assistant_commitment_evidence WHERE event_id=? ORDER BY evidence_id').all(id).map(row=>String(row.evidence_id));}
  private body(row:EventRow):Body{
   if(!row.private_json)throw new StoreError('Commitment event is unavailable',409);
-  const raw=decodeMemoryPrivate<Body>(this.store,row.private_json);
+  const raw=parseStoredJson<Body>(row.private_json);
   const {historicalEvidenceIds,...value}=raw,history=historicalEvidenceIds?{historicalEvidenceIds}:{};
   if(value.origin==='owner'){const {origin,...input}=value;return {...commitmentCorrectionSchema.parse(input),origin,...history};}
   if(value.origin==='proposal'){const {origin,...input}=value;return {...commitmentProposalSchema.parse(input),origin,...history};}
@@ -242,7 +242,7 @@ export class AssistantCommitments {
    if(existing)this.store.db.prepare('UPDATE assistant_commitments SET revision=revision+1,updated_at=? WHERE id=?').run(at,input.commitmentId);
    else this.store.db.prepare('INSERT INTO assistant_commitments(id,cursor_key,revision,created_at,updated_at) VALUES(?,?,1,?,?)').run(input.commitmentId,randomBytes(32).toString('hex'),at,at);
    this.store.db.prepare('INSERT INTO assistant_commitment_events(event_id,commitment_id,target_event_id,request_hash,private_json,created_at) VALUES(?,?,?,?,?,?)')
-    .run(input.eventId,input.commitmentId,target?.event_id??null,hash,encodeMemoryPrivate(this.store,{...input,origin,...(historical.length?{historicalEvidenceIds:historical}:{})}),at);
+    .run(input.eventId,input.commitmentId,target?.event_id??null,hash,JSON.stringify({...input,origin,...(historical.length?{historicalEvidenceIds:historical}:{})}),at);
    const insert=this.store.db.prepare('INSERT INTO assistant_commitment_evidence(event_id,evidence_id) VALUES(?,?)');for(const id of ids)insert.run(input.eventId,id);
    const insertContext=this.store.db.prepare('INSERT INTO assistant_commitment_context(event_id,source_id) VALUES(?,?)');for(const id of new Set(pins.map(pin=>pin.sourceId)))insertContext.run(input.eventId,id);
    return this.view(this.row(input.commitmentId),scope);

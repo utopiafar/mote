@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {evidenceRefId,formatArtifactRef,formatEvidenceRef,parseArtifactRef,queryScopeSchema,type CaptureRecord,type EvidenceDependencies,type FileCoverage,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
+import {evidenceRefId,formatArtifactRef,formatEvidenceRef,parseArtifactRef,queryScopeSchema,sourceContextPins,type CaptureRecord,type EvidenceDependencies,type FileCoverage,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {EvidenceExposurePolicy,defaultEvidenceExposurePolicy} from './evidence-exposure.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import {parseMaterialRef,type MaterialRecord,type MaterialStore} from './materials.js';
@@ -165,8 +165,8 @@ export class AssistantUnderstandingReader {
       .all(encoded).map(row=>[String(row.id),String(row.capture_id)]));
     const captures=new Map(this.store.evidenceMetadata([...unique,...chunks.values()]).map(record=>[record.id,record]));
     const metadata=unique.map(id=>({...captures.get(id)??captures.get(chunks.get(id)??''),id,ocrText:''}) as CaptureRecord);
-    return liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([material.attributionContext?.sourceContextDeclarations,
-      ...this.materials.contextsForEvidence(metadata).map(context=>context.sourceContextDeclarations)]));
+    return liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([sourceContextPins(material.attributionContext),
+      ...this.materials.contextsForEvidence(metadata).map(context=>sourceContextPins(context))]));
   }
   private records(ids:readonly string[],scope:QueryScope,context:ReturnType<AssistantUnderstandingReader['material']>){
     if(!this.authorized(ids,scope))throw unavailable();

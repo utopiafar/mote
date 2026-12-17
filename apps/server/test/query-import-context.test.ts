@@ -41,9 +41,9 @@ test('HTTP-imported maximum notes remain readable through native Ask and current
           const page=result.body.data;assert.equal(page.citationAuthority,false);assert.equal(page.offset,offset);
           expectedFingerprint??=page.contextFingerprint;text+=page.text;offset=page.nextOffset;
         }
-        const context=JSON.parse(text);assert.equal(context.ownerRelation,phase==='current'?'third_party':'unknown');assert.equal(context.importStatements[0].instruction,instruction);
+        const context=JSON.parse(text);assert.equal(context.ownerRelation,phase==='current'?'third_party':'unknown');assert.equal(context.itemAnnotations[0].note,instruction);
         assert.equal(bridge.records.size,0,'declarations grant no original citation');
-        const captureId=context.importDeclarations[0].captureIds[0];
+        const captureId=context.itemAnnotations[0].targetId;
         assert.throws(()=>parseAnswer(JSON.stringify({answer:`Unread [${captureId}]`,citationIds:[captureId]}),bridge.records),/not retrieved/);
         for(const length of [1,128]){
           const result=await call('material_read',{ref,length});assert.equal(result.status,200,JSON.stringify(result.body));
@@ -55,7 +55,7 @@ test('HTTP-imported maximum notes remain readable through native Ask and current
           const corrected=node.materials.correctContext(material.id,material.revision,'third_party');
           correctedId=corrected.id;
           assert.equal(node.materials.get(ref),undefined,'the corrected Material invalidates its old pin');
-          assert.equal(node.materials.get(corrected.ref)?.attributionContext?.importStatements?.[0].instruction,instruction);
+          assert.equal(node.materials.get(corrected.ref)?.attributionContext?.itemAnnotations?.[0].note,instruction);
         }
         return {answer:'Generated context transport verified',citations:[],trace:bridge.trace,runId:randomUUID(),evidenceDependencies:bridge.evidenceDependencies};
       }finally{await bridge.close();}

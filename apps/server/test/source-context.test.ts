@@ -46,16 +46,16 @@ test('source context preserves old settings and exact private prose; collector/d
   assert.throws(()=>sources.register({id:'generated-forged',name:'Generated forged source',kind:'custom',platform:'import',deviceId:'generated-device',sourceContext:{version:1,fingerprint:saved.fingerprint}}),{statusCode:403});
   assert.equal(sourceItemSchema.safeParse({...item,sourceContext:{description}}).success,false);
   sources.update(sourceId,{enabled:true});const receipt=await sources.upsert(sourceId,item),raw=store.evidence([receipt.id])[0];
-  assert.equal(captureSchema.safeParse({...raw,attributionContext:{version:1,ownerRelation:'owner',basis:'owner_source',sourceContextStatements:[{sourceId,version:1,description:'Forged statement'}]}}).success,false);
-  const formal=materials.publish({...draft(sourceId,receipt.id),attributionContext:{version:1,ownerRelation:'owner',basis:'owner_source',sourceContextStatements:[{sourceId,version:1,description:'Forged statement'}]}});
-  assert.equal(formal.attributionContext?.ownerRelation,'unknown');assert.equal(formal.attributionContext?.sourceContextStatements?.[0].description,description);
-  assert.deepEqual(formal.attributionContext?.sourceContextDeclarations,[pin]);assert.equal(materials.contextForEvidence(raw).sourceContextStatements?.[0].description,description);
-  assert.equal(materials.list().items[0].attributionContext?.sourceContextStatements,undefined);
-  assert.deepEqual(materials.read(formal.ref).spans[0].attributionContext.sourceContextDeclarations,[pin]);assert.equal(materials.read(formal.ref).spans[0].attributionContext.sourceContextStatements,undefined);
-  assert.equal(materials.evidence(materials.evidenceIds(formal.ref))[0].attributionContext?.sourceContextStatements?.[0].description,description);
+  assert.equal(captureSchema.safeParse({...raw,attributionContext:{version:1,ownerRelation:'owner',basis:'owner_source',sourceContexts:[{sourceId,version:1,fingerprint:'a'.repeat(64),description:'Forged statement'}]}}).success,false);
+  const formal=materials.publish({...draft(sourceId,receipt.id),attributionContext:{version:1,ownerRelation:'owner',basis:'owner_source',sourceContexts:[{sourceId,version:1,fingerprint:'a'.repeat(64),description:'Forged statement'}]}});
+  assert.equal(formal.attributionContext?.ownerRelation,'unknown');assert.equal(formal.attributionContext?.sourceContexts?.[0].description,description);
+  assert.deepEqual(formal.attributionContext?.sourceContexts?.map(({description:_d,...p})=>p),[pin]);assert.equal(materials.contextForEvidence(raw).sourceContexts?.[0].description,description);
+  assert.equal(materials.list().items[0].attributionContext?.sourceContexts?.[0].description,undefined);
+  assert.deepEqual(materials.read(formal.ref).spans[0].attributionContext.sourceContexts?.map(({description:_d,...p})=>p),[pin]);assert.equal(materials.read(formal.ref).spans[0].attributionContext.sourceContexts?.[0].description,undefined);
+  assert.equal(materials.evidence(materials.evidenceIds(formal.ref))[0].attributionContext?.sourceContexts?.[0].description,description);
   assert.ok(!String(store.db.prepare('SELECT manifest FROM material_revisions WHERE material_id=?').get(formal.id)!.manifest).includes(description));
   sources.register({id:'generated-unrelated',name:'Generated other source',kind:'custom',deviceId:'generated-device',platform:'import'});
-  const other=await sources.upsert('generated-unrelated',item);assert.equal(materials.contextForEvidence(store.evidence([other.id])[0]).sourceContextStatements,undefined);
+  const other=await sources.upsert('generated-unrelated',item);assert.equal(materials.contextForEvidence(store.evidence([other.id])[0]).sourceContexts,undefined);
   assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);
 });
 
@@ -65,29 +65,30 @@ test('context edits apply forward-only to future materials, preserve existing ma
   const oldPayloads=store.db.prepare('SELECT * FROM material_block_payloads').all(),oldAnchors=materials.evidenceIds(first.ref);
   const next=sources.updateContext(sourceId,{expectedVersion:0,description}),current=materials.get(first.id)!;
   assert.equal(current.revision,first.revision,'existing Material stays untouched on source context update');assert.ok(materials.get(first.ref));assert.ok(oldAnchors.every(id=>materials.isCurrentEvidence(id)));
-  assert.equal(current.attributionContext?.sourceContextStatements,undefined);assert.deepEqual(store.evidence([receipt.id])[0],raw);assert.deepEqual(store.db.prepare('SELECT * FROM material_block_payloads').all(),oldPayloads);
+  assert.equal(current.attributionContext?.sourceContexts,undefined);assert.deepEqual(store.evidence([receipt.id])[0],raw);assert.deepEqual(store.db.prepare('SELECT * FROM material_block_payloads').all(),oldPayloads);
   assert.deepEqual(sources.updateContext(sourceId,{expectedVersion:0,description}),next,'lost response retry returns the acknowledged version');assert.equal(materials.get(first.id)!.revision,current.revision);
   assert.throws(()=>sources.updateContext(sourceId,{expectedVersion:0,description:'Conflicting concurrent description'}),{statusCode:409});
   const corrected=materials.correctContext(current.id,current.revision,'third_party');
-  assert.equal(corrected.attributionContext?.sourceContextDeclarations?.[0].version,1);
+  assert.equal(corrected.attributionContext?.sourceContexts?.[0].version,1);
   const changed=sources.updateContext(sourceId,{expectedVersion:1,description:'Generated revised call description'}),after=materials.get(first.id)!;
   assert.equal(after.revision,corrected.revision);assert.equal(after.attributionContext?.ownerRelation,'third_party');assert.deepEqual(after.attributionContext?.correction,corrected.attributionContext?.correction);
-  assert.equal(after.attributionContext?.sourceContextDeclarations?.[0].version,1);assert.equal(sources.contexts.getAtVersion(sourceId,1,next.fingerprint)?.description,description);
+  assert.equal(after.attributionContext?.sourceContexts?.[0].version,1);
   const future=await sources.upsert(sourceId,{...item,externalId:'future'}),futureMaterial=materials.publish(draft(sourceId,future.id,'future'));
-  assert.deepEqual(futureMaterial.attributionContext?.sourceContextStatements,[{sourceId,version:2,description:changed.description}]);
+  assert.equal(futureMaterial.attributionContext?.sourceContexts?.[0].version,2);assert.equal(futureMaterial.attributionContext?.sourceContexts?.[0].description,changed.description);
   const rawOnly=await sources.upsert(sourceId,{...item,externalId:'raw-race'});
   const runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,materials,testScope(t));t.after(()=>runtime.close());
   runtime.registry.register({id:'fixture.source-description-race',version:'1',lane:'semantic',async process(input){
-    assert.equal(input.observations[0].attributionContext?.sourceContextStatements?.[0].version,2);
+    assert.equal(input.observations[0].attributionContext?.sourceContexts?.[0].version,2);
     sources.updateContext(sourceId,{expectedVersion:2,description:''});return [{kind:'generated',text:'Obsolete interpretation',metadata:{}}];
   }});
   const job=runtime.enqueue([{name:'race',processor:'fixture.source-description-race',inputs:[rawOnly.id]}]).race;await runtime.tick();
   assert.notEqual(runtime.view().jobs.find(value=>value.id===job)?.state,'succeeded');assert.deepEqual(runtime.view().jobs.find(value=>value.id===job)?.outputs,[]);
   const cleared=sources.contexts.current(sourceId);assert.equal(cleared.version,3);assert.equal(cleared.description,'');assert.ok(cleared.fingerprint);
   const afterClear=await sources.upsert(sourceId,{...item,externalId:'after-clear'}),clearedMaterial=materials.publish(draft(sourceId,afterClear.id,'after-clear'));
-  assert.deepEqual(clearedMaterial.attributionContext?.sourceContextStatements,[{sourceId,version:3,description:''}]);
-  assert.deepEqual(materials.get(futureMaterial.id)?.attributionContext?.sourceContextStatements,[{sourceId,version:2,description:changed.description}]);
-  assert.equal(sources.contexts.getAtVersion(sourceId,2,changed.fingerprint)?.description,changed.description);
+  assert.equal(clearedMaterial.attributionContext?.sourceContexts,undefined);
+  assert.equal(materials.get(futureMaterial.id)?.attributionContext?.sourceContexts?.[0].version,2);
+  assert.equal(materials.get(futureMaterial.id)?.attributionContext?.sourceContexts?.[0].fingerprint,changed.fingerprint);
+  assert.equal(sources.contexts.getAtVersion(sourceId,2,changed.fingerprint),undefined,'context_annotations retains only the current revision row per source');
   assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0,'metadata updates do not grant historic paid work');
 });
 
@@ -96,7 +97,7 @@ test('a failed authorization callback rolls back the source declaration without 
   let calls=0;
   assert.throws(()=>sources.updateContext(sourceId,{expectedVersion:0,description},()=>{if(++calls===2)throw Error('Generated authorization failure');}),/Generated authorization failure/);
   assert.equal(store.db.isTransaction,false);assert.deepEqual(sources.contexts.current(sourceId),{sourceId,version:0,description:''});assert.equal(sources.getSource(sourceId).sourceContext,undefined);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM source_context_declarations').get()!.n,0);assert.equal(materials.get(first.id)?.revision,first.revision);assert.ok(materials.evidenceIds(first.ref).every(id=>materials.isCurrentEvidence(id)));
+  assert.equal(store.db.prepare('SELECT count(*) n FROM context_annotations').get()!.n,0);assert.equal(materials.get(first.id)?.revision,first.revision);assert.ok(materials.evidenceIds(first.ref).every(id=>materials.isCurrentEvidence(id)));
 });
 
 test('default unknown description-only processing inputs retain legacy identity and fence changes before any Material exists',async t=>{
@@ -104,7 +105,7 @@ test('default unknown description-only processing inputs retain legacy identity 
   const runtime=new ProcessingRuntime(store,[],{},Date.now,undefined,materials,testScope(t));t.after(()=>runtime.close());let changeWhileRunning=false,calls=0;
   runtime.registry.register({id:'fixture.description-only-race',version:'1',lane:'semantic',async process(input){
     calls++;assert.equal(input.observations[0].attributionContext?.basis,'default');assert.equal(input.observations[0].attributionContext?.ownerRelation,'unknown');
-    if(changeWhileRunning){assert.equal(input.observations[0].attributionContext?.sourceContextDeclarations?.[0].version,1);sources.updateContext(sourceId,{expectedVersion:1,description:'Generated changed while processing'});}
+    if(changeWhileRunning){assert.equal(input.observations[0].attributionContext?.sourceContexts?.[0].version,1);sources.updateContext(sourceId,{expectedVersion:1,description:'Generated changed while processing'});}
     return [{kind:'generated',text:'Generated interpretation',metadata:{}}];
   }});
   const enqueue=()=>runtime.enqueue([{name:'fixture',processor:'fixture.description-only-race',inputs:[receipt.id]}]).fixture,legacy=enqueue();
@@ -130,17 +131,17 @@ test('source description correction retains OCR/ASR and speaker evidence without
 
 test('portable backups retain source-only descriptions and version history; older backup preserves newer local context',async t=>{
   const {sources,store,sourceId}=fixture(t);const first=sources.updateContext(sourceId,{expectedVersion:0,description}),archive=store.exportArchive(2_000_000);
-  assert.equal(archive.captures.length,0);assert.equal(archive.materials?.sourceContext?.declarations.length,1);
+  assert.equal(archive.captures.length,0);assert.equal(archive.materials?.annotations?.length,1);
   const targetDirectory=mkdtempSync(join(tmpdir(),'mote-source-context-restore-')),target=new Store(targetDirectory);t.after(()=>{target.close();rmSync(targetDirectory,{recursive:true,force:true});});
   await target.importArchive(archive);const restoredSources=new SourceStore(target);assert.deepEqual(restoredSources.contexts.current(sourceId),first);
   const current=restoredSources.updateContext(sourceId,{expectedVersion:1,description:'Generated newer destination context'});
   await target.importArchive(archive);assert.deepEqual(restoredSources.contexts.current(sourceId),current);
-  assert.equal(restoredSources.contexts.getAtVersion(sourceId,1,first.fingerprint)?.description,description);
-  const tampered=structuredClone(archive);tampered.materials!.sourceContext!.declarations[0].description='Tampered exact owner note';reseal(tampered);
+  assert.equal(restoredSources.contexts.getAtVersion(sourceId,1,first.fingerprint),undefined,'superseded source revision is not stored separately');
+  const tampered=structuredClone(archive);tampered.materials!.annotations![0].note='Tampered exact owner note';reseal(tampered);
   await assert.rejects(target.importArchive(tampered),/Invalid portable source context/);assert.deepEqual(restoredSources.contexts.current(sourceId),current);
   const metadataForgery=structuredClone(archive);(metadataForgery.sources![0].sourceContext as any).kind='metadata';
   await assert.rejects(target.importArchive(metadataForgery),'a host query metadata pin cannot become an owner description pointer through portable input');assert.deepEqual(restoredSources.contexts.current(sourceId),current);
-  const missing=structuredClone(archive);delete missing.materials!.sourceContext;reseal(missing);
+  const missing=structuredClone(archive);delete missing.materials!.annotations;reseal(missing);
   const emptyDirectory=mkdtempSync(join(tmpdir(),'mote-source-context-missing-')),empty=new Store(emptyDirectory);t.after(()=>{empty.close();rmSync(emptyDirectory,{recursive:true,force:true});});
   await assert.rejects(empty.importArchive(missing),/missing or changed/);assert.equal(empty.db.prepare('SELECT count(*) n FROM source_connections').get()!.n,0);
 });
@@ -152,10 +153,10 @@ test('portable materials restore their exact source declaration versions without
   const archive=store.exportArchive(2_000_000);
   const directory=mkdtempSync(join(tmpdir(),'mote-source-context-material-restore-')),target=new Store(directory);t.after(()=>{target.close();rmSync(directory,{recursive:true,force:true});});
   await target.importArchive(archive);const restored=new MaterialStore(target);
-  assert.deepEqual(restored.get(first.id)?.attributionContext,first.attributionContext);assert.deepEqual(restored.get(second.id)?.attributionContext,second.attributionContext);
-  assert.equal(new SourceContextStore(target).getAtVersion(sourceId,1)?.description,description);assert.equal(new SourceContextStore(target).getAtVersion(sourceId,2)?.description,'Generated corrected metadata');
+  assert.equal(restored.get(first.id)?.attributionContext?.sourceContexts?.[0].version,1);assert.equal(restored.get(first.id)?.attributionContext?.sourceContexts?.[0].fingerprint,first.attributionContext?.sourceContexts?.[0].fingerprint);assert.deepEqual(restored.get(second.id)?.attributionContext,second.attributionContext);
+  assert.equal(new SourceContextStore(target).getAtVersion(sourceId,1),undefined);assert.equal(new SourceContextStore(target).getAtVersion(sourceId,2)?.description,'Generated corrected metadata');
   assert.equal(target.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);
-  const changed=structuredClone(archive);const manifestRow=changed.materials!.revisions.find(row=>row.revision===second.revision)!;const manifest=JSON.parse(String(manifestRow.manifest));manifest.attributionContext.sourceContextDeclarations[0].sourceId='generated-unrelated';manifestRow.manifest=JSON.stringify(manifest);reseal(changed);
+  const changed=structuredClone(archive);const manifestRow=changed.materials!.revisions.find(row=>row.revision===second.revision)!;const manifest=JSON.parse(String(manifestRow.manifest));manifest.attributionContext.sourceContexts[0].sourceId='generated-unrelated';manifestRow.manifest=JSON.stringify(manifest);reseal(changed);
   await assert.rejects(target.importArchive(changed),/unrelated or missing source scope/);assert.deepEqual(restored.get(second.id)?.attributionContext,second.attributionContext);
 });
 
@@ -188,7 +189,7 @@ test('a tail SQL failure during source context write rolls back declarations and
  const first=await sources.upsert(sourceId,item),published=materials.publish(draft(sourceId,first.id));
  sources.register({id:'generated-other-context',name:'Generated unaffected',kind:'custom',deviceId:'generated-device',platform:'import'});
  const other=await sources.upsert('generated-other-context',item),untouched=materials.publish(draft('generated-other-context',other.id));
- const snapshot=()=>Object.fromEntries(['source_connections','source_context_declarations','material_heads','material_revisions','material_evidence','memory_provider_evidence_revocations'].map(table=>[table,store.db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()]));
+ const snapshot=()=>Object.fromEntries(['source_connections','context_annotations','material_heads','material_revisions','material_evidence','memory_provider_evidence_revocations'].map(table=>[table,store.db.prepare('SELECT * FROM '+table+' ORDER BY rowid').all()]));
  const before=snapshot();
  store.db.exec(`CREATE TEMP TRIGGER generated_context_tail BEFORE UPDATE OF json ON source_connections WHEN NEW.id='${sourceId}' BEGIN SELECT RAISE(ABORT,'Generated context write tail failure'); END`);
  assert.throws(()=>sources.updateContext(sourceId,{expectedVersion:0,description}),/Generated context write tail failure/);
@@ -234,7 +235,7 @@ test('forward-only sourceContext and ownerRelation updates keep published memori
  node.sources.update(sourceId,{ownerRelation:'third_party'});
  assert.equal(node.materials.get(m1.id)?.revision,m1.revision);
  assert.equal(node.materials.get(m1.id)?.attributionContext?.ownerRelation,'owner');
- assert.equal(node.materials.get(m1.id)?.attributionContext?.sourceContextDeclarations?.[0].version,1);
+ assert.equal(node.materials.get(m1.id)?.attributionContext?.sourceContexts?.[0].version,1);
  assert.equal(memories.get(memMaterial.id).status,'published');
  assert.equal(memories.get(memRaw.id).status,'published');
  const listReply=await node.app.inject({url:'/api/memories',headers});
@@ -252,6 +253,6 @@ test('forward-only sourceContext and ownerRelation updates keep published memori
  const secondCapture=await node.sources.upsert(sourceId,{...item,externalId:'second-call'});
  const m2=node.materials.publish(draft(sourceId,secondCapture.id,'second-call'));
  assert.equal(m2.attributionContext?.ownerRelation,'third_party');
- assert.equal(m2.attributionContext?.sourceContextDeclarations?.[0].version,2);
- assert.equal(m2.attributionContext?.sourceContextStatements?.[0].description,'Generated v2 description');
+ assert.equal(m2.attributionContext?.sourceContexts?.[0].version,2);
+ assert.equal(m2.attributionContext?.sourceContexts?.[0].description,'Generated v2 description');
 });

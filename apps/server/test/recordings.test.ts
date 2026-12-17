@@ -164,9 +164,9 @@ test('recording v3 carries scoped owner prose and full-range selection through f
  assert.ok(jobs.length>0);assert.ok(jobs.every(j=>j.status==='completed'&&j.recipes?.every(r=>r.id===recordingMemoryRecipe.id&&r.version==='3')));
  assert.ok(f.models.some(input=>input.taskContext?.untrustedMemoryDraft),'independent reviewer sees the actual recording work');
  for(const input of f.models){
-  const members=(input.taskContext?.memoryWork as {members:{attributionContext?:{ownerRelation:string;basis:string;sourceContextStatements?:{description:string}[]}}[]})?.members;assert.ok(members?.length);
-  for(const member of members){assert.equal(member.attributionContext?.ownerRelation,'unknown');assert.equal(member.attributionContext?.basis,'default');assert.equal(member.attributionContext?.sourceContextStatements?.[0].description,description);}
-  assert.match(input.question,/sourceContextStatements/);assert.match(input.question,/not a veto/);assert.match(input.question,/background\/navigation/);assert.match(input.question,/source creation\/start timestamp/);assert.equal((input.taskContext?.memoryWork as {workContract?:string})?.workContract,'range-evaluation@1');assert.doesNotMatch(input.question,/propose at most 8/);
+  const members=(input.taskContext?.memoryWork as {members:{attributionContext?:{ownerRelation:string;basis:string;sourceContexts?:{description?:string}[]}}[]})?.members;assert.ok(members?.length);
+  for(const member of members){assert.equal(member.attributionContext?.ownerRelation,'unknown');assert.equal(member.attributionContext?.basis,'default');assert.equal(member.attributionContext?.sourceContexts?.[0].description,description);}
+  assert.match(input.question,/sourceContexts/);assert.match(input.question,/not a veto/);assert.match(input.question,/background\/navigation/);assert.match(input.question,/source creation\/start timestamp/);assert.equal((input.taskContext?.memoryWork as {workContract?:string})?.workContract,'range-evaluation@1');assert.doesNotMatch(input.question,/propose at most 8/);
  }
  const recipe3=f.node.memoryStrategies.resolve(recordingMemoryRecipe).binding;
  await f.restart();assert.deepEqual(f.node.memoryStrategies.resolve(recordingMemoryRecipe).binding,recipe3);

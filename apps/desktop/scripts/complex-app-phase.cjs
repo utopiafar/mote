@@ -112,7 +112,7 @@ app.on('browser-window-created', (_event, window) => {
         for (let i = 0; i < state.ids.length; i++) {
           const response = await nativeFetch(connection.url + '/api/captures/' + state.ids[i], { headers: { Authorization: 'Bearer ' + connection.token } });
           assert.equal(response.status, 200); const evidence = await response.json();
-          assert.equal(evidence.ocrText, corpus[i].text); assert.equal(evidence.attributionContext?.recordContextStatements?.find(item=>item.captureId===state.ids[i])?.description ?? '', corpus[i].description); assert.equal(evidence.source, 'note'); assert.equal(evidence.blobHash, null);
+          assert.equal(evidence.ocrText, corpus[i].text); assert.equal(evidence.attributionContext?.itemAnnotations?.find(item=>item.targetId===state.ids[i])?.note ?? '', corpus[i].description); assert.equal(evidence.source, 'note'); assert.equal(evidence.blobHash, null);
         }
         state.phases.push('rebuild-retry-exact-central-evidence'); persist(); clearTimeout(timeout); phaseSucceeded = true; app.quit(); return;
       }

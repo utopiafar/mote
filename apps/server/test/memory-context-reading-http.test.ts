@@ -8,7 +8,7 @@ import {setTimeout} from 'node:timers/promises';
 import {parseAnswer,type QueryInput} from '@mote/agent';
 import {ProviderFailure,type QueryResult} from '@mote/shared';
 import {buildApp} from '../src/app.js';
-import {decodeMemoryPrivate} from '../src/plugins/memory-private-storage.js';
+import {parseStoredJson} from '../src/private-storage.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {materialId} from '../src/materials.js';
 import type {MemoryWorkMember} from '../src/memory-work-contract.js';
@@ -65,7 +65,7 @@ async function fixture(t:TestContext,scenario:Scenario){
   const bridge=await startBridge(reader,input,24);
   try{
    const members=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members,member=members[0],target=members.map(({id,offset,length})=>({id,offset,length}));
-   assert.equal(member.attributionContext?.importStatements?.[0].instruction,instruction);
+   assert.equal(member.attributionContext?.itemAnnotations?.[0].note,instruction);
    const call:Call={phase:input.traceContext?.phase,target,seedIds:[...(input.evidenceIds??[])],readRanges:[],contextReads:[]};calls.push(call);
    const tool=async(name:string,args:Record<string,unknown>)=>{
     const response=await fetch(bridge.url+'/'+name,{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify(args)});
@@ -142,7 +142,7 @@ async function fixture(t:TestContext,scenario:Scenario){
  const material=node.materials.get(materialId(imported.sourceId,'generated-diary'))!;assert.ok(material);materialRef=material.ref;
  const other=node.materials.get(materialId(imported.sourceId,'generated-unselected'))!;assert.ok(other);otherMaterialRef=other.ref;otherId=node.materials.input(other.ref,['source-body'])!.evidenceIds[0];
  otherCaptureId=node.store.evidence(imported.captureIds).find(record=>record.provenance?.externalId==='generated-unselected')!.id;
- const source=await api('GET',`/api/materials/${material.id}/read?offset=0&length=1024`);assert.equal(source.statusCode,200,source.body);assert.equal(source.json().text,diary);assert.equal(source.json().material.attributionContext.importStatements[0].instruction,instruction);
+ const source=await api('GET',`/api/materials/${material.id}/read?offset=0&length=1024`);assert.equal(source.statusCode,200,source.body);assert.equal(source.json().text,diary);assert.equal(source.json().material.attributionContext.itemAnnotations[0].note,instruction);
  const selected=[...node.materials.input(material.ref,['source-body'])!.evidenceIds,...(selectedOther?[otherId]:[])];
  const start=await api('POST','/api/memory-jobs',{evidenceIds:selected,recipes:[{id:'mote.personal-memory',version:'5'}]});assert.equal(start.statusCode,202,start.body);
  const done=await until(async()=>(await api('GET','/api/memory-jobs/'+start.json().id)).json(),job=>['completed','failed','cancelled'].includes(job.status));
@@ -196,7 +196,7 @@ test('HTTP diary import preserves model-selected retrospective and continuation 
  for(const call of middle){assert.deepEqual(call.contextReads.map(range=>({offset:range.offset,length:range.length})),[{offset:0,length:header.length},{offset:480,length:cat.length}]);assert.ok(call.readRanges.some(range=>range.offset===0&&range.length>=header.length));assert.ok(call.readRanges.some(range=>range.offset<=480&&range.offset+range.length>=480+cat.length));}
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges[0]?.offset===256&&batch.evidenceRanges[0]?.length===256);
  const phaseRow=f.node.store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(leaf.id)!;
- const draft=decodeMemoryPrivate<{result:{evidenceReadRanges:unknown}}>(f.node.store,JSON.parse(String(phaseRow.json)).private).result;
+ const draft=parseStoredJson<{result:{evidenceReadRanges:unknown}}>(JSON.parse(String(phaseRow.json)).private).result;
  assert.deepEqual(draft.evidenceReadRanges,middle[0].readRanges,'private phase recovery preserves actual delivery, not the broader authorization catalog');
  assert.equal(f.done.memoryIds.length,2);
  for(const id of f.done.memoryIds){const response=await f.api('GET','/api/memories/'+id);assert.equal(response.statusCode,200,response.body);const memory=response.json();assert.equal(memory.reviewReceipt.decision,'independent');assert.notEqual(memory.reviewReceipt.draftRunId,memory.reviewReceipt.reviewRunId);assert.ok(memory.evidence.every((span:any)=>span.externalId===f.material.id&&span.revision===f.material.revision&&diary.slice(span.offset,span.offset+span.length)===span.quote));}
