@@ -134,8 +134,8 @@ test('imports select only a configured pinned Python pack and do not fall back t
  const done=await imports.prepare(job.id);assert.equal(done.status,'completed');assert.equal(done.sourcePackId,'fixture.pack');assert.equal(packCalls,1);assert.equal(modelCalls,0);assert.equal(store.list().items.length,1);
  const {MaterialStore}=await import('../src/materials.js');
  const context=new MaterialStore(store).contextForEvidence(store.evidence(done.captureIds)[0]);
- assert.equal(context.importStatements?.[0].instruction,instruction);assert.equal(context.importStatements?.[0].version,2);
- assert.deepEqual(context.importStatements?.[0].captureIds,done.captureIds);assert.equal(context.ownerRelation,'unknown');
+ assert.equal(context.itemAnnotations?.[0].note,instruction);assert.equal(context.itemAnnotations?.[0].revision,1);
+ assert.equal(context.itemAnnotations?.[0].targetId,done.captureIds[0]);assert.equal(context.ownerRelation,'unknown');
  const pending=await imports.create({sourcePackId:'fixture.pack',files:[entry('other.custom','Generated other')]});
  sourcePacks.set('fixture.pack',{revision:'changed-v2',prepare:sourcePacks.get('fixture.pack')!.prepare});
  const blocked=await imports.prepare(pending.id);assert.equal(blocked.status,'needs_configuration');assert.match(blocked.error??'',/pinned Python Source Pack/);assert.equal(packCalls,1);assert.equal(modelCalls,0);
@@ -161,7 +161,7 @@ test('removing a source pack preserves completed imports and reviewed previews a
  const saved=await restarted.confirm(pending.id);assert.equal(saved.status,'completed');
  const row=store.evidence(saved.captureIds)[0];assert.equal(row.ocrText,item().text);assert.equal(row.provenance?.document?.recordedAt,item().document.recordedAt);
  assert.equal(files.listForCapture(row.id).length,2);assert.equal(files.read(saved.files[1].id).toString(),'Generated image');
- const {MaterialStore}=await import('../src/materials.js');assert.equal(new MaterialStore(store).contextForEvidence(row).importStatements?.[0].instruction,instruction);
+ const {MaterialStore}=await import('../src/materials.js');assert.equal(new MaterialStore(store).contextForEvidence(row).itemAnnotations?.[0].note,instruction);
  const blocked=await restarted.prepare(queued.id);assert.equal(blocked.status,'needs_configuration');assert.match(blocked.error??'',/pinned Python Source Pack/);
  assert.equal(files.read(blocked.files[0].id).toString(),'Generated original');assert.deepEqual(blocked.captureIds,[]);
 });
@@ -300,7 +300,7 @@ test('revoked commit worker cannot insert or advance a record after a new lease 
  const stale=imports.confirm(job.id);await entered.promise;
  assert.equal(imports.cancel(job.id).status,'cancelled');await stale;
  assert.equal(store.list().items.length,0);
- assert.equal(store.db.prepare('SELECT count(*) n FROM capture_import_declarations').get()!.n,0,'revoked worker cannot attach a statement before its capture commit');
+ assert.equal(store.db.prepare('SELECT count(*) n FROM context_annotations').get()!.n,0,'revoked worker cannot attach a statement before its capture commit');
  const current=successor.retry(job.id);release.resolve();
  const saved=await current;
  assert.equal(saved.status,'completed');assert.equal(saved.progress.processed,1);
@@ -308,8 +308,8 @@ test('revoked commit worker cannot insert or advance a record after a new lease 
  assert.equal(store.list().items.length,1);
  assert.equal(files.listForCapture(saved.captureIds[0]!).length,1);
  const {MaterialStore}=await import('../src/materials.js');
- assert.equal(new MaterialStore(store).contextForEvidence(store.evidence(saved.captureIds)[0]).importStatements?.[0].instruction,instruction);
- assert.equal(store.db.prepare('SELECT count(*) n FROM capture_import_declarations').get()!.n,1);
+ assert.equal(new MaterialStore(store).contextForEvidence(store.evidence(saved.captureIds)[0]).itemAnnotations?.[0].note,instruction);
+ assert.equal(store.db.prepare('SELECT count(*) n FROM context_annotations').get()!.n,1);
 });
 test('missing model runtime reports configuration state by error type and retains originals',async t=>{
  const {imports}=fixture(t,{prepare:async()=>{const error=new Error('Choose a model first');error.name='AgentNotConfiguredError';throw error;}});

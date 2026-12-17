@@ -37,6 +37,18 @@ export const unifiedStorageSchemaInstallation={
   install:installUnifiedStorageSchema,
 } as const satisfies SchemaInstallation;
 
+export const CONTEXT_ANNOTATIONS_DDL=`
+  CREATE TABLE IF NOT EXISTS context_annotations(
+    target_type TEXT NOT NULL CHECK(target_type IN ('source','item')),
+    target_id TEXT NOT NULL,
+    owner_relation TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(target_type, target_id)
+  );
+`;
+
 export function installUnifiedStorageSchema(db:DatabaseSync){
   db.exec(`
     CREATE TABLE IF NOT EXISTS assets(
@@ -168,6 +180,13 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
       PRIMARY KEY(kind, item_id, fts_rowid)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS items_fts_keys_item ON items_fts_keys(item_id, kind);
+    ${CONTEXT_ANNOTATIONS_DDL}
+    DROP TRIGGER IF EXISTS capture_import_declaration_removed;
+    DROP TABLE IF EXISTS capture_import_declarations;
+    DROP TABLE IF EXISTS import_owner_declarations;
+    DROP TABLE IF EXISTS record_context_declarations;
+    DROP TABLE IF EXISTS source_context_declarations;
+    DROP TABLE IF EXISTS material_owner_declarations;
   `);
   // One-time backfill for existing vaults that populated items_fts before items_fts_keys existed.
   if(!db.prepare('SELECT 1 FROM items_fts_keys LIMIT 1').get()&&db.prepare('SELECT 1 FROM items_fts LIMIT 1').get()){
@@ -568,6 +587,7 @@ export function installV2StorageSchema(db:DatabaseSync){
       revoked_at TEXT,
       created_at TEXT NOT NULL
     );
+    ${CONTEXT_ANNOTATIONS_DDL}
   `);
   const now=new Date().toISOString();
   db.prepare("INSERT OR REPLACE INTO schema_meta(key,value,updated_at) VALUES('schema_version',?,?)").run(String(V2_SCHEMA_VERSION),now);

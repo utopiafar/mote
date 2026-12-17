@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
-import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
 import {configureLocale} from '@mote/shared/i18n';
-import {AttributionEditor,AttributionSummary} from '../src/AttributionContext.js';
+import {AttributionEditor,AttributionSummary,ItemAnnotationEditor} from '../src/AttributionContext.js';
 import {MaterialDetail,type Material} from '../src/Materials.js';
 import {MemoryRecipeSelection} from '../src/plugins/memory/index.js';
 import type {Api} from '../src/api.js';
@@ -12,6 +11,7 @@ configureLocale(()=> 'zh-CN');
 async function fixture(t:any){
  const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/',pretendToBeVisual:true}),backups=new Map<string,PropertyDescriptor|undefined>();
  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,localStorage:dom.window.localStorage,IS_REACT_ACT_ENVIRONMENT:true})){backups.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});}
+ const {createRoot}=await import('react-dom/client');
  const root=createRoot(dom.window.document.getElementById('root')!);t.after(async()=>{await act(async()=>root.unmount());for(const [key,value] of backups){if(value)Object.defineProperty(globalThis,key,value);else Reflect.deleteProperty(globalThis,key);}dom.window.close();});
  return {root,d:dom.window.document,w:dom.window};
 }
@@ -59,4 +59,31 @@ test('stale revision and revoked permission errors stay visible without claiming
  await act(async()=>root.render(React.createElement(AttributionEditor,{api,path:'/api/materials/generated/context',revision:'a'.repeat(64),onSaved:r=>saved.push(r)})));
  await change(d,w,'mixed');await act(async()=>button(d,'保存归属声明').click());assert.match(d.querySelector('[role=alert]')!.textContent!,/Generated stale revision/);assert.equal(saved.length,0);
  status=403;await act(async()=>button(d,'保存归属声明').click());assert.match(d.querySelector('[role=alert]')!.textContent!,/Generated revoked access/);assert.equal(saved.length,0);
+});
+test('ItemAnnotationEditor supports adding, editing, and clearing note and ownerRelation via /api/annotations/item/:id',async t=>{
+ const {root,d,w}=await fixture(t),itemId='mat_'+'a'.repeat(64),calls:{path:string;method:string;body?:any}[]=[],saved:any[]=[];
+ const api={request:async(path:string,init?:RequestInit)=>{
+  const method=init?.method??'GET',body=init?.body?JSON.parse(String(init.body)):undefined;
+  calls.push({path,method,body});
+  if(method==='PUT'){
+   return {annotation:{targetType:'item',targetId:itemId,ownerRelation:body.ownerRelation,note:body.note,revision:calls.length},resolved:{ownerRelation:body.ownerRelation??'unknown',basis:body.ownerRelation?'item':'default',note:body.note,item:null,source:null},materialRef:`material:${itemId}@${'b'.repeat(64)}`,reprocessedJobIds:['job-1']};
+  }
+  if(method==='DELETE'){
+   return {deleted:true,resolved:{ownerRelation:'unknown',basis:'default',note:'',item:null,source:null},materialRef:`material:${itemId}@${'c'.repeat(64)}`,reprocessedJobIds:['job-2']};
+  }
+  throw Error('Unexpected request: '+path);
+ }} as unknown as Api;
+ await act(async()=>root.render(React.createElement(ItemAnnotationEditor,{api,itemId,context:{version:1,ownerRelation:'unknown',basis:'default'},onSaved:r=>saved.push(r)})));
+ assert.equal(button(d,'保存说明与归属').disabled,true);
+ assert.equal(button(d,'清除说明'),undefined);
+ await change(d,w,'owner');
+ await act(async()=>{const ta=d.querySelector('textarea')!;const setter=Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,'value')!.set!;setter.call(ta,'这是我的工作日记');ta.dispatchEvent(new w.Event('input',{bubbles:true}));ta.dispatchEvent(new w.Event('change',{bubbles:true}));});
+ await act(async()=>button(d,'保存说明与归属').click());
+ assert.deepEqual(calls[0],{path:`/api/annotations/item/${itemId}`,method:'PUT',body:{ownerRelation:'owner',note:'这是我的工作日记'}});
+ assert.match(d.body.textContent!,/已保存并已触发该资料重新提炼/);
+ assert.equal(saved.length,1);
+ await act(async()=>button(d,'清除说明').click());
+ assert.equal(calls[1]!.method,'DELETE');
+ assert.equal(d.querySelector('textarea')?.value,'');
+ assert.equal(button(d,'清除说明'),undefined);
 });

@@ -25,10 +25,9 @@ export const CORE_ASSET_TABLES=new Set<string>([
   'archived_files','assets','asset_references','file_assets','file_objects',
   'file_heads','file_versions','file_blobs','file_artifacts','file_chunks',
   'file_evidence_links','file_forgotten','recording_media',
-  // Sources, owner context declarations & plugin state
+  // Sources, owner context annotations & plugin state
   'source_connections','source_heads','source_versions','source_pipeline_config',
-  'source_context_declarations','record_context_declarations',
-  'material_owner_declarations','import_owner_declarations','capture_import_declarations',
+  'context_annotations',
   'plugin_instance_state',
   // Materials
   'material_heads','material_revisions','material_members',

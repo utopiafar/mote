@@ -15,7 +15,6 @@ import {textSearch} from './text-search.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
-import {retireLegacyExternalMemoryStorage} from './plugins/memory-private-storage.js';
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
 import {deleteItemFts,insertItemFts} from './unified-storage.js';
 
@@ -144,7 +143,6 @@ export class EvidenceStore {
     this.ledger=new StorageLedger(this.db,['assets'],vaultStorageLedgerInstallations);
     this.ledger.registerAll(vaultStorageMeters);
     if(priorTable){
-      retireLegacyExternalMemoryStorage(this.db);
       retireLegacyWordFtsAndFileUsage(this);
     }
     installTaskRecords(this);
@@ -423,7 +421,7 @@ export class EvidenceStore {
           insertItemFts(this.db,row.capture_id,'capture','',searchText(record)+'\n'+(record.summary??''));
         }
       }
-      const materials=restorePortableMaterials(this,portableMaterials);
+      const materials=restorePortableMaterials(this,portableMaterials,connections);
       for(const {id,release} of releases){
         if(this.evidence([id]).length||materials?.evidence([id]).length)throw new StoreError('Released original archive conflicts with retained original evidence',409);
         for(const [memoryId,fingerprint] of Object.entries(release.memoryFingerprints))if(!memoryEntries.some(memory=>memory.id===memoryId&&memory.fingerprint===fingerprint))throw new StoreError('Released original archive is missing its published Memory');

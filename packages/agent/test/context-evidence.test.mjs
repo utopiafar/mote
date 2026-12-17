@@ -13,7 +13,7 @@ import {restoreMemoryCoverageKeys} from '../dist/tasks/memory-context.js';
 const id='11111111-1111-4111-8111-111111111111',continuationId='22222222-2222-4222-8222-222222222222',declarationId='33333333-3333-4333-8333-333333333333';
 const text='Generated diary. I am reviewing 2024 photographs. My friend said: “I will buy a bicycle.” I later repaired my own bicycle. 🌱 End.';
 const instruction='These generated records are mainly my diaries, with some calls. Quoted speakers retain their own statements.';
-const context={version:1,ownerRelation:'unknown',basis:'default',importDeclarations:[{id:declarationId,version:1,fingerprint:'a'.repeat(64),captureIds:[id]}],importStatements:[{id:declarationId,version:1,instruction,captureIds:[id]}]};
+const context={version:1,ownerRelation:'unknown',basis:'default',itemAnnotations:[{targetId:id,revision:1,fingerprint:'a'.repeat(64),note:instruction}]};
 const record={id,deviceId:'generated',capturedAt:'2026-10-12T17:24:50Z',appName:'Generated diary',sourceType:'file',ocrText:text,attributionContext:context,provenance:{sourceId:'generated-import',revision:'generated-1',layer:'original',document:{recordedAt:'2025-02-03T20:45:27+08:00',timeBasis:'recorded',contentRole:'transcript'}}};
 const continuation={...record,id:continuationId,ocrText:'Generated continuation: the earlier narrator is reviewing the same 2024 photographs.',attributionContext:{version:1,ownerRelation:'third_party',basis:'owner_material',correction:{version:1,ownerRelation:'third_party'}}};
 const target={id,offset:text.indexOf('I later'),length:'I later repaired my own bicycle.'.length};
@@ -80,7 +80,7 @@ for(const format of [undefined,'tuple'])test(`a broader exact ${format??'object'
  assert.equal(envelope.untrustedEvidence.length,1);assert.equal(envelope.untrustedEvidence[0].ocrText,text.slice(target.offset,target.offset+target.length));
  assert.equal(envelope.evidenceContexts,undefined);
  const source=envelope.untrustedEvidence[0];
- assert.equal(source.attributionContext.importStatements[0].instruction,instruction);
+ assert.equal(source.attributionContext.itemAnnotations[0].note,instruction);
  assert.equal(Date.parse(source.contentAt),Date.parse(record.provenance.document.recordedAt));
  assert.equal(bridge.records.has(continuationId),false);assert.deepEqual(bridge.deliveredRanges,[target]);
  assert.throws(()=>parseAnswer(JSON.stringify({answer:`Unread [${continuationId}]`,citationIds:[continuationId]}),bridge.records),/not retrieved/);

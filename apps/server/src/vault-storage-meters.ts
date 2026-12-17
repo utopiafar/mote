@@ -37,11 +37,10 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     file_versions:'length(CAST(manifest AS BLOB))',
   }),
   'import-services':Object.freeze({
-    capture_import_declarations:'256',
     import_jobs:'length(CAST(json AS BLOB))',
-    import_owner_declarations:'length(CAST(json AS BLOB))+256',
   }),
   'materials':Object.freeze({
+    context_annotations:'length(CAST(target_id AS BLOB))+length(CAST(note AS BLOB))+128',
     material_block_payloads:'length(CAST(text AS BLOB))',
     material_block_versions:'256',
     material_blocks:'256',
@@ -50,7 +49,6 @@ export const vaultStorageMeters:Readonly<Record<string,StorageMeters>>=Object.fr
     material_members:'256',
     material_memory_requests:'length(CAST(required_json AS BLOB))+COALESCE(length(CAST(binding_json AS BLOB)),0)+512',
     material_revisions:'length(CAST(manifest AS BLOB))+256',
-    record_context_declarations:'length(CAST(json AS BLOB))+length(CAST(capture_id AS BLOB))+256',
   }),
   'memory-record-repository':Object.freeze({
     memories:'length(CAST(json AS BLOB))',

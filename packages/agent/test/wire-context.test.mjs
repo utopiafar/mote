@@ -13,7 +13,7 @@ function expandRange(work,row){const member=row.memberRef?expandMember(work,[...
 const key=label=>createHash('sha256').update(label).digest('hex');
 
 test('shared metadata preserves every original, declaration and exact grant without copying host fingerprints',()=>{
- const context={version:1,ownerRelation:'owner',basis:'owner_material',ownerStatements:[{id:'generated',version:1,answer:'Generated diary declaration 🌱'}]};
+ const context={version:1,ownerRelation:'owner',basis:'owner_material',itemAnnotations:[{targetId:'generated',revision:1,fingerprint:'a'.repeat(64),note:'Generated diary declaration 🌱'}]};
  const members=Array.from({length:5},(_,i)=>({key:key('member-'+i),id:randomUUID(),offset:i,length:3,fingerprint:key('fingerprint-'+i),materialRef:'material:generated@version',sourceId:'generated',contextTime:'2017-08-19T06:30:00Z',attributionContext:context,state:'pending',memoryIds:[]}));
  const changed={...members[4],contextTime:'2016-08-19T06:30:00Z',attributionContext:{...context,ownerRelation:'third_party'}};
  const original={turns:[],memoryWork:{members:members.slice(0,2),contextMembers:[members[2]],authorizedMembers:[...members.slice(0,4),changed],history:[{targets:[{...members[0],state:'needs_context',contextRefs:[members[2].key],memoryIds:['generated-memory']}],contextMembers:[members[2]]}]}};
@@ -37,7 +37,7 @@ test('seed metadata references retain exact per-record body, time, speaker and U
 });
 
 test('4097 originals with a reviewer draft remain readable through the full catalog within native Codex input capacity',async t=>{
- const contexts=Array.from({length:17},(_,i)=>({version:1,ownerRelation:'unknown',basis:'default',sourceContextStatements:[{id:'generated-'+i,version:1,description:'Generated source declaration. '.repeat(30)}]}));
+ const contexts=Array.from({length:17},(_,i)=>({version:1,ownerRelation:'unknown',basis:'default',sourceContexts:[{sourceId:'generated-'+i,version:1,fingerprint:'b'.repeat(64),description:'Generated source declaration. '.repeat(30)}]}));
  const records=Array.from({length:4097},(_,i)=>({id:randomUUID(),capturedAt:'2017-08-18T06:30:00Z',appName:'Generated source '+i%17,deviceId:'generated',ocrText:'Generated original '+i+' 🌱',attributionContext:contexts[i%17],provenance:{sourceId:'generated-'+i%17,layer:'original',document:{recordedAt:'2017-08-18T06:30:00Z',timeBasis:'recorded',contentRole:'transcript'},uri:'material:generated-'+i%17+'#'+i}}));
  const members=records.map((record,i)=>({key:key('large-'+i),id:record.id,offset:0,length:record.ocrText.length,fingerprint:key('fp-'+i),materialRef:'material:'+key('source-'+i%17)+'@'+key('revision-'+i%17),sourceId:record.provenance.sourceId,contextTime:'2017-08-19T06:30:00Z',attributionContext:record.attributionContext,state:'pending',memoryIds:[]}));
  const targets=members.slice(0,257),ranges=members.map(({id,offset,length})=>({id,offset,length})),draft={memories:Array.from({length:29},(_,i)=>({statement:'Generated independently reviewed claim. '.repeat(20),evidence:[{id:targets[i].id,quote:records[i].ocrText,offset:0}]})),coverage:targets.map(row=>({key:row.key,state:'no_candidates',candidateIndexes:[]}))};

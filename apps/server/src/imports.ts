@@ -29,7 +29,7 @@ import {FileStore} from './files.js';
 import {materialId} from './materials.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {importMemoryProgress} from './import-memory-progress.js';
-import {ImportAttributionStore} from './import-attribution.js';
+import {ContextAnnotationStore} from './context-annotations.js';
 
 const MAX_INPUT_BYTES=256*1024*1024,MAX_EXPANDED_BYTES=512*1024*1024,MAX_FILES=4000;
 export class ImportInputError extends StoreError {
@@ -70,9 +70,9 @@ export class ImportStore {
   private phaseWaiters=new Map<string,Set<()=>void>>();
   private isScheduled(id:string){return Boolean(this.store.db.prepare("SELECT 1 FROM jobs WHERE kind IN ('imports.prepare','imports.commit') AND json_extract(input,'$.jobId')=? AND state IN ('waiting','running') LIMIT 1").get(id));}
   readonly directory:string;
-  private readonly attribution:ImportAttributionStore;
+  private readonly annotations:ContextAnnotationStore;
   constructor(public store:Store,public files:ArchivedFileStore,public sources:SourceStore,private runtime:ImportRuntime={}) {
-    this.attribution=new ImportAttributionStore(store);
+    this.annotations=new ContextAnnotationStore(store);
     this.intake=runtime.intake??new ImportIntakeRegistry();if(!runtime.intake)installImportIntake(this.intake);
     const directory=join(store.directory,'imports');privateDirectory(directory);this.directory=realpathSync(directory);
     installSchemaPlan(store.db,[importIntakeOverridesSchemaInstallation]);
@@ -429,9 +429,8 @@ export class ImportStore {
       grant.commit(()=>{delete job.resourceWait;job.status='importing';job.processingStatus='saving';job.failurePhase='import';job.error=undefined;this.save(job);});
       const path=join(job.workspace,'prepared.jsonl');if(!job.manifestHash)throw new StoreError('The preview changed; analyze the files again before importing',409);
       await this.validateManifest(job,path,validated,signal,job.manifestHash);signal?.throwIfAborted();grant.assert();
-      const declaration=grant.commit(()=>{
+      grant.commit(()=>{
         this.sources.register({id:job.sourceId,name:job.name,kind:'upload',deviceId:'mote-import',platform:'import',retention:'archive',enabled:true});
-        return this.attribution.freeze({id:job.id,version:job.preparationRevision+1,sourceId:job.sourceId,instruction:job.instruction});
       });
       for(const media of job.media??[]){
         if(media.captureId)continue;
@@ -441,7 +440,7 @@ export class ImportStore {
         const record=(captureId:string,duplicate:boolean)=>{
           grant.assert();this.files.attach(captureId,[file.id]);media.captureId=captureId;
           linkOperationParent(this.store,`import:${id}`,`file:${captureId}`);
-          if(duplicate)job.progress.duplicates++;else{this.attribution.bind(captureId,declaration);job.progress.imported++;job.captureIds.push(captureId);}
+          if(duplicate)job.progress.duplicates++;else{this.annotations.setImportNote(captureId,job.instruction);job.progress.imported++;job.captureIds.push(captureId);}
           job.progress.processed++;this.save(job);
         };
         const ack=await this.runtime.fileStore.archivedRevision(file,job.sourceId,media.format.mimeType,job.createdAt,()=>grant.assert(),captureId=>record(captureId,false),media.format.mimeType.startsWith('image/')?job.imageProfileId:undefined);
@@ -452,7 +451,7 @@ export class ImportStore {
         await this.sources.upsert(job.sourceId,record.item,()=>grant.assert(),result=>{
           grant.assert();if(!result.duplicate&&job.imageProfileId){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_intake_override','1',?,'{}',1,?,?)").run(`img_ovr:${result.id}`,result.id,job.imageProfileId,nowIso,nowIso);}this.files.attach(result.id,fileIds);
           linkOperationParent(this.store,`import:${id}`,`capture:${result.id}`);linkOperationParent(this.store,`import:${id}`,`file:${result.id}`);
-          if(result.duplicate)job.progress.duplicates++;else{this.attribution.bind(result.id,declaration);job.progress.imported++;job.captureIds.push(result.id);}
+          if(result.duplicate)job.progress.duplicates++;else{this.annotations.setImportNote(result.id,job.instruction);job.progress.imported++;job.captureIds.push(result.id);}
           job.recordsProcessed=index+1;job.progress.processed=job.recordsProcessed+(job.media?.filter(item=>item.captureId).length??0);this.save(job);
         });
       }
@@ -570,7 +569,7 @@ export class ImportStore {
       }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     }
     removeOperationMembership(this.store,`import:${id}`);
-    this.store.db.prepare('DELETE FROM import_jobs WHERE id=?').run(id);this.attribution.pruneUnbound(id);rmSync(job.workspace,{recursive:true,force:true});
+    this.store.db.prepare('DELETE FROM import_jobs WHERE id=?').run(id);rmSync(job.workspace,{recursive:true,force:true});
     const retained=new Set(otherJobs.flatMap(other=>other.files.map(file=>file.id))),removed=this.files.removeUnreferenced(job.files.map(file=>file.id),retained);
     return {deleted:true,captures,files:removed.files,bytes:removed.bytes,retainedSharedSource};
   }

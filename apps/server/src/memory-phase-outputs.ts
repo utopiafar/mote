@@ -2,7 +2,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt} from './execution-engine.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
-import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
@@ -78,7 +78,7 @@ export class MemoryPhaseOutputs {
    ORDER BY p.rowid DESC LIMIT 8`).all(inputHash) as {json:string}[]){
    try{
     const parsed=JSON.parse(row.json) as {output_hash:string;private:string};
-    const payload=decodeMemoryPrivate<T>(this.store,parsed.private);
+    const payload=parseStoredJson<T>(parsed.private);
     if(sha256(JSON.stringify(payload))===parsed.output_hash)return payload;
    }catch{/* skip corrupt candidate */}
   }
@@ -87,14 +87,14 @@ export class MemoryPhaseOutputs {
   for(const row of this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract' ORDER BY rowid DESC").all(batchId) as {json:string}[]){
    try{
     const parsed=JSON.parse(row.json) as {output_hash:string;private:string};
-    const payload=decodeMemoryPrivate<T>(this.store,parsed.private);
+    const payload=parseStoredJson<T>(parsed.private);
     if(sha256(JSON.stringify(payload))===parsed.output_hash&&payload.draftKey===draftKey)return payload;
    }catch{/* skip corrupt candidate */}
   }
  }
  read<T>(stepId:string,inputHash:string):T|undefined{
   const row=this.store.db.prepare("SELECT content_text AS input_hash,metadata_json AS json FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").get('mpo:'+stepId);if(!row)return;
-  try{if(row.input_hash!==inputHash)throw Error();const parsed=JSON.parse(String(row.json)) as {output_hash:string;private:string};const payload=decodeMemoryPrivate<T>(this.store,parsed.private);if(sha256(JSON.stringify(payload))!==parsed.output_hash)throw Error();return payload;}
+  try{if(row.input_hash!==inputHash)throw Error();const parsed=JSON.parse(String(row.json)) as {output_hash:string;private:string};const payload=parseStoredJson<T>(parsed.private);if(sha256(JSON.stringify(payload))!==parsed.output_hash)throw Error();return payload;}
   catch{throw new ExecutionFailure('permanent','memory_phase_output_invalid');}
  }
  run<T>(options:{batchId:string;jobId:string;phase:'extract'|'review';inputHash:string;generation:string;signal:AbortSignal;validate:()=>boolean;execute:(signal:AbortSignal)=>Promise<T>;assertCommit:()=>void}):Promise<T>{
@@ -102,7 +102,7 @@ export class MemoryPhaseOutputs {
   this.retireWaiting(jobId,batchId,phase,id);
   return this.engine.runStep({id,operationId:'memory:'+jobId,kind:'memory.phase',pool:'memory.phase',generation:{slot:`memory-phase:${batchId}:${phase}`,version:inputHash},input:{batchId,jobId,phase,inputHash,generation:options.generation},signal:options.signal,
    policy:EXECUTION_POLICIES.modelCall,missingDurableResultCode:'memory_phase_output_missing',validate:options.validate,
-   execute:options.execute,commit:output=>{options.assertCommit();const plain=JSON.stringify(output),json=JSON.stringify({output_hash:sha256(plain),private:encodeMemoryPrivate(this.store,output)}),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,?,?,1,?,?)").run('mpo:'+id,batchId,phase,inputHash,json,now,now);},
+   execute:options.execute,commit:output=>{options.assertCommit();const plain=JSON.stringify(output),json=JSON.stringify({output_hash:sha256(plain),private:JSON.stringify(output)}),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,?,?,1,?,?)").run('mpo:'+id,batchId,phase,inputHash,json,now,now);},
    read:()=>{if(!options.validate())throw new ExecutionFailure('stale','input_changed');return this.read<T>(id,inputHash);},project:()=>{},classify:error=>error instanceof StoreError&&error.statusCode===507?new ExecutionFailure('blocked','storage_full'):new ExecutionFailure('permanent','memory_phase_failed')});
  }
  retireWaiting(jobId:string,batchId:string,phase?:'extract'|'review',keepStepId?:string){

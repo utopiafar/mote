@@ -60,7 +60,7 @@ test('import-services consumes HTTP media into FileProcessing intake across acti
   const mediaMaterial=node.materials.get(materialId(mediaJob.sourceId,'file:generated.jpg'));
   assert.ok(mediaMaterial);
   assert.ok(node.materials.evidenceIds(mediaMaterial.ref).length>0);
-  assert.deepEqual(node.materials.contextForEvidence(node.store.evidence([mediaCapture])[0]).importStatements?.[0].captureIds,[mediaCapture]);
+  assert.equal(node.materials.contextForEvidence(node.store.evidence([mediaCapture])[0]).itemAnnotations?.[0].targetId,mediaCapture);
 
   const before=node.imports.list().length;
   const missing=await request('POST','/api/imports',{sourcePackId:'fixture.missing-pack',files:[{name:'generated.txt',dataBase64:Buffer.from('Generated input').toString('base64')}]});

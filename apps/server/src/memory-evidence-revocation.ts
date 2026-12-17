@@ -27,5 +27,29 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
   if(deleted)db.prepare('DELETE FROM memories WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?))').run(selected,JSON.stringify(keep));
   else db.prepare("UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND (json_extract(json,'$.status')!='stale' OR coalesce(json_extract(json,'$.staleReason'),'')!='evidence_changed')").run(new Date().toISOString(),selected);
   db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?)) OR evidence_id IN (SELECT evidence_id FROM memory_batch_dependencies WHERE batch_id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))))').run(selected,selected);
-  db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','invalidated','$.errorCode',?) WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))) AND (json_extract(json,'$.status')!='invalidated' OR coalesce(json_extract(json,'$.errorCode'),'')!=?)").run(reason,selected,reason);
+  db.prepare(`UPDATE memory_batches
+    SET json=CASE WHEN json_type(json,'$.coverage')='array'
+      THEN json_set(
+        json_remove(json,'$.private','$.workerGoal','$.workerInstruction'),
+        '$.status','invalidated',
+        '$.errorCode',?,
+        '$.privateRetired',json('true'),
+        '$.coverage',json(coalesce((SELECT json_group_array(json_remove(value,'$.reason','$.contextRefs','$.question','$.attributionContext')) FROM json_each(memory_batches.json,'$.coverage')),'[]'))
+      )
+      ELSE json_set(
+        json_remove(json,'$.private','$.workerGoal','$.workerInstruction'),
+        '$.status','invalidated',
+        '$.errorCode',?,
+        '$.privateRetired',json('true')
+      ) END
+    WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))
+      AND (json_extract(json,'$.status')!='invalidated' OR coalesce(json_extract(json,'$.errorCode'),'')!=? OR coalesce(json_extract(json,'$.privateRetired'),0)!=1)`).run(reason,reason,selected,reason);
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_jobs'").get()){
+    const hasJobDeps=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_job_dependencies'").get());
+    db.prepare(`UPDATE memory_jobs
+      SET json=json_set(json_remove(json,'$.private','$.workPackage.goal','$.workPackage.instruction'),'$.privateRetired',json('true'))
+      WHERE coalesce(json_extract(json,'$.privateRetired'),0)!=1
+        AND (id IN (SELECT job_id FROM memory_batches WHERE id IN (SELECT batch_id FROM memory_batch_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?))))
+          ${hasJobDeps?'OR id IN (SELECT job_id FROM memory_job_dependencies WHERE evidence_id IN (SELECT value FROM json_each(?)))':''})`).run(...(hasJobDeps?[selected,selected]:[selected]));
+  }
 }

@@ -35,7 +35,7 @@ test('Host completeness for directory and empty arrivals is published only by co
 
 test('actual Host sender sees only projected pack metadata and confirms exact private contributor receipts afterward',{timeout:5000},async t=>{
   let input={question:'Generated metadata',hostContextToolMode:'all-native'};const started=deferred(),ack=deferred();
-  const source={...readSource,mediaActivity:async()=>({observations:1,totalDurationMs:20000,disclosureDependencies:{version:1,complete:true,ids:[id]},attributionContext:{version:1,ownerRelation:'unknown',basis:'default',ownerStatements:[{id,question:'Generated private question',answer:'Generated private answer'}]}})};input=pinContextTools(input,source);const bridge=await startBridge(source,input);t.after(async()=>{try{await bridge.close();}catch(error){if(error.code!=='ERR_SERVER_NOT_RUNNING')throw error;}});
+  const source={...readSource,mediaActivity:async()=>({observations:1,totalDurationMs:20000,disclosureDependencies:{version:1,complete:true,ids:[id]},attributionContext:{version:1,ownerRelation:'unknown',basis:'default',itemAnnotations:[{targetId:id,revision:1,fingerprint:'a'.repeat(64),note:'Generated private answer'}]}})};input=pinContextTools(input,source);const bridge=await startBridge(source,input);t.after(async()=>{try{await bridge.close();}catch(error){if(error.code!=='ERR_SERVER_NOT_RUNNING')throw error;}});
   const session=await hostFixture(bridge,input,async(host,attempt)=>{
     await host.tools.deliver(attempt,{callId:'generated-call',name:'media_activity',arguments:{}},async payload=>{
       assert.ok(!payload.text.includes('disclosureDependencies'));assert.ok(!payload.text.includes('Generated private'));

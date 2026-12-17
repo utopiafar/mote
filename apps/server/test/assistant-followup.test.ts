@@ -18,7 +18,7 @@ import {UsageLedger} from '../src/usage.js';
 import {agentModelConnection} from '../src/model-authorization-host.js';
 import {StoreError,sha256} from '../src/evidence-store.js';
 import {materialId,MaterialStore} from '../src/materials.js';
-import {ImportAttributionStore} from '../src/import-attribution.js';
+import {ContextAnnotationStore} from '../src/context-annotations.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {assistantBatchContext,assistantQueryInput,assistantQueryWithinCapacity,assistantRequestUsage} from '../src/assistant-request-budget.js';
@@ -296,23 +296,24 @@ test('assistant analysis retains exact scoped import authorship and source dates
  const instruction='  I authored the journal narrator. The visitor and quoted AI remain separate actors.\nOriginal dates use +08:00.  ';
  const description='  Generated journal dates are authored dates, not import times.\nOnly the narrator is me; other participants remain distinct.  ';
  f.node.sources.updateContext(sourceId,{expectedVersion:0,description});
- const attribution=new ImportAttributionStore(f.node.store),pin=attribution.freeze({id:randomUUID(),version:1,sourceId,instruction})!;
+ const attribution=new ContextAnnotationStore(f.node.store);
  const text='2026-09-30T19:30:00+08:00 Narrator: I plan a walk. Visitor: I prefer staying home. AI: I can explain the route.';
- const capture=await f.node.sources.upsert(sourceId,{externalId:'journal',revision:'1',observedAt:at,kind:'message',layer:'original',text},undefined,ack=>{if(!ack.duplicate)attribution.bind(ack.id,pin);});
+ const capture=await f.node.sources.upsert(sourceId,{externalId:'journal',revision:'1',observedAt:at,kind:'message',layer:'original',text},undefined,ack=>{if(!ack.duplicate)attribution.setImportNote(ack.id,instruction);});
  const other=await f.node.sources.upsert(otherSource,{externalId:'dialogue',revision:'1',observedAt:at,kind:'message',layer:'original',text:'Narrator: I prefer cycling.'});
  const publish=(id:string,originalId:string,body:string)=>f.node.materials.publish({id:materialId(id,'entry'),kind:'mote.message',schemaVersion:1,title:'Generated participant dialogue',origin:{sourceId:id,externalId:'entry'},
   members:[{id:'original',kind:'capture',ref:'capture:'+originalId}],blocks:[{id:'body',kind:'text',format:'plain',text:body,memberIds:['original']}],
   artifacts:[{key:'body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  const material=publish(sourceId,capture.id,text),unrelated=publish(otherSource,other.id,'Narrator: I prefer cycling.');
- const inspect=(context:Context,expectedDescription:string,version:number)=>{
+ const inspect=(context:Context,expectedDescription:string|undefined,version:number)=>{
   assert.deepEqual(context.memories,[],'original declarations must not depend on a generated Memory to reach the interpreter');
   const selected=context.materials.find(value=>value.ref.includes(material.id))!,current=selected.attributionContext;
-  assert.ok(current,'the interpreter receives the current authorized attribution context');assert.equal(current.ownerRelation,'owner');assert.equal(current.ownerStatements,undefined);
-  assert.deepEqual(current.importStatements,[{id:pin.id,version:1,instruction,captureIds:[capture.id]}]);
-  assert.deepEqual(current.sourceContextStatements,[{sourceId,version,description:expectedDescription}]);
+  assert.ok(current,'the interpreter receives the current authorized attribution context');assert.equal(current.ownerRelation,'owner');
+  assert.equal(current.itemAnnotations?.find(entry=>entry.targetId===capture.id)?.note,instruction);
+  assert.equal(current.sourceContexts?.[0]?.sourceId,sourceId);assert.equal(current.sourceContexts?.[0]?.version,version);
+  if(expectedDescription!==undefined)assert.equal(current.sourceContexts?.[0]?.description,expectedDescription);
   assert.deepEqual(selected.products,[]);assert.ok(selected.body?.text.includes('2026-09-30T19:30:00+08:00'));
   const separate=context.materials.find(value=>value.ref===unrelated.ref)!.attributionContext!;
-  assert.equal(separate.ownerRelation,'unknown');assert.equal(separate.importStatements,undefined);assert.equal(separate.sourceContextStatements,undefined,'a shared participant label cannot inherit another original’s declaration');
+  assert.equal(separate.ownerRelation,'unknown');assert.equal(separate.itemAnnotations,undefined);assert.equal(separate.sourceContexts,undefined,'a shared participant label cannot inherit another original’s declaration');
   return evidence(context,'Narrator: I plan a walk.');
  };
  f.programs.push(context=>answer([card(inspect(context,description,1))]));
@@ -322,15 +323,15 @@ test('assistant analysis retains exact scoped import authorship and source dates
  await assert.rejects(f.service.finish(task.id),error=>error instanceof StoreError&&[404,409].includes(error.statusCode));
  assert.deepEqual(f.node.featureServices.assistantCards.page({scope:all}).items,[],'an old saved interpretation cannot publish after its owner declaration changed');
  const retained=f.node.materials.get(material.id)!;assert.equal(retained.ref,material.ref,'source description updates apply forward-only without republishing existing Materials');
- const oldRun=await f.run([retained.ref,unrelated.ref],context=>answer([card(inspect(context,description,1))]));
+ const oldRun=await f.run([retained.ref,unrelated.ref],context=>answer([card(inspect(context,undefined,1))]));
  assert.equal(oldRun.cardIds.length,1,'new analysis on an existing historical Material succeeds without 409 deadlock');
- const laterCapture=await f.node.sources.upsert(sourceId,{externalId:'journal-later',revision:'1',observedAt:at,kind:'message',layer:'original',text},undefined,ack=>{if(!ack.duplicate)attribution.bind(ack.id,pin);});
+ const laterCapture=await f.node.sources.upsert(sourceId,{externalId:'journal-later',revision:'1',observedAt:at,kind:'message',layer:'original',text},undefined,ack=>{if(!ack.duplicate)attribution.setImportNote(ack.id,instruction);});
  const laterMaterial=f.node.materials.publish({id:materialId(sourceId,'entry-later'),kind:'mote.message',schemaVersion:1,title:'Generated participant dialogue later',origin:{sourceId,externalId:'entry-later'},
   members:[{id:'original',kind:'capture',ref:'capture:'+laterCapture.id}],blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:['original']}],
   artifacts:[{key:'body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  const result=await f.run([laterMaterial.ref,unrelated.ref],context=>{
   const selected=context.materials.find(value=>value.ref===laterMaterial.ref)!,current=selected.attributionContext!;
-  assert.deepEqual(current.sourceContextStatements,[{sourceId,version:2,description:changed}]);
+  assert.equal(current.sourceContexts?.[0]?.version,2);assert.equal(current.sourceContexts?.[0]?.description,changed);
   return answer([card(evidence(context,'Narrator: I plan a walk.'))]);
  });
  assert.equal(result.cardIds.length,1);assert.ok(f.node.featureServices.assistantCards.get(result.cardIds[0],all).sourceContextDependencies.some(value=>value.sourceId===sourceId&&value.version===2));

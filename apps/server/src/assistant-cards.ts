@@ -7,7 +7,7 @@ import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
-import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {codingMessageProof} from './coding-session-context.js';
@@ -265,7 +265,7 @@ export class AssistantCards {
  }
  private payload(row:VersionRow):Body{
   if(row.private_json===null)throw new StoreError('Assistant card version is unavailable',409);
-  return decodeMemoryPrivate<Body>(this.store,row.private_json);
+  return parseStoredJson<Body>(row.private_json);
  }
  private publicBody(body:Body){
   const {historicalEvidenceIds:_,category:__category,subject:__subject,action:__action,gist:__gist,...visible}=body;
@@ -350,7 +350,7 @@ export class AssistantCards {
    const ids=preloaded?.evidence?(preloaded.evidence.get(entry.seq)??[]):this.store.db.prepare('SELECT evidence_id FROM assistant_card_feedback_evidence WHERE feedback_seq=? ORDER BY evidence_id').all(entry.seq).map(value=>String(value.evidence_id));
    const sources=preloaded?.context?(preloaded.context.get(entry.seq)??[]):this.store.db.prepare('SELECT source_id FROM assistant_card_feedback_context WHERE feedback_seq=? ORDER BY source_id').all(entry.seq).map(value=>String(value.source_id));
    if(!prior?.private_json||!this.valid(ids,scope,Boolean(entry.stale),sources,review))return [];
-   const detail=entry.private_json?decodeMemoryPrivate<{note?:string;until?:string}>(this.store,entry.private_json):{};
+   const detail=entry.private_json?parseStoredJson<{note?:string;until?:string}>(entry.private_json):{};
    return [{ids,sources,item:{version:entry.version,action:entry.action,...detail,...(entry.stale?{evidenceStale:true}:{}),createdAt:entry.created_at}}];
   });
  }
@@ -424,7 +424,7 @@ export class AssistantCards {
    if(existing&&input.activity&&this.activityProofsRecorded(input.id,input.evidence,scope))return this.view(existing,scope,current);
    const advance=input.activity?.kind==='milestone'&&(!current?.body.activity||Date.parse(input.activity.at)>=Date.parse(current.body.activity.at));
    const keepHeadline=Boolean(input.activity&&existing&&!advance);
-   const at=this.now(),body=encodeMemoryPrivate(this.store,{title:input.title,body:input.body,evidence:input.evidence,...(input.reminderReason?{reminderReason:input.reminderReason}:{}),
+   const at=this.now(),body=JSON.stringify({title:input.title,body:input.body,evidence:input.evidence,...(input.reminderReason?{reminderReason:input.reminderReason}:{}),
      ...(input.codingNextStep?{codingNextStep:input.codingNextStep}:{}),...(input.recording?{recording:input.recording}:{}),...(input.activity?{activity:input.activity}:{}),...feedFields(input),...(pins.length?{sourceContextDependencies:pins}:{}),...(historical.length?{historicalEvidenceIds:historical}:{})});
    if(existing){
     this.writeHead(input.id,input.activity?(existing.matter_id??input.matterId):input.matterId,keepHeadline?existing.current_version:input.version,keepHeadline?existing.state:input.state,at);
@@ -701,7 +701,7 @@ export class AssistantCards {
    const at=this.now();
    if(input.action==='read')this.writeReadAt(id,at,at);
    else {
-    const value=encodeMemoryPrivate(this.store,{...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
+    const value=JSON.stringify({...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
     const stale=this.store.db.prepare('SELECT 1 FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL AND stale=1 LIMIT 1').get(id)?1:0;
     const saved=this.store.db.prepare('INSERT INTO assistant_card_feedback(card_id,version,action,private_json,stale,created_at) VALUES(?,?,?,?,?,?)').run(id,row.current_version,input.action,value,stale,at);
     // A correction can refer to any version the owner has seen. Conservatively
@@ -851,7 +851,7 @@ export class AssistantCards {
   const sources=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
   const sourceHeads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
   const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
-  const contexts=hasTable('item_artifacts')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM item_artifacts WHERE kind='source_context_declaration'").get() as {c:number;u:string}:{c:0,u:''};
+  const contexts=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
   const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
   const materials=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_heads").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
   const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};

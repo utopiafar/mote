@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
-import {formatEvidenceRef,onboardingStartInputSchema,parseArtifactRef,parseEvidenceId,queryScopeSchema,
+import {formatEvidenceRef,onboardingStartInputSchema,parseArtifactRef,parseEvidenceId,queryScopeSchema,sourceContextPins,
  type FileCoverage,type OnboardingCounts,type OnboardingStartInput,type OnboardingStartResult,type OnboardingState,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import type {AssistantCards} from './assistant-cards.js';
 import {activityUpdate,assistantCardProposal,assistantCardQuoteIssue,assistantOriginalQuote,assistantOutputText as text,assistantWorkEvidenceRef,containsAssistantQuote,containsExactAssistantQuote,indexedAssistantWorkEvidence,
@@ -420,7 +420,7 @@ export class AssistantOnboarding {
   ]));
   const memoryRecords=this.reader.memories.readEvidence(memoryItems.flatMap(value=>value.evidenceIds));
   const pins=liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([sourceContextDependencies,...cards.map(card=>card.sourcePins),
-   ...this.materials.contextsForEvidence([...memoryRecords,...parents.values()]).map(context=>context.sourceContextDeclarations)]));
+   ...this.materials.contextsForEvidence([...memoryRecords,...parents.values()]).map(context=>sourceContextPins(context))]));
   const taskContext={
    turns:[],
    materials:[{ref,title:material.title,origin:material.origin,attributionContext:material.attributionContext,coverage,

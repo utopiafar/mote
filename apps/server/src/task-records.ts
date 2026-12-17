@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {operationStateSchema,type OperationState,type EvidenceDependencies} from '@mote/shared';
 import {z} from 'zod';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
-import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {addTaskEvidence,taskEvidenceSchemaInstallation,retireTaskRecordsSql,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import type {DatabaseSync} from 'node:sqlite';
@@ -97,7 +97,7 @@ export class TaskRecords {
       const prior=this.store.db.prepare('SELECT * FROM task_records WHERE request_id=?').get(requestId) as Row|undefined;
       if(prior){if(prior.request_hash!==hash)throw new StoreError('Task request ID was reused with different content',409);return metadata(prior);}
       const ids=taskEvidenceIds(this.store,dependencies);checkCurrent(assertCurrent,ids);
-      const encoded=encodeMemoryPrivate(this.store,payload);
+      const encoded=JSON.stringify(payload);
       const id=randomUUID(),now=this.now();
       // Meter actual inserted rows too, so future meter changes cannot silently
       // bypass atomicity. The savepoint rolls every row back on a failed write.
@@ -116,7 +116,7 @@ export class TaskRecords {
       const row=this.current(id,expectedRevision);if(row.kind!=='assistant.change'||row.state!=='waiting')throw new StoreError('Task input cannot be refreshed',409);
       const payload=this.normalize(input),dependencies=validateTaskDependencies(rawDependencies),ids=taskEvidenceIds(this.store,dependencies);
       checkCurrent(assertCurrent,ids);this.current(id,expectedRevision);
-      const encoded=encodeMemoryPrivate(this.store,payload),hash=sha256(canonicalRecipeJson({operationId:row.operation_id,kind:row.kind,input:payload,evidenceDependencies:dependencies}));
+      const encoded=JSON.stringify(payload),hash=sha256(canonicalRecipeJson({operationId:row.operation_id,kind:row.kind,input:payload,evidenceDependencies:dependencies}));
       this.store.db.prepare('UPDATE task_records SET input_json=?,request_hash=?,revision=revision+1,updated_at=? WHERE id=?').run(encoded,hash,this.now(),id);
       this.store.db.prepare('DELETE FROM task_evidence WHERE task_id=?').run(id);addTaskEvidence(this.store,id,ids);
       return this.get(id);
@@ -154,13 +154,13 @@ export class TaskRecords {
     return this.transaction(()=>{
       const row=this.current(id,expectedRevision);checkCurrent(assertCurrent,this.dependencies(id));this.current(id,expectedRevision);
       if(row.input_json===null)throw new StoreError('Task input is no longer available',409);
-      return decodeMemoryPrivate<T>(this.store,row.input_json);
+      return parseStoredJson<T>(row.input_json);
     },'read');
   }
   result<T>(id:string,expectedRevision:number,assertCurrent:AssertTaskCurrent):T|undefined{
     return this.transaction(()=>{
       const row=this.current(id,expectedRevision);checkCurrent(assertCurrent,this.dependencies(id));this.current(id,expectedRevision);
-      return row.result_json===null?undefined:decodeMemoryPrivate<T>(this.store,row.result_json);
+      return row.result_json===null?undefined:parseStoredJson<T>(row.result_json);
     },'read');
   }
   setState(id:string,expectedRevision:number,state:OperationState):TaskRecord{
@@ -180,7 +180,7 @@ export class TaskRecords {
       if(terminal(row.state))throw new StoreError('Task record is already finished',409);
       const ids=[...new Set([...this.dependencies(id),...taskEvidenceIds(this.store,dependencies)])].sort();
       checkCurrent(assertCurrent,ids);this.current(id,expectedRevision);
-      const encoded=encodeMemoryPrivate(this.store,this.normalize(result));
+      const encoded=JSON.stringify(this.normalize(result));
       this.store.db.prepare("UPDATE task_records SET result_json=?,state='succeeded',revision=revision+1,updated_at=? WHERE id=?").run(encoded,this.now(),id);
       addTaskEvidence(this.store,id,ids);
       return this.get(id);

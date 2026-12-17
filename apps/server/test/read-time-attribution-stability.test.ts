@@ -65,8 +65,7 @@ test('attributionContextSchema rejects read-time ambient fields while ambientCon
     ownerRelation:'unknown',
     basis:'owner_material',
     correction:{version:1,ownerRelation:'unknown'},
-    declarations:[{id:replyId,version:1,fingerprint:'b'.repeat(64)}],
-    ownerStatements:[{id:replyId,question:'Who spoke?',answer:'The owner.'}],
+    itemAnnotations:[{targetId:replyId,revision:1,fingerprint:'b'.repeat(64),note:'The owner.'}],
   };
   const ambient:AmbientContext={
     ownerIdentity:{version:1,fingerprint:'a'.repeat(64),canonicalName:'林舟',confirmed:true,personalMonologueIsOwner:true},
@@ -223,7 +222,7 @@ test('confirming OwnerIdentity preserves MaterialStore.input, conflict digest, c
     assert.equal(row.json.includes('"ownerIdentity"'),false);
   }
 
-  // Formal owner declaration (ownerStatements) MUST still change the input fingerprint.
+  // Formal owner annotation (itemAnnotations) MUST still change the input fingerprint.
   const latestA=node.materials.get(matA.id)!;
   const declared=node.materials.declareContext(latestA.id,latestA.revision,{id:randomUUID(),question:'Who spoke?',answer:'Only 林舟.'});
   assert.notEqual(node.materials.input(declared.ref,['material'])!.fingerprint,inputAfter.fingerprint);

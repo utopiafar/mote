@@ -1,4 +1,4 @@
-import {decodeMemoryJob,decodeMemoryBatch} from './plugins/memory-private-storage.js';
+import {decodeMemoryJob,decodeMemoryBatch} from './memory-pipeline.js';
 import {pageHash,queryWorkProgress,type WorkActivity,type WorkActivityCounts,type WorkActivityPage,type WorkArtifact,type WorkBranch,type WorkEvent,type WorkProgress,type WorkState,type WorkQueryEvent,type OperationSummary} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
@@ -562,7 +562,7 @@ export class ActivityProjection {
 
  private memoryGroupData(id:string){
   const group=this.memoryGroups().get(id);if(!group)return;
-  const jobs=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(JSON.stringify(group.jobIds)).map(row=>decodeMemoryJob(this.store,String(row.json)));
+  const jobs=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(JSON.stringify(group.jobIds)).map(row=>decodeMemoryJob(String(row.json)));
   return {jobs,sources:group.sources};
  }
 
@@ -577,7 +577,7 @@ export class ActivityProjection {
   for(const row of requests)if(sources.includes(String(row.source_id))&&row.auto_authorized)items.set(receiptKey(String(row.source_id),String(row.input_key)),[]);
   const pendingQuestion=this.pendingQuestionLookup();
   for(const job of jobs){
-   const batches=this.has('memory_batches')?this.store.db.prepare('SELECT json FROM memory_batches WHERE job_id=? ORDER BY idx').all(job.id).map(row=>decodeMemoryBatch(this.store,String(row.json))).filter(batch=>!batch.supersededBy?.length):[];
+   const batches=this.has('memory_batches')?this.store.db.prepare('SELECT json FROM memory_batches WHERE job_id=? ORDER BY idx').all(job.id).map(row=>decodeMemoryBatch(String(row.json))).filter(batch=>!batch.supersededBy?.length):[];
    operations.push('memory:'+job.id);job.evidenceIds.forEach(ref=>evidence.add(ref));job.memoryIds.forEach(ref=>memories.add(ref));
    const grants=job.automaticGrants??(job.automaticGrant?[job.automaticGrant]:[]);
    const pinByEvidence=new Map((job.materialInputs??[]).flatMap(pin=>pin.evidenceIds.map(ref=>[ref,pin] as const)));

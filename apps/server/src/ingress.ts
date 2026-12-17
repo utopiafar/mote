@@ -2,7 +2,7 @@ import {sourceItemSchema,type CaptureInput} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
-import {RecordContextStore,withoutOwnerDescription} from './record-context.js';
+import {ContextAnnotationStore,withoutOwnerDescription} from './context-annotations.js';
 import {IngestPipeline} from './ingest-pipeline.js';
 import {captureToIngestEnvelope,sourceItemToIngestEnvelope} from './ingest-adapters.js';
 
@@ -48,10 +48,10 @@ function fileAcknowledgement(ack:FileAck){return {...ack,receipt:fileReceipt(ack
 /** Owns the acknowledgement boundary for all three current physical stores.
  * In particular, a staged file upload has no receipt until commit succeeds. */
 export class IngressService {
-  private readonly recordContexts:RecordContextStore;
+  private readonly annotations:ContextAnnotationStore;
   readonly pipeline:IngestPipeline;
   constructor(private store:Store,private sources:SourceStore,private files:FileStore){
-    this.recordContexts=new RecordContextStore(store);
+    this.annotations=new ContextAnnotationStore(store);
     this.pipeline=new IngestPipeline(store.db);
   }
   private mirrorCapture(input:CaptureInput,id:string,blobHash?:string|null){
@@ -78,13 +78,13 @@ export class IngressService {
    * becomes an ordinary service. */
   usesRepositories(store:Store,sources:SourceStore,files:FileStore){return this.store===store&&this.sources===sources&&this.files===files;}
   async capture(input:CaptureInput,authorize?:()=>void){
-    const ack=await this.store.ingest(withoutOwnerDescription(input),result=>{authorize?.();this.recordContexts.bind(result.id,input.metadata?.ownerDescription,result.duplicate);});
+    const ack=await this.store.ingest(withoutOwnerDescription(input),result=>{authorize?.();this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);});
     this.store.captureReceived(input.deviceId);
     if(!ack.duplicate)this.mirrorCapture(input,ack.id,ack.blobHash);
     return {...ack,receipt:captureReceipt(ack)};
   }
   async captureSettled(inputs:CaptureInput[],authorize?:()=>void){
-    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.recordContexts.bind(result.id,inputs[index].metadata?.ownerDescription,result.duplicate));
+    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription));
     return committed.map((item,index)=>{
       if(item.result&&!item.result.duplicate)this.mirrorCapture(inputs[index]!,item.result.id,item.result.blobHash);
       return item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item;

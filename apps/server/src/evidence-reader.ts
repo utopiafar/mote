@@ -4,7 +4,7 @@ import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,attributionContextSchema,sourceContentTime,sourceContextPins,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
@@ -40,12 +40,12 @@ import {installAssistantCardMaterialVisibility} from './assistant-card-storage.j
 import type {projectWorkPage} from './assistant-understanding.js';
 import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
-const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
+const attributionMetadata=(context:AttributionContext)=>JSON.stringify(attributionContextMetadata(context));
 function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
   const strip=(value:AttributionContext|undefined)=>{
     if(!value)return null;
-    const {ownerAccount:_,sourceDeclaration:__,sourceContextDeclarations:___,sourceContextStatements:____,ownerRelation,basis,...rest}=value;
-    const materialOwned=basis==='owner_material'||Boolean(rest.correction)||Boolean(rest.materialDeclarations);
+    const {ownerAccount:_,sourceDeclaration:__,sourceContexts:___,ownerRelation,basis,...rest}=value;
+    const materialOwned=basis==='owner_material'||Boolean(rest.correction)||Boolean(rest.materialDeclarations)||Boolean(rest.itemAnnotations?.length);
     return {...rest,...(materialOwned?{ownerRelation,basis}:{})};
   };
   const a=strip(current),b=strip(recorded);
@@ -447,7 +447,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const src=hasTable('source_connections')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(json,'$.updatedAt')),'') AS u FROM source_connections").get() as {c:number;u:string}:{c:0,u:''};
     const heads=hasTable('source_heads')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(deleted),0) AS d FROM source_heads').get() as {c:number;d:number}:{c:0,d:0};
     const mats=hasTable('material_heads')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(retired),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_heads").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
-    const ctx=hasTable('item_artifacts')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM item_artifacts WHERE kind='source_context_declaration'").get() as {c:number;u:string}:{c:0,u:''};
+    const ctx=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
     const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
     const files=hasTable('file_versions')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_versions').get() as {c:number;r:number}:{c:0,r:0};
     const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
@@ -608,7 +608,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return true;
   }
   private memoryDeclarationsCurrent(evidence:Memory['evidence'],cache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
-    const pins=evidence.flatMap(value=>value.attributionContext?.sourceContextDeclarations??[]);
+    const pins=evidence.flatMap(value=>sourceContextPins(value.attributionContext));
     if(pins.length){
       if(cache){
         for(const pin of pins){
@@ -1164,7 +1164,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       try{if(row.materialRef!==undefined){if(typeof row.materialRef!=='string')throw Error();materialId=parseMaterialRef(row.materialRef).id;}}catch{complete=false;continue;}
       const member={id:row.id as string,...(materialId?{materialId}:{}),...(typeof row.sourceId==='string'?{sourceId:row.sourceId}:{}),...(attribution?.success?{attribution:attributionMetadata(attribution.data)}:{})};
       members.set(JSON.stringify(member),member);
-      if(attribution?.success)pins.push(attribution.data.sourceContextDeclarations??[]);
+      if(attribution?.success)pins.push(sourceContextPins(attribution.data));
     }
     const sourceContextDependencies=combineSourceContextDependencies(pins);
     const liveSourceContextDependencies=sourceContextDependencies.filter(pin=>sourceContextDependenciesCurrent(this.sources.contexts,[pin]));
@@ -1755,7 +1755,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const contexts=this.sourceContexts,current=contexts.identity(pin.sourceId);
         if(!current||current.version!==pin.version||current.fingerprint!==pin.fingerprint)throw new ContextToolError('attribution_context_changed','The source description changed. Discover its current sourceContextRef and restart; do not combine versions.','correct_arguments');
         const ownerRelation=source.ownerRelation??'unknown',basis=source.ownerRelation?'owner_source' as const:'default' as const;
-        return {attributionContext:{version:1,ownerRelation,basis,sourceContextDeclarations:[pin],sourceContextStatements:contexts.open([pin])}};
+        const opened=contexts.open([pin]);
+        return {attributionContext:{version:1,ownerRelation,basis,sourceContexts:opened.length?opened:[pin]}};
       },
       // listItems applies calendar overlap / authored-time semantics; do not replace planned time with capture time.
       sourceItems:async (args:Parameters<NonNullable<ContextReader['sourceItems']>>[0]&Range)=>{const page=sources.listItems(args),scope={...args};

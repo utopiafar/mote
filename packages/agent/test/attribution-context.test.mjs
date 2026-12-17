@@ -9,9 +9,11 @@ import {generatedMaterialPages,materialRef} from './material-page-fixture.mjs';
 const importId='638b031c-67a9-437d-a47d-3c3cf7fd16c2',replyId='a3350766-4f13-4f7d-915c-567bdf3ec191';
 function fixtureContext(id,instruction,answer='Only the narrator in the first paragraph is me.'){
  return {version:1,ownerRelation:'unknown',basis:'default',sourceDeclaration:{sourceId:'generated-source',version:2,ownerRelation:'unknown'},correction:{version:1,ownerRelation:'unknown'},
-  declarations:[{id:replyId,version:3,fingerprint:'b'.repeat(64)}],ownerStatements:[{id:replyId,question:'Which speaker is the owner?',answer}],
-  importDeclarations:[{id:importId,version:2,fingerprint:'a'.repeat(64),captureIds:[id]}],importStatements:[{id:importId,version:2,instruction,captureIds:[id]}],
-  recordContextDeclarations:[{captureId:id,version:1,fingerprint:'d'.repeat(64)}],recordContextStatements:[{captureId:id,version:1,description:'Generated exact record context, scoped to this original.'}]};
+  itemAnnotations:[
+   {targetId:id,revision:1,fingerprint:'d'.repeat(64),note:'Generated exact record context, scoped to this original.'},
+   {targetId:importId,revision:2,fingerprint:'a'.repeat(64),note:instruction},
+   {targetId:replyId,revision:3,fingerprint:'b'.repeat(64),note:answer},
+  ]};
 }
 async function open(t,context,extra={}){
  const fixture=generatedMaterialPages({text:'Generated narrator planned a walk. The outcome is unknown.'});
@@ -40,13 +42,12 @@ test('two catalog items and tiny material pages omit long statement prose withou
  const instruction='x'.repeat(12000),f=await open(t,{instruction});
  const catalog=await f.call('material_catalog',{limit:2});assert.equal(catalog.status,200);assert.equal(catalog.body.data.items.length,2);
  assert.ok(JSON.stringify(catalog.body).length<16000);assert.equal(JSON.stringify(catalog.body).includes(instruction),false);
- assert.deepEqual(catalog.body.data.items[0].attributionContext.importDeclarations,f.context.importDeclarations);
- assert.equal(catalog.body.data.items[0].attributionContext.recordContextStatements,undefined);
- assert.deepEqual(catalog.body.data.items[0].attributionContext.recordContextDeclarations,f.context.recordContextDeclarations);
+ assert.deepEqual(catalog.body.data.items[0].attributionContext.itemAnnotations,f.context.itemAnnotations.map(({note:_n,...pin})=>pin));
+ assert.equal(catalog.body.data.items[0].attributionContext.itemAnnotations.some(entry=>'note' in entry),false);
  assert.deepEqual(catalog.body.data.items[0].attributionContextLocator,{ref:materialRef});
  for(const length of [1,128]){const result=await f.call('material_read',{ref:materialRef,length});assert.equal(result.status,200);assert.ok(JSON.stringify(result.body).length<16000);assert.equal(JSON.stringify(result.body).includes(instruction),false);
   assert.equal(result.body.data.material.attributionContext.ownerRelation,'unknown');assert.deepEqual(result.body.data.spans[0].attributionContext.correction,f.context.correction);}
- const before=f.bridge.records.size,read=await pages(f.call,{ref:materialRef});assert.equal(read.text,JSON.stringify(f.context));assert.equal(JSON.parse(read.text).importStatements[0].instruction,instruction);
+ const before=f.bridge.records.size,read=await pages(f.call,{ref:materialRef});assert.equal(read.text,JSON.stringify(f.context));assert.equal(JSON.parse(read.text).itemAnnotations.find(entry=>entry.targetId===importId).note,instruction);
  assert.equal(f.bridge.records.size,before);assert.throws(()=>parseAnswer(JSON.stringify({answer:`Unread [${f.fixture.originals[0].id}]`,citationIds:[f.fixture.originals[0].id]}),f.bridge.records),/not retrieved/);
  assert.ok(f.bridge.evidenceDependencies.ids.includes(f.fixture.originals[0].id),'context participates in hidden lineage, not citation authority');
 });
@@ -118,7 +119,7 @@ test('source descriptions require discovery, read losslessly, strip prose from m
  const sourceId='generated:audio-source',description=('Generated calls belong to me; anonymous speakers remain unknown. 😀\\\n').repeat(200).slice(0,12000);
  let pin={sourceId,version:1,fingerprint:'c'.repeat(64)},available=true;
  const ref=()=>`source-context:${Buffer.from(sourceId).toString('base64url')}@${pin.version}#${pin.fingerprint}`;
- const context=()=>({version:1,ownerRelation:'unknown',basis:'default',sourceContextDeclarations:[pin],sourceContextStatements:[{sourceId,version:pin.version,description}]});
+ const context=()=>({version:1,ownerRelation:'unknown',basis:'default',sourceContexts:[{...pin,description}]});
  const reader={materialRead:async()=>{throw Error('Unexpected material operation in this source-only fixture');},search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async()=>[],devices:async()=>[],activity:async()=>({}),
   sources:async args=>({items:[{id:sourceId,name:'Generated recordings',sourceContextRef:ref(),descriptionPreview:description.slice(0,300)}],nextCursor:null}),
   sourceContext:async args=>{if(!available||args.sourceContextRef!==ref())throw Error('Source description changed');return {attributionContext:context()};}};
@@ -128,7 +129,7 @@ test('source descriptions require discovery, read losslessly, strip prose from m
  const capability=await call('capability_discover',{name:'sources'});assert.equal(capability.status,200);
  const discover=()=>call('capability_execute',{name:'sources',version:capability.body.data.version,argumentsJson:JSON.stringify({query:'calls'})});
  assert.equal((await discover()).status,200);const oldRef=ref();
- const read=await pages(call,{sourceContextRef:oldRef});assert.equal(JSON.parse(read.text).sourceContextStatements[0].description,description);
+ const read=await pages(call,{sourceContextRef:oldRef});assert.equal(JSON.parse(read.text).sourceContexts[0].description,description);
  assert.equal(bridge.records.size,0,'source metadata grants no original citation');assert.deepEqual(bridge.sourceContextDependencies,[pin]);
  pin={...pin,version:2,fingerprint:'d'.repeat(64)};assert.equal((await call('attribution_context',{sourceContextRef:oldRef})).status,400);
  assert.equal((await discover()).status,200);assert.equal(bridge.sourceContextDependencies.length,2,'a new discovery cannot erase the old disclosed dependency');
@@ -140,9 +141,9 @@ test('default source context pins fence projected originals across edits and cle
  const legacy=createHash('sha256').update(JSON.stringify([record.ocrText,record.provenance,record.fileEvidence])).digest('hex');
  const fingerprints=[];
  const contexts=[{version:1,ownerRelation:'unknown',basis:'default'},
-  {version:1,ownerRelation:'unknown',basis:'default',sourceContextDeclarations:[],sourceContextStatements:[]},
+  {version:1,ownerRelation:'unknown',basis:'default',sourceContexts:[]},
   ...[{version:1,description:'Generated narrator background'},{version:2,description:'Generated narrator background'},{version:3,description:''}].map(({version,description})=>({
-   version:1,ownerRelation:'unknown',basis:'default',sourceContextDeclarations:[{sourceId,version,fingerprint:String(version).repeat(64)}],sourceContextStatements:[{sourceId,version,description}]}))];
+   version:1,ownerRelation:'unknown',basis:'default',sourceContexts:[{sourceId,version,fingerprint:String(version).repeat(64),description}]}))];
  for(const attributionContext of contexts){
   const reader={...fixture.reader,evidence:async()=>[{...record,attributionContext}]};
   const bridge=await startBridge(reader,{question:'Generated default source lineage',evidenceIds:[record.id],evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}]},10);
@@ -157,7 +158,7 @@ test('default source context pins fence projected originals across edits and cle
 test('a record-only context changes the evidence fingerprint even with the default unknown owner relation',async t=>{
  const fixture=generatedMaterialPages({text:'Generated unchanged note'}),record=fixture.originals[0];
  const legacy=createHash('sha256').update(JSON.stringify([record.ocrText,record.provenance,record.fileEvidence])).digest('hex');
- const attributionContext={version:1,ownerRelation:'unknown',basis:'default',recordContextDeclarations:[{captureId:record.id,version:1,fingerprint:'d'.repeat(64)}],recordContextStatements:[{captureId:record.id,version:1,description:'Generated exact record context'}]};
+ const attributionContext={version:1,ownerRelation:'unknown',basis:'default',itemAnnotations:[{targetId:record.id,revision:1,fingerprint:'d'.repeat(64),note:'Generated exact record context'}]};
  const bridge=await startBridge({...fixture.reader,evidence:async()=>[{...record,attributionContext}]},{question:'Generated record context',evidenceIds:[record.id],evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}]},10);t.after(()=>bridge.close());
  assert.notEqual(bridge.seedEvidence[0].evidenceFingerprint,legacy);
 });

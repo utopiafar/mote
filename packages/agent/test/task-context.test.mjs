@@ -215,7 +215,7 @@ test('host derived-context dependencies are authorization metadata and never new
 
 test('large Memory catalogs and review drafts share exact declaration and source metadata without a host quota',async()=>{
  const {assembleContext}=await import('../dist/task-context.js');
- const context={version:1,ownerRelation:'unknown',basis:'default',sourceContextStatements:[{description:'Generated source declaration. '.repeat(80),version:1}]};
+ const context={version:1,ownerRelation:'unknown',basis:'default',sourceContexts:[{sourceId:'generated-src',version:1,fingerprint:'a'.repeat(64),description:'Generated source declaration. '.repeat(80)}]};
  const members=Array.from({length:24},(_,i)=>({key:String(i).padStart(64,'a'),id:'generated-'+i,offset:i*100,length:100,fingerprint:'f'.repeat(64),contextTime:'2026-10-01T00:00:00Z',attributionContext:context,state:'pending',memoryIds:[]}));
  const work={members,contextMembers:[],authorizedMembers:members.map(m=>({...m,scope:'generated'})),history:[],instruction:'Generated complete work contract'};
  const input={question:'Generated review',taskContext:{turns:[],memoryWork:work,untrustedMemoryDraft:'Generated draft. '.repeat(1100)}};

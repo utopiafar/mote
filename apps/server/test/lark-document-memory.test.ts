@@ -96,7 +96,7 @@ test('document body and bounded provider activity get separate formal evidence a
   const eventText=materials.read(eventMaterial.ref).text;
   assert.match(eventText,/"documentActivity"/);assert.match(eventText,/complete human event log/);assert.match(eventText,/not proof of the revision seen/);assert.match(eventText,/connector access/);
   assert.doesNotMatch(eventText,/generated-private-token|generated-private-username|originalMetadata/);
-  assert.equal(eventMaterial.attributionContext?.sourceContextStatements?.[0].description,'Generated shared documents; preserve each author and uncertainty.');
+  assert.equal(eventMaterial.attributionContext?.sourceContexts?.[0].description,'Generated shared documents; preserve each author and uncertainty.');
   const rows=store.db.prepare('SELECT material_id,required_json,binding_json,input_key,auto_authorized FROM material_memory_requests ORDER BY material_id').all();
   assert.equal(rows.length,2);
   const bodyRequest=rows.find(row=>row.material_id===bodyMaterial.id)!,eventRequest=rows.find(row=>row.material_id===eventMaterial.id)!;

@@ -21,7 +21,7 @@ import {TaskRecords,type TaskRecord} from './task-records.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import {addTaskEvidence,retireTaskRecordsSql,taskEvidenceIds} from './task-evidence.js';
 import type {MaterialStore} from './materials.js';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import type {RoutineInput,RoutineRef} from './assistant-routines.js';
 import type {BackgroundModelAuthorization} from './background-model-authorization.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
@@ -136,7 +136,7 @@ export class AssistantTasks implements BatchProductProjection {
  private scopeHash(scope:QueryScope){return sha256(canonicalRecipeJson(scope));}
  private saveScope(task:TaskRecord,scope:QueryScope,snapshot:string[]|null){
   const now=new Date().toISOString();
-  this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_task_scope',?,'',?,1,?,?)").run('ats:'+task.id,task.id,this.scopeHash(scope),JSON.stringify({snapshot_json:snapshot===null?null:encodeMemoryPrivate(this.store,snapshot)}),now,now);
+  this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_task_scope',?,'',?,1,?,?)").run('ats:'+task.id,task.id,this.scopeHash(scope),JSON.stringify({snapshot_json:snapshot===null?null:JSON.stringify(snapshot)}),now,now);
   this.steering?.registerTask(task);
  }
  private assertCurrent=(ids:readonly string[])=>{
@@ -271,7 +271,7 @@ export class AssistantTasks implements BatchProductProjection {
      turn.result.draft.input!==(frozen.instruction.archive?'current-archive-task':'current-instruction')||!isDeepStrictEqual(turn.result.draft.scope,frozen.request.scope)))return false;
    }
    if(!frozen.instruction?.archive&&(typeof scopeRow.snapshot_json!=='string'||
-    !isDeepStrictEqual((frozen.instruction?[]:this.discover(frozen.request.scope,Boolean(frozen.routine),Boolean(frozen.card)).snapshot),decodeMemoryPrivate<string[]>(this.store,scopeRow.snapshot_json))))return false;
+    !isDeepStrictEqual((frozen.instruction?[]:this.discover(frozen.request.scope,Boolean(frozen.routine),Boolean(frozen.card)).snapshot),parseStoredJson<string[]>(scopeRow.snapshot_json))))return false;
    const result=this.tasks.result<QueryResult>(task.id,task.revision,this.assertCurrent);
    if(result)assertSourceContextDependencies(this.contexts,result.sourceContextDependencies??[]);
    return true;
@@ -377,7 +377,7 @@ export class AssistantTasks implements BatchProductProjection {
  valid(step:ExecutionStep){const task=this.taskForOperation(step.operationId);return !task||step.input.batchId===this.currentBatch(task.operationId)&&this.current(task);}
  private archivePins(taskId:string):BatchEvidence|undefined{
   const row=this.store.db.prepare("SELECT json_extract(metadata_json,'$.snapshot_json') AS snapshot_json FROM item_artifacts WHERE id=? AND kind='assistant_task_scope'").get('ats:'+taskId);
-  return typeof row?.snapshot_json==='string'?decodeMemoryPrivate<BatchEvidence>(this.store,row.snapshot_json):undefined;
+  return typeof row?.snapshot_json==='string'?parseStoredJson<BatchEvidence>(row.snapshot_json):undefined;
  }
  frozenEvidence(step:ExecutionStep):BatchEvidence|undefined {
   const task=this.taskForOperation(step.operationId);
@@ -405,7 +405,7 @@ export class AssistantTasks implements BatchProductProjection {
     assertGrant();
     const dependencies=taskEvidenceIds(this.store,{version:1,complete:true,ids:evidenceIds});this.assertCurrent(dependencies);
     addTaskEvidence(this.store,task.id,dependencies);
-    if(!db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.snapshot_json',?),updated_at=? WHERE id=? AND kind='assistant_task_scope' AND json_extract(metadata_json,'$.snapshot_json') IS NULL").run(encodeMemoryPrivate(this.store,pins),new Date().toISOString(),'ats:'+task.id).changes)
+    if(!db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.snapshot_json',?),updated_at=? WHERE id=? AND kind='assistant_task_scope' AND json_extract(metadata_json,'$.snapshot_json') IS NULL").run(JSON.stringify(pins),new Date().toISOString(),'ats:'+task.id).changes)
      throw new StoreError('Assistant task selection was already settled',409);
     db.exec('COMMIT');
    }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}

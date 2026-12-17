@@ -8,7 +8,7 @@ export const FEATURE_INVENTORY_POLL_MS=60_000;
  * revision change retires only that collection; unrelated pages keep their
  * in-memory data until a later revision actually names them. */
 const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
- library:key=>/^\/api\/(library(\/|\?|$)|capture-browser(\/|\?|$)|captures(\/|\?|$)|materials(\/|\?|$)|files(\/|\?|$)|activity(\/|\?|$)|work-activity(\/|\?|$)|source-items(\/|\?|$)|sources\/|imports(\/|\?|$)|agent-view\/(materials|material-read|source-items)(\/|\?|$))/.test(key),
+ library:key=>/^\/api\/(library(\/|\?|$)|capture-browser(\/|\?|$)|captures(\/|\?|$)|materials(\/|\?|$)|annotations(\/|\?|$)|files(\/|\?|$)|activity(\/|\?|$)|work-activity(\/|\?|$)|source-items(\/|\?|$)|sources\/|imports(\/|\?|$)|agent-view\/(materials|material-read|source-items)(\/|\?|$))/.test(key),
  cards:key=>/^\/api\/(assistant-cards|assistant-notifications)(\/|\?|$)/.test(key),
  commitments:key=>/^\/api\/(assistant\/(commitments|goals)|todos)(\/|\?|$)/.test(key),
  matters:key=>/^\/api\/(assistant\/(matters|routines|workbench|tasks)|actions)(\/|\?|$)/.test(key),

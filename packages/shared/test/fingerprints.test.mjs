@@ -13,28 +13,25 @@ import {
 const sha = 'a'.repeat(64);
 const uuid = '11111111-1111-4111-8111-111111111111';
 
-test('hasMeaningfulAttribution covers all 12 persisted attribution fields and ignores default', () => {
+test('hasMeaningfulAttribution covers persisted attribution/annotation fields and ignores default', () => {
   assert.equal(hasMeaningfulAttribution(undefined), false);
   assert.equal(hasMeaningfulAttribution({ version: 1, ownerRelation: 'unknown', basis: 'default' }), false);
   assert.equal(hasMeaningfulAttribution({
     version: 1, ownerRelation: 'unknown', basis: 'default',
-    sourceContextDeclarations: [], sourceContextStatements: [],
-    recordContextDeclarations: [], recordContextStatements: [],
+    sourceContexts: [], itemAnnotations: [],
   }), false);
 
   const cases = [
     { version: 1, ownerRelation: 'owner', basis: 'owner_material' },
+    { version: 1, ownerRelation: 'owner', basis: 'default' },
+    { version: 1, ownerRelation: 'unknown', basis: 'owner_source' },
     { version: 1, ownerRelation: 'unknown', basis: 'default', correction: { version: 1, ownerRelation: 'owner' } },
     { version: 1, ownerRelation: 'unknown', basis: 'default', sourceDeclaration: { sourceId: 's1', version: 1, ownerRelation: 'owner' } },
     { version: 1, ownerRelation: 'unknown', basis: 'default', materialDeclarations: { items: [], total: 0, digest: sha } },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', declarations: [] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', ownerStatements: [] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', importDeclarations: [] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', importStatements: [] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', sourceContextDeclarations: [{ sourceId: 's1', version: 1, fingerprint: sha }] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', sourceContextStatements: [{ sourceId: 's1', version: 1, description: 'note' }] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', recordContextDeclarations: [{ captureId: uuid, version: 1, fingerprint: sha }] },
-    { version: 1, ownerRelation: 'unknown', basis: 'default', recordContextStatements: [{ captureId: uuid, version: 1, description: 'note' }] },
+    { version: 1, ownerRelation: 'unknown', basis: 'default', sourceContexts: [{ sourceId: 's1', version: 1, fingerprint: sha }] },
+    { version: 1, ownerRelation: 'unknown', basis: 'default', sourceContexts: [{ sourceId: 's1', version: 1, fingerprint: sha, description: 'note' }] },
+    { version: 1, ownerRelation: 'unknown', basis: 'default', itemAnnotations: [{ targetId: uuid, revision: 1, fingerprint: sha }] },
+    { version: 1, ownerRelation: 'unknown', basis: 'default', itemAnnotations: [{ targetId: uuid, revision: 1, fingerprint: sha, note: 'note' }] },
   ];
   for (const ctx of cases) {
     assert.equal(hasMeaningfulAttribution(ctx), true, JSON.stringify(ctx));

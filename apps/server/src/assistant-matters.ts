@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {matterTemplateSchema,queryScopeSchema,type OperationState,type QueryScope} from '@mote/shared';
 import {z} from 'zod';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {schemaObjectsExist} from './schema-installation.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 
@@ -171,12 +171,12 @@ export class AssistantMatters {
   }
   private payload(row:MatterRow):MatterPayload{
     let decoded:unknown;
-    try{decoded=decodeMemoryPrivate(this.store,row.json);}catch{throw new StoreError('Stored matter is unavailable',409);}
+    try{decoded=parseStoredJson(row.json);}catch{throw new StoreError('Stored matter is unavailable',409);}
     const parsed=matterPayloadSchema.safeParse(decoded);
     if(!parsed.success)throw new StoreError('Stored matter is unavailable',409);
     return parsed.data;
   }
-  private encode(payload:MatterPayload){return encodeMemoryPrivate(this.store,matterPayloadSchema.parse(payload));}
+  private encode(payload:MatterPayload){return JSON.stringify(matterPayloadSchema.parse(payload));}
   private matter(row:MatterRow):Matter{
     const parsed=matterSchema.safeParse({...this.payload(row),id:row.id,state:row.state,revision:row.revision,
       createdAt:row.created_at,updatedAt:row.updated_at,archivedAt:row.archived_at});

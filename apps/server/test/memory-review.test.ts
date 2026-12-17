@@ -16,7 +16,7 @@ import {MemoryPipeline} from '../src/memory-pipeline.js';
 import {memorySchema,memoryReviewReceiptSchema} from '../src/memory-schema.js';
 import {MemoryStrategies} from '../src/memory-strategies.js';
 import {SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
-import {decodeMemoryPrivate} from '../src/plugins/memory-private-storage.js';
+import {parseStoredJson} from '../src/private-storage.js';
 
 const id=randomUUID();
 const draft=()=>({answer:JSON.stringify({memories:[{title:'Untrusted candidate',statement:`Proposed meeting [${id}]`,uncertainty:'Outcome unknown',admission:{layer:'observation',attribution:'observed',reason:'Model says low risk',scope:'Generated'},evidenceIds:[id],evidence:[{id,quote:'Meeting proposed'}]}]}),citations:[{id,capturedAt:'2026-09-01T00:00:00Z',appName:'Generated',excerpt:'Meeting proposed'}],trace:[],runId:randomUUID()});
@@ -86,7 +86,7 @@ for(const changedDeletion of [false,true])test(`direct publication rollback ${ch
  const failed=await pipeline.run(pipeline.create({evidenceIds:[original.id],recipes:[SINGLE_PASS_PERSONAL_RECIPE]}).id);
  assert.equal(failed.status,'failed');assert.equal(memories.list().length,0);assert.equal(extractions,1);assert.equal(reviews,0);
  const output=store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(failed.batches[0].id)!;
- const saved=decodeMemoryPrivate<{reviewReceipt:unknown}>(store,JSON.parse(String(output.json)).private),receipt=memoryReviewReceiptSchema.parse(saved.reviewReceipt);
+ const saved=parseStoredJson<{reviewReceipt:unknown}>(JSON.parse(String(output.json)).private),receipt=memoryReviewReceiptSchema.parse(saved.reviewReceipt);
  assert.equal(receipt.decision,'not_required');assert.equal(receipt.validation,'host-evidence@1');assert.equal(receipt.reviewRunId,undefined);
  assert.equal(memoryReviewReceiptSchema.safeParse({...receipt,reviewRunId:'invented-review'}).success,false);
  assert.equal(memoryReviewReceiptSchema.safeParse({...receipt,strategy:undefined}).success,false);

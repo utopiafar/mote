@@ -9,9 +9,7 @@ const bumpBase=`UPDATE projection_revisions SET value=value+1 WHERE name='${IDEA
 const bumpStarted=`UPDATE projection_revisions SET value=value+1 WHERE name='${IDEAS_STARTED_REVISION}';`;
 
 const IDEAS_ARTIFACT_KINDS=[
-  'source_context_declaration',
   'ctx_artifact',
-  'material_owner_decl',
   'material_mem_revocation',
   'image_input',
   'image_product',
@@ -54,9 +52,7 @@ const ALWAYS_BASE_TABLES=[
   'memory_input_authorizations',
   'material_memory_requests',
   'memory_input_plans',
-  'import_owner_declarations',
-  'capture_import_declarations',
-  'record_context_declarations',
+  'context_annotations',
   'conversation_retired_roots',
 ] as const;
 

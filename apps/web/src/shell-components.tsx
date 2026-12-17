@@ -11,6 +11,7 @@ import {Loading,MoteMark} from './Loading';
 import {fetchCachedThumbnail} from './media-cache';
 import {useViewActive} from './view-activity';
 import {recordDescriptions} from './note-material-render';
+import {ItemAnnotationEditor} from './AttributionContext';
 import {formatEvidenceRef,moteConversationSourceId,parseDeepLinkHash} from '@mote/shared';
 import {memorySourceRoute} from './memory-source-route';
 import {evidenceLocation,readEvidenceLocation} from './plugins/reader/evidence-route';
@@ -545,6 +546,7 @@ export function EvidenceDialog({
                 <div><dt>{moteText("状态")}</dt><dd><EvidenceState/>{capture.source === 'screen' && ocr && <div className="evidence-ocr-status" role="status"><span className={`badge ${ocr.tone}`}>{ocr.label}</span>{ocr.tone!=='green'&&<p>{ocr.description}</p>}</div>}</dd></div>
                 {descriptions.length>0&&<div><dt>{moteText("资料说明")}</dt><dd>{descriptions.map(text=><p key={text} className="evidence-description">{text}</p>)}</dd></div>}
               </dl>
+              {capture.revisionState!=='historical'&&detailsOpen&&<ItemAnnotationEditor key={capture.id} api={api} itemId={capture.id} context={capture.attributionContext} onSaved={()=>{resources(api).invalidate(key=>key.startsWith(`/api/capture-browser/${encodeURIComponent(capture.id)}`)||key.startsWith('/api/materials'));}}/>}
               {capture.blobHash&&capture.revisionState!=='historical'&&detailsOpen&&<ImageProgress api={api} id={capture.id}/>}
               {presentation?.nativeFile&&<div ref={setFileDetailsTarget}/>}
               <details className="reader-source-details"><summary>{moteText("技术详情")}</summary>{presentation?.nativeFile&&readableText&&<pre>{readableText}</pre>}<dl>

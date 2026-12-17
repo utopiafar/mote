@@ -137,15 +137,15 @@ test('question payloads, dependencies, reply receipts and material declarations 
  const {store,id,questions,provider,input}=await fixture(t);questions.register(provider);const question=questions.create(provider,input);await questions.reply(question.id,answer(1));
  const materials=new MaterialStore(store),material=materials.publish({id:materialId('generated','ledger'),kind:'mote.file',schemaVersion:1,title:'Generated ledger material',origin:{sourceId:'generated',externalId:'ledger'},members:[{id:'original',kind:'capture',ref:'capture:'+id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated original without person identifiers.',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  materials.declareContext(material.id,material.revision,{id:question.id,question:'Generated source question',answer:'Generated owner declaration'});store.logicalBytes();
- for(const table of ['owner_questions','owner_question_dependencies','owner_question_replies','material_owner_declarations'])assert.ok(store.tableBytes(table)>0,table);
- const before=store.tableBytes('owner_questions');store.delete(id);assert.ok(store.tableBytes('owner_questions')<before,'private retirement updates ledger immediately');assert.equal(store.tableBytes('material_owner_declarations'),0,'forgotten material declaration is accounted on cascade');
+ for(const table of ['owner_questions','owner_question_dependencies','owner_question_replies','context_annotations'])assert.ok(store.tableBytes(table)>0,table);
+ const before=store.tableBytes('owner_questions');store.delete(id);assert.ok(store.tableBytes('owner_questions')<before,'private retirement updates ledger immediately');assert.equal(store.tableBytes('context_annotations'),0,'forgotten material declaration is accounted on cascade');
 });
 
 test('material declarations survive reopen without changing attribution identity, and material forgetting scrubs anchorless questions',async t=>{
  const {store,questions,provider,input}=await fixture(t);const materials=new MaterialStore(store),material=materials.publish({id:materialId('generated','private-declaration'),kind:'mote.file',schemaVersion:1,title:'Generated private material',origin:{sourceId:'generated',externalId:'private-declaration'},members:[],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated unanchored original.',memberIds:[]}],coverage:{state:'complete'},artifacts:[{key:'body',state:'ready'}],fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  const id=randomUUID(),updated=materials.declareContext(material.id,material.revision,{id,question:'Generated private declaration question',answer:'Generated private owner declaration'});
- const restarted=new MaterialStore(store);assert.equal(restarted.get(material.id)!.revision,updated.revision);assert.equal(restarted.get(material.id)!.attributionContext?.ownerStatements?.[0].answer,'Generated private owner declaration');
- const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/Generated question|Private provider context/);assert.equal(host.get(question.id).state,'obsolete');assert.equal(store.db.prepare('SELECT count(*) n FROM material_owner_declarations').get()!.n,0);
+ const restarted=new MaterialStore(store);assert.equal(restarted.get(material.id)!.revision,updated.revision);assert.equal(restarted.get(material.id)!.attributionContext?.itemAnnotations?.[0].note,'Generated private owner declaration');
+ const host=new OwnerQuestions(store);host.register(provider);const question=host.create(provider,{...input,materialId:material.id,materialRef:updated.ref,dependencyIds:[]});restarted.forget(material.id);const forgotten=String(store.db.prepare('SELECT json FROM owner_questions WHERE id=?').get(question.id)!.json);assert.doesNotMatch(forgotten,/Generated question|Private provider context/);assert.equal(host.get(question.id).state,'obsolete');assert.equal(store.db.prepare('SELECT count(*) n FROM context_annotations').get()!.n,0);
 });
 
 test('non-destructive material evidence invalidation retires open questions while preserving answered questions and declarations',async t=>{
@@ -163,5 +163,5 @@ test('non-destructive material evidence invalidation retires open questions whil
  store.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(anchorIds[0]);
  assert.equal(host.get(openQ.id).state,'obsolete','unanswered questions still retire when evidence updates');
  assert.equal(host.get(answeredQ.id).state,'answered','already-answered questions remain historical snapshots');
- assert.equal(store.db.prepare('SELECT count(*) n FROM material_owner_declarations WHERE id=?').get(answeredQ.id)!.n,1,'owner declarations are preserved across non-destructive invalidation');
+ assert.equal(store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(material.id)!.n,1,'owner annotations are preserved across non-destructive invalidation');
 });

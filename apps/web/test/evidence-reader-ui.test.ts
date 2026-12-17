@@ -120,8 +120,8 @@ test('an owner-confirmed speaker name remains visible above the exact speech bod
 test('the aside shows only declared descriptions and no conversation list',async t=>{
  const other='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',materialRef='material:mat_'+'c'.repeat(64)+'@'+'d'.repeat(64);
  const capture:Capture={...generated,memoryMaterialRef:materialRef,attributionContext:{
-  recordContextDeclarations:[{captureId:id,version:1,fingerprint:'e'.repeat(64)}],
-  recordContextStatements:[{captureId:id,version:1,description:'Generated owner description\nsecond line'},{captureId:other,version:1,description:'Undeclared generated description'}]}};
+  version:1,ownerRelation:'unknown',basis:'default',
+  itemAnnotations:[{targetId:id,revision:1,fingerprint:'e'.repeat(64),note:'Generated owner description\nsecond line'},{targetId:other,revision:0,fingerprint:'bad',note:'Undeclared generated description'}]}};
  const {document:d}=await fixture(t,capture);await openDetails(d);await settle();
  assert.deepEqual(Array.from(factRow(d,'资料说明')!.querySelectorAll('dd p')).map(item=>item.textContent),['Generated owner description\nsecond line']);
  assert.equal(factRow(d,'引用它的对话'),undefined);

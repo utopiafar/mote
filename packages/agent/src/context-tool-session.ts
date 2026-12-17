@@ -24,7 +24,7 @@ import {extractionSeedScopeValid} from './extraction-seed-scope.js';
 import {randomBytes,createHash} from "node:crypto";
 import type {BridgeToolHandler,PreparedToolDelivery,PrepareToolDelivery} from "./bridge-contracts.js";
 import { displayTime } from './time.js';
-import {sourceSchema,documentSchema,sourceContentTime,ambientContextSchema,attributionContextSchema,isNonEmptyAmbientContext,sourceContextDeclarationSchema,type SourceContextDeclaration} from '@mote/shared';
+import {sourceSchema,documentSchema,sourceContentTime,ambientContextSchema,attributionContextSchema,isNonEmptyAmbientContext,sourceContextDeclarationSchema,sourceContextPins,type SourceContextDeclaration} from '@mote/shared';
 import type {
   ContextReader,
   ContextRecord,
@@ -206,7 +206,7 @@ export async function createContextToolSession(
         if(sourceId.length>0&&sourceId.length<=128&&Number.isSafeInteger(version)){state().discoveredSourceContexts.add(ref);rememberSourcePin({sourceId,version,fingerprint:match[3]});}}
     }
     const attribution=attributionContextSchema.safeParse(row.attributionContext);
-    if(attribution.success)for(const pin of attribution.data.sourceContextDeclarations??[]){if(!bounds.isLiveSourceContextPin||bounds.isLiveSourceContextPin(pin))rememberSourcePin(pin);}
+    if(attribution.success)for(const pin of sourceContextPins(attribution.data)){if(!bounds.isLiveSourceContextPin||bounds.isLiveSourceContextPin(pin))rememberSourcePin(pin);}
     for(const [key,item] of Object.entries(row))if(key!=='attributionContext'&&key!=='ambientContext')rememberSourceContexts(item,mayDiscover);
   };
   canonical.disclosedIds=new Set([...(bounds.conversation?.evidenceDependencies?.ids??[]),...(bounds.contextEvidenceDependencies?.ids??[]),...(bounds.derivedContextEvidenceIds??[])]);
@@ -421,7 +421,7 @@ export async function createContextToolSession(
         if(sourcePins.length&&!reader.sourceContext)throw hostError('Delegated source description validation is unavailable');
         for(const pin of sourcePins){const ref=`source-context:${Buffer.from(pin.sourceId).toString('base64url')}@${pin.version}#${pin.fingerprint}`;
           const opened=await reader.sourceContext!({...range({},bounds),sourceContextRef:ref});
-          if(!opened.attributionContext.sourceContextDeclarations?.some(current=>JSON.stringify(current)===JSON.stringify(pin)))throw hostError('Delegated source description is no longer current');
+          if(!sourceContextPins(opened.attributionContext).some(current=>JSON.stringify(current)===JSON.stringify(pin)))throw hostError('Delegated source description is no longer current');
         }
         const value=attributionMetadataResponse({source:'untrusted_delegated_result',data:result.data,evidence:delivered,toolUsage:toolUsage()});
         const serialized=JSON.stringify(value);

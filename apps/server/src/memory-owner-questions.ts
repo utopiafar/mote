@@ -22,18 +22,17 @@ const context=(record:OwnerQuestionRecord)=>record.context as Context;
 /** Memory is one trusted provider of the shared owner-question host.
  * Reading, model interpretation and explicit continuation keep their existing owners. */
 export function installMemoryOwnerQuestions({questions,continuations,materials,store,query}:{questions:OwnerQuestionsPort;continuations:MemoryOwnerContinuationPort;materials:MaterialStore;store:Store;query:(input:QueryInput)=>Promise<QueryResult>}){
- // This provider owns declarations derived from its question, including erasure.
+ // Drop legacy material_owner_decl retirement trigger; answers now live in context_annotations.
  const own=!store.db.isTransaction;
  if(own)store.db.exec('BEGIN IMMEDIATE');
- try{store.db.exec("CREATE TRIGGER IF NOT EXISTS memory_owner_declaration_retired AFTER UPDATE OF json ON owner_questions WHEN json_extract(new.json,'$.state')='obsolete' BEGIN DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision=new.id; END;");if(own)store.db.exec('COMMIT');}
+ try{store.db.exec('DROP TRIGGER IF EXISTS memory_owner_declaration_retired;');if(own)store.db.exec('COMMIT');}
  catch(error){if(own&&store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
- store.db.exec("DELETE FROM item_artifacts WHERE kind='material_owner_decl' AND revision IN (SELECT id FROM owner_questions WHERE json_extract(json,'$.state')='obsolete')");
  const validateOne=(record:OwnerQuestionRecord)=>{
   try{
    const scope=context(record);
    if(scope.continuationId){
     const material=scope.currentRef&&materials.get(parseMaterialRef(scope.currentRef).id);
-    if(!material||material.ref!==scope.currentRef||!material.attributionContext?.ownerStatements?.some(statement=>statement.id===record.question.id))return false;
+    if(!material||material.ref!==scope.currentRef||!material.attributionContext?.itemAnnotations?.some(entry=>entry.targetId===material.id))return false;
     const job=continuations.read(scope.continuationId);if(job.status==='cancelled')return false;
     continuations.assertCurrent(scope.continuationId,scope.currentRef!,scope.currentEvidenceIds??[]);return true;
    }

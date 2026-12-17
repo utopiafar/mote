@@ -113,7 +113,7 @@ test('real server round-trip preserves original, description, owner addition and
     assert.equal(read.ocrText, addition);
     assert.equal(read.metadata.noteOrigin.text, quoted);
     assert.deepEqual(read.metadata.attachments, [attachment]);
-    assert.equal(read.attributionContext.recordContextStatements[0].description, description);
+    assert.equal(read.attributionContext.itemAnnotations[0].note, description);
     assert.equal(read.metadata.ownerDescription, undefined, 'description never leaks into the default metadata');
   } finally {
     controller.dispose();

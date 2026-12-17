@@ -169,7 +169,7 @@ test('Codex App Server exchanges scoped tools, validates citations and leaves no
 });
 test('Codex native attribution tool transports a bounded current context page without citing its hidden originals',async t=>{
   const root=await fake(t,'attribution-context'),fixture=generatedMaterialPages();
-  const ctx={version:1,ownerRelation:'unknown',basis:'default',importDeclarations:[{id:record.id,version:1,fingerprint:'a'.repeat(64),captureIds:[fixture.originals[0].id]}],importStatements:[{id:record.id,version:1,captureIds:[fixture.originals[0].id],instruction:'Generated original narrator scope. '.repeat(500).slice(0,12000)}]};fixture.material.attributionContext=ctx;
+  const ctx={version:1,ownerRelation:'unknown',basis:'default',itemAnnotations:[{targetId:fixture.originals[0].id,revision:1,fingerprint:'a'.repeat(64),note:'Generated original narrator scope. '.repeat(500).slice(0,12000)}]};fixture.material.attributionContext=ctx;
   fixture.reader.sourceContext=async()=>{throw Error('Unexpected source-context read in material locator fixture');};
   const agent=createAgent({reader:fixture.reader,protocol:'codex-app-server',model:'fixture',agentTimeoutMs:5000});t.after(()=>agent.close());
   const answer=await agent.query({question:'Read generated host attribution'}),rpc=(await readFile(join(root,'rpc.ndjson'),'utf8')).trim().split('\n').map(JSON.parse);

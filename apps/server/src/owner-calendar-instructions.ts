@@ -5,7 +5,7 @@ import type {Actions} from './actions.js';
 import type {ConversationRepository} from './plugins/central-contracts.js';
 import {currentInstructionHash} from './assistant-current-instruction.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
-import {decodeMemoryPrivate,encodeMemoryPrivate} from './plugins/memory-private-storage.js';
+import {parseStoredJson} from './private-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 type History=NonNullable<QueryInput['historyContext']>;
@@ -35,8 +35,8 @@ const payloadHash=(action:Pick<ActionProposal,'kind'|'event'|'target'|'related'>
  * and semantic proposals are private preparation, never executable grants. */
 export class OwnerCalendarInstructions {
  constructor(private store:Store,private actions:Actions,private authority:OwnerCalendarAuthority,private targetIdentity:(target:CentralConnectorActionTarget)=>ActionPluginProvider['identity']|undefined){}
- private read(messageId:string){const row=this.store.db.prepare('SELECT json FROM action_meta WHERE key=?').get(key(messageId));return row?decodeMemoryPrivate<OwnerReceipt>(this.store,JSON.parse(String(row.json)).private):undefined;}
- private save(receipt:OwnerReceipt){this.store.db.prepare('INSERT INTO action_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json').run(key(receipt.messageId),JSON.stringify({private:encodeMemoryPrivate(this.store,receipt)}));}
+ private read(messageId:string){const row=this.store.db.prepare('SELECT json FROM action_meta WHERE key=?').get(key(messageId));return row?parseStoredJson<OwnerReceipt>(JSON.parse(String(row.json)).private):undefined;}
+ private save(receipt:OwnerReceipt){this.store.db.prepare('INSERT INTO action_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json').run(key(receipt.messageId),JSON.stringify({private:JSON.stringify(receipt)}));}
  private atomic<T>(work:()=>T){const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=work();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
  private message(receipt:OwnerReceipt){
   const message=this.authority.conversations.message(receipt.messageId);

@@ -272,7 +272,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   for(const request of requests){assert.equal(request.requiredSkill,'document-import');assert.equal(request.taskId,'import');assert.equal(request.taskVersion,'1');assert.equal(request.inputPaths.length,1);assert.equal(request.archive,undefined);assert.equal(request.memory,undefined);}
   assert.equal(source.observedAt,requests[0].importedAt);
   const {MaterialStore}=await import('../src/materials.js'),context=new MaterialStore(store).contextForEvidence(store.evidence(done.captureIds)[0]);
-  assert.equal(context.importStatements?.[0].instruction,instruction);assert.equal(context.ownerRelation,'unknown');
+  assert.equal(context.itemAnnotations?.[0].note,instruction);assert.equal(context.ownerRelation,'unknown');
 });
 
 test('a cancelled import cannot publish a late manifest from the HTTP fixture',{timeout:30000},async t=>{
