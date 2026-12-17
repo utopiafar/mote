@@ -794,11 +794,102 @@ export class ActivityProjection {
  }
 
  detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const rawQueryId=id.startsWith('query:')?id.slice(6):undefined;if(rawQueryId&&this.has('query_runs')&&this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(rawQueryId))work=this.queryRun(rawQueryId);else {const group=/^memory(?::|-import:|-sources?:)/.test(id)?this.memoryGroupData(id):undefined;work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
+
+ /** Trace a single subject item across the 5 canonical pipeline stages
+  * (`transcribe -> index -> memory -> followup -> insight`), aggregating `jobs`
+  * plus remaining domain queue tables and exposing `blockedReason` and backoff `nextRunAt`. */
+ traceSubjectItem(subjectItemId:string):SubjectPipelineTrace {
+  const db=this.store.db;
+  const stages:Record<SubjectPipelineStage,{stage:SubjectPipelineStage;state:string;attempts:number;blockedReason:string|null;nextRunAt:string|null;jobIds:string[];updatedAt:string|null}>={
+   transcribe:{stage:'transcribe',state:'not_started',attempts:0,blockedReason:null,nextRunAt:null,jobIds:[],updatedAt:null},
+   index:{stage:'index',state:'not_started',attempts:0,blockedReason:null,nextRunAt:null,jobIds:[],updatedAt:null},
+   memory:{stage:'memory',state:'not_started',attempts:0,blockedReason:null,nextRunAt:null,jobIds:[],updatedAt:null},
+   followup:{stage:'followup',state:'not_started',attempts:0,blockedReason:null,nextRunAt:null,jobIds:[],updatedAt:null},
+   insight:{stage:'insight',state:'not_started',attempts:0,blockedReason:null,nextRunAt:null,jobIds:[],updatedAt:null},
+  };
+  const rank=(s:string)=>s==='failed'?5:s==='blocked'?4:s==='running'?3:s==='waiting'||s==='queued'?2:s==='succeeded'||s==='completed'||s==='skipped'?1:0;
+  const iso=(v:unknown)=>typeof v==='number'&&v>0?new Date(v).toISOString():typeof v==='string'&&v?v:null;
+  const merge=(stage:SubjectPipelineStage,info:{state:string;attempts?:number;error?:string|null;nextRunAt?:unknown;jobId?:string;updatedAt?:unknown})=>{
+   const cur=stages[stage];
+   if(info.jobId&&!cur.jobIds.includes(info.jobId))cur.jobIds.push(info.jobId);
+   cur.attempts=Math.max(cur.attempts,Number(info.attempts??0));
+   const upd=iso(info.updatedAt);
+   if(upd&&(!cur.updatedAt||upd>cur.updatedAt))cur.updatedAt=upd;
+   if(rank(info.state)>=rank(cur.state)){
+    cur.state=info.state;
+    if(info.error)cur.blockedReason=String(info.error);
+    else if(info.state==='succeeded'||info.state==='completed')cur.blockedReason=null;
+    const nxt=iso(info.nextRunAt);
+    cur.nextRunAt=(info.state==='waiting'||info.state==='queued'||info.state==='blocked')?nxt:null;
+   }
+  };
+  const classifyKind=(kind:string):SubjectPipelineStage|undefined=>{
+   const k=kind.toLowerCase();
+   if(k.includes('file')||k.includes('transcrib')||k.includes('asr')||k.includes('ocr')||k.includes('media')||k.includes('image'))return 'transcribe';
+   if(k.includes('index')||k.includes('embed')||k.includes('material.publish')||k.includes('chunk'))return 'index';
+   if(k.includes('memory'))return 'memory';
+   if(k.includes('assistant')||k.includes('followup')||k.includes('batch.item')||k.includes('idea')||k.includes('goal'))return 'followup';
+   if(k.includes('insight'))return 'insight';
+   return undefined;
+  };
+  if(this.has('jobs')){
+   const cols=(db.prepare('PRAGMA table_info(jobs)').all() as Array<{name:string}>).map(c=>c.name);
+   if(cols.includes('subject_item_id')){
+    const rows=db.prepare('SELECT id,kind,state,attempts,error,available_at,updated_at FROM jobs WHERE subject_item_id=? ORDER BY updated_at ASC').all(subjectItemId) as Array<{id:string;kind:string;state:string;attempts:number;error:string|null;available_at:number|null;updated_at:number|null}>;
+    for(const r of rows){
+     const stage=classifyKind(r.kind);
+     if(stage)merge(stage,{state:r.state,attempts:r.attempts,error:r.error,nextRunAt:r.available_at,jobId:r.id,updatedAt:r.updated_at});
+    }
+   }
+  }
+  if(this.has('file_jobs')){
+   const row=db.prepare('SELECT state,attempts,error,available_at FROM file_jobs WHERE capture_id=?').get(subjectItemId) as {state:string;attempts:number;error:string|null;available_at:number}|undefined;
+   if(row)merge('transcribe',{state:row.state==='complete'?'succeeded':row.state,attempts:row.attempts,error:row.error,nextRunAt:row.available_at,jobId:`file:${subjectItemId}`});
+  }
+  if(this.has('assistant_change_work')){
+   const rows=db.prepare('SELECT task_id,last_at,needs_review,started_batch FROM assistant_change_work WHERE capture_id=? OR material_id=?').all(subjectItemId,subjectItemId) as Array<{task_id:string;last_at:number;needs_review:number;started_batch:string|null}>;
+   for(const r of rows){
+    merge('followup',{state:r.needs_review?'blocked':r.started_batch?'running':'waiting',jobId:r.task_id,updatedAt:r.last_at});
+   }
+  }
+  const ordered=Object.values(stages);
+  const blocked=ordered.find(s=>s.state==='blocked'||s.state==='failed');
+  return {
+   subjectItemId,
+   overallState:blocked?blocked.state:ordered.some(s=>s.state==='running')?'running':ordered.some(s=>s.state==='waiting'||s.state==='queued')?'waiting':ordered.some(s=>s.state==='succeeded'||s.state==='completed')?'completed':'not_started',
+   blockedReason:blocked?.blockedReason??null,
+   nextRunAt:ordered.find(s=>s.nextRunAt)?.nextRunAt??null,
+   stages:ordered,
+  };
+ }
+}
+
+export type SubjectPipelineStage='transcribe'|'index'|'memory'|'followup'|'insight';
+export interface SubjectPipelineTrace {
+ readonly subjectItemId:string;
+ readonly overallState:string;
+ readonly blockedReason:string|null;
+ readonly nextRunAt:string|null;
+ readonly stages:readonly {
+  readonly stage:SubjectPipelineStage;
+  readonly state:string;
+  readonly attempts:number;
+  readonly blockedReason:string|null;
+  readonly nextRunAt:string|null;
+  readonly jobIds:readonly string[];
+  readonly updatedAt:string|null;
+ }[];
 }
 
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){
  const owner=(request:FastifyRequest)=>{if(isCollector(request))throw new StoreError('Owner access required',403);};
- app.get('/api/work-activity',async request=>{owner(request);return activity.page(z.object({state:z.enum(['active','running','waiting','attention','completed']).optional(),kind:z.enum(['image','capture','file','workflow','memory','import','query','insight','embedding','material-index','recording-sync','material-organizer']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query));});
+ app.get('/api/work-activity',async request=>{
+  owner(request);
+  const q=z.object({state:z.enum(['active','running','waiting','attention','completed']).optional(),kind:z.enum(['image','capture','file','workflow','memory','import','query','insight','embedding','material-index','recording-sync','material-organizer']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional(),subjectItemId:z.string().min(1).max(256).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query);
+  if(q.subjectItemId)return activity.traceSubjectItem(q.subjectItemId);
+  return activity.page(q);
+ });
+ app.get('/api/work-activity/subject/:subjectItemId',async request=>{owner(request);const {subjectItemId}=z.object({subjectItemId:z.string().min(1).max(256)}).parse(request.params);return activity.traceSubjectItem(subjectItemId);});
  app.get('/api/work-activity/:id/memory-results',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(20)}).strict().parse(request.query);return activity.memoryResults(z.object({id:z.string().min(1).max(512)}).parse(request.params).id,cursor,limit);});
  app.get('/api/work-activity/:id',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),limit:z.coerce.number().int().min(1).max(100).default(50)}).strict().parse(request.query);return activity.detail(z.object({id:z.string().min(1).max(512)}).parse(request.params).id,cursor,limit);});
 }

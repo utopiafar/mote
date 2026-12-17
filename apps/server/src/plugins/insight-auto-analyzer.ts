@@ -1,3 +1,4 @@
+import { scheduler } from '../scheduler.js';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ProviderFailure, type PluginConfigurationField } from '@mote/shared';
@@ -140,7 +141,7 @@ export class InsightAutoAnalyzer {
   private readonly disposeHandler: () => Promise<void>;
   private schemaReady = false;
   private closed = false;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: InsightAutoAnalyzerOptions) {
@@ -226,10 +227,7 @@ export class InsightAutoAnalyzer {
 
     if (this.enabled) {
       const intervalMs = Math.max(60_000, options.tickIntervalMs ?? 15 * 60_000);
-      this.timer = setInterval(() => {
-        void this.scanAll(false).catch(() => {});
-      }, intervalMs);
-      this.timer.unref();
+      this.timer = scheduler.register('plugin.insight-auto-analyzer.scan', intervalMs, () => this.scanAll(false));
 
       const delayMs = Math.max(100, options.startupDelayMs ?? 10_000);
       this.startupTimer = setTimeout(() => {
@@ -381,7 +379,7 @@ export class InsightAutoAnalyzer {
     if (this.closed) return;
     this.closed = true;
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer();
       this.timer = null;
     }
     if (this.startupTimer) {

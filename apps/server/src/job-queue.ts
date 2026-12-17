@@ -15,7 +15,7 @@ import {linkOperation,operationProjectionSchemaInstallation,publishOperationChan
 export type ExecutionState='waiting'|'running'|'blocked'|'succeeded'|'failed'|'cancelled'|'stale';
 export type ExecutionLane='background'|'interactive';
 export type ExecutionPoolAdmission={concurrency:Record<ExecutionLane,()=>number>;lane:(step:ExecutionStep)=>ExecutionLane};
-export type ExecutionStep={id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;state:ExecutionState;attempts:number;availableAt:number;error?:string};
+export type ExecutionStep={id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;state:ExecutionState;attempts:number;availableAt:number;subjectItemId?:string;error?:string};
 export type ExecutionFailureReceipt=FailureContext&{stepId:string;operationId:string;kind:string;state:ExecutionState;category:ExecutionFailure['category'];code:string;attempt:number;at:string;executionStarted?:false;admissionWaiting?:true;availableAt?:number};
 
 export interface ExecutionGrant {
@@ -46,7 +46,7 @@ export interface ExecutionHandler {
 }
 
 type ProgramStep<T>=OperationMembership&{id:string;operationId:string;kind:string;pool:string;input:Record<string,unknown>;signal:AbortSignal;validate:()=>boolean;resourceKeys?:string[];admit?:()=>ExecutionFailure|undefined;execute:(signal:AbortSignal)=>Promise<unknown>;commit:(result:unknown)=>void;read:()=>T|undefined;project:(step:ExecutionStep)=>void;cached?:boolean;missingDurableResultCode?:string;initialAttempts?:number;policy?:ExecutionPolicy;timeoutMs?:number|null;maxAttempts?:number;maxRecoveryWindowMs?:number|null;classify?:(error:unknown)=>ExecutionFailure};
-type Row={id:string;operation_id:string;kind:string;pool:string;input:string;state:ExecutionState;attempts:number;available_at:number;created_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number;depends_on?:string;failure_json?:string|null;payload_json?:string|null;slot?:string;generation?:string;active?:number;optional?:number;ancestors_json?:string};
+type Row={id:string;operation_id:string;kind:string;pool:string;input:string;state:ExecutionState;attempts:number;available_at:number;created_at:number;error:string|null;fence:string|null;lease_until:number;recovery_deadline?:number;depends_on?:string;failure_json?:string|null;payload_json?:string|null;subject_item_id?:string|null;slot?:string;generation?:string;active?:number;optional?:number;ancestors_json?:string};
 type ActiveExecution={controller:AbortController;task:Promise<void>;pool:string;kind:string;lane:ExecutionLane;fence:string;claimed:boolean;resources:string[]};
 
 export const executionSchemaInstallation={
@@ -68,6 +68,7 @@ export const executionSchemaInstallation={
     failure_json TEXT,
     depends_on TEXT NOT NULL DEFAULT '[]',
     payload_json TEXT,
+    subject_item_id TEXT,
     slot TEXT NOT NULL DEFAULT '',
     generation TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1,
@@ -90,13 +91,16 @@ export const executionSchemaInstallation={
   CREATE INDEX IF NOT EXISTS jobs_batch_id ON jobs(json_extract(input,'$.batchId')) WHERE json_extract(input,'$.batchId') IS NOT NULL;
   DROP INDEX IF EXISTS execution_resources_step;
   DROP TABLE IF EXISTS execution_resources;`);
+  const cols=(db.prepare('PRAGMA table_info(jobs)').all() as Array<{name:string}>).map(c=>c.name);
+  if(!cols.includes('subject_item_id'))db.exec('ALTER TABLE jobs ADD COLUMN subject_item_id TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS jobs_subject_item ON jobs(subject_item_id) WHERE subject_item_id IS NOT NULL');
  },
 } as const satisfies SchemaInstallation;
 
 export const executionSchemaInstallations=[executionSchemaInstallation,operationProjectionSchemaInstallation] as const;
 export function installExecutionSchema(db:DatabaseSync){installSchemaPlan(db,executionSchemaInstallations);}
 
-const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:JSON.parse(row.input),state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.error?{error:row.error}:{})});
+const view=(row:Row):ExecutionStep=>({id:row.id,operationId:row.operation_id,kind:row.kind,pool:row.pool,input:JSON.parse(row.input),state:row.state,attempts:row.attempts,availableAt:row.available_at,...(row.subject_item_id?{subjectItemId:row.subject_item_id}:{}),...(row.error?{error:row.error}:{})});
 const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value;
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const interrupted=new Error('Execution interrupted');
@@ -303,22 +307,25 @@ export class JobQueue {
   };
  }
 
- enqueue(operationId:string,kind:string,input:Record<string,unknown>,options:OperationMembership&{id?:string;dependencies?:string[];payloadJson?:string;initial?:{state:ExecutionState;attempts:number;availableAt:number;error?:string}}={}){
+ enqueue(operationId:string,kind:string,input:Record<string,unknown>,options:OperationMembership&{id?:string;dependencies?:string[];payloadJson?:string;subjectItemId?:string;initial?:{state:ExecutionState;attempts:number;availableAt:number;error?:string}}={}){
   this.assertAdmission();
   const handler=this.handlers.get(kind);if(!handler)throw new StoreError('Execution handler unavailable',409);
   input=canonical(input) as Record<string,unknown>;
   const json=JSON.stringify(input);
+  const rawSubject=options.subjectItemId??(typeof input.subjectItemId==='string'?input.subjectItemId:typeof input.itemId==='string'?input.itemId:typeof input.captureId==='string'?input.captureId:typeof input.materialId==='string'?input.materialId:undefined);
+  const subjectItemId=rawSubject&&rawSubject.length<=256?rawSubject:null;
   const id=options.id??hash([operationId,kind,input]),now=this.now(),db=this.store.db;
   const own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
   try{
    const existing=db.prepare('SELECT depends_on FROM jobs WHERE id=?').get(id) as {depends_on?:string}|undefined;
    const deps=[...new Set([...(existing?.depends_on?JSON.parse(existing.depends_on) as string[]:[]),...(options.dependencies??[])])];
    if(!existing){
-    db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',?,?,?,?)")
-      .run(id,operationId,kind,handler.pool,json,JSON.stringify(deps),options.payloadJson??null,now,now);
+    db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,depends_on,payload_json,subject_item_id,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',?,?,?,?,?)")
+      .run(id,operationId,kind,handler.pool,json,JSON.stringify(deps),options.payloadJson??null,subjectItemId,now,now);
    }else{
     if(options.dependencies?.length)db.prepare('UPDATE jobs SET depends_on=? WHERE id=?').run(JSON.stringify(deps),id);
     if(options.payloadJson!==undefined)db.prepare('UPDATE jobs SET payload_json=? WHERE id=?').run(options.payloadJson,id);
+    if(subjectItemId)db.prepare('UPDATE jobs SET subject_item_id=? WHERE id=? AND subject_item_id IS NULL').run(subjectItemId,id);
    }
    const step=this.get(id)!;if(step.kind!==kind||JSON.stringify(step.input)!==json)throw new StoreError('Execution identity conflict',409);
    if(!existing)this.modelAuthority?.captureStep(step);

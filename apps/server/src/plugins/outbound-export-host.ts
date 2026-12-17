@@ -1,3 +1,4 @@
+import {scheduler} from '../scheduler.js';
 import {randomUUID} from 'node:crypto';
 import {existsSync,lstatSync,mkdirSync,readFileSync,realpathSync,renameSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -67,7 +68,7 @@ const pathSegments=(value:string)=>value.split('/');
 export class OutboundExportHost {
   private readonly active=new Map<string,{configuration:Record<string,string|number|boolean>;descriptor:OutboundExportDescriptor}>();
   private readonly queues=new Map<string,Promise<OutboundExportStatus>>();
-  private timer?:NodeJS.Timeout;
+  private timer?:()=>void;
   private closed=false;
   private readonly home:string;
 
@@ -337,13 +338,12 @@ export class OutboundExportHost {
 
   private ensureTimer(){
     if(this.timer||this.closed)return;
-    this.timer=setInterval(()=>{
+    this.timer=scheduler.register('plugin.outbound-export.sync',this.dependencies.intervalMs??60000,()=>{
       for(const instanceId of this.active.keys())void this.sync(instanceId).catch(error=>this.noteError(instanceId,error));
-    },this.dependencies.intervalMs??60000);
-    this.timer.unref?.();
+    });
   }
 
-  private stopTimer(){if(this.timer){clearInterval(this.timer);this.timer=undefined;}}
+  private stopTimer(){if(this.timer){this.timer();this.timer=undefined;}}
 
   private realOrResolve(value:string){
     try{return realpathSync(value);}catch{return resolve(value);}

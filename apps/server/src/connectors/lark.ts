@@ -1,3 +1,4 @@
+import {scheduler} from '../scheduler.js';
 import {moteText} from '../i18n.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -70,7 +71,7 @@ export class LarkConnector{
   private job?:LarkJob;
   private active?:Promise<void>;
   private controller?:AbortController;
-  private timer?:ReturnType<typeof setInterval>;
+  private timer?:()=>void;
   private initialized=false;private syncIntervalMs?:number;
   private checking?:Promise<LarkStatus>;
   private closed=false;
@@ -91,9 +92,9 @@ export class LarkConnector{
   configureSyncInterval(intervalMs:number){
     const interval=Math.max(60000,intervalMs);
     if(this.timer&&this.syncIntervalMs===interval)return;
-    if(this.timer)clearInterval(this.timer);this.timer=undefined;this.syncIntervalMs=interval;
+    this.timer?.();this.timer=undefined;this.syncIntervalMs=interval;
     if(!this.initialized||this.closed)return;
-    this.timer=setInterval(()=>{if(this.saved.enabled&&this.saved.selection.autoSync&&this.selectionAuthorized()&&!this.active&&!this.closed)try{this.startSync(undefined,true);}catch{}},interval);this.timer.unref();
+    this.timer=scheduler.register('connector.lark.sync',interval,()=>{if(this.saved.enabled&&this.saved.selection.autoSync&&this.selectionAuthorized()&&!this.active&&!this.closed)this.startSync(undefined,true);});
   }
   status():LarkStatus{return {...this.snapshot,connected:this.snapshot.connected&&this.saved.enabled,calendarWriteAuthorized:this.saved.enabled&&this.saved.calendarWriteAuthorized===true,selection:structuredClone(this.saved.selection),syncIntervalSeconds:Math.floor((this.syncIntervalMs??900000)/1000),...(this.saved.account&&hasDocumentSelection(this.saved.selection)?{documentSync:this.documents().status()}:{}),...(this.job?{job:{...this.job}}:{}),...(this.saved.lastSyncAt?{lastSyncAt:this.saved.lastSyncAt}:{})};}
   async refresh(){
@@ -369,5 +370,5 @@ export class LarkConnector{
     const boundary=(value:string|null)=>event.allDay?{date:value,timezone:event.timeZone??'UTC'}:{timestamp:String(Math.floor(Date.parse(value!)/1000)),timezone:event.timeZone??'UTC'};
     return {summary:event.title,...(description?{description}:{}),start_time:boundary(event.start),end_time:boundary(event.end),...(event.location?{location:{name:event.location}}:{})};
   }
-  async close(){this.closed=true;this.invalidateCalendarActions();clearInterval(this.timer);this.timer=undefined;this.controller?.abort();this.readController?.abort();await this.reading?.catch(()=>{});await this.active;await this.checking;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}
+  async close(){this.closed=true;this.invalidateCalendarActions();this.timer?.();this.timer=undefined;this.controller?.abort();this.readController?.abort();await this.reading?.catch(()=>{});await this.active;await this.checking;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}
 }

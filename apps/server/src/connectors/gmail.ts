@@ -1,3 +1,4 @@
+import {scheduler} from '../scheduler.js';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import type {Credentials} from 'google-auth-library';
@@ -60,7 +61,7 @@ export class GmailConnector {
   private pending=new Map<string,{verifier:string;expires:number}>();
   private sequence:Promise<unknown>=Promise.resolve();
   private running?:Promise<{imported:number;duplicates:number;hasMore:boolean}>;
-  private abort=new AbortController();private closed=false;private timer?:ReturnType<typeof setInterval>;
+  private abort=new AbortController();private closed=false;private timer?:()=>void;
   private initialized=false;private syncIntervalMs?:number;
   private state:'idle'|'syncing'|'error'|'permission_required'='idle';private code?:string;private lastSyncAt?:string;
   constructor(private ctx:GmailContext,private dependencies:GoogleDependencies={}){
@@ -79,9 +80,9 @@ export class GmailConnector {
   configureSyncInterval(intervalMs:number){
     const interval=Math.max(60000,intervalMs);
     if(this.timer&&this.syncIntervalMs===interval)return;
-    if(this.timer)clearInterval(this.timer);this.timer=undefined;this.syncIntervalMs=interval;
+    if(this.timer)this.timer();this.timer=undefined;this.syncIntervalMs=interval;
     if(!this.initialized||this.closed||!this.configured)return;
-    this.timer=setInterval(()=>{if(this.saved.account&&!this.closed)void this.sync().catch(()=>{});},interval);this.timer.unref();
+    this.timer=scheduler.register('connector.gmail.sync',interval,()=>{if(this.saved.account&&!this.closed)return this.sync();});
   }
   async start(){this.check();for(const [key,value]of this.pending)if(value.expires<this.clock())this.pending.delete(key);
     const oauth=this.oauth(),codes=await oauth.generateCodeVerifierAsync(),state=`gmail.${randomBytes(32).toString('base64url')}`;this.check();this.pending.set(state,{verifier:codes.codeVerifier,expires:this.clock()+600000});
@@ -172,5 +173,5 @@ export class GmailConnector {
   async disconnect(){this.abort.abort();return this.serializeDisconnect();}
   private async serializeDisconnect(){await this.sequence.catch(()=>{});this.checkClosed();if(this.saved.account)this.ctx.sources.update(this.sourceId,{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{}};this.abort=new AbortController();this.state='idle';this.code=undefined;return this.status();}
   private checkClosed(){if(this.closed)throw new ConnectorError('connector_closed',503);}
-  async close(){this.closed=true;this.abort.abort();if(this.timer)clearInterval(this.timer);this.timer=undefined;this.pending.clear();await this.sequence;await this.file.flush();}
+  async close(){this.closed=true;this.abort.abort();this.timer?.();this.timer=undefined;this.pending.clear();await this.sequence;await this.file.flush();}
 }
