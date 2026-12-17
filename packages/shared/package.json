@@ -231,6 +231,12 @@
       "import": "./dist/web-shell.js",
       "require": "./dist/web-shell.js",
       "default": "./dist/web-shell.js"
+    },
+    "./plugin-contracts": {
+      "types": "./dist/plugin-contracts/index.d.ts",
+      "import": "./dist/plugin-contracts/index.js",
+      "require": "./dist/plugin-contracts/index.js",
+      "default": "./dist/plugin-contracts/index.js"
     }
   },
   "typesVersions": {
@@ -345,6 +351,9 @@
       ],
       "ingest": [
         "dist/ingest.d.ts"
+      ],
+      "plugin-contracts": [
+        "dist/plugin-contracts/index.d.ts"
       ]
     }
   },
@@ -357,7 +366,6 @@
   },
   "dependencies": {
     "zod": "^3.25.76",
-    "yaml": "^2.8.1",
-    "@mote/plugin-api": "0.1.0"
+    "yaml": "^2.8.1"
   }
 }

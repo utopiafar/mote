@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import sharp from 'sharp';
 import type {ContextReader,QueryInput} from '@mote/agent';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../../src/runtime-scope.js';
 import {ProviderFailure,type MediaModelStatus} from '@mote/shared';
 import type {buildApp} from '../../src/app.js';
 import {ExecutionEngine} from '../../src/execution-engine.js';

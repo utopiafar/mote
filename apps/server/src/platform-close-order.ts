@@ -1,4 +1,4 @@
-import type {StopReason} from '@mote/plugin-api/contracts';
+import type {StopReason} from '@mote/shared/plugin-contracts';
 
 /** The source-facing platform chain, in the order its authority is retired.
  * Each member is the real platform; only the stop surface is used here. */

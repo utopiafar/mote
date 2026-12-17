@@ -1,7 +1,7 @@
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
 import {randomUUID} from 'node:crypto';
-import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,PluginScope,StopReason} from '@mote/shared/plugin-contracts';
 import type {ModelSettings} from '@mote/shared/models';
 import type {TokenUsage,UsageReceipt} from '@mote/shared';
 import type {ConfigService} from '../config-service.js';

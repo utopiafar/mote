@@ -1,4 +1,4 @@
-import type {Cancellation} from '@mote/plugin-api/contracts';
+import type {Cancellation} from '@mote/shared/plugin-contracts';
 
 export const HOST_RUN_PHASES = ['prepare', 'idle', 'running', 'closing', 'closed'] as const;
 export type HostRunPhase = (typeof HOST_RUN_PHASES)[number];

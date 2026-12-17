@@ -7,8 +7,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {backup} from 'node:sqlite';
-import {PluginHost} from '@mote/plugin-host';
-import {StateError, stateLimits, type ScopeIdentity, type StateLimits, type StateStore} from '@mote/plugin-api';
+import {PluginHost} from '../src/runtime-scope.js';
+import {StateError, stateLimits, type ScopeIdentity, type StateLimits, type StateStore} from '@mote/shared/plugin-contracts';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {bindInstanceStateCommit} from '../src/plugin-instance-state-storage.js';
 

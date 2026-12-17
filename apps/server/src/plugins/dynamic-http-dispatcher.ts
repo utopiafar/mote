@@ -1,6 +1,6 @@
 import type {FastifyInstance,FastifyReply,FastifyRequest} from 'fastify';
-import type {StopReason} from '@mote/plugin-api/contracts';
-import type {HostScope} from '@mote/plugin-host';
+import type {StopReason} from '@mote/shared/plugin-contracts';
+import type {HostScope} from '../runtime-scope.js';
 import {Readable} from 'node:stream';
 import {z,ZodError} from 'zod';
 

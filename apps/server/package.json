@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "predev": "node ../../scripts/check-dependencies.mjs && tsc -b ../../packages/plugin-host ../../packages/agent --stopBuildOnErrors",
+    "predev": "node ../../scripts/check-dependencies.mjs && tsc -b ../../packages/agent --stopBuildOnErrors",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "build": "tsc -b --stopBuildOnErrors && node scripts/build-assets.mjs",
@@ -19,8 +19,6 @@
     "@js-temporal/polyfill": "0.5.1",
     "@modelcontextprotocol/sdk": "1.30.0",
     "@mote/agent": "0.1.0",
-    "@mote/plugin-api": "0.1.0",
-    "@mote/plugin-host": "0.1.0",
     "@mote/shared": "0.1.0",
     "@napi-rs/canvas": "^0.1.77",
     "better-sqlite3": "12.10.0",

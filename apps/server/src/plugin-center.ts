@@ -12,9 +12,9 @@ import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js
 import {installSchemaPlan} from './schema-installation.js';
 import {pluginReleasePreviewsSchemaInstallation} from './plugin-surface-schema.js';
 import type {PluginControlStore,BuildInstance,BuildInstanceRecord,BuildPackageRecord,BuildSelection} from './plugins/plugin-control-store.js';
-import type {ManifestContribution} from '@mote/plugin-api';
-import {type PluginLifecycle,type ServiceBinding,type ScopeIdentity} from '@mote/plugin-api/contracts';
-import {PluginHostError,type PluginHost,type PluginHandle,type HostPluginContext,type HostScope} from '@mote/plugin-host';
+import type {ManifestContribution} from '@mote/shared/plugin-contracts';
+import {type PluginLifecycle,type ServiceBinding,type ScopeIdentity} from '@mote/shared/plugin-contracts';
+import {PluginHostError,type PluginHost,type PluginHandle,type HostPluginContext,type HostScope} from './runtime-scope.js';
 import {centralServices} from './plugins/central-contracts.js';
 import {officialPluginCatalog} from './official-plugin-catalog.js';
 import {Context,type Plugin} from '@deepseek-ai/cordis';

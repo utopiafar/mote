@@ -1,8 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import type {Context} from '@deepseek-ai/cordis';
-import {PluginResourceScope,type HostScope} from '@mote/plugin-host';
-import type {StateStore} from '@mote/plugin-api';
+import {PluginResourceScope,type HostScope} from '../runtime-scope.js';
+import type {StateStore} from '@mote/shared/plugin-contracts';
 import {installRecordingSources,recordingSourceManifests,type RecordingProvider} from '../plugins/recording-sources.js';
 import {createConnectorHostAdapter,type ConnectorHostAdapter,type ConnectorInstanceScope} from '../plugins/connector-host-adapter.js';
 import {createDynamicHttpDispatcher,type DynamicHttpDispatcher} from '../plugins/dynamic-http-dispatcher.js';

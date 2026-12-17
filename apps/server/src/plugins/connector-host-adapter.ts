@@ -1,5 +1,5 @@
-import type {HostScope} from '@mote/plugin-host';
-import type {StateStore} from '@mote/plugin-api';
+import type {HostScope} from '../runtime-scope.js';
+import type {StateStore} from '@mote/shared/plugin-contracts';
 import type {ActionPluginProvider,ConnectorActionExecution,ConnectorActionReceipt,SourceCapabilityDescriptor} from '@mote/shared';
 import type {ConnectorActivation,ConnectorContext} from '../connectors/types.js';
 import {ConnectorRegistry,connectorCleanupFailure,isConnectorCleanupFailure,type ConnectorHttpHost,type ConnectorInstance,type ConnectorManifest} from '../connectors/registry.js';

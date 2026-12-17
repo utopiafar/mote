@@ -3,12 +3,6 @@
   "files": [],
   "references": [
     {
-      "path": "packages/plugin-api"
-    },
-    {
-      "path": "packages/plugin-host"
-    },
-    {
       "path": "packages/shared"
     },
     {
@@ -22,9 +16,6 @@
     },
     {
       "path": "apps/desktop/tsconfig.check.json"
-    },
-    {
-      "path": "packages/plugin-api/tsconfig.test.json"
     },
     {
       "path": "tsconfig.scripts.json"

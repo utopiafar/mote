@@ -1,4 +1,4 @@
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {FastifyInstance} from 'fastify';
 import type {QueryInput} from '@mote/agent';
 import {schedulePeriodicTask} from '../periodic-poller.js';

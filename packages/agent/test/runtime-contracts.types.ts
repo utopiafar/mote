@@ -1,4 +1,4 @@
-import type {ServiceLease} from '@mote/plugin-api/contracts';
+import type {ServiceLease} from '@mote/shared/plugin-contracts';
 import type {AgentAnswer} from '../src/types.js';
 import type {HostOutputInput, HostOutputProvider, HostRunBudget, HostRunDependencies, HostRunEvent} from '../src/host/run-contracts.js';
 import type {HostRunPort, ModelLease, ResolvedRuntimeProfile, RuntimeAttempt, RuntimeHandle, RuntimeOutcome, RuntimeProvider, RuntimeToolCall, RuntimeToolPayload} from '../src/runtime/contracts.js';

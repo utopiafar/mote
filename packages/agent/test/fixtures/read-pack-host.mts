@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type {ServiceLease} from '@mote/plugin-api/contracts';
+import type {ServiceLease} from '@mote/shared/plugin-contracts';
 import type {QueryInput} from '../../dist/query-contracts.js';
 import type {RuntimeProvider,RuntimeOutcome,HostRunPort,RuntimeAttempt} from '../../dist/runtime/contracts.js';
 import type {HostEvidenceSnapshot} from '../../dist/host/run-contracts.js';

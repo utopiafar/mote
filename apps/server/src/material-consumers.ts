@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import type {Context} from '@deepseek-ai/cordis';
-import {PluginEpochs,type HostScope} from '@mote/plugin-host';
+import {PluginEpochs,type HostScope} from './runtime-scope.js';
 const id=z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/);
 const binding=z.object({id,version:z.string().min(1).max(64),processor:id,processorVersion:z.string().min(1).max(64),
   accepts:z.object({kind:z.string().min(1).max(128),schemaVersion:z.number().int().positive(),key:z.string().regex(/^[a-z0-9][a-z0-9._/-]{0,127}$/)}).strict(),

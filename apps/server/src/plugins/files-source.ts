@@ -1,6 +1,6 @@
 import {randomBytes} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import {StoreError} from '../evidence-store.js';
 import {SourceStore} from '../sources.js';
 import {FileStore} from '../files.js';

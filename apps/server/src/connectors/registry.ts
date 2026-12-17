@@ -1,7 +1,7 @@
 import type {FastifyInstance,FastifyReply,FastifyRequest} from 'fastify';
-import type {HostScope} from '@mote/plugin-host';
-import type {StateStore} from '@mote/plugin-api';
-import type {StopReason} from '@mote/plugin-api/contracts';
+import type {HostScope} from '../runtime-scope.js';
+import type {StateStore} from '@mote/shared/plugin-contracts';
+import type {StopReason} from '@mote/shared/plugin-contracts';
 import {sourceKindSchema,type ActionPluginProvider,type ConnectorActionExecution,type ConnectorActionReceipt,type SourceCapabilityDescriptor} from '@mote/shared';
 import {z} from 'zod';
 import type {ConnectorActivation,ConnectorContext} from './types.js';

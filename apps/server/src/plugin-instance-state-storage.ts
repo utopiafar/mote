@@ -1,11 +1,11 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {createHash} from 'node:crypto';
-import type {HostScope} from '@mote/plugin-host';
+import type {HostScope} from './runtime-scope.js';
 import {
   StateError, stateLimits,
   type StateCheckpoint, type StateLimits, type StateRecord, type StateStore, type StateValue, type StateWriteCondition,
-} from '@mote/plugin-api';
+} from '@mote/shared/plugin-contracts';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {sourceIdSchema} from '@mote/shared';
 

@@ -1,4 +1,4 @@
-import type {StateStore} from '@mote/plugin-api';
+import type {StateStore} from '@mote/shared/plugin-contracts';
 import type {SourceStore} from '../sources.js';
 import type {EvidenceStore as Store} from '../evidence-store.js';
 

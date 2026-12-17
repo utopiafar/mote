@@ -1,9 +1,9 @@
 /** UI contribution descriptors are wire metadata projected from the single
  * canonical package Manifest; they are not a second package schema and
  * carry no executable code, callbacks, SQL, URLs or reflected class names.
- * Availability types come from the frozen @mote/plugin-api contract so TS and
+ * Availability types come from the frozen shared plugin-contracts contract so TS and
  * Kotlin decoders share the same identity, revision and failure codes. */
-import type {Availability, HostKind, PluginErrorCode} from '@mote/plugin-api/contracts';
+import type {Availability, HostKind, PluginErrorCode} from './plugin-contracts/index.js';
 import type {FeatureRequirement} from './feature-packs.js';
 
 /** Client platforms are the non-central host kinds of the frozen contract. */

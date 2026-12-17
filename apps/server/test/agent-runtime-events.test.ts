@@ -4,8 +4,8 @@ import {mkdtempSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {PluginHost,PluginResourceScope} from '@mote/plugin-host';
-import {serviceContract,type Cancellation,type ScopeIdentity} from '@mote/plugin-api/contracts';
+import {PluginHost,PluginResourceScope} from '../src/runtime-scope.js';
+import {serviceContract,type Cancellation,type ScopeIdentity} from '@mote/shared/plugin-contracts';
 import {hasCompleteTokenUsage,type TokenUsage} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
 import {createHostRunSession,type HostSessionAssembly} from '../../../packages/agent/dist/host/run-session.js';
@@ -50,7 +50,7 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario={}){
     return {run:request=>drive(request,scenario.run),repair:request=>drive(request,scenario.repair),async cancel(cause){scenario.cancel?.(cause);},async close(){}};
   }};
   const modelContract=serviceContract<unknown>('generated.model','1');
-  const bindings:Partial<Record<'runtime'|'model'|'output',import('@mote/plugin-api/contracts').ServiceBinding>>={};
+  const bindings:Partial<Record<'runtime'|'model'|'output',import('@mote/shared/plugin-contracts').ServiceBinding>>={};
   await host.install({identity:identity('foundation'),contributions:[runtimeService,modelContract,hostOutputService],factory:context=>({prepare(){},start(){bindings.runtime=context.provide(runtimeService.id,runtimeService,provider);bindings.model=context.provide(modelContract.id,modelContract,{});bindings.output=context.provide(hostOutputService.id,hostOutputService,createHostOutputProvider());},quiesce(){},stop(){},dispose(){}})});
   const input:QueryInput={question:'Generated Host event query',onHostRunEvent:event=>{events.push(structuredClone(event));observe(event);if(scenario.observerThrows)throw Error('Generated Host event observer error');}};
   const create=async()=>{

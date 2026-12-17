@@ -1,11 +1,11 @@
 import {Context, type Fiber} from '@deepseek-ai/cordis';
-import type {StateStore} from '@mote/plugin-api';
+import type {StateStore} from '@mote/shared/plugin-contracts';
 import {
   MAX_SNAPSHOT_CONTRIBUTIONS, hostIdentitySchema, scopeIdentitySchema, serviceRefSchema, serviceBindingSchema, pluginSnapshotSchema,
   type HostIdentity, type ScopeIdentity, type ServiceRef, type ServiceBinding, type ServiceContract, type ServiceLease,
   type ServiceResolver, type PluginScope, type PluginLifecycle, type PluginSnapshot, type StopReason, type Awaitable,
-} from '@mote/plugin-api/contracts';
-import {PluginHostError, PluginResourceScope} from './scope.js';
+} from '@mote/shared/plugin-contracts';
+import {PluginHostError, PluginResourceScope} from './runtime-scope.js';
 
 export interface HostScope extends PluginScope {
   /** The host occurrence context. Its root store is shared by sibling domain

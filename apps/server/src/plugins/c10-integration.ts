@@ -1,5 +1,5 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {PluginScope,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginScope,StopReason} from '@mote/shared/plugin-contracts';
 import {StoreError} from '../evidence-store.js';
 import type {SourceFileCatalogRead} from '../evidence-read-ports.js';
 import {LayersReadModel} from '../layers-read-model.js';

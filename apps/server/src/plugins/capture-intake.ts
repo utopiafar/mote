@@ -2,7 +2,7 @@ import {gunzipSync} from 'node:zlib';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {captureSchema,rangeSchema,type CaptureInput} from '@mote/shared';
-import type {StopReason} from '@mote/plugin-api/contracts';
+import type {StopReason} from '@mote/shared/plugin-contracts';
 import {StoreError} from '../evidence-store.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import {safeError} from '../diagnostics.js';

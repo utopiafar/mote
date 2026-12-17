@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import Fastify from 'fastify';
 import {Context,type Plugin} from '@deepseek-ai/cordis';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../src/runtime-scope.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MaterialStore} from '../src/materials.js';
 import {SourcePipelineRuntime} from '../src/source-pipelines.js';

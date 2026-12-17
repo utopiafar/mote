@@ -1,4 +1,4 @@
-import type {CallContext, Cancellation, PluginFailure, PluginScope, ServiceBinding, ServiceContract, ServiceLease} from '@mote/plugin-api/contracts';
+import type {CallContext, Cancellation, PluginFailure, PluginScope, ServiceBinding, ServiceContract, ServiceLease} from '@mote/shared/plugin-contracts';
 import type {QueryInput} from '../query-contracts.js';
 import type {ContextRecord} from '../context-contracts.js';
 import type {AgentAnswer, AgentResponseReason} from '../types.js';

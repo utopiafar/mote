@@ -1,5 +1,5 @@
 import type {FastifyInstance} from 'fastify';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {AgentOptions} from '@mote/agent';
 import {z} from 'zod';
 import {AgentRuntimeRegistry,type AgentRuntimeRegistryDependencies} from '../agent-runtime-registry.js';

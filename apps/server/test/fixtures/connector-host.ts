@@ -1,5 +1,5 @@
 import type {FastifyInstance} from 'fastify';
-import {PluginResourceScope,type HostScope} from '@mote/plugin-host';
+import {PluginResourceScope,type HostScope} from '../../src/runtime-scope.js';
 import {ZodError} from 'zod';
 import {ConnectorRegistry,type ConnectorManifest} from '../../src/connectors/registry.js';
 import {equalToken} from '../../src/connectors/mcp.js';

@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {isDeepStrictEqual} from 'node:util';
-import type {Cancellation, ServiceLease} from '@mote/plugin-api/contracts';
+import type {Cancellation, ServiceLease} from '@mote/shared/plugin-contracts';
 import {DEFAULT_MODEL_MAX_TOKENS} from '@mote/shared/models';
 import {normalizeOpenCodeRequestUsage,ProviderFailure,errorDiagnostics} from '@mote/shared';
 import {parseRuntimeOutcome, RuntimeContractError,RuntimeSteeringUnavailable, type RuntimeAttempt, type RuntimeOutcome, type RuntimeHandle, type RuntimeRunRequest, type RuntimeRepairRequest, type RuntimeToolCall, type RuntimeToolPayload, type HostRunPort} from '../runtime/contracts.js';

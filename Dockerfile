@@ -4,8 +4,6 @@ ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 # Native npm modules may compile here; these build tools never enter core.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
-COPY packages/plugin-api/package.json ./packages/plugin-api/package.json
-COPY packages/plugin-host/package.json ./packages/plugin-host/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
 COPY packages/agent/package.json ./packages/agent/package.json
 COPY apps/server/package.json ./apps/server/package.json
@@ -62,15 +60,11 @@ COPY \
   workers/vlm-server.py \
   ./workers/
 COPY package.json package-lock.json ./
-COPY packages/plugin-api/package.json ./packages/plugin-api/package.json
-COPY packages/plugin-host/package.json ./packages/plugin-host/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
 COPY packages/agent/package.json ./packages/agent/package.json
 COPY apps/server/package.json ./apps/server/package.json
 COPY --from=production-deps /app/node_modules ./node_modules
 COPY --from=production-deps /app/apps/server/node_modules ./apps/server/node_modules
-COPY --from=build /app/packages/plugin-api/dist ./packages/plugin-api/dist
-COPY --from=build /app/packages/plugin-host/dist ./packages/plugin-host/dist
 COPY --from=build /app/packages/shared/dist ./packages/shared/dist
 COPY --from=build /app/packages/shared/i18n ./packages/shared/i18n
 COPY --from=build /app/packages/agent/dist ./packages/agent/dist

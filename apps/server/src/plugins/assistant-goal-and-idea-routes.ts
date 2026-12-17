@@ -1,5 +1,5 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {PluginResourceScope} from '@mote/plugin-host';
+import type {PluginResourceScope} from '../runtime-scope.js';
 import type {EvidenceReader} from '../evidence-reader.js';
 import {AssistantGoals} from '../assistant-goals.js';
 import {registerAssistantGoalRoutes} from '../assistant-goal-routes.js';

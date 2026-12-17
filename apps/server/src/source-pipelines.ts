@@ -5,7 +5,7 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {z} from 'zod';
 import {MaterialMemoryWork,type MaterialMemoryRunner,type MemoryWorkCandidate} from './material-memory-work.js';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
-import {PluginResourceScope,PluginEpochs,type HostScope} from '@mote/plugin-host';
+import {PluginResourceScope,PluginEpochs,type HostScope} from './runtime-scope.js';
 import type {SourceConnection,SourceItem} from '@mote/shared';
 import {materialId,type CodingArchiveSnapshot,type MaterialAppendDraft,type MaterialDraft,type MaterialStore} from './materials.js';
 import {SourceArchive,archiveHash} from './source-archive.js';

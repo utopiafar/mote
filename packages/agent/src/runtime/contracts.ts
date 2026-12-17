@@ -1,4 +1,4 @@
-import type {Cancellation, ServiceBinding, ServiceContract, ServiceLease} from '@mote/plugin-api/contracts';
+import type {Cancellation, ServiceBinding, ServiceContract, ServiceLease} from '@mote/shared/plugin-contracts';
 import {sanitizeFailureDiagnostics,type FailureDiagnostics,type ProviderFailureDetails,type TokenUsage,type OpenCodeRequestUsage} from '@mote/shared';
 import type {AgentProgress, AgentTraceEvent} from '../query-contracts.js';
 

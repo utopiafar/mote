@@ -5,7 +5,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Fastify,{type FastifyInstance} from 'fastify';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../src/runtime-scope.js';
 import {calendarPluginCapabilitySchema,centralCalendarPluginCapabilitySchema,type ActionPluginProvider} from '@mote/shared';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';

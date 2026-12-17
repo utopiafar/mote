@@ -1,7 +1,7 @@
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import type {FastifyInstance} from 'fastify';
-import {PluginHost,PluginHostError,type HostScope} from '@mote/plugin-host';
-import type {StateStore} from '@mote/plugin-api';
+import {PluginHost,PluginHostError,type HostScope} from './runtime-scope.js';
+import type {StateStore} from '@mote/shared/plugin-contracts';
 import {configurationBootstrap,modelsConfigDomain} from './config.js';
 import type {ConfigService} from './config-service.js';
 import type {EvidenceStore as Store} from './evidence-store.js';

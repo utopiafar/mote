@@ -1,6 +1,6 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {heartbeatSchema,type DeviceRecord,type Heartbeat} from '@mote/shared';
-import type {PluginScope,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginScope,StopReason} from '@mote/shared/plugin-contracts';
 import {StoreError} from '../evidence-store.js';
 import {sendConditionalJson} from '../http-etag.js';
 import type {RequestAuthority} from './central-contracts.js';

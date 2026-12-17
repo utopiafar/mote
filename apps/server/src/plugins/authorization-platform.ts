@@ -3,7 +3,7 @@ import {timingSafeEqual,createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,type CaptureInput} from '@mote/shared';
-import type {StopReason} from '@mote/plugin-api/contracts';
+import type {StopReason} from '@mote/shared/plugin-contracts';
 import type {SourceStore} from '../sources.js';
 import type {FileStore} from '../files.js';
 import type {MaterialStore} from '../materials.js';

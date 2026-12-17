@@ -4,7 +4,7 @@ import { Context, type Plugin } from '@deepseek-ai/cordis';
 import { defineToolDescriptor, validateCliRuntimeDriver, type CliRuntimeDriver, type SkillDescriptor, type ToolDescriptor } from '@mote/agent';
 import type { ConnectorManifest } from '../connectors/registry.js';
 import type { ConnectorActivation } from '../connectors/types.js';
-import { PluginHostError } from '@mote/plugin-host';
+import { PluginHostError } from '../runtime-scope.js';
 import { StoreError } from '../evidence-store.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
 import type { PluginManifest } from '../plugin-release.js';

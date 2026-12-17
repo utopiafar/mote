@@ -1,6 +1,6 @@
 import type {Plugin} from '@deepseek-ai/cordis';
-import type {HostScope} from '@mote/plugin-host';
-import type {PluginScope} from '@mote/plugin-api/contracts';
+import type {HostScope} from './runtime-scope.js';
+import type {PluginScope} from '@mote/shared/plugin-contracts';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';

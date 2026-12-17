@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {ProviderFailure} from '@mote/shared';
-import type {PluginScope} from '@mote/plugin-api/contracts';
+import type {PluginScope} from '@mote/shared/plugin-contracts';
 import {ConfigService} from '../src/config-service.js';
 import {ExecutionSettings,executionSettingsObjectSchema,executionSettingsSchema} from '../src/execution-settings.js';
 import {ExecutionFailure,type ExecutionHandler,type ExecutionGrant} from '../src/execution-engine.js';

@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import React,{act} from 'react';
 import {JSDOM} from 'jsdom';
 import Fastify from 'fastify';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../../server/src/runtime-scope.js';
 import {configureLocale} from '@mote/shared/i18n';
 import type {MediaModelStatus,PluginBuildView} from '@mote/shared';
 import {LocalImageSettings,type LocalImageSettingsProps,type LocalImageSettingsCopy} from '../src/plugins/models-processing/LocalImageSettings.js';
@@ -155,7 +155,7 @@ test('real plugin and asset producers drive missing-model recovery, stop drainag
     let center:PluginCenter|undefined,running=false,failStart=false,stopGate:ReturnType<typeof gate>|undefined,ui:Awaited<ReturnType<typeof domFixture>>|undefined;
     let stopStarted=gate();
     const local=createLocalImageProcessing({desired:()=>center?.control.build(control.instanceId)?.desired,modelStatus:async()=>({...assets.status('local-image'),runtimeReady:running}),createWorker:()=>({prepare(){if(failStart)throw Error('Generated startup failure');},start(){running=true;},quiesce(){},async stop(){stopStarted.release();await stopGate?.promise;running=false;},dispose(){running=false;}})});
-    const platform=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'releases')),controlForScope:testPluginStorage(store).controlForScope},[local.build]);
+    const platform=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'releases')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
     const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:platform.factory});
     const app=Fastify(),serverErrors:Error[]=[];
     t.after(async()=>{await ui?.unmount();stopGate?.release();await app.close();await handle.close('shutdown');await host.close();await executor.close();store.close();await assets.close();MEDIA_CATALOG['local-image']=prior;await rm(directory,{recursive:true,force:true});});

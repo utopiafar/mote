@@ -1,4 +1,4 @@
-import {PluginResourceScope,PluginEpochs,type HostScope} from '@mote/plugin-host';
+import {PluginResourceScope,PluginEpochs,type HostScope} from './runtime-scope.js';
 import {ProviderFailure,providerHttpFailure} from '@mote/shared';
 import {DOCUMENT_MIME_TYPES} from './document-decoder.js';
 import {extractDocument,extractUtf8} from './format-work.js';

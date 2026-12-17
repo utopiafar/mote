@@ -255,7 +255,7 @@ test('actual A02 declarations feed the A01 RuntimeProvider consumer without publ
     const fixture = join(directory, 'consumer.mts');
     await writeFile(fixture, `
 import type {RuntimeProvider, ModelLease, HostRunPort, RuntimeCapabilities as ProviderCapabilities} from '${join(root, 'packages/agent/dist/runtime/contracts.js')}';
-import type {ServiceLease} from '@mote/plugin-api/contracts';
+import type {ServiceLease} from '@mote/shared/plugin-contracts';
 import type {RuntimeProfile, RuntimeCapabilities} from '@mote/shared/agent-runtimes';
 import {publicRunSelection, resolveRunSelection, type RuntimeProfileConfiguration} from '@mote/agent/runtime/profile';
 declare const selected: ReturnType<typeof resolveRunSelection>;

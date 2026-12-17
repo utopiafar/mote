@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {formatEvidenceRef} from '@mote/shared';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
 import type {AgentImportHost,AgentImportHostDependencies} from '../agent-import-host.js';

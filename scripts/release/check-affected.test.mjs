@@ -35,7 +35,7 @@ test('local intake checks run the real Kotlin consumer once, focused for produce
       assert.equal(plan.filter(step => step.command === 'apps/android/gradlew').length, 0, 'the runner owns the sole Gradle invocation');
       for (const workspace of ['@mote/shared', '@mote/agent']) assert.ok(plan.some(step => step.command === 'npm' && step.args.includes('build') && step.args.includes(workspace)));
       const consumer = plan.indexOf(contracts[0]);
-      assert.deepEqual(plan.slice(consumer - 3, consumer).map(step => step.args.at(-1)), ['@mote/plugin-host', '@mote/shared', '@mote/agent']);
+      assert.deepEqual(plan.slice(consumer - 2, consumer).map(step => step.args.at(-1)), ['@mote/shared', '@mote/agent']);
     }
   }
   const unrelated = checkPlan(selectScopes(['apps/server/src/memory-review.ts']));

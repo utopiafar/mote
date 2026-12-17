@@ -4,8 +4,8 @@ import {request as httpRequest} from 'node:http';
 import Fastify,{type FastifyReply,type FastifyRequest} from 'fastify';
 import {ZodError} from 'zod';
 import {Context} from '@deepseek-ai/cordis';
-import {PluginResourceScope} from '@mote/plugin-host';
-import type {HostScope} from '@mote/plugin-host';
+import {PluginResourceScope} from '../src/runtime-scope.js';
+import type {HostScope} from '../src/runtime-scope.js';
 import {createDynamicHttpDispatcher,DynamicHttpError,type DynamicHttpDispatcher} from '../src/plugins/dynamic-http-dispatcher.js';
 
 function fixtureScope(name:string){

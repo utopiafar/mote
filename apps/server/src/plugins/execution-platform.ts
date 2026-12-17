@@ -1,4 +1,4 @@
-import type {PluginScope,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginScope,StopReason} from '@mote/shared/plugin-contracts';
 import {StoreError} from '../evidence-store.js';
 import {ExecutionFailure,type ExecutionEngine,type ExecutionHandler,type ExecutionGrant} from '../execution-engine.js';
 import type {ProviderAdmission} from '../provider-admission.js';

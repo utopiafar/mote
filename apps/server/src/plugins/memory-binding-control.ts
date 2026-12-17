@@ -1,4 +1,4 @@
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {MemoryBindingView,MemoryModuleBinding,MemoryPlanView} from '@mote/shared';
 import {createMemoryControl,type MemoryControl} from '../memory-control.js';
 import type {MemoryAutomation} from '../memory-automation.js';

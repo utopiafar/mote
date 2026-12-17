@@ -4,7 +4,7 @@ import {codingMessages,codingSessionRelations} from './coding-session-context.js
 import {z} from 'zod';
 import type {FastifyInstance} from 'fastify';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
-import {PluginResourceScope,type HostScope} from '@mote/plugin-host';
+import {PluginResourceScope,type HostScope} from './runtime-scope.js';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import type {SourceStore} from './sources.js';
 import type {EvidenceStore as Store} from './evidence-store.js';

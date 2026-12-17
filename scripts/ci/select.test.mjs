@@ -25,17 +25,7 @@ test('unknown inputs and locks conservatively select all light scopes and explai
   assert.deepEqual(changed('docs/testing.md', 'AGENTS.md', '.agents/skills/example/SKILL.md').scopes, []);
   assert.deepEqual(changed('scripts/ci/select.mjs', '.github/workflows/component-checks.yml').scopes, ['tooling']);
 });
-test('new plugin API/host paths select their real consumers without all-light fallback', () => {
-  const api = changed('packages/plugin-api/src/index.ts');
-  assert.deepEqual(api, { scopes: ['web', 'server', 'agent', 'shared', 'desktop', 'tooling'], fallback: [], serverGroups: ['all'] });
-  const apiTasks = automaticTasks(api).tasks;
-  assert.deepEqual(apiTasks, ['tooling', 'shared', 'web', 'agent', 'desktop', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
-  assert.ok(!apiTasks.some(task => /benchmark|scale|recovery/.test(task)));
-  const host = changed('packages/plugin-host/src/host.ts');
-  assert.deepEqual(host, { scopes: ['server', 'tooling'], fallback: [], serverGroups: ['all'] });
-  const hostTasks = automaticTasks(host).tasks;
-  assert.deepEqual(hostTasks, ['tooling', 'server-build', 'server-1', 'server-2', 'server-3', 'server-4']);
-  assert.ok(!hostTasks.some(task => /benchmark|scale|recovery/.test(task)));
+test('server support paths select their real consumers without all-light fallback', () => {
   assert.deepEqual(changed('workers/transcription-server.py'), { scopes: ['server', 'tooling'], fallback: [], serverGroups: ['all'] });
   assert.deepEqual(changed('ops/backup.ts'), { scopes: ['server', 'tooling'], fallback: [], serverGroups: ['all'] });
 });

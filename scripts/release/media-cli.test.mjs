@@ -22,7 +22,7 @@ async function sourceConfiguration(home){
  // Tooling runs after npm ci without workspace builds. Resolve the real source
  // behind each public export, including exports whose names differ from files.
  const paths={};
- for(const name of ['shared','agent','plugin-api','plugin-host']){
+ for(const name of ['shared','agent']){
   const directory=join(repository,'packages',name),metadata=JSON.parse(await readFile(join(directory,'package.json'),'utf8'));
   for(const [subpath,conditions] of Object.entries(metadata.exports)){
    const target=typeof conditions==='string'?conditions:conditions.import??conditions.default;

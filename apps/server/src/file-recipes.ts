@@ -1,4 +1,4 @@
-import {PluginEpochs,type HostScope} from '@mote/plugin-host';
+import {PluginEpochs,type HostScope} from './runtime-scope.js';
 import {transcriptSchema,type Transcript} from '@mote/shared';
 import type {ProcessorInput} from './file-processors.js';
 import {StoreError} from './evidence-store.js';

@@ -1,5 +1,5 @@
 import {isDeepStrictEqual} from 'node:util';
-import type {StopReason} from '@mote/plugin-api/contracts';
+import type {StopReason} from '@mote/shared/plugin-contracts';
 import type {ModelFeature} from '@mote/shared/models';
 import type {z} from 'zod';
 import {ConfigService,ConfigServiceError,type ConfigDomainReference,type ConfigDomainRegistration,type ConfigServiceOptions,type ConfigUpdatePaths} from '../config-service.js';

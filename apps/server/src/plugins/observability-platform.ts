@@ -1,8 +1,8 @@
 import {monitorEventLoopDelay} from 'node:perf_hooks';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import type {PluginLifecycle,PluginScope,StopReason} from '@mote/plugin-api/contracts';
-import {currentServiceAccess} from '@mote/plugin-host';
+import type {PluginLifecycle,PluginScope,StopReason} from '@mote/shared/plugin-contracts';
+import {currentServiceAccess} from '../runtime-scope.js';
 import type {TokenUsage,UsageAttribution,UsageReceipt} from '@mote/shared';
 import {ServerDiagnostics,diagnosticStageFilters,type ServerDiagnosticsOptions} from '../diagnostics.js';
 import {scopeFields} from '../query-scope.js';

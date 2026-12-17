@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import Fastify from 'fastify';
 import type {ReleaseManifest} from '@mote/shared/release';
-import type {PluginScope} from '@mote/plugin-api/contracts';
+import type {PluginScope} from '@mote/shared/plugin-contracts';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,ExecutionFailure} from '../src/execution-engine.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';

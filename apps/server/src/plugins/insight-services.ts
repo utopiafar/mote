@@ -1,5 +1,5 @@
 import {AgentNotConfiguredError,type QueryInput} from '@mote/agent';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {InsightSnapshot} from '@mote/shared';
 import type {FastifyInstance} from 'fastify';
 import {randomUUID} from 'node:crypto';

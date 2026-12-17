@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {Context, Service, type Plugin} from '@deepseek-ai/cordis';
-import type {ScopeIdentity, ServiceContract} from '@mote/plugin-api/contracts';
+import type {ScopeIdentity, ServiceContract} from '@mote/shared/plugin-contracts';
 import {DEFAULT_MODEL_MAX_TOKENS, type ModelProfile} from '@mote/shared/models';
 import type {RuntimeHostCapability} from '@mote/shared/agent-runtimes';
 import {ActiveExecutionBudget, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from './active-budget.js';
