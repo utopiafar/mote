@@ -33,8 +33,8 @@ export function captureContextMembers(store:Store,captureIds:string[]):Map<strin
   let statement=memberStatements.get(store);
   if(!statement){statement=store.db.prepare(`WITH RECURSIVE originals(id) AS (
     SELECT value FROM json_each(?) UNION SELECT item_id FROM item_chunks WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence')
-    SELECT DISTINCT c.id,c.device_id,json_extract(c.json,'$.source') source,json_extract(c.json,'$.platform') platform
-    FROM originals o CROSS JOIN captures c ON c.id=o.id ORDER BY c.id`);memberStatements.set(store,statement);}
+    SELECT DISTINCT c.id,c.device_id,json_extract(c.payload_json,'$.source') source,json_extract(c.payload_json,'$.platform') platform
+    FROM originals o CROSS JOIN items c ON c.id=o.id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL ORDER BY c.id`);memberStatements.set(store,statement);}
   const rows=statement.all(JSON.stringify(captureIds),JSON.stringify(captureIds));
   for(const row of rows){
     const id=captureContextSourceId(String(row.source),String(row.device_id));
@@ -49,7 +49,7 @@ export function captureContextOriginals(store:Store,sourceId:string):string[]{
   const source=JSON.parse(String(row.json)) as SourceConnection;
   const channel=Object.values(sourceByChannel).find(kind=>captureContextSourceId(kind,source.deviceId)===sourceId);
   if(!channel||source.kind!=='custom')return [];
-  return store.db.prepare("SELECT id FROM captures WHERE device_id=? AND json_extract(json,'$.source')=? AND json_extract(json,'$.platform')=? ORDER BY id").all(source.deviceId,channel,source.platform).map(row=>String(row.id));
+  return store.db.prepare("SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND json_extract(payload_json,'$.source')=? AND json_extract(payload_json,'$.platform')=? ORDER BY id").all(source.deviceId,channel,source.platform).map(row=>String(row.id));
 }
 function sourceIdentity(store:Store,deviceId:string,channel:Channel){
   const row=store.db.prepare('SELECT json FROM devices WHERE id=?').get(deviceId);

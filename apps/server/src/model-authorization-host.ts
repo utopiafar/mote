@@ -50,19 +50,19 @@ export class ModelAuthorizationHost {
       if(target)materialTargets.push({raw:id,...target});
       else rawIds.push(id);
     }
-    const hasCaptures=this.hasTable('captures'),hasChunks=this.hasTable('item_chunks');
+    const hasCaptures=this.hasTable('items'),hasChunks=this.hasTable('item_chunks');
     const hasMaterials=this.hasTable('material_state');
     const hasRequests=hasMaterials&&this.hasTable('pipeline_work_queue');
     const hasDeps=hasMaterials&&this.hasTable('evidence_links');
     if(rawIds.length){
       const encoded=JSON.stringify(rawIds);
       if(hasCaptures){
-        for(const row of db.prepare('SELECT c.id FROM json_each(?) w JOIN captures c ON c.id=w.value').all(encoded) as {id:string}[]){
+        for(const row of db.prepare('SELECT c.id FROM json_each(?) w JOIN items c ON c.id=w.value AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL').all(encoded) as {id:string}[]){
           matched.add(row.id);result.add(captureModelIdentity(row.id));
         }
       }
       if(hasCaptures&&hasChunks){
-        for(const row of db.prepare('SELECT fc.id,c.id AS capture_id FROM json_each(?) w JOIN item_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.item_id').all(encoded) as {id:string;capture_id:string}[]){
+        for(const row of db.prepare('SELECT fc.id,c.id AS capture_id FROM json_each(?) w JOIN item_chunks fc ON fc.id=w.value JOIN items c ON c.id=fc.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL').all(encoded) as {id:string;capture_id:string}[]){
           matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
         }
       }
@@ -84,7 +84,7 @@ export class ModelAuthorizationHost {
             JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
             JOIN evidence_links d ON d.owner_type='material_anchor' AND d.owner_id=e.content_text AND d.target_type='item' AND d.role='evidence'
             ${chunkJoin}
-            JOIN captures c ON c.id=${captureExpr}
+            JOIN items c ON c.id=${captureExpr} AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
             WHERE e.revision!=h.revision AND e.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) ${withoutRequests}`).all(encoded) as {id:string;capture_id:string}[]){
             matched.add(row.id);result.add(captureModelIdentity(row.capture_id));
           }
@@ -136,12 +136,12 @@ export class ModelAuthorizationHost {
     const uniqueIds=[...new Set(ids)];
     if(!uniqueIds.length)return [];
     const encoded=JSON.stringify(uniqueIds),db=this.store.db,sources=new Set<string>();
-    if(this.hasTable('captures')){
-      for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN captures c ON c.id=w.value").all(encoded) as {source_id:string|null}[]){
+    if(this.hasTable('items')){
+      for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN items c ON c.id=w.value AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL").all(encoded) as {source_id:string|null}[]){
         if(row.source_id)sources.add(row.source_id);
       }
       if(this.hasTable('item_chunks')){
-        for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN item_chunks fc ON fc.id=w.value JOIN captures c ON c.id=fc.item_id").all(encoded) as {source_id:string|null}[]){
+        for(const row of db.prepare("SELECT DISTINCT coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),'device:'||c.device_id) AS source_id FROM json_each(?) w JOIN item_chunks fc ON fc.id=w.value JOIN items c ON c.id=fc.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL").all(encoded) as {source_id:string|null}[]){
           if(row.source_id)sources.add(row.source_id);
         }
       }

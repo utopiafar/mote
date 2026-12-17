@@ -1,10 +1,9 @@
-import {sourceItemSchema,type CaptureInput} from '@mote/shared';
+import type {CaptureInput} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
 import {ContextAnnotationStore,withoutOwnerDescription} from './context-annotations.js';
 import {IngestPipeline} from './ingest-pipeline.js';
-import {captureToIngestEnvelope,sourceItemToIngestEnvelope} from './ingest-adapters.js';
 
 export const INGRESS_PROTOCOL_VERSION='2';
 /** Scope this gate to collector writes; owner imports and queries are independent. */
@@ -45,33 +44,14 @@ export function fileReceipt(ack:FileAck):IngressReceipt {
 }
 function fileAcknowledgement(ack:FileAck){return {...ack,receipt:fileReceipt(ack)};}
 
-/** Owns the acknowledgement boundary for all three current physical stores.
- * In particular, a staged file upload has no receipt until commit succeeds. */
+/** Owns the acknowledgement boundary for single-track Clean v2 `items` ingest (zero dual-write).
+ * A staged file upload has no receipt until commit succeeds. */
 export class IngressService {
   private readonly annotations:ContextAnnotationStore;
   readonly pipeline:IngestPipeline;
   constructor(private store:Store,private sources:SourceStore,private files:FileStore){
     this.annotations=new ContextAnnotationStore(store);
     this.pipeline=new IngestPipeline(store.db);
-  }
-  private mirrorCapture(input:CaptureInput,id:string,blobHash?:string|null){
-    try{this.pipeline.ingest(captureToIngestEnvelope(input,id,blobHash));}catch{/* keep legacy receipt contract intact */}
-  }
-  private mirrorSourceItem(sourceId:string,raw:unknown,id:string){
-    try{
-      const src=this.sources.getSource(sourceId);
-      if(src.kind==='coding-agent'&&this.sources.pipelines)return;
-      const item=sourceItemSchema.parse(raw);
-      this.pipeline.ingest(sourceItemToIngestEnvelope({id:src.id,kind:src.kind,deviceId:src.deviceId,platform:src.platform},item,id));
-    }catch{/* keep legacy receipt contract intact */}
-  }
-  private mirrorFileAck(ack:FileAck){
-    try{
-      const detail=this.files.detail(ack.id,false);
-      const src=this.sources.getSource(ack.sourceId);
-      const version=this.files.version(ack.id);
-      this.pipeline.ingest(sourceItemToIngestEnvelope({id:src.id,kind:src.kind,deviceId:src.deviceId,platform:src.platform},detail.item,ack.id,version.object_hash));
-    }catch{/* keep legacy receipt contract intact */}
   }
   /** Trusted assembly identity check for the single-Ingress contract. It compares
    * the exact constructor references and never exposes them, authorizes a write or
@@ -80,49 +60,36 @@ export class IngressService {
   async capture(input:CaptureInput,authorize?:()=>void){
     const ack=await this.store.ingest(withoutOwnerDescription(input),result=>{authorize?.();this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);});
     this.store.captureReceived(input.deviceId);
-    if(!ack.duplicate)this.mirrorCapture(input,ack.id,ack.blobHash);
     return {...ack,receipt:captureReceipt(ack)};
   }
   async captureSettled(inputs:CaptureInput[],authorize?:()=>void){
     const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription));
-    return committed.map((item,index)=>{
-      if(item.result&&!item.result.duplicate)this.mirrorCapture(inputs[index]!,item.result.id,item.result.blobHash);
-      return item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item;
-    });
+    return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   async sourceItem(sourceId:string,input:unknown,authorize?:()=>void){
     const ack=await this.sources.upsert(sourceId,input,authorize);
-    if(!ack.duplicate)this.mirrorSourceItem(sourceId,input,ack.id);
     return {...ack,receipt:sourceReceipt(ack)};
   }
   async sourceBatch(sourceId:string,inputs:unknown,authorize?:()=>void){
     const result=await this.sources.upsertBatch(sourceId,inputs,authorize);
-    const list=Array.isArray(inputs)?inputs:[];
-    return {...result,receipts:result.receipts.map((ack,index)=>{
-      if(!ack.duplicate&&index<list.length)this.mirrorSourceItem(sourceId,list[index],ack.id);
-      return {...ack,receipt:sourceReceipt(ack)};
-    })};
+    return {...result,receipts:result.receipts.map(ack=>({...ack,receipt:sourceReceipt(ack)}))};
   }
   async fileRevision(input:unknown,authorize:(sourceId:string)=>void){
     const ack=await this.files.revision(input,authorize) as FileAck;
-    if(!ack.duplicate)this.mirrorFileAck(ack);
     return fileAcknowledgement(ack);
   }
   async fileCommit(uploadId:string,authorize:(sourceId:string)=>void,signal?:AbortSignal){
     const ack=await this.files.commit(uploadId,authorize,signal) as FileAck;
-    if(!ack.duplicate)this.mirrorFileAck(ack);
     return fileAcknowledgement(ack);
   }
   async fileBegin(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     const upload=this.files.begin(input,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
-    if(ack&&!(ack as FileAck).duplicate)this.mirrorFileAck(ack as FileAck);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
   async fileRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     const upload=this.files.beginSnapshotRecovery(id,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
-    if(ack&&!(ack as FileAck).duplicate)this.mirrorFileAck(ack as FileAck);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
   fileUpload(id:string,authorize:(sourceId:string)=>void,afterPart=-1){
@@ -132,8 +99,8 @@ export class IngressService {
   async fileManifests(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
     const result=await this.files.manifestBatch(input,authorize,admitUpload);
     return {results:(result.results as Array<{ack?:FileAck;upload?:{ack?:FileAck};[key:string]:unknown}>).map(entry=>{
-      if('ack' in entry&&entry.ack){if(!entry.ack.duplicate)this.mirrorFileAck(entry.ack);return {...entry,ack:fileAcknowledgement(entry.ack)};}
-      if('upload' in entry&&entry.upload&&entry.upload.ack){if(!entry.upload.ack.duplicate)this.mirrorFileAck(entry.upload.ack as FileAck);return {...entry,upload:{...entry.upload,ack:fileAcknowledgement(entry.upload.ack as FileAck)}};}
+      if('ack' in entry&&entry.ack)return {...entry,ack:fileAcknowledgement(entry.ack)};
+      if('upload' in entry&&entry.upload&&entry.upload.ack)return {...entry,upload:{...entry.upload,ack:fileAcknowledgement(entry.upload.ack as FileAck)}};
       return entry;
     })};
   }

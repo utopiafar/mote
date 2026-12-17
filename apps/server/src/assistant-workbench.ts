@@ -43,7 +43,7 @@ export class AssistantWorkbench {
   private selected(id:string,scope:QueryScope){
     if(scope.evidenceIds===undefined||scope.evidenceIds.includes(id))return true;
     const roots=this.reader.memories.dependencyIds(id).filter(parent=>parent!==id&&
-      Boolean(this.store.db.prepare('SELECT 1 FROM captures WHERE id=?').get(parent)));
+      Boolean(this.store.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(parent)));
     return roots.length>0&&roots.every(parent=>scope.evidenceIds!.includes(parent));
   }
   private evidence(ids:readonly string[],scope:QueryScope){

@@ -81,7 +81,7 @@ export function imageMaterialProjection(store:Store,id:string):ImageMaterialProj
  const settings=store.db.prepare("SELECT value FROM runtime_state WHERE key='perception-effective'").get();
  let originalAvailable=false;
  if(input.hash){
-  const original=input.adapter==='mote.capture-image'?store.db.prepare('SELECT blob_hash AS hash FROM captures WHERE id=?').get(id):{hash:fileProcessingObjectHash(store,id)};
+  const original=input.adapter==='mote.capture-image'?store.db.prepare('SELECT asset_hash AS hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(id):{hash:fileProcessingObjectHash(store,id)};
   if(original?.hash===input.hash)try{store.assets.get(input.hash);originalAvailable=true;}catch{/* Removed originals never become ready from a stale input hash. */}
  }
  return projectImageMaterial({input,products,jobs,originalAvailable,understandingEnabled:!settings||JSON.parse(String(settings.value)).understandingEnabled!==false});

@@ -30,7 +30,7 @@ async function fixture(t:TestContext){
 }
 const canonical=(value:any):any=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonical(item)])):value;
 function reseal(archive:any){const {checksum:_,...body}=archive.materials;archive.materials.checksum=sha256(JSON.stringify(canonical(body)));return archive;}
-function empty(store:Store){assert.equal(store.db.prepare('SELECT COUNT(*) n FROM captures').get()!.n,0);assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_head'").get()!.n,0);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memories').get()!.n,0);assert.deepEqual(readdirSync(store.assets.directory),[]);}
+function empty(store:Store){assert.equal(store.db.prepare('SELECT COUNT(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n,0);assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_head'").get()!.n,0);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM memories').get()!.n,0);assert.deepEqual(readdirSync(store.assets.directory),[]);}
 
 test('portable archive restores formal revisions, exact anchors, assets and dependent Memories; repeat import is idempotent',async t=>{
   const source=await fixture(t),target=destination(t),archive=source.store.exportArchive(2_000_000);

@@ -690,7 +690,7 @@ export class ActivityProjection {
   if(!args.materialId&&!args.sourceId)return;
   const materials=this.has('material_state')?"SELECT h.item_id AS id FROM material_state h,related_scope s WHERE h.kind='material_head' AND (h.item_id=s.material_id OR s.source_id IS NOT NULL AND h.content_text=s.source_id)":'SELECT NULL id WHERE 0';
   const members=this.has('evidence_links')?"SELECT substr(m.target_id,9) id FROM evidence_links m JOIN related_materials h ON h.id=json_extract(m.metadata_json,'$.material_id') WHERE m.owner_type='material_rev' AND m.target_type='capture' AND m.target_id LIKE 'capture:%'":'SELECT NULL id WHERE 0';
-  const captures=this.has('captures')?"SELECT c.id FROM captures c,related_scope s WHERE s.source_id IS NOT NULL AND json_extract(c.json,'$.provenance.sourceId')=s.source_id":'SELECT NULL id WHERE 0';
+  const captures=this.has('items')?"SELECT c.id FROM items c,related_scope s WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND s.source_id IS NOT NULL AND json_extract(c.payload_json,'$.provenance.sourceId')=s.source_id":'SELECT NULL id WHERE 0';
   const imports=this.has('runtime_state')?" UNION SELECT 'import:'||substr(j.key,12) FROM runtime_state j,json_each(j.value,'$.captureIds') c WHERE j.key LIKE 'import_job:%' AND c.value IN (SELECT id FROM related_captures)":'';
   const baseCtes=`related_scope AS (SELECT ? material_id,? source_id),related_materials AS (${materials}),related_captures AS (${members} UNION ${captures})`;
   const parameters:[string|null,string|null]=[args.materialId??null,args.sourceId??null];

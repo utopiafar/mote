@@ -48,7 +48,7 @@ test('first data requires a device original, not pairing, web notes, MCP or mode
  assert.deepEqual(first.json().receipt,{version:2,id:note.id,kind:'capture',state:'received',duplicate:false});
  const retry=await send();assert.equal(retry.statusCode,200,retry.body);assert.equal(retry.json().receipt.duplicate,true);
  const ready=await f.state();assert.equal(ready.state,'ready');assert.equal(ready.originalAvailable,true);assert.equal(ready.candidate.id,note.id);assert.equal(ready.candidate.deviceId,note.deviceId);assert.notEqual(ready.candidate.receivedAt,old);
- assert.equal(ready.candidate.receivedAt,f.node.store.db.prepare('SELECT received_at FROM captures WHERE id=?').get(note.id)!.received_at);
+ assert.equal(ready.candidate.receivedAt,f.node.store.db.prepare('SELECT created_at FROM items WHERE id=?').get(note.id)!.created_at);
  assert.equal(Object.hasOwn(ready.candidate,'text'),false,'overview returns an identity, not original body');
  assert.equal((await f.node.app.inject({url:'/api/capture-browser/'+note.id,headers})).json().ocrText,note.text);
  await f.restart();assert.deepEqual((await f.state()).candidate,ready.candidate);

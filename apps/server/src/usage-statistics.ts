@@ -32,27 +32,28 @@ export const usageStatisticsSchemaInstallation = {
 } as const satisfies SchemaInstallation;
 
 const captureKind = `CASE
-  WHEN json_extract(captures.json,'$.source')='screen' THEN CASE
-    WHEN json_extract(captures.json,'$.platform')='android' THEN CASE
-      WHEN json_extract(captures.json,'$.metadata.collector.method')='media_projection' THEN 'projection'
-      WHEN json_extract(captures.json,'$.metadata.collector.method') IS NULL THEN 'unknownScreen'
+  WHEN json_extract(items.payload_json,'$.source')='screen' THEN CASE
+    WHEN json_extract(items.payload_json,'$.platform')='android' THEN CASE
+      WHEN json_extract(items.payload_json,'$.metadata.collector.method')='media_projection' THEN 'projection'
+      WHEN json_extract(items.payload_json,'$.metadata.collector.method') IS NULL THEN 'unknownScreen'
       ELSE 'screen' END
     ELSE 'screen' END
-  WHEN json_extract(captures.json,'$.source')='ui_page' THEN 'page'
-  WHEN json_extract(captures.json,'$.source') IN ('notification','device_event') THEN 'system'
+  WHEN json_extract(items.payload_json,'$.source')='ui_page' THEN 'page'
+  WHEN json_extract(items.payload_json,'$.source') IN ('notification','device_event') THEN 'system'
   ELSE 'other' END`;
 // Capture activity covers collected observations and notes. Connector file
 // revisions and evidence excerpts belong to their own archive surfaces.
-const visibleCapture = `json_extract(captures.json,'$.source') IN ('screen','ui_page','notification','device_event','activity','media','note','event')
-  AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=captures.id)
-    OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=captures.id AND h.current=1))
-  AND NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||captures.id AND v.kind='file_version')
-  AND NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state v ON v.id='fv:'||l.owner_id AND v.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=captures.id AND l.role='file_evidence')`;
+const visibleCapture = `items.fingerprint IS NOT NULL AND items.deleted_at IS NULL
+  AND json_extract(items.payload_json,'$.source') IN ('screen','ui_page','notification','device_event','activity','media','note','event')
+  AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=items.id)
+    OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=items.id AND h.current=1))
+  AND NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||items.id AND v.kind='file_version')
+  AND NOT EXISTS(SELECT 1 FROM evidence_links l JOIN file_control_state v ON v.id='fv:'||l.owner_id AND v.kind='file_version' WHERE l.owner_type='file' AND l.target_type='item' AND l.target_id=items.id AND l.role='file_evidence')`;
 const turnAt = "json_extract(t.json,'$.createdAt')";
 const turnState = "coalesce(json_extract(t.json,'$.status'),'completed')";
 const processingAt = "json_extract(e.failure_json,'$.at')";
 const processingFrom = `FROM jobs e
-  JOIN captures ON captures.id=substr(e.operation_id,7)
+  JOIN items ON items.id=substr(e.operation_id,7) AND items.fingerprint IS NOT NULL AND items.deleted_at IS NULL
   WHERE e.failure_json IS NOT NULL
   AND e.kind IN ('images.ocr','images.understanding','images.derived')
   AND json_extract(e.failure_json,'$.state') IN ('failed','waiting')
@@ -148,10 +149,10 @@ export class UsageStatistics {
       day:d.day,after:d.after,before:d.before,captures:emptyCaptureCounts(),
       turns:0,turnFailures:0,processingFailures:0,toolTotal:0,toolFailed:0,toolUnknown:0,
     }));
-    for(const row of db.prepare(`${bucketCte} SELECT b.idx,${captureKind} AS kind,count(*) AS total
-      FROM b CROSS JOIN captures ON captures.captured_at>=b.after_at AND captures.captured_at<b.before_at
-      WHERE ${visibleCapture} GROUP BY b.idx,kind`).all(bucketParam)){
-      daily[Number(row.idx)]!.captures[row.kind as UsageCaptureKind]=Number(row.total);
+    for(const row of db.prepare(`${bucketCte} SELECT b.idx,${captureKind} AS capture_kind,count(*) AS total
+      FROM b CROSS JOIN items ON items.occurred_at>=b.after_at AND items.occurred_at<b.before_at
+      WHERE ${visibleCapture} GROUP BY b.idx,capture_kind`).all(bucketParam)){
+      daily[Number(row.idx)]!.captures[row.capture_kind as UsageCaptureKind]=Number(row.total);
     }
     for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS total,sum(${turnState}='failed') AS failed
       FROM b CROSS JOIN conversation_turns t ON ${turnAt}>=b.after_at AND ${turnAt}<b.before_at
@@ -162,7 +163,7 @@ export class UsageStatistics {
     }
     for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS n
       FROM b CROSS JOIN jobs e ON e.failure_json IS NOT NULL AND ${processingAt}>=b.after_at AND ${processingAt}<b.before_at
-      JOIN captures ON captures.id=substr(e.operation_id,7)
+      JOIN items ON items.id=substr(e.operation_id,7) AND items.fingerprint IS NOT NULL AND items.deleted_at IS NULL
       WHERE e.kind IN ('images.ocr','images.understanding','images.derived')
         AND json_extract(e.failure_json,'$.state') IN ('failed','waiting')
         AND json_extract(e.failure_json,'$.category') IN ('permanent','transient')
@@ -213,11 +214,11 @@ export class UsageStatistics {
     const db=this.store.db,rows:UsageActivity[]=[],{kind,limit,cursor}=query,{after,before}=window;
     const params=[after,before,...seek(cursor),limit+1];
     if(!kind||kind==='capture'){
-      for(const row of db.prepare(`SELECT id,captured_at AS at,${captureKind} AS kind,blob_hash IS NOT NULL AS image,
-        json_extract(json,'$.appName') AS app,json_extract(json,'$.deviceName') AS device
-        FROM captures WHERE captured_at>=? AND captured_at<? AND ${visibleCapture}
-        AND (? IS NULL OR captured_at<? OR (captured_at=? AND 'capture:' || captures.id<?))
-        ORDER BY captured_at DESC,id DESC LIMIT ?`).all(...params)){
+      for(const row of db.prepare(`SELECT id,occurred_at AS at,${captureKind} AS kind,asset_hash IS NOT NULL AS image,
+        json_extract(payload_json,'$.appName') AS app,json_extract(payload_json,'$.deviceName') AS device
+        FROM items WHERE occurred_at>=? AND occurred_at<? AND ${visibleCapture}
+        AND (? IS NULL OR occurred_at<? OR (occurred_at=? AND 'capture:' || items.id<?))
+        ORDER BY occurred_at DESC,id DESC LIMIT ?`).all(...params)){
         rows.push({kind:'capture',id:String(row.id),at:String(row.at),captureKind:row.kind as UsageCaptureKind,
           hasImage:Boolean(row.image),appName:String(row.app??''),deviceName:String(row.device??'')});
       }

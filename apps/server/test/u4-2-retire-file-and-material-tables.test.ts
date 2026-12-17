@@ -63,9 +63,9 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
     db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name").all() as { name: string }[]
   ).map(r => r.name);
   assert.deepEqual(triggers, [
-    'captures_fts_delete',
-    'captures_fts_insert',
-    'captures_fts_update',
+    'items_v2_fts_ad',
+    'items_v2_fts_ai',
+    'items_v2_fts_au',
     'memories_fts_unified_delete',
     'memories_fts_unified_insert',
     'memories_fts_unified_update',

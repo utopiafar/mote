@@ -16,7 +16,6 @@ const help = `Mote central profiles (Node 24+, default: dev; prod requires --pro
   restore --from BACKUP [--profile NAME] [--home PATH]
   launchd [--profile NAME] [--home PATH] [--node ABSOLUTE_NODE]
   migrate-storage-owner [--profile NAME] [--home PATH] (Docker only, stopped; preserve a backup first)
-  migrate-v2 [--profile NAME] [--home PATH] [--dry-run] (Native profile, stopped; creates .pre-v2.bak backup first)
   media-runtime --role ocr|dialogue|local-image [--profile NAME] [--home PATH] [--python PYTHON_BINARY] (Native profile, stopped)
   media-import --role ocr|dialogue|speaker-wespeaker|local-image --from DIRECTORY [--profile NAME] [--home PATH] (verified offline model bundle)
   tls --enable|--disable [--profile NAME] [--home PATH]
@@ -135,13 +134,6 @@ async function main() {
     else if (command === 'run') { if (p.meta.runtime !== 'native') throw Error('Use start for a Docker profile'); result = await startNative(p, true); }
     else if (command === 'stop') result = await stop(p);
     else if (command === 'migrate-storage-owner') result = await migrateStorageOwner(p);
-    else if (command === 'migrate-v2') {
-      if (p.meta.runtime !== 'native') throw Error('migrate-v2 requires a native profile');
-      if ((await nativeIdentity(p)).running) throw Error('Stop this profile before migrating to v2');
-      const script = fileURLToPath(new URL('./migrate-v2.ts', import.meta.url));
-      await execute(process.execPath, ['--import', 'tsx', script, '--data', p.dataDir, ...(values['dry-run'] ? ['--dry-run'] : [])], { cwd: resolve(p.meta.release), env: isolatedEnvironment(p), capture: false, timeoutMs: 30 * 60 * 1000 });
-      return;
-    }
     else if (command === 'backup') result = { backup: await backupProfile(p, values.out) };
     else if (command === 'restore') { if (!values.from) throw Error('restore requires --from BACKUP'); result = await restoreProfile(p, values.from); }
     else throw Error('Unknown command; use --help');

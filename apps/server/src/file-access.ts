@@ -20,12 +20,12 @@ export function availableFileAttachmentSql(db:DatabaseSync,capture:string){
   return `(
   NOT EXISTS(SELECT 1 FROM file_control_state av WHERE av.id='fv:'||(${capture}) AND av.kind='file_version' AND json_extract(av.metadata_json,'$.manifest.item.document.attachmentOf') IS NOT NULL)
   OR EXISTS(SELECT 1 FROM file_control_state av JOIN evidence_links l ON l.owner_type='file' AND l.target_type='item' AND l.target_id=av.item_id AND l.role='file_evidence'
-    JOIN captures parent ON parent.id=l.owner_id JOIN file_control_state cf ON cf.item_id=parent.id AND cf.kind='capture_file'
+    JOIN items parent ON parent.id=l.owner_id AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL JOIN file_control_state cf ON cf.item_id=parent.id AND cf.kind='capture_file'
     JOIN items original ON original.id=cf.content_text AND original.kind='archived_file' AND original.asset_hash=NULLIF(av.content_text,'')
     WHERE av.id='fv:'||(${capture}) AND av.kind='file_version' AND json_extract(av.metadata_json,'$.manifest.item.document.attachmentOf.captureId')=parent.id
       AND json_extract(av.metadata_json,'$.manifest.item.document.attachmentOf.fileId')=original.id
-      AND json_extract(av.metadata_json,'$.source_id')=json_extract(parent.json,'$.provenance.sourceId')
-      AND EXISTS(SELECT 1 FROM json_each(parent.json,'$.provenance.document.attachments') d WHERE json_extract(d.value,'$.id')=original.id)
+      AND json_extract(av.metadata_json,'$.source_id')=json_extract(parent.payload_json,'$.provenance.sourceId')
+      AND EXISTS(SELECT 1 FROM json_each(parent.payload_json,'$.provenance.document.attachments') d WHERE json_extract(d.value,'$.id')=original.id)
       AND ${sourceCaptureCurrentSql('parent.id')}
       AND ${sourceCaptureCurrentSql('av.item_id')})
 )`;

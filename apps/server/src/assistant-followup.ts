@@ -1941,12 +1941,12 @@ export class AssistantFollowup {
   const autoOn=this.control?.view().state==='on';
   const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,json_extract(w.metadata_json,'$.capture_id') AS capture_id,json_extract(w.metadata_json,'$.material_id') AS material_id,NULLIF(w.revision,'') AS started_batch,t.state task_state,
    f.state followup_state,
-   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'') content_at,
-   COALESCE(c.captured_at,h.created_at,'') ingested_at,
+   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
+   COALESCE(c.occurred_at,h.created_at,'') ingested_at,
    s.kind source_kind,
-   COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-   json_extract(c.json,'$.provenance.modifiedAt') modified_at,
-   json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone,
+   COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
+   json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
+   json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone,
    CASE WHEN h.id IS NOT NULL THEN 1 ELSE 0 END material_exists,
    CASE WHEN h.id IS NOT NULL AND h.current=0 THEN 1 ELSE 0 END material_retired,
    CASE WHEN h.id IS NOT NULL AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) THEN 1 ELSE 0 END material_visible,
@@ -1954,7 +1954,7 @@ export class AssistantFollowup {
    FROM pipeline_work_queue w
    JOIN task_records t ON t.id=w.item_id
    LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-   LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+   LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
    LEFT JOIN task_records b ON b.id=w.revision AND w.revision!=''
    LEFT JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
@@ -1999,15 +1999,15 @@ export class AssistantFollowup {
    WHERE w.kind='assistant_change_work' AND w.current=1 AND f.kind='assistant.followup' AND (c.state='blocked' OR f.state='blocked')`).all() as {followup_id:string;batch_id:string}[];
   for(const row of blockedBatches){
    const workItems=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'') content_at,
-    COALESCE(c.captured_at,h.created_at,'') ingested_at,
+    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
+    COALESCE(c.occurred_at,h.created_at,'') ingested_at,
     s.kind source_kind,
-    COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-    json_extract(c.json,'$.provenance.modifiedAt') modified_at,
-    json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone
+    COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
+    json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
+    json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone
     FROM pipeline_work_queue w
     LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-    LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+    LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
     WHERE w.kind='assistant_change_work' AND w.revision=?`).all(row.batch_id) as {task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null}[];
    const eligibleIds=new Set(workItems
@@ -2022,16 +2022,16 @@ export class AssistantFollowup {
    for(const id of released){addIsolated(id);retried++;}
   }
   const deferredRows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'') content_at,
-   COALESCE(c.captured_at,h.created_at,'') ingested_at,
+   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
+   COALESCE(c.occurred_at,h.created_at,'') ingested_at,
    s.kind source_kind,
-   COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-   json_extract(c.json,'$.provenance.modifiedAt') modified_at,
-   json_extract(c.json,'$.metadata.deviceTimeZone') device_time_zone
+   COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
+   json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
+   json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone
    FROM pipeline_work_queue w
    JOIN task_records t ON t.id=w.item_id
    LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-   LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+   LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
    LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
    WHERE w.kind='assistant_change_work' AND w.revision='' AND w.current=1 AND t.state='blocked'`).all() as {
     task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;

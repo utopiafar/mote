@@ -86,7 +86,7 @@ test('central OCR jobs and results preserve unfiltered page and member cursors w
  const image=(await sharp({create:{width:8,height:8,channels:3,background:'#6e8179'}}).png().toBuffer()).toString('base64');
  const records=Array.from({length:6},(_,index)=>({id:randomUUID(),deviceId:'generated-ocr-'+Math.floor(index/3),deviceName:'Generated OCR device',platform:'android',capturedAt:new Date(Date.parse(scope.after)+3600000*Math.floor(index/3)+(index%3)*60000).toISOString(),durationMs:0,appId:'generated.app',appName:'Generated app',windowTitle:'Generated screenshot',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'',ocr:{status:'disabled'},privacy:{collection:'content',mode:'none'}}));
  await store.ingestBatch(records);
- const originals=store.db.prepare('SELECT id,json,fingerprint FROM captures ORDER BY id').all();
+ const originals=store.db.prepare('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id').all();
  const timeline=new CaptureTimeline(store),range={...scope,limit:1},first=timeline.page(range,owner),group=first.items[0] as CaptureTimelineGroup;
  assert.equal(group.kind,'screen-session');assert.equal(group.recordCount,3);assert.ok(first.nextCursor);
  const second=timeline.page({...range,cursor:first.nextCursor},owner),firstMembers=timeline.members(range,owner,group.id);assert.ok(firstMembers.nextCursor);
@@ -110,7 +110,7 @@ test('central OCR jobs and results preserve unfiltered page and member cursors w
  store.savePerception(id,'ocr',{id:randomUUID(),fingerprint:'generated-ocr-v2',text:'Generated replacement OCR preview',generatedAt:'2026-10-29T03:01:00.000Z'});
  assert.equal(stable().textPreview,'Generated replacement OCR preview');
  assert.notEqual(timeline.page(completed,owner).revision,recognized.revision);assert.throws(()=>timeline.members(completed,owner,recognizedGroup.id),{statusCode:409});
- assert.deepEqual(store.db.prepare('SELECT id,json,fingerprint FROM captures ORDER BY id').all(),originals,'Central OCR preserves original content and membership');
+ assert.deepEqual(store.db.prepare('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id').all(),originals,'Central OCR preserves original content and membership');
  store.db.prepare("INSERT INTO settings(key,value) VALUES('perception-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({enabled:false}));
  assert.throws(()=>timeline.page({...range,cursor:first.nextCursor!},owner),{statusCode:409});assert.throws(()=>timeline.members(range,owner,group.id),{statusCode:409},'the existing processing-switch invalidation remains intact');
 });

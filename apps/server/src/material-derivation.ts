@@ -26,7 +26,7 @@ export function materialDerivationAllowed(input:{store:Store;sourceContexts:Sour
   const {store,sourceContexts,sourceId,externalId,derivation,evidenceAllowed}=input;
   try{
     const source=store.db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId);
-    const item=store.db.prepare("SELECT v.content_text AS capture_id,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state v JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision JOIN captures c ON c.id=v.content_text WHERE v.kind='source_version' AND v.item_id=? AND v.revision=? AND json_extract(v.metadata_json,'$.revision')=? AND v.content_text=?").get(sourceId,externalId,derivation.sourceItem.revision,derivation.sourceItem.captureId);
+    const item=store.db.prepare("SELECT v.content_text AS capture_id,CASE WHEN h.current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state v JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision JOIN items c ON c.id=v.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE v.kind='source_version' AND v.item_id=? AND v.revision=? AND json_extract(v.metadata_json,'$.revision')=? AND v.content_text=?").get(sourceId,externalId,derivation.sourceItem.revision,derivation.sourceItem.captureId);
     if(!source||!item||item.deleted)return false;
     for(const group of derivation.groups){
       assertSourceContextDependencies(sourceContexts,group.sourceContextDependencies);

@@ -2,7 +2,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
-const capture={owner:'capture',objects:[{type:'table' as const,name:'captures'}]};
+const capture={owner:'unified-storage',objects:[{type:'table' as const,name:'items'}]};
 
 /** Import owner groups: transient upload staging uses disk files (zero SQLite upload tables). */
 export const importUploadsSchemaInstallation={owner:'import',requires:[],install:importUploadsSchema} as const satisfies SchemaInstallation;

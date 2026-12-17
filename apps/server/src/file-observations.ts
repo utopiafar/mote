@@ -82,7 +82,7 @@ export class FileObservationReader {
       // length without copying that body into the observation projection.
       const inline=!noBody&&source.kind==='lark-docs'&&p.layer==='snapshot'&&p.mimeType==='text/markdown'&&!p.document?.fileIndex&&
         p.document?.contentRole==='other'&&p.document.originalMetadata?.provider==='lark'&&p.document.originalMetadata.documentId===p.externalId&&
-        Number(this.store.db.prepare("SELECT length(json_extract(json,'$.ocrText')) n FROM captures WHERE id=?").get(record.id)?.n??0)>0;
+        Number(this.store.db.prepare("SELECT length(json_extract(payload_json,'$.ocrText')) n FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(record.id)?.n??0)>0;
       const extraction:FileCoverage=p.deleted?{status:'unsupported',reason:'deletion_revision_has_no_body'}:reference?{status:'unsupported',reason:'original_body_not_collected'}:inline?{status:'ready'}:{status:'pending',reason:'body_coverage_unknown'};
       coverage={extraction,semantic:{status:noBody?'unsupported':'pending'},embedding:{status:noBody?'unsupported':'pending'}};
     }

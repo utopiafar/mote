@@ -201,7 +201,7 @@ export function scanIdentityReprocessCandidates(
   const hasMaterialEvidence=tableExists(db,'material_state');
   const hasMaterialHeads=hasMaterialEvidence;
   const hasMaterialMembers=tableExists(db,'evidence_links');
-  const hasCaptures=tableExists(db,'captures');
+  const hasCaptures=tableExists(db,'items');
   const hasFileChunks=tableExists(db,'item_chunks');
   const hasMaterialBlockPayloads=hasMaterialEvidence&&hasFileChunks;
   const hasSources=tableExists(db,'sources');
@@ -225,7 +225,7 @@ export function scanIdentityReprocessCandidates(
         LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'
         WHERE b.kind='material_block' AND b.item_id=? AND b.revision=? LIMIT 20`)
     :undefined;
-  const captureStmt=hasCaptures?db.prepare("SELECT id,json_extract(json,'$.windowTitle') AS title,json_extract(json,'$.ocrText') AS text,json_extract(json,'$.provenance.sourceId') AS source_id,json_extract(json,'$.appName') AS app_name FROM captures WHERE id=? LIMIT 1"):undefined;
+  const captureStmt=hasCaptures?db.prepare("SELECT id,json_extract(payload_json,'$.windowTitle') AS title,json_extract(payload_json,'$.ocrText') AS text,json_extract(payload_json,'$.provenance.sourceId') AS source_id,json_extract(payload_json,'$.appName') AS app_name FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL LIMIT 1"):undefined;
   const chunkTextStmt=hasFileChunks?db.prepare('SELECT item_id AS capture_id,text FROM item_chunks WHERE id=? LIMIT 1'):undefined;
   const captureChunksStmt=hasFileChunks?db.prepare('SELECT text FROM item_chunks WHERE item_id=? LIMIT 20'):undefined;
 

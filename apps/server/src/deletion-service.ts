@@ -107,8 +107,12 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
 
 function isAssetStillReferenced(db: DatabaseSync, assetHash: string): boolean {
   if (hasColumn(db, 'items', 'asset_hash') && db.prepare('SELECT 1 FROM items WHERE asset_hash=? LIMIT 1').get(assetHash)) return true;
-  if (hasColumn(db, 'captures', 'blob_hash') && db.prepare('SELECT 1 FROM captures WHERE blob_hash=? LIMIT 1').get(assetHash)) return true;
-  if (hasTable(db, 'file_control_state') && db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_version' AND content_text=? LIMIT 1").get(assetHash)) return true;
+  if (hasTable(db, 'file_control_state')) {
+    if (db.prepare("SELECT 1 FROM file_control_state WHERE kind IN ('file_version','file_snapshot_input') AND content_text=? LIMIT 1").get(assetHash)) return true;
+    if (db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_asset' AND json_extract(metadata_json,'$.objectHash')=? LIMIT 1").get(assetHash)) return true;
+    if (db.prepare("SELECT 1 FROM file_control_state WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(assetHash, Date.now())) return true;
+  }
+  if (hasTable(db, 'item_outputs') && db.prepare("SELECT 1 FROM item_outputs WHERE kind='file_snapshot_text' AND content_text=? LIMIT 1").get(assetHash)) return true;
   if (hasTable(db, 'material_state') && db.prepare("SELECT 1 FROM material_state WHERE kind IN ('material_block','material_block_version') AND json_extract(metadata_json,'$.asset_hash')=? LIMIT 1").get(assetHash)) return true;
   return false;
 }
@@ -195,7 +199,8 @@ export class DeletionService {
       const releasedItemIds: string[] = [];
       const releasedCaptureIds: string[] = [];
 
-      if (target.itemIds?.length && hasColumn(this.db, 'items', 'asset_hash')) {
+      const hasItemsAsset = hasColumn(this.db, 'items', 'asset_hash');
+      if (target.itemIds?.length && hasItemsAsset) {
         for (const id of new Set(target.itemIds)) {
           const row = this.db.prepare('SELECT id,asset_hash FROM items WHERE id=? AND asset_hash IS NOT NULL').get(id) as { id: string; asset_hash: string } | undefined;
           if (!row) continue;
@@ -205,15 +210,14 @@ export class DeletionService {
         }
       }
       if (target.captureIds?.length) {
-        const hasCaptures = hasColumn(this.db, 'captures', 'blob_hash');
         const hasFiles = hasTable(this.db, 'file_control_state');
         for (const id of new Set(target.captureIds)) {
-          let touched = false;
-          if (hasCaptures) {
-            const row = this.db.prepare('SELECT blob_hash FROM captures WHERE id=? AND blob_hash IS NOT NULL').get(id) as { blob_hash: string } | undefined;
+          let touched = releasedItemIds.includes(id);
+          if (!touched && hasItemsAsset) {
+            const row = this.db.prepare('SELECT asset_hash FROM items WHERE id=? AND asset_hash IS NOT NULL').get(id) as { asset_hash: string } | undefined;
             if (row) {
-              candidateAssets.add(row.blob_hash);
-              this.db.prepare('UPDATE captures SET blob_hash=NULL WHERE id=?').run(id);
+              candidateAssets.add(row.asset_hash);
+              this.db.prepare('UPDATE items SET asset_hash=NULL,updated_at=? WHERE id=?').run(ts, id);
               touched = true;
             }
           }
@@ -263,29 +267,31 @@ export class DeletionService {
       const captureIdSet = new Set(target.captureIds ?? []);
       const materialIdSet = new Set(target.materialIds ?? []);
 
-      // 1. Soft-delete items in v2 `items` and promote canonical siblings.
-      for (const id of itemIdSet) {
+      // 1. Soft-delete all targeted items/captures in single-track `items` and promote canonical siblings.
+      const allTargetIds = new Set<string>([...itemIdSet, ...captureIdSet]);
+      const hiddenSet = new Set<string>();
+      for (const id of allTargetIds) {
         const res = this.hideItemRow(id, ts);
         if (res.deleted) {
-          hiddenItemIds.push(id);
-          if (res.promotedItemId && !itemIdSet.has(res.promotedItemId)) {
+          hiddenSet.add(id);
+          if (itemIdSet.has(id) || !captureIdSet.has(id)) hiddenItemIds.push(id);
+          if (res.promotedItemId && !allTargetIds.has(res.promotedItemId)) {
             promotedItemIds.push(res.promotedItemId);
           }
         }
       }
 
-      // 2. For captures, mark source_heads deleted / hide FTS (or delete capture row
-      //    only via prepareCaptureDeletion with Tier-2 retention when caller expects
-      //    capture-table removal; never delete published memories!).
-      const allEvidenceIds = new Set<string>([...hiddenItemIds]);
-      if (captureIdSet.size && hasTable(this.db, 'captures')) {
+      // 2. For hidden capture/item rows, expand chunk evidence IDs and mark source_heads deleted
+      //    (never delete published memories!).
+      const allEvidenceIds = new Set<string>([...hiddenSet]);
+      if (hiddenSet.size) {
         const hasSyncState = hasTable(this.db, 'connector_sync_state');
-        for (const id of captureIdSet) {
-          const exists = this.db.prepare('SELECT id FROM captures WHERE id=?').get(id);
-          if (!exists) continue;
-          hiddenCaptureIds.push(id);
-          allEvidenceIds.add(id);
-          if (hasTable(this.db, 'item_chunks')) {
+        const hasChunks = hasTable(this.db, 'item_chunks');
+        const hasChanges = hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation');
+        const insChange = hasChanges ? this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)") : undefined;
+        for (const id of hiddenSet) {
+          if (captureIdSet.has(id)) hiddenCaptureIds.push(id);
+          if (hasChunks) {
             for (const c of this.db.prepare('SELECT id FROM item_chunks WHERE item_id=?').all(id) as Array<{ id: string }>) {
               allEvidenceIds.add(c.id);
             }
@@ -297,6 +303,7 @@ export class DeletionService {
           if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) {
             deleteItemFts(this.db, id, 'capture');
           }
+          insChange?.run(id, ts);
         }
       }
 
@@ -402,17 +409,21 @@ export class DeletionService {
       const materialIdSet = new Set(target.materialIds ?? []);
       const sourceIdSet = new Set(target.sourceIds ?? []);
 
-      // Expand source IDs into their owned items, captures, and materials.
+      // Expand source IDs into their owned items and materials.
       if (sourceIdSet.size) {
         const srcJson = JSON.stringify([...sourceIdSet]);
-        if (hasColumn(this.db, 'items', 'source_id')) {
-          for (const r of this.db.prepare('SELECT id FROM items WHERE source_id IN (SELECT value FROM json_each(?))').all(srcJson) as Array<{ id: string }>) {
-            itemIdSet.add(r.id);
+        if (hasTable(this.db, 'items')) {
+          const hasSourceCol = hasColumn(this.db, 'items', 'source_id');
+          const hasPayloadCol = hasColumn(this.db, 'items', 'payload_json');
+          if (hasSourceCol) {
+            for (const r of this.db.prepare('SELECT id FROM items WHERE source_id IN (SELECT value FROM json_each(?))').all(srcJson) as Array<{ id: string }>) {
+              itemIdSet.add(r.id);
+            }
           }
-        }
-        if (hasTable(this.db, 'captures')) {
-          for (const r of this.db.prepare("SELECT id FROM captures WHERE json_extract(json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ id: string }>) {
-            captureIdSet.add(r.id);
+          if (hasPayloadCol) {
+            for (const r of this.db.prepare("SELECT id FROM items WHERE json_extract(payload_json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ id: string }>) {
+              captureIdSet.add(r.id);
+            }
           }
         }
         if (hasTable(this.db, 'connector_sync_state')) {
@@ -427,56 +438,50 @@ export class DeletionService {
         }
       }
 
-      // Collect candidate assets and promoted canonical siblings for v2 items.
+      // Single-track: `captureIdSet` and `itemIdSet` live in the same `items` table.
+      const combinedItemIds = new Set<string>([...itemIdSet, ...captureIdSet]);
       const candidateAssets = new Set<string>();
+      const existingAllIds: string[] = [];
       const deletedItemIds: string[] = [];
+      const existingCaptureIds: string[] = [];
       const promotedItemIds: string[] = [];
-      if (itemIdSet.size && hasTable(this.db, 'items')) {
+      if (combinedItemIds.size && hasTable(this.db, 'items')) {
         const hasAssetCol = hasColumn(this.db, 'items', 'asset_hash');
-        for (const id of itemIdSet) {
+        for (const id of combinedItemIds) {
           const row = this.db.prepare(hasAssetCol ? 'SELECT id,asset_hash FROM items WHERE id=?' : 'SELECT id,NULL AS asset_hash FROM items WHERE id=?').get(id) as { id: string; asset_hash: string | null } | undefined;
           if (!row) continue;
-          deletedItemIds.push(row.id);
+          existingAllIds.push(row.id);
+          if (itemIdSet.has(row.id)) deletedItemIds.push(row.id);
+          if (captureIdSet.has(row.id)) existingCaptureIds.push(row.id);
           if (row.asset_hash) candidateAssets.add(row.asset_hash);
         }
-        if (deletedItemIds.length) {
+        if (existingAllIds.length) {
           const hasCanonical = hasColumn(this.db, 'items', 'canonical_item_id');
-          for (const id of deletedItemIds) {
+          for (const id of existingAllIds) {
             if (hasCanonical) this.db.prepare('UPDATE items SET deleted_at=?,canonical_item_id=NULL WHERE id=?').run(ts, id);
             else this.db.prepare('UPDATE items SET deleted_at=? WHERE id=?').run(ts, id);
           }
-          for (const id of deletedItemIds) {
+          for (const id of existingAllIds) {
             const promoted = this.promoteNextCanonical(id, ts);
-            if (promoted && !itemIdSet.has(promoted)) promotedItemIds.push(promoted);
+            if (promoted && !combinedItemIds.has(promoted)) promotedItemIds.push(promoted);
+          }
+          if (hasTable(this.db, 'file_control_state')) {
+            for (const r of this.db.prepare("SELECT content_text AS object_hash FROM file_control_state WHERE kind='file_version' AND content_text!='' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(existingAllIds)) as Array<{ object_hash: string }>) {
+              candidateAssets.add(r.object_hash);
+            }
           }
         }
       }
 
-      // Collect capture assets + material anchors before deleting.
-      const existingCaptureIds: string[] = [];
-      if (captureIdSet.size && hasTable(this.db, 'captures')) {
-        for (const id of captureIdSet) {
-          const row = this.db.prepare('SELECT id,blob_hash FROM captures WHERE id=?').get(id) as { id: string; blob_hash: string | null } | undefined;
-          if (!row) continue;
-          existingCaptureIds.push(row.id);
-          if (row.blob_hash) candidateAssets.add(row.blob_hash);
-        }
-        if (existingCaptureIds.length && hasTable(this.db, 'file_control_state')) {
-          for (const r of this.db.prepare("SELECT content_text AS object_hash FROM file_control_state WHERE kind='file_version' AND content_text!='' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(existingCaptureIds)) as Array<{ object_hash: string }>) {
-            candidateAssets.add(r.object_hash);
-          }
-        }
-      }
-
-      // Expand evidence IDs (items + captures + item_chunks + material anchors).
-      const evidenceIds = new Set<string>([...itemIdSet, ...captureIdSet]);
-      if (existingCaptureIds.length && hasTable(this.db, 'item_chunks')) {
-        for (const r of this.db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(existingCaptureIds)) as Array<{ id: string }>) {
+      // Expand evidence IDs (items + item_chunks + material anchors).
+      const evidenceIds = new Set<string>([...combinedItemIds]);
+      if (existingAllIds.length && hasTable(this.db, 'item_chunks')) {
+        for (const r of this.db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(existingAllIds)) as Array<{ id: string }>) {
           evidenceIds.add(r.id);
         }
       }
-      if (existingCaptureIds.length && hasEvidenceLinksTable(this.db)) {
-        for (const r of this.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE owner_type='material_rev' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(existingCaptureIds)) as Array<{ material_id: string }>) {
+      if (existingAllIds.length && hasEvidenceLinksTable(this.db)) {
+        for (const r of this.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE owner_type='material_rev' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(existingAllIds)) as Array<{ material_id: string }>) {
           materialIdSet.add(r.material_id);
         }
       }
@@ -593,25 +598,13 @@ export class DeletionService {
         );
       }
 
-      const hasOutputs = hasTable(this.db, 'item_outputs');
-      const hasChunks = hasTable(this.db, 'item_chunks');
-      for (const id of deletedItemIds) {
-        if (hasOutputs) this.db.prepare('DELETE FROM item_outputs WHERE item_id=?').run(id);
-        if (hasChunks) this.db.prepare('DELETE FROM item_chunks WHERE item_id=?').run(id);
-        if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id);
-        const itemMeta = hasColumn(this.db, 'items', 'external_id')
-          ? (this.db.prepare('SELECT source_id,external_id FROM items WHERE id=?').get(id) as { source_id: string | null; external_id: string | null } | undefined)
-          : undefined;
-        if (itemMeta?.source_id && itemMeta.external_id?.startsWith('coding-session:')) {
-          onCodingItemsDeleted(this.db, [{ sourceId: itemMeta.source_id, externalId: itemMeta.external_id }]);
-        }
-        this.db.prepare('DELETE FROM items WHERE id=?').run(id);
-      }
-
-      // 9. Delete captures and materials with explicit pre/post hooks.
+      // 9. Delete single-track `items` rows (and all dependent outputs, chunks, FTS, hooks, materials).
       const forgottenCaptureIds: string[] = [];
-      if (existingCaptureIds.length) {
-        const prepared = prepareCaptureDeletion(this.db, existingCaptureIds, {
+      if (existingAllIds.length) {
+        const hasOutputs = hasTable(this.db, 'item_outputs');
+        const hasChunks = hasTable(this.db, 'item_chunks');
+        const hasExternalId = hasColumn(this.db, 'items', 'external_id');
+        const prepared = prepareCaptureDeletion(this.db, existingAllIds, {
           retireTasksMode: 'all',
           retireCardsMode: 'all',
           retireCommitments: true,
@@ -619,20 +612,34 @@ export class DeletionService {
           removeQuestionLinks: true,
           removeExports: true,
         });
-        const delCaps = this.db.prepare('DELETE FROM captures WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(existingCaptureIds)).map(r => String(r.id));
-        forgottenCaptureIds.push(...delCaps);
-        if (delCaps.length && hasTable(this.db, 'file_control_state')) {
-          this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(delCaps));
+        if (hasExternalId) {
+          for (const id of existingAllIds) {
+            const itemMeta = this.db.prepare('SELECT source_id,external_id FROM items WHERE id=?').get(id) as { source_id: string | null; external_id: string | null } | undefined;
+            if (itemMeta?.source_id && itemMeta.external_id?.startsWith('coding-session:')) {
+              onCodingItemsDeleted(this.db, [{ sourceId: itemMeta.source_id, externalId: itemMeta.external_id }]);
+            }
+          }
         }
-        if (delCaps.length && hasTable(this.db, 'connector_sync_state')) {
-          this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text IN (SELECT value FROM json_each(?))").run(JSON.stringify(delCaps));
-          onSourceHeadMarkedDeleted(this.db, delCaps);
+        const delIds = this.db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(existingAllIds)).map(r => String(r.id));
+        const delSet = new Set(delIds);
+        for (const id of existingCaptureIds) if (delSet.has(id)) forgottenCaptureIds.push(id);
+        if (delIds.length && hasTable(this.db, 'file_control_state')) {
+          this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(delIds));
         }
-        if (delCaps.length && hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
+        if (delIds.length && hasTable(this.db, 'connector_sync_state')) {
+          this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text IN (SELECT value FROM json_each(?))").run(JSON.stringify(delIds));
+          onSourceHeadMarkedDeleted(this.db, delIds);
+        }
+        if (delIds.length && hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
           const insChange = this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)");
-          for (const cid of delCaps) insChange.run(cid, ts);
+          for (const cid of delIds) insChange.run(cid, ts);
         }
         finishCaptureDeletion(this.db, prepared);
+        for (const id of existingAllIds) {
+          if (hasOutputs) this.db.prepare('DELETE FROM item_outputs WHERE item_id=?').run(id);
+          if (hasChunks) this.db.prepare('DELETE FROM item_chunks WHERE item_id=?').run(id);
+          if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id);
+        }
       }
 
       const forgottenMaterialIds: string[] = [];
@@ -655,15 +662,25 @@ export class DeletionService {
         if (deleted) forgottenSourceIds.push(sid);
       }
 
-      // 11. Hard-erase all remaining `evidence_links` touching any forgotten entity.
+      // 11. Hard-erase all remaining `evidence_links` & `context_annotations` touching any forgotten entity.
       if (hasLinks && evidenceList.length) {
+        const captureRefs = evidenceList.map(id => `capture:${id}`);
         deleteEvidenceLinksByTarget(this.db, EVIDENCE_LINK_TARGET.item, evidenceList);
-        deleteEvidenceLinksByTarget(this.db, 'capture', evidenceList);
+        deleteEvidenceLinksByTarget(this.db, 'capture', [...evidenceList, ...captureRefs]);
         deleteEvidenceLinksByOwner(this.db, EVIDENCE_LINK_OWNER.item, evidenceList);
         deleteEvidenceLinksByOwner(this.db, 'capture', evidenceList);
+        deleteEvidenceLinksByOwner(this.db, 'file', evidenceList);
       }
       if (hasLinks && sourceIdSet.size) {
         deleteEvidenceLinksByTarget(this.db, EVIDENCE_LINK_TARGET.source, [...sourceIdSet]);
+      }
+      if (hasTable(this.db, 'context_annotations')) {
+        if (evidenceList.length) {
+          this.db.prepare("DELETE FROM context_annotations WHERE target_type='item' AND target_id IN (SELECT value FROM json_each(?))").run(evidenceJson);
+        }
+        if (sourceIdSet.size) {
+          this.db.prepare("DELETE FROM context_annotations WHERE target_type='source' AND target_id IN (SELECT value FROM json_each(?))").run(JSON.stringify([...sourceIdSet]));
+        }
       }
       const linksAfter = hasLinks ? Number((this.db.prepare('SELECT count(*) AS n FROM evidence_links').get() as { n: number }).n) : 0;
       const removedEvidenceLinks = Math.max(0, linksBefore - linksAfter);
@@ -834,6 +851,73 @@ export class DeletionService {
       }
       return result;
     });
+  }
+
+  /** Single-track transactional purge invoked by `EvidenceStore.deleteInTransaction` / `prune`.
+   * Caller must hold an active transaction and invoke semantic memory invalidation beforehand. */
+  purgeItemsInTransaction(
+    ids: readonly string[],
+    options: { removeQuestionLinks?: boolean; removeExports?: boolean; removeAllTargetLinks?: boolean; removeAnnotations?: boolean; gcAssets?: boolean } = {},
+  ): { deletedIds: string[]; freedAssetHashes: string[] } {
+    const unique = [...new Set(ids)];
+    if (!unique.length || !hasTable(this.db, 'items')) return { deletedIds: [], freedAssetHashes: [] };
+    const ts = this.now();
+    const encoded = JSON.stringify(unique);
+    const candidateAssets = new Set<string>();
+    if (hasColumn(this.db, 'items', 'asset_hash')) {
+      for (const r of this.db.prepare('SELECT asset_hash FROM items WHERE asset_hash IS NOT NULL AND id IN (SELECT value FROM json_each(?))').all(encoded) as Array<{ asset_hash: string }>) {
+        candidateAssets.add(r.asset_hash);
+      }
+    }
+    if (hasTable(this.db, 'file_control_state')) {
+      for (const r of this.db.prepare("SELECT content_text AS h FROM file_control_state WHERE kind='file_version' AND content_text!='' AND item_id IN (SELECT value FROM json_each(?))").all(encoded) as Array<{ h: string }>) {
+        candidateAssets.add(r.h);
+      }
+    }
+    const prepared = prepareCaptureDeletion(this.db, unique, {
+      removeQuestionLinks: options.removeQuestionLinks,
+      removeExports: options.removeExports,
+      removeAllTargetLinks: options.removeAllTargetLinks,
+    });
+    const hasCanonical = hasColumn(this.db, 'items', 'canonical_item_id');
+    if (hasCanonical) {
+      for (const id of unique) this.db.prepare('UPDATE items SET deleted_at=?,canonical_item_id=NULL WHERE id=?').run(ts, id);
+      for (const id of unique) this.promoteNextCanonical(id, ts);
+    }
+    const deletedIds = this.db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(encoded).map(r => String(r.id));
+    finishCaptureDeletion(this.db, prepared);
+    if (hasTable(this.db, 'item_outputs')) this.db.prepare('DELETE FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?))').run(encoded);
+    if (hasTable(this.db, 'item_chunks')) this.db.prepare('DELETE FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').run(encoded);
+    if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) {
+      for (const id of unique) deleteItemFts(this.db, id);
+    }
+    if (options.removeAllTargetLinks && hasEvidenceLinksTable(this.db)) {
+      const refs = [...unique, ...unique.map(id => `capture:${id}`)];
+      deleteEvidenceLinksByTarget(this.db, EVIDENCE_LINK_TARGET.item, unique);
+      deleteEvidenceLinksByTarget(this.db, 'capture', refs);
+      deleteEvidenceLinksByOwner(this.db, EVIDENCE_LINK_OWNER.item, unique);
+      deleteEvidenceLinksByOwner(this.db, 'capture', unique);
+    }
+    if (options.removeAnnotations && hasTable(this.db, 'context_annotations')) {
+      this.db.prepare("DELETE FROM context_annotations WHERE target_type='item' AND target_id IN (SELECT value FROM json_each(?))").run(encoded);
+    }
+    if (deletedIds.length) {
+      const delEncoded = JSON.stringify(deletedIds);
+      if (hasTable(this.db, 'file_control_state')) {
+        this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(delEncoded);
+      }
+      if (hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
+        const ins = this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)");
+        for (const id of deletedIds) ins.run(id, ts);
+      }
+      if (hasTable(this.db, 'connector_sync_state')) {
+        this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text IN (SELECT value FROM json_each(?))").run(delEncoded);
+        onSourceHeadMarkedDeleted(this.db, deletedIds);
+      }
+      bumpProjectionRevision(this.db, IDEAS_BASE_REVISION, LIBRARY_REVISION, ASSISTANT_REVISION);
+    }
+    const freedAssetHashes = options.gcAssets ? gcUnreferencedAssets(this.db, candidateAssets) : [];
+    return { deletedIds, freedAssetHashes };
   }
 
   gcOrphanAssets(): string[] {

@@ -142,9 +142,9 @@ export class AmbientContextResolver {
       }
     }
 
-    if(uniqueIds.length&&this.hasTable('captures')){
+    if(uniqueIds.length&&this.hasTable('items')){
       const titleStmt=(this.captureTitleStmt??=this.options.store.db.prepare(
-        "SELECT json_extract(json,'$.windowTitle') AS title FROM captures WHERE id=?",
+        "SELECT json_extract(payload_json,'$.windowTitle') AS title FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL",
       ));
       for(const captureId of uniqueIds){
         const row=titleStmt.get(captureId) as {title?:string|null}|undefined;
@@ -211,9 +211,9 @@ export class AmbientContextResolver {
     const titles:string[]=[];
     if(fallbackTitle)titles.push(fallbackTitle);
     const captureIds=[...new Set(this.captureIdsForEvidence(evidenceId))].slice(0,MAX_CAPTURE_IDS);
-    if(captureIds.length&&this.hasTable('captures')){
+    if(captureIds.length&&this.hasTable('items')){
       const titleStmt=(this.captureTitleStmt??=this.options.store.db.prepare(
-        "SELECT json_extract(json,'$.windowTitle') AS title FROM captures WHERE id=?",
+        "SELECT json_extract(payload_json,'$.windowTitle') AS title FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL",
       ));
       for(const captureId of captureIds){
         const row=titleStmt.get(captureId) as {title?:string|null}|undefined;

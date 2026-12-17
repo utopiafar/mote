@@ -163,7 +163,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       return [head?this.materialCard(material,head,undefined,selected)??selected:selected];
     });
     const captureRecords=fastOwnerMembership
-      ?(ids.length?(this.store.db.prepare('SELECT id FROM captures WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
+      ?(ids.length?(this.store.db.prepare('SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?)) AND fingerprint IS NOT NULL AND deleted_at IS NULL').all(JSON.stringify(ids)) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
       :metadataOnly?scopeRecords(this.store,ids):this.store.evidence(ids);
     const records=[...captureRecords,...materialRecords,...(this.files?.evidence(ids,metadataOnly)??[])];
     if(fastOwnerMembership)return records;
@@ -360,12 +360,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return new Set(this.store.db.prepare(`SELECT DISTINCT d.owner_id AS memory_id FROM evidence_links d
       JOIN json_each(?) wanted ON wanted.value=d.owner_id
       LEFT JOIN item_chunks chunk ON chunk.id=d.target_id
-      LEFT JOIN captures c ON c.id=coalesce(chunk.item_id,d.target_id)
+      LEFT JOIN items c ON c.id=coalesce(chunk.item_id,d.target_id) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
       ${this.materials?"LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'":''}
-      JOIN sources s ON (s.id=json_extract(c.json,'$.provenance.sourceId') ${this.materials?'OR s.id=h.content_text':''}) AND json_extract(s.config_json,'$.id') IS NOT NULL
+      JOIN sources s ON (s.id=json_extract(c.payload_json,'$.provenance.sourceId') ${this.materials?'OR s.id=h.content_text':''}) AND json_extract(s.config_json,'$.id') IS NOT NULL
       WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
        AND (json_extract(s.config_json,'$.enabled')=0
-        OR (json_extract(s.config_json,'$.retention')='reference' AND coalesce(json_extract(c.json,'$.provenance.layer'),'')!='reference'))`)
+        OR (json_extract(s.config_json,'$.retention')='reference' AND coalesce(json_extract(c.payload_json,'$.provenance.layer'),'')!='reference'))`)
       .all(JSON.stringify(ids)).map(row=>String(row.memory_id)));
   }
   private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},cache?:Map<string,number>){
@@ -453,7 +453,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const heads=hasTable('connector_sync_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS d FROM connector_sync_state WHERE kind='source_head'").get() as {c:number;d:number}:{c:0,d:0};
     const mats=hasTable('material_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_state WHERE kind='material_head'").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
     const ctx=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
-    const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM captures WHERE json_extract(json,'$.privacy.excluded')=1").get() as {c:number;m:string};
+    const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.privacy.excluded')=1").get() as {c:number;m:string};
     const files=hasTable('file_control_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_control_state WHERE kind='file_version'").get() as {c:number;r:number}:{c:0,r:0};
     const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
     const memberKey=members?[...members.personIds].sort().join(',')+'|'+[...members.matterEvidenceIds].sort().join(','):'';

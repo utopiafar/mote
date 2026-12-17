@@ -41,10 +41,10 @@ test('channel attribution follows only exact linked originals without scanning t
   const screenContext=updateCaptureContext(f.store,f.sources,screen.deviceId,'screen',{expectedVersion:0,description:'Generated screen scope'});
   const activityContext=updateCaptureContext(f.store,f.sources,activity.deviceId,'activity',{expectedVersion:0,description:'Generated activity scope'});
   updateCaptureContext(f.store,f.sources,other.deviceId,'screen',{expectedVersion:0,description:'Generated unrelated scope'});
-  const middle=randomUUID(),leaf=randomUUID(),link=f.store.db.prepare('INSERT INTO file_evidence_links VALUES(?,?)');
+  const middle=randomUUID(),leaf=randomUUID(),link=f.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}','')");
   link.run(screen.id,middle);link.run(activity.id,middle);link.run(middle,leaf);link.run(leaf,middle);
   const prepare=f.store.db.prepare.bind(f.store.db);let sql='';
-  const spy=t.mock.method(f.store.db,'prepare',(statement:string)=>{if(statement.includes('WITH RECURSIVE originals')&&statement.includes('JOIN captures'))sql=statement;return prepare(statement);});
+  const spy=t.mock.method(f.store.db,'prepare',(statement:string)=>{if(statement.includes('WITH RECURSIVE originals')&&statement.includes('JOIN items'))sql=statement;return prepare(statement);});
   const selected=[leaf,leaf,randomUUID()],groups=captureContextMembers(f.store,selected);spy.mock.restore();
   assert.deepEqual([...groups],[ [screenContext.sourceId,[screen.id]], [activityContext.sourceId,[activity.id]] ].sort((a,b)=>String(a[1]).localeCompare(String(b[1]))));
   assert.ok(sql,'inspect the query actually used by the attribution reader');
@@ -61,7 +61,7 @@ test('four explicit channel descriptions cover existing and future originals wit
   const old=new Map<string,string>();
   for(const [channel,source] of Object.entries(types)){const input=capture(source);await f.store.ingest(input);old.set(channel,input.id);}
   const untouchedDevice=capture('screen','generated-other-device');await f.store.ingest(untouchedDevice);
-  const devices=f.store.devices(),before=f.store.db.prepare('SELECT json FROM captures ORDER BY id').all();
+  const devices=f.store.devices(),before=f.store.db.prepare('SELECT payload_json AS json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id').all();
   for(const channel of Object.keys(types) as Array<keyof typeof types>){
     const prior=readCaptureContext(f.store,f.sources,'generated-phone',channel);assert.equal(prior.version,0);
     const description=`Generated ${channel} owner scope`,saved=updateCaptureContext(f.store,f.sources,'generated-phone',channel,{expectedVersion:0,description});
@@ -70,7 +70,7 @@ test('four explicit channel descriptions cover existing and future originals wit
       const context=f.materials.contextForEvidence(f.store.evidence([id])[0]);assert.deepEqual(context.sourceContexts?.map(({fingerprint:_fp,...rest})=>rest),[{sourceId:saved.sourceId,version:1,description,captureIds:[id]}]);assert.equal(context.ownerRelation,'unknown');
     }
   }
-  assert.deepEqual(f.store.db.prepare('SELECT json FROM captures WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(JSON.stringify([...old.values(),untouchedDevice.id])),before);
+  assert.deepEqual(f.store.db.prepare('SELECT payload_json AS json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?)) ORDER BY id').all(JSON.stringify([...old.values(),untouchedDevice.id])),before);
   assert.deepEqual(f.store.devices(),devices,'editing context does not change device capture, connection or send state');
   assert.equal(f.materials.contextForEvidence(f.store.evidence([untouchedDevice.id])[0]).sourceContexts,undefined);
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);

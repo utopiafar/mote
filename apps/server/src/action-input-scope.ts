@@ -17,7 +17,7 @@ export class ActionInputScope {
  }
  catalog(){
   const sources=this.sources.listSources().map(source=>({sourceId:source.id,kind:source.kind,deviceId:source.deviceId,platform:source.platform,name:source.name}));
-  const raw=this.store.db.prepare("SELECT DISTINCT device_id,json_extract(json,'$.platform') platform,json_extract(json,'$.source') source FROM captures WHERE json_extract(json,'$.provenance.sourceId') IS NULL LIMIT 500").all();
+  const raw=this.store.db.prepare("SELECT DISTINCT device_id,json_extract(payload_json,'$.platform') platform,json_extract(payload_json,'$.source') source FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.provenance.sourceId') IS NULL LIMIT 500").all();
   return [...sources,...raw.map(row=>({...this.capture(String(row.source),String(row.device_id),String(row.platform) as Identity['platform']),name:String(row.source)+' · '+String(row.device_id)}))];
  }
  allows(grant:ActionGrant,record:CaptureRecord){

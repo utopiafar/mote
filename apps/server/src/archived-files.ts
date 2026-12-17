@@ -97,7 +97,7 @@ export class ArchivedFileStore {
       if(inserted){
         this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(captureId,now);
         // Schedule image attachment intake if applicable.
-        const isImage=file.mimeType.startsWith('image/')||(file.mimeType==='application/octet-stream'&&Boolean(this.store.db.prepare("SELECT 1 FROM captures c,json_each(c.json,'$.provenance.document.attachments') d WHERE c.id=? AND json_extract(d.value,'$.id')=? AND json_extract(d.value,'$.mimeType') LIKE 'image/%'").get(captureId,id)));
+        const isImage=file.mimeType.startsWith('image/')||(file.mimeType==='application/octet-stream'&&Boolean(this.store.db.prepare("SELECT 1 FROM items c,json_each(c.payload_json,'$.provenance.document.attachments') d WHERE c.id=? AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND json_extract(d.value,'$.id')=? AND json_extract(d.value,'$.mimeType') LIKE 'image/%'").get(captureId,id)));
         if(isImage)this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_attachment_intent',?,'waiting','{\"error\":null,\"available_at\":0}',1,?,?)").run(`img_att:${captureId}:${id}`,captureId,id,now,now);
       }
     }

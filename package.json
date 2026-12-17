@@ -16,6 +16,7 @@
     "build": "npm run build:libs && npm run build -w @mote/server && npm run build -w @mote/web && npm run build -w @mote/desktop",
     "start": "npm run start -w @mote/server",
     "desktop": "npm run start -w @mote/desktop",
+    "check:architecture": "node scripts/check-dependencies.mjs --architecture",
     "check:i18n": "node scripts/check-i18n.mjs",
     "check:config-example": "node --import tsx scripts/check-config-example.ts",
     "check:local": "npm run check:i18n && npm run build:central && npm run check:config-example && npm run typecheck && npm test",

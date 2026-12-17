@@ -21,11 +21,11 @@ const saveWork=(db:Store['db'],row:WorkRow)=>{
 };
 type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
 type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null};
-const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.captured_at)),'')";
-const ingestedTimeSql="COALESCE(c.captured_at,h.created_at,'')";
+const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'')";
+const ingestedTimeSql="COALESCE(c.occurred_at,h.created_at,'')";
 const readyFrom=`FROM pipeline_work_queue w JOIN task_records t ON t.id=w.item_id
  LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
- LEFT JOIN captures c ON c.id=json_extract(w.metadata_json,'$.capture_id')
+ LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
  LEFT JOIN sources s ON s.id=w.content_text AND ${sourceRegisteredSql('s')}`;
 const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,CAST(json_extract(w.metadata_json,'$.last_at') AS INTEGER) DESC,json_extract(w.metadata_json,'$.key') ASC`;
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
@@ -144,7 +144,7 @@ export class AssistantChangeFeed {
   retireLegacyAssistantChangeState(store);
   // Existing data is coverage, not evidence of a newly arrived original.
   db.prepare(`INSERT OR IGNORE INTO assistant_change_state
-   SELECT 1,0,(SELECT count(*) FROM captures),count(*),
+   SELECT 1,0,(SELECT count(*) FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL),count(*),
     count(*) FILTER (WHERE json_extract(r.metadata_json,'$.manifest.coverage.state')='complete'),
     count(*) FILTER (WHERE json_extract(r.metadata_json,'$.manifest.coverage.state')='partial'),
     count(*) FILTER (WHERE json_extract(r.metadata_json,'$.manifest.coverage.state')='pending'),?
@@ -391,9 +391,9 @@ export class AssistantChangeFeed {
    filterParams.push(options.maxBackfillAgeMs/86_400_000+0.001);
   }
   const rows=this.store.db.prepare(`SELECT w.metadata_json,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,s.kind source_kind,
-   COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id'),'') title_hint,
-   COALESCE(json_extract(c.json,'$.provenance.modifiedAt'),'') modified_at,
-   COALESCE(json_extract(c.json,'$.provenance.metadata.file.deviceTimeZone'),'') device_time_zone
+   COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id'),'') title_hint,
+   COALESCE(json_extract(c.payload_json,'$.provenance.modifiedAt'),'') modified_at,
+   COALESCE(json_extract(c.payload_json,'$.provenance.metadata.file.deviceTimeZone'),'') device_time_zone
    ${readyFrom} WHERE ${clauses.join(' AND ')}
    ORDER BY ${readyOrder}`)
    .all(...filterParams).map(r=>({...parseWork(r.metadata_json),blocked:Number(r.blocked),content_at:String(r.content_at),ingested_at:String(r.ingested_at),source_kind:r.source_kind==null?null:String(r.source_kind),title_hint:r.title_hint==null?null:String(r.title_hint),modified_at:r.modified_at==null?null:String(r.modified_at),device_time_zone:r.device_time_zone==null?null:String(r.device_time_zone)})) as ReadyRow[];

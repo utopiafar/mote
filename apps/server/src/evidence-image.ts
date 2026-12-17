@@ -20,8 +20,8 @@ export async function readEvidenceImage(store:Store,files:FileStore|undefined,ar
   let currentOriginal=()=>true;
   const permitted=()=>{try{return authorize()===true&&currentOriginal();}catch{return false;}};
   if(!permitted())throw denied();
-  const attached=(id:string)=>Boolean(store.db.prepare(`SELECT 1 FROM file_control_state f JOIN captures c ON c.id=f.item_id
-    WHERE f.kind='capture_file' AND f.item_id=? AND f.content_text=? AND EXISTS(SELECT 1 FROM json_each(c.json,'$.provenance.document.attachments') a
+  const attached=(id:string)=>Boolean(store.db.prepare(`SELECT 1 FROM file_control_state f JOIN items c ON c.id=f.item_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+    WHERE f.kind='capture_file' AND f.item_id=? AND f.content_text=? AND EXISTS(SELECT 1 FROM json_each(c.payload_json,'$.provenance.document.attachments') a
       WHERE json_extract(a.value,'$.id')=f.content_text)`).get(input.id,id));
   let ref:string,mimeType:string,sizeBytes:number;
   if(input.attachmentId!==undefined){
@@ -33,9 +33,9 @@ export async function readEvidenceImage(store:Store,files:FileStore|undefined,ar
       currentOriginal=()=>store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+input.id)?.object_hash===version.object_hash;
       const manifest=JSON.parse(String(version.manifest));ref=fileOriginalRawRef(input.id,String(version.object_hash));mimeType=manifest.item.mimeType;sizeBytes=manifest.sizeBytes;
     }else{
-      const image=store.db.prepare('SELECT blob_hash,mime FROM captures WHERE id=?').get(input.id);
+      const image=store.db.prepare('SELECT asset_hash AS blob_hash,mime FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(input.id);
       if(!image?.blob_hash)throw denied();
-      currentOriginal=()=>store.db.prepare('SELECT blob_hash FROM captures WHERE id=?').get(input.id)?.blob_hash===image.blob_hash;
+      currentOriginal=()=>store.db.prepare('SELECT asset_hash AS blob_hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(input.id)?.blob_hash===image.blob_hash;
       sizeBytes=store.assets.get(String(image.blob_hash)).bytes;mimeType=String(image.mime);
       validateImage(mimeType,sizeBytes);const value=await imageOutput(store.image(input.id).bytes,mimeType,input,permitted);if(!permitted())throw denied();
       return value;

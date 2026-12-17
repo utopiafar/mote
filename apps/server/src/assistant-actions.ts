@@ -88,7 +88,7 @@ export class AssistantActions {
      if(input.target)throw new StoreError('A Todo has no external target',400);
      // TodoStore references original captures; chunks/Material evidence remain
      // in the task lineage rather than being copied into another task body.
-     const evidenceIds=source.records.filter(record=>Boolean(db.prepare('SELECT 1 FROM captures WHERE id=?').get(record.id))).map(record=>record.id);
+     const evidenceIds=source.records.filter(record=>Boolean(db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(record.id))).map(record=>record.id);
      if(evidenceIds.length>30)throw new StoreError('Choose a smaller task scope for this Todo',413);
      id=this.todos.create({...draft.todo,evidenceIds:[...new Set(evidenceIds)]}).id;
     }else{

@@ -26,8 +26,7 @@ export const actionsRetirementSchemaInstallation={
  owner:'actions',requires:[],
  prerequisites:[
   {owner:'actions',objects:[{type:'table',name:'action_proposals'}]},
-  {owner:'capture',objects:[{type:'table',name:'captures'}]},
-  {owner:'unified-storage',objects:[{type:'table',name:'item_chunks'}]},
+  {owner:'unified-storage',objects:[{type:'table',name:'items'},{type:'table',name:'item_chunks'}]},
  ],install:actionsRetirementSchema,
 } as const satisfies SchemaInstallation;
 

@@ -44,7 +44,7 @@ export function importMemoryProgress(store:Store,captureIds:readonly string[]):I
   // json_each keeps large imports within SQLite's bound-parameter limit.
   const rows=store.db.prepare(`SELECT DISTINCT original.value AS id,c.id AS present,h.content_text AS current_id,
     a.source_id,a.input_key,a.scope,a.authorized,a.revoked_at,a.job_id,j.json,json_extract(r.metadata_json,'$.error') AS error
-    FROM json_each(?) original LEFT JOIN captures c ON c.id=original.value
+    FROM json_each(?) original LEFT JOIN items c ON c.id=original.value AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN connector_sync_state v ON v.kind='source_version' AND v.content_text=c.id
     LEFT JOIN connector_sync_state h ON h.kind='source_head' AND h.item_id=v.item_id AND h.revision=v.revision
     LEFT JOIN memory_input_authorizations a ON a.capture_id=c.id

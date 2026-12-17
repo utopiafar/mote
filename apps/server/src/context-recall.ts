@@ -250,13 +250,13 @@ export class ContextRecallService {
         const like=`%${term.replace(/[%_\\]/g,'\\$&')}%`;
         const rows=db.prepare(`
           SELECT h.item_id AS id,h.revision,COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at) AS at,
-                 COALESCE(json_extract(c.json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) AS title,
+                 COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) AS title,
                  c.id AS capture_id
           FROM material_state h
           LEFT JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision AND m.target_type='capture'
-          LEFT JOIN captures c ON c.id=SUBSTR(m.target_id,9)
+          LEFT JOIN items c ON c.id=SUBSTR(m.target_id,9) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
           WHERE h.kind='material_head' AND h.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER)
-            AND (json_extract(h.metadata_json,'$.external_id') LIKE ? ESCAPE '\\' OR COALESCE(json_extract(c.json,'$.windowTitle'),'') LIKE ? ESCAPE '\\')
+            AND (json_extract(h.metadata_json,'$.external_id') LIKE ? ESCAPE '\\' OR COALESCE(json_extract(c.payload_json,'$.windowTitle'),'') LIKE ? ESCAPE '\\')
             ${minAtIso?"AND COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at)>=?":''}
           ORDER BY COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at) DESC
           LIMIT 6

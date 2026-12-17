@@ -117,7 +117,7 @@ export class MemoryDeletions {
     const hasMaterials=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get()),sources=new Set<string>();
     for(const id of new Set(ids.flatMap(id=>[id,...this.origins(id)]))){
       for(const source of releasedMemoryOriginal(this.store,id)?.identity.sourceIds??[])sources.add(source);
-      const raw=this.store.db.prepare("SELECT json_extract(json,'$.provenance.sourceId') source_id FROM captures WHERE id=?").get(id)?.source_id;
+      const raw=this.store.db.prepare("SELECT json_extract(payload_json,'$.provenance.sourceId') source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(id)?.source_id;
       const material=hasMaterials?this.store.db.prepare("SELECT h.content_text AS source_id FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE e.id='me:'||? AND e.kind='material_evidence'").get(id)?.source_id:undefined;
       for(const source of [raw,material])if(typeof source==='string')sources.add(source);
     }

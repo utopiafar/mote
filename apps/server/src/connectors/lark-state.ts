@@ -53,7 +53,7 @@ export function larkDocumentState(store:Pick<Store,'db'>,account:string,sourceId
         }
       }
     },
-    currentKinds:()=>db.prepare("SELECT json_extract(c.json,'$.source') AS kind,COUNT(*) AS count FROM connector_sync_state h JOIN captures c ON c.id=h.content_text WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 GROUP BY kind").all(sourceId) as {kind:string;count:number}[],
+    currentKinds:()=>db.prepare("SELECT json_extract(c.payload_json,'$.source') AS kind,COUNT(*) AS count FROM connector_sync_state h JOIN items c ON c.id=h.content_text AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE h.kind='source_head' AND h.item_id=? AND h.current=1 GROUP BY json_extract(c.payload_json,'$.source')").all(sourceId) as {kind:string;count:number}[],
     sourceExists:()=>read.sourceExists(sourceId),
     versionExists:externalId=>Boolean(db.prepare("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=?").get(sourceId,externalId)),
   };
