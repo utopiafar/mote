@@ -18,4 +18,3 @@ export class MaterialConsumerRegistry {
   get(id:string){const value=this.entries.get(id);return value?structuredClone(value):undefined;}
   list(){return [...this.entries.values()].map(value=>structuredClone(value));}
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteMaterialConsumers:MaterialConsumerRegistry;}}

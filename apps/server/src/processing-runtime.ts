@@ -68,7 +68,7 @@ export class ProcessingRuntime {
     configService?.setHandler(workflowConfigDomain,next=>{const previous=this.settings();return {apply:()=>{},publish:()=>{this.policy=structuredClone(next);},rollback:()=>{this.policy=structuredClone(previous);},complete:()=>this.completePolicy(next,previous)};});
     scope.defer(()=>this.resources.close());
     const services=scope.cordis.plugin((context:Context)=>{
-      context.provide('moteContextProcessors',this.registry);context.provide('moteMaterialConsumers',this.consumers);
+      context.provide('moteContextProcessors',this.registry);
     });
     this.context=services.ctx;
     this.resources.retire(()=>services.dispose());

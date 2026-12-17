@@ -4,12 +4,21 @@ import { Context, type Plugin } from '@deepseek-ai/cordis';
 import { defineToolDescriptor, validateCliRuntimeDriver, type CliRuntimeDriver, type SkillDescriptor, type ToolDescriptor } from '@mote/agent';
 import type { ConnectorManifest } from '../connectors/registry.js';
 import type { ConnectorActivation } from '../connectors/types.js';
+import { PluginHostError } from '@mote/plugin-host';
 import { StoreError } from '../evidence-store.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
 import type { PluginManifest } from '../plugin-release.js';
 import type { PluginCliRuntimeHost } from './cli-runtime-host.js';
 import { validateConnectorManifest, validateOutboundExportDescriptor, type CordisPluginPageEntry, type PluginEndpointRegistration } from './cordis-services.js';
 import { assertNoNativeAddons } from './plugin-guardrails.js';
+import { ContextProcessorRegistry, type ProcessingRuntime } from '../processing-runtime.js';
+import { ProcessorRegistry, type FileProcessorRuntime } from '../file-processors.js';
+import { FileOutputRegistry, FileRecipeRegistry } from '../file-recipes.js';
+import { MaterialConsumerRegistry } from '../material-consumers.js';
+import { ImportIntakeRegistry } from '../import-intake.js';
+import { ImageInputRegistry } from '../image-inputs.js';
+import { ImageRecipeRegistry } from '../image-recipes.js';
+import { HotwordRegistry } from '../hotwords.js';
 
 /** Load an installed service package entry (pure JS/ESM; native `.node` addons are forbidden). */
 export async function loadServicePackageModule(directory: string, manifest: PluginManifest) {
@@ -772,4 +781,160 @@ export function agentCordisPluginFromModule(module: Record<string, unknown>): Pl
     inject: ['moteAgent'],
     apply: (ctx: Context, config?: unknown) => plugin.apply(ctx, config),
   } as Plugin;
+}
+
+export interface MountedProcessingPackage {
+  close(): Promise<void>;
+}
+
+export type ProcessingPackageHost = ReturnType<typeof createProcessingPackageHost>;
+
+/** Direct Cordis-fiber registration host for `surface: 'processing'` service packages
+ * (replaces the retired legacy 5-phase processing host wrapper). */
+export function createProcessingPackageHost(
+  workflows: Pick<ProcessingRuntime, 'registry' | 'consumers'>,
+  files: FileProcessorRuntime,
+  available: () => boolean,
+) {
+  type RegistryLike = Record<string, (value: any) => () => void>;
+  type Declaration = { live?: () => void; remove: () => void; publish: () => () => void; active: boolean };
+  return Object.freeze({
+    async mount(
+      rootContext: Context,
+      plugin: Plugin,
+      configuration: Record<string, unknown>,
+      options: { publish: boolean; signal: AbortSignal; assertCurrent: () => void },
+    ): Promise<MountedProcessingPackage> {
+      const declarations: Declaration[] = [];
+      let sealed = false;
+      let closed = false;
+      let closing: Promise<void> | undefined;
+      const current = () => {
+        if (closed) throw new PluginHostError('stale_scope');
+        options.signal.throwIfAborted();
+        options.assertCurrent();
+        if (!available()) throw new StoreError('Processing host is unavailable', 503);
+      };
+      const revoke = () => {
+        for (const declaration of [...declarations].reverse()) {
+          declaration.live?.();
+          declaration.live = undefined;
+        }
+      };
+      const wrapCallbacks = (value: Record<string, unknown>, functions: readonly string[]) => {
+        if (!functions.length) return value;
+        const callbacks = new Map<PropertyKey, { entry: Function; callback: Function }>();
+        const read = (key: PropertyKey) => {
+          if (typeof key === 'string' && functions.includes(key)) current();
+          const entry = Reflect.get(value, key, value);
+          if (typeof entry !== 'function') return entry;
+          const prev = callbacks.get(key);
+          if (prev && prev.entry === entry) return prev.callback;
+          const callback = function (this: unknown, ...args: unknown[]) {
+            current();
+            const first = args[0];
+            if (first && typeof first === 'object' && (first as { signal?: unknown }).signal instanceof AbortSignal) {
+              args[0] = { ...first, signal: AbortSignal.any([(first as { signal: AbortSignal }).signal, options.signal]) };
+            }
+            const out = Reflect.apply(entry, value, args);
+            if (out && typeof (out as { then?: unknown }).then === 'function') {
+              return Promise.resolve(out).then(res => { current(); return res; });
+            }
+            current();
+            return out;
+          };
+          callbacks.set(key, { entry, callback });
+          return callback;
+        };
+        return new Proxy({}, {
+          get: (_t, key) => read(key),
+          set: (_t, key, next) => { current(); return Reflect.set(value, key, next, value); },
+          has: (_t, key) => Reflect.has(value, key),
+          ownKeys: () => Reflect.ownKeys(value),
+          getOwnPropertyDescriptor: (_t, key) => {
+            const d = Reflect.getOwnPropertyDescriptor(value, key);
+            return d ? { configurable: true, enumerable: d.enumerable, get: () => { current(); return read(key); } } : undefined;
+          },
+        });
+      };
+      const ports: Record<string, unknown> = {};
+      const bind = (name: string, validation: object, live: object, methods: Record<string, readonly string[]>) => {
+        ports[name] = Object.freeze(Object.fromEntries(Object.entries(methods).map(([method, functions]) => [method, (value: Record<string, unknown>) => {
+          current();
+          if (sealed) throw new StoreError('Processing declarations are sealed', 409);
+          if (!value || (typeof value !== 'object' && typeof value !== 'function') || functions.some(k => typeof value[k] !== 'function')) {
+            throw new StoreError('Invalid processing declaration', 422);
+          }
+          const definition = wrapCallbacks(value, functions);
+          const remove = (validation as RegistryLike)[method]!(definition);
+          const declaration: Declaration = {
+            active: true,
+            remove,
+            publish: () => { current(); return (live as RegistryLike)[method]!(definition); },
+          };
+          declarations.push(declaration);
+          return () => { declaration.active = false; declaration.live?.(); declaration.live = undefined; remove(); };
+        }])));
+      };
+      bind('moteContextProcessors', new ContextProcessorRegistry(), workflows.registry, { register: ['process'] });
+      bind('moteMaterialConsumers', new MaterialConsumerRegistry(), workflows.consumers, { register: [] });
+      bind('moteFileProcessors', new ProcessorRegistry(), files.registry, { register: ['process'] });
+      bind('moteFileOutputs', new FileOutputRegistry(), files.outputs, { register: ['parse', 'project'] });
+      bind('moteFileRecipes', new FileRecipeRegistry(), files.recipes, { registerStage: ['run'], registerRecipe: [] });
+      bind('moteImportIntake', new ImportIntakeRegistry(), files.intake, { registerFormat: ['probe'], registerContainer: ['probe', 'expand'] });
+      bind('moteImageInputs', new ImageInputRegistry(), files.imageInputs, { register: ['resolve'] });
+      bind('moteImageRecipes', new ImageRecipeRegistry(), files.imageRecipes, { registerStage: ['run'], registerRecipe: [] });
+      bind('moteHotwordProviders', new HotwordRegistry(), files.hotwords, { register: ['collect'] });
+
+      const exported = plugin as unknown as { name?: string; inject?: unknown; apply?: Function };
+      const inject = exported.inject ?? [];
+      if (!Array.isArray(inject) || inject.some(name => typeof name !== 'string' || !Object.hasOwn(ports, name))) {
+        throw new StoreError('Processing package requires an unsupported registration port', 422);
+      }
+      const apply = typeof plugin === 'function' ? plugin : exported.apply!;
+      const localCtx = (ctx: Context) => Object.create(ctx, {
+        ...Object.fromEntries(Object.entries(ports).map(([name, value]) => [name, { value, enumerable: true }])),
+        get: {
+          value: (name: string) => {
+            current();
+            if (!Object.hasOwn(ports, name)) throw new StoreError('Processing package requires an unsupported registration port', 422);
+            return ports[name];
+          },
+        },
+      });
+      const isolated = {
+        ...exported,
+        name: exported.name ?? 'installed-processing',
+        inject: [],
+        apply: (ctx: Context, cfg: unknown) => Reflect.apply(apply, plugin, [localCtx(ctx), cfg]),
+      } as Plugin;
+
+      let fiber: ReturnType<Context['plugin']> | undefined;
+      const close = () => closing ??= (async () => {
+        closed = true;
+        revoke();
+        await fiber?.dispose();
+        for (const declaration of [...declarations].reverse()) declaration.remove();
+        declarations.length = 0;
+      })();
+      options.signal.addEventListener('abort', revoke, { once: true });
+      try {
+        current();
+        fiber = rootContext.plugin(isolated, configuration);
+        await fiber;
+        current();
+        sealed = true;
+        if (!declarations.some(d => d.active)) throw new StoreError('Processing package registered no capabilities', 422);
+        if (options.publish) {
+          for (const declaration of declarations) {
+            if (declaration.active) declaration.live = declaration.publish();
+          }
+        }
+        return { close };
+      } catch (error) {
+        await close();
+        throw error;
+      }
+    },
+  });
 }

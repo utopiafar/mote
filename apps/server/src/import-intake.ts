@@ -65,4 +65,3 @@ export function installImportIntake(registry:ImportIntakeRegistry){
   return ()=>dispose.reverse().forEach(stop=>stop());
 }
 
-declare module '@deepseek-ai/cordis' {interface Context {moteImportIntake:ImportIntakeRegistry;}}

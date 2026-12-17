@@ -38,7 +38,6 @@ export class MaterialCatalogRegistry {
   }
   describe(){return {schemaVersion:1 as const,revision:this.revision,types:[...this.entries.values()].map(v=>structuredClone(v))};}
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteMaterialCatalog:MaterialCatalogRegistry;}}
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type CatalogQuery={sourceId?:string;kind?:string;type?:LibraryMaterialType;deviceId?:string;after?:string;before?:string;query?:string;limit?:number;cursor?:string};
 /** Rebuildable owner projection over the existing Material authority, never another content store. */

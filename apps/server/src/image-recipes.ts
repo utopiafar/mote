@@ -69,4 +69,3 @@ export function installImageRecipes(registry:ImageRecipeRegistry){
  }
  return ()=>stop.reverse().forEach(dispose=>dispose());
 }
-declare module '@deepseek-ai/cordis' {interface Context {moteImageRecipes:ImageRecipeRegistry;}}

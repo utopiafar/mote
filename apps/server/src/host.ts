@@ -1,5 +1,5 @@
 import {AssistantMatters} from './assistant-matters.js';
-import {createProcessingPluginHost} from './plugins/processing-plugin-host.js';
+import {createProcessingPackageHost} from './plugins/service-plugin-loader.js';
 import {AssistantWorkbench} from './assistant-workbench.js';
 import {registerAssistantMatterRoutes} from './assistant-matter-routes.js';
 import {AssistantCards} from './assistant-cards.js';
@@ -530,7 +530,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   goalsAndIdeasRef=goalsAndIdeas;
   const contextRecall=new ContextRecallService(store,evidenceReader,{ownerIdentity,cards:assistantCards,commitments:assistantCommitments});
-  pluginCenter.processingHost=createProcessingPluginHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
+  pluginCenter.processingHost=createProcessingPackageHost(workflows,processing.runtime,()=>processingServices.port.phase==='active');
   pluginCenter.registerPlugin(voiceprintPlugin.registration);
   pluginCenter.registerPlugin(auxiliaryAsr.registration);
   const localImages=assembleLocalImages({plugins:pluginCenter,mediaAssets,mediaPreparation,processing,media,usage:usageLedger});
