@@ -1,6 +1,42 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { resolveCaptureEventTime, type CaptureInput, type CaptureRecord, type EventTimeBasis } from '@mote/shared';
 import type { EvidenceStore as Store } from './evidence-store.js';
 import { localDayUtcBounds, normalizeTimeZone, splitIntervalByLocalDay } from './plugins/insight-dates.js';
+
+/** Read currently excluded source IDs from persisted `background-model-authorization`
+ * settings when no live authorization callback is provided. */
+export function readExcludedSourceIds(db: DatabaseSync): string[] {
+  try {
+    const row = db
+      .prepare("SELECT value FROM settings WHERE key = 'background-model-authorization'")
+      .get() as { value?: string } | undefined;
+    if (!row?.value) return [];
+    const parsed = JSON.parse(String(row.value)) as { excludedSourceIds?: unknown };
+    if (!Array.isArray(parsed.excludedSourceIds)) return [];
+    return [...new Set(parsed.excludedSourceIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  } catch {
+    return [];
+  }
+}
+
+/** Read whether the owner's global background model processing switch is ON.
+ * Defaults to true when the authorization settings table is absent in isolated fixtures. */
+export function readBackgroundModelAuthorized(db: DatabaseSync): boolean {
+  try {
+    const row = db
+      .prepare("SELECT value FROM settings WHERE key = 'background-model-authorization'")
+      .get() as { value?: string } | undefined;
+    if (!row?.value) return true;
+    const parsed = JSON.parse(String(row.value)) as { state?: unknown };
+    return parsed.state === 'on';
+  } catch {
+    return true;
+  }
+}
+
+export interface FactStreamReaderOptions {
+  readonly getExcludedSourceIds?: () => readonly string[];
+}
 
 export type FactSource = CaptureInput['source'];
 
@@ -259,12 +295,29 @@ function spreadSampleFacts(facts: readonly NormalizedFact[], cap: number): Norma
 }
 
 export class FactStreamReader {
-  constructor(private readonly store: Store) {}
+  constructor(
+    private readonly store: Store,
+    private readonly options?: FactStreamReaderOptions,
+  ) {}
+
+  private excludedSourceIds(): string[] {
+    const raw = this.options?.getExcludedSourceIds
+      ? this.options.getExcludedSourceIds()
+      : readExcludedSourceIds(this.store.db);
+    if (!raw.length) return [];
+    return [...new Set(raw.filter(id => typeof id === 'string' && id.length > 0))];
+  }
 
   private buildWhere(args: FactStreamQuery): { where: string; params: (string | number)[]; orderBy: string } {
     const mode: FactTimeMode = args.timeMode ?? 'event_or_added';
     const clauses: string[] = ["COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0"];
     const params: (string | number)[] = [];
+    const excluded = this.excludedSourceIds();
+    if (excluded.length) {
+      const placeholders = excluded.map(() => '?').join(',');
+      clauses.push(`COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${placeholders})`);
+      params.push(...excluded);
+    }
     if (mode === 'added') {
       if (args.after) {
         clauses.push('c.captured_at >= ?');
@@ -404,6 +457,10 @@ export class FactStreamReader {
     // durationMs) so intervals crossing either boundary are clipped accurately.
     const scanAfter = new Date(afterMs - 6 * 3600_000).toISOString();
     const scanBefore = new Date(beforeMs + 300_000).toISOString();
+    const excluded = this.excludedSourceIds();
+    const excludeClause = excluded.length
+      ? ` AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
+      : '';
     const stmt = this.store.db.prepare(`
       SELECT
         c.captured_at,
@@ -417,12 +474,12 @@ export class FactStreamReader {
       FROM captures c
       WHERE c.captured_at >= ? AND c.captured_at < ?
         AND COALESCE(json_extract(c.json, '$.privacy.excluded'), 0) = 0
-        AND json_extract(c.json, '$.source') IN ('activity', 'media')
+        AND json_extract(c.json, '$.source') IN ('activity', 'media')${excludeClause}
         AND (NOT EXISTS(SELECT 1 FROM source_versions v WHERE v.capture_id = c.id)
           OR EXISTS(SELECT 1 FROM source_heads h WHERE h.capture_id = c.id AND h.deleted = 0))
       ORDER BY c.captured_at ASC, c.id ASC
     `);
-    for (const raw of stmt.iterate(scanAfter, scanBefore)) {
+    for (const raw of stmt.iterate(scanAfter, scanBefore, ...excluded)) {
       const row = raw as {
         captured_at: string;
         device_id: string | null;
@@ -528,7 +585,7 @@ export class FactStreamReader {
     }>();
 
     for (const fact of facts) {
-      const ts = Date.parse(fact.capturedAt);
+      const ts = Date.parse(fact.occurredAt || fact.capturedAt);
       const startMs = Math.floor((Number.isFinite(ts) ? ts : 0) / windowMs) * windowMs;
       const windowStart = new Date(startMs).toISOString();
       const windowEnd = new Date(startMs + windowMs).toISOString();

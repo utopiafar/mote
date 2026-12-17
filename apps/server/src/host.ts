@@ -44,7 +44,7 @@ import type {ConnectorManifest} from './connectors/registry.js';
 import {createServerLifecycle,installServerLifecycleHooks} from './assembly/lifecycle.js';
 import {createC10Integration} from './plugins/c10-integration.js';
 import type {ProcessingConfiguration} from './processing-configuration.js';
-import {modelConnection,type ModelConnection} from './background-model-authorization.js';
+import {BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS,modelConnection,type ModelConnection} from './background-model-authorization.js';
 import {agentModelConnection,captureModelIdentity} from './model-authorization-host.js';
 import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,OPENCODE_GO_PROVIDER,modelProvider} from '@mote/shared/models';
 import {CODING_DIALOGUE_SCHEMA_VERSION,formatEvidenceRef} from '@mote/shared';
@@ -924,18 +924,39 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       signal=>query.queryAgent({...input,signal},operation,moduleId),
       input.signal,
     );
-  const pluginQueryAutomatic=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>
-    query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
+  const getExcludedSourceIds=()=>modelAuthorization.view().excludedSourceIds;
+  const isBackgroundModelAuthorized=()=>modelAuthorization.view().state==='on';
+  const pluginQueryAutomatic=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>{
+    const authorityView=modelAuthorization.view();
+    if(authorityView.state!=='on'){
+      return Promise.reject(new ProviderFailure(
+        {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
+        'Background model processing needs owner authorization',
+      ));
+    }
+    const excluded=new Set(authorityView.excludedSourceIds);
+    if(excluded.size&&input.evidenceIds?.length){
+      const disclosures=modelAuthorizationHost.disclosure(input.evidenceIds);
+      if(disclosures.some(disclosure=>excluded.has(disclosure.sourceId))){
+        return Promise.reject(new ProviderFailure(
+          {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
+          'Background model processing excludes one or more selected sources',
+        ));
+      }
+    }
+    return query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
+  };
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
     db:store.db,
     executor,
     isModelConfigured:()=>agent.configured,
+    isBackgroundAuthorized:isBackgroundModelAuthorized,
     enabled:dependencies?.backgroundWorker!==false,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
-  const factStream=new FactStreamReader(store);
+  const factStream=new FactStreamReader(store,{getExcludedSourceIds});
   const insightCordisServices=await installInsightCordisHostServices(backendContext,{
-    factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone},
+    factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
     model:{
       isConfigured:()=>agent.configured,
       queryInteractive:pluginQueryInteractive,
@@ -945,7 +966,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     routes:{ownerGuard:pluginOwner,routeRegistry:routes},
   });
   for(const insightPlugin of [
-    createClimateMapHostPlugin(store.db,ownerDefaultTimeZone),
+    createClimateMapHostPlugin(store.db,ownerDefaultTimeZone,true,getExcludedSourceIds),
     createBrowsingFootprintHostPlugin(),
     createSpendingLedgerHostPlugin(),
     createTimeAllocationHostPlugin(),

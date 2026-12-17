@@ -287,6 +287,7 @@ export function createClimateMapCordisPlugin(overrides?: {
       const dataStore = overrides?.dataStore ?? new ClimateMapStore(
         ctx.moteFactStream.db,
         explicit => ctx.moteFactStream.defaultTimeZone(explicit),
+        () => ctx.moteFactStream.excludedSourceIds(),
       );
       dataStore.ensureSchema();
 
@@ -568,8 +569,9 @@ export function createClimateMapHostPlugin(
   db: DatabaseSync,
   defaultTimeZone?: (explicit?: string) => string,
   defaultEnabled = true,
+  getExcludedSourceIds?: () => readonly string[],
 ) {
-  const dataStore = new ClimateMapStore(db, defaultTimeZone);
+  const dataStore = new ClimateMapStore(db, defaultTimeZone, getExcludedSourceIds);
   const cordisPlugin = createClimateMapCordisPlugin({ dataStore });
   const build: BundledPluginRegistration = {
     id: CLIMATE_MAP_BUILD_ID,

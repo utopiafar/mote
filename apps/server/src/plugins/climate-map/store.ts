@@ -14,7 +14,8 @@ import {
   type ClimateWeather,
   type ClimateYearDay,
 } from '@mote/shared/climate-map';
-import { formatEvidenceRef, resolveCaptureEventTime, type EventTimeBasis } from '@mote/shared';
+import { formatEvidenceRef, moteConversationSourceId, resolveCaptureEventTime, type EventTimeBasis } from '@mote/shared';
+import { readExcludedSourceIds } from '../../fact-stream.js';
 import { availableFileAttachmentSql, readableFileSql } from '../../file-access.js';
 import { localDateKey, localDayUtcBounds, localTimeHm, monthDateKeys, normalizeTimeZone, yearDateKeys } from './date.js';
 
@@ -113,11 +114,43 @@ const MAX_ACCEPTED_MEMORIES = 60;
 export class ClimateMapStore {
   private readonly db: DatabaseSync;
   private readonly defaultTimeZone?: (explicit?: string) => string;
+  private readonly getExcludedSourceIds?: () => readonly string[];
   private initialized = false;
 
-  constructor(db: DatabaseSync, defaultTimeZone?: (explicit?: string) => string) {
+  constructor(
+    db: DatabaseSync,
+    defaultTimeZone?: (explicit?: string) => string,
+    getExcludedSourceIds?: () => readonly string[],
+  ) {
     this.db = db;
     this.defaultTimeZone = defaultTimeZone;
+    this.getExcludedSourceIds = getExcludedSourceIds;
+  }
+
+  private excludedSourceIds(): string[] {
+    const raw = this.getExcludedSourceIds ? this.getExcludedSourceIds() : readExcludedSourceIds(this.db);
+    if (!raw.length) return [];
+    return [...new Set(raw.filter(id => typeof id === 'string' && id.length > 0))];
+  }
+
+  private memoryTouchesExcludedSource(memoryJson: string, excluded: ReadonlySet<string>): boolean {
+    if (!excluded.size) return false;
+    try {
+      const parsed = JSON.parse(memoryJson) as { evidence?: Array<{ sourceId?: unknown; deviceId?: unknown }> };
+      if (!Array.isArray(parsed.evidence)) return false;
+      for (const item of parsed.evidence) {
+        if (!item || typeof item !== 'object') continue;
+        const sourceId = typeof item.sourceId === 'string' && item.sourceId
+          ? item.sourceId
+          : typeof item.deviceId === 'string' && item.deviceId
+            ? `device:${item.deviceId}`
+            : undefined;
+        if (sourceId && excluded.has(sourceId)) return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
   }
 
   private resolveTz(explicit?: string): string {
@@ -388,13 +421,18 @@ export class ClimateMapStore {
     };
     const { after, before, afterMs, beforeMs } = localDayUtcBounds(startDate, endDate, timeZone);
     const seenCaptureIds = new Set<string>();
+    const excluded = this.excludedSourceIds();
+    const excludedSet = new Set(excluded);
 
     if (this.hasTable('captures')) {
       const visible = this.visibleCaptureClauses().join(' AND ');
+      const excludeClause = excluded.length
+        ? ` AND COALESCE(json_extract(captures.json, '$.provenance.sourceId'), 'device:' || captures.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
+        : '';
       const stmt = this.db.prepare(
-        `SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, json_extract(json, '$.source') AS src, mime, json_extract(json, '$.provenance.document.contentRole') AS content_role FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible}`,
+        `SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, json_extract(json, '$.source') AS src, mime, json_extract(json, '$.provenance.document.contentRole') AS content_role FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible}${excludeClause}`,
       );
-      for (const raw of stmt.iterate(after, before)) {
+      for (const raw of stmt.iterate(after, before, ...excluded)) {
         const row = raw as { id: string; ts: string; basis: string | null; src: string | null; mime: string | null; content_role: string | null };
         if (this.undatedPolicy === 'exclude' && row.basis === 'unknown') continue;
         const bucket = captureBucket(row.src ?? 'screen', row.mime, row.content_role);
@@ -407,7 +445,7 @@ export class ClimateMapStore {
       }
     }
 
-    if (sources.chat && this.hasTable('conversation_turns')) {
+    if (sources.chat && !excludedSet.has(moteConversationSourceId) && this.hasTable('conversation_turns')) {
       const stmt = this.db.prepare(
         "SELECT id, json_extract(json, '$.createdAt') AS ts, json_extract(json, '$.supersededBy') AS superseded FROM conversation_turns WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ?",
       );
@@ -420,11 +458,16 @@ export class ClimateMapStore {
     }
 
     if (sources.memories && this.hasTable('memories')) {
+      const depExclude = excluded.length && this.hasTable('memory_dependencies') && this.hasTable('captures')
+        ? ` AND NOT EXISTS (SELECT 1 FROM memory_dependencies md JOIN captures c ON c.id = md.evidence_id WHERE md.memory_id = memories.id AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
+        : '';
+      const depParams = depExclude ? excluded : [];
       const stmt = this.db.prepare(
-        `SELECT created_at, sort_at, event_start, json_extract(json, '$.eventTime.start') AS event_time_start, json_extract(json, '$.validFrom') AS valid_from FROM memories WHERE ${this.publishedMemoryWhere()} AND ((event_start IS NOT NULL AND event_start >= ? AND event_start < ?) OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?))`,
+        `SELECT created_at, sort_at, event_start, json_extract(json, '$.eventTime.start') AS event_time_start, json_extract(json, '$.validFrom') AS valid_from, json FROM memories WHERE ${this.publishedMemoryWhere()} AND ((event_start IS NOT NULL AND event_start >= ? AND event_start < ?) OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?))${depExclude}`,
       );
-      for (const raw of stmt.iterate(after, after, before, afterMs, beforeMs, after, before, after, before)) {
-        const row = raw as { created_at: string; sort_at: number | null; event_start: string | null; event_time_start: string | null; valid_from: string | null };
+      for (const raw of stmt.iterate(after, after, before, afterMs, beforeMs, after, before, after, before, ...depParams)) {
+        const row = raw as { created_at: string; sort_at: number | null; event_start: string | null; event_time_start: string | null; valid_from: string | null; json: string };
+        if (this.memoryTouchesExcludedSource(row.json, excludedSet)) continue;
         const ts = this.resolveMemoryEventIso(row);
         bump(localDateKey(ts, timeZone));
       }
@@ -442,16 +485,21 @@ export class ClimateMapStore {
     const datedItems: Entry[] = [];
     const undatedItems: Entry[] = [];
     const seenCaptureIds = new Set<string>();
+    const excluded = this.excludedSourceIds();
+    const excludedSet = new Set(excluded);
 
     if (this.hasTable('captures')) {
       const visible = this.visibleCaptureClauses().join(' AND ');
+      const excludeClause = excluded.length
+        ? ` AND COALESCE(json_extract(captures.json, '$.provenance.sourceId'), 'device:' || captures.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
+        : '';
       const stmt = this.db.prepare(
-        `SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, mime, summary, json FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible} ORDER BY COALESCE(context_at, captured_at) ASC`,
+        `SELECT id, COALESCE(context_at, captured_at) AS ts, event_time_basis AS basis, mime, summary, json FROM captures WHERE COALESCE(context_end, context_at, captured_at) >= ? AND COALESCE(context_at, captured_at) < ? AND ${visible}${excludeClause} ORDER BY COALESCE(context_at, captured_at) ASC`,
       );
 
       let acceptedDated = 0;
       let acceptedUndated = 0;
-      for (const raw of stmt.iterate(after, before)) {
+      for (const raw of stmt.iterate(after, before, ...excluded)) {
         if (acceptedDated >= MAX_ACCEPTED_CAPTURES && acceptedUndated >= MAX_ACCEPTED_UNDATED) break;
         const row = raw as { id: string; ts: string; basis: string | null; mime: string | null; summary: string | null; json: string };
         if (localDateKey(row.ts, timeZone) !== date) continue;
@@ -503,7 +551,7 @@ export class ClimateMapStore {
       }
     }
 
-    if (sources.chat && this.hasTable('conversation_turns')) {
+    if (sources.chat && !excludedSet.has(moteConversationSourceId) && this.hasTable('conversation_turns')) {
       const stmt = this.db.prepare(
         "SELECT id, json_extract(json, '$.createdAt') AS ts, json FROM conversation_turns WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ? ORDER BY ts ASC",
       );
@@ -529,13 +577,18 @@ export class ClimateMapStore {
     }
 
     if (sources.memories && this.hasTable('memories')) {
+      const depExclude = excluded.length && this.hasTable('memory_dependencies') && this.hasTable('captures')
+        ? ` AND NOT EXISTS (SELECT 1 FROM memory_dependencies md JOIN captures c ON c.id = md.evidence_id WHERE md.memory_id = memories.id AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
+        : '';
+      const depParams = depExclude ? excluded : [];
       const stmt = this.db.prepare(
-        `SELECT id, created_at, sort_at, event_start, event_time_basis, json_extract(json, '$.eventTime.start') AS event_time_start, json_extract(json, '$.validFrom') AS valid_from, json FROM memories WHERE ${this.publishedMemoryWhere()} AND ((event_start IS NOT NULL AND event_start >= ? AND event_start < ?) OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?)) ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC`,
+        `SELECT id, created_at, sort_at, event_start, event_time_basis, json_extract(json, '$.eventTime.start') AS event_time_start, json_extract(json, '$.validFrom') AS valid_from, json FROM memories WHERE ${this.publishedMemoryWhere()} AND ((event_start IS NOT NULL AND event_start >= ? AND event_start < ?) OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?) OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?) OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?))${depExclude} ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC`,
       );
       let acceptedMemories = 0;
-      for (const raw of stmt.iterate(after, after, before, afterMs, beforeMs, after, before, after, before)) {
+      for (const raw of stmt.iterate(after, after, before, afterMs, beforeMs, after, before, after, before, ...depParams)) {
         if (acceptedMemories >= MAX_ACCEPTED_MEMORIES) break;
         const row = raw as { id: string; created_at: string; sort_at: number | null; event_start: string | null; event_time_basis: string | null; event_time_start: string | null; valid_from: string | null; json: string };
+        if (this.memoryTouchesExcludedSource(row.json, excludedSet)) continue;
         const ts = this.resolveMemoryEventIso(row);
         if (localDateKey(ts, timeZone) !== date) continue;
         let parsed: { title?: string; statement?: string; status?: string; supersededBy?: string } | undefined;

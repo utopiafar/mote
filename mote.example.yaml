@@ -13,9 +13,8 @@ storage:
   dataDir: ./data
 execution:
   interactiveConcurrency: 2
-  agentConcurrency: 8
   llmConcurrency: 4
-  memoryConcurrency: 3
+  memoryConcurrency: 16
 perception:
   allowQueryImages: false
   allowExternalProcessing: false

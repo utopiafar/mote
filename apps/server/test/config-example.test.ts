@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import YAML from 'yaml';
 import { isConfigSecretPath } from '@mote/shared/config-file';
 import { ConfigError, readConfigDocument, repositoryRoot } from '../src/config.js';
+import { validateConfigExampleFile, validateConfigExampleText } from '../../../scripts/check-config-example.js';
 
 const exampleFile = resolve(repositoryRoot, 'mote.example.yaml');
 const exampleText = readFileSync(exampleFile, 'utf8');
@@ -79,4 +80,19 @@ test('K1-05: supplying a generated 32-character token leaves the rest of the exa
   assert.equal((document.server as { token: string }).token, token);
   assert.equal((document.server as { host: string }).host, '127.0.0.1');
   assert.equal((document.storage as { dataDir: string }).dataDir, './data');
+});
+
+test('K1-06: the shipped example contains zero retired or silently stripped keys', () => {
+  const result = validateConfigExampleFile(exampleFile);
+  assert.ok(result.domains.includes('execution'));
+  const retiredExecution = exampleText.replace(/^execution:\n/m, 'execution:\n  agentConcurrency: 8\n');
+  assert.throws(
+    () => validateConfigExampleText(retiredExecution, 'synthetic.yaml'),
+    /retired or stripped keys: execution\.agentConcurrency/,
+  );
+  const retiredDomain = `${exampleText}\nactivity: {}\n`;
+  assert.throws(
+    () => validateConfigExampleText(retiredDomain, 'synthetic.yaml'),
+    /retired or stripped keys: activity/,
+  );
 });

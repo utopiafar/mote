@@ -71,7 +71,7 @@ Memory策略、不可变版本、输入授权和检查点保留在领域数据�
 | --- | --- |
 | `server.host/port` | 直接启动为`127.0.0.1:47832`；CLI dev/test为47842/47852 |
 | `storage.maxExportBytes` | 64 MiB，最高256 MiB；HTTP导出不替代全库备份 |
-| `execution.interactiveConcurrency/agentConcurrency/llmConcurrency/memoryConcurrency` | 2／8／4／3 |
+| `execution.interactiveConcurrency/llmConcurrency/memoryConcurrency` | 2／4／16 |
 | `connectors.syncIntervalMs` | 900000，范围60000–86400000 |
 | `media.dockerWorkers` | `[]`；Docker显式选择的受管资源，仅接受不重复的`ocr`、`asr`，需要full镜像，`start`应用 |
 
