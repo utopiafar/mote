@@ -17,7 +17,7 @@ import type {DurableQueue} from '../queue';
 import type {LocalSourceManager} from '../source-manager';
 import type {SyncHistory} from '../sync-history';
 import {libraryWorkspaceChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {libraryWorkspaceChannels};
 
@@ -33,7 +33,7 @@ export interface LibraryWorkspaceOptions {
   readonly guard?: () => void;
 }
 
-export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): DesktopModule {
+export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): IpcModule {
   let scopeSignal:AbortSignal|undefined;
   const active=()=>{options.guard?.();if(scopeSignal?.aborted)throw Error('Library authorization ended');};
   // A read that started against an older connection is never projected as the
@@ -61,7 +61,7 @@ export function createLibraryWorkspacePlugin(options: LibraryWorkspaceOptions): 
   };
   return {
     id: 'mote.library-workspace',
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       scopeSignal=host.signal;
       const roleFrameUrls = {main: [pageUrl]};
       const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>

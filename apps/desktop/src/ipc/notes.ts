@@ -8,7 +8,7 @@ import {NoteDraftStore} from '../note-draft';
 import type {DurableQueue} from '../queue';
 import {failureCode, safeErrorName, type EventCode, type SupportEvent} from '../support';
 import {notesChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {notesChannels};
 
@@ -25,7 +25,7 @@ export interface NotesPluginOptions {
   readonly event?: (stage: 'NOTE', code: EventCode, details: Pick<SupportEvent, 'elapsedMs' | 'httpStatus' | 'errorName' | 'operation' | 'sourceId' | 'sourceKind'>) => void;
 }
 
-export interface NotesPlugin extends DesktopModule {
+export interface NotesPlugin extends IpcModule {
   initialize(): Promise<void>;
   get(): NoteDraft;
   hasPrepared(): boolean;
@@ -82,7 +82,7 @@ export function createNotesPlugin(options: NotesPluginOptions): NotesPlugin {
     hasUnboundPrepared: () => store.hasUnboundPrepared(),
     bindPreparedOrigin: origin => store.bindPreparedOrigin(origin),
     settle,
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       const roleFrameUrls = {main: [pageUrl], 'quick-note': [pageUrl + '#quick-note']};
       host.handle({channel: notesChannels.draft, windowRoles: ['main', 'quick-note'], roleFrameUrls}, () => store.get());
       host.handle({channel: notesChannels.update, windowRoles: ['main', 'quick-note'], roleFrameUrls}, (_view, args) => update(args[0] as NoteDraft));

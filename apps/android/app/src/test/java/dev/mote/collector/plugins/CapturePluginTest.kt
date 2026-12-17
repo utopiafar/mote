@@ -13,7 +13,7 @@ import org.junit.Test
  * services twice. */
 class CapturePluginTest {
     private fun registry() = NativePluginRegistry().apply { CapturePlugin.register(this, "generated-build") }
-    private fun host() = NativePluginHost(registry())
+    private fun host() = NativeAppRuntime(registry())
 
     @Test fun stoppingThePluginWithdrawsEveryProducerAndReEnableDoesNotDuplicateRegistration() {
         val host = host()
@@ -50,7 +50,7 @@ class CapturePluginTest {
     }
 
     @Test fun missingProvidersLeaveNoCaptureController() {
-        val empty = NativePluginHost(NativePluginRegistry())
+        val empty = NativeAppRuntime(NativePluginRegistry())
         assertNull(CapturePlugin.start(empty))
         assertNull(CapturePlugin.controllers())
     }

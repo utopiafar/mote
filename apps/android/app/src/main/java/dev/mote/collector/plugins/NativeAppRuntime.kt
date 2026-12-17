@@ -1,12 +1,10 @@
 package dev.mote.collector.plugins
 
-/** The Android plugin host: scopes own their routes, services, view sessions
- * and jobs. A view dies with its Activity; the durable owner (capture
- * service, workers, drafts, route state) survives recreate. A half-failed
- * startup rolls back only that scope; durable work is never dropped by a
- * rollback, and an explicit quit drains durable jobs before disposing. */
+/** Direct lifecycle and module runtime for Android's built-in compiled
+ * collectors, durable transport, shortcuts, and local utilities.
+ * Replaces the retired APK-internal plugin host and manifest owner tags. */
 class PluginOwnerSession internal constructor(
-    val host: NativePluginHost,
+    val host: NativeAppRuntime,
     val identity: PluginInstanceIdentity,
     val capabilities: Set<String>,
 ) {
@@ -15,12 +13,9 @@ class PluginOwnerSession internal constructor(
     internal val services = LinkedHashMap<String, PluginServiceRegistration>()
     internal val disposers = mutableListOf<() -> Unit>()
     internal var revoked = false
-    /** Route and draft state survive view recreation with the owner. */
     val routeState = mutableMapOf<String, String>()
     var view: PluginViewSession? = null; internal set
 
-    /** A route owns how its contribution mounts into the shell container;
-     * the host never reports a route handled before the mount succeeds. */
     fun registerRoute(routeId: String, factory: PluginRouteFactory) {
         check(!revoked) { "scope is revoked" }
         require(!routes.containsKey(routeId)) { "route already registered: $routeId" }
@@ -41,7 +36,6 @@ class PluginOwnerSession internal constructor(
 
     fun defer(dispose: () -> Unit) { disposers += dispose }
 
-    /** A new view scope for this owner — Activity recreate swaps only this. */
     fun createView(): PluginViewSession {
         check(!revoked) { "scope is revoked" }
         view?.dispose()
@@ -51,9 +45,6 @@ class PluginOwnerSession internal constructor(
 
 data class PluginJob(val id: String, val durable: Boolean = false, val drain: (() -> Unit)? = null)
 
-/** Mounts this route's contribution into the shell container. The container
- * is typed loosely so the ports stay JVM-testable; production passes the
- * real shell body. */
 typealias PluginRouteFactory = (session: PluginViewSession, container: Any) -> PluginViewContribution
 data class PluginServiceRegistration(val id: String, val capability: String)
 
@@ -65,32 +56,24 @@ data class PluginInstanceDescriptor(
     val compatible: Boolean = true,
 )
 
-class NativePluginHost(val registry: NativePluginRegistry) {
+class NativeAppRuntime(val registry: NativePluginRegistry) {
     private val scopes = LinkedHashMap<String, PluginOwnerSession>()
     private var closing = false
     private var quitResult: List<Throwable>? = null
 
     fun scope(instanceId: String): PluginOwnerSession? = scopes[instanceId]
 
-    /** Registered plugin route factory for a page id. A route id owned by more
-     * than one live scope is ambiguous and resolves to nothing; registration
-     * order never wins navigation. */
     fun route(pageId: String): PluginRouteFactory? = routeOwner(pageId)?.routes?.get(pageId)
     fun routeOwner(pageId: String): PluginOwnerSession? =
         scopes.values.filter { !it.revoked && it.routes.containsKey(pageId) }.singleOrNull()
 
-    /** Package-scoped view route used by typed deep links. A route id from
-     * another package, or a stopped scope, is not a known route. */
     fun route(packageId: String, routeId: String): PluginRouteFactory? =
         routeOwner(packageId, routeId)?.routes?.get(routeId)
     fun routeOwner(packageId: String, routeId: String): PluginOwnerSession? =
         scopes.values.singleOrNull { !it.revoked && it.identity.packageId == packageId && it.routes.containsKey(routeId) }
 
-    /** Admission: desired+compatible only; missing providers reject activation
-     * with REQUIRES_BUILD — nothing is fake-installed and no class names are
-     * resolved reflectively. */
     fun createScope(descriptor: PluginInstanceDescriptor): PluginResult<PluginOwnerSession> {
-        if (closing) return PluginResult.Failed("closing", "host is shutting down", descriptor.identity.packageId, descriptor.identity.instanceId)
+        if (closing) return PluginResult.Failed("closing", "runtime is shutting down", descriptor.identity.packageId, descriptor.identity.instanceId)
         if (scopes.containsKey(descriptor.identity.instanceId))
             return PluginResult.Failed("duplicate_instance", "scope already exists", descriptor.identity.packageId, descriptor.identity.instanceId)
         if (!descriptor.desired || !descriptor.compatible)
@@ -104,28 +87,20 @@ class NativePluginHost(val registry: NativePluginRegistry) {
         return PluginResult.Ok(scope)
     }
 
-    /** Run a plugin factory inside its scope. Any failure revokes only that
-     * scope's registrations; durable jobs stay tracked for drain. */
     fun <T> startPlugin(scope: PluginOwnerSession, factory: (PluginOwnerSession) -> T): PluginResult<T> = try {
         PluginResult.Ok(factory(scope))
     } catch (error: Throwable) {
         revokeScope(scope, keepDurable = true)
-        PluginResult.Failed("startup_failed", error.message ?: "plugin startup failed", scope.identity.packageId, scope.identity.instanceId)
+        PluginResult.Failed("startup_failed", error.message ?: "module startup failed", scope.identity.packageId, scope.identity.instanceId)
     }
 
-    /** Activity recreate: revoke only the view session — reads, callbacks and
-     * contributions die; the durable owner, routes, jobs and drafts remain. */
     fun onViewRecreated(owner: PluginOwnerSession): PluginViewSession {
         owner.view?.dispose()
         return owner.createView()
     }
 
-    /** Explicit quit: fence admission, await durable drains, then revoke all. */
     fun quit(): List<Throwable> {
         quitResult?.let { return it }
-        // Fence admission on every existing scope before snapshotting drains:
-        // new jobs/routes/services are rejected while already accepted drains
-        // still run with their resources intact.
         closing = true
         for (scope in scopes.values) scope.revoked = true
         val errors = mutableListOf<Throwable>()
@@ -140,8 +115,6 @@ class NativePluginHost(val registry: NativePluginRegistry) {
     fun stopScope(instanceId: String): List<Throwable> {
         val scope = scopes[instanceId] ?: return emptyList()
         val errors = revokeScope(scope, keepDurable = false)
-        // The scope is always removed so the instance can restart; cleanup
-        // errors still reach the caller.
         scopes.remove(instanceId)
         return errors
     }
@@ -160,4 +133,22 @@ class NativePluginHost(val registry: NativePluginRegistry) {
         scope.disposers.clear()
         return errors
     }
+}
+
+/** Direct registration of Android's compiled native capability modules. */
+fun NativePluginRegistry.registerBuiltinModules(buildId: String) {
+    CapturePlugin.register(this, buildId)
+    registerDurableTransport(buildId)
+    SourceProviderPlugin.register(this, buildId)
+    StorageBackupPlugin.register(this, buildId)
+    SystemEntriesPlugin.register(this, buildId)
+    NotesPlugin.register(this, buildId)
+    NativeLibraryPlugin.register(this, buildId)
+    NativeAskPlugin.register(this, buildId)
+    NativeWorkDiscoveryPlugin.register(this, buildId)
+    ManagedCalendarPlugin.register(this, buildId)
+    registerPluginCenter(buildId)
+    NativeAdministrationPlugin.register(this, buildId)
+    NativeSystemToolsPlugin.register(this, buildId)
+    AssistantPlugin.register(this, buildId)
 }

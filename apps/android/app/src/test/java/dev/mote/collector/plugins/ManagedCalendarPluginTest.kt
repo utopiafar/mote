@@ -7,11 +7,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ManagedCalendarPluginTest {
-    private fun started(): Pair<NativePluginHost, ManagedCalendarOwner> {
+    private fun started(): Pair<NativeAppRuntime, ManagedCalendarOwner> {
         val registry = NativePluginRegistry().apply { ManagedCalendarPlugin.register(this, "test-build") }
         assertEquals(PluginAvailability.ACTIVE, registry.availability(ManagedCalendarPlugin.requirement()))
         assertEquals(listOf("calendar"), registry.provider(ManagedCalendarPlugin.CAPABILITY, "1")?.osGrants)
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val scope = (host.createScope(
             PluginInstanceDescriptor(
                 PluginInstanceIdentity("dev.fixture.calendar", "test", ManagedCalendarPlugin.INSTANCE_ID),

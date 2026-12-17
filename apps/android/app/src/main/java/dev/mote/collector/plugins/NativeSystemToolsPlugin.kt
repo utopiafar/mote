@@ -59,7 +59,7 @@ internal object NativeSystemToolsPlugin {
     }
 
     /** Test seam: the same owner on a real host scope without Android files. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession): SystemToolsOwner {
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession): SystemToolsOwner {
         check(host.scope(INSTANCE_ID) === scope)
         return SystemToolsOwner(scope)
     }

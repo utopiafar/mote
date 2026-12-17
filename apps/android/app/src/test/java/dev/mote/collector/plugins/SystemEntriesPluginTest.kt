@@ -13,9 +13,9 @@ import org.junit.Test
 /** Disabling the native plugin removes every system entry and notification
  * action while the same scope state exposes the read-only reason. */
 class SystemEntriesPluginTest {
-    private fun started(): Pair<NativePluginHost, SystemEntriesOwner> {
+    private fun started(): Pair<NativeAppRuntime, SystemEntriesOwner> {
         val registry = NativePluginRegistry().apply { SystemEntriesPlugin.register(this, "generated-build") }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity(SystemEntriesPlugin.INSTANCE_ID, "generated-installation", SystemEntriesPlugin.INSTANCE_ID)
         val descriptor = PluginInstanceDescriptor(
             identity,
@@ -74,7 +74,7 @@ class SystemEntriesPluginTest {
     }
 
     @Test fun missingProviderOrScopeNeverOffersASystemAction() {
-        val missing = SystemEntriesPlugin.availability(NativePluginHost(NativePluginRegistry()))
+        val missing = SystemEntriesPlugin.availability(NativeAppRuntime(NativePluginRegistry()))
         assertFalse(missing.active)
         assertTrue(missing.reason.orEmpty().isNotBlank())
         assertTrue(SystemEntriesPlugin.quickEntries(missing).isEmpty())

@@ -114,7 +114,7 @@ class SourceSyncContractTest {
     @Test fun realCentralAcceptsACompleteSourceSyncAndPreservesTheAcknowledgedRevision() {
         val store = LocalSourceStore(folder.newFolder(), cipher)
         val queue = FileArchiveQueue(folder.newFolder(), cipher, store)
-        val host = NativePluginHost(NativePluginRegistry().apply { SourceProviderPlugin.register(this, "generated-build") })
+        val host = NativeAppRuntime(NativePluginRegistry().apply { SourceProviderPlugin.register(this, "generated-build") })
         val identity = PluginInstanceIdentity(SourceProviderPlugin.INSTANCE_ID, "generated-installation", SourceProviderPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf("sources"))) as PluginResult.Ok).value
         val scheduler = Scheduler()

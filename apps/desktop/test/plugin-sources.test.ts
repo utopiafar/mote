@@ -10,8 +10,8 @@ import {sourceConnectionBinding} from '../src/login-session';
 import {sourceHash} from '../src/source-sync';
 import {sourceState} from '../src/source-state-store';
 import * as localVolume from '../src/local-volume';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
-import {createSourcesPlugin, sourcesChannels} from '../src/plugins/sources';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
+import {createSourcesPlugin, sourcesChannels} from '../src/ipc/sources';
 
 const makeRouter = () => {
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
@@ -55,7 +55,7 @@ it('keeps source checkpoints and revision cursors continuous against real Centra
   if(!await localVolume.localVolumeIdentity(sourceRoot))vi.spyOn(localVolume,'localVolumeIdentity').mockResolvedValue('apfs:generated-volume');
 
   const fake = makeRouter();
-  const host = new DesktopIpcHost(fake.router);
+  const host = new IpcRegistry(fake.router);
   host.registerWindow(7, 'main');
   const plugin = createSourcesPlugin({
     directory: join(clientDirectory, 'local-sources'),

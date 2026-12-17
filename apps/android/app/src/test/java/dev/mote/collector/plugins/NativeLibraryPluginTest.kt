@@ -63,7 +63,7 @@ class NativeLibraryPluginTest {
 
     @Test fun stoppedScopeOwnsNoLibrarySurface() {
         val registry = NativePluginRegistry().apply { NativeLibraryPlugin.register(this, "generated-build") }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity(NativeLibraryPlugin.INSTANCE_ID, "generated-installation", NativeLibraryPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf(NativeLibraryPlugin.CAPABILITY), requires = listOf(NativeLibraryPlugin.requirement()))) as PluginResult.Ok).value
         val owner = NativeLibraryPlugin.open(host, scope)

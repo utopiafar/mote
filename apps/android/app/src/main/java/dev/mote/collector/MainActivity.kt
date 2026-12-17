@@ -815,6 +815,7 @@ class MainActivity : MoteActivity() {
         val centralConnected = runCatching { CentralAccess.resolve(this).client != null }.getOrDefault(false)
         if (centralConnected) {
             val centralGroup = group("central-manage")
+            addGroupRow(centralGroup, settingsOption(MoteI18n.text("中央工作台")) { CentralPluginWebActivity.launchShell(this) })
             addGroupRow(centralGroup, settingsOption(MoteI18n.text("插件与扩展")) { openCentral("plugins") })
             addGroupRow(centralGroup, settingsOption(MoteI18n.text("模型配置")) { CentralPluginWebActivity.launch(this, "#/${CentralPageRoutes.models}", MoteI18n.text("模型配置")) })
             addGroupRow(centralGroup, settingsOption(MoteI18n.text("后台处理")) { CentralPluginWebActivity.launch(this, "#/system/processing", MoteI18n.text("后台处理")) })

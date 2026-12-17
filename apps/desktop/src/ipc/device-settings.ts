@@ -24,7 +24,7 @@ import {permissionKind, permissionSettingsUrl, type DragPermissionKind, type Per
 import {SettingsCoordinator, type SettingsDependencies} from '../settings-coordinator';
 import {failureCode, safeErrorName, type EventJournal, type EventStage} from '../support';
 import {deviceSettingsChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {deviceSettingsChannels};
 
@@ -90,7 +90,7 @@ export interface DeviceSettingsPluginOptions {
   readonly systemLanguages: () => readonly string[];
 }
 
-export interface DeviceSettingsPlugin extends DesktopModule {
+export interface DeviceSettingsPlugin extends IpcModule {
   /** Load the durable configuration; the stable device identity is persisted
    * before any observation can depend on it. */
   initialize(directory?: string): Promise<void>;
@@ -193,7 +193,7 @@ export function createDeviceSettingsPlugin(options: DeviceSettingsPluginOptions)
       requireCoordinator().connectionChange(operation, sameNodeInvitation, confirmedInitial),
     commitConnection: (config, sameNodeInvitation = false, confirmedInitial = false) =>
       requireCoordinator().commitConnection(config, sameNodeInvitation, confirmedInitial),
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       const d = requireRuntime();
       const coordinator = requireCoordinator();
       const connection = new ConnectionController({

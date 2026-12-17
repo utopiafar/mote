@@ -1,6 +1,6 @@
 import { SyncHistory, captureHistoryItem } from './sync-history';
 import { connectionToken } from './login-session';
-import {collectorStatusView} from './plugins/capability-publisher';
+import {collectorStatusView} from './ipc/capability-publisher';
 import { reviewContentUpload, reviewUpload, uploadGateConfig } from './upload-gate';
 import { uploadMeter } from './upload-meter';
 import { moteText, statusMessage } from '@mote/shared/i18n';

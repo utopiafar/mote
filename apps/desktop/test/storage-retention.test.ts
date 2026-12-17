@@ -14,7 +14,7 @@ import {event,image} from './fixtures';
 
 vi.mock('electron',async()=>{const {EventEmitter}=await import('node:events');return {powerMonitor:new EventEmitter(),desktopCapturer:{getSources:()=>{throw Error('No capture device in storage fixture');}},nativeImage:{},screen:{},systemPreferences:{getMediaAccessStatus:()=>'granted'}};});
 import {Collector} from '../src/collector';
-import {createSourcesPlugin} from '../src/plugins/sources';
+import {createSourcesPlugin} from '../src/ipc/sources';
 import {SettingsCoordinator} from '../src/settings-coordinator';
 import {DatabaseSync} from 'node:sqlite';
 

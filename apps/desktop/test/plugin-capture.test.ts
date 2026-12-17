@@ -7,9 +7,9 @@ import {randomUUID} from 'node:crypto';
 import { buildFixtureCentral } from './central-fixture.mjs';
 import {defaultConfig} from '../src/config';
 import {DurableQueue} from '../src/queue';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
 import type {Status} from '../src/contracts';
-import {captureChannels, createCapturePlugin, createCaptureStages, type CapturePlugin} from '../src/plugins/capture';
+import {captureChannels, createCapturePlugin, createCaptureStages, type CapturePlugin} from '../src/ipc/capture';
 import {event} from './fixtures';
 
 const mocks = vi.hoisted(() => ({
@@ -86,7 +86,7 @@ const createPlugin = (queue: DurableQueue, settings: ReturnType<typeof defaultCo
   return plugin;
 };
 
-const register = async (current: CapturePlugin, host: DesktopIpcHost) => {
+const register = async (current: CapturePlugin, host: IpcRegistry) => {
   await current.register({host, pageUrl});
 };
 
@@ -109,7 +109,7 @@ describe('capture plugin lifecycle', () => {
     expect(power.listenerCount('resume')).toBe(1);
 
     const fake = makeRouter();
-    const host = new DesktopIpcHost(fake.router);
+    const host = new IpcRegistry(fake.router);
     host.registerWindow(7, 'main');
     await register(current, host);
     expect(fake.has(captureChannels.reviewPending)).toBe(true);
@@ -171,7 +171,7 @@ describe('capture plugin Central consumer', () => {
     const queue = new DurableQueue(join(clientDirectory, 'queue'), settings, createCaptureStages());
     await queue.initialize();
     const fake = makeRouter();
-    const host = new DesktopIpcHost(fake.router);
+    const host = new IpcRegistry(fake.router);
     host.registerWindow(7, 'main');
     const current = createPlugin(queue, settings);
     await register(current, host);

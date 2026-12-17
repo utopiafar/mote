@@ -18,7 +18,7 @@ import { MeetingRecordingManager } from '../meeting-recording';
 import { NativeMeetingAudioBackend, meetingRecordingPermissions, requestMeetingMicrophone } from '../meeting-audio';
 import { audioCapturePolicy } from '../app-collection';
 import { join } from 'node:path';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {sourcesChannels};
 
@@ -50,7 +50,7 @@ export interface SourcesPluginOptions {
   readonly openCalendarPermissions?: () => Promise<void>;
 }
 
-export interface SourcesPlugin extends DesktopModule {
+export interface SourcesPlugin extends IpcModule {
   readonly manager: LocalSourceManager;
   readonly meetings: MeetingRecordingManager;
   initialize(): Promise<void>;
@@ -121,7 +121,7 @@ export function createSourcesPlugin(options: SourcesPluginOptions): SourcesPlugi
     close: async () => { await Promise.allSettled([manager.close(), meetings.close()]); },
     authorizeCalendar: () => manager.authorizeCalendar(),
     isCalendarPermissionError: (error: unknown) => error instanceof CalendarPermissionError,
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       const roleFrameUrls = {main: [pageUrl]};
       const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
         host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));

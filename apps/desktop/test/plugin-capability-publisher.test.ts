@@ -3,11 +3,11 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import { buildFixtureCentral } from './central-fixture.mjs';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
 import {
   capabilityPublisherChannels, collectorStatusView,
   createCapabilityPublisherPlugin, publishCalendarCapability, sourceCapability, sourceStatusView,
-} from '../src/plugins/capability-publisher.js';
+} from '../src/ipc/capability-publisher.js';
 import type {LocalSource,SourceStatus} from '../src/contracts/sources';
 import type {SyncStatus} from '../src/contracts';
 
@@ -119,7 +119,7 @@ it('owns calendar publication and its connection IPC inside the plugin scope', a
     platform: 'darwin',
   });
   const fake = makeRouter();
-  const host = new DesktopIpcHost(fake.router);
+  const host = new IpcRegistry(fake.router);
   host.registerWindow(7,'main');
   await plugin.register({host, pageUrl});
 

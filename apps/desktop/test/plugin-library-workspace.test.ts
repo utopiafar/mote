@@ -7,8 +7,8 @@ import { buildFixtureCentral } from './central-fixture.mjs';
 import {defaultConfig} from '../src/config';
 import {DurableQueue} from '../src/queue';
 import {uploadCaptureBatch} from '../src/transport';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
-import {createLibraryWorkspacePlugin, libraryWorkspaceChannels} from '../src/plugins/library-workspace';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
+import {createLibraryWorkspacePlugin, libraryWorkspaceChannels} from '../src/ipc/library-workspace';
 import type {LocalSourceManager} from '../src/source-manager';
 import type {CentralContentPage} from '../src/contracts/content';
 import {event} from './fixtures';
@@ -52,7 +52,7 @@ it('projects real Central content responses through the restricted desktop servi
   const queue = new DurableQueue(join(clientDirectory, 'queue'), config);
   await queue.initialize();
   const fake = makeRouter();
-  const host = new DesktopIpcHost(fake.router);
+  const host = new IpcRegistry(fake.router);
   host.registerWindow(7, 'main');
   host.registerWindow(8, 'quick-note');
   const plugin = createLibraryWorkspacePlugin({

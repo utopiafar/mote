@@ -20,7 +20,7 @@ import {createUpdateNetwork} from '../update-network';
 import {createChromiumUpdateFetch} from '../electron-update-fetch';
 import {acknowledgeInstalledUpdate} from '../update-install';
 import {systemToolsChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {systemToolsChannels};
 
@@ -58,7 +58,7 @@ export interface SystemToolsInitializeOptions {
   readonly updaterDependencies?: Partial<UpdateDependencies>;
 }
 
-export interface SystemToolsPlugin extends DesktopModule {
+export interface SystemToolsPlugin extends IpcModule {
   /** Shared configurable event journal; its records are fixed safe fields only. */
   readonly events: EventJournal;
   initialize(options: SystemToolsInitializeOptions): Promise<void>;
@@ -152,7 +152,7 @@ export function createSystemToolsPlugin(options: SystemToolsOptions): SystemTool
       catch (error) { await showTraySendFailure(error, options.showMessage); }
     },
     close,
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       const roleFrameUrls = {main: [pageUrl]};
       const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
         host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));

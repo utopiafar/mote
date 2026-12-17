@@ -70,7 +70,7 @@ internal object NativeWorkDiscoveryPlugin {
     }
 
     /** Test seam: the same owner on a real host scope. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession): NativeWorkDiscoveryOwner {
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession): NativeWorkDiscoveryOwner {
         check(host.scope(INSTANCE_ID) === scope)
         return NativeWorkDiscoveryOwner(scope)
     }
@@ -80,7 +80,7 @@ internal object NativeWorkDiscoveryPlugin {
         return availability(host)
     }
 
-    internal fun availability(host: NativePluginHost?): Availability {
+    internal fun availability(host: NativeAppRuntime?): Availability {
         if (host == null) return Availability(false)
         if (host.registry.availability(requirement()) != PluginAvailability.ACTIVE) return Availability(false)
         val scope = host.scope(INSTANCE_ID)

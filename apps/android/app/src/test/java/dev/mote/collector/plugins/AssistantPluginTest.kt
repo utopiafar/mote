@@ -11,9 +11,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AssistantPluginTest {
-    private fun host() = NativePluginHost(NativePluginRegistry().apply { AssistantPlugin.register(this, "generated-build") })
+    private fun host() = NativeAppRuntime(NativePluginRegistry().apply { AssistantPlugin.register(this, "generated-build") })
 
-    private fun scope(host: NativePluginHost): PluginOwnerSession {
+    private fun scope(host: NativeAppRuntime): PluginOwnerSession {
         val identity = PluginInstanceIdentity("dev.mote.assistant", "generated-install", AssistantPlugin.INSTANCE_ID)
         return (host.createScope(PluginInstanceDescriptor(identity, setOf(AssistantPlugin.CAPABILITY), requires = listOf(AssistantPlugin.requirement()))) as PluginResult.Ok).value
     }

@@ -1,7 +1,7 @@
 import type {SourceUploadObserver} from './sync-history';
 import {ensureStorageFormat,DESKTOP_STORAGE_VERSION} from './storage-format';
 import { connectionToken, requireConnectionToken, sourceConnectionBinding, type LoginSettings } from './login-session';
-import {sourceStatusView} from './plugins/capability-publisher';
+import {sourceStatusView} from './ipc/capability-publisher';
 import { meteredBody } from './upload-meter';
 import { moteText, statusMessage } from '@mote/shared/i18n';
 import { type EventJournal, failureCode, safeErrorName, httpFailure, TransportFailure } from './support';

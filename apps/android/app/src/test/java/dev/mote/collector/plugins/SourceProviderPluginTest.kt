@@ -38,10 +38,10 @@ class SourceProviderPluginTest {
     private fun source(id: String = "generated-source", uri: String = "content://generated/tree/root") =
         LocalSource(id = id, name = "Generated source", kind = "local-files", retention = "archive", uri = uri, tree = true)
 
-    private fun started(grants: MutableMap<String, Boolean>): Triple<NativePluginHost, SourceOwner, Scheduler> {
+    private fun started(grants: MutableMap<String, Boolean>): Triple<NativeAppRuntime, SourceOwner, Scheduler> {
         val store = LocalSourceStore(folder.newFolder(), cipher)
         val queue = FileArchiveQueue(folder.newFolder(), cipher, store)
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val identity = PluginInstanceIdentity(SourceProviderPlugin.INSTANCE_ID, "generated-installation", SourceProviderPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf("sources"))) as PluginResult.Ok).value
         val scheduler = Scheduler()

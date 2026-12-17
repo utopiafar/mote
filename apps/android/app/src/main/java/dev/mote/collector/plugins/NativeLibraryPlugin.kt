@@ -108,7 +108,7 @@ internal object NativeLibraryPlugin {
     }
 
     /** Test seam: the same owner on a real host scope without Android files. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession): NativeLibraryOwner {
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession): NativeLibraryOwner {
         check(host.scope(INSTANCE_ID) === scope)
         return NativeLibraryOwner(scope, null)
     }

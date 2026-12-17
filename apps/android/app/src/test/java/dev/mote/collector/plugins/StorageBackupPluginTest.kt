@@ -14,8 +14,8 @@ class StorageBackupPluginTest {
         override fun onBackupResult(completion: BackupCompletion) { results += completion }
     }
 
-    private fun scope(): Pair<NativePluginHost, PluginOwnerSession> {
-        val host = NativePluginHost(NativePluginRegistry())
+    private fun scope(): Pair<NativeAppRuntime, PluginOwnerSession> {
+        val host = NativeAppRuntime(NativePluginRegistry())
         val identity = PluginInstanceIdentity("dev.mote.storage-backup", "generated-installation", StorageBackupPlugin.INSTANCE_ID)
         val admitted = host.createScope(PluginInstanceDescriptor(identity, setOf(StorageBackupPlugin.CAPABILITY)))
         return host to (admitted as PluginResult.Ok).value
@@ -25,7 +25,7 @@ class StorageBackupPluginTest {
         BackupSnapshot(kind, "Generated backup", "Generated state", "Generated heading", "Generated progress", request = 12)
 
     @Test fun builtinProviderBelongsToTheStorageBackupPlugin() {
-        val registry = NativePluginRegistry().apply { registerBuiltinPlugins("generated-build") }
+        val registry = NativePluginRegistry().apply { registerBuiltinModules("generated-build") }
         assertEquals(PluginAvailability.ACTIVE, registry.availability(StorageBackupPlugin.requirement()))
         assertEquals("generated-build", registry.provider(StorageBackupPlugin.CAPABILITY, StorageBackupPlugin.API_VERSION)?.buildId)
     }

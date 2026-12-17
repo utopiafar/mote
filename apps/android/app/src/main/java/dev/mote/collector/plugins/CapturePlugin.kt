@@ -103,7 +103,7 @@ internal object CapturePlugin {
 
     /** Start or re-enable the one process-wide owner. A stopped scope is
      * replaced with a fresh admission; providers are never registered again. */
-    internal fun start(host: NativePluginHost): CaptureControllers? = synchronized(lock) {
+    internal fun start(host: NativeAppRuntime): CaptureControllers? = synchronized(lock) {
         val current = runtime
         if (current?.active == true && host.scope(INSTANCE_ID) != null) return current
         host.scope(INSTANCE_ID)?.let { host.stopScope(INSTANCE_ID) }

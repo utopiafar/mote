@@ -3,11 +3,11 @@ package dev.mote.collector
 import android.app.Application
 import dev.mote.collector.plugins.CapturePlugin
 import dev.mote.collector.plugins.DurableTransportPlugin
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativePluginRegistry
 import dev.mote.collector.plugins.SourceProviderPlugin
 import dev.mote.collector.plugins.SystemEntriesPlugin
-import dev.mote.collector.plugins.registerBuiltinPlugins
+import dev.mote.collector.plugins.registerBuiltinModules
 import dev.mote.collector.meeting.MeetingRecordingUploadWorker
 import java.util.concurrent.Executors
 
@@ -15,7 +15,7 @@ class MoteApplication : Application() {
     /** Build-native plugin host: providers ship in the APK; activation and
      * binding come only from the real snapshot. View scopes die with the
      * Activity view; durable owners (capture, uploads, drafts) do not. */
-    lateinit var pluginHost: NativePluginHost; private set
+    lateinit var pluginHost: NativeAppRuntime; private set
     companion object { @Volatile var visibleActivities = 0; private set }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -28,7 +28,7 @@ class MoteApplication : Application() {
         MoteAppearance.initialize(this)
         if (getProcessName() != packageName) return
         val buildId = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "dev" }.getOrDefault("dev")
-        pluginHost = NativePluginHost(NativePluginRegistry().apply { registerBuiltinPlugins(buildId) })
+        pluginHost = NativeAppRuntime(NativePluginRegistry().apply { registerBuiltinModules(buildId) })
         try { LocalDataFormat.requireCurrent(this) } catch (error: Exception) {
             QueueStorage.recoveryFailure = error.message
             return

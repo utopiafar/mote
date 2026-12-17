@@ -9,9 +9,9 @@ import org.junit.Test
 /** System tools own diagnostics, the safe support package policy and the
  * replacement-only update installer behind one build-native scope. */
 class NativeSystemToolsPluginTest {
-    private fun started(): Pair<NativePluginHost, SystemToolsOwner> {
+    private fun started(): Pair<NativeAppRuntime, SystemToolsOwner> {
         val registry = NativePluginRegistry().apply { NativeSystemToolsPlugin.register(this, "generated-build") }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity("dev.mote.system-tools", "generated-installation", NativeSystemToolsPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf(NativeSystemToolsPlugin.CAPABILITY), requires = listOf(NativeSystemToolsPlugin.requirement()))) as PluginResult.Ok).value
         return host to NativeSystemToolsPlugin.open(host, scope)

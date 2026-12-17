@@ -1,6 +1,6 @@
 package dev.mote.collector
 
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 
 /** The one resolver for typed plugin view deep links. A view route is known
  * only when the exact package owns a live route; an unregistered, stopped or
@@ -19,11 +19,11 @@ internal object MoteLinkNavigation {
         data class Refused(val reason: Refusal) : Outcome
     }
 
-    fun knownRoute(host: NativePluginHost?, view: MoteLink.Route.View): Boolean =
+    fun knownRoute(host: NativeAppRuntime?, view: MoteLink.Route.View): Boolean =
         host?.route(view.packageId, view.routeId) != null
 
     fun destination(
-        host: NativePluginHost?,
+        host: NativeAppRuntime?,
         link: MoteLink.Link,
         origin: String,
         granted: Boolean = true,
@@ -36,7 +36,7 @@ internal object MoteLinkNavigation {
      * and missing state each keep their own refusal. Resolving does not mount
      * a route or perform a command. */
     fun open(
-        host: NativePluginHost?,
+        host: NativeAppRuntime?,
         raw: String?,
         origin: String,
         granted: Boolean = true,
