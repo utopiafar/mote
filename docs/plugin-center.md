@@ -2,7 +2,7 @@
 
 插件中心管理包、配置实例和实际运行状态；资料来源管理账号、读取范围与同步；模型设置管理Memory当前方案及自动处理。这些入口共用现有宿主，不各建一套授权或任务系统。
 
-当前随Central分发的连接器（Gmail、Google Calendar、飞书、录音）与洞察插件（气候地图、消费账本、时间分配、浏览足迹）均通过统一的 PluginCenter 控制面独立启停与配置。洞察插件与外部服务包统一运行在共享的 Cordis 后端运行时（`backendContext`）之上：随中央分发插件经由受信任宿主服务（`moteFactStream`、`motePluginModel`、`motePluginRoutes`、`motePluginPages`、`motePluginJobs`、`moteAgent`）挂载标准 Cordis fiber，外部安装服务包则在清单能力门控（manifest capability-gated）的隔离 Cordis 子作用域内按声明的 `inject`（仅允许 `moteConnectors`、`moteOutboundExport`、`moteAgent` 等对应表面）探测与运行，越权访问未声明宿主服务直接返回 `422`。声明了 `configurationSchema` 的随中央分发插件与外部安装插件共用同一套声明式配置表单与 `PATCH /api/plugin-builds/:id/configuration` / `/api/plugin-instances/:id` 校验逻辑（含 `model-profile` 预设校验），保存后立即生效。关闭插件立即通过 Cordis `fiber.dispose()` 原子撤回其路由、导航页活跃态、后台定时任务、进行中的分析与只读 Agent 工具，保留账号、配置与已归档资料；重启先读取持久配置与启停意图再恢复。当前UI不为归档/鉴权等必需组件提供关闭按钮。原生能力仍随客户端构建，移动端复用中央同源受鉴权页面（`CentralPluginWebActivity`），动态包不能装载任意远程React代码。
+当前随 Central 分发的连接器（Gmail、Google Calendar、飞书、录音）、本地处理器（图像、辅助 ASR、声纹）与洞察插件（气候地图、消费账本、时间分配、浏览足迹）均通过统一的 `PluginCenter` 控制面与 `MotePluginRegistration` 独立启停与配置。随中央分发插件与外部 `runtime: "service"` 服务包运行在同一套 Cordis 后端运行时（`backendContext`）之上，享有对等的异步可序列化宿主服务（`moteContext`、`moteStorage`、`moteIngest`、`moteConnectors`、`moteOutboundExport`、`moteAgent`、`motePluginModel`、`motePluginRoutes`、`motePluginPages`、`motePluginJobs`）及 `{ configuration, onReconfigure }` 热更新回调；宿主绝不向插件暴露裸 SQLite `DatabaseSync` 句柄，并统一执行 `.node` 原生扩展拒绝、`PluginCrashLoopGuard` 与 `PluginCircuitBreaker` 保护。旧版 `moteFactStream` 与 `Proxy` 沙箱已移除。声明了 `configurationSchema` 的内外置插件共用同一套配置表单与校验逻辑（含 `model-profile` 预设校验），保存后立即生效。关闭插件立即通过 Cordis `fiber.dispose()` 原子撤回其路由、导航页活跃态、后台定时任务、进行中的分析与只读 Agent 工具，保留账号、配置与已归档资料；重启先读取持久配置与启停意图再恢复。原生采集能力仍随客户端构建，Android（`CentralPluginWebActivity`）与 iOS（`CentralWebShellView`）均通过内置离线 Web 壳与 `window.moteNative` 桥接动态承载 `/api/ui/plugin-pages` 声明的插件页面，无需重编 APK/IPA。
 
 ## 安装、配置和启用
 
@@ -19,7 +19,7 @@
 
 固定 GitHub 兼容 release 使用 `mote-plugin.json`：schemaVersion、包身份/version、`runtime: "service"`、相对 entry、同 release ZIP 与 SHA-256、capabilities、无代码 configuration、dependencies 和 access。解析器检查来源、路径与资源边界；安装不执行任意 bootstrap、npm lifecycle 或 shell。schema 见 [plugin-release.ts](../apps/server/src/plugin-release.ts)。
 
-当前外部服务包支持以下三类宿主表面（由 `GET /api/plugins/host-capabilities` 报告）：
+当前外部服务包支持 `GET /api/plugins/host-capabilities` 报告的全部 8 类受支持服务表面（含 `ingress`、`processing`、`agent`、`insight`、`ui`、`storage`、`routes`、`jobs` 等），核心三类常见组合如下：
 - `ingress`（`source.connector`）：连接器注册到 `ConnectorHost`，账号绑定、同步范围和只读拉取仍在「数据来源」统一管理。
 - `processing`（`processing.pack`、`outbound.export`）：处理插件与出站导出（如 Markdown 导出），安装或启用不自动授予后台模型权限，也不绕过敏感来源策略。
 - `agent`（`agent.runtime`、`agent.tools`、`agent.plugin`）：本地 CLI 推理驱动（如 Qoder CLI）和 Cordis Agent 只读工具插件；通过 Cordis `moteAgent` 挂载，停用时立即 `dispose()` 撤回。

@@ -7,7 +7,7 @@ Installable packages declare `runtime: "service"` with one or more supported con
 - **Processing & outbound export** (`surface: "processing"`, capabilities `processing.pack` / `outbound.export`),
 - **Agent CLI runtimes & read-only tools** (`surface: "agent"`, capabilities `agent.runtime*` / `agent.tools` / `agent.plugin`).
 
-> Retired runtimes (`@mote/plugin-sdk`, `examples/` templates, `plugin-dev` CLI, Memory worker child processes, `domainService`, `nativeDsh`, and `webPresentation` web iframes) have been removed. Official reference packages live under `official-plugins/` (`notion`, `slack`, `feishu-session`, `markdown-export`, `qoder-cli`).
+> Retired runtimes (`@mote/plugin-sdk`, `@mote/plugin-host`, `@mote/plugin-api`, `plugin-dev` CLI, Memory worker child processes, `domainService`, `nativeDsh`, `moteFactStream`, `DeclarativeView`, and `webPresentation` web iframes) have been removed. Official reference packages live under `official-plugins/` (`notion`, `slack`, `feishu-session`, `markdown-export`, `qoder-cli`).
 
 ## Packaging and validation
 
@@ -17,7 +17,7 @@ Installable packages declare `runtime: "service"` with one or more supported con
    - **Outbound export (`outbound.export`)**: `export const inject = ['moteOutboundExport'];` and call `ctx.moteOutboundExport.register(outboundExport)` inside `apply(ctx)`.
    - **Agent CLI runtime (`agent.runtime*`)**: `export const inject = ['moteAgent'];` and call `ctx.moteAgent.registerCliDriver(cliRuntimeDriver)` inside `apply(ctx)`.
    - **Agent read-only tools (`agent.tools` / `agent.plugin`)**: `export const inject = ['moteAgent'];` and call `ctx.moteAgent.registerTool(...)` / `registerTools(...)` inside `apply(ctx)`.
-   - **Processing pack (`processing.pack`)**: export `apply` / `backendPlugin` injecting only the processing registration ports declared in `apps/server/src/plugins/processing-plugin-host.ts`.
+   - **Processing pack (`processing.pack`)**: export `apply` / `backendPlugin` mounted via Cordis fiber (`createProcessingPackageHost` in `apps/server/src/plugins/service-plugin-loader.ts`).
 3. Pack a deterministic archive and complete its SHA-256 digest:
 
 ```sh
@@ -32,7 +32,7 @@ node scripts/mote.mjs plugin-validate --manifest ./dist/mote-plugin.json --zip .
 
 ## Runtime boundaries and capability gating
 
-- **Manifest-capability-gated Cordis scopes**: External service packages are probed inside an isolated ephemeral Cordis `Context` and mounted on a capability-gated child scope of `backendContext`. `PluginCenter` derives the allowed `inject` service set strictly from the manifest's declared surfaces and capabilities (`moteConnectors`, `moteOutboundExport`, `moteAgent`). Requesting undeclared or bundled-only host services (`moteFactStream`, `motePluginModel`, `motePluginRoutes`, `motePluginPages`, `motePluginJobs`) or Cordis internals (`root`, `reflect`, `registry`) is rejected with HTTP `422`.
-- **Atomic Cordis disposal**: Every resource registered during `apply(ctx)` binds to the plugin's Cordis fiber via `ctx.effect(...)`. Disabling or shutting down a plugin calls `fiber.dispose()`, immediately stopping connectors, deactivating outbound exports/CLI runtimes, aborting in-flight work, and unloading read-only Agent tools.
-- **Bundled host plugins**: Central's bundled insight plugins (`mote.climate-map`, `mote.browsing-footprint`, `mote.spending-ledger`, `mote.time-allocation`) use the same Cordis fiber lifecycle on `backendContext` via host services (`moteFactStream`, `motePluginModel`, `motePluginRoutes`, `motePluginPages`, `motePluginJobs`, `moteAgent`) and share declarative `configurationSchema` validation with external packages.
+- **Bundled/external Cordis parity**: Both bundled plugins (`MotePluginRegistration`) and external `runtime: "service"` packages run on Central's unified Cordis `backendContext` with the same async, serializable host services (`moteContext`, `moteStorage`, `moteIngest`, `moteConnectors`, `moteOutboundExport`, `moteAgent`, `motePluginModel`, `motePluginRoutes`, `motePluginPages`, `motePluginJobs`) and `{ configuration, onReconfigure }` live-update callback. Raw SQLite `DatabaseSync` handles are never exposed, and `moteFactStream` has been replaced by `moteContext` (which enforces `excludedSourceIds`, background authorization, and cross-source dedup).
+- **Atomic Cordis disposal & guardrails**: Every resource registered during `apply(ctx)` binds to the plugin's Cordis fiber via `ctx.effect(...)`. Disabling or shutting down a plugin calls `fiber.dispose()`, immediately stopping connectors, deactivating outbound exports/CLI runtimes, aborting in-flight work, and unloading read-only Agent tools. `PluginCrashLoopGuard`, `PluginCircuitBreaker`, and `.node` native addon rejection protect the host process.
+- **Bundled plugins**: Central's bundled insight plugins (`mote.climate-map`, `mote.browsing-footprint`, `mote.spending-ledger`, `mote.time-allocation`), connectors, and local processors all use `MotePluginRegistration` and share declarative `configurationSchema` validation with external packages.
 - **Security**: Central never executes package install hooks, verifies archive SHA-256 digests before loading, and keeps credentials behind opaque secret references.

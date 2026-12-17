@@ -4,13 +4,15 @@ Mote keeps formal context, conversation and task state independently of a select
 
 ## Runtime roles
 
-The shared Agent package adapts DSH and Codex. Current query providers receive read-only Mote context tools. Import is a different role with a private writable analysis workspace and bounded output validation. Product Actions authorize external effects; adding a runtime or reading a document does not grant them.
+The shared Agent package adapts **HTTP Direct** (`mote.runtime.http` in `packages/agent/src/runtime/http/provider.ts`, keeping read-compat for legacy `mote.runtime.dsh`), **Codex**, and external **CLI** plugins (including `cliImportCapabilityDescriptor` registered in `packages/agent/src/import-agent.ts`). Current query providers receive read-only Mote context tools. Import is a different role with a private writable analysis workspace and bounded output validation. Product Actions authorize external effects; adding a runtime or reading a document does not grant them.
 
 The official DSH query composition can load installed original ESM packages, Hooks and a Factory selected for a model profile. Explicit application selections can restore the original SDK session and publish declared products under Mote's current context, model, output and Action authorization. Native pages remain separate. See the [architecture map](architecture.md).
 
 Runtime startup builds the prompt from current owner instructions, selected tools, effective preferences and task context. Keep tool availability and capabilities consistent with the actual provider. Do not replace semantic decisions with keyword routing or treat a source's first-person text as the current user. Use [model configuration](model-providers.md) for credentials, selection and approved fallback scope.
 
-## Installed native DSH packs
+## Legacy `dsh` native module domain
+
+> Note: The former external Rust/DSH subprocess has been removed; default HTTP model calls use `mote.runtime.http` (`HTTP Direct` in `/api/status`). The `dsh` YAML configuration domain below is retained only for backward compatibility with existing config files.
 
 Install a trusted package through Plugin Center, configure an instance, check it and enable it. Its package descriptor uses `runtime: service` and declares each native entry as a contribution with `surface: agent`, `runtime: native` and a relative `entry`. The original `package.json` must declare ESM, its name/version and public exports. Installation and checking verify immutable bytes and export metadata without importing native code into Central. An enabled instance supplies an actual Host activation and exact dependency pins; it still needs an explicit owner selection and grant before a query loads it.
 
