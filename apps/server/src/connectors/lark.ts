@@ -1,7 +1,8 @@
 import {moteText} from '../i18n.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {FILE_PART_BYTES,calendarEventSchema,centralCalendarPluginCapabilitySchema,isCentralConnectorActionTarget,moteActionMarker,type ActionPluginProvider,type CalendarDraft,type ConnectorActionExecution,type ConnectorActionReceipt,type LarkStatus,type LarkSelection,type LarkJob,type LarkCalendar,type SourceItem,type SourceItemRecord} from '@mote/shared';
+import {FILE_PART_BYTES,calendarEventSchema,centralCalendarPluginCapabilitySchema,isCentralConnectorActionTarget,moteActionMarker,type ActionPluginProvider,type CalendarDraft,type ConnectorActionExecution,type ConnectorActionReceipt,type SourceItem,type SourceItemRecord} from '@mote/shared';
+import type {LarkStatus,LarkSelection,LarkJob,LarkCalendar} from './lark-contract.js';
 import {PrivateFile} from './private-file.js';
 import {ConnectorError} from './types.js';
 import type {LarkContext} from './lark-context.js';

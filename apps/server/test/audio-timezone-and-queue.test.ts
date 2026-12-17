@@ -7,7 +7,7 @@ import type {DeviceRecord} from '@mote/shared';
 import {EvidenceStore} from '../src/evidence-store.js';
 import {privateDirectory,privateFile} from '../src/private-storage.js';
 import {resolveDefaultTimeZone} from '../src/timezone-resolution.js';
-import {parseCallRecordingFilename} from '../src/call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 import {AUDIO_FAST_LANE_MAX_BYTES,orderFileJobsDualLane,selectDualLaneFileJobs} from '../src/file-processing.js';
 
 const syntheticDevice=(id:string,timeZone:string,lastSeenAt:string):DeviceRecord=>({

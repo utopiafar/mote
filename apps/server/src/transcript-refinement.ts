@@ -9,7 +9,7 @@ import type {FileOutputType} from './file-recipes.js';
 import type {FunasrAudioQuality} from './funasr-contract.js';
 import type {HotwordService,HotwordSpotMatch} from './hotwords.js';
 import type {AuxiliaryAsrPort,AuxiliaryAsrTranscript} from './plugins/auxiliary-asr.js';
-import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 import {levenshtein} from './phonetic.js';
 
 export const REFINEMENT_MODES=['auto','always','manual','off'] as const;

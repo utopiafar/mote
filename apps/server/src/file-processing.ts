@@ -35,7 +35,7 @@ import {alignDialogue,applySemanticGroups,turnGroupingPrompt} from './file-dialo
 import {defaultFileRecipe,defaultFileOutput,type FileRecipeContext,type FileDialogueCleanup} from './file-recipes.js';
 import {FUNASR_PINS,funasrIdentitySchema,funasrTranscriptOutput,funasrDialogueOutput,parseFunasrResponse,parseFunasrArchive,projectFunasrDiarization,type FunasrAudioQuality,type FunasrDiarizationResult} from './funasr-contract.js';
 import {FunasrWorkerFailure} from './funasr-client.js';
-import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 export {HttpTranscriptionProvider,type TranscriptionProvider} from './file-processors.js';
 
 import type {ConfigService} from './config-service.js';

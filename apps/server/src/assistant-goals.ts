@@ -9,7 +9,7 @@ import type {AssistantCards} from './assistant-cards.js';
 import type {AssistantCommitments} from './assistant-commitments.js';
 import type {AssistantMatters} from './assistant-matters.js';
 import type {AssistantRoutines} from './assistant-routines.js';
-import {effectiveContentTimeMs,isHistoricalContentBackfill} from './content-time-fallback.js';
+import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {moteText} from './i18n.js';
 import {canonicalRecipeJson} from './recipe-contract.js';

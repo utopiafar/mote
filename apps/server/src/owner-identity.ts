@@ -5,7 +5,7 @@ import {
   ownerIdentityUpdateSchema,ownerIdentityViewSchema,
   type KnownPerson,type OwnerIdentityInference,type OwnerIdentityProfile,type OwnerIdentityUpdate,type OwnerIdentityView,
 } from '@mote/shared';
-import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
 import type {VoiceprintService} from './voiceprints.js';
 

@@ -5,7 +5,7 @@ import {installSchemaPlan} from './schema-installation.js';
 import {materialSchemaInstallation} from './material-schema.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
 import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
-import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 import type {OwnerIdentityService} from './owner-identity.js';
 import type {VoiceprintService} from './voiceprints.js';
 import {createHash} from 'node:crypto';

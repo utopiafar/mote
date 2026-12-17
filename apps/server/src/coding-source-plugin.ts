@@ -8,7 +8,8 @@ import {PluginResourceScope,type HostScope} from '@mote/plugin-host';
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import type {SourceStore} from './sources.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
-import {codingConversationEvidence,codingDialogueText,CODING_DIALOGUE_SCHEMA_VERSION,sourceItemSchema,type CodingEvidence,type CodingMessageSpan,type SourceConnection,type SourceItem} from '@mote/shared';
+import {codingConversationEvidence,CODING_DIALOGUE_SCHEMA_VERSION,sourceItemSchema,type CodingEvidence,type CodingMessageSpan,type SourceConnection,type SourceItem} from '@mote/shared';
+import {codingDialogueText,codingHostEnvelope} from './coding-envelopes.js';
 import {materialId,type CodingAppendBase,type MaterialAppendDraft,type MaterialDraft} from './materials.js';
 import {archiveHash} from './source-archive.js';
 import {StoreError} from './evidence-store.js';
@@ -32,7 +33,7 @@ function conversationRecords(items:SourceItem[]){
     const ordered=[...parts].sort((a,b)=>a.document!.coding!.part-b.document!.coding!.part),coding=ordered[0]!.document!.coding!;
     const complete=ordered.length===coding.parts&&ordered.every((item,index)=>item.document!.coding!.part===index&&item.document!.coding!.parts===coding.parts);
     const original=ordered.map(item=>item.text).join(''),text=codingDialogueText(coding,original);
-    if(complete&&text&&ordered.every(item=>codingConversationEvidence(item.document!.coding!))&&codingConversationEvidence(coding,text)){
+    if(complete&&text&&!(coding.role==='user'&&codingHostEnvelope(coding.provider,text))&&ordered.every(item=>codingConversationEvidence(item.document!.coding!))&&codingConversationEvidence(coding,text)){
       admitted.set(id,text===original?ordered:[{...ordered[0],text,document:{...ordered[0].document,coding:{...coding,part:0,parts:1}}}]);
     }
   }

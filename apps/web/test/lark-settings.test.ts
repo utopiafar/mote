@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React,{act} from 'react';
 import {JSDOM} from 'jsdom';
-import type {LarkStatus} from '@mote/shared';
+import type {LarkStatus} from '../src/plugins/sources/lark-contract.js';
 import {configureLocale} from '@mote/shared/i18n';
 configureLocale(()=> 'zh-CN');
 import type {Api} from '../src/api.js';

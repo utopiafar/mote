@@ -1,4 +1,5 @@
-import type {RecordingStatus,SourceConnection} from '@mote/shared';
+import type {SourceConnection} from '@mote/shared';
+import type {RecordingStatus} from './plugins/sources/recording-contract.js';
 import {moteText} from '@mote/shared/i18n';
 
 /** recordingManifest declares <provider>.recordings kinds and <provider>-recordings status keys. */

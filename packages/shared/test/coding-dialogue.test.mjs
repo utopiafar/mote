@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {codingConversationEvidence,codingDialogueText,sourceItemSchema} from '../dist/sources.js';
+import {codingConversationEvidence,codingEvidenceSchema,documentActivitySchema,sourceItemSchema} from '../dist/sources.js';
 
 const human={version:1,provider:'codex',sessionId:'generated',projectKey:'generated',eventId:'generated',role:'user',attribution:'human',part:0,parts:1};
 
@@ -23,12 +23,19 @@ test('source items accept long bodies and titles while HTTP request limits remai
   assert.equal(parsed.text.length,text.length);assert.equal(parsed.title.length,title.length);
 });
 
-test('explicit leading host wrappers are removed without classifying the remaining human prose',()=>{
-  const wrappers='# AGENTS.md instructions for /generated\n<INSTRUCTIONS>Host rules</INSTRUCTIONS>\n<environment_context>Generated environment</environment_context>\n<in-app-browser-context tab="generated">Host browser</in-app-browser-context>\n';
-  assert.equal(codingDialogueText(human,wrappers+'Explain the log and tool call.'),'Explain the log and tool call.');
-  assert.equal(codingDialogueText(human,'Quoted example: <environment_context>literal</environment_context>'),'Quoted example: <environment_context>literal</environment_context>');
-  assert.equal(codingDialogueText(human,'<environment_context>Incomplete literal'),'<environment_context>Incomplete literal');
-  assert.equal(codingDialogueText({...human,provider:'claude'},wrappers),wrappers);
+test('shared schemas accept open provider slugs without vendor hardcoding',()=>{
+  for(const provider of ['codex','claude','antigravity','qoder','hermes','custom.provider_v2']){
+    assert.equal(codingEvidenceSchema.safeParse({...human,provider,providerMeta:{native:'value'}}).success,true);
+    assert.equal(documentActivitySchema.safeParse({
+      version:1,provider,documentId:'doc-1',actor:{accountId:'a'.repeat(64)},action:'edited',
+      evidenceBasis:'provider-metadata',time:{precision:'exact',start:'2026-09-24T01:00:00.000Z'},observedAt:'2026-09-24T01:05:00.000Z',
+    }).success,true);
+  }
+  assert.equal(codingEvidenceSchema.safeParse({...human,provider:'INVALID SPACE'}).success,false);
+  assert.equal(documentActivitySchema.safeParse({
+    version:1,provider:'Bad',documentId:'doc-1',actor:{accountId:'a'.repeat(64)},action:'edited',
+    evidenceBasis:'provider-metadata',time:{precision:'exact',start:'2026-09-24T01:00:00.000Z'},
+  }).success,false);
 });
 
 test('native Coding order is optional evidence with bounded integral positions',()=>{

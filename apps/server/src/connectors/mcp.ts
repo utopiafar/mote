@@ -66,7 +66,7 @@ export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Pr
   const memoryRef=z.string().max(64).refine(value=>Boolean(evidenceRefId(value,'memory')),'Invalid memory reference');
   const timeRange={after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),deviceId:z.string().max(128).optional(),limit:z.number().int().min(1).max(100).default(30)};
   const range={...timeRange,appId:z.string().min(1).max(300).optional(),source:sourceSchema.optional(),collection:z.enum(['content','activity']).optional()};
-  const contextScope={...range,sourceId:z.string().max(128).optional(),query:z.string().max(2000).optional(),projectKey:z.string().max(200).optional(),repositoryKey:z.string().regex(/^[a-f0-9]{64}$/).optional(),provider:z.enum(['claude','codex','kimi','opencode']).optional(),sessionId:z.string().max(500).optional()};
+  const contextScope={...range,sourceId:z.string().max(128).optional(),query:z.string().max(2000).optional(),projectKey:z.string().max(200).optional(),repositoryKey:z.string().regex(/^[a-f0-9]{64}$/).optional(),provider:z.string().min(2).max(128).regex(/^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/).optional(),sessionId:z.string().max(500).optional()};
   const contextFilter={...contextScope,cursor:z.string().max(4096).optional()};
   const isMaterialRef=(ref:string)=>materialRefRegex.test(ref);
   const materialUnavailable=(error:unknown)=>error instanceof StoreError&&(error.statusCode===404||error.statusCode===409);

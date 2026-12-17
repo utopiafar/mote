@@ -1,5 +1,5 @@
 import type {QueryScope} from '@mote/shared';
-import {parseCallRecordingFilename} from './call-recording-metadata.js';
+import {parseCallRecordingFilename} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import type {OwnerIdentityService} from './owner-identity.js';
