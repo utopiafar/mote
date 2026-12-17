@@ -10,18 +10,23 @@ import { SourceSync } from '../../desktop/src/source-sync.js';
 import { sourceWork } from '../../desktop/src/background.js';
 import type { CodingCheckpoint } from '../../desktop/src/coding-agents.js';
 import { DEFAULT_SOURCE_OPTIONS, type SourceRequest, type SourceScan } from '../../desktop/src/source-types.js';
+import { readCodingSessionEvents, type CodingSessionSummary, type StoredCodingEventHead } from '../src/coding-conversation.js';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
 import { MaterialStore } from '../src/materials.js';
 import { SourcePipelineRuntime } from '../src/source-pipelines.js';
 import { SourceStore } from '../src/sources.js';
 import { testScope } from './fixtures/plugin-scope.js';
 
-function readSessionMeta(store: Store, sourceId: string) {
+function readSessionMeta(store: Store, sourceId: string): CodingSessionSummary & { heads: StoredCodingEventHead[] } {
   const row = store.db
     .prepare("SELECT metadata_json FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%' LIMIT 1")
     .get(sourceId) as { metadata_json: string } | undefined;
   assert.ok(row, 'expected coding conversation item row');
-  return (JSON.parse(row.metadata_json) as { codingSession: { group: string; checkpoint: string; eventCount: number; events: Record<string, SourceItem> } }).codingSession;
+  const parsed = JSON.parse(row.metadata_json) as { codingSession: CodingSessionSummary & { events?: unknown; revisions?: unknown } };
+  assert.equal(parsed.codingSession.events, undefined, 'events must not be inlined inside items.metadata_json');
+  assert.equal(parsed.codingSession.revisions, undefined, 'revisions must not be inlined inside items.metadata_json');
+  const heads = readCodingSessionEvents(store.db, sourceId, parsed.codingSession.group);
+  return { ...parsed.codingSession, heads };
 }
 
 test('rescanning OpenCode repairs recorded times under stable event identities without rewriting immutable revisions', async t => {
@@ -93,7 +98,7 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
   await engine.flush(source, request);
   const initialMeta = readSessionMeta(store, source.id);
   const group = initialMeta.group;
-  const originals = Object.values(initialMeta.events);
+  const originals = initialMeta.heads;
   assert.equal(originals.length, 7);
   const checkpoint = engine.checkpoint();
   assert.deepEqual((await scan(checkpoint)).items, []);
@@ -122,25 +127,34 @@ CREATE TABLE session_message (id TEXT PRIMARY KEY,session_id TEXT NOT NULL,type 
   assert.deepEqual((drained.checkpoint as CodingCheckpoint).opencode!.sessions[session].incomplete, ['running']);
 
   const meta = readSessionMeta(store, source.id);
-  const repaired = Object.values(meta.events);
-  const oldById = new Map(originals.map(item => [item.externalId, item]));
+  const repaired = meta.heads;
+  const oldById = new Map(originals.map(head => [head.externalId, head]));
+  const legacyById = new Map(legacy.items.map(item => [item.externalId, item]));
   assert.equal(repaired.length, originals.length);
-  for (const item of repaired) {
-    const old = oldById.get(item.externalId)!;
+  for (const head of repaired) {
+    const old = oldById.get(head.externalId)!;
+    const legacyItem = legacyById.get(head.externalId)!;
     assert.ok(old);
-    assert.deepEqual(item.document!.coding, old.document!.coding);
-    assert.equal(item.text, old.text);
-    assert.equal(item.document!.timeBasis, 'recorded');
-    const coding = item.document!.coding!;
-    const expected = coding.role === 'tool_call' ? at + 2100 : coding.role === 'tool_result' ? at + 2200 : coding.role === 'assistant' ? at + 1000 : item.text === 'Generated owner request' ? at : item.text === 'Generated host instruction' ? at + 3000 : at + 4000;
-    assert.equal(item.document!.recordedAt, new Date(expected).toISOString());
-    if (old.document!.timeBasis === 'unknown') {
-      assert.notEqual(item.revision, old.revision);
-      assert.equal(item.observedAt, correctedAt);
+    assert.ok(legacyItem);
+    if (head.isConversation) {
+      assert.ok(head.item && old.item, 'conversation events keep full SourceItem payload');
+      assert.deepEqual(head.item.document!.coding, old.item.document!.coding);
+      assert.equal(head.item.text, old.item.text);
+      assert.equal(head.item.document!.timeBasis, 'recorded');
+      const coding = head.item.document!.coding!;
+      const expected = coding.role === 'assistant' ? at + 1000 : at;
+      assert.equal(head.item.document!.recordedAt, new Date(expected).toISOString());
     } else {
-      assert.equal(item.revision, old.revision);
+      assert.equal(head.item, undefined, 'non-conversation/non-relation event bodies are stripped from coding_session_events');
+    }
+    if (legacyItem.document!.timeBasis === 'unknown') {
+      assert.notEqual(head.revision, old.revision);
+      assert.equal(head.observedAt, correctedAt);
+    } else {
+      assert.equal(head.revision, old.revision);
     }
   }
+  assert.ok(!JSON.stringify(repaired).includes('Generated tool output'), 'raw tool output must not be persisted');
   assert.equal(meta.eventCount, 12);
   const currentCheckpoint = runtime.groupCheckpoint(source.id, group);
   await engine.stage(await scan(), false, '2026-10-03T00:00:00Z');

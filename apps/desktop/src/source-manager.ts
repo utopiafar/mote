@@ -288,6 +288,10 @@ export class LocalSourceManager {
         continue;
       }
       if (!force && !this.dirtySources.has(source.id) && last?.lastSyncAt && Date.now() - Date.parse(last.lastSyncAt) < source.intervalSeconds * 1000) continue;
+      // Under managedUploads, `lastSyncAt` only advances when a flush finishes; avoid rescanning
+      // an already-complete, clean source on every watcher wake triggered by a sibling source.
+      const lastScanAt = (last as (SourceStatus & { lastScanAt?: number }) | undefined)?.lastScanAt;
+      if (!force && !this.dirtySources.has(source.id) && last?.scanComplete === true && !last?.degraded && lastScanAt && Date.now() - lastScanAt < source.intervalSeconds * 1000) continue;
       // Failed attempts use a bounded retry interval as well; a timer never floods an unavailable node.
       if (!force && !this.dirtySources.has(source.id) && last?.state === 'error' && (last as SourceStatus & { attemptAt?: number }).attemptAt && Date.now() - (last as SourceStatus & { attemptAt: number }).attemptAt < Math.max(30000, source.intervalSeconds * 1000)) continue;
       const status: SourceStatus & { attemptAt: number } = { source, state: 'syncing', message: moteText("读取所选来源并同步"), pending: 0, items: 0, skipped: 0, ...last, attemptAt: Date.now() }; status.state = 'syncing'; status.degraded = undefined; this.states.set(source.id, status);
@@ -343,6 +347,7 @@ export class LocalSourceManager {
           if (!paths.size) this.dirtyPathVersions.delete(source.id);
           else if (!scan.degraded) this.dirtySources.add(source.id);
         }
+        if (scan.complete && !scan.degraded) (status as SourceStatus & { lastScanAt?: number }).lastScanAt = Date.now();
         void this.events?.record('SOURCE', scan.complete ? 'OK' : 'SCHEDULER', { elapsedMs: Date.now() - started,sourceId:source.id,sourceKind:source.kind });
       } catch (e) {
         if (!accessValidated) this.readable.delete(source.id);

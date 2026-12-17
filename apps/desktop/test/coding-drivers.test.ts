@@ -219,4 +219,11 @@ describe('coding provider driver registry (7 built-ins + extensible 8th)', () =>
     const second = await scanCodingAgent(dbPath, 'hermes', DEFAULT_SOURCE_OPTIONS, first.checkpoint as any);
     expect(second.items.map(i => i.text)).toEqual(['Thanks!']);
   });
+
+  it('skips Mote transient qodercli run workspaces and subagents in qoder driver', () => {
+    const qoder = codingDriverRegistry.get('qoder');
+    expect(qoder?.shouldSkipRelativePath?.('proj/subagents/s1.jsonl')).toBe(true);
+    expect(qoder?.shouldSkipRelativePath?.('-Users-demo-Library-Application-Support-MoteCentral-profiles-local-tmp-mote-cli-run-abc123-workspace/sess.jsonl')).toBe(true);
+    expect(qoder?.shouldSkipRelativePath?.('-Users-demo-Documents-Projects-mote/sess.jsonl')).toBe(false);
+  });
 });

@@ -74,7 +74,9 @@ export const qoderDriver: CodingProviderDriver = {
     return join(home, '.qoder', 'projects');
   },
   shouldSkipRelativePath(relativePath) {
-    return relativePath.split('/').includes('subagents');
+    const parts = relativePath.split('/');
+    // Skip nested subagents and Mote's own transient qodercli run workspaces to avoid self-ingestion loops.
+    return parts.includes('subagents') || parts.some(part => part.includes('mote-cli-run-'));
   },
   decodeEvent(row, context, add, events, _at, helpers) {
     decodeClaudeCompatibleEvent(row, context, add, events, helpers, { checkQoderOrigin: true });

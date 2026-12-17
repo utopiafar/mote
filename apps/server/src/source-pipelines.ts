@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Context, Plugin } from '@deepseek-ai/cordis';
 import type { SourceConnection, SourceItem } from '@mote/shared';
 import {
+  codingConversationSchemaInstallation,
   codingGroupCheckpoint,
   forgetCodingSource,
   hasCodingConversationData,
@@ -175,7 +176,7 @@ export class SourcePipelineRuntime {
     });
     this.context = services.ctx;
     this.resources.retire(() => services.dispose());
-    installSchemaPlan(store.db, [sourcePipelineSchemaInstallation]);
+    installSchemaPlan(store.db, [sourcePipelineSchemaInstallation, codingConversationSchemaInstallation]);
     this.memoryWork = memoryWork ?? new MaterialMemoryWork(store, materials);
 
     // Register the built-in Coding conversation pipeline backed directly by `IngestPipeline`.
