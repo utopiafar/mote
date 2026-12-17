@@ -10,7 +10,7 @@ import {QueueStorage} from '../queue-storage';
 import {ensureStorageFormat} from '../storage-format';
 import {failureCode, safeErrorName, type EventJournal} from '../support';
 import {localStorageBackupChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {localStorageBackupChannels};
 
@@ -34,7 +34,7 @@ export interface LocalStorageBackupOptions {
   readonly events?: Pick<EventJournal, 'record'>;
 }
 
-export interface LocalStorageBackupPlugin extends DesktopModule {
+export interface LocalStorageBackupPlugin extends IpcModule {
   readonly storage: QueueStorage;
   initialize(): Promise<void>;
 }
@@ -69,7 +69,7 @@ export function createLocalStorageBackupPlugin(options: LocalStorageBackupOption
     id: 'mote.local-storage-backup',
     get storage() { return getStorage(); },
     initialize: () => ensureStorageFormat(options.directory, ['config.json', 'queue', 'notes', 'local-sources', 'content-key.json']),
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       const roleFrameUrls = {main: [pageUrl]};
       const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
         host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));

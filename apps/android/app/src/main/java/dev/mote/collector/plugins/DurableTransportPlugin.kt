@@ -209,7 +209,7 @@ internal class DurableTransportPlugin private constructor(
 
         /** Start the one application-scoped transport owner. Repeating startup
          * returns the same owner instead of creating a second queue/status producer. */
-        fun start(context: Context, host: NativePluginHost): DurableTransportPlugin = synchronized(this) {
+        fun start(context: Context, host: NativeAppRuntime): DurableTransportPlugin = synchronized(this) {
             instance?.let { return it }
             val identity = PluginInstanceIdentity("mote.durable-upload", "builtin:mote.durable-upload", "mote.durable-upload")
             val descriptor = PluginInstanceDescriptor(

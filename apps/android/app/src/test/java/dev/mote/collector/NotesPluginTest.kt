@@ -1,6 +1,6 @@
 package dev.mote.collector
 
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativePluginRegistry
 import dev.mote.collector.plugins.NativeRequirement
 import dev.mote.collector.plugins.NotesPlugin
@@ -26,9 +26,9 @@ class NotesPluginTest {
         override fun open(bytes: ByteArray) = seal(bytes)
     }
 
-    private fun scope(): Pair<NativePluginHost, PluginOwnerSession> {
+    private fun scope(): Pair<NativeAppRuntime, PluginOwnerSession> {
         val registry = NativePluginRegistry().apply { NotesPlugin.register(this, "test-build") }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity(NotesPlugin.INSTANCE_ID, "generated-installation", NotesPlugin.INSTANCE_ID)
         val descriptor = PluginInstanceDescriptor(identity, setOf(NotesPlugin.CAPABILITY), requires = listOf(NativeRequirement(NotesPlugin.CAPABILITY, NotesPlugin.API_VERSION)))
         return host to (host.createScope(descriptor) as PluginResult.Ok).value

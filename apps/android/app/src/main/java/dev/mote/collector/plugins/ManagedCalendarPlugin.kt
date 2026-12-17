@@ -36,7 +36,7 @@ internal object ManagedCalendarPlugin {
 
     /** The action surface only exists while the provider is registered in this
      * build; build removal is `requires-build`, never a stale enabled state. */
-    internal fun availability(host: NativePluginHost?): PluginAvailability =
+    internal fun availability(host: NativeAppRuntime?): PluginAvailability =
         host?.registry?.availability(requirement()) ?: PluginAvailability.UNAVAILABLE
 
     internal fun availability(context: Context): PluginAvailability {
@@ -80,7 +80,7 @@ internal object ManagedCalendarPlugin {
     }
 
     /** Test seam: the same owner on a real host scope without Android files. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession): ManagedCalendarOwner {
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession): ManagedCalendarOwner {
         check(host.scope(INSTANCE_ID) === scope)
         return ManagedCalendarOwner(scope, null)
     }

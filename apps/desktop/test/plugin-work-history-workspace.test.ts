@@ -9,8 +9,8 @@ import {defaultConfig} from '../src/config';
 import type {DurableQueue} from '../src/queue';
 import {captureHistoryItem,SyncHistory} from '../src/sync-history';
 import type {LocalSourceManager} from '../src/source-manager';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
-import {createWorkHistoryWorkspacePlugin, workHistoryWorkspaceChannels} from '../src/plugins/work-history-workspace';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
+import {createWorkHistoryWorkspacePlugin, workHistoryWorkspaceChannels} from '../src/ipc/work-history-workspace';
 import {event} from './fixtures';
 
 const makeRouter = () => {
@@ -52,7 +52,7 @@ it('projects each real Central operation as its own job, operation identity and 
   const origin = await node.app.listen({host: '127.0.0.1', port: 0});
   const config = {...defaultConfig(), serverUrl: origin, token, deviceId: 'generated-work-device'};
   const fake = makeRouter();
-  const host = new DesktopIpcHost(fake.router);
+  const host = new IpcRegistry(fake.router);
   host.registerWindow(7, 'main');
   host.registerWindow(8, 'quick-note');
   const plugin = createWorkHistoryWorkspacePlugin({
@@ -112,7 +112,7 @@ it('keeps sync-history read state across a reopen through the restricted service
   const open = async () => { const history = new SyncHistory(path); await history.initialize(); return history; };
   const register = async (history: SyncHistory) => {
     const fake = makeRouter();
-    const host = new DesktopIpcHost(fake.router);
+    const host = new IpcRegistry(fake.router);
     host.registerWindow(7, 'main');
     const plugin = createWorkHistoryWorkspacePlugin({
       settings: () => config, history, queue: {historyPending: () => []} as unknown as DurableQueue,

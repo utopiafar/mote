@@ -54,9 +54,9 @@ class NativeAskQueryContractTest {
         } finally { connection.disconnect() }
     }
 
-    private fun started(directory: java.io.File): Pair<NativePluginHost, NativeAskController> {
+    private fun started(directory: java.io.File): Pair<NativeAppRuntime, NativeAskController> {
         val registry = NativePluginRegistry().apply { NativeAskPlugin.register(this, "generated-build") }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity("dev.mote.ask", "generated-installation", NativeAskPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf(NativeAskPlugin.CAPABILITY), requires = listOf(NativeAskPlugin.requirement()))) as PluginResult.Ok).value
         val storage = NativeAskDraftStorage(CentralStateFile(directory, "ask", cipher))

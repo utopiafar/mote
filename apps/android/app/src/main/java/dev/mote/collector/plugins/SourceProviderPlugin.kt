@@ -142,7 +142,7 @@ internal object SourceProviderPlugin {
 
     /** Start the one application-scoped source owner. Repeating startup returns
      * the same owner; a stopped scope is replaced with a fresh admission. */
-    internal fun start(context: Context, host: NativePluginHost): SourceOwner {
+    internal fun start(context: Context, host: NativeAppRuntime): SourceOwner {
         val app = context.applicationContext
         val key = app.noBackupFilesDir.absolutePath
         owners[key]?.takeIf { it.active && host.scope(INSTANCE_ID) != null }?.let { return it }
@@ -184,7 +184,7 @@ internal object SourceProviderPlugin {
 
     /** Test seam: a real host scope, private stores and an injected scheduler. */
     internal fun open(
-        host: NativePluginHost,
+        host: NativeAppRuntime,
         scope: PluginOwnerSession,
         store: LocalSourceStore,
         queue: FileArchiveQueue,

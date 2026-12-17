@@ -10,7 +10,7 @@ import {syncContent} from '../sync-content';
 import type {SyncHistory, SyncHistoryContentQuery, SyncHistoryQuery} from '../sync-history';
 import {centralWorkActivity, type WorkActivityQuery} from '../work-activity';
 import {workHistoryWorkspaceChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 export {workHistoryWorkspaceChannels};
 
@@ -23,7 +23,7 @@ export interface WorkHistoryWorkspaceOptions {
   readonly generation?:()=>number|string;
 }
 
-export function createWorkHistoryWorkspacePlugin(options: WorkHistoryWorkspaceOptions): DesktopModule {
+export function createWorkHistoryWorkspacePlugin(options: WorkHistoryWorkspaceOptions): IpcModule {
   let scopeSignal:AbortSignal|undefined;
   const active=()=>{options.guard?.();if(scopeSignal?.aborted)throw Error('History authorization ended');};
   // A Central read that started against an older connection is never projected
@@ -40,7 +40,7 @@ export function createWorkHistoryWorkspacePlugin(options: WorkHistoryWorkspaceOp
   };
   return {
     id: 'mote.work-history-workspace',
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       scopeSignal=host.signal;
       const roleFrameUrls = {main: [pageUrl]};
       const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>

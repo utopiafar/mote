@@ -105,7 +105,7 @@ internal object StorageBackupPlugin {
     /** Test seam: the same owner on a real host scope with explicit operation
      * dispatch and no Android files. */
     internal fun open(
-        host: NativePluginHost,
+        host: NativeAppRuntime,
         scope: PluginOwnerSession,
         execute: (Runnable) -> Unit = { it.run() },
         post: (Runnable) -> Unit = { it.run() },

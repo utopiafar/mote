@@ -137,7 +137,7 @@ internal object AssistantPlugin {
     }
 
     /** Test seam: the same owner on a real host scope. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession): AssistantOwner {
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession): AssistantOwner {
         check(host.scope(INSTANCE_ID) === scope)
         return AssistantOwner(scope)
     }

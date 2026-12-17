@@ -12,8 +12,8 @@ import {uploadCaptureBatch} from '../src/transport';
 import type {Config} from '../src/contracts';
 import type {CaptureEvent} from '../src/contracts';
 import type {SyncHistoryItem} from '../src/contracts/sync-history';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
-import {createNotesPlugin, notesChannels} from '../src/plugins/notes';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
+import {createNotesPlugin, notesChannels} from '../src/ipc/notes';
 
 const makeRouter = () => {
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
@@ -35,7 +35,7 @@ const view = (senderId: number, windowRole: 'main' | 'quick-note', frameUrl = wi
 async function pluginFixture(config: Config, queue: {enqueue(event: CaptureEvent): Promise<unknown>}) {
   const directory = await mkdtemp(join(tmpdir(), 'mote-plugin-note-draft-'));
   const fake = makeRouter();
-  const host = new DesktopIpcHost(fake.router);
+  const host = new IpcRegistry(fake.router);
   host.registerWindow(7, 'main');
   host.registerWindow(8, 'quick-note');
   const plugin = createNotesPlugin({directory, settings: () => config, queue, platform: 'macos'});

@@ -43,7 +43,7 @@ internal object SystemEntriesPlugin {
 
     /** Start the build-native owner once per process. A missing provider or a
      * failed scope leaves the surfaces unavailable with their reason. */
-    internal fun start(context: Context, host: NativePluginHost): SystemEntriesOwner? {
+    internal fun start(context: Context, host: NativeAppRuntime): SystemEntriesOwner? {
         owner?.takeIf { it.active }?.let { return it }
         val app = context.applicationContext
         val identity = PluginInstanceIdentity(PACKAGE_ID, INSTALLATION_ID, INSTANCE_ID)
@@ -80,7 +80,7 @@ internal object SystemEntriesPlugin {
         return availability(host)
     }
 
-    internal fun availability(host: NativePluginHost?): Availability {
+    internal fun availability(host: NativeAppRuntime?): Availability {
         if (host == null) return Availability(false, MoteI18n.text("系统入口插件未加载；快捷入口和通知动作不可用。"))
         if (host.registry.availability(requirement()) != PluginAvailability.ACTIVE)
             return Availability(false, MoteI18n.text("系统入口插件需要重新构建；快捷入口和通知动作不可用。"))

@@ -5,8 +5,8 @@ import {join} from 'node:path';
 import type {ReleaseManifest} from '@mote/shared/release';
 import {defaultConfig,publicConfig} from '../src/config';
 import type {Status} from '../src/contracts';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
-import {createSystemToolsPlugin, systemToolsChannels, type SystemToolsOptions, type SystemToolsPlugin} from '../src/plugins/system-tools';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
+import {createSystemToolsPlugin, systemToolsChannels, type SystemToolsOptions, type SystemToolsPlugin} from '../src/ipc/system-tools';
 import type {UpdateDependencies} from '../src/updater';
 import {digest,updateZip} from './update-fixtures';
 
@@ -50,7 +50,7 @@ const options=(directory:string,overrides:Partial<SystemToolsOptions>={}):System
   showMessage:async()=>({response:0}),beforeInstall:async()=>undefined,quit:()=>undefined,
   ...overrides,
 });
-const register=async(plugin:SystemToolsPlugin,host:DesktopIpcHost)=>{
+const register=async(plugin:SystemToolsPlugin,host:IpcRegistry)=>{
   await plugin.register({host,pageUrl});
 };
 
@@ -73,7 +73,7 @@ it('exports a privacy bounded support bundle and never includes secrets or priva
   const forgedAt=Date.now()-1000;
   await appendFile(join(directory,'diagnostics','events.0.ndjson'),
     JSON.stringify({atMs:forgedAt,stage:'UPLOAD',code:'AUTH',message:'private forged body',token:'private secret'})+'\n');
-  const fake=makeRouter(),host=new DesktopIpcHost(fake.router);
+  const fake=makeRouter(),host=new IpcRegistry(fake.router);
   host.registerWindow(7,'main');
   await register(plugin,host);
   try {
@@ -93,7 +93,7 @@ it('applies local log levels through the real settings IPC and retains them afte
   const logExport=join(directory,'export.ndjson');
   const prod=options(directory,{profile:{name:'prod',defaultProfile:true,dataDirectory:directory,defaultServerUrl:'http://127.0.0.1:47832'},chooseLogPath:async()=>logExport});
   expect(prod.status().config.diagnosticsEnabled).toBe(false);
-  const plugin=createSystemToolsPlugin(prod),fake=makeRouter(),host=new DesktopIpcHost(fake.router);
+  const plugin=createSystemToolsPlugin(prod),fake=makeRouter(),host=new IpcRegistry(fake.router);
   plugins.push(plugin);
   host.registerWindow(7,'main');await register(plugin,host);
   try {
@@ -108,7 +108,7 @@ it('applies local log levels through the real settings IPC and retains them afte
     expect((await readFile(logExport,'utf8')).trim().split('\n').map(line=>JSON.parse(line).code)).toEqual(['OK','STARTED']);
     const reopened=createSystemToolsPlugin(prod);
     plugins.push(reopened);
-    const nextFake=makeRouter(),nextHost=new DesktopIpcHost(nextFake.router);
+    const nextFake=makeRouter(),nextHost=new IpcRegistry(nextFake.router);
     nextHost.registerWindow(7,'main');await register(reopened,nextHost);
     try {expect(await okValue(nextFake.invoke(systemToolsChannels.logSettings,view()))).toMatchObject({enabled:false,level:'debug'});}
     finally {await nextHost.requestQuit();}
@@ -137,7 +137,7 @@ it('aborts an in-flight update download when the plugin is disabled',async()=>{
   const plugin=createSystemToolsPlugin(options(directory));
   plugins.push(plugin);
   await plugin.initialize({updatesDirectory:join(directory,'updates'),helperPath:'/generated/no-helper',updaterDependencies:dependencies});
-  const fake=makeRouter(),host=new DesktopIpcHost(fake.router);
+  const fake=makeRouter(),host=new IpcRegistry(fake.router);
   host.registerWindow(7,'main');
   await register(plugin,host);
   expect((await okValue(fake.invoke(systemToolsChannels.updateCheck,view())) as {state:string}).state).toBe('available');

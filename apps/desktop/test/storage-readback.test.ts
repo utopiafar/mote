@@ -39,15 +39,15 @@ async function audio(f:Awaited<ReturnType<typeof fixture>>,connection:()=>Return
 import {JSDOM} from 'jsdom';
 import {readFileSync} from 'node:fs';
 import {createContentLibraryUi} from '../src/content-library-ui';
-import {createLibraryWorkspacePlugin,libraryWorkspaceChannels} from '../src/plugins/library-workspace';
-import {DesktopIpcHost} from '../src/ipc-host';
+import {createLibraryWorkspacePlugin,libraryWorkspaceChannels} from '../src/ipc/library-workspace';
+import {IpcRegistry} from '../src/ipc-registry';
 import type {DesktopApi,Status,Config} from '../src/contracts';
 
 async function reader(f:Awaited<ReturnType<typeof fixture>>,initialQueue:DurableQueue,initialMeetings:MeetingRecordingManager,history?:SyncHistory){
  let config=f.config,generation=0,currentQueue=initialQueue,shutdown=async()=>{},invoke:(channel:string,args:unknown[],role?:'main'|'quick-note')=>Promise<any>,destination=join(f.directory,'owner-saved.wav');
  const manager=await sources(f,join(f.directory,'sources'),true);
  const install=async(queue:DurableQueue,meetings:MeetingRecordingManager)=>{
-  currentQueue=queue;const handlers=new Map<string,Function>(),host=new DesktopIpcHost({handle:(channel,listener)=>{handlers.set(channel,listener);},removeHandler:channel=>{handlers.delete(channel);}});
+  currentQueue=queue;const handlers=new Map<string,Function>(),host=new IpcRegistry({handle:(channel,listener)=>{handlers.set(channel,listener);},removeHandler:channel=>{handlers.delete(channel);}});
   shutdown=()=>host.requestQuit().then(()=>{});
   host.registerWindow(7,'main');host.registerWindow(8,'quick-note');
   const plugin=createLibraryWorkspacePlugin({settings:()=>config,generation:()=>generation,queue,meetings,sources:()=>manager,syncHistory:history??{receivedCapture:()=>undefined},selectOriginalDestination:async()=>destination});

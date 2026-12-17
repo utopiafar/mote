@@ -4,7 +4,7 @@ import dev.mote.collector.plugins.NativeAskController
 import dev.mote.collector.plugins.NativeAskDraftStorage
 import dev.mote.collector.plugins.NativeAskLocalChat
 import dev.mote.collector.plugins.NativeAskPlugin
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativePluginRegistry
 import dev.mote.collector.plugins.PluginAvailability
 import dev.mote.collector.plugins.PluginInstanceDescriptor
@@ -42,7 +42,7 @@ class NativeAskPluginTest {
     @Test fun builtinProviderRegistersTheAskScopeAndItsDurableServices() {
         val registry = NativePluginRegistry().apply { NativeAskPlugin.register(this, "generated-build") }
         assertEquals(PluginAvailability.ACTIVE, registry.availability(NativeAskPlugin.requirement()))
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity("dev.mote.ask", "generated-installation", NativeAskPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf(NativeAskPlugin.CAPABILITY), requires = listOf(NativeAskPlugin.requirement()))) as PluginResult.Ok).value
         temporary { directory ->

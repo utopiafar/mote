@@ -5,8 +5,8 @@ import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {defaultConfig} from '../src/config';
 import {DurableQueue} from '../src/queue';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host';
-import {createLocalStorageBackupPlugin, localStorageBackupChannels} from '../src/plugins/local-storage-backup';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry';
+import {createLocalStorageBackupPlugin, localStorageBackupChannels} from '../src/ipc/local-storage-backup';
 import {event} from './fixtures';
 
 const pageUrl = 'file:///generated/index.html';
@@ -46,7 +46,7 @@ it.each([false, true])('disabling during export aborts without a partial file or
     handle: (channel, listener) => { handlers.set(channel, listener); },
     removeHandler: channel => { handlers.delete(channel); },
   };
-  const host = new DesktopIpcHost(router);
+  const host = new IpcRegistry(router);
   host.registerWindow(7, 'main');
   await plugin.register({host, pageUrl});
   const invoke = handlers.get(localStorageBackupChannels.exportQueue)!;
@@ -95,7 +95,7 @@ it.each([
   const before = await queue.exportArchive();
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
   const router: IpcRouter = {handle: (channel, listener) => { handlers.set(channel, listener); }, removeHandler: channel => { handlers.delete(channel); }};
-  const host = new DesktopIpcHost(router);
+  const host = new IpcRegistry(router);
   host.registerWindow(7, 'main');
   await plugin.register({host, pageUrl});
   const pending = handlers.get(localStorageBackupChannels.exportQueue)!(

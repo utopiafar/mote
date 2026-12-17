@@ -28,17 +28,17 @@ export interface IpcHandlerSpec {
 export type IpcDenial = 'unknown-sender' | 'subframe' | 'wrong-window' | 'closing';
 export type IpcInvokeResult = {readonly ok: true; readonly value: unknown} | {readonly ok: false; readonly denial: IpcDenial};
 
-export interface DesktopModuleContext {
-  readonly host: DesktopIpcHost;
+export interface IpcModuleContext {
+  readonly host: IpcRegistry;
   readonly pageUrl: string;
 }
 
-export interface DesktopModule {
+export interface IpcModule {
   readonly id: string;
-  register(context: DesktopModuleContext): void | Promise<void>;
+  register(context: IpcModuleContext): void | Promise<void>;
 }
 
-export class DesktopIpcHost {
+export class IpcRegistry {
   #router: IpcRouter;
   #windows = new Map<number, WindowRole>();
   #channels = new Set<string>();

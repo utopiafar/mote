@@ -97,7 +97,7 @@ of output and Git. Stop at an unavailable requirement and report what remains.""
     }
 
     /** Test seam: the same owner on a real host scope without Android files. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession): AdministrationOwner {
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession): AdministrationOwner {
         check(host.scope(INSTANCE_ID) === scope)
         return AdministrationOwner(scope)
     }

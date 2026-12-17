@@ -1,8 +1,8 @@
 import {describe, expect, it} from 'vitest';
 import {
-  DesktopIpcHost, electronIpcRouter,
+  IpcRegistry, electronIpcRouter,
   type IpcCallerView, type IpcInvokeResult, type IpcMainLike, type IpcRouter,
-} from '../src/ipc-host.js';
+} from '../src/ipc-registry.js';
 
 function makeRouter() {
   const handlers = new Map<string, (view: IpcCallerView, args: readonly unknown[]) => unknown>();
@@ -26,10 +26,10 @@ function makeRouter() {
   };
 }
 
-describe('DesktopIpcHost', () => {
+describe('IpcRegistry', () => {
   it('enforces sender identity, main frame, window role and exact frame URL', async () => {
     const fake = makeRouter();
-    const host = new DesktopIpcHost(fake.router);
+    const host = new IpcRegistry(fake.router);
     host.registerWindow(7, 'main');
     host.registerWindow(8, 'quick-note');
     const pageUrl = 'file:///generated/index.html';
@@ -61,7 +61,7 @@ describe('DesktopIpcHost', () => {
 
   it('rejects duplicate channels and drains durable work before running disposers on quit', async () => {
     const fake = makeRouter();
-    const host = new DesktopIpcHost(fake.router);
+    const host = new IpcRegistry(fake.router);
     host.registerWindow(7, 'main');
     host.handle({channel: 'mote:dup'}, () => 'ok');
     expect(() => host.handle({channel: 'mote:dup'}, () => 'again')).toThrow(/already registered/);
@@ -91,7 +91,7 @@ describe('DesktopIpcHost', () => {
       handle(channel, listener) { registered.set(channel, listener); },
       removeHandler(channel) { registered.delete(channel); },
     };
-    const host = new DesktopIpcHost(electronIpcRouter(ipcMain, () => host.windows));
+    const host = new IpcRegistry(electronIpcRouter(ipcMain, () => host.windows));
     host.registerWindow(5, 'main');
     host.handle({channel: 'mote:ping'}, (_view, args) => `pong:${args[0]}`);
     const mainFrame = {url: 'file:///generated/index.html'};

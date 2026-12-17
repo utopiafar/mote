@@ -7,10 +7,10 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.TextView
 import dev.mote.collector.plugins.AssistantPlugin
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativeAskPlugin
 import dev.mote.collector.plugins.NativePluginRegistry
-import dev.mote.collector.plugins.registerBuiltinPlugins
+import dev.mote.collector.plugins.registerBuiltinModules
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -56,7 +56,7 @@ class AssistantHostApplicationShadow : ShadowApplication() {
         MoteI18n.initialize(application)
         if (runCatching { NativeUiPacks.registry.theme() }.isFailure) NativeUiPacks.initialize(application)
         MoteAppearance.initialize(application)
-        ReflectionHelpers.setField(application, "pluginHost", NativePluginHost(NativePluginRegistry().apply { registerBuiltinPlugins("generated-host") }))
+        ReflectionHelpers.setField(application, "pluginHost", NativeAppRuntime(NativePluginRegistry().apply { registerBuiltinModules("generated-host") }))
     }
 }
 

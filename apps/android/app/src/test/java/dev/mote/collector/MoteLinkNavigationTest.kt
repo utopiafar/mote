@@ -1,6 +1,6 @@
 package dev.mote.collector
 
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativePluginRegistry
 import dev.mote.collector.plugins.PluginInstanceDescriptor
 import dev.mote.collector.plugins.PluginInstanceIdentity
@@ -19,7 +19,7 @@ class MoteLinkNavigationTest {
     private val origin = "https://central.example"
     private val ref = "capture:1b2c3d4e-5f6a-47b8-9c0d-1e2f3a4b5c6d"
 
-    private fun scope(host: NativePluginHost, packageId: String): PluginOwnerSession {
+    private fun scope(host: NativeAppRuntime, packageId: String): PluginOwnerSession {
         val identity = PluginInstanceIdentity(packageId, "install:$packageId", packageId)
         return (host.createScope(PluginInstanceDescriptor(identity, emptySet())) as PluginResult.Ok).value
     }
@@ -27,7 +27,7 @@ class MoteLinkNavigationTest {
     private fun route(packageId: String, routeId: String) = MoteLink.Route.View(packageId, routeId, ref)
 
     @Test fun `a view route belongs to one package and a foreign package falls back to the reader`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val assistant = scope(host, "dev.mote.assistant")
         assistant.registerRoute("assistant.matters") { _, _ -> object : PluginViewContribution {
             override val routeId = "assistant.matters"
@@ -57,7 +57,7 @@ class MoteLinkNavigationTest {
     }
 
     @Test fun `a stopped workbench route still falls back to the pinned reader`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val packageId = "dev.mote.assistant"
         val view = route(packageId, "assistant.workbench")
         val link = MoteLink.serialize(MoteLink.Scope(origin), view)
@@ -73,7 +73,7 @@ class MoteLinkNavigationTest {
     }
 
     @Test fun `stopping a package preserves the reference and re-enabling does not replay the page`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         var mounts = 0
         val packageId = "dev.mote.assistant"
         val view = route(packageId, "assistant.workbench")

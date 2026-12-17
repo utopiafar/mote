@@ -10,17 +10,17 @@ import {nativeCalendarActions} from './calendar-actions';
 import { permissionSettingsUrl, type SettingsWindow } from './permission-types';
 import { collectRecordMetadata } from './record-metadata';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, safeStorage, shell, systemPreferences, Tray } from 'electron';
-import { DesktopIpcHost, electronIpcRouter } from './ipc-host';
+import { IpcRegistry, electronIpcRouter } from './ipc-registry';
 import { deviceSettingsChannels, hostChannels, pushChannels } from './desktop-ipc-channels';
-import { createNotesPlugin } from './plugins/notes';
-import { createLibraryWorkspacePlugin } from './plugins/library-workspace';
-import { createSourcesPlugin, type SourcesPlugin } from './plugins/sources';
-import { createCapturePlugin, createCaptureStages, type CapturePlugin } from './plugins/capture';
-import { createDeviceSettingsPlugin } from './plugins/device-settings';
-import { createWorkHistoryWorkspacePlugin } from './plugins/work-history-workspace';
-import { createLocalStorageBackupPlugin } from './plugins/local-storage-backup';
-import { createSystemToolsPlugin } from './plugins/system-tools';
-import { createCapabilityPublisherPlugin } from './plugins/capability-publisher';
+import { createNotesPlugin } from './ipc/notes';
+import { createLibraryWorkspacePlugin } from './ipc/library-workspace';
+import { createSourcesPlugin, type SourcesPlugin } from './ipc/sources';
+import { createCapturePlugin, createCaptureStages, type CapturePlugin } from './ipc/capture';
+import { createDeviceSettingsPlugin } from './ipc/device-settings';
+import { createWorkHistoryWorkspacePlugin } from './ipc/work-history-workspace';
+import { createLocalStorageBackupPlugin } from './ipc/local-storage-backup';
+import { createSystemToolsPlugin } from './ipc/system-tools';
+import { createCapabilityPublisherPlugin } from './ipc/capability-publisher';
 import type { IpcMainInvokeEvent } from 'electron';
 import { DiagnosticsRecorder } from './diagnostics';
 import { githubFeedbackUrl } from '@mote/shared/feedback';
@@ -260,7 +260,7 @@ let nativeDaemon: NativeDaemonClient | undefined;
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', showWindow);
-  let ipcHost: DesktopIpcHost | undefined;
+  let ipcHost: IpcRegistry | undefined;
   app.on('before-quit', event => {
     quitting = true; void events.record('APP', 'STOPPED'); capturePlugin?.shutdown(); assistantNotifications?.close();
     if (notesSettledForQuit) return;
@@ -523,8 +523,8 @@ else {
       sources: () => localSources!,
       guard: () => { if (recoveryRequired) throw new Error(recoveryRequired); },
     });
-    ipcHost = new DesktopIpcHost(electronIpcRouter(ipcMain, () => ipcHost!.windows));
-    const host: DesktopIpcHost = ipcHost;
+    ipcHost = new IpcRegistry(electronIpcRouter(ipcMain, () => ipcHost!.windows));
+    const host: IpcRegistry = ipcHost;
     // The local collector is a small companion window opened from the Library
     // or tray. It keeps the trusted local preload and is never the main window.
     window = new BrowserWindow({

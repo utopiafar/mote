@@ -15,7 +15,7 @@ private fun stubView(id: String) = object : PluginViewContribution {
     override fun dispose() { }
 }
 
-class NativePluginHostTest {
+class NativeAppRuntimeTest {
     private fun provider(id: String, version: String = "1") =
         NativePluginProvider(capability = id, apiVersion = version, buildId = "test-build")
     private fun descriptor(id: String, requires: List<NativeRequirement> = emptyList(), desired: Boolean = true, compatible: Boolean = true) =
@@ -29,7 +29,7 @@ class NativePluginHostTest {
         assertEquals(PluginAvailability.ACTIVE, registry.availability(NativeRequirement("mote.capture", "1")))
         assertEquals(PluginAvailability.REQUIRES_BUILD, registry.availability(NativeRequirement("mote.missing", "1")))
 
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val denied = host.createScope(descriptor("absent", requires = listOf(NativeRequirement("mote.missing", "1"))))
         assertTrue(denied is PluginResult.Failed)
         assertEquals("requires_build", (denied as PluginResult.Failed).code)
@@ -37,7 +37,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `builtin providers register in the APK registry with their OS grants`() {
-        val registry = NativePluginRegistry().apply { registerBuiltinPlugins("test-build") }
+        val registry = NativePluginRegistry().apply { registerBuiltinModules("test-build") }
         assertEquals(
             listOf("mote.capture.projection", "mote.capture.accessibility", "mote.durable-upload", "mote.sources", "mote.storage-backup", "mote.system-entries", "mote.notes", "mote.library", "mote.ask", "mote.work-discovery", "mote.managed-calendar", "mote.plugin-center", "mote.administration", "mote.system-tools", "mote.assistant"),
             registry.list().map { it.capability },
@@ -50,7 +50,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `half-initialized scope rolls back registrations while durable jobs and siblings survive`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val ok = (host.createScope(descriptor("ok")) as PluginResult.Ok).value
         ok.registerRoute("ok.route") { _, _ -> stubView("ok.route") }
         val bad = (host.createScope(descriptor("bad")) as PluginResult.Ok).value
@@ -74,7 +74,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `view recreate disposes only the view - durable owner routes drafts and jobs stay`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val owner = (host.createScope(descriptor("capture")) as PluginResult.Ok).value
         owner.registerRoute("capture.page") { _, _ -> stubView("capture.page") }
         owner.routeState["draft"] = "unfinished-note"
@@ -99,7 +99,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `quit fences admission - drains durable jobs - then revokes every scope`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val a = (host.createScope(descriptor("a")) as PluginResult.Ok).value
         var drained = 0
         a.registerJob(PluginJob("durable-a", durable = true, drain = { drained++ }))
@@ -113,7 +113,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `a cleanup failure in stopScope still frees the instance for restart`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val scope = (host.createScope(descriptor("notes")) as PluginResult.Ok).value
         scope.defer { throw RuntimeException("cleanup boom") }
         val errors = host.stopScope("notes")
@@ -123,7 +123,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `quit fences job admission during drain while accepted drains complete`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val a = (host.createScope(descriptor("a")) as PluginResult.Ok).value
         var lateJob = false
         var drained = 0
@@ -138,7 +138,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `a route id owned by more than one package is ambiguous instead of first-wins`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val first = (host.createScope(descriptor("first")) as PluginResult.Ok).value
         val second = (host.createScope(descriptor("second")) as PluginResult.Ok).value
         first.registerRoute("shared.page") { _, _ -> stubView("shared.page") }
@@ -153,7 +153,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `a registered route mounts its contribution before it is reported handled`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val owner = (host.createScope(descriptor("route")) as PluginResult.Ok).value
         var mounted = 0
         owner.registerRoute("route.page") { session, _ ->
@@ -170,7 +170,7 @@ class NativePluginHostTest {
     }
 
     @Test fun `pause disposes the view while resume remounts through the same durable owner`() {
-        val host = NativePluginHost(NativePluginRegistry())
+        val host = NativeAppRuntime(NativePluginRegistry())
         val owner = (host.createScope(descriptor("live")) as PluginResult.Ok).value
         owner.routeState["draft"] = "kept"
         var mounts = 0

@@ -19,7 +19,7 @@ import type {CalendarActions} from '../calendar-actions';
 import type {Config, SyncStatus} from '../contracts';
 import type {SourceStatus} from '../source-types';
 import {capabilityPublisherChannels} from '../desktop-ipc-channels';
-import type {DesktopModule, DesktopModuleContext} from '../ipc-host';
+import type {IpcModule, IpcModuleContext} from '../ipc-registry';
 
 type DeviceCapabilityResponse={connectionId:string;declaration:ActionDeviceCapability|null;projection:DeviceCapabilityProjection};
 export type PublishedCalendarCapability={
@@ -91,7 +91,7 @@ export interface CapabilityPublisherPluginOptions{
   readonly platform?:NodeJS.Platform;
   readonly intervalMs?:number;
 }
-export interface CapabilityPublisherPlugin extends DesktopModule{
+export interface CapabilityPublisherPlugin extends IpcModule{
   connect():Promise<{deviceId:string}>;
   deliver():Promise<void>;
   close():void;
@@ -130,7 +130,7 @@ export function createCapabilityPublisherPlugin(options:CapabilityPublisherPlugi
     connect,
     deliver,
     close,
-    async register({host,pageUrl}:DesktopModuleContext):Promise<void>{
+    async register({host,pageUrl}:IpcModuleContext):Promise<void>{
       host.handle({channel:capabilityPublisherChannels.calendarConnect,windowRoles:['main'],roleFrameUrls:{main:[pageUrl]}},()=>connect());
       host.onQuit(async()=>{close();await inFlight?.catch(()=>{});});
       host.defer(close);

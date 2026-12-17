@@ -7,8 +7,8 @@ import { buildFixtureCentral } from './central-fixture.mjs';
 import {defaultConfig} from '../src/config';
 import type {Config, Status} from '../src/contracts';
 import type {ConnectionBindingStore} from '../src/connection-binding';
-import {DesktopIpcHost, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-host.js';
-import {createDeviceSettingsPlugin, deviceSettingsChannels, type DeviceSettingsRuntime} from '../src/plugins/device-settings';
+import {IpcRegistry, type IpcCallerView, type IpcInvokeResult, type IpcRouter} from '../src/ipc-registry.js';
+import {createDeviceSettingsPlugin, deviceSettingsChannels, type DeviceSettingsRuntime} from '../src/ipc/device-settings';
 
 // The permission guide imports Electron; its native window is not part of this
 // generated IPC/connection fixture.
@@ -129,7 +129,7 @@ it('keeps the saved connection until an explicit confirmation and consumes the r
     plugin.attach({...runtime, status: () => generatedStatus(plugin.settings()), onSettings: value => { settings = value; }, onConnectionVerified: verified});
 
     const fake = makeRouter();
-    const host = new DesktopIpcHost(fake.router);
+    const host = new IpcRegistry(fake.router);
     host.registerWindow(7, 'main');
     await plugin.register({host, pageUrl});
 

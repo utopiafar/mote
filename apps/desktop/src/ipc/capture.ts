@@ -14,7 +14,7 @@ import type { LocalSourceManager } from '../source-manager';
 import type { SyncHistory } from '../sync-history';
 import { failureCode, safeErrorName, type EventJournal, type EventStage } from '../support';
 import {captureChannels} from '../desktop-ipc-channels';
-import type { DesktopModule, DesktopModuleContext } from '../ipc-host';
+import type { IpcModule, IpcModuleContext } from '../ipc-registry';
 
 export {captureChannels};
 
@@ -45,7 +45,7 @@ export interface CapturePluginOptions {
   readonly changed?: () => void;
 }
 
-export interface CapturePlugin extends DesktopModule {
+export interface CapturePlugin extends IpcModule {
   readonly collector: Collector;
   initialize(): void;
   shutdown(): void;
@@ -83,7 +83,7 @@ export function createCapturePlugin(options: CapturePluginOptions): CapturePlugi
     collector,
     initialize: () => collector.initialize(),
     shutdown: () => collector.shutdown(),
-    async register({host, pageUrl}: DesktopModuleContext): Promise<void> {
+    async register({host, pageUrl}: IpcModuleContext): Promise<void> {
       const roleFrameUrls = {main: [pageUrl]};
       const register = (channel: string, handler: (args: readonly unknown[]) => unknown) =>
         host.handle({channel, windowRoles: ['main'], roleFrameUrls}, (_view, args) => handler(args));

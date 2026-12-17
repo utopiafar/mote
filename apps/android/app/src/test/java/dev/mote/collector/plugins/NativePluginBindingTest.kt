@@ -15,7 +15,7 @@ class NativePluginBindingTest {
 
     @Test fun providerRemovedFromBuildMakesCalendarActionNeedsBuildWithoutPublishing() {
         val registry = NativePluginRegistry()
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         assertEquals(PluginAvailability.REQUIRES_BUILD, ManagedCalendarPlugin.availability(host))
 
         var writes = 0
@@ -40,7 +40,7 @@ class NativePluginBindingTest {
 
     @Test fun registeredProviderAdmitsTheScopeAndPublishesActiveFacts() {
         val registry = NativePluginRegistry().apply { register(provider()) }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         assertEquals(PluginAvailability.ACTIVE, ManagedCalendarPlugin.availability(host))
         val scope = (host.createScope(PluginInstanceDescriptor(
             PluginInstanceIdentity("dev.fixture.calendar", "test", ManagedCalendarPlugin.INSTANCE_ID),

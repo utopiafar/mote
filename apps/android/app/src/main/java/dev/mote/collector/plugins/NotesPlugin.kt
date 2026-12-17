@@ -56,7 +56,7 @@ object NotesPlugin {
         }
     }
 
-    private fun open(app: Context, draft: RecordDraftStore, home: NoteDraftStore, executor: ExecutorService, host: NativePluginHost?): NotesOwner {
+    private fun open(app: Context, draft: RecordDraftStore, home: NoteDraftStore, executor: ExecutorService, host: NativeAppRuntime?): NotesOwner {
         if (host == null) return NotesOwner(app, draft, home, executor, null, null)
         val identity = PluginInstanceIdentity(PACKAGE_ID, INSTALLATION_ID, INSTANCE_ID)
         val scope = host.scope(INSTANCE_ID) ?: run {
@@ -102,7 +102,7 @@ object NotesPlugin {
 
     /** Test seam: a real host scope plus private stores, without Android file
      * or application wiring. */
-    internal fun open(host: NativePluginHost, scope: PluginOwnerSession, draft: RecordDraftStore, home: NoteDraftStore, executor: ExecutorService = io): NotesOwner =
+    internal fun open(host: NativeAppRuntime, scope: PluginOwnerSession, draft: RecordDraftStore, home: NoteDraftStore, executor: ExecutorService = io): NotesOwner =
         NotesOwner(null, draft, home, executor, host, scope)
 }
 
@@ -113,7 +113,7 @@ internal class NotesOwner internal constructor(
     internal val draft: RecordDraftStore,
     private val home: NoteDraftStore,
     internal val executor: ExecutorService,
-    private val host: NativePluginHost?,
+    private val host: NativeAppRuntime?,
     private val scope: PluginOwnerSession?,
 ) {
     internal val controller = NoteDraftController(object : NoteDraftOperations {

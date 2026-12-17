@@ -1,6 +1,6 @@
 package dev.mote.collector
 
-import dev.mote.collector.plugins.NativePluginHost
+import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativePluginRegistry
 import dev.mote.collector.plugins.NativeWorkDiscoveryOwner
 import dev.mote.collector.plugins.NativeWorkDiscoveryPlugin
@@ -15,10 +15,10 @@ import org.junit.Test
 /** Work and discovery are one plugin scope: the pages, their visible-page poll
  * loop and both home blocks disappear together when the scope is stopped. */
 class NativeWorkDiscoveryPluginTest {
-    private fun started(): Triple<NativePluginHost, PluginOwnerSession, NativeWorkDiscoveryOwner> {
+    private fun started(): Triple<NativeAppRuntime, PluginOwnerSession, NativeWorkDiscoveryOwner> {
         val registry = NativePluginRegistry().apply { NativeWorkDiscoveryPlugin.register(this, "generated-build") }
         assertEquals(PluginAvailability.ACTIVE, registry.availability(NativeWorkDiscoveryPlugin.requirement()))
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity("dev.mote.work-discovery", "generated-installation", NativeWorkDiscoveryPlugin.INSTANCE_ID)
         val scope = (host.createScope(
             PluginInstanceDescriptor(identity, setOf(NativeWorkDiscoveryPlugin.CAPABILITY), requires = listOf(NativeWorkDiscoveryPlugin.requirement())),
@@ -74,7 +74,7 @@ class NativeWorkDiscoveryPluginTest {
 
     @Test fun `a missing provider is never reported as available`() {
         val registry = NativePluginRegistry()
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         assertFalse(NativeWorkDiscoveryPlugin.availability(host).active)
         assertTrue(NativeWorkDiscoveryPlugin.homeSections(NativeWorkDiscoveryPlugin.availability(host)).isEmpty())
     }

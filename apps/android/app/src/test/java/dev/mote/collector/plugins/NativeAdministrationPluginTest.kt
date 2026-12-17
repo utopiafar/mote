@@ -15,9 +15,9 @@ import org.junit.Test
 /** Administration is one build-native scope owning the Central manager, the
  * committed settings summary and the processing presentation. */
 class NativeAdministrationPluginTest {
-    private fun started(): Pair<NativePluginHost, AdministrationOwner> {
+    private fun started(): Pair<NativeAppRuntime, AdministrationOwner> {
         val registry = NativePluginRegistry().apply { NativeAdministrationPlugin.register(this, "generated-build") }
-        val host = NativePluginHost(registry)
+        val host = NativeAppRuntime(registry)
         val identity = PluginInstanceIdentity("dev.mote.administration", "generated-installation", NativeAdministrationPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf(NativeAdministrationPlugin.CAPABILITY), requires = listOf(NativeAdministrationPlugin.requirement()))) as PluginResult.Ok).value
         return host to NativeAdministrationPlugin.open(host, scope)
