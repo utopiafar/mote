@@ -58,7 +58,7 @@ test('T5-2-01 legacy audio config tables and owner identity migrate once into Co
   `);
   store.db
     .prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('owner-identity-profile-v1',?)")
-    .run(JSON.stringify({ version: 2, canonicalName: 'Alex', aliases: ['Al'], phoneNumbers: [], knownPeople: [], rules: {}, confirmed: true, updatedAt: '2026-10-01T00:00:00.000Z', fingerprint: 'abc' }));
+    .run(JSON.stringify({ version: 2, canonicalName: 'Alex', aliases: ['Al'], phoneNumbers: [], knownPeople: [], rules: {}, confirmed: true, updatedAt: '2026-10-01T00:00:00.000Z', fingerprint: 'a'.repeat(64) }));
   store.db
     .prepare("INSERT INTO hotword_entries(id,term,normalized_term,phonetic_key,source,created_at,updated_at) VALUES('hw1','Mote','mote','mt','manual','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')")
     .run();

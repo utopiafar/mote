@@ -24,6 +24,7 @@ import {EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {parseMaterialRef,type CodingRequest,type MaterialStore} from './materials.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import type {OwnerIdentityService} from './owner-identity.js';
+import type {AmbientContextResolver} from './ambient-context.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -227,7 +228,7 @@ Use strict type separation and cross-type deduplication (emit ONE primary entry 
 Use tiered confidence and concise human-assistant prose:
 - Separate internal audit from owner-facing text: put timezone math, source/session IDs, speaker-verification notes, and why no deadline/reminder was set ONLY in top-level reason (or recordingItems[].reason), never in title, body, cards[].reason, activities[].body, or commitments[].summary.
 - Write owner-facing text naturally in the owner's language (second person "你"/"you" for the confirmed owner). Never add raw timestamp/source prefixes, IANA zones (Asia/Shanghai), protocol jargon (transcript, contentRole, sourceId, session_..., 选区), boilerplate disclaimers (说话人标签未验证), or bookkeeping narration (没给时间点/不设到期/未定时间与结论/不建提醒/按待确认记). Leave missing deadlines null silently.
-- Attribution: honor confirmed attributionContext.ownerIdentity (canonicalName/aliases/personalMonologueIsOwner), attributionContext.voiceprintSpeakers, and attributionContext.callParticipantContext (ownerAlwaysPresent/contactName/knownPersonName) alongside explicit owner declarations and current Memories. Keep third parties in third person and unverified speakers neutral (ownerAccount alone never verifies a speaker). Mention uncertainty in owner-facing text only when genuinely material, in plain language.
+- Attribution: honor confirmed ambientContext.ownerIdentity (canonicalName/aliases/personalMonologueIsOwner), ambientContext.voiceprintSpeakers, and ambientContext.callParticipantContext (ownerAlwaysPresent/contactName/knownPersonName) alongside explicit owner declarations (attributionContext) and current Memories. Keep third parties in third person and unverified speakers neutral (ownerAccount alone never verifies a speaker). Mention uncertainty in owner-facing text only when genuinely material, in plain language.
 - Historical backfill (>${backfillDays} days old): never create overdue reminders, urgent notifications, or expired action items; treat as context unless an explicit future deadline remains open.
 Distinguish reported from verified outcomes; never invent completed work or deadlines; keep briefings focused on current state.
 Output JSON only: {"reason":"why","cards":[{"action":"new|update|resolve|confirm","cardId":null,"relatedCardIds":[],"title":"...","body":"...","reason":"...","reminderReason":"optional","feed":{"category":"<=8 chars","subject":"<=40 chars","action":"<=16 chars","gist":"<=120 chars"},"evidence":[{"id":"original UUID","offset":0,"quote":"exact substring"}],"matterId":null}],"commitments":[{"commitmentId":null,"kind":"commitment|progress|status|reminder","occurredAt":null,"summary":"...","changes":{"title":"required for kind=commitment","status":"pending_confirmation|confirmed|completed|cancelled","deadline":{"text":"...","at":"ISO|null"}|null,"matterId":"UUID|null","personMemoryId":"UUID|null"},"direction":"theirs|mine","evidence":[{"id":"original UUID","offset":0,"quote":"exact substring"}]}]}.
@@ -296,6 +297,7 @@ export class AssistantFollowup {
    getSettings?:()=>AssistantSettings;
    contextRecall?:ContextRecallService;
    ownerIdentity?:OwnerIdentityService;
+   ambientContext?:AmbientContextResolver;
   }){
   this.tasks=new TaskRecords(store);this.understanding=new AssistantUnderstandingReader(store,materials,reader);this.files=new FileObservationReader(reader);
   this.pruneSettledAutomaticFollowups();
@@ -483,7 +485,8 @@ export class AssistantFollowup {
    if(codingChild){
     codingRequests.push({materialId:material.id,requests});
    }
-   materialContext.push({ref:material.ref,title:material.title,origin:material.origin,attributionContext:material.attributionContext,coverage:view.coverage,products:view.products.map(product=>({summary:product.summary,events:product.events,workRecords:product.workRecords,generatedAt:product.generatedAt})),
+   const ambientContext=this.runtimeOptions?.ambientContext?.resolveForMaterial(material.ref,material.title);
+   materialContext.push({ref:material.ref,title:material.title,origin:material.origin,attributionContext:material.attributionContext,...(ambientContext?{ambientContext}:{}),coverage:view.coverage,products:view.products.map(product=>({summary:product.summary,events:product.events,workRecords:product.workRecords,generatedAt:product.generatedAt})),
     productsTruncated:Boolean(view.nextCursor),...(body?{body}:{}),...(recording?{recording:recording.changed?'new':'context'}:{}),
     ...(codingChild?{parentRequests:requests.map(({id,offset,quote,recordedAt})=>({id,offset,length:quote.length,recordedAt}))}:{})});
    await yieldTurn();assertActive();

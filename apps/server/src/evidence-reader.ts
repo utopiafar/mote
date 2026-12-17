@@ -4,7 +4,7 @@ import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,stripReadTimeAttribution,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextSchema,sourceContentTime,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,type ContextReader} from '@mote/agent';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
@@ -40,11 +40,11 @@ import {installAssistantCardMaterialVisibility} from './assistant-card-storage.j
 import type {projectWorkPage} from './assistant-understanding.js';
 import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
-const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=stripReadTimeAttribution(context);return JSON.stringify(metadata);};
+const attributionMetadata=(context:AttributionContext)=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=context;return JSON.stringify(metadata);};
 function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
   const strip=(value:AttributionContext|undefined)=>{
     if(!value)return null;
-    const {ownerAccount:_,sourceDeclaration:__,sourceContextDeclarations:___,sourceContextStatements:____,ownerRelation,basis,...rest}=stripReadTimeAttribution(value);
+    const {ownerAccount:_,sourceDeclaration:__,sourceContextDeclarations:___,sourceContextStatements:____,ownerRelation,basis,...rest}=value;
     const materialOwned=basis==='owner_material'||Boolean(rest.correction)||Boolean(rest.materialDeclarations);
     return {...rest,...(materialOwned?{ownerRelation,basis}:{})};
   };

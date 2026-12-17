@@ -11,6 +11,8 @@ export interface ContextRecord {
   durationMs?: number;
   /** Host-resolved declaration context; captured prose cannot create this field. */
   attributionContext?: import('@mote/shared').AttributionContext;
+  /** Dynamic read-time Central environment context; excluded from persistence and fingerprints. */
+  ambientContext?: import('@mote/shared').AmbientContext;
   [field: string]: unknown;
 }
 
@@ -53,7 +55,7 @@ export interface ContextReader {
   catalog?(args:ContextRange&{path?:string;query?:string}):Promise<unknown>;
   /** Private host lineage receipt. Recording dependencies never grants model reads. */
   materialCatalog?(args:ContextRange&{sourceId?:string;kind?:string;query?:string}):Promise<{items:{id:string;ref:string;[field:string]:unknown}[];nextCursor:string|null;disclosureDependencies?:import('@mote/shared').EvidenceDependencies}>;
-  materialRead?(args:ContextRange&{ref:string;offset?:number;length?:number;includeWorkRecords?:boolean}):Promise<{material:{id:string;ref:string;[field:string]:unknown};text:string;textRange:{offset:number;total:number;nextOffset:number|null};spans:{memberIds:string[];[field:string]:unknown}[];originalRefs:string[];originalRefsTotal:number;originalRefsTruncated:boolean;sourceSpans?:{record:ContextRecord;offset:number;length:number}[];workRecords?:MaterialWorkRecord[];disclosureDependencies?:import('@mote/shared').EvidenceDependencies;sourceContextDependencies?:import('@mote/shared').SourceContextDeclaration[]}>;
+  materialRead?(args:ContextRange&{ref:string;offset?:number;length?:number;includeWorkRecords?:boolean}):Promise<{material:{id:string;ref:string;ambientContext?:import('@mote/shared').AmbientContext;[field:string]:unknown};text:string;textRange:{offset:number;total:number;nextOffset:number|null};spans:{memberIds:string[];[field:string]:unknown}[];originalRefs:string[];originalRefsTotal:number;originalRefsTruncated:boolean;sourceSpans?:{record:ContextRecord;offset:number;length:number}[];workRecords?:MaterialWorkRecord[];disclosureDependencies?:import('@mote/shared').EvidenceDependencies;sourceContextDependencies?:import('@mote/shared').SourceContextDeclaration[]}>;
   segments?(args:ContextRange & {id?:string;query?:string}):Promise<{items:{members:string[];[key:string]:unknown}[];nextCursor:string|null;[key:string]:unknown}>;
   readImage?(args:import('@mote/shared').ImageReadInput):Promise<import('@mote/shared').ImageReadResult>;
   search(args: ContextRange & { query?: string }): Promise<ContextRecord[]>;
@@ -66,7 +68,7 @@ export interface ContextReader {
   fileChunks?(args:ContextRange & {id:string;offset?:number}):Promise<ContextRecord[]>;
   sourceHistory?(args:ContextRange & {id:string}): Promise<ContextRecord[]>;
   sources?(args:ContextRange & {query?:string}): Promise<unknown>;
-  sourceContext?(args:ContextRange & {sourceContextRef:string}):Promise<{attributionContext:import('@mote/shared').AttributionContext}>;
+  sourceContext?(args:ContextRange & {sourceContextRef:string}):Promise<{attributionContext:import('@mote/shared').AttributionContext;ambientContext?:import('@mote/shared').AmbientContext}>;
   sourceItems?(args:ContextRange & {sourceId?:string;kind?:string;includeDeleted?:boolean}): Promise<ContextPage>;
   memories?(args:ContextRange & {includeEvidence?:boolean;includeHistory?:boolean;asOf?:string;id?:string;query?:string;sourceId?:string;order?:'created'|'event';contextPriority?:'standing';tier?:'episode'|'consolidated';layer?:'observation'|'memory'|'all';kind?:'episodic'|'semantic'|'procedural';status?:'published'|'proposed'|'stale'}): Promise<{items:unknown[];nextCursor?:string|null;evidence?:ContextRecord[];references?:{id:string;capturedAt:string;characters:number}[];sourceSpans?:MemorySourceSpan[];sourceCoverage?:{references:number;delivered:number;partial:boolean}}>;
 }

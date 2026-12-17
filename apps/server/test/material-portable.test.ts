@@ -115,6 +115,6 @@ for(const key of ['ownerIdentity','voiceprintSpeakers','callParticipantContext']
   manifest.attributionContext={...(manifest.attributionContext??{version:1,ownerRelation:'unknown',basis:'default'}),[key]:enrichment};
   rev.manifest=JSON.stringify(manifest);
   reseal(archive);
-  await assert.rejects(target.store.importArchive(archive),/read-time attribution enrichments/);
+  await assert.rejects(target.store.importArchive(archive),/Unrecognized key|unrecognized_keys/i);
   empty(target.store);
 });

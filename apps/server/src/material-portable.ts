@@ -1,5 +1,4 @@
 import {z} from 'zod';
-import {hasReadTimeAttribution} from '@mote/shared';
 import {MaterialStore,materialId,materialManifestSchema,materialEvidenceContextSchema} from './materials.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {ImportAttributionStore} from './import-attribution.js';
@@ -155,7 +154,6 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
     const normalized=materialManifestSchema.parse(manifest);
     if(normalized.attributionContext?.recordContextStatements!==undefined)throw new StoreError('Material archive contains private record descriptions outside their declaration store');
     if(normalized.attributionContext?.sourceContextStatements!==undefined)throw new StoreError('Material archive contains private source context prose outside its declaration store');
-    if(hasReadTimeAttribution(normalized.attributionContext))throw new StoreError('Material archive contains read-time attribution enrichments outside their runtime store');
     if(normalized.id!==head.id||normalized.origin.sourceId!==head.source_id||normalized.origin.externalId!==head.external_id)throw new StoreError('Material revision source identity mismatch');
     const members=(membersByRevision.get(revisionKey(revision))??[]).sort((a,b)=>Number(a.idx)-Number(b.idx));
     if(members.length!==revision.member_count||members.some((row,i)=>row.idx!==i))throw new StoreError('Material member layout mismatch');
@@ -214,7 +212,6 @@ export function restorePortableMaterials(store:Store,portable:Portable|undefined
     if(!anchors.has(row.anchor_id))throw new StoreError('Material context has no anchor');
     const context=materialEvidenceContextSchema.parse(JSON.parse(String(row.json)));
     if(context.attributionContext?.sourceContextStatements!==undefined)throw new StoreError('Material evidence archive contains private source context prose outside its declaration store');
-    if(hasReadTimeAttribution(context.attributionContext))throw new StoreError('Material evidence archive contains read-time attribution enrichments outside their runtime store');
     const channelMembers=captureContextMembers(store,dependencies.get(String(row.anchor_id))??[]);
     for(const pin of context.attributionContext?.sourceContextDeclarations??[]){
       const anchor=anchors.get(row.anchor_id)!,head=heads.get(anchor.material_id)!;

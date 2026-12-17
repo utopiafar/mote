@@ -309,7 +309,7 @@ export class OwnerIdentityService {
     return undefined;
   }
 
-  /** Compact owner-identity snapshot embedded into AttributionContext once confirmed. */
+  /** Compact owner-identity snapshot exposed via AmbientContext once confirmed. */
   attributionSnapshot(){
     const profile=this.get();
     if(!profile.confirmed)return undefined;

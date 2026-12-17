@@ -1,12 +1,13 @@
 import {createHash} from 'node:crypto';
 import {
+  ambientContextSchema,
   attributionContextSchema,
   documentSchema,
   fileEvidenceSchema,
   fileViewSchema,
   hasMeaningfulAttribution,
+  isNonEmptyAmbientContext,
   recordMetadataSchema,
-  stripReadTimeAttribution,
   sourceContentTime,
   sourceMetadataSchema,
   stateSeriesSchema,
@@ -35,14 +36,15 @@ export function projectEvidence(record: ContextRecord, offset = 0, length = 600,
   }:undefined;
   const fileView = fileViewSchema.safeParse(record.fileView);
   const attribution = attributionContextSchema.safeParse(record.attributionContext);
-  const stableAttribution = attribution.success ? stripReadTimeAttribution(attribution.data) : undefined;
+  const ambient = ambientContextSchema.safeParse(record.ambientContext);
   const contentAt = sourceContentTime({capturedAt:record.capturedAt,...(document.success?{provenance:{document:document.data}}:{})});
   const projected:ContextRecord = {
     ...(fileEvidenceSchema.safeParse(record.fileEvidence).success?{fileEvidence:fileEvidenceSchema.parse(record.fileEvidence)}:{}),
     ...(fileView.success?{fileView:fileView.data}:{}),
     ...(stateSeriesSchema.safeParse(record.stateSeries).success?{stateSeries:stateSeriesSchema.parse(record.stateSeries)}:{}),
-    evidenceFingerprint:createHash('sha256').update(JSON.stringify([text,record.provenance,record.fileEvidence,...(stableAttribution&&hasMeaningfulAttribution(stableAttribution)?[stableAttribution]:[])])).digest('hex'),
+    evidenceFingerprint:createHash('sha256').update(JSON.stringify([text,record.provenance,record.fileEvidence,...(attribution.success&&hasMeaningfulAttribution(attribution.data)?[attribution.data]:[])])).digest('hex'),
     ...(attribution.success?{attributionContext:attribution.data}:{}),
+    ...(ambient.success&&isNonEmptyAmbientContext(ambient.data)?{ambientContext:ambient.data}:{}),
     ...(record.retrieval?{retrieval:record.retrieval}:{}),
     estimatedReadCharacters:text.length,
     id: record.id,

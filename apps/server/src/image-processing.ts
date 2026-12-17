@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
 import {isMemoryJobInputInvalidated} from './memory-pipeline.js';
-import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,hasMeaningfulAttribution,resolveScreenImageProcessing,stripReadTimeAttribution,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
+import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,hasMeaningfulAttribution,resolveScreenImageProcessing,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
 import {liveSourceContextPins} from './source-context-lineage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
@@ -235,7 +235,7 @@ export class ImageProcessing {
   const {binding,fingerprint:recipe}=this.recipe(row),settings=this.settings(),processor=this.processing.runtime.registry.get(binding.applied.profile.processorId);
   const model=step.kind==='ocr'?null:this.options.understanding?.selection(binding.settings.analysisModel).fingerprint??'unconfigured';
   const record=this.store.evidence([row.capture_id])[0];
-  const attribution=step.kind==='ocr'?undefined:stripReadTimeAttribution(this.materials()?.contextForEvidence(record));
+  const attribution=step.kind==='ocr'?undefined:this.materials()?.contextForEvidence(record);
   const meaningful=hasMeaningfulAttribution(attribution);
   // Truly unknown/default context retains the pre-attribution cache identity.
   // Declaration and correction versions (including cleared values) fence ABA.

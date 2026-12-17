@@ -7,6 +7,8 @@ export interface QueryRequest {
   question: string;
   /** Bounded host-owned input for background tasks, separate from the user question. */
   taskContext?: {imageEvidence?:unknown;queryWorkspace?:unknown;delegation?:unknown;memoryWork?:unknown;originatingSuggestion?:unknown;ownerClarificationReply?:unknown;ownerAmendments?:{messageId:string;question:string}[];ownerInstruction?:{messageId:string;question:string};untrustedMemoryDraft?:unknown;untrustedInterpretations?:string;previousSummary?:string;turns: {turnId:string;[key:string]:unknown}[]};
+  /** Dynamic read-time Central environment context; never persisted or hashed into stable input fingerprints. */
+  ambientContext?: import('@mote/shared').AmbientContext;
   responseMode?: 'answer'|'personal-insight'|'memory-extraction'|'calendar-extraction'|'other';
   /** Host-selected procedure, never selected from captured text. */
   skill?: string;

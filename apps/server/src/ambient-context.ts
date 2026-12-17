@@ -1,0 +1,308 @@
+import type {StatementSync} from 'node:sqlite';
+import type {ContextReader,ContextRecord} from '@mote/agent';
+import {
+  isNonEmptyAmbientContext,
+  parseCallRecordingFilename,
+  type AmbientContext,
+  type AmbientOwnerIdentity,
+  type AmbientVoiceprintSpeaker,
+} from '@mote/shared';
+import type {EvidenceStore as Store} from './evidence-store.js';
+import type {OwnerIdentityService} from './owner-identity.js';
+import type {VoiceprintService} from './voiceprints.js';
+
+export interface AmbientContextResolverOptions {
+  readonly store:Pick<Store,'db'>;
+  readonly ownerIdentity?:Pick<OwnerIdentityService,'attributionSnapshot'|'resolveCallContext'>;
+  readonly voiceprints?:Pick<VoiceprintService,'getCallAttributions'>;
+}
+
+const MAX_CAPTURE_IDS=16;
+const MAX_VOICEPRINT_SPEAKERS=32;
+
+function splitMaterialRef(value:string):{id:string;revision?:string} {
+  const raw=value.startsWith('material:')?value.slice('material:'.length):value;
+  const at=raw.indexOf('@');
+  if(at<0)return {id:raw};
+  return {id:raw.slice(0,at),revision:raw.slice(at+1)};
+}
+
+/** Resolves dynamic read-time environment context (`ownerIdentity`,
+ * `voiceprintSpeakers`, `callParticipantContext`) outside `MaterialStore`,
+ * `EvidenceReader`, persistence, and stable input fingerprints. */
+export class AmbientContextResolver {
+  private captureTitleStmt?:StatementSync;
+  private materialCurrentMembersStmt?:StatementSync;
+  private materialRevisionMembersStmt?:StatementSync;
+  private anchorMaterialStmt?:StatementSync;
+  private anchorDepsStmt?:StatementSync;
+  private chunkParentStmt?:StatementSync;
+  private readonly tablePresence=new Map<string,boolean>();
+
+  constructor(private readonly options:AmbientContextResolverOptions){}
+
+  private hasTable(name:string):boolean {
+    const cached=this.tablePresence.get(name);
+    if(cached)return true;
+    const present=Boolean(this.options.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+    if(present)this.tablePresence.set(name,true);
+    return present;
+  }
+
+  private captureIdsForMaterial(materialIdOrRef:string):string[] {
+    if(!this.hasTable('material_members'))return [];
+    const {id,revision}=splitMaterialRef(materialIdOrRef);
+    let rows:{ref:string}[];
+    if(revision!==undefined){
+      rows=(this.materialRevisionMembersStmt??=this.options.store.db.prepare(
+        "SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture' ORDER BY idx LIMIT ?",
+      )).all(id,revision,MAX_CAPTURE_IDS) as {ref:string}[];
+    }else{
+      if(!this.hasTable('material_heads'))return [];
+      rows=(this.materialCurrentMembersStmt??=this.options.store.db.prepare(
+        "SELECT m.ref FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE h.id=? AND m.kind='capture' ORDER BY m.idx LIMIT ?",
+      )).all(id,MAX_CAPTURE_IDS) as {ref:string}[];
+    }
+    return rows.map(row=>row.ref.startsWith('capture:')?row.ref.slice('capture:'.length):row.ref);
+  }
+
+  private normalizeToCaptureId(id:string):string {
+    if(!this.hasTable('file_chunks'))return id;
+    const row=(this.chunkParentStmt??=this.options.store.db.prepare(
+      'SELECT capture_id FROM file_chunks WHERE id=?',
+    )).get(id) as {capture_id?:string}|undefined;
+    return row?.capture_id??id;
+  }
+
+  private captureIdsForEvidence(evidenceId:string):string[] {
+    if(this.hasTable('material_evidence')){
+      const anchor=(this.anchorMaterialStmt??=this.options.store.db.prepare(
+        'SELECT material_id,revision FROM material_evidence WHERE id=?',
+      )).get(evidenceId) as {material_id?:string;revision?:string}|undefined;
+      if(anchor?.material_id){
+        const ids:string[]=[];
+        if(this.hasTable('material_evidence_dependencies')){
+          const deps=(this.anchorDepsStmt??=this.options.store.db.prepare(
+            'SELECT evidence_id FROM material_evidence_dependencies WHERE anchor_id=?',
+          )).all(evidenceId) as {evidence_id:string}[];
+          for(const dep of deps)ids.push(this.normalizeToCaptureId(dep.evidence_id));
+        }
+        const ref=anchor.revision?`${anchor.material_id}@${anchor.revision}`:anchor.material_id;
+        for(const memberId of this.captureIdsForMaterial(ref))ids.push(memberId);
+        return ids;
+      }
+    }
+    return [this.normalizeToCaptureId(evidenceId)];
+  }
+
+  private resolveCallContextForTitle(title:string):AmbientContext['callParticipantContext'] {
+    if(!title)return undefined;
+    if(this.options.ownerIdentity)return this.options.ownerIdentity.resolveCallContext(title);
+    const meta=parseCallRecordingFilename(title);
+    if(!meta.isCallRecording)return undefined;
+    return {
+      isCallRecording:true,
+      ...(meta.contactName?{contactName:meta.contactName}:{}),
+      ...(meta.phoneNumber?{phoneNumber:meta.phoneNumber}:{}),
+      isServiceNumber:meta.isServiceNumber,
+      ownerAlwaysPresent:false,
+    };
+  }
+
+  private build(
+    ownerIdentity:AmbientOwnerIdentity|undefined,
+    captureIds:readonly string[],
+    fallbackTitles?:readonly string[],
+  ):AmbientContext|undefined {
+    let voiceprintSpeakers:AmbientContext['voiceprintSpeakers'];
+    let callParticipantContext:AmbientContext['callParticipantContext'];
+    const uniqueIds=[...new Set(captureIds)].slice(0,MAX_CAPTURE_IDS);
+
+    if(uniqueIds.length&&this.options.voiceprints){
+      const byLabel=new Map<string,AmbientVoiceprintSpeaker>();
+      for(const captureId of uniqueIds){
+        for(const attr of this.options.voiceprints.getCallAttributions(captureId)){
+          const existing=byLabel.get(attr.speakerLabel);
+          if(!existing||attr.confidence>existing.confidence){
+            byLabel.set(attr.speakerLabel,{
+              speakerLabel:attr.speakerLabel,
+              name:attr.name,
+              role:attr.role,
+              confidence:attr.confidence,
+              matchBasis:attr.matchBasis,
+            });
+          }
+        }
+      }
+      if(byLabel.size){
+        voiceprintSpeakers=[...byLabel.values()]
+          .sort((a,b)=>a.speakerLabel.localeCompare(b.speakerLabel))
+          .slice(0,MAX_VOICEPRINT_SPEAKERS);
+      }
+    }
+
+    if(uniqueIds.length&&this.hasTable('captures')){
+      const titleStmt=(this.captureTitleStmt??=this.options.store.db.prepare(
+        "SELECT json_extract(json,'$.windowTitle') AS title FROM captures WHERE id=?",
+      ));
+      for(const captureId of uniqueIds){
+        const row=titleStmt.get(captureId) as {title?:string|null}|undefined;
+        const title=typeof row?.title==='string'?row.title:'';
+        const resolved=this.resolveCallContextForTitle(title);
+        if(resolved){callParticipantContext=resolved;break;}
+      }
+    }
+
+    if(!callParticipantContext&&fallbackTitles?.length){
+      for(const title of fallbackTitles){
+        const resolved=this.resolveCallContextForTitle(title);
+        if(resolved){callParticipantContext=resolved;break;}
+      }
+    }
+
+    const context:AmbientContext={
+      ...(ownerIdentity?{ownerIdentity}:{}),
+      ...(voiceprintSpeakers?.length?{voiceprintSpeakers}:{}),
+      ...(callParticipantContext?{callParticipantContext}:{}),
+    };
+    return isNonEmptyAmbientContext(context)?context:undefined;
+  }
+
+  /** Resolve owner-level ambient context without capture-specific enrichments. */
+  resolveGlobal():AmbientContext|undefined {
+    return this.build(this.options.ownerIdentity?.attributionSnapshot(),[]);
+  }
+
+  /** Resolve ambient context for explicit capture IDs (plus optional fallback titles). */
+  resolveForCaptures(captureIds:readonly string[],fallbackTitles?:readonly string[]):AmbientContext|undefined {
+    return this.build(this.options.ownerIdentity?.attributionSnapshot(),captureIds,fallbackTitles);
+  }
+
+  /** Resolve ambient context for a Material ID or pinned `material:<id>@<rev>` ref. */
+  resolveForMaterial(materialIdOrRef:string,fallbackTitle?:string):AmbientContext|undefined {
+    return this.build(
+      this.options.ownerIdentity?.attributionSnapshot(),
+      this.captureIdsForMaterial(materialIdOrRef),
+      fallbackTitle?[fallbackTitle]:undefined,
+    );
+  }
+
+  /** Resolve ambient context for a single evidence ID (capture, chunk, or material anchor). */
+  resolveForEvidence(evidenceId:string,fallbackTitle?:string):AmbientContext|undefined {
+    return this.build(
+      this.options.ownerIdentity?.attributionSnapshot(),
+      this.captureIdsForEvidence(evidenceId),
+      fallbackTitle?[fallbackTitle]:undefined,
+    );
+  }
+
+  /** Resolve a per-ID map of ambient contexts sharing one `ownerIdentity` snapshot. */
+  resolveMapForEvidenceIds(evidenceIds:readonly string[]):Map<string,AmbientContext> {
+    const result=new Map<string,AmbientContext>();
+    if(!evidenceIds.length)return result;
+    const ownerIdentity=this.options.ownerIdentity?.attributionSnapshot();
+    const byCaptureSet=new Map<string,AmbientContext|undefined>();
+    for(const evidenceId of evidenceIds){
+      if(result.has(evidenceId))continue;
+      const captureIds=this.captureIdsForEvidence(evidenceId);
+      const cacheKey=JSON.stringify(captureIds);
+      let resolved:AmbientContext|undefined;
+      if(byCaptureSet.has(cacheKey)){
+        resolved=byCaptureSet.get(cacheKey);
+      }else{
+        resolved=this.build(ownerIdentity,captureIds);
+        byCaptureSet.set(cacheKey,resolved);
+      }
+      if(resolved)result.set(evidenceId,resolved);
+    }
+    return result;
+  }
+}
+
+function attachToRecords(records:ContextRecord[],resolver:AmbientContextResolver):ContextRecord[] {
+  if(!records.length)return records;
+  const ambientById=resolver.resolveMapForEvidenceIds(records.map(record=>record.id));
+  if(!ambientById.size)return records;
+  return records.map(record=>{
+    const ambientContext=ambientById.get(record.id);
+    return ambientContext?{...record,ambientContext}:record;
+  });
+}
+
+/** Wraps a pure `ContextReader` so Agent tool receipts carry read-time
+ * `ambientContext` as a side-channel field without polluting `EvidenceReader`,
+ * `MaterialStore`, or persisted/fingerprinted `AttributionContext`. */
+export function withAmbientContextReader(
+  inner:ContextReader,
+  getResolver:()=>AmbientContextResolver|undefined,
+):ContextReader {
+  const enrichRecords=(records:ContextRecord[])=>{
+    const resolver=getResolver();
+    return resolver?attachToRecords(records,resolver):records;
+  };
+  const enrichRecord=(record:ContextRecord|undefined)=>{
+    if(!record)return record;
+    const resolver=getResolver();
+    if(!resolver)return record;
+    const ambientContext=resolver.resolveForEvidence(record.id,typeof record.windowTitle==='string'?record.windowTitle:undefined);
+    return ambientContext?{...record,ambientContext}:record;
+  };
+  return {
+    ...inner,
+    evidence:async args=>enrichRecords(await inner.evidence(args)),
+    search:async args=>{
+      const raw=await inner.search(args);
+      const retrieval=(raw as ContextRecord[]&{retrieval?:unknown}).retrieval;
+      const enriched=enrichRecords(raw);
+      return retrieval!==undefined?Object.assign(enriched,{retrieval}):enriched;
+    },
+    timeline:async args=>{
+      const page=await inner.timeline(args);
+      return {...page,items:enrichRecords(page.items)};
+    },
+    ...(inner.sourceItems?{sourceItems:async args=>{
+      const page=await inner.sourceItems!(args);
+      return {...page,items:enrichRecords(page.items)};
+    }}:{}),
+    ...(inner.fileChunks?{fileChunks:async args=>enrichRecords(await inner.fileChunks!(args))}:{}),
+    ...(inner.sourceHistory?{sourceHistory:async args=>enrichRecords(await inner.sourceHistory!(args))}:{}),
+    ...(inner.readFileEvidence?{readFileEvidence:async args=>{
+      const result=await inner.readFileEvidence!(args);
+      return result.record?{...result,record:enrichRecord(result.record)}:result;
+    }}:{}),
+    ...(inner.materialRead?{materialRead:async args=>{
+      const page=await inner.materialRead!(args);
+      const resolver=getResolver();
+      if(!resolver)return page;
+      const title=typeof page.material.title==='string'?page.material.title:undefined;
+      const materialAmbient=resolver.resolveForMaterial(page.material.ref,title);
+      const material=materialAmbient?{...page.material,ambientContext:materialAmbient}:page.material;
+      if(!page.sourceSpans?.length)return materialAmbient?{...page,material}:page;
+      const ambientById=resolver.resolveMapForEvidenceIds(page.sourceSpans.map(span=>span.record.id));
+      const sourceSpans=page.sourceSpans.map(span=>{
+        const ambientContext=ambientById.get(span.record.id);
+        return ambientContext?{...span,record:{...span.record,ambientContext}}:span;
+      });
+      return {...page,material,sourceSpans};
+    }}:{}),
+    ...(inner.sourceContext?{sourceContext:async args=>{
+      const page=await inner.sourceContext!(args);
+      const ambientContext=getResolver()?.resolveGlobal();
+      return ambientContext?{...page,ambientContext}:page;
+    }}:{}),
+    ...(inner.memories?{memories:async args=>{
+      const page=await inner.memories!(args);
+      const resolver=getResolver();
+      if(!resolver||(!page.evidence?.length&&!page.sourceSpans?.length))return page;
+      const evidence=page.evidence?attachToRecords(page.evidence,resolver):undefined;
+      const sourceSpans=page.sourceSpans?.length?(()=>{
+        const ambientById=resolver.resolveMapForEvidenceIds(page.sourceSpans!.map(span=>span.record.id));
+        return page.sourceSpans!.map(span=>{
+          const ambientContext=ambientById.get(span.record.id);
+          return ambientContext?{...span,record:{...span.record,ambientContext}}:span;
+        });
+      })():undefined;
+      return {...page,...(evidence?{evidence}:{}),...(sourceSpans?{sourceSpans}:{})};
+    }}:{}),
+  };
+}

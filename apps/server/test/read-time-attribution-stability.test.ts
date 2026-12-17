@@ -5,9 +5,12 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {
+  ambientContextSchema,
+  attributionContextSchema,
+  formatEvidenceRef,
   hasMeaningfulAttribution,
-  hasReadTimeAttribution,
-  stripReadTimeAttribution,
+  ownerIdentityConfigSchema,
+  type AmbientContext,
   type AttributionContext,
   type QueryInput,
   type QueryResult,
@@ -55,7 +58,7 @@ async function createNode(t:test.TestContext,onQuery?:(input:QueryInput)=>Promis
   return node;
 }
 
-test('stripReadTimeAttribution removes only the 3 read-time enrichment fields and preserves formal statements',()=>{
+test('attributionContextSchema rejects read-time ambient fields while ambientContextSchema accepts them separately',()=>{
   const replyId=randomUUID();
   const base:AttributionContext={
     version:1,
@@ -65,17 +68,20 @@ test('stripReadTimeAttribution removes only the 3 read-time enrichment fields an
     declarations:[{id:replyId,version:1,fingerprint:'b'.repeat(64)}],
     ownerStatements:[{id:replyId,question:'Who spoke?',answer:'The owner.'}],
   };
-  const enriched:AttributionContext={
-    ...base,
+  const ambient:AmbientContext={
     ownerIdentity:{version:1,fingerprint:'a'.repeat(64),canonicalName:'林舟',confirmed:true,personalMonologueIsOwner:true},
     voiceprintSpeakers:[{speakerLabel:'SPEAKER_00',name:'林舟',role:'owner',confidence:0.97,matchBasis:'anchor'}],
     callParticipantContext:{isCallRecording:true,contactName:'陈明',isServiceNumber:false,ownerAlwaysPresent:true},
   };
-  assert.equal(hasReadTimeAttribution(base),false);
-  assert.equal(hasReadTimeAttribution(enriched),true);
-  assert.deepEqual(stripReadTimeAttribution(enriched),base);
-  assert.equal(hasMeaningfulAttribution({version:1,ownerRelation:'unknown',basis:'default',ownerIdentity:enriched.ownerIdentity}),false);
-  assert.equal(hasMeaningfulAttribution(enriched),true);
+  assert.equal(attributionContextSchema.safeParse(base).success,true);
+  assert.equal(ambientContextSchema.safeParse(ambient).success,true);
+  for(const key of ['ownerIdentity','voiceprintSpeakers','callParticipantContext'] as const){
+    assert.equal(attributionContextSchema.safeParse({...base,[key]:ambient[key]}).success,false,`AttributionContext must reject ${key}`);
+  }
+  assert.equal(ambientContextSchema.safeParse({...ambient,ownerRelation:'owner'}).success,false);
+  assert.equal(hasMeaningfulAttribution({version:1,ownerRelation:'unknown',basis:'default'}),false);
+  assert.equal(hasMeaningfulAttribution(base),true);
+  assert.equal(identityConfigSchema,ownerIdentityConfigSchema);
 });
 
 test('identityConfigSchema matches shared ownerIdentityProfileSchema bounds and accepts offset datetimes',()=>{
@@ -103,10 +109,16 @@ test('identityConfigSchema matches shared ownerIdentityProfileSchema bounds and 
 test('confirming OwnerIdentity preserves MaterialStore.input, conflict digest, catalog receipt, and queued memory jobs while still invalidating on formal declaration changes',async t=>{
   let observedCalls=0;
   let observedOwnerIdentity:unknown;
+  let observedCallContext:unknown;
+  let observedTopLevelAmbient:unknown;
+  let observedAttribution:Record<string,unknown>|undefined;
   const node=await createNode(t,async input=>{
     observedCalls++;
-    const members=input.taskContext?.memoryWork?.members??[];
-    observedOwnerIdentity=members[0]?.attributionContext?.ownerIdentity;
+    const members=(input.taskContext?.memoryWork as {members?:Array<{key:string;attributionContext?:Record<string,unknown>;ambientContext?:AmbientContext}>}|undefined)?.members??[];
+    observedAttribution=members[0]?.attributionContext;
+    observedOwnerIdentity=members[0]?.ambientContext?.ownerIdentity;
+    observedCallContext=members[0]?.ambientContext?.callParticipantContext;
+    observedTopLevelAmbient=(input as QueryInput&{ambientContext?:AmbientContext}).ambientContext;
     return {
       runId:'generated-rt-run',
       trace:[],
@@ -167,15 +179,49 @@ test('confirming OwnerIdentity preserves MaterialStore.input, conflict digest, c
   assert.equal(inputAfter.fingerprint,inputBefore.fingerprint);
   assert.equal(node.materials.contextForEvidence(node.store.evidence([capture.id])[0]).materialDeclarations?.digest,conflictBefore);
   assert.equal(node.evidenceReader.memoryCatalogMetadataAllowed(receipt),true);
-  // Open read still carries the live enriched ownerIdentity & callParticipantContext.
-  assert.equal(node.materials.get(matA.ref)?.attributionContext?.ownerIdentity?.confirmed,true);
-  assert.equal(node.materials.get(matA.ref)?.attributionContext?.callParticipantContext?.knownPersonName,'陈明');
+  // MaterialStore & EvidenceReader stay completely free of AmbientContext fields.
+  const openMat=node.materials.get(matA.ref)! as unknown as {attributionContext?:Record<string,unknown>;ambientContext?:unknown};
+  assert.equal(openMat.ambientContext,undefined);
+  assert.equal(openMat.attributionContext?.ownerIdentity,undefined);
+  assert.equal(openMat.attributionContext?.voiceprintSpeakers,undefined);
+  assert.equal(openMat.attributionContext?.callParticipantContext,undefined);
+  const rawEvidence=node.evidenceReader.evidence([formatEvidenceRef('capture',anchorId)])[0] as unknown as {attributionContext?:Record<string,unknown>;ambientContext?:unknown};
+  assert.ok(rawEvidence);
+  assert.equal(rawEvidence.ambientContext,undefined);
+  assert.equal(rawEvidence.attributionContext?.ownerIdentity,undefined);
+  const rawMaterialRead=node.evidenceReader.materialRead({ref:matA.ref}) as unknown as {material:{attributionContext?:Record<string,unknown>;ambientContext?:unknown}};
+  assert.equal(rawMaterialRead.material.ambientContext,undefined);
+  assert.equal(rawMaterialRead.material.attributionContext?.ownerIdentity,undefined);
 
-  // The pre-existing queued job must run cleanly and receive the confirmed ownerIdentity.
+  // AmbientContextResolver and the wrapped archiveReader expose live ambientContext separately.
+  const resolvedAmbient=node.featureServices.ambientContext.resolveForMaterial(matA.ref,matA.title);
+  assert.equal(resolvedAmbient?.ownerIdentity?.confirmed,true);
+  assert.equal(resolvedAmbient?.callParticipantContext?.knownPersonName,'陈明');
+  const readerRecords=await node.featureServices.archiveReader.evidence({ids:[anchorId]});
+  assert.equal(readerRecords[0]?.ambientContext?.ownerIdentity?.confirmed,true);
+  assert.equal(readerRecords[0]?.ambientContext?.callParticipantContext?.knownPersonName,'陈明');
+  assert.equal((readerRecords[0]?.attributionContext as Record<string,unknown>|undefined)?.ownerIdentity,undefined);
+  const readerMat=await node.featureServices.archiveReader.materialRead!({ref:matA.ref,offset:0,length:50});
+  assert.equal(readerMat.material.ambientContext?.ownerIdentity?.confirmed,true);
+  assert.equal(readerMat.material.ambientContext?.callParticipantContext?.knownPersonName,'陈明');
+
+  // The pre-existing queued job must run cleanly and receive the confirmed ownerIdentity
+  // strictly via the ambientContext side-channel (never inside attributionContext).
   const completed=await node.memoryPipeline.run(queued.id);
   assert.equal(completed.status,'completed');
   assert.equal(observedCalls,1);
+  assert.equal(observedAttribution?.ownerIdentity,undefined);
   assert.equal((observedOwnerIdentity as {canonicalName?:string}|undefined)?.canonicalName,'林舟');
+  assert.equal((observedCallContext as {knownPersonName?:string}|undefined)?.knownPersonName,'陈明');
+  assert.equal((observedTopLevelAmbient as AmbientContext|undefined)?.ownerIdentity?.canonicalName,'林舟');
+
+  // Persisted memory_batches rows must never store ambientContext or read-time identity fields.
+  const batchRows=node.store.db.prepare('SELECT json FROM memory_batches WHERE job_id=?').all(queued.id) as {json:string}[];
+  assert.ok(batchRows.length>=1);
+  for(const row of batchRows){
+    assert.equal(row.json.includes('"ambientContext"'),false);
+    assert.equal(row.json.includes('"ownerIdentity"'),false);
+  }
 
   // Formal owner declaration (ownerStatements) MUST still change the input fingerprint.
   const latestA=node.materials.get(matA.id)!;
