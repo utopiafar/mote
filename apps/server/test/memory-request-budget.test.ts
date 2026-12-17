@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {AgentResponseError,assembleHostContext,estimateSerializedTokens,resolveModelCapabilities,type QueryInput} from '@mote/agent';
-import {ProviderFailure} from '@mote/shared';
+import {ProviderFailure,type ContentHash} from '@mote/shared';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {resolveHostOutput} from '../../../packages/agent/dist/host/run-session.js';
@@ -90,7 +90,7 @@ test('OpenCode Go Memory fits a long recording through the HTTP transport guard 
 
 test('the serialized request fits exactly at its buffered boundary and fails before dispatch just above it',async t=>{
  const id=randomUUID(),record={id,capturedAt:at,appName:'Generated audio',deviceId:'generated',ocrText:'合成的原始录音🧪'.repeat(600),provenance:{sourceId:'generated-budget',externalId:'generated-original',layer:'original',document:{recordedAt:at,contentRole:'transcript',timeBasis:'recorded'}}};
- const member:MemoryWorkMember={key:'a'.repeat(64),id,offset:0,length:record.ocrText.length,fingerprint:'b'.repeat(64),contextTime:at,state:'pending',memoryIds:[]};
+ const member:MemoryWorkMember={key:'a'.repeat(64),anchorKey:'a'.repeat(64) as ContentHash,id,offset:0,length:record.ocrText.length,fingerprint:'b'.repeat(64),contextTime:at,state:'pending',memoryIds:[]};
  const input:QueryInput={question:'Independently inspect the complete generated recording.',skill:'memory-strategy',responseMode:'memory-extraction',contextTime:at,evidenceIds:[id],evidenceRanges:[{id,offset:0,length:record.ocrText.length}],evidenceReadRanges:[{id,offset:0,length:record.ocrText.length}],taskContext:{turns:[],memoryWork:{members:[member],contextMembers:[],authorizedMembers:[member],history:[],workContract:'range-evaluation@1',instruction:memoryWorkInstruction([member])}}};
  const bridge=await startBridge({search:async()=>[],timeline:async()=>({items:[],nextCursor:null}),evidence:async()=>[record],activity:async()=>({}),devices:async()=>[]},input);t.after(()=>bridge.close());
  const assembled=assembleHostContext(input,bridge.seedEvidence,65536);

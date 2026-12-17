@@ -5,13 +5,13 @@ import {
   documentSchema,
   fileEvidenceSchema,
   fileViewSchema,
-  hasMeaningfulAttribution,
   isNonEmptyAmbientContext,
   recordMetadataSchema,
   sourceContentTime,
   sourceMetadataSchema,
   stateSeriesSchema,
 } from '@mote/shared';
+import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {projectEvidencePresentation} from './evidence-ledger.js';
 import {displayTime} from './time.js';
 import type {ContextRecord} from './types.js';

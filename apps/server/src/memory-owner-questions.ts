@@ -37,7 +37,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
     const job=continuations.read(scope.continuationId);if(job.status==='cancelled')return false;
     continuations.assertCurrent(scope.continuationId,scope.currentRef!,scope.currentEvidenceIds??[]);return true;
    }
-   const current=continuations.scope(scope.jobId,scope.batchId,scope.member.key);
+   const current=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey);
    return current.member.fingerprint===scope.member.fingerprint&&current.member.materialRef===scope.member.materialRef;
   }catch{return false;}
  };
@@ -55,7 +55,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
     results[i]=validateOne(record);
    }else{
     batchIndices.push(i);
-    batchRequests.push({jobId:scope.jobId,batchId:scope.batchId,key:scope.member.key,fingerprint:scope.member.fingerprint,materialRef:scope.member.materialRef});
+    batchRequests.push({jobId:scope.jobId,batchId:scope.batchId,key:scope.member.anchorKey,fingerprint:scope.member.fingerprint,materialRef:scope.member.materialRef});
    }
   }
   if(batchRequests.length){
@@ -68,7 +68,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   answer:async(record,reply):Promise<OwnerQuestionAnswer>=>{
    if(reply.action==='unknown')return {kind:'closed',outcome:moteText('归属仍然未知，本次评估已结束；原始资料继续保留。')};
    if(reply.choiceId)return {kind:'continued',continuationId:'prepared'};
-   const scope=context(record),current=continuations.scope(scope.jobId,scope.batchId,scope.member.key);
+   const scope=context(record),current=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey);
    const parse=(result:QueryResult)=>interpretation.parse(JSON.parse(result.answer.trim().replace(/^```(?:json)?\s*\n?/,'').replace(/\n?```$/,'')));
    const result=await query({executionLane:'interactive',responseMode:'other',modelProfileId:current.job.modelProfileId,modelOverride:current.job.modelOverride,
     structuredAnswer:{allowBare:true,instructions:'Return ONLY {"disposition":"resolved"}, {"disposition":"unknown"}, or {"disposition":"followup","prompt":"..."} directly as one JSON object.'},
@@ -82,9 +82,9 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
   },
   commit:(record,reply,prepared)=>{
    const scope=context(record);
-   if(prepared.kind==='closed'){continuations.closeGap(scope.jobId,scope.batchId,scope.member.key);return prepared;}
+   if(prepared.kind==='closed'){continuations.closeGap(scope.jobId,scope.batchId,scope.member.anchorKey);return prepared;}
    if(prepared.kind==='followup')return prepared;
-   const prior=continuations.scope(scope.jobId,scope.batchId,scope.member.key),ref=scope.member.materialRef;
+   const prior=continuations.scope(scope.jobId,scope.batchId,scope.member.anchorKey),ref=scope.member.materialRef;
    if(!ref)throw new StoreError('Memory continuation requires a current material',409);
    const old=materials.get(ref);if(!old)throw new StoreError('Material no longer available',409);
    const affected=continuations.read(scope.jobId).batches.flatMap(batch=>batch.evidenceRanges.filter(range=>store.db.prepare('SELECT material_id FROM material_evidence WHERE id=?').get(range.id)?.material_id===old.id).map(range=>({...range,blockId:String(store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(range.id)!.block_id)})));
@@ -101,7 +101,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    scope.continuationId=raw.id;scope.currentRef=updated.ref;scope.currentEvidenceIds=evidenceIds;
    record.question.materialRef=updated.ref;
    record.question.evidence=record.question.evidence.map(span=>{const block=String(store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(span.id)?.block_id);return {...span,id:currentByBlock.get(block)??span.id,ref:updated.ref};});
-   continuations.link(scope.jobId,scope.batchId,raw,scope.member.key);
+   continuations.link(scope.jobId,scope.batchId,raw,scope.member.anchorKey);
    linkOperationParent(store,'memory:'+scope.jobId,'memory:'+raw.id);
    const direct=prior.strategy?.review===null;
    return {kind:'continued',continuationId:'memory:'+raw.id,outcome:direct?moteText('回答已保存到这份资料。相关范围将重新提取并校验。'):moteText('回答已保存到这份资料。相关范围将重新提取并独立复核。')};
@@ -126,9 +126,10 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    const existing=findActiveQuestion({materialId:material.id,state:['open','deferred']});
    if(existing)return existing.id;
    const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare('SELECT 1 FROM material_evidence WHERE id=?').get(id));
-   const created=questions.create(provider,{key:member.key,operationId:'memory:'+job.id,workId:'memory:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
+   const {draftCacheKey:_draft,ambientContext:_ambient,...persistedMember}=member;
+   const created=questions.create(provider,{key:member.anchorKey,operationId:'memory:'+job.id,workId:'memory:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
     prompt:question.prompt,reason:question.reason??member.reason,evidence:question.evidence.map(span=>({...span,ref:member.materialRef})),choices:question.choices,
-    dependencyIds,context:{jobId:job.id,batchId,member}});
+    dependencyIds,context:{jobId:job.id,batchId,member:persistedMember}});
    return created.id;
   },
   pending:jobId=>Boolean(findActiveQuestion({operationId:'memory:'+jobId,state:['open','deferred']}))

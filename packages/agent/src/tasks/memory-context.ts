@@ -51,7 +51,7 @@ export function compactMemoryTaskContext(task:Record<string,unknown>):Record<str
  if(totalMembers<3){
   const inlineMember=(value:any)=>{
    if(!value||typeof value!=='object')return value;
-   const {fingerprint:_fingerprint,state,memoryIds,...rest}=value;
+   const {fingerprint:_fingerprint,anchorKey:_anchorKey,draftCacheKey:_draftCacheKey,state,memoryIds,...rest}=value;
    return {...rest,key:mapped(rest.key,aliases),...(Array.isArray(rest.contextRefs)?{contextRefs:rest.contextRefs.map((ref:unknown)=>mapped(ref,aliases))}:{}),...(state&&state!=='pending'?{state}:{}),...(memoryIds?.length?{memoryIds}:{})};
   };
   const history=Array.isArray(w.history)?w.history.map((h:any)=>({...h,targets:h.targets?.map(inlineMember),contextMembers:h.contextMembers?.map(inlineMember)})):w.history;
@@ -73,7 +73,7 @@ export function compactMemoryTaskContext(task:Record<string,unknown>):Record<str
   if(!value||typeof value!=='object'||value.memberRef)return value;
   // Fingerprints and scheduling state remain in the host's canonical vectors.
   // Exact source/time/declaration tuples are shared only within this envelope.
-  const {materialRef,sourceId,contextTime,attributionContextRef,fingerprint:_fingerprint,state,memoryIds,...range}=value;
+  const {materialRef,sourceId,contextTime,attributionContextRef,fingerprint:_fingerprint,anchorKey:_anchorKey,draftCacheKey:_draftCacheKey,state,memoryIds,...range}=value;
   const context={materialRef,sourceId,contextTime,attributionContextRef},serialized=JSON.stringify(context);
   let ref=commonKeys.get(serialized);if(!ref){ref='context_'+commonKeys.size;commonKeys.set(serialized,ref);commonContexts[ref]=context;}
   return {...range,commonContextRef:ref,...(state&&state!=='pending'?{state}:{}),...(memoryIds?.length?{memoryIds}:{})};

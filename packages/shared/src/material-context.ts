@@ -88,7 +88,3 @@ export type AmbientContext=z.infer<typeof ambientContextSchema>;
 export function isNonEmptyAmbientContext(context:AmbientContext|undefined):context is AmbientContext {
   return Boolean(context&&(context.ownerIdentity!==undefined||Boolean(context.voiceprintSpeakers?.length)||context.callParticipantContext!==undefined));
 }
-
-export function hasMeaningfulAttribution(context:AttributionContext|undefined):boolean {
-  return Boolean(context&&(context.basis!=='default'||context.correction||context.sourceDeclaration||context.materialDeclarations||context.declarations||context.ownerStatements||context.importDeclarations||context.importStatements||context.sourceContextDeclarations?.length||context.sourceContextStatements?.length||context.recordContextDeclarations?.length||context.recordContextStatements?.length));
-}
