@@ -9,8 +9,9 @@ const embedParams = (() => {
   return merged;
 })();
 
-if (embedParams.get('embed') === 'mobile') {
-  try { sessionStorage.setItem('mote.embed', 'mobile'); } catch {}
+const embedMode = embedParams.get('embed');
+if (embedMode === 'mobile' || embedMode === 'shell') {
+  try { sessionStorage.setItem('mote.embed', embedMode); } catch {}
 }
 const embedTheme = embedParams.get('theme');
 if (embedTheme === 'light' || embedTheme === 'dark') {
@@ -23,10 +24,16 @@ if (embedTheme === 'light' || embedTheme === 'dark') {
   } catch {}
 }
 try {
-  if (sessionStorage.getItem('mote.embed') === 'mobile') {
-    document.documentElement.dataset.embed = 'mobile';
+  const savedEmbed = sessionStorage.getItem('mote.embed');
+  if (savedEmbed === 'mobile' || savedEmbed === 'shell') {
+    document.documentElement.dataset.embed = savedEmbed;
   }
 } catch {}
+const nativePlatform = (typeof window !== 'undefined' ? (window as { moteNative?: { platform?: unknown } }).moteNative?.platform : undefined);
+if (nativePlatform === 'android' || nativePlatform === 'ios') {
+  document.documentElement.dataset.nativePlatform = nativePlatform;
+  if (!document.documentElement.dataset.embed) document.documentElement.dataset.embed = 'shell';
+}
 
 const embedLang = embedParams.get('lang');
 const preference = getLanguagePreference();

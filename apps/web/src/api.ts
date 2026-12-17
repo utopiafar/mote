@@ -5,6 +5,9 @@ import { moteText, getLocale } from '@mote/shared/i18n';
 import type {RecordMetadata, SourceMetadata, OcrResult, CaptureRecord} from '@mote/shared';
 export interface Connection {
   token: string;
+  /** Optional normalized http(s) origin supplied by `window.moteNative` when
+   * running from the embedded offline mobile Web bundle. */
+  baseUrl?: string;
   /** Browser-only expiry for a persisted management session; the server token is unchanged. */
   expiresAt?: number;
   /** Maximum deadline imposed by the shared native/server session. */
@@ -275,16 +278,27 @@ export function createApi(connection: Connection, onUnauthorized?: () => void, i
     if (!path.startsWith('/api/') || path.includes('\\') || /[\r\n\t]/.test(path)) {
       throw new Error(moteText("管理请求必须使用当前服务的 API 路径。"));
     }
+    const explicitBase = connection.baseUrl ? (() => {
+      try {
+        const parsed = new URL(connection.baseUrl.trim());
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) return null;
+        return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+      } catch { return null; }
+    })() : '';
+    if (explicitBase === null) {
+      throw new Error(moteText("管理请求必须使用当前服务的 API 路径。"));
+    }
+    const targetUrl = explicitBase ? `${explicitBase}${path}` : path;
     const started=performance.now(),route=routeCategory(path),method=(init.method??'GET').toUpperCase();
     const lane=classifyRequestLane(path,method);
     const gate=lane==='media'?mediaGate:lane==='bulk'?bulkGate:undefined;
     const release=gate?await gate.acquire(signal??undefined):undefined;
     log('api.request_started','debug',{route,method});
     let response:Response;
-    try { response = await fetch(path, {
+    try { response = await fetch(targetUrl, {
       ...init,
       redirect: "error",
-      credentials: path.startsWith("/api/files/") ? "same-origin" : "omit",
+      credentials: !explicitBase && path.startsWith("/api/files/") ? "same-origin" : "omit",
       signal,
       headers: {
         "Accept-Language": getLocale(),

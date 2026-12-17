@@ -1,6 +1,7 @@
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import {ApiError,type Api,type ConditionalReadResult} from './api';
-export type ResourceSnapshot<T>={data?:T;error?:unknown;loading:boolean;settled?:number};
+import {isCacheableApiPath,offlineSwrCache,type OfflineSwrCache} from './offline-cache';
+export type ResourceSnapshot<T>={data?:T;error?:unknown;loading:boolean;settled?:number;stale?:boolean};
 
 export const FEATURE_INVENTORY_POLL_MS=60_000;
 /** Which cached reads belong to each owner-visible navigation revision. A
@@ -30,9 +31,20 @@ export function isNavManagedCollectionKey(key:string):boolean{
  * cannot publish, even when the underlying transport ignores cancellation. */
 export class Resource<T>{
  private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private settled=0;private dirty=true;private followup=false;private etag?:string;
- private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;
- constructor(readonly key:string,private api:Api,private isNavManaged:()=>boolean=()=>false){}
+ private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;private hydrated=false;
+ constructor(readonly key:string,private api:Api,private isNavManaged:()=>boolean=()=>false,private persist?:{scope:string;store:OfflineSwrCache}){}
  getSnapshot=()=>this.snapshot;
+ private hydrateFromCache(){
+  if(this.hydrated||this.snapshot.data!==undefined||!this.persist||!isCacheableApiPath(this.key))return;
+  this.hydrated=true;
+  const {scope,store}=this.persist;
+  const generation=this.generation;
+  void store.get<T>(scope,this.key).then(hit=>{
+   if(!hit||this.generation!==generation||this.snapshot.data!==undefined)return;
+   if(hit.etag&&!this.etag)this.etag=hit.etag;
+   this.publish({...this.snapshot,data:hit.data,stale:true});
+  }).catch(()=>{});
+ }
  subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.dirty&&!this.controller)this.refresh();return()=>{this.listeners.delete(listener);if(!this.listeners.size){const keepFresh=!this.controller&&!this.followup&&this.isNavManaged()&&isNavManagedCollectionKey(this.key)&&this.snapshot.data!==undefined&&this.snapshot.error===undefined;if(!keepFresh)this.dirty=true;this.followup=false;}if(!this.listeners.size&&this.controller){this.controller.abort();this.controller=undefined;this.generation++;this.dirty=true;this.snapshot={...this.snapshot,loading:false};}};};
  get observed(){return this.listeners.size>0;}
  poll=(interval:number)=>{this.pollers.set(interval,(this.pollers.get(interval)??0)+1);this.schedule();return()=>{const count=this.pollers.get(interval)??0;if(count<=1)this.pollers.delete(interval);else this.pollers.set(interval,count-1);this.schedule();};};
@@ -40,10 +52,10 @@ export class Resource<T>{
  // Change notifications are hints, not ownership changes. Let a slow read finish
  // and coalesce all in-flight hints into one follow-up instead of starving it.
  invalidate(retire=false){
-  if(retire){this.controller?.abort();this.controller=undefined;this.generation++;this.followup=false;this.etag=undefined;this.publish({loading:this.observed});}
+  if(retire){this.controller?.abort();this.controller=undefined;this.generation++;this.followup=false;this.etag=undefined;this.hydrated=true;this.publish({loading:this.observed});if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.delete(this.persist.scope,this.key);}
   this.dirty=true;if(!this.observed)return;if(this.controller){this.followup=true;return;}this.refresh();
  }
- refresh=()=>{this.controller?.abort();const controller=new AbortController(),generation=++this.generation;this.controller=controller;this.dirty=false;this.followup=false;const conditionalEtag=this.snapshot.data!==undefined?this.etag:undefined;this.publish({...this.snapshot,error:undefined,loading:true});
+ refresh=()=>{this.controller?.abort();const controller=new AbortController(),generation=++this.generation;this.controller=controller;this.dirty=false;this.followup=false;const conditionalEtag=this.snapshot.data!==undefined?this.etag:undefined;this.publish({...this.snapshot,error:undefined,loading:true});this.hydrateFromCache();
   const read:Promise<ConditionalReadResult<T>>=typeof this.api.requestConditional==='function'
    ?this.api.requestConditional<T>(this.key,{signal:controller.signal,...(conditionalEtag?{etag:conditionalEtag}:{})})
    :this.api.request<T>(this.key,{signal:controller.signal}).then(data=>({status:200,data}));
@@ -55,21 +67,29 @@ export class Resource<T>{
     return;
    }
    this.etag=result.etag;this.publish({data:result.data,loading:false,settled:++this.settled});
-  }).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){const revoked=error instanceof ApiError&&[401,403,404,410].includes(error.status);if(revoked)this.etag=undefined;this.dirty=true;this.publish({...(revoked?{}:this.snapshot),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
+   if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.set(this.persist.scope,this.key,result.data,result.etag);
+  }).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){const revoked=error instanceof ApiError&&[401,403,404,410].includes(error.status);if(revoked){this.etag=undefined;if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.delete(this.persist.scope,this.key);}this.dirty=true;this.publish({...(revoked?{}:{...this.snapshot,...(this.snapshot.data!==undefined?{stale:true}:{})}),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
  };
  private publish(value:ResourceSnapshot<T>){this.snapshot=value;this.listeners.forEach(listener=>listener());}
 }
 export class ResourceCache {
  private entries=new Map<string,Resource<unknown>>();
  private navManaged=false;
- constructor(private api:Api){}
+ private persist?:{scope:string;store:OfflineSwrCache};
+ constructor(private api:Api,options?:{cacheScope?:string;persistentCache?:OfflineSwrCache}){
+  const store=options?.persistentCache??(typeof indexedDB!=='undefined'?offlineSwrCache:undefined);
+  if(store&&options?.cacheScope)this.persist={scope:options.cacheScope,store};
+ }
+ setCacheScope(scope:string|undefined,store:OfflineSwrCache|undefined=typeof indexedDB!=='undefined'?offlineSwrCache:undefined){
+  this.persist=scope&&store?{scope,store}:undefined;
+ }
  get isNavManaged():boolean{return this.navManaged;}
  setNavManaged(active:boolean){this.navManaged=active;}
- get<T>(key:string):Resource<T>{let entry=this.entries.get(key);if(!entry){for(const [old,value] of this.entries){if(this.entries.size<100)break;if(!value.observed)this.entries.delete(old);}entry=new Resource(key,this.api,()=>this.navManaged);this.entries.set(key,entry);}return entry as Resource<T>;}
+ get<T>(key:string):Resource<T>{let entry=this.entries.get(key);if(!entry){for(const [old,value] of this.entries){if(this.entries.size<100)break;if(!value.observed)this.entries.delete(old);}entry=new Resource(key,this.api,()=>this.navManaged,this.persist);this.entries.set(key,entry);}return entry as Resource<T>;}
  invalidate(matches:(key:string)=>boolean,retire=false){for(const [key,entry] of this.entries)if(matches(key))entry.invalidate(retire);}
  /** Drop this owner's cached entries. Used when an authenticated owner
   * changes; a later reader must not resolve an old owner's page from cache. */
- clear(){this.navManaged=false;this.entries.clear();}
+ clear(){this.navManaged=false;this.entries.clear();if(this.persist)void this.persist.store.clearScope(this.persist.scope);}
 }
 const caches=new WeakMap<Api,ResourceCache>();
 export function resources(api:Api){let cache=caches.get(api);if(!cache){cache=new ResourceCache(api);caches.set(api,cache);}return cache;}

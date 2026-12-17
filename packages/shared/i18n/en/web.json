@@ -3334,5 +3334,6 @@
   "确认本人身份「{0}」后，可减少 {1} 条身份确认问题并自动匹配通话声纹。": "Confirm owner identity “{0}” to resolve {1} identity questions and enable call voiceprint matching.",
   "确认本人身份后，可减少 {0} 条身份确认问题并自动匹配通话声纹。": "Confirm your owner identity to resolve {0} identity questions and enable call voiceprint matching.",
   "一键确认": "Confirm now",
-  "去设置调整": "Adjust in Settings"
+  "去设置调整": "Adjust in Settings",
+  "当前处于离线状态，正在显示本地缓存内容。": "You are offline. Showing locally cached content."
 }
