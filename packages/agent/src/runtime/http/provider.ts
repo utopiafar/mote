@@ -1,5 +1,5 @@
 import {isDeepStrictEqual} from 'node:util';
-import type {Cancellation} from '@mote/plugin-api/contracts';
+import type {Cancellation} from '@mote/shared/plugin-contracts';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {ProviderFailure, errorDiagnostics} from '@mote/shared';
 import {AgentNotConfiguredError, AgentProviderError, AgentResponseError, AgentTimeoutError, type AgentOptions} from '../../types.js';

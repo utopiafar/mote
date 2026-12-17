@@ -2,7 +2,7 @@ import {Context} from '@deepseek-ai/cordis';
 import {FeatureRegistry,type FeatureManifest,type FeatureSurface} from '@mote/shared';
 import type {FastifyInstance} from 'fastify';
 import {collectorIngressWrite} from '../ingress.js';
-import {PluginResourceScope} from '@mote/plugin-host';
+import {PluginResourceScope} from '../runtime-scope.js';
 import type {HostContributionDescriptor} from '../feature-inventory.js';
 import {createNavState,navStateFromContext,registerNavStateRoutes} from '../nav-state.js';
 import type {EvidenceStore as Store} from '../evidence-store.js';

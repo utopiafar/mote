@@ -1,7 +1,7 @@
 import {modelPrompt} from '../model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,createHostReportFiles,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
 import {ProviderFailure,errorDiagnostics,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';

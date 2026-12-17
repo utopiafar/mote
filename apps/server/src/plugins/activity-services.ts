@@ -1,5 +1,5 @@
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import {ActivityProjection,registerActivity} from '../activity.js';
 import {registerOperations} from '../operations.js';
 import {StoreError} from '../evidence-store.js';

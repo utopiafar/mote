@@ -1,6 +1,6 @@
-import type {PluginScope} from '@mote/plugin-api/contracts';
-import type {HostScope} from '@mote/plugin-host';
-import {stateLimits,type StateLimits} from '@mote/plugin-api';
+import type {PluginScope} from '@mote/shared/plugin-contracts';
+import type {HostScope} from '../runtime-scope.js';
+import {stateLimits,type StateLimits} from '@mote/shared/plugin-contracts';
 import {EvidenceStore as Store,StoreError} from '../evidence-store.js';
 import type {SourceStore} from '../sources.js';
 import type {FileStore} from '../files.js';

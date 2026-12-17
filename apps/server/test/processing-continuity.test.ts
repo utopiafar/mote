@@ -9,7 +9,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ProcessingFailure,ProcessingRuntime,type ProcessingLane} from '../src/processing-runtime.js';
 import {MaterialConsumerRegistry} from '../src/material-consumers.js';
 import {SourcePipelineRegistry} from '../src/source-pipelines.js';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../src/runtime-scope.js';
 import {EXECUTION_POLICIES} from '../src/execution-policy.js';
 import {ExecutionEngine,ExecutionFailure} from '../src/execution-engine.js';
 import type {Context} from '@deepseek-ai/cordis';

@@ -60,11 +60,7 @@ export function selectScopes(paths) {
     if (path.startsWith('apps/desktop/')) { add('desktop', 'i18n'); continue; }
     if (path.startsWith('apps/android/')) { add('android', 'i18n'); continue; }
     if (path.startsWith('apps/ios/')) { add('ios'); continue; }
-    // Public plugin API/host changes follow their real workspace consumers:
-    // Shared/Agent/Web/Desktop import or depend on the API; the host is consumed
-    // by Central. Keep server shards and tooling without Android/heavy fallback.
-    if (path.startsWith('packages/plugin-api/')) { add('shared', 'agent', 'server', 'web', 'desktop', 'tooling'); broadServer = true; continue; }
-    if (path.startsWith('packages/plugin-host/')) { add('server', 'tooling'); broadServer = true; continue; }
+    // Shared plugin contracts live in packages/shared; server runtime scope lives in apps/server.
     if (path.startsWith('packages/shared/') || path.startsWith('protocol/')) {
       add('shared', 'agent', 'server', 'web', 'desktop', 'android', 'ios', 'i18n'); broadServer = true; continue;
     }

@@ -5,7 +5,7 @@ import type {
   ServiceBinding,
   ServiceLease,
   ServiceRef,
-} from '@mote/plugin-api/contracts';
+} from '@mote/shared/plugin-contracts';
 
 export interface DirectScope extends PluginScope {
   stop(reason?: unknown): void;

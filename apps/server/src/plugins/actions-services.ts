@@ -1,4 +1,4 @@
-import type {StopReason} from '@mote/plugin-api/contracts';
+import type {StopReason} from '@mote/shared/plugin-contracts';
 import type {FastifyInstance} from 'fastify';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import {StoreError} from '../evidence-store.js';

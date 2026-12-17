@@ -11,13 +11,13 @@ import type {ActionPluginCapability,PluginConfigurationField,PluginReleasePrevie
 import {
   packageManifestSchema, PluginContractError,
   type ManifestDependency, type PackageManifest,
-} from '@mote/plugin-api';
+} from '@mote/shared/plugin-contracts';
 import {StoreError} from './evidence-store.js';
 import {assertNoNativeAddons} from './plugins/plugin-guardrails.js';
 import {isOfficialLocalPluginRepository,officialLocalPluginEntry,type OfficialPluginCatalogEntry} from './official-plugin-catalog.js';
 export type {OfficialPluginCatalogEntry};
 
-/** The one current package Manifest is owned by @mote/plugin-api. This wrapper
+/** The one current package Manifest is owned by @mote/shared/plugin-contracts. This wrapper
  * adds host-validated action declarations; the archive/source identity remains
  * in the resolver below. */
 export type PluginManifest = Omit<PackageManifest,'actionCapabilities'> & {actionCapabilities?:readonly ActionPluginCapability[]};

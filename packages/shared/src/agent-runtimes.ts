@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {availabilitySchema, instanceIdentitySchema, serviceBindingSchema, serviceRefSchema, type ContractSchema} from '@mote/plugin-api/contracts';
+import {availabilitySchema, instanceIdentitySchema, serviceBindingSchema, serviceRefSchema, type ContractSchema} from './plugin-contracts/index.js';
 
 /** Current format only. These schemas contain selections/references, never launch code or credentials. */
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);

@@ -1,5 +1,5 @@
 import {historyEvidenceDependencies} from '../conversation-lineage.js';
-import type {PluginLifecycle,StopReason} from '@mote/plugin-api/contracts';
+import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {ContextReader,QueryInput} from '@mote/agent';
 import type {ConversationSettings,QueryResult} from '@mote/shared';
 import {QueryRuns,type QueryWork} from '../query-runs.js';

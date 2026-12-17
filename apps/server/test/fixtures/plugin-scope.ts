@@ -1,6 +1,6 @@
 import type {TestContext} from 'node:test';
 import {Context} from '@deepseek-ai/cordis';
-import {PluginResourceScope,type HostScope} from '@mote/plugin-host';
+import {PluginResourceScope,type HostScope} from '../../src/runtime-scope.js';
 
 let sequence=0;
 

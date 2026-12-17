@@ -34,7 +34,6 @@
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.0.4",
-    "@mote/plugin-api": "0.1.0",
     "@mote/shared": "0.1.0",
     "eventsource-parser": "3.1.1"
   },

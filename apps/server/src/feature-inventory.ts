@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import type {FeatureCapability,FeatureComponent,FeatureInventory,FeatureManifest,FeatureRequirement} from '@mote/shared';
-import type {ManifestContribution} from '@mote/plugin-api';
-import type {PluginSnapshot} from '@mote/plugin-api/contracts';
+import type {ManifestContribution} from '@mote/shared/plugin-contracts';
+import type {PluginSnapshot} from '@mote/shared/plugin-contracts';
 
 /** One live capability owned by a host contribution. Route, upload, command
  * and connector capabilities carry the availability their owning host reports;

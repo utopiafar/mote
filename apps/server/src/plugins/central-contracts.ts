@@ -1,4 +1,4 @@
-import {serviceContract, type ReplacementPolicy} from '@mote/plugin-api/contracts';
+import {serviceContract, type ReplacementPolicy} from '@mote/shared/plugin-contracts';
 import type {QueryInput} from '@mote/agent';
 import type {CaptureInput, InsightSnapshot, QueryResult} from '@mote/shared';
 import type {CaptureRead, CaptureContextRead, MaterialRead, MemoryRead, MemoryInputSelection, MemoryRecordRead} from '../evidence-read-ports.js';

@@ -194,6 +194,7 @@ export function createLocalImageProcessing(dependencies:LocalImageProcessingDepe
       if(activation.disposed||!enabled())throw new StoreError('Local image activation is unavailable',503);
       activation.accepting=true;
       current=activation;
+      config?.onReconfigure(async()=>{await serial(()=>update(activation.controller.signal,true));});
     },
   } as Plugin<BundledCordisConfig>;
 

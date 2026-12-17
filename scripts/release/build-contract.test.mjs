@@ -37,7 +37,7 @@ test('workspace libraries stay aligned with tsconfig.base.json and pretest build
   assert.equal(agentPkg.devDependencies['@types/node'], rootPkg.devDependencies['@types/node']);
   assert.equal(agentPkg.scripts.build, 'tsc -b --stopBuildOnErrors');
 
-  for (const pkgPath of ['packages/plugin-api/package.json', 'packages/plugin-host/package.json', 'packages/shared/package.json']) {
+  for (const pkgPath of ['packages/shared/package.json']) {
     const pkg = readJson(pkgPath);
     assert.equal(pkg.scripts.pretest, 'npm run build', `${pkgPath} must build before running tests`);
   }
@@ -61,14 +61,12 @@ test('@mote/shared exports expose uniform ESM/CJS conditions and matching typesV
 
 test('server, web, and desktop scripts align build dependencies and incremental contracts', () => {
   const serverPkg = readJson('apps/server/package.json');
-  assert.match(serverPkg.scripts.predev, /packages\/plugin-host/, 'server predev must build plugin-host');
   assert.match(serverPkg.scripts.predev, /packages\/agent/, 'server predev must build agent');
   assert.equal(serverPkg.scripts.build, 'tsc -b --stopBuildOnErrors && node scripts/build-assets.mjs');
 
   const webPkg = readJson('apps/web/package.json');
   assert.ok(webPkg.devDependencies?.['@mote/agent'], '@mote/web tests import @mote/agent');
-  assert.ok(webPkg.devDependencies?.['@mote/plugin-host'], '@mote/web tests import @mote/plugin-host');
-  assert.match(webPkg.scripts.pretest ?? '', /packages\/plugin-host.*packages\/agent/, '@mote/web pretest must prepare library outputs');
+  assert.match(webPkg.scripts.pretest ?? '', /packages\/agent/, '@mote/web pretest must prepare library outputs');
 
   const desktopPkg = readJson('apps/desktop/package.json');
   assert.doesNotMatch(desktopPkg.scripts.build, /rmSync/, '@mote/desktop build must preserve incremental tsbuildinfo');

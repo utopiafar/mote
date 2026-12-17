@@ -19,7 +19,7 @@ import {z} from 'zod';
 import {ProviderFailure,fileProcessingSchema,transcriptSchema,diarizationSchema,type AttributionContext,type CaptureRecord,type FileProcessingSettings,type Transcript,type Diarization,filePolicySchema,fileTypePattern,type FilePolicy,type ProcessingService} from '@mote/shared';
 import type {ContextRecord,QueryInput} from '@mote/agent';
 import type {Plugin} from '@deepseek-ai/cordis';
-import type {HostScope} from '@mote/plugin-host';
+import type {HostScope} from './runtime-scope.js';
 import {FileStore} from './files.js';
 import {StoreError,sha256,type EvidenceStore} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';

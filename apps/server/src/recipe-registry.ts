@@ -1,4 +1,4 @@
-import {PluginEpochs,type HostScope} from '@mote/plugin-host';
+import {PluginEpochs,type HostScope} from './runtime-scope.js';
 import {z} from 'zod';
 import {
   freezeRecipe,parseRecipeDefinition,recipeFingerprint,recipeIdentifierSchema,

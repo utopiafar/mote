@@ -1,4 +1,4 @@
-import type {PluginResourceScope} from '@mote/plugin-host';
+import type {PluginResourceScope} from './runtime-scope.js';
 import {
  ideasIgnoreAllInputSchema,ideasQuerySchema,ideasViewSchema,sourceContentTime,
  type AutoArchivedItem,type IdeaAction,type IdeaItem,type IdeasIgnoreAllInput,type IdeasIgnoreAllResult,type IdeasView,type OperationState,type OwnerIdentityNotice,type QueryScope,type StartedIdea,

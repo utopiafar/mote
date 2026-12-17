@@ -9,7 +9,7 @@ import {gzipSync} from 'node:zlib';
 import {once,getEventListeners} from 'node:events';
 import {createConnection} from 'node:net';
 import Fastify,{type FastifyRequest} from 'fastify';
-import {PluginHost,type HostScope} from '@mote/plugin-host';
+import {PluginHost,type HostScope} from '../src/runtime-scope.js';
 import {captureSchema} from '@mote/shared';
 import {ConfigService} from '../src/config-service.js';
 import {buildApp} from '../src/app.js';

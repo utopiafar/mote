@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../src/runtime-scope.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {createVaultPlatformAssembly} from '../src/plugins/vault-platform.js';
 

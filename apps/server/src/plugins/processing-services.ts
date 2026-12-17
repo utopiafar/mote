@@ -1,7 +1,7 @@
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import type {FastifyInstance} from 'fastify';
-import type {StopReason} from '@mote/plugin-api/contracts';
-import type {HostScope} from '@mote/plugin-host';
+import type {StopReason} from '@mote/shared/plugin-contracts';
+import type {HostScope} from '../runtime-scope.js';
 import {schedulePeriodicTask} from '../periodic-poller.js';
 import type {ModelSettings} from '@mote/shared/models';
 import type {ConfigService} from '../config-service.js';

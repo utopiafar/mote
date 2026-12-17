@@ -1,4 +1,4 @@
-import type {PluginErrorCode,PluginScope} from '@mote/plugin-api/contracts';
+import type {PluginErrorCode,PluginScope} from '@mote/shared/plugin-contracts';
 
 export class PluginHostError extends Error {
   constructor(readonly code: PluginErrorCode) { super('Plugin host operation is unavailable'); this.name = 'PluginHostError'; }
@@ -124,3 +124,5 @@ export class PluginResourceScope {
     if (errors.length) throw new AggregateError(errors, this.errorMessage);
   }
 }
+
+export * from './runtime-host.js';

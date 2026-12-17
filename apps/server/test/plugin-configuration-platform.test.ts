@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {setImmediate} from 'node:timers/promises';
 import {parse,stringify} from 'yaml';
 import {z} from 'zod';
-import {PluginHost} from '@mote/plugin-host';
+import {PluginHost} from '../src/runtime-scope.js';
 import {createConfigurationPlatform} from '../src/plugins/configuration-platform.js';
 import {defaultModelSettings} from '../src/model-settings.js';
 import {ExecutionSettings,executionSettingsObjectSchema,executionSettingsSchema} from '../src/execution-settings.js';

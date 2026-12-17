@@ -9,7 +9,7 @@ import {registerAssistantOnboardingRoutes} from '../assistant-onboarding-routes.
 import {StoreError} from '../evidence-store.js';
 import type {InsightServices} from '../plugins/insight-services.js';
 import type {FeatureRoute} from './index.js';
-import {PluginHostError} from '@mote/plugin-host';
+import {PluginHostError} from '../runtime-scope.js';
 
 /** The domain activation supplies its route alongside its lifecycle. */
 export function insightFeature(service:InsightServices):FeatureRoute {

@@ -1,6 +1,6 @@
-import type {StateLimits,StateStore} from '@mote/plugin-api';
+import type {StateLimits,StateStore} from '@mote/shared/plugin-contracts';
 import type {TestContext} from 'node:test';
-import type {HostScope} from '@mote/plugin-host';
+import type {HostScope} from '../../src/runtime-scope.js';
 import {StoreError,type EvidenceStore as Store} from '../../src/evidence-store.js';
 import {createVaultInstanceState,InstanceState} from '../../src/plugin-instance-state-storage.js';
 import {createVaultPluginControlStore} from '../../src/plugin-control-storage.js';

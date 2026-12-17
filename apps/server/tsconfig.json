@@ -17,12 +17,6 @@
       "path": "../../packages/agent"
     },
     {
-      "path": "../../packages/plugin-api"
-    },
-    {
-      "path": "../../packages/plugin-host"
-    },
-    {
       "path": "../../packages/shared"
     }
   ]

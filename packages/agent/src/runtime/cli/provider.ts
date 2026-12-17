@@ -4,7 +4,7 @@ import {mkdir, mkdtemp, realpath, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import type {Cancellation} from '@mote/plugin-api/contracts';
+import type {Cancellation} from '@mote/shared/plugin-contracts';
 import {errorDiagnostics, ProviderFailure, type FailureDiagnostics, type TokenUsage} from '@mote/shared';
 import type {ModelReasoningEffort} from '@mote/shared/models';
 import {ActiveExecutionBudget, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS} from '../../active-budget.js';

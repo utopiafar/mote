@@ -2,7 +2,7 @@ import {
   hostKinds,
   type ContributionSurface, type HostKind, type ManifestContribution, type ManifestDependency,
   type ManifestProvider, type PackageManifest, type RuntimeLocation, type TrustLevel,
-} from '@mote/plugin-api';
+} from './index.js';
 
 /** Activation planning is pure. It never imports a package, opens storage,
  * starts a worker, calls a model or scans captured history. */

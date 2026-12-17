@@ -3,7 +3,7 @@ import {z} from 'zod';
 import type {MemoryBindingView} from '@mote/shared';
 import type {PluginCenter} from '../plugin-center.js';
 import type {MemoryAutomation} from '../memory-automation.js';
-import {PluginHostError} from '@mote/plugin-host';
+import {PluginHostError} from '../runtime-scope.js';
 import {StoreError} from '../evidence-store.js';
 import {sendConditionalJson} from '../http-etag.js';
 

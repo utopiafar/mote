@@ -1,7 +1,7 @@
 import type {FastifyInstance} from 'fastify';
 import {storageStatistics} from '@mote/shared/storage-statistics';
 import {StoreError} from '../evidence-store.js';
-import type {PluginResourceScope} from '@mote/plugin-host';
+import type {PluginResourceScope} from '../runtime-scope.js';
 import type {ArchivedFileStore} from '../archived-files.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {FileStore} from '../files.js';
