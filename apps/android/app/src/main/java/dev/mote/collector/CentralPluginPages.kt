@@ -137,10 +137,11 @@ internal object CentralWebOriginGuard {
         return normalizedPort(target) == normalizedPort(origin)
     }
 
-    fun withEmbedParams(url: String, dark: Boolean, lang: String): String {
+    fun withEmbedParams(url: String, dark: Boolean, lang: String, embedMode: String = "mobile"): String {
         val theme = if (dark) "dark" else "light"
         val normalizedLang = if (lang.startsWith("en", ignoreCase = true)) "en" else "zh-CN"
+        val mode = if (embedMode == "shell") "shell" else "mobile"
         val sep = if ('?' in url) '&' else '?'
-        return "${url}${sep}embed=mobile&theme=$theme&lang=$normalizedLang"
+        return "${url}${sep}embed=$mode&theme=$theme&lang=$normalizedLang"
     }
 }

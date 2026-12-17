@@ -12,6 +12,7 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -38,13 +39,20 @@ class CentralPluginWebActivity : MoteActivity() {
     private val task by lazy { UiTask(this) }
     private var targetRoute = ""
     private var targetTitle = ""
+    private var embedMode = "mobile"
     private var boundServer = ""
     private var boundGeneration = -1L
+
+    private fun hasBundledWebAssets(): Boolean = runCatching {
+        assets.open("${CentralNativeBridgeContract.BUNDLED_ASSET_PREFIX}/index.html").close()
+        true
+    }.getOrDefault(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         targetRoute = intent.getStringExtra(EXTRA_ROUTE).orEmpty()
         targetTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { MoteI18n.text("插件页面") }
+        embedMode = if (intent.getStringExtra(EXTRA_EMBED_MODE) == "shell") "shell" else "mobile"
         if (!CentralPluginPagesSnapshot.isSafeHashRoute(targetRoute)) {
             finish()
             return
@@ -71,8 +79,10 @@ class CentralPluginWebActivity : MoteActivity() {
         }.also { header.addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = moteDp(4) }) }
         header.addView(MoteComponents.iconButton(this, MoteGlyph.REFRESH, MoteI18n.text("刷新")) { reloadSession() })
         header.addView(MoteComponents.iconButton(this, MoteGlyph.EXTERNAL, MoteI18n.text("在浏览器中打开")) { openExternally() })
-        root.addView(header, LinearLayout.LayoutParams(-1, -2))
-        root.addView(MoteComponents.divider(this))
+        if (embedMode != "shell") {
+            root.addView(header, LinearLayout.LayoutParams(-1, -2))
+            root.addView(MoteComponents.divider(this))
+        }
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = false
@@ -123,23 +133,43 @@ class CentralPluginWebActivity : MoteActivity() {
 
     private fun handleBack() {
         val view = webView
-        if (view != null && view.canGoBack()) {
-            view.goBack()
-        } else {
+        if (view == null) {
             finish()
+            return
+        }
+        view.evaluateJavascript("window.__moteHandleBack ? !!window.__moteHandleBack() : false") { result ->
+            if (result?.trim() == "true") return@evaluateJavascript
+            if (view.canGoBack()) {
+                view.goBack()
+            } else {
+                finish()
+            }
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     private fun initWebView() {
+        val bridge = CentralNativeBridge(
+            context = this,
+            onGoBack = { runOnUiThread { finish() } },
+            onThemeChanged = { _ -> /* System UI follows MoteActivity theme configuration. */ },
+            onStartRecording = {
+                runCatching {
+                    startActivity(Intent(this, RecordEditorActivity::class.java))
+                    true
+                }.getOrDefault(false)
+            },
+        )
         val view = WebView(this).apply {
             MoteUi.backgroundColor(this, NativeColorRole.BACKGROUND)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.setSupportMultipleWindows(false)
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            addJavascriptInterface(bridge, "_moteAndroidBridge")
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(v: WebView?, newProgress: Int) {
                     progressBar.progress = newProgress
@@ -147,6 +177,32 @@ class CentralPluginWebActivity : MoteActivity() {
                 }
             }
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(v: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    if (boundServer.isBlank() || !CentralWebOriginGuard.isAllowedSameOrigin(uri.toString(), boundServer)) {
+                        return null
+                    }
+                    if (!request.method.equals("GET", ignoreCase = true)) return null
+                    val assetPath = CentralNativeBridgeContract.bundledAssetPath(uri.path) ?: return null
+                    return runCatching {
+                        val stream = assets.open(assetPath)
+                        val mime = CentralNativeBridgeContract.mimeTypeFor(assetPath)
+                        val baseMime = mime.substringBefore(';').trim()
+                        val encoding = if (mime.contains("charset=")) "utf-8" else null
+                        WebResourceResponse(baseMime, encoding, stream)
+                    }.getOrNull()
+                }
+
+                override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(v, url, favicon)
+                    v?.evaluateJavascript(CentralNativeBridgeContract.BOOTSTRAP_JS, null)
+                }
+
+                override fun onPageCommitVisible(v: WebView?, url: String?) {
+                    super.onPageCommitVisible(v, url)
+                    v?.evaluateJavascript(CentralNativeBridgeContract.BOOTSTRAP_JS, null)
+                }
+
                 override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
                     val targetUrl = request?.url?.toString() ?: return true
                     if (boundServer.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(targetUrl, boundServer)) {
@@ -212,6 +268,17 @@ class CentralPluginWebActivity : MoteActivity() {
             openEmbeddedUrl(preSigned)
             return
         }
+        val token = Settings(this).read().connectionToken()
+        if (hasBundledWebAssets() && token.isNotBlank()) {
+            val theme = if (isDarkMode()) "dark" else "light"
+            val lang = if (MoteI18n.locale().toLanguageTag().startsWith("en", ignoreCase = true)) "en" else "zh-CN"
+            val bundledEntry = "${selected.server.trimEnd('/')}/?embed=$embedMode&theme=$theme&lang=$lang$targetRoute"
+            if (CentralWebOriginGuard.isAllowedSameOrigin(bundledEntry, boundServer)) {
+                errorSlot.visibility = View.GONE
+                webView?.loadUrl(bundledEntry)
+                return
+            }
+        }
         errorSlot.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         progressBar.progress = 20
@@ -249,7 +316,7 @@ class CentralPluginWebActivity : MoteActivity() {
 
     private fun openEmbeddedUrl(rawUrl: String) {
         val lang = MoteI18n.locale().toLanguageTag()
-        val finalUrl = CentralWebOriginGuard.withEmbedParams(rawUrl, isDarkMode(), lang)
+        val finalUrl = CentralWebOriginGuard.withEmbedParams(rawUrl, isDarkMode(), lang, embedMode)
         if (!CentralWebOriginGuard.isAllowedSameOrigin(finalUrl, boundServer)) {
             showError(MoteI18n.text("中央地址无效"))
             return
@@ -270,6 +337,7 @@ class CentralPluginWebActivity : MoteActivity() {
         private const val EXTRA_ROUTE = "route"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_READY_URL = "ready_url"
+        private const val EXTRA_EMBED_MODE = "embed_mode"
 
         fun clearWebSession() {
             runCatching {
@@ -284,7 +352,17 @@ class CentralPluginWebActivity : MoteActivity() {
             val intent = Intent(context, CentralPluginWebActivity::class.java)
                 .putExtra(EXTRA_ROUTE, route)
                 .putExtra(EXTRA_TITLE, title)
+                .putExtra(EXTRA_EMBED_MODE, "mobile")
             if (!readyUrl.isNullOrBlank()) intent.putExtra(EXTRA_READY_URL, readyUrl)
+            context.startActivity(intent)
+        }
+
+        fun launchShell(context: Context, route: String = "#/chat", title: String = MoteI18n.text("中央工作台")) {
+            val safeRoute = if (CentralPluginPagesSnapshot.isSafeHashRoute(route)) route else "#/chat"
+            val intent = Intent(context, CentralPluginWebActivity::class.java)
+                .putExtra(EXTRA_ROUTE, safeRoute)
+                .putExtra(EXTRA_TITLE, title)
+                .putExtra(EXTRA_EMBED_MODE, "shell")
             context.startActivity(intent)
         }
     }

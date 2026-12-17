@@ -88,6 +88,7 @@ android {
     testOptions { unitTests.isIncludeAndroidResources = true }
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/runtimeAssets"))
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/i18nAssets"))
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/embeddedWebAssets"))
     lint { abortOnError = true }
 }
 androidComponents {
@@ -140,4 +141,11 @@ val generateI18nAssets by tasks.registering {
         }
     }
 }
-tasks.named("preBuild").configure { dependsOn(copyRuntimeAssets, generateI18nAssets) }
+val copyEmbeddedWebAssets by tasks.registering(Sync::class) {
+    val embeddedDir = rootProject.file("../../apps/web/dist-embedded")
+    val directDir = file("src/main/assets/mote-web")
+    onlyIf { embeddedDir.resolve("index.html").isFile && !directDir.resolve("index.html").isFile }
+    from(embeddedDir) { into("mote-web") }
+    into(layout.buildDirectory.dir("generated/embeddedWebAssets"))
+}
+tasks.named("preBuild").configure { dependsOn(copyRuntimeAssets, generateI18nAssets, copyEmbeddedWebAssets) }

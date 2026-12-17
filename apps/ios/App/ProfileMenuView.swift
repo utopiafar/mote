@@ -16,6 +16,7 @@ struct ProfileMenuView: View {
         case schedule
         case original(String)
         case discovery
+        case centralWeb(route: String, title: String, embedMode: String)
     }
 
     private let onOpenConnection: (() -> Void)?
@@ -68,6 +69,14 @@ struct ProfileMenuView: View {
                 )
             case .discovery:
                 DiscoveryHistoryView(onBack: { screen = .menu }, onOpenConnection: onOpenConnection, onAsk: onAsk)
+            case .centralWeb(let route, let title, let embedMode):
+                CentralWebShellView(
+                    route: route,
+                    title: title,
+                    embedMode: embedMode,
+                    onBack: { screen = .menu },
+                    onOpenConnection: onOpenConnection
+                )
             }
         }
         .alert("此功能将在后续版本提供", isPresented: $showingUnavailable) {
@@ -122,11 +131,23 @@ struct ProfileMenuView: View {
                     .padding(.horizontal, MoteMetrics.pageMargin)
                     .padding(.top, 24)
 
-                    MoteGroup {
-                        MoteRow(icon: .globe, title: "中央工作台", action: openCentral) {
-                            MoteIcon(.external, size: 16)
-                                .foregroundStyle(MoteDesignTokens.muted.color)
+                    if !model.pluginPages.isEmpty {
+                        MoteGroup {
+                            ForEach(Array(model.pluginPages.enumerated()), id: \.element.id) { index, page in
+                                MoteRow(icon: pluginIcon(page.icon), title: page.label, topDivider: index > 0) {
+                                    screen = .centralWeb(route: page.route, title: page.label, embedMode: "mobile")
+                                }
+                            }
                         }
+                        .padding(.horizontal, MoteMetrics.pageMargin)
+                        .padding(.top, 24)
+                    }
+
+                    MoteGroup {
+                        MoteRow(icon: .globe, title: "中央工作台") {
+                            screen = .centralWeb(route: "#/chat", title: "中央工作台", embedMode: "shell")
+                        }
+                        .accessibilityIdentifier("menu-central-workbench")
                     }
                     .padding(.horizontal, MoteMetrics.pageMargin)
                     .padding(.top, 24)
@@ -136,21 +157,17 @@ struct ProfileMenuView: View {
             .scrollIndicators(.hidden)
         }
         .onAppear { model.refresh() }
+        .task { await model.refreshPluginPages() }
     }
 
-    private func unavailable() {
-        showingUnavailable = true
-    }
-
-    private func openCentral() {
-        guard let connection = (try? MoteStorage.connectionStore().read()) ?? nil,
-              let url = URL(string: connection.serverUrl),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https"
-        else {
-            unavailable()
-            return
+    private func pluginIcon(_ name: String?) -> MoteIconName {
+        switch name {
+        case "cloud-sun", "chart-pie", "heart": .pulse
+        case "receipt": .file
+        case "book-open": .library
+        case "calendar": .calendar
+        case "sparkles": .bolt
+        default: .globe
         }
-        UIApplication.shared.open(url)
     }
 }

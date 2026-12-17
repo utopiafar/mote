@@ -1,4 +1,5 @@
 import Foundation
+import MoteCentral
 import MoteCore
 import MoteStorage
 import Observation
@@ -10,6 +11,7 @@ import Observation
 @Observable
 final class ProfileMenuModel {
     private(set) var captureStatus: MoteMenuStatus?
+    private(set) var pluginPages: [CentralPluginPage] = []
 
     private let fileManager: FileManager
     #if DEBUG
@@ -56,5 +58,16 @@ final class ProfileMenuModel {
             pending: pending
         )
         captureStatus = MoteMenuPresentation(facts: facts).captureStatus
+    }
+
+    func refreshPluginPages() async {
+        #if DEBUG
+        guard !usesPreview else { return }
+        #endif
+        guard let connection = (try? MoteStorage.connectionStore(fileManager: fileManager).read()) ?? nil,
+              let client = try? CentralClient(serverUrl: connection.serverUrl, token: connection.token),
+              let snapshot = try? await client.pluginPages()
+        else { return }
+        pluginPages = snapshot.enabledPages
     }
 }

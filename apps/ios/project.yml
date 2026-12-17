@@ -21,6 +21,10 @@ targets:
       - App
       - LiveActivityShared
       - Share/SharePanel.swift
+      - path: App/Resources/mote-web
+        optional: true
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: MoteKit
         product: MoteDesign
@@ -39,6 +43,7 @@ targets:
         embed: true
       - target: MoteControls
         embed: true
+      - sdk: WebKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.mote.ios
