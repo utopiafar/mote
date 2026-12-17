@@ -12,6 +12,7 @@ import {
   type FactWindow,
   type NormalizedFact,
 } from '../fact-stream.js';
+import { ContextReadService } from '../context-read-service.js';
 import { availableFileAttachmentSql, readableFileSql } from '../file-access.js';
 import { hydrateDerivedCaptureText, listAllShadowedIds } from '../ingest-adapters.js';
 
@@ -136,6 +137,14 @@ export class MoteContextService extends Service implements MoteContextPort {
     this.getExcluded = deps.getExcludedSourceIds;
   }
 
+  private hasColumn(table: string, col: string): boolean {
+    try {
+      return (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(c => c.name === col);
+    } catch {
+      return false;
+    }
+  }
+
   private hasTable(name: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
   }
@@ -216,7 +225,38 @@ export class MoteContextService extends Service implements MoteContextPort {
     readonly includeText?: boolean;
     readonly limit?: number;
   }): Promise<VisibleCaptureSummary[]> {
-    if (!this.hasTable('captures')) return [];
+    if (!this.hasTable('captures')) {
+      if (!this.hasTable('items')) return [];
+      const reader = new ContextReadService(this.db, { getExcludedSourceIds: () => this.readExcluded() });
+      const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
+      const includeText = args.includeText !== false;
+      const items = reader.query({
+        after: args.after,
+        before: args.before,
+        includeText,
+        limit: Math.max(1, Math.min(100_000, args.limit ?? 10_000)),
+      });
+      const out: VisibleCaptureSummary[] = [];
+      for (const item of items) {
+        const payload = item.payload as { kind?: string; contentRole?: string; appName?: string };
+        const source = payload.kind ?? (item.modality === 'blob' ? 'file' : item.sourceKind === 'note' ? 'note' : 'screen');
+        if (excludeActivity && (source === 'activity' || source === 'device_event')) continue;
+        out.push({
+          id: item.id,
+          timestamp: item.occurredAt,
+          eventTimeBasis: normalizeBasis(item.timeBasis, 'observed'),
+          source,
+          mime: item.mime,
+          contentRole: typeof payload.contentRole === 'string' ? payload.contentRole : null,
+          appName: typeof payload.appName === 'string' ? payload.appName : '',
+          windowTitle: item.title,
+          ocrText: includeText ? item.contentText : '',
+          summary: item.summary,
+          mood: '',
+        });
+      }
+      return out.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    }
     const excluded = this.readExcluded();
     const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
     const includeText = args.includeText !== false;
@@ -363,13 +403,16 @@ export class MoteContextService extends Service implements MoteContextPort {
     const beforeMs = Date.parse(args.before);
     const excluded = this.readExcluded();
     const excludedSet = new Set(excluded);
+    const eventStartCol = this.hasColumn('memories', 'event_time_start') ? 'event_time_start' : 'event_start';
     const depExclude = excluded.length && this.hasTable('memory_dependencies') && this.hasTable('captures')
       ? ` AND NOT EXISTS (SELECT 1 FROM memory_dependencies md JOIN captures c ON c.id = md.evidence_id WHERE md.memory_id = memories.id AND COALESCE(json_extract(c.json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (${excluded.map(() => '?').join(',')}))`
-      : '';
+      : excluded.length && this.hasTable('evidence_links') && this.hasTable('items')
+        ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el JOIN items i ON i.id = el.target_id WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type='item' AND i.source_id IN (${excluded.map(() => '?').join(',')}))`
+        : '';
     const depParams = depExclude ? excluded : [];
     const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
     const rows = this.db.prepare(`
-      SELECT id, created_at, sort_at, event_start, event_time_basis,
+      SELECT id, created_at, sort_at, ${eventStartCol} AS event_start, event_time_basis,
         json_extract(json, '$.eventTime.start') AS event_time_start,
         json_extract(json, '$.validFrom') AS valid_from,
         json
@@ -378,10 +421,10 @@ export class MoteContextService extends Service implements MoteContextPort {
         AND json_extract(json, '$.supersededBy') IS NULL
         AND (json_extract(json, '$.validUntil') IS NULL OR julianday(json_extract(json, '$.validUntil')) > julianday(?))
         AND (
-          (event_start IS NOT NULL AND event_start >= ? AND event_start < ?)
+          (${eventStartCol} IS NOT NULL AND ${eventStartCol} >= ? AND ${eventStartCol} < ?)
           OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?)
           OR (json_extract(json, '$.validFrom') >= ? AND json_extract(json, '$.validFrom') < ?)
-          OR (sort_at IS NULL AND event_start IS NULL AND created_at >= ? AND created_at < ?)
+          OR (sort_at IS NULL AND ${eventStartCol} IS NULL AND created_at >= ? AND created_at < ?)
         )${depExclude}
       ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC
       LIMIT ?
