@@ -202,7 +202,7 @@ test('forgetting a Material clears outbound metadata transactionally and startup
   const conflict=await node.outbound.sync(instanceId,configuration);
   assert.deepEqual(conflict.conflicts.map(item=>item.materialId),[direct.id]);
   const exported=files(target).map(path=>[path,sha256(readFileSync(path)),statSync(path).ino]);
-  const rows=()=>node.store.db.prepare('SELECT material_id FROM outbound_export_items WHERE instance_id=? ORDER BY material_id').all(instanceId).map(row=>row.material_id);
+  const rows=()=>node.store.db.prepare("SELECT item_id AS material_id FROM item_artifacts WHERE kind='outbound_export_item' AND content_text=? ORDER BY item_id").all(instanceId).map(row=>row.material_id);
 
   node.store.db.exec('BEGIN IMMEDIATE');
   try{

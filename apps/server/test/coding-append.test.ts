@@ -171,7 +171,7 @@ test('Coding blocks retain observation context through append without assigning 
   assert.equal(current.at(-1)!.provenance?.document?.recordedAt,undefined);
   assert.equal(materials.codingBase(after.id)!.lastBlock!.evidenceContext?.observedAt,added.observedAt);
   materials.forget(after.id);
-  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM material_evidence_context').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM item_artifacts WHERE kind='material_evidence_ctx'").get()!.n,0);
 });
 
 test('one thousand generated Coding events form one complete searchable Material for model reads',async t=>{
@@ -340,7 +340,8 @@ test('chunk search finds boundary text and excludes superseded tails while pinne
   assert.equal(materials.list({query:'cde'}).items.length,0);
   assert.equal(materials.list({query:'cxy'}).items[0]?.revision,second.revision);
   materials.forget(id);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM material_fts_blocks').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM items_fts WHERE kind IN ('material','material_block')").get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM items_fts_keys WHERE kind IN ('material','material_block')").get()!.n,0);
   assert.equal(store.db.prepare('SELECT count(*) n FROM material_block_payloads').get()!.n,0);
 });
 

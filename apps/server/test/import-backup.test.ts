@@ -82,7 +82,7 @@ test('backup restores imported originals and multipart client files through thei
  cleanup.push(()=>restoredImports.stop());assert.equal(restoredArchived.read(imported.files[0].id).toString('utf8'),'Synthetic imported original');assert.equal(restoredImports.get(imported.id).status,'queued');
  assert.deepEqual(Buffer.concat([...restoredFiles.bytes(ack.id)]),bytes);assert.deepEqual(Buffer.concat([...restoredFiles.bytes(ack.id,FILE_PART_BYTES-3,FILE_PART_BYTES+3)]),bytes.subarray(FILE_PART_BYTES-3,FILE_PART_BYTES+4));
  const job=restoredFiles.detail(ack.id).job;assert.equal(job.state,'waiting');assert.equal(job.summary_state,'waiting');assert.equal(job.attempts,2);
- assert.equal(restored.db.prepare('SELECT available_at FROM file_jobs WHERE capture_id=?').get(ack.id)!.available_at,12345);assert.equal(restored.db.prepare('SELECT COUNT(*) n FROM file_uploads').get()!.n,0);
+ assert.equal(restored.db.prepare('SELECT available_at FROM file_jobs WHERE capture_id=?').get(ack.id)!.available_at,12345);assert.equal(readdirSync(restoredFiles.uploads).filter(name=>name.endsWith('.session.json')).length,0);
  assert.equal(restoredFiles.detail(ack.id).hasOriginal,true);assert.equal(restoredSources.history('backup-phone',revision.item.externalId).length,1);
 });
 

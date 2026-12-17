@@ -130,14 +130,14 @@ test('installed connector tools come from the manifest action declaration',async
   const at=new Date().toISOString();
   sources.register({id:'generated-package-source',name:'Generated package source',kind,deviceId:'generated-device',platform:'import',retention:'snapshot',enabled:true});
   sources.reportStatus('generated-package-source',{state:'idle',lastSyncAt:at,coverage:{state:'complete',window:{to:at},processed:1,remaining:0,failed:0,limitations:[],updatedAt:at}});
-  store.db.prepare('INSERT INTO plugin_build_instances VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(packageId,JSON.stringify({
+  store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`pbi:${packageId}`,packageId,JSON.stringify({
     id:packageId,packageId,kind:'package',desired:null,observed:'stopped',blockers:[],
     package:{view:{state:'installed'},manifest:{name:'Generated package',sourceCatalog:[{id:'generated-package',title:'Generated package',kinds:[kind]}],actionCapabilities:[{id:'generated.tool'}]}},
-  }));
-  store.db.prepare('INSERT INTO plugin_build_instances VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run('generated-package-instance',JSON.stringify({
+  }),at,at);
+  store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run('pbi:generated-package-instance','generated-package-instance',JSON.stringify({
     id:'generated-package-instance',packageId,kind:'instance',desired:{packageId,version:'1',configurationRevision:1},observed:'active',blockers:[],
     instance:{view:{packageId,desired:true,observed:'ready',issues:[],capabilities:[{id:'generated.tool',state:'verified'}]}},
-  }));
+  }),at,at);
   const item=(await services()).services.find(service=>service.id==='generated-package');
   assert.equal(item?.name,'Generated package');assert.equal(item?.state,'connected');
   assert.deepEqual(item?.tools,['generated.tool']);

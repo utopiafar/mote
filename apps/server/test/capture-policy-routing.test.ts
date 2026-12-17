@@ -367,7 +367,7 @@ test('Central routes screen captures per appId: archive skips OCR/VLM, default r
   assert.equal(macDetail.products[0].text, 'Apple Vision on-device OCR text');
 });
 
-test('installImageSchema safely upgrades an existing image_inputs table missing app_id/platform/screen_mode columns', t => {
+test('installImageSchema drops legacy image_inputs table and records app_id/platform/screen_mode in unified item_artifacts', t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-image-schema-upgrade-'));
   const store = new EvidenceStore(directory);
   const sources = new SourceStore(store);
@@ -387,8 +387,18 @@ test('installImageSchema safely upgrades an existing image_inputs table missing 
     policy_json TEXT, created_at INTEGER NOT NULL
   );`);
   installImageSchema(store);
-  const cols = new Set((store.db.prepare('PRAGMA table_info(image_inputs)').all() as { name: string }[]).map(c => c.name));
-  assert.ok(cols.has('app_id'));
-  assert.ok(cols.has('platform'));
-  assert.ok(cols.has('screen_mode'));
+  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_inputs'").get(), undefined);
+  const now = new Date().toISOString();
+  store.db.prepare(`INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    'cap-image-upgrade-1', 'dev-upgrade-1', now, now,
+    JSON.stringify({ appId: 'com.example.App', platform: 'macos' }),
+    'fp-image-upgrade-1', 'hash-image-upgrade-1', 'image/png', 'pending',
+  );
+  const row = store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id='img_in:cap-image-upgrade-1' AND kind='image_input'").get() as { metadata_json: string } | undefined;
+  assert.ok(row, 'image_capture_intake should populate unified item_artifacts');
+  const meta = JSON.parse(row.metadata_json) as Record<string, unknown>;
+  assert.equal(meta.app_id, 'com.example.App');
+  assert.equal(meta.platform, 'macos');
+  assert.ok(Object.hasOwn(meta, 'screen_mode'));
 });

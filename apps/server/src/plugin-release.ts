@@ -181,8 +181,8 @@ export class GitHubPluginReleases {
     const entries=validatePluginArchive(bytes,release.manifest),destination=join(this.directory,release.preview.source.digest),temporary=destination+'.'+randomUUID();
     await mkdir(this.directory,{recursive:true,mode:0o700});
     try{
-      // An installed immutable artifact may be reused only after rechecking its lock.
-      try{await readFile(join(destination,'mote-install-lock.json'));this.verifyInstalled(destination,release.preview.source.digest,release.manifest);return destination;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+      // An installed immutable artifact may be reused only after re-verifying its extracted bytes.
+      try{await readFile(join(destination,'mote-install-lock.json'));this.verifyInstalled(destination,release.preview.source.digest,release.manifest,true);return destination;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
       await mkdir(temporary,{mode:0o700});
       for(const [path,data] of Object.entries(entries)){if(path.endsWith('/'))continue;const target=join(temporary,path);await mkdir(join(target,'..'),{recursive:true,mode:0o700});await writeFile(target,data,{mode:0o600});}
       await writeFile(join(temporary,'mote-install-lock.json'),JSON.stringify({digest:release.preview.source.digest,source:release.preview.source,manifest:release.manifest}),{mode:0o600});
@@ -190,12 +190,12 @@ export class GitHubPluginReleases {
       await rename(temporary,destination);this.verifiedCache.add(`${destination}\0${release.preview.source.digest}`);return destination;
     }finally{await rm(temporary,{recursive:true,force:true});}
   }
-  verifyInstalled(directory:string,digest:string,manifest:PluginManifest){
+  verifyInstalled(directory:string,digest:string,manifest:PluginManifest,force=false){
     const cacheKey=`${directory}\0${digest}`;
     try{
       const lock=JSON.parse(readFileSync(join(directory,'mote-install-lock.json'),'utf8')) as {digest?:string};
       if(lock.digest!==digest)throw Error('lock_hash');
-      if(this.verifiedCache.has(cacheKey)&&statSync(join(directory,manifest.entry)).isFile())return;
+      if(!force&&this.verifiedCache.has(cacheKey)&&statSync(join(directory,manifest.entry)).isFile())return;
       const source=readFileSync(join(directory,'mote-source.zip'));if(hash(source)!==digest)throw Error('archive_hash');
       const entries=validatePluginArchive(source,manifest),expected=new Set(Object.keys(entries).filter(path=>!path.endsWith('/')));
       expected.add('mote-install-lock.json');expected.add('mote-source.zip');

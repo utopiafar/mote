@@ -152,8 +152,8 @@ test('scope loss inside a source registration transaction rolls back metadata wi
 test('trusted archive ingestion keeps callback rejection and the original checkpoint contract',async t=>{
   const f=await fixture(t),response=await f.http('/api/sources','POST',{id:'coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});assert.equal(response.status,200);
   const raw={...item('coding-event'),layer:'snapshot',document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:'coding-event',role:'user',attribution:'human',part:0,parts:1}}};let callbacks=0;
-  await assert.rejects(f.sources.upsert('coding',raw,undefined,()=>{callbacks++;}),{statusCode:409});assert.equal(callbacks,0);assert.equal(f.store.db.prepare('SELECT count(*) n FROM source_archive_versions').get()!.n,0);
-  const received=await f.http('/api/sources/coding/items','PUT',raw);assert.equal(received.status,200);await f.runtime.tick();assert.equal(f.materials.list().items.length,1);assert.equal(f.store.db.prepare('SELECT count(*) n FROM source_archive_versions').get()!.n,1);
+  await assert.rejects(f.sources.upsert('coding',raw,undefined,()=>{callbacks++;}),{statusCode:409});assert.equal(callbacks,0);assert.equal(f.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation' AND external_id LIKE 'coding-session:%'").get()!.n,0);
+  const received=await f.http('/api/sources/coding/items','PUT',raw);assert.equal(received.status,200);await f.runtime.tick();assert.equal(f.materials.list().items.length,1);assert.equal(f.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation' AND external_id LIKE 'coding-session:%'").get()!.n,1);
 });
 
 
