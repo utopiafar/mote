@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { sourceWork } from './background';
 import { scanSourceFiles } from './source-files';
 import { calendarHelper, decodeCalendarScan } from './source-calendar';
-import type { CodingCheckpoint } from './coding-agents';
+import { hasCodingProvider, type CodingCheckpoint } from './coding-agents';
 import type { LocalFileCheckpoint, LocalSource, SourceCheckpoint, SourceScan } from './source-types';
 
 /** Adapter output is internal. The host owns policy, the durable outbox and transport. */
@@ -60,7 +60,7 @@ export class SourceAdapterRegistry {
 export function builtInSourceAdapters(): SourceAdapterRegistry {
   return new SourceAdapterRegistry()
     .register({ kind: 'coding-agent', version: 1, watchesPath: true, tracksDeletions: false, allowsArchive: false,
-      validateConfiguration(source) { if (typeof source.path !== 'string' || !['claude', 'codex', 'kimi', 'opencode'].includes(source.agent ?? '')) throw new Error('Invalid coding agent source'); },
+      validateConfiguration(source) { if (typeof source.path !== 'string' || !hasCodingProvider(source.agent ?? '')) throw new Error('Invalid coding agent source'); },
       async scan({ source, checkpoint,signal }) {
         const scan = await sourceWork.run<SourceScan>({ kind: 'coding-scan', root: source.path!, provider: source.agent!, options: source, checkpoint: checkpoint as CodingCheckpoint | undefined },undefined,signal);
         return { version: 1, scan };
