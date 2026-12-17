@@ -13,7 +13,6 @@ import dev.mote.collector.CentralScreens
 import dev.mote.collector.MoteI18n
 import dev.mote.collector.MoteUi
 import dev.mote.collector.NativeFontRole
-import dev.mote.collector.declarativePluginView
 import dev.mote.collector.moteDp
 import org.json.JSONArray
 import org.json.JSONObject
@@ -228,18 +227,11 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
                 }
                 capabilities(instance.capabilities, target); instance.issues.forEach { ui.text(it, parent = target) }
                 if ("configure" in instance.allowedActions) ui.button(MoteI18n.text("配置"), parent = target) { configuration(item, instance) }
-                // The instance command surface is delegated to the
-                // schema-bound declarative runtime: only DOMAIN-allowed
-                // actions are declared, and each fires the same precise
-                // revision-carried PluginControlClient command.
-                run {
-                    val labels = mapOf("check" to MoteI18n.text("核验能力"), "enable" to MoteI18n.text("启用"), "disable" to MoteI18n.text("停用"))
-                    val actions = labels.keys.filter { it in instance.allowedActions }
-                    val spec = dev.mote.collector.plugins.DeclarativePluginView.parse(org.json.JSONObject().put("components", org.json.JSONArray().apply {
-                        actions.forEach { action -> put(org.json.JSONObject().put("type", "action").put("command", action).put("labelKey", action)) }
-                    }), actions.toSet())
-                    target.addView(ui.declarativePluginView(spec, org.json.JSONObject(), { k -> labels[k] ?: k }, { ui.isWorking }, { action, _ -> submit(PluginControlClient.instanceAction(instance.id, action, instance.revision)) }))
-                }
+                listOf("check" to MoteI18n.text("核验能力"), "enable" to MoteI18n.text("启用"), "disable" to MoteI18n.text("停用"))
+                    .filter { (action, _) -> action in instance.allowedActions }
+                    .forEach { (action, label) ->
+                        ui.button(label, parent = target) { submit(PluginControlClient.instanceAction(instance.id, action, instance.revision)) }
+                    }
                 if (instance.capabilities.any { it.id.startsWith("memory.") }) ui.button(MoteI18n.text("查看记忆方案"), parent = target) { showMemory { show() } }
             }
             if ("uninstall" in item.allowedActions) ui.button(MoteI18n.text("卸载安装包"), parent = card) {

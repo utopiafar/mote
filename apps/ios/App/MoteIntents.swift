@@ -40,6 +40,10 @@ private enum MoteIntentSupport {
         try MoteStorage.shortcutSourceStore().snapshot(for: kind).settings
     }
 
+    static func capturePolicy() -> CentralCapturePolicy {
+        AppSendPipeline.shared.currentCapturePolicy()
+    }
+
     static func record(_ receipt: ShortcutSourceReceipt, for kind: ShortcutSourceKind) throws {
         try MoteStorage.shortcutSourceStore().record(receipt, for: kind)
     }
@@ -102,7 +106,8 @@ struct SaveScreenshotIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         let settings = try await MoteIntentSupport.settings(for: .screenshot)
-        guard ShortcutSourceFilter.acceptsScreenshot(recognizedText: recognizedText, settings: settings) else {
+        let policy = await MoteIntentSupport.capturePolicy()
+        guard ShortcutSourceFilter.acceptsScreenshot(recognizedText: recognizedText, settings: settings, centralPolicy: policy) else {
             return .result()
         }
         let bytes = screenshot.data
@@ -157,6 +162,7 @@ struct SaveNotificationIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         let settings = try await MoteIntentSupport.settings(for: .notification)
+        let policy = await MoteIntentSupport.capturePolicy()
         let content = IOSNotificationContent(
             appId: appId,
             appName: appName,
@@ -164,7 +170,7 @@ struct SaveNotificationIntent: AppIntent {
             text: text,
             category: category
         )
-        guard let content = ShortcutSourceFilter.notification(content, settings: settings) else {
+        guard let content = ShortcutSourceFilter.notification(content, settings: settings, centralPolicy: policy) else {
             return .result()
         }
         let identity = try await MoteIntentSupport.identity()

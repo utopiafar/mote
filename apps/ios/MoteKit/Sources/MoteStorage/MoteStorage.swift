@@ -52,6 +52,10 @@ public enum MoteStorage {
         ShareAttachmentStore(directoryURL: try containerURL(fileManager: fileManager).appendingPathComponent("ShareAttachments", isDirectory: true))
     }
 
+    public static func capturePolicyDirectoryURL(fileManager: FileManager = .default) throws -> URL {
+        try containerURL(fileManager: fileManager).appendingPathComponent("Policy", isDirectory: true)
+    }
+
     private static func containerURL(fileManager: FileManager) throws -> URL {
         if let url = fileManager.containerURL(forSecurityApplicationGroupIdentifier: MoteCore.appGroupIdentifier) {
             return url

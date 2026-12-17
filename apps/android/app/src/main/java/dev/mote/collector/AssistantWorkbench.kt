@@ -132,7 +132,7 @@ internal class AssistantWorkbench(private val screens: CentralScreens) {
         renderTarget(body, view)
         ui.text(label("limited"), NativeFontRole.META, body).apply { MoteUi.textColor(this, NativeColorRole.MUTED) }
         notice?.let { ui.text(it, parent = body) }
-        body.addView(ui.declarativePluginView(
+        body.addView(ui.workspaceSpecView(
             view.spec,
             WorkspaceLabels.present(view.data, ::label),
             { key -> label(key) },

@@ -14,7 +14,7 @@ export const screenImageProcessingModeSchema = z.enum(['archive', 'ocr', 'ocr_an
 export type ScreenImageProcessingMode = z.infer<typeof screenImageProcessingModeSchema>;
 
 export const appImageProcessingRuleSchema = z.object({
-  platform: z.enum(['android', 'macos', 'all']).default('all'),
+  platform: z.enum(['android', 'macos', 'ios', 'all']).default('all'),
   appId: appIdSchema,
   mode: screenImageProcessingModeSchema,
 }).strict();
@@ -348,9 +348,13 @@ export const DEFAULT_STARTER_UI_PAGE_RULES: readonly UiRule[] = Object.freeze(ui
   },
 ]));
 
+export const DEFAULT_EXCLUDED_IOS_APPS: readonly string[] = Object.freeze([]);
+export const DEFAULT_DUAL_CAPTURE_IOS_APPS: readonly string[] = Object.freeze([]);
+
 export const platformAppListsSchema = z.object({
   android: uniqueAppList(512),
   macos: uniqueAppList(512),
+  ios: uniqueAppList(512).default([]),
 }).strict();
 
 export const capturePolicySchema = z.object({
@@ -358,16 +362,20 @@ export const capturePolicySchema = z.object({
   excludedApps: z.object({
     android: uniqueAppList(512).default([...DEFAULT_EXCLUDED_ANDROID_APPS]),
     macos: uniqueAppList(512).default([...DEFAULT_EXCLUDED_MACOS_APPS]),
+    ios: uniqueAppList(512).default([...DEFAULT_EXCLUDED_IOS_APPS]),
   }).strict().default({
     android: [...DEFAULT_EXCLUDED_ANDROID_APPS],
     macos: [...DEFAULT_EXCLUDED_MACOS_APPS],
+    ios: [...DEFAULT_EXCLUDED_IOS_APPS],
   }),
   dualCaptureApps: z.object({
     android: uniqueAppList(512).default([...DEFAULT_DUAL_CAPTURE_ANDROID_APPS]),
     macos: uniqueAppList(512).default([...DEFAULT_DUAL_CAPTURE_MACOS_APPS]),
+    ios: uniqueAppList(512).default([...DEFAULT_DUAL_CAPTURE_IOS_APPS]),
   }).strict().default({
     android: [...DEFAULT_DUAL_CAPTURE_ANDROID_APPS],
     macos: [...DEFAULT_DUAL_CAPTURE_MACOS_APPS],
+    ios: [...DEFAULT_DUAL_CAPTURE_IOS_APPS],
   }),
   adaptiveScreenshot: adaptiveScreenshotPolicySchema.default({}),
   captureCadence: captureCadencePolicySchema.default({}),
@@ -400,7 +408,7 @@ export function resolveScreenImageProcessing(
   target: { platform?: string; appId?: string },
 ): ScreenImageProcessingMode {
   const appId = target.appId?.trim() ?? '';
-  const platform = target.platform === 'android' || target.platform === 'macos' ? target.platform : undefined;
+  const platform = target.platform === 'android' || target.platform === 'macos' || target.platform === 'ios' ? target.platform : undefined;
   if (appId) {
     if (platform) {
       const exact = policy.appProcessingRules.find(r => r.platform === platform && r.appId === appId);
@@ -481,24 +489,30 @@ export function decideAdaptiveScreenshot(
   return { takeScreenshot: false, reason: 'structured_sufficient' };
 }
 
+export type CapturePolicyPlatform = 'android' | 'macos' | 'ios';
+
 /** Filter policy for a specific collector platform while preserving shared schema shape. */
-export function capturePolicyForPlatform(policy: CapturePolicy, platform?: 'android' | 'macos'): CapturePolicy {
+export function capturePolicyForPlatform(policy: CapturePolicy, platform?: CapturePolicyPlatform): CapturePolicy {
   if (!platform) return structuredClone(policy);
   return {
     ...structuredClone(policy),
     excludedApps: {
       android: platform === 'android' ? [...policy.excludedApps.android] : [],
       macos: platform === 'macos' ? [...policy.excludedApps.macos] : [],
+      ios: platform === 'ios' ? [...policy.excludedApps.ios] : [],
     },
     dualCaptureApps: {
       android: platform === 'android' ? [...policy.dualCaptureApps.android] : [],
       macos: platform === 'macos' ? [...policy.dualCaptureApps.macos] : [],
+      ios: platform === 'ios' ? [...policy.dualCaptureApps.ios] : [],
     },
     appProcessingRules: policy.appProcessingRules
       .filter(rule => rule.platform === 'all' || rule.platform === platform)
       .map(rule => ({ ...rule })),
-    rulePacks: policy.rulePacks
-      .filter(rule => rule.platform === platform)
-      .map(rule => structuredClone(rule)),
+    rulePacks: platform === 'ios'
+      ? []
+      : policy.rulePacks
+          .filter(rule => rule.platform === platform)
+          .map(rule => structuredClone(rule)),
   };
 }

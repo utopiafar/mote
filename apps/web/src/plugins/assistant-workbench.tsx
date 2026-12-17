@@ -1,9 +1,9 @@
 import React,{useEffect,useMemo,useState} from 'react';
 import {matterTemplateSchema,workspaceRequestSchema,workspaceTemplateSchema,workspaceCommandReferenceSchema,workspaceLabels,
-  type MatterDetail,type QueryScope,type WorkspaceRequest,type WorkspaceView} from '@mote/shared';
-import {parseUiContribution,strictDataObject} from '@mote/shared/plugin-ui';
+  type MatterDetail,type QueryScope,type WorkspaceBlock,type WorkspaceFieldRef,type WorkspaceFormField,type WorkspaceRequest,type WorkspaceSpec,type WorkspaceStatusState,type WorkspaceView} from '@mote/shared';
+import {isToken,parseUiContribution,strictDataArray,strictDataObject,type UiContributionDescriptor} from '@mote/shared/plugin-descriptors';
+import {ViewLifetime} from '@mote/shared/plugin-view-lifetime';
 import {moteText} from '@mote/shared/i18n';
-import {DeclarativeView,DeclarativeViewSession,parseDeclarativeView} from '../declarative-view';
 import type {Api} from '../api';
 import type {PageProps} from '../features/types';
 import {useResource} from '../useResource';
@@ -11,12 +11,61 @@ import {Loading} from '../Loading';
 import {ErrorNotice} from '../shell-components';
 import {all,scoped} from './assistant/common';
 
-/** Consume the producer's descriptor and spec through the existing strict
- * decoders. Command references must match the descriptor's directory exactly. */
+const MAX_BLOCKS=64,MAX_FIELDS=32,MAX_ITEMS=500;
+const STATUS_STATES:readonly WorkspaceStatusState[]=['pending','error','empty','unavailable'];
+const optToken=(o:Record<string,unknown>,name:string,path:string):string|undefined=>{
+  if(o[name]===undefined)return undefined;
+  if(typeof o[name]!=='string'||!isToken(o[name]))throw new Error(`${path}: ${name} must be a token string`);
+  return o[name] as string;
+};
+const parseField=(input:unknown,path:string):WorkspaceFieldRef=>{
+  const o=strictDataObject(input,['key','labelKey','format']);
+  if(!isToken(o.key))throw new Error(`${path}: field key must be a token`);
+  if(o.format!==undefined&&!['text','number','date','badge'].includes(o.format as string))throw new Error(`${path}: unknown format`);
+  optToken(o,'labelKey',path);
+  return o as unknown as WorkspaceFieldRef;
+};
+function parseWorkspaceSpec(input:unknown,descriptor:UiContributionDescriptor):WorkspaceSpec{
+  const declared=new Set((descriptor.commands??[]).map(c=>c.id));
+  const root=strictDataObject(input,['components']);
+  const components=strictDataArray(root.components,MAX_BLOCKS).map((raw,i):WorkspaceBlock=>{
+    const path=`components[${i}]`;
+    const c=strictDataObject(raw,['type','state','textKey','itemKey','fields','submitCommand','command','labelKey']);
+    switch(c.type){
+      case 'status':
+        if(!STATUS_STATES.includes(c.state as WorkspaceStatusState))throw new Error(`${path}: unknown state`);
+        return {type:'status',state:c.state as WorkspaceStatusState,textKey:optToken(c,'textKey',path)};
+      case 'list':
+        if(!isToken(c.itemKey))throw new Error(`${path}: itemKey must be a token`);
+        return {type:'list',itemKey:c.itemKey,fields:strictDataArray(c.fields,MAX_FIELDS).map((f,j)=>parseField(f,`${path}.fields[${j}]`))};
+      case 'detail':
+        return {type:'detail',fields:strictDataArray(c.fields,MAX_FIELDS).map((f,j)=>parseField(f,`${path}.fields[${j}]`))};
+      case 'form':{
+        const fields=strictDataArray(c.fields,MAX_FIELDS).map((f,j)=>{
+          const o=strictDataObject(f,['key','labelKey','input','required']);
+          if(!isToken(o.key)||!['text','number','boolean'].includes(o.input as string))throw new Error(`${path}.fields[${j}]: invalid form field`);
+          if(o.required!==undefined&&typeof o.required!=='boolean')throw new Error(`${path}.fields[${j}]: required must be boolean`);
+          optToken(o,'labelKey',`${path}.fields[${j}]`);
+          return o as unknown as WorkspaceFormField;
+        });
+        if(c.submitCommand!==undefined&&!declared.has(c.submitCommand as string))throw new Error(`${path}: undeclared submitCommand`);
+        return {type:'form',fields,submitCommand:c.submitCommand as string|undefined};
+      }
+      case 'action':
+        if(!isToken(c.command)||!declared.has(c.command as string))throw new Error(`${path}: undeclared action command`);
+        return {type:'action',command:c.command,labelKey:optToken(c,'labelKey',path)};
+      default:throw new Error(`${path}: unknown component type`);
+    }
+  });
+  return {components};
+}
+
+/** Consume the producer's descriptor and spec through strict plain-data
+ * validation. Command references must match the descriptor's directory exactly. */
 export function decodeWorkspaceView(raw:unknown):WorkspaceView{
   const value=strictDataObject(raw,['request','descriptor','spec','data','commands']);
   const request=workspaceRequestSchema.parse(value.request),descriptor=parseUiContribution(value.descriptor);
-  const spec=parseDeclarativeView(value.spec,descriptor),commands=workspaceCommandReferenceSchema.array().max(64).parse(value.commands);
+  const spec=parseWorkspaceSpec(value.spec,descriptor),commands=workspaceCommandReferenceSchema.array().max(64).parse(value.commands);
   if(descriptor.kind!=='declarative-view'||descriptor.apiVersion!=='1'||!descriptor.platforms.includes('web')||
     new Set(commands.map(command=>command.id)).size!==commands.length||
     JSON.stringify(descriptor.commands)!==JSON.stringify(commands.map(({id,apiVersion})=>({id,apiVersion}))))throw new Error('Invalid workspace command directory');
@@ -56,16 +105,48 @@ function displayData(data:Record<string,unknown>):Record<string,unknown>{
   return row(Object.fromEntries(Object.entries(data).map(([key,value])=>[key,Array.isArray(value)?value.map(item=>item&&typeof item==='object'&&!Array.isArray(item)?row(item):item):value])));
 }
 
+export class WorkspaceCommandSession{
+  readonly lifetime:ViewLifetime;
+  private readonly commands=new Map<string,WorkspaceView['commands'][number]>();
+  constructor(readonly view:WorkspaceView,private readonly api:Pick<Api,'request'>,lifetime=new ViewLifetime()){
+    this.lifetime=lifetime;
+    for(const ref of view.commands)this.commands.set(ref.id,ref);
+  }
+  async command(id:string,input?:unknown):Promise<{ok:true;value:unknown}|{ok:false;reason:'undeclared'|'stale'|'failed'}>{
+    const reference=this.commands.get(id);
+    if(!reference)return {ok:false,reason:'undeclared'};
+    const generation=this.lifetime.generation;
+    if(this.lifetime.viewSignal.aborted)return {ok:false,reason:'stale'};
+    try{
+      const value=await this.api.request('/api/assistant/workbench/commands',{method:'POST',body:JSON.stringify({request:this.view.request,command:reference,input})});
+      if(!this.lifetime.admits(generation))return {ok:false,reason:'stale'};
+      return {ok:true,value};
+    }catch{return this.lifetime.admits(generation)?{ok:false,reason:'failed'}:{ok:false,reason:'stale'};}
+  }
+}
+
 /** One trusted endpoint, with the exact producer-issued target and revision.
  * The client never interprets an arbitrary URL or command implementation. */
 export function workspaceSession(raw:unknown,api:Pick<Api,'request'>){
   const view=decodeWorkspaceView(raw);
-  const session=new DeclarativeViewSession(view.descriptor,view.spec,async(command,input)=>{
-    const reference=view.commands.find(value=>value.id===command.id&&value.apiVersion===command.apiVersion);
-    if(!reference)throw new Error('Undeclared workspace command');
-    return api.request('/api/assistant/workbench/commands',{method:'POST',body:JSON.stringify({request:view.request,command:reference,input})});
-  });
-  return {view,session};
+  return {view,session:new WorkspaceCommandSession(view,api)};
+}
+
+function renderFieldValue(row:Record<string,unknown>,ref:WorkspaceFieldRef):React.ReactNode{
+  const v=row[ref.key];
+  if(v===null||v===undefined)return '—';
+  if(ref.format==='badge')return <span className="badge">{String(v)}</span>;
+  if(ref.format==='date')return new Date(String(v)).toLocaleDateString();
+  return String(v);
+}
+
+function readFormInput(form:HTMLFormElement,fields:readonly WorkspaceFormField[]):Record<string,unknown>{
+  const input:Record<string,unknown>={};
+  for(const f of fields){
+    const el=form.elements.namedItem(f.key) as HTMLInputElement|null;
+    input[f.key]=f.input==='boolean'?el?.checked===true:f.input==='number'?(el==null||el.value===''?undefined:Number(el.value)):el?.value;
+  }
+  return input;
 }
 
 export function WorkspaceSurface({value,api,onResult}:{value:unknown;api:Pick<Api,'request'>;onResult?:(ok:boolean,request?:WorkspaceRequest)=>void}){
@@ -75,10 +156,43 @@ export function WorkspaceSurface({value,api,onResult}:{value:unknown;api:Pick<Ap
     visibility();document.addEventListener('visibilitychange',visibility);
     return()=>{document.removeEventListener('visibilitychange',visibility);session.lifetime.dispose();};
   },[session]);
-  return <DeclarativeView session={session} data={displayData(view.data)} translate={workspaceTranslate} onResult={(_command,ok,result)=>{
-    if(!ok){onResult?.(false);return;}
-    try{const next=decodeWorkspaceView(result);onResult?.(true,next.request);}catch{onResult?.(false);}
-  }}/>;
+  const data=useMemo(()=>displayData(view.data),[view.data]);
+  const t=(key?:string)=>key?workspaceTranslate(key):'';
+  const run=(id:string,input?:unknown)=>{
+    const generation=session.lifetime.generation;
+    void session.command(id,input).then(result=>{
+      if((!result.ok&&result.reason==='stale')||!session.lifetime.admits(generation))return;
+      if(!result.ok){onResult?.(false);return;}
+      try{const next=decodeWorkspaceView(result.value);onResult?.(true,next.request);}catch{onResult?.(false);}
+    });
+  };
+  return <>
+    {view.spec.components.map((block,i)=>{
+      switch(block.type){
+        case 'status':return <p key={i} role="status" className={`declarative-status ${block.state}`}>{t(block.textKey)||block.state}</p>;
+        case 'list':{
+          const raw=data[block.itemKey];
+          const heading=t(block.itemKey);
+          const wrap=(content:React.ReactNode)=>heading&&heading!==block.itemKey?<section key={i} className="declarative-section"><h3>{heading}</h3>{content}</section>:content;
+          if(raw===undefined)return wrap(<p key={i} role="status" className="declarative-status pending">{t('pending')||'pending'}</p>);
+          const rows=(()=>{try{return strictDataArray(raw,MAX_ITEMS) as Record<string,unknown>[];}catch{return null;}})();
+          if(rows===null)return wrap(<p key={i} role="status" className="declarative-status error">{t('error')||'error'}</p>);
+          if(rows.length===0)return wrap(<p key={i} role="status" className="declarative-status empty">{t('empty')||'empty'}</p>);
+          return wrap(<ul key={i} className="declarative-list">{rows.map((row,j)=><li key={j}>{block.fields.map((f,k)=><span key={k} className="declarative-field">{f.labelKey&&<span className="declarative-field-label">{t(f.labelKey)}</span>}<span className="declarative-field-value">{renderFieldValue(row,f)}</span></span>)}</li>)}</ul>);
+        }
+        case 'detail':return <dl key={i} className="declarative-detail">{block.fields.map((f,k)=><div key={k}><dt>{t(f.labelKey)||f.key}</dt><dd>{renderFieldValue(data,f)}</dd></div>)}</dl>;
+        case 'form':return <form key={i} className="declarative-form" onSubmit={e=>{
+          e.preventDefault();
+          if(!block.submitCommand)return;
+          run(block.submitCommand,readFormInput(e.currentTarget,block.fields));
+        }}>
+          {block.fields.map((f,k)=><label key={k}>{t(f.labelKey)||f.key}<input name={f.key} type={f.input==='boolean'?'checkbox':f.input==='number'?'number':'text'} required={f.required}/></label>)}
+          {block.submitCommand&&<button type="submit" className="button primary">{t('submit')||'submit'}</button>}
+        </form>;
+        case 'action':return <button key={i} type="button" className="button declarative-action" onClick={()=>run(block.command)}>{t(block.labelKey)||block.command}</button>;
+      }
+    })}
+  </>;
 }
 
 /** The Web wrapper supplies only navigation and the existing generic

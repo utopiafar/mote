@@ -30,7 +30,7 @@ export interface CaptureFeatureDependencies {
   readonly maintenanceWorker?:unknown;
 }
 
-const capturePolicyQuerySchema=z.object({platform:z.enum(['android','macos']).optional()}).strict();
+const capturePolicyQuerySchema=z.object({platform:z.enum(['android','macos','ios']).optional()}).strict();
 const capturePolicyUpdateSchema=z.object({
   revision:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   policy:capturePolicySchema,
@@ -59,7 +59,7 @@ const factWindowsQuerySchema=z.object({
 export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureRoute {
   const {assertRequestActive,configService,connections,credential,diagnostics,evidenceReader,files,ingress,store,executor,maintenanceWorker}=dependencies;
   const requireOwner=(req:FastifyRequest)=>{assertRequestActive(req);if(credential(req))throw new StoreError('Owner access required',403);};
-  const policyPayload=(platform?:'android'|'macos')=>{
+  const policyPayload=(platform?:'android'|'macos'|'ios')=>{
     const revision=configService.revision;
     const policy=capturePolicyForPlatform(configService.current(capturePolicyConfigDomain),platform);
     const etag=`"${sha256(JSON.stringify({revision,platform:platform??'all',policy}))}"`;
@@ -75,7 +75,7 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
       const c=credential(req);
       let platform=query.platform;
       if(c){
-        const collectorPlatform=c.platform==='android'||c.platform==='macos'?c.platform:undefined;
+        const collectorPlatform=c.platform==='android'||c.platform==='macos'||c.platform==='ios'?c.platform:undefined;
         if(platform&&collectorPlatform&&platform!==collectorPlatform)throw new StoreError('Collector platform mismatch',403);
         platform=platform??collectorPlatform;
       }

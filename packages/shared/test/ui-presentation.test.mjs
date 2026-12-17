@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {UiPresentationHost,linearUiTheme,defaultUiLayout,androidUiLayout} from '../dist/ui-presentation.js';
 import {PluginI18nRegistry} from '../dist/plugin-i18n.js';
-import {parseUiContribution} from '../dist/plugin-ui.js';
+import {parseUiContribution} from '../dist/plugin-descriptors.js';
 import {configureLocale} from '../dist/i18n.js';
 
 const fixture=()=>new UiPresentationHost({theme:linearUiTheme,layout:{...defaultUiLayout,implementation:{name:'default'}}});

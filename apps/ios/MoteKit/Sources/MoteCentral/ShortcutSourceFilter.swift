@@ -4,13 +4,20 @@ import MoteCore
 public enum ShortcutSourceFilter {
     public static func notification(
         _ content: IOSNotificationContent,
-        settings: ShortcutSourceSettings
+        settings: ShortcutSourceSettings,
+        centralPolicy: CentralCapturePolicy = .default
     ) -> IOSNotificationContent? {
         guard settings.acceptsCaptures, allows(appId: content.appId, appName: content.appName, settings: settings) else {
             return nil
         }
         let text = settings.notificationContent == .titleOnly ? nil : content.text
         guard !excludes(title: content.title, text: text, rules: settings.excludedText) else { return nil }
+        guard !CapturePolicyEvaluator.shouldDropNotification(
+            appId: content.appId,
+            title: content.title,
+            text: text,
+            policy: centralPolicy
+        ) else { return nil }
         return IOSNotificationContent(
             appId: content.appId,
             appName: content.appName,
@@ -20,8 +27,20 @@ public enum ShortcutSourceFilter {
         )
     }
 
-    public static func acceptsScreenshot(recognizedText: String?, settings: ShortcutSourceSettings) -> Bool {
-        settings.acceptsCaptures && !excludes(title: nil, text: recognizedText, rules: settings.excludedText)
+    public static func acceptsScreenshot(
+        recognizedText: String?,
+        settings: ShortcutSourceSettings,
+        appId: String? = nil,
+        centralPolicy: CentralCapturePolicy = .default
+    ) -> Bool {
+        guard settings.acceptsCaptures,
+              !excludes(title: nil, text: recognizedText, rules: settings.excludedText),
+              !CapturePolicyEvaluator.isAppExcluded(appId, policy: centralPolicy)
+        else { return false }
+        if let recognizedText, CapturePolicyEvaluator.matchesBlockedPattern(text: recognizedText, patterns: centralPolicy.notificationBlockedPatterns) {
+            return false
+        }
+        return true
     }
 
     private static func allows(appId: String, appName: String, settings: ShortcutSourceSettings) -> Bool {

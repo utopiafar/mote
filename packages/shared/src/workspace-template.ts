@@ -1,6 +1,20 @@
 import {z} from 'zod';
 import {queryScopeSchema} from './assistant-contracts.js';
-import type {DeclarativeViewSpec,UiContributionDescriptor} from './plugin-ui.js';
+import type {UiContributionDescriptor} from './plugin-descriptors.js';
+
+/** Typed projection blocks for the built-in assistant workbench payload.
+ * Carries only field and command references, never executable code or URLs. */
+export type WorkspaceStatusState='pending'|'error'|'empty'|'unavailable';
+export type WorkspaceFieldFormat='text'|'number'|'date'|'badge';
+export interface WorkspaceFieldRef { readonly key:string; readonly labelKey?:string; readonly format?:WorkspaceFieldFormat }
+export interface WorkspaceFormField extends WorkspaceFieldRef { readonly input:'text'|'number'|'boolean'; readonly required?:boolean }
+export type WorkspaceBlock=
+  | { readonly type:'status'; readonly state:WorkspaceStatusState; readonly textKey?:string }
+  | { readonly type:'list'; readonly itemKey:string; readonly fields:readonly WorkspaceFieldRef[] }
+  | { readonly type:'detail'; readonly fields:readonly WorkspaceFieldRef[] }
+  | { readonly type:'form'; readonly fields:readonly WorkspaceFormField[]; readonly submitCommand?:string }
+  | { readonly type:'action'; readonly command:string; readonly labelKey?:string };
+export interface WorkspaceSpec { readonly components:readonly WorkspaceBlock[] }
 
 /** The layouts a saved matter may carry. A person is a Memory identity, never
  * a matter template; use the full workspace template only for a request. */
@@ -42,7 +56,7 @@ export const workspaceCommandSchema=z.object({
 export interface WorkspaceView {
   request:WorkspaceRequest;
   descriptor:UiContributionDescriptor;
-  spec:DeclarativeViewSpec;
+  spec:WorkspaceSpec;
   data:Record<string,unknown>;
   commands:WorkspaceCommandReference[];
 }

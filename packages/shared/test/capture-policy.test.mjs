@@ -151,6 +151,20 @@ test('capturePolicyForPlatform scopes rulePacks and app lists to requested platf
   assert.ok(macos.rulePacks.every(rule => rule.platform === 'macos'));
   assert.deepEqual(macos.excludedApps.android, []);
   assert.deepEqual(macos.appProcessingRules.map(rule => rule.appId).sort(), ['com.example.both', 'com.example.macos']);
+
+  const withIos = capturePolicySchema.parse({
+    excludedApps: { ios: ['com.example.vault'] },
+    appProcessingRules: [
+      { platform: 'ios', appId: 'com.example.ios', mode: 'archive' },
+      { platform: 'all', appId: 'com.example.both', mode: 'ocr' },
+    ],
+  });
+  const ios = capturePolicyForPlatform(withIos, 'ios');
+  assert.deepEqual(ios.excludedApps.ios, ['com.example.vault']);
+  assert.deepEqual(ios.excludedApps.android, []);
+  assert.deepEqual(ios.excludedApps.macos, []);
+  assert.deepEqual(ios.rulePacks, []);
+  assert.deepEqual(ios.appProcessingRules.map(rule => rule.appId).sort(), ['com.example.both', 'com.example.ios']);
 });
 
 test('starter WeChat L1 rule preserves deterministic left/right/center horizontal alignment', () => {

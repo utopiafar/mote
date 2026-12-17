@@ -8,7 +8,7 @@ import { buildApp } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 
 test('GET /api/ui/plugin-pages projects enabled bundled plugin pages and pinnedPages live', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'mote-plugin-ui-pages-'));
+  const dir = mkdtempSync(join(tmpdir(), 'mote-plugin-pages-'));
   const token = 'owner-token-' + 'a'.repeat(32);
   const config: ConfigurationPlatformOptions = {
     path: join(dir, 'mote.yaml'),

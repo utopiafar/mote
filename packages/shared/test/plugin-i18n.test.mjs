@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseUiContribution} from '../dist/plugin-ui.js';
+import {parseUiContribution} from '../dist/plugin-descriptors.js';
 import {PluginI18nRegistry, PresentationContributionRegistry, resolveContributionPresentation} from '@mote/shared/plugin-i18n';
 
 /** A contribution descriptor as a real package manifest projects it; the

@@ -80,7 +80,7 @@ async function fixture(t: import('node:test').TestContext) {
   await authorizeFixtureModels(node);
   const ownerHeaders = { authorization: `Bearer ${ownerToken}` };
 
-  const mintCollector = async (platform: 'android' | 'macos', deviceId: string) => {
+  const mintCollector = async (platform: 'android' | 'macos' | 'ios', deviceId: string) => {
     const invited = node.connections.invite({ serverUrl: 'http://127.0.0.1:47832', label: `${platform} device`, deviceId }, 'collector');
     const redeemed = await node.connections.redeem({
       code: invited.invitation.code,
@@ -133,6 +133,17 @@ test('capture-policy API enforces owner/collector auth, platform filtering, ETag
 
   const mismatch = await f.node.app.inject({ method: 'GET', url: '/api/capture-policy?platform=macos', headers: androidHeaders });
   assert.equal(mismatch.statusCode, 403);
+
+  // iOS collector receives ios-scoped policy and cannot request android
+  const iosHeaders = await f.mintCollector('ios', 'ios-collector-1');
+  const iosGet = await f.node.app.inject({ method: 'GET', url: '/api/capture-policy?platform=ios', headers: iosHeaders });
+  assert.equal(iosGet.statusCode, 200, iosGet.body);
+  const iosBody = iosGet.json();
+  assert.deepEqual(iosBody.policy.excludedApps.android, []);
+  assert.deepEqual(iosBody.policy.excludedApps.macos, []);
+  assert.deepEqual(iosBody.policy.rulePacks, []);
+  const iosMismatch = await f.node.app.inject({ method: 'GET', url: '/api/capture-policy?platform=android', headers: iosHeaders });
+  assert.equal(iosMismatch.statusCode, 403);
 
   // Collectors cannot mutate or reset policy
   const collectorPut = await f.node.app.inject({

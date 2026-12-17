@@ -27,8 +27,8 @@ class WorkspaceViewTest {
             assertEquals("declarative-view", view.descriptor.kind)
             assertEquals("android", view.descriptor.platforms.single { it == "android" })
             assertEquals(listOf("refresh"), view.commands.map { it.id })
-            assertTrue(view.spec.components.any { it is DeclarativeNode.Listing })
-            assertTrue(view.spec.components.any { it is DeclarativeNode.Action })
+            assertTrue(view.spec.components.any { it is WorkspaceBlock.Listing })
+            assertTrue(view.spec.components.any { it is WorkspaceBlock.Action })
         }
     }
 
@@ -45,7 +45,7 @@ class WorkspaceViewTest {
         assertEquals("1e01117c-62ce-486b-9bcf-0b3596bbdb6c", edit.json().getString("matterId"))
         assertEquals(1L, edit.json().getLong("expectedRevision"))
         assertThrows(IllegalArgumentException::class.java) { view.command("execute-script") }
-        assertTrue(view.spec.components.any { it is DeclarativeNode.Form && it.submitCommand == "matter.edit" })
+        assertTrue(view.spec.components.any { it is WorkspaceBlock.Form && it.submitCommand == "matter.edit" })
     }
 
     @Test fun `unknown components and undeclared commands are rejected with a located reason`() {

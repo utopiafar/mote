@@ -2,7 +2,7 @@
  * client build. A provider never arrives over the network; its descriptor only
  * reports what a build can satisfy. OS grants are runtime authorization facts
  * published separately, never folded into capability or availability data. */
-import {isApiVersion, isToken, pluginPlatforms, strictDataArray, strictDataObject, type NativeRequirement, type PluginPlatform} from './plugin-ui.js';
+import {isApiVersion, isToken, pluginPlatforms, strictDataArray, strictDataObject, type NativeRequirement, type PluginPlatform} from './plugin-descriptors.js';
 
 export interface NativeProviderDescriptor {
   /** Capability identity satisfying NativeRequirement.capability. */
