@@ -34,7 +34,7 @@ export class MaterialIndexRuntime {
       classify:error=>new ExecutionFailure('permanent',error instanceof StoreError&&error.statusCode===507?'storage_full':'material_index_failed'),maxAttempts:1});
   }
   private request(id:string){
-    const raw=this.materials.store.db.prepare("SELECT item_id AS material_id,revision,current AS enabled,content_text AS state,metadata_json FROM item_artifacts WHERE id=? AND kind='material_index_request'").get(`mat_idx:${id}`) as {material_id:string;revision:string;enabled:number;state:MaterialIndexStatus['state'];metadata_json:string}|undefined;
+    const raw=this.materials.store.db.prepare("SELECT item_id AS material_id,revision,current AS enabled,content_text AS state,metadata_json FROM pipeline_work_queue WHERE id=? AND kind='material_index_request'").get(`mat_idx:${id}`) as {material_id:string;revision:string;enabled:number;state:MaterialIndexStatus['state'];metadata_json:string}|undefined;
     if(!raw)return undefined;
     const meta=JSON.parse(raw.metadata_json) as {generation:number;error:string|null};
     return {material_id:raw.material_id,revision:raw.revision,enabled:raw.enabled,generation:meta.generation,state:raw.state,error:meta.error};
@@ -47,7 +47,7 @@ export class MaterialIndexRuntime {
     if(!this.valid(step))throw new ExecutionFailure('stale','input_changed');
     const input=step.input as Input,db=this.materials.store.db,head=this.materials.get(input.materialId)!;
     const rowid=Number(db.prepare('SELECT rowid FROM material_heads WHERE id=?').get(input.materialId)!.rowid);
-    const coding=Boolean(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${input.materialId}:${input.revision}`));
+    const coding=Boolean(db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_coding_snapshot'").get(`mat_cs:${input.materialId}:${input.revision}`));
     if(coding){
       // Reused Coding prefix blocks retain their index rows. Only the new tail
       // is read, while query joins continue to filter old closed intervals.
@@ -81,12 +81,12 @@ export class MaterialIndexRuntime {
       }
     }
     else insertItemFts(db,input.materialId,'material','',result.text!);
-    db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_searchable','1','','{}',1,?,?)").run(`mat_srch:${input.materialId}`,input.materialId,nowIso,nowIso);
+    db.prepare("INSERT OR IGNORE INTO material_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_searchable','1','','{}',1,?,?)").run(`mat_srch:${input.materialId}`,input.materialId,nowIso,nowIso);
   }
   private project(step:ExecutionStep){
     const input=step.input as Input,state:MaterialIndexStatus['state']=step.state==='succeeded'?'indexed':
       step.state==='running'?'running':step.state==='waiting'?'pending':'failed';
-    this.materials.store.db.prepare(`UPDATE item_artifacts SET content_text=?,metadata_json=json_set(metadata_json,'$.error',?),updated_at=?
+    this.materials.store.db.prepare(`UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.error',?),updated_at=?
       WHERE id=? AND kind='material_index_request' AND revision=? AND CAST(json_extract(metadata_json,'$.generation') AS INTEGER)=? AND current=1`)
       .run(state,step.error??null,new Date().toISOString(),`mat_idx:${input.materialId}`,input.revision,input.generation);
   }
@@ -96,12 +96,12 @@ export class MaterialIndexRuntime {
   async tick(limit=200){
     if(this.closed)return;
     this.materials.pruneIndexes();
-    const rawRows=this.materials.store.db.prepare("SELECT item_id AS material_id,revision,current AS enabled,content_text AS state,metadata_json FROM item_artifacts WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running') LIMIT ?").all(limit) as {material_id:string;revision:string;enabled:number;state:MaterialIndexStatus['state'];metadata_json:string}[];
+    const rawRows=this.materials.store.db.prepare("SELECT item_id AS material_id,revision,current AS enabled,content_text AS state,metadata_json FROM pipeline_work_queue WHERE kind='material_index_request' AND current=1 AND content_text IN ('pending','running') LIMIT ?").all(limit) as {material_id:string;revision:string;enabled:number;state:MaterialIndexStatus['state'];metadata_json:string}[];
     const rows:Request[]=rawRows.map(r=>{const meta=JSON.parse(r.metadata_json) as {generation:number;error:string|null};return {material_id:r.material_id,revision:r.revision,enabled:r.enabled,generation:meta.generation,state:r.state,error:meta.error};});
     const ids:string[]=[];
     for(const row of rows){
       try{ids.push(this.enqueue(row));}
-      catch(error){this.materials.store.db.prepare("UPDATE item_artifacts SET content_text='failed',metadata_json=json_set(metadata_json,'$.error',?) WHERE id=? AND kind='material_index_request' AND CAST(json_extract(metadata_json,'$.generation') AS INTEGER)=?")
+      catch(error){this.materials.store.db.prepare("UPDATE pipeline_work_queue SET content_text='failed',metadata_json=json_set(metadata_json,'$.error',?) WHERE id=? AND kind='material_index_request' AND CAST(json_extract(metadata_json,'$.generation') AS INTEGER)=?")
         .run(error instanceof StoreError&&error.statusCode===507?'storage_full':'material_index_unavailable',`mat_idx:${row.material_id}`,row.generation);}
     }
     // The engine classifies index failures into the durable independent state.

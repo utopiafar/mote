@@ -5,13 +5,13 @@ import {installUnifiedStorageSchema} from './unified-storage.js';
 const capture={owner:'capture',objects:[{type:'table' as const,name:'captures'}]};
 const fileVersions={owner:'file',objects:[{type:'table' as const,name:'file_versions'}]};
 
-/** FileProcessing-owned media intent and work guard metadata lives in unified item_artifacts. */
+/** FileProcessing-owned media intent and work guard metadata lives in `file_control_state` and `pipeline_work_queue`. */
 export const fileProcessingMediaIntentsSchemaInstallation={owner:'file',requires:[],prerequisites:[capture],install:fileProcessingMediaIntentsSchema} as const satisfies SchemaInstallation;
 export const fileDiarizationOverridesSchemaInstallation={owner:'file',requires:[],prerequisites:[fileVersions],install:fileDiarizationOverridesSchema} as const satisfies SchemaInstallation;
 export const fileConfigurationSnapshotsSchemaInstallation={owner:'file',requires:[],prerequisites:[capture],install:fileConfigurationSnapshotsSchema} as const satisfies SchemaInstallation;
 export const fileSummaryPagesSchemaInstallation={owner:'file',requires:[],prerequisites:[fileVersions],install:fileSummaryPagesSchema} as const satisfies SchemaInstallation;
 export const fileSemanticWithdrawalsSchemaInstallation={owner:'file',requires:[],prerequisites:[fileVersions],install:fileSemanticWithdrawalsSchema} as const satisfies SchemaInstallation;
-/** Durable identities for media worker execution receipts live in unified item_artifacts + settings. */
+/** Durable identities for media worker execution receipts live in `file_control_state` + `settings`. */
 export const mediaExecutionCallsSchemaInstallation={owner:'file',requires:[],install:mediaExecutionCallsSchema} as const satisfies SchemaInstallation;
 
 function fileProcessingMediaIntentsSchema(db:DatabaseSync){installUnifiedStorageSchema(db);db.exec('DROP TABLE IF EXISTS media_model_intents;');}

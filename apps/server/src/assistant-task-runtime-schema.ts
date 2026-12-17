@@ -1,7 +1,7 @@
 import type {SchemaInstallation} from './schema-installation.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
-/** Assistant task runtime pins now reside in unified `item_artifacts` (kind='assistant_task_runtime'). */
+/** Assistant task runtime pins now reside in `assistant_control_state` (kind='assistant_task_runtime'). */
 export const assistantTaskRuntimeSchemaInstallation={
  owner:'assistant-task-runtime',requires:[],
  prerequisites:[{owner:'task-records',objects:[{type:'table',name:'task_records'}]}],

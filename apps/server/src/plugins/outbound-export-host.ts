@@ -144,10 +144,10 @@ export class OutboundExportHost {
       json_extract(metadata_json,'$.content_hash') AS content_hash,
       json_extract(metadata_json,'$.conflict_hash') AS conflict_hash,
       json_extract(metadata_json,'$.conflict_at') AS conflict_at
-      FROM item_artifacts WHERE kind='outbound_export_item' AND content_text=? AND revision='conflict'
+      FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=? AND revision='conflict'
       ORDER BY json_extract(metadata_json,'$.conflict_at') DESC LIMIT 100`).all(instanceId) as Pick<ExportItemRow,'material_id'|'relative_path'|'revision'|'content_hash'|'conflict_hash'|'conflict_at'>[])
       .map(row=>({materialId:row.material_id,relativePath:row.relative_path,revision:row.revision??'',expectedHash:row.content_hash,actualHash:row.conflict_hash??'',at:row.conflict_at??''}));
-    const exported=Number((this.dependencies.store.db.prepare(`SELECT count(*) AS value FROM item_artifacts WHERE kind='outbound_export_item' AND content_text=? AND revision='exported'`).get(instanceId) as {value:number}).value);
+    const exported=Number((this.dependencies.store.db.prepare(`SELECT count(*) AS value FROM outbound_exports WHERE kind='outbound_export_item' AND content_text=? AND revision='exported'`).get(instanceId) as {value:number}).value);
     return {instanceId,active:this.active.has(instanceId),targetConfigured:Boolean(target),...(target?{targetFolder:target}:{}),
       scopeSourceIds:scope.ids,lastSyncAt:row?.last_sync_at??undefined,lastError:row?.last_error??undefined,
       exported,conflicts,issues:issues.map(([name,detail])=>detail?`${name}:${detail}`:name)};
@@ -216,7 +216,7 @@ export class OutboundExportHost {
     const text=this.materialText(material),content=this.render(descriptor,material,text),hash=sha256(content);
     this.writeTarget(root,relativePath,content);
     const now=new Date().toISOString();
-    this.dependencies.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
       VALUES(?,?,'outbound_export_item','exported',?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
       revision='exported',metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
       .run(`oei:${instanceId}:${material.id}`,material.id,instanceId,JSON.stringify({instance_id:instanceId,material_id:material.id,relative_path:relativePath,revision:material.revision,content_hash:hash,state:'exported',conflict_hash:null,conflict_at:null}),now,now);
@@ -254,7 +254,7 @@ export class OutboundExportHost {
   }
 
   private item(instanceId:string,materialId:string){
-    const row=this.dependencies.store.db.prepare("SELECT metadata_json,updated_at FROM item_artifacts WHERE id=? AND kind='outbound_export_item'").get(`oei:${instanceId}:${materialId}`) as {metadata_json:string;updated_at:string}|undefined;
+    const row=this.dependencies.store.db.prepare("SELECT metadata_json,updated_at FROM outbound_exports WHERE id=? AND kind='outbound_export_item'").get(`oei:${instanceId}:${materialId}`) as {metadata_json:string;updated_at:string}|undefined;
     if(!row)return undefined;
     return {...JSON.parse(row.metadata_json),updated_at:row.updated_at} as ExportItemRow;
   }
@@ -262,7 +262,7 @@ export class OutboundExportHost {
   private recordConflict(instanceId:string,material:MaterialRecord,relativePath:string,expectedHash:string|null,actualHash:string){
     const now=new Date().toISOString(),prior=this.item(instanceId,material.id);
     const meta={instance_id:instanceId,material_id:material.id,relative_path:relativePath,revision:prior?.revision??material.revision,content_hash:prior?prior.content_hash:expectedHash,state:'conflict',conflict_hash:actualHash,conflict_at:now};
-    this.dependencies.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
       VALUES(?,?,'outbound_export_item','conflict',?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
       revision='conflict',metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
       .run(`oei:${instanceId}:${material.id}`,material.id,instanceId,JSON.stringify(meta),now,now);
@@ -317,13 +317,13 @@ export class OutboundExportHost {
   }
 
   private instanceRow(instanceId:string){
-    const row=this.dependencies.store.db.prepare("SELECT json_extract(metadata_json,'$.last_sync_at') AS last_sync_at,json_extract(metadata_json,'$.last_error') AS last_error FROM item_artifacts WHERE id=? AND kind='outbound_export_instance'").get('oeinst:'+instanceId) as {last_sync_at:string|null;last_error:string|null}|undefined;
+    const row=this.dependencies.store.db.prepare("SELECT json_extract(metadata_json,'$.last_sync_at') AS last_sync_at,json_extract(metadata_json,'$.last_error') AS last_error FROM outbound_exports WHERE id=? AND kind='outbound_export_instance'").get('oeinst:'+instanceId) as {last_sync_at:string|null;last_error:string|null}|undefined;
     return row;
   }
 
   private saveInstance(instanceId:string){
     const now=new Date().toISOString();
-    this.dependencies.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
       VALUES(?,?,'outbound_export_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
       .run('oeinst:'+instanceId,instanceId,JSON.stringify({last_sync_at:now,last_error:null}),now,now);
   }
@@ -331,7 +331,7 @@ export class OutboundExportHost {
   private noteError(instanceId:string,error:unknown){
     const message=error instanceof StoreError?error.message:error instanceof Error?error.message:'outbound_export_failed';
     const now=new Date().toISOString(),prior=this.instanceRow(instanceId);
-    this.dependencies.store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    this.dependencies.store.db.prepare(`INSERT INTO outbound_exports(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
       VALUES(?,?,'outbound_export_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`)
       .run('oeinst:'+instanceId,instanceId,JSON.stringify({last_sync_at:prior?.last_sync_at??now,last_error:message.slice(0,500)}),now,now);
   }

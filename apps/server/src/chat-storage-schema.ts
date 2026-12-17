@@ -31,7 +31,7 @@ class AssistantTaskStorage {
    DROP TRIGGER IF EXISTS assistant_task_turn_deleted;
    DROP TABLE IF EXISTS assistant_task_scopes;
    DROP TABLE IF EXISTS assistant_task_turns;
-   CREATE UNIQUE INDEX IF NOT EXISTS item_artifacts_att_uniq ON item_artifacts(json_extract(metadata_json,'$.conversation_id'),json_extract(metadata_json,'$.turn_id'),CAST(json_extract(metadata_json,'$.draft_revision') AS INTEGER)) WHERE kind='assistant_task_turn';`);}
+   CREATE UNIQUE INDEX IF NOT EXISTS assistant_control_state_att_uniq ON assistant_control_state(json_extract(metadata_json,'$.conversation_id'),json_extract(metadata_json,'$.turn_id'),CAST(json_extract(metadata_json,'$.draft_revision') AS INTEGER)) WHERE kind='assistant_task_turn';`);}
 }
 
 export const assistantTaskStorageSchemaInstallation={

@@ -812,27 +812,13 @@ export class MaterialOrganizerRuntime {
       DROP TABLE IF EXISTS material_organizer_backfills;
       DROP TABLE IF EXISTS material_organizer_groups;
       DROP TABLE IF EXISTS material_organizer_digests;
-      CREATE TRIGGER IF NOT EXISTS material_capture_json_change AFTER UPDATE OF json ON captures WHEN new.json!=old.json BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(new.id,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS material_file_job_change AFTER UPDATE OF state ON file_jobs WHEN new.state!=old.state BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(new.capture_id,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS material_file_artifact_add AFTER INSERT ON file_artifacts BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(new.capture_id,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS material_file_artifact_change AFTER UPDATE OF current,json ON file_artifacts WHEN new.current!=old.current OR new.json!=old.json BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(new.capture_id,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS material_file_chunk_add AFTER INSERT ON file_chunks BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(new.capture_id,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS material_file_chunk_change AFTER UPDATE OF text,start_ms,end_ms,artifact_id,metadata ON file_chunks BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(new.capture_id,'upsert',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;
-      CREATE TRIGGER IF NOT EXISTS material_file_chunk_remove AFTER DELETE ON file_chunks BEGIN
-        INSERT INTO changes(id,operation,changed_at) VALUES(old.capture_id,'supersede',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
-      END;`);
+      DROP TRIGGER IF EXISTS material_capture_json_change;
+      DROP TRIGGER IF EXISTS material_file_job_change;
+      DROP TRIGGER IF EXISTS material_file_artifact_add;
+      DROP TRIGGER IF EXISTS material_file_artifact_change;
+      DROP TRIGGER IF EXISTS material_file_chunk_add;
+      DROP TRIGGER IF EXISTS material_file_chunk_change;
+      DROP TRIGGER IF EXISTS material_file_chunk_remove;`);
     // Installation may find an existing archive. Rebuild it deterministically
     // through backfill; only changes after installation count as new intake.
     store.db.prepare("INSERT OR IGNORE INTO settings(key,value) SELECT 'material-organizer-cursor',CAST(coalesce(max(seq),0) AS TEXT) FROM changes").run();
@@ -863,7 +849,7 @@ export class MaterialOrganizerRuntime {
           if(raw.currentRefForItem(input.group.sourceId,input.group.externalId)!==captureRawRef(prepared.pinnedSourceHead))
             throw new ExecutionFailure('stale','source_head_changed');
         }
-        const other=store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='mo_group' AND item_id=? AND content_text!=? AND current=1 LIMIT 1").get(input.materialId,input.groupKey);
+        const other=store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='mo_group' AND item_id=? AND content_text!=? AND current=1 LIMIT 1").get(input.materialId,input.groupKey);
         if(input.active&&other)throw Error('Ambiguous material organizer identity');
         if(prepared.draft){
           const prior=materials.get(input.materialId);
@@ -911,9 +897,9 @@ export class MaterialOrganizerRuntime {
       this.registry=new MaterialOrganizerRegistry(organizer=>{
         const fresh=this.cursor()===0;
         const nowIso=new Date().toISOString();
-        const existingBf=store.db.prepare("SELECT revision FROM item_artifacts WHERE id=? AND kind='mo_backfill'").get(`mo_bf:${organizer.id}`) as {revision:string}|undefined;
+        const existingBf=store.db.prepare("SELECT revision FROM pipeline_work_queue WHERE id=? AND kind='mo_backfill'").get(`mo_bf:${organizer.id}`) as {revision:string}|undefined;
         if(!existingBf||existingBf.revision!==organizer.version){
-          store.db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+          store.db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
             VALUES(?,?,'mo_backfill',?,'0','{}',?,?,?)
             ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text='0',current=excluded.current,updated_at=excluded.updated_at`)
             .run(`mo_bf:${organizer.id}`,organizer.id,organizer.version,fresh?1:0,nowIso,nowIso);
@@ -944,7 +930,7 @@ export class MaterialOrganizerRuntime {
     // read model from the saved current groups; never retry historical work.
     const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      for(const row of db.prepare("SELECT content_text AS group_key,CAST(json_extract(metadata_json,'$.generation') AS INTEGER) AS generation FROM item_artifacts WHERE kind='mo_group'").all()){
+      for(const row of db.prepare("SELECT content_text AS group_key,CAST(json_extract(metadata_json,'$.generation') AS INTEGER) AS generation FROM pipeline_work_queue WHERE kind='mo_group'").all()){
         const key=String(row.group_key),generation=Number(row.generation),id=digest([ORGANIZER_STEP,key,generation]);
         if(!this.executor.get(id))continue;
         const operationId=`material-organizer:${key}`;
@@ -963,16 +949,16 @@ export class MaterialOrganizerRuntime {
   private repairStale(){
     const db=this.store.db;
     if((db.prepare('SELECT COUNT(*) n FROM changes WHERE seq>?').get(this.cursor()) as {n:number}).n)return;
-    if(db.prepare("SELECT 1 FROM item_artifacts WHERE kind='mo_backfill' AND current=0 LIMIT 1").get())return;
+    if(db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='mo_backfill' AND current=0 LIMIT 1").get())return;
     const staleStat=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(rowid),0) max_rowid FROM jobs WHERE kind=? AND state='superseded'").get(ORGANIZER_STEP) as {n:number;max_rowid:number};
     if(!staleStat.n){this.lastRepairStaleSignature='0:0:';return;}
-    const groupLatest=String((db.prepare("SELECT updated_at FROM item_artifacts WHERE kind='mo_group' ORDER BY updated_at DESC LIMIT 1").get() as {updated_at?:string}|undefined)?.updated_at??'');
+    const groupLatest=String((db.prepare("SELECT updated_at FROM pipeline_work_queue WHERE kind='mo_group' ORDER BY updated_at DESC LIMIT 1").get() as {updated_at?:string}|undefined)?.updated_at??'');
     const signature=`${staleStat.n}:${staleStat.max_rowid}:${groupLatest}`;
     if(signature===this.lastRepairStaleSignature)return;
     // Drive from indexed stale organizer jobs and seek each group row by its
     // primary key instead of scanning mo_group against a concatenated join key.
     const rows=(db.prepare(`SELECT g.metadata_json FROM jobs e
-      JOIN item_artifacts g ON g.id='mo_grp:'||substr(e.operation_id,20)
+      JOIN pipeline_work_queue g ON g.id='mo_grp:'||substr(e.operation_id,20)
       WHERE e.kind=? AND e.state='superseded' AND g.kind='mo_group' AND g.current=1
         AND json_extract(e.input,'$.generation')=CAST(json_extract(g.metadata_json,'$.generation') AS INTEGER)
       ORDER BY e.rowid DESC LIMIT 500`).all(ORGANIZER_STEP) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as OrganizerGroupRow);
@@ -992,7 +978,7 @@ export class MaterialOrganizerRuntime {
         if(!organizer||organizer.version!==prior.version)continue;
         const group=canonicalGroup(JSON.parse(prior.group_json) as Record<string,string>);
         if(organizer.identity(group)!==prior.material_id)continue;
-        const mapped=db.prepare("SELECT item_id AS capture_id FROM item_artifacts WHERE kind='mo_input' AND revision=? AND content_text=?").all(prior.organizer_id,prior.group_json) as {capture_id:string}[];
+        const mapped=db.prepare("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='mo_input' AND revision=? AND content_text=?").all(prior.organizer_id,prior.group_json) as {capture_id:string}[];
         if(!mapped.some(row=>this.selectedFor(row.capture_id).some(value=>value.organizer.id===prior.organizer_id&&JSON.stringify(value.group)===prior.group_json)))continue;
         let recipe:SourceItemRecipePin|undefined;
         if(prior.organizer_id===sourceItem.id)try{recipe=this.sourceItemRecipes.resolveForSourceId(group.sourceId);}catch{continue;}
@@ -1002,8 +988,8 @@ export class MaterialOrganizerRuntime {
         const replayDigest=digest([prior.organizer_id,groupJson,prior.material_id,prior.version,true,prior.checkpoint,recipe??null,sourceChanged,
           mapped.map(row=>row.capture_id).sort()]);
         committedRepairs.push(attempt,`${prior.group_key}:${input.generation}`);
-        db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.generation',?),updated_at=? WHERE id=? AND kind='mo_group'").run(input.generation,nowIso,`mo_grp:${prior.group_key}`);
-        db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_digest',?,?,'{}',1,?,?)
+        db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.generation',?),updated_at=? WHERE id=? AND kind='mo_group'").run(input.generation,nowIso,`mo_grp:${prior.group_key}`);
+        db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_digest',?,?,'{}',1,?,?)
           ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`).run(`mo_dig:${prior.group_key}`,prior.group_key,String(input.generation),replayDigest,nowIso,nowIso);
         this.executor.enqueue(`material-organizer:${prior.group_key}`,ORGANIZER_STEP,input,{id:digest([ORGANIZER_STEP,prior.group_key,input.generation]),generation:{slot:'organize',version:String(input.generation)}});
       }
@@ -1047,7 +1033,7 @@ export class MaterialOrganizerRuntime {
     if(!this.accepting)return false;
     const input=step.input as OrganizerJobInput,db=this.store.db;
     if(!input||!input.groupKey||!input.materialId||!Number.isSafeInteger(input.generation)||!Number.isSafeInteger(input.checkpoint))return false;
-    const rawGroup=db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='mo_group'").get(`mo_grp:${input.groupKey}`) as {metadata_json:string}|undefined;
+    const rawGroup=db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE id=? AND kind='mo_group'").get(`mo_grp:${input.groupKey}`) as {metadata_json:string}|undefined;
     const row=rawGroup?JSON.parse(rawGroup.metadata_json) as OrganizerGroupRow:undefined;
     if(!row||row.organizer_id!==input.organizerId||row.version!==input.version||row.group_json!==JSON.stringify(input.group)||
       row.material_id!==input.materialId||row.generation!==input.generation||row.checkpoint!==input.checkpoint||Boolean(row.active)!==input.active)return false;
@@ -1061,7 +1047,7 @@ export class MaterialOrganizerRuntime {
           pin.definitionFingerprint!==input.recipe.definitionFingerprint||pin.configFingerprint!==input.recipe.configFingerprint)return false;
       }catch{return false;}
     }
-    const mapped=db.prepare("SELECT item_id AS capture_id FROM item_artifacts WHERE kind='mo_input' AND revision=? AND content_text=?").all(input.organizerId,row.group_json) as {capture_id:string}[];
+    const mapped=db.prepare("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='mo_input' AND revision=? AND content_text=?").all(input.organizerId,row.group_json) as {capture_id:string}[];
     let selected=0;
     for(const {capture_id:id} of mapped){
       const matches=this.selectedFor(id).some(value=>value.organizer.id===input.organizerId&&JSON.stringify(value.group)===row.group_json);
@@ -1070,7 +1056,7 @@ export class MaterialOrganizerRuntime {
     if(Boolean(selected)!==input.active)return false;
     // A new capture, tombstone or file artifact may arrive before discovery.
     // Reject only changes that could alter this group; unrelated writes proceed.
-    if(db.prepare(`SELECT 1 FROM changes c JOIN item_artifacts m ON m.item_id=c.id AND m.kind='mo_input'
+    if(db.prepare(`SELECT 1 FROM changes c JOIN pipeline_work_queue m ON m.item_id=c.id AND m.kind='mo_input'
       WHERE c.seq>? AND m.revision=? AND m.content_text=? LIMIT 1`).get(input.checkpoint,input.organizerId,row.group_json))return false;
     if(input.organizerId===authored.id&&db.prepare(`SELECT 1 FROM changes c JOIN captures parent ON parent.id=?
       WHERE c.seq>? AND EXISTS(SELECT 1 FROM json_each(parent.json,'$.metadata.attachments') a WHERE a.value=c.id) LIMIT 1`)
@@ -1101,13 +1087,13 @@ export class MaterialOrganizerRuntime {
     // readable, and a shared/parent membership must not multiply a step.
     for(const row of this.store.db.prepare(`SELECT state,count(*) n FROM jobs WHERE kind=? AND active=1 GROUP BY state`).all(ORGANIZER_STEP))stepCounts[String(row.state)]=Number(row.n);
     const pendingSteps=stepCounts.waiting+stepCounts.running;
-    const backfills=this.store.db.prepare("SELECT item_id AS id,revision AS version,CAST(content_text AS INTEGER) AS cursorRowid,current AS complete FROM item_artifacts WHERE kind='mo_backfill' ORDER BY item_id").all() as {id:string;version:string;cursorRowid:number;complete:number}[];
+    const backfills=this.store.db.prepare("SELECT item_id AS id,revision AS version,CAST(content_text AS INTEGER) AS cursorRowid,current AS complete FROM pipeline_work_queue WHERE kind='mo_backfill' ORDER BY item_id").all() as {id:string;version:string;cursorRowid:number;complete:number}[];
     return {cursor,pendingChanges,pendingSteps,blockedSteps:stepCounts.blocked,failedSteps:stepCounts.failed,stepCounts,organizers:this.registry.list(),backfills:backfills.map(row=>({...row,complete:Boolean(row.complete)}))};
   }
   private discover(limit:number){
     const db=this.store.db,batchSize=Math.max(1,Math.min(limit,500)),stepIds:string[]=[];
     const changes=db.prepare('SELECT seq,id FROM changes WHERE seq>? ORDER BY seq LIMIT ?');
-    const backfills=db.prepare("SELECT item_id AS id,revision AS version,CAST(content_text AS INTEGER) AS cursorRowid FROM item_artifacts WHERE kind='mo_backfill' AND current=0 ORDER BY item_id");
+    const backfills=db.prepare("SELECT item_id AS id,revision AS version,CAST(content_text AS INTEGER) AS cursorRowid FROM pipeline_work_queue WHERE kind='mo_backfill' AND current=0 ORDER BY item_id");
     const nextBackfill=()=>(backfills.all() as {id:string;version:string;cursorRowid:number}[])
       .find(row=>this.registry.get(row.id)?.version===row.version);
     if(!changes.get(this.cursor(),1)&&!nextBackfill())return {count:0,stepIds};
@@ -1135,7 +1121,7 @@ export class MaterialOrganizerRuntime {
       };
       const nowIso=new Date().toISOString();
       for(const captureId of changedIds){
-        const previous=db.prepare("SELECT revision AS organizer_id,content_text AS group_json,json_extract(metadata_json,'$.material_id') AS material_id FROM item_artifacts WHERE kind='mo_input' AND item_id=?").all(captureId) as {organizer_id:string;group_json:string;material_id:string|null}[];
+        const previous=db.prepare("SELECT revision AS organizer_id,content_text AS group_json,json_extract(metadata_json,'$.material_id') AS material_id FROM pipeline_work_queue WHERE kind='mo_input' AND item_id=?").all(captureId) as {organizer_id:string;group_json:string;material_id:string|null}[];
         for(const row of previous)touch(row.organizer_id,canonicalGroup(JSON.parse(row.group_json) as Record<string,string>),row.material_id);
         const selections=this.selectedFor(captureId);
         for(const old of previous){
@@ -1146,10 +1132,10 @@ export class MaterialOrganizerRuntime {
             const next=replacements.get(oldKey)??new Set<string>();next.add(newKey);replacements.set(oldKey,next);
           }
         }
-        db.prepare("DELETE FROM item_artifacts WHERE kind='mo_input' AND item_id=?").run(captureId);
+        db.prepare("DELETE FROM pipeline_work_queue WHERE kind='mo_input' AND item_id=?").run(captureId);
         for(const {organizer,group} of selections){
           touch(organizer.id,group,null,changedSourceIds.has(captureId));
-          db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_input',?,?,?,1,?,?)").run(`mo_in:${captureId}:${organizer.id}`,captureId,organizer.id,JSON.stringify(group),JSON.stringify({material_id:organizer.identity(group)??null}),nowIso,nowIso);
+          db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_input',?,?,?,1,?,?)").run(`mo_in:${captureId}:${organizer.id}`,captureId,organizer.id,JSON.stringify(group),JSON.stringify({material_id:organizer.identity(group)??null}),nowIso,nowIso);
         }
       }
       // Pin only the discovered change range. Later rows in this same batch
@@ -1157,12 +1143,12 @@ export class MaterialOrganizerRuntime {
       const checkpoint=rows.at(-1)?.seq??this.cursor();
       const prepared:{key:string;input:OrganizerJobInput;id:string}[]=[];
       for(const [key,{organizerId,group,priorMaterialId,sourceChanged}] of touched){
-        const rawPrior=db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='mo_group'").get(`mo_grp:${key}`) as {metadata_json:string}|undefined;
+        const rawPrior=db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE id=? AND kind='mo_group'").get(`mo_grp:${key}`) as {metadata_json:string}|undefined;
         const organizer=this.registry.get(organizerId),prior=rawPrior?JSON.parse(rawPrior.metadata_json) as OrganizerGroupRow:undefined;
         const materialId=organizer?.identity(group)??priorMaterialId??prior?.material_id;
         if(!materialId)continue;
         if(priorMaterialId&&priorMaterialId!==materialId&&prior?.version===organizer?.version)throw Error('Material organizer identity changed without a version change');
-        const groupJson=JSON.stringify(group),mapped=db.prepare("SELECT item_id AS capture_id FROM item_artifacts WHERE kind='mo_input' AND revision=? AND content_text=?").all(organizerId,groupJson) as {capture_id:string}[];
+        const groupJson=JSON.stringify(group),mapped=db.prepare("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='mo_input' AND revision=? AND content_text=?").all(organizerId,groupJson) as {capture_id:string}[];
         const active=Boolean(organizer&&mapped.some(row=>this.selectedFor(row.capture_id).some(value=>value.organizer.id===organizerId&&JSON.stringify(value.group)===groupJson)));
         const version=organizer?.version??prior?.version??'retired';
         const recipe=active&&organizerId===sourceItem.id?this.sourceItemRecipes.resolveForSourceId(group.sourceId):undefined;
@@ -1172,16 +1158,16 @@ export class MaterialOrganizerRuntime {
         // produces a new digest and therefore a fresh generation.
         const replayDigest=digest([organizerId,groupJson,materialId,version,active,checkpoint,recipe??null,sourceChanged?true:false,
           mapped.map(row=>row.capture_id).sort()]);
-        const priorDigest=db.prepare("SELECT CAST(revision AS INTEGER) AS generation,content_text AS digest FROM item_artifacts WHERE id=? AND kind='mo_digest'").get(`mo_dig:${key}`) as {generation:number;digest:string}|undefined;
+        const priorDigest=db.prepare("SELECT CAST(revision AS INTEGER) AS generation,content_text AS digest FROM pipeline_work_queue WHERE id=? AND kind='mo_digest'").get(`mo_dig:${key}`) as {generation:number;digest:string}|undefined;
         const priorStep=prior?this.executor.get(digest([ORGANIZER_STEP,key,prior.generation])):undefined;
         const replay=Boolean(prior&&priorDigest?.generation===prior.generation&&priorDigest.digest===replayDigest&&
           priorStep&&!['stale','cancelled'].includes(priorStep.state));
         const generation=replay?prior!.generation:(prior?.generation??0)+1;
         const groupRow:OrganizerGroupRow={group_key:key,organizer_id:organizerId,version,group_json:groupJson,material_id:materialId,generation,checkpoint,active:Number(active)};
-        db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_group',?,?,?,?,?,?)
+        db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_group',?,?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=excluded.current,updated_at=excluded.updated_at`)
           .run(`mo_grp:${key}`,materialId,organizerId,key,JSON.stringify(groupRow),Number(active),nowIso,nowIso);
-        db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_digest',?,?,'{}',1,?,?)
+        db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mo_digest',?,?,'{}',1,?,?)
           ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`).run(`mo_dig:${key}`,key,String(generation),replayDigest,nowIso,nowIso);
         const input:OrganizerJobInput={groupKey:key,organizerId,version,group,materialId,generation,checkpoint,active,sourceChanged,...(recipe?{recipe}:{})};
         prepared.push({key,input,id:digest([ORGANIZER_STEP,key,generation])});
@@ -1193,7 +1179,7 @@ export class MaterialOrganizerRuntime {
         stepIds.push(this.executor.enqueue(`material-organizer:${item.key}`,ORGANIZER_STEP,item.input,{id:item.id,dependencies,generation:{slot:'organize',version:String(item.input.generation)}}));
       }
       if(rows.length)db.prepare("INSERT INTO settings(key,value) VALUES('material-organizer-cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(rows.at(-1)!.seq));
-      if(backfill)db.prepare("UPDATE item_artifacts SET content_text=?,current=?,updated_at=? WHERE id=? AND kind='mo_backfill' AND revision=?").run(
+      if(backfill)db.prepare("UPDATE pipeline_work_queue SET content_text=?,current=?,updated_at=? WHERE id=? AND kind='mo_backfill' AND revision=?").run(
         String(backfillRows.at(-1)?.rowid??backfill.cursorRowid),backfillRows.length<batchSize?1:0,nowIso,`mo_bf:${backfill.id}`,backfill.version);
       db.exec('COMMIT');return {count:changedIds.length,stepIds};
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}

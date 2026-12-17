@@ -11,10 +11,10 @@ export function mcpImportState(store:Pick<Store,'db'>){
  const {db}=store;
  installSchemaPlan(db,[mcpStateSchemaInstallation]);
  return {
-  members:(sourceId:string,identity:string)=>{const row=db.prepare("SELECT content_text AS members FROM item_artifacts WHERE id=? AND kind='mcp_import_manifest'").get(`mim:${sourceId}:${identity}`);return row?String(row.members):undefined;},
+  members:(sourceId:string,identity:string)=>{const row=db.prepare("SELECT value_json FROM plugin_kv WHERE plugin_id='mcp-import' AND namespace=? AND key=?").get(sourceId,identity);return row?String(JSON.parse(String(row.value_json)).members):undefined;},
   save:(sourceId:string,identity:string,members:string)=>{
    const now=new Date().toISOString();
-   db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mcp_import_manifest',?,?,'{}',1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,updated_at=excluded.updated_at").run(`mim:${sourceId}:${identity}`,sourceId,identity,members,now,now);
+   db.prepare("INSERT INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES('mcp-import',?,?,?,?) ON CONFLICT(plugin_id,namespace,key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(sourceId,identity,JSON.stringify({members}),now);
   },
   transaction:(publish:()=>void)=>{db.exec('BEGIN IMMEDIATE');try{publish();db.exec('COMMIT');}catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}},
  };

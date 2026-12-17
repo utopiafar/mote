@@ -24,11 +24,11 @@ export function archiveRelativePath(raw:string):string {
 }
 
 export function listArchivedFilesForCapture(store:Store,captureId:string):ArchivedFile[]{
-  const rows=store.db.prepare("SELECT i.metadata_json AS json FROM items i JOIN item_artifacts a ON a.content_text=i.id WHERE i.kind='archived_file' AND a.kind='capture_file' AND a.item_id=? ORDER BY i.id").all(captureId) as {json:string}[];
+  const rows=store.db.prepare("SELECT i.metadata_json AS json FROM items i JOIN file_control_state a ON a.content_text=i.id WHERE i.kind='archived_file' AND a.kind='capture_file' AND a.item_id=? ORDER BY i.id").all(captureId) as {json:string}[];
   return rows.map(row=>JSON.parse(row.json));
 }
 
-/** Archived binary files backed by unified `items` (kind='archived_file') + `item_artifacts` (kind='capture_file') + `assets`. */
+/** Archived binary files backed by unified `items` (kind='archived_file') + `file_control_state` (kind='capture_file') + `assets`. */
 export class ArchivedFileStore {
   readonly directory:string;
   constructor(public store:Store){
@@ -92,13 +92,13 @@ export class ArchivedFileStore {
     for(const id of new Set(fileIds)){
       const file=this.get(id);
       const linkId=`capture-file:${captureId}:${id}`;
-      const inserted=this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'capture_file',?,?,1,?,?)")
+      const inserted=this.store.db.prepare("INSERT OR IGNORE INTO file_control_state(id,item_id,kind,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'capture_file',?,?,1,?,?)")
         .run(linkId,captureId,id,JSON.stringify({fileId:id,hash:file.hash,mimeType:file.mimeType}),now,now).changes;
       if(inserted){
         this.store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(captureId,now);
         // Schedule image attachment intake if applicable.
         const isImage=file.mimeType.startsWith('image/')||(file.mimeType==='application/octet-stream'&&Boolean(this.store.db.prepare("SELECT 1 FROM captures c,json_each(c.json,'$.provenance.document.attachments') d WHERE c.id=? AND json_extract(d.value,'$.id')=? AND json_extract(d.value,'$.mimeType') LIKE 'image/%'").get(captureId,id)));
-        if(isImage)this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_attachment_intent',?,'waiting','{\"error\":null,\"available_at\":0}',1,?,?)").run(`img_att:${captureId}:${id}`,captureId,id,now,now);
+        if(isImage)this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'image_attachment_intent',?,'waiting','{\"error\":null,\"available_at\":0}',1,?,?)").run(`img_att:${captureId}:${id}`,captureId,id,now,now);
       }
     }
   }
@@ -141,7 +141,7 @@ export class ArchivedFileStore {
   removeUnreferenced(fileIds:string[],retained:Set<string>):{files:number;bytes:number}{
     let files=0,bytes=0;
     for(const id of new Set(fileIds)){
-      if(retained.has(id)||this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='capture_file' AND content_text=? LIMIT 1").get(id))continue;
+      if(retained.has(id)||this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='capture_file' AND content_text=? LIMIT 1").get(id))continue;
       const row=this.store.db.prepare("SELECT asset_hash AS hash FROM items WHERE id=? AND kind='archived_file'").get(id) as {hash:string}|undefined;if(!row)continue;
       const asset=this.store.db.prepare('SELECT bytes FROM assets WHERE hash=?').get(row.hash) as {bytes:number}|undefined;
       this.store.db.prepare("DELETE FROM items WHERE id=? AND kind='archived_file'").run(id);files++;

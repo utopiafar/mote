@@ -580,7 +580,7 @@ export async function migrateVaultV1ToV2(
       }
     }
 
-    // 4. Derived outputs (`file_artifacts`, `item_outputs`, and strictly-allowlisted `item_artifacts`)
+    // 4. Derived outputs (`file_artifacts` and strictly-allowlisted `item_outputs`)
     let skippedNonOutputArtifacts = 0;
     const seenOutputs = new Set<string>();
     const addOutput = (id: string, itemId: string, kind: ItemOutputKind, revision: string, text: string, metadata: Record<string, unknown>, current: boolean) => {
@@ -631,26 +631,8 @@ export async function migrateVaultV1ToV2(
           );
         }
       }
-      if (hasTable(src, 'item_artifacts')) {
-        for (const r of src.prepare('SELECT id,item_id,kind,revision,content_text,metadata_json,current FROM item_artifacts').iterate() as Iterable<Record<string, unknown>>) {
-          const rawKind = String(r.kind ?? '');
-          const mapped = ALLOWED_OUTPUT_SET.has(rawKind)
-            ? (rawKind as ItemOutputKind)
-            : mapFileArtifactKindToOutputKind(rawKind);
-          if (!mapped) {
-            skippedNonOutputArtifacts++;
-            continue;
-          }
-          addOutput(
-            String(r.id),
-            String(r.item_id),
-            mapped,
-            String(r.revision ?? '1'),
-            String(r.content_text ?? ''),
-            parseJsonSafe<Record<string, unknown>>(r.metadata_json, {}),
-            Number(r.current ?? 1) === 1,
-          );
-        }
+      if (hasTable(src, 'pipeline_work_queue')) {
+        skippedNonOutputArtifacts += countRows(src, 'pipeline_work_queue');
       }
       dst.exec('COMMIT');
     } catch (error) {
@@ -936,11 +918,6 @@ export async function migrateVaultV1ToV2(
         if (!hasTable(src, spec.table)) continue;
         for (const r of src.prepare(spec.sql).iterate() as Iterable<{ o: string; t: string }>) {
           insLink.run(spec.ownerType, String(r.o), spec.targetType, String(r.t), spec.role, '{}', ts);
-        }
-      }
-      if (hasTable(src, 'ctx_artifact_edges')) {
-        for (const r of src.prepare('SELECT artifact_id,edge_kind,target_id FROM ctx_artifact_edges').iterate() as Iterable<{ artifact_id: string; edge_kind: string; target_id: string }>) {
-          insLink.run('ctx_artifact', String(r.artifact_id), String(r.edge_kind), String(r.target_id), String(r.edge_kind), '{}', ts);
         }
       }
       if (hasTable(src, 'evidence_links')) {

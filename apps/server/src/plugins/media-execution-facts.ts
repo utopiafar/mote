@@ -30,12 +30,12 @@ export class MediaExecutionCalls {
   if(step.state!=='running'||!Number.isSafeInteger(step.attempts)||step.attempts<1)throw new StoreError('Media request needs a current execution attempt',409);
   const scope=this.scope(step.id,generation,requestId),canonical=JSON.stringify(step.input),db=this.store.db,nowIso=new Date().toISOString();
   const row:Row={request_id:requestId,scope,capture_id:captureId,step_id:step.id,input:canonical,generation,configuration,stage,issued_attempt:step.attempts,supported:-1,fact:null,state:'issued'};
-  db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'media_execution_call','issued','',?,1,?,?)").run(`mec:${requestId}`,captureId,JSON.stringify(row),nowIso,nowIso);
+  db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'media_execution_call','issued','',?,1,?,?)").run(`mec:${requestId}`,captureId,JSON.stringify(row),nowIso,nowIso);
   return this.get(requestId)!;
  }
- get(id:string){const raw=this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE id=? AND kind='media_execution_call'").get(`mec:${id}`) as {metadata_json:string}|undefined;return raw?view(JSON.parse(raw.metadata_json) as Row):undefined;}
- pending(){return (this.store.db.prepare("SELECT metadata_json FROM item_artifacts WHERE kind='media_execution_call' AND revision IN ('issued','cleanup') ORDER BY rowid").all() as {metadata_json:string}[]).map(r=>view(JSON.parse(r.metadata_json) as Row));}
- support(id:string,supported:boolean){this.store.db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.supported',?) WHERE id=? AND kind='media_execution_call' AND revision='issued'").run(Number(supported),`mec:${id}`);}
+ get(id:string){const raw=this.store.db.prepare("SELECT metadata_json FROM file_control_state WHERE id=? AND kind='media_execution_call'").get(`mec:${id}`) as {metadata_json:string}|undefined;return raw?view(JSON.parse(raw.metadata_json) as Row):undefined;}
+ pending(){return (this.store.db.prepare("SELECT metadata_json FROM file_control_state WHERE kind='media_execution_call' AND revision IN ('issued','cleanup') ORDER BY rowid").all() as {metadata_json:string}[]).map(r=>view(JSON.parse(r.metadata_json) as Row));}
+ support(id:string,supported:boolean){this.store.db.prepare("UPDATE file_control_state SET metadata_json=json_set(metadata_json,'$.supported',?) WHERE id=? AND kind='media_execution_call' AND revision='issued'").run(Number(supported),`mec:${id}`);}
  observe(id:string,value:MediaExecutionFact){
   const call=this.get(id),fact=mediaExecutionFact.parse(value);
   // A new worker incarnation cannot report the old call's outcome, but its
@@ -48,11 +48,11 @@ export class MediaExecutionCalls {
   // A terminal observation is monotonic, even when a subsequent read fails.
   if(call.fact&&['succeeded','failed'].includes(call.fact.state))return JSON.stringify(call.fact)===JSON.stringify(fact);
   const json=JSON.stringify(fact);
-  this.store.db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.fact',?,'$.supported',1) WHERE id=? AND kind='media_execution_call'").run(json,`mec:${id}`);return true;
+  this.store.db.prepare("UPDATE file_control_state SET metadata_json=json_set(metadata_json,'$.fact',?,'$.supported',1) WHERE id=? AND kind='media_execution_call'").run(json,`mec:${id}`);return true;
  }
- settle(id:string){this.store.db.prepare("UPDATE item_artifacts SET revision='settled',metadata_json=json_set(metadata_json,'$.state','settled') WHERE id=? AND kind='media_execution_call' AND revision='issued'").run(`mec:${id}`);}
- cleanup(id:string){this.store.db.prepare("UPDATE item_artifacts SET revision='cleanup',metadata_json=json_set(metadata_json,'$.state','cleanup') WHERE id=? AND kind='media_execution_call'").run(`mec:${id}`);}
- erased(id:string){this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='media_execution_call' AND revision='cleanup'").run(`mec:${id}`);}
+ settle(id:string){this.store.db.prepare("UPDATE file_control_state SET revision='settled',metadata_json=json_set(metadata_json,'$.state','settled') WHERE id=? AND kind='media_execution_call' AND revision='issued'").run(`mec:${id}`);}
+ cleanup(id:string){this.store.db.prepare("UPDATE file_control_state SET revision='cleanup',metadata_json=json_set(metadata_json,'$.state','cleanup') WHERE id=? AND kind='media_execution_call'").run(`mec:${id}`);}
+ erased(id:string){this.store.db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='media_execution_call' AND revision='cleanup'").run(`mec:${id}`);}
 }
 
 type Address={endpoint:string;apiKey:string;scope:string;requestId:string;signal:AbortSignal};

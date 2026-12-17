@@ -14,10 +14,12 @@ import {ExecutionEngine} from '../src/execution-engine.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
+import {syncActionJobForStep} from '../src/operation-projection.js';
+import {onActionEvidenceDeleted,recordActionChunkChanges,recordActionChunkChangesForArtifacts} from '../src/retirement-hooks.js';
 
 const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
 const exists=(db:DatabaseSync,name:string)=>Boolean(db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name));
-function foreignOwners(db:DatabaseSync){db.exec('CREATE TABLE file_chunks(id TEXT PRIMARY KEY,artifact_id TEXT); CREATE TABLE file_artifacts(id TEXT PRIMARY KEY,current INTEGER); CREATE TABLE context_artifacts(id TEXT PRIMARY KEY)');}
+function foreignOwners(db:DatabaseSync){db.exec('CREATE TABLE file_chunks(id TEXT PRIMARY KEY,artifact_id TEXT); CREATE TABLE file_artifacts(id TEXT PRIMARY KEY,current INTEGER); CREATE TABLE item_outputs(id TEXT PRIMARY KEY)');}
 function executionOwner(db:DatabaseSync){db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY,kind TEXT,state TEXT,attempts INTEGER,input TEXT)');}
 const phases=[actionsSchemaInstallation,actionsExecutionSchemaInstallation,actionsRetirementSchemaInstallation] as const;
 const install=(db:DatabaseSync,phase:SchemaInstallation)=>installSchemaPlan(db,[phase]);
@@ -25,9 +27,9 @@ const install=(db:DatabaseSync,phase:SchemaInstallation)=>installSchemaPlan(db,[
 test('Actions phases check actual external schema facts before writing and never activate an Engine, seed or recover jobs',()=>{
  const db=new DatabaseSync(':memory:');try{
   for(const phase of phases){const before=schema(db);assert.throws(()=>install(db,phase),/actions schema requires/);assert.deepEqual(schema(db),before);}
-  foreignOwners(db);install(db,actionsSchemaInstallation);assert.ok(exists(db,'action_meta'));assert.ok(exists(db,'action_chunk_added'));assert.equal(exists(db,'jobs'),false);assert.deepEqual(db.prepare('SELECT * FROM action_meta').all(),[]);assert.deepEqual(db.prepare('SELECT * FROM action_jobs').all(),[]);
-  const core=schema(db);assert.throws(()=>install(db,actionsExecutionSchemaInstallation),/execution.*jobs/);assert.deepEqual(schema(db),core);executionOwner(db);install(db,actionsExecutionSchemaInstallation);assert.ok(exists(db,'action_execution_changed'));assert.equal(exists(db,'operation_progress'),false);
-  const execution=schema(db);assert.throws(()=>install(db,actionsRetirementSchemaInstallation),/capture.*captures/);assert.deepEqual(schema(db),execution);db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY)');install(db,actionsRetirementSchemaInstallation);assert.ok(exists(db,'actions_captures_deleted'));assert.ok(exists(db,'actions_related_file_chunks_deleted'));assert.equal(db.isTransaction,false);
+  foreignOwners(db);install(db,actionsSchemaInstallation);assert.ok(exists(db,'action_meta'));assert.equal(exists(db,'action_chunk_added'),false);assert.equal(exists(db,'jobs'),false);assert.deepEqual(db.prepare('SELECT * FROM action_meta').all(),[]);assert.deepEqual(db.prepare('SELECT * FROM action_jobs').all(),[]);
+  const core=schema(db);assert.throws(()=>install(db,actionsExecutionSchemaInstallation),/execution.*jobs/);assert.deepEqual(schema(db),core);executionOwner(db);install(db,actionsExecutionSchemaInstallation);assert.equal(exists(db,'action_execution_changed'),false);assert.equal(exists(db,'operation_progress'),false);
+  const execution=schema(db);assert.throws(()=>install(db,actionsRetirementSchemaInstallation),/capture.*captures/);assert.deepEqual(schema(db),execution);db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY)');install(db,actionsRetirementSchemaInstallation);assert.equal(exists(db,'actions_captures_deleted'),false);assert.equal(exists(db,'actions_related_file_chunks_deleted'),false);assert.equal(db.isTransaction,false);
  }finally{db.close();}
 });
 
@@ -37,7 +39,7 @@ for(const nested of [false,true])test(`a real late Actions core SQL failure roll
   assert.throws(()=>install(db,actionsSchemaInstallation),/no such column: status/);assert.deepEqual(schema(db),before);assert.equal(db.prepare('SELECT marker FROM action_jobs').get()!.marker,'retained');assert.equal(db.isTransaction,nested);
   for(const name of ['action_meta','action_proposals','action_chunk_changes','action_chunk_added'])assert.equal(exists(db,name),false);
   if(nested){db.exec("INSERT INTO generated_outer VALUES('after'); RELEASE generated_caller; COMMIT");assert.equal(db.prepare('SELECT count(*) n FROM generated_outer').get()!.n,2);}
-  db.exec('DROP TABLE action_jobs');install(db,actionsSchemaInstallation);assert.ok(exists(db,'action_jobs_status'));assert.ok(exists(db,'action_artifact_changed'));assert.equal(db.isTransaction,false);
+  db.exec('DROP TABLE action_jobs');install(db,actionsSchemaInstallation);assert.ok(exists(db,'action_jobs_status'));assert.equal(exists(db,'action_artifact_changed'),false);assert.equal(db.isTransaction,false);
  }finally{db.close();}
 });
 
@@ -52,15 +54,17 @@ for(const [index,phase] of phases.entries())test(`Actions ${phase===actionsSchem
 test('the original file, execution and deletion projections remain active after staged installation',()=>{
  const db=new DatabaseSync(':memory:');try{
   foreignOwners(db);db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY)');install(db,actionsSchemaInstallation);executionOwner(db);install(db,actionsExecutionSchemaInstallation);install(db,actionsRetirementSchemaInstallation);
-  db.exec("INSERT INTO file_artifacts VALUES('generated-artifact',1); INSERT INTO file_chunks VALUES('generated-chunk','generated-artifact'); UPDATE file_artifacts SET current=0 WHERE id='generated-artifact'");assert.deepEqual(db.prepare('SELECT id FROM action_chunk_changes ORDER BY seq').all().map(row=>row.id),['generated-chunk','generated-chunk']);
-  db.prepare("INSERT INTO action_jobs(key,id,offset,length,fingerprint) VALUES(?,?,0,1,'generated')").run('generated-job','generated-original');db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('generated-step','actions.extract','waiting',0,JSON.stringify({jobKey:'generated-job'}));assert.equal(db.prepare('SELECT status FROM action_jobs').get()!.status,'pending');
-  for(const [state,status,attempts] of [['running','running',1],['blocked','blocked',2],['waiting','pending',2],['succeeded','completed',3]] as const){db.prepare('UPDATE jobs SET state=?,attempts=? WHERE id=?').run(state,attempts,'generated-step');assert.deepEqual({...db.prepare('SELECT status,attempts FROM action_jobs').get()},{status,attempts});}
-  db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('generated-unrelated','generated.other','failed',99,JSON.stringify({jobKey:'generated-job'}));assert.equal(db.prepare('SELECT status FROM action_jobs').get()!.status,'completed');
+  db.exec("INSERT INTO file_artifacts VALUES('generated-artifact',1); INSERT INTO file_chunks VALUES('generated-chunk','generated-artifact'); UPDATE file_artifacts SET current=0 WHERE id='generated-artifact'");
+  recordActionChunkChanges(db,['generated-chunk']);recordActionChunkChangesForArtifacts(db,['generated-artifact']);
+  assert.deepEqual(db.prepare('SELECT id FROM action_chunk_changes ORDER BY seq').all().map(row=>row.id),['generated-chunk','generated-chunk']);
+  db.prepare("INSERT INTO action_jobs(key,id,offset,length,fingerprint) VALUES(?,?,0,1,'generated')").run('generated-job','generated-original');db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('generated-step','actions.extract','waiting',0,JSON.stringify({jobKey:'generated-job'}));syncActionJobForStep(db,'generated-step');assert.equal(db.prepare('SELECT status FROM action_jobs').get()!.status,'pending');
+  for(const [state,status,attempts] of [['running','running',1],['blocked','blocked',2],['waiting','pending',2],['succeeded','completed',3]] as const){db.prepare('UPDATE jobs SET state=?,attempts=? WHERE id=?').run(state,attempts,'generated-step');syncActionJobForStep(db,'generated-step');assert.deepEqual({...db.prepare('SELECT status,attempts FROM action_jobs').get()},{status,attempts});}
+  db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('generated-unrelated','generated.other','failed',99,JSON.stringify({jobKey:'generated-job'}));syncActionJobForStep(db,'generated-unrelated');assert.equal(db.prepare('SELECT status FROM action_jobs').get()!.status,'completed');
   const event={title:'Generated private appointment',start:null,end:null,timeZone:null,allDay:false,location:'Generated room',description:'Generated original-only detail'},put=(id:string,sourceId:string,status='proposed',related=false)=>db.prepare('INSERT INTO action_proposals VALUES(?,?)').run(id,JSON.stringify({id,status,version:1,event,evidence:[{id:sourceId,quote:'Generated private quotation'}],uncertainty:'Generated uncertainty',...(related?{related:{actionId:'generated-parent',event}}:{})}));
   db.exec("INSERT INTO captures VALUES('generated-original')");put('generated-proposed','generated-original');put('generated-related','generated-original','approved',true);put('generated-executing','generated-original','executing');put('generated-chunk-proposal','generated-chunk');
-  db.exec("DELETE FROM captures WHERE id='generated-original'");const read=(id:string)=>JSON.parse(String(db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id)!.json));
+  onActionEvidenceDeleted(db,['generated-original']);db.exec("DELETE FROM captures WHERE id='generated-original'");const read=(id:string)=>JSON.parse(String(db.prepare('SELECT json FROM action_proposals WHERE id=?').get(id)!.json));
   for(const id of ['generated-proposed','generated-related']){const item=read(id);assert.equal(item.status,'stale');assert.equal(item.version,2);assert.deepEqual(item.evidence,[]);assert.equal(item.event.description,'');assert.equal(item.uncertainty,'');}assert.equal(read('generated-related').related.event.description,'');assert.equal(read('generated-executing').status,'executing');assert.deepEqual(read('generated-executing').event,event);assert.deepEqual(read('generated-executing').evidence,[]);assert.equal(db.prepare('SELECT count(*) n FROM action_jobs').get()!.n,0);
-  db.exec("DELETE FROM file_chunks WHERE id='generated-chunk'");assert.equal(read('generated-chunk-proposal').status,'stale');assert.equal(read('generated-chunk-proposal').event.description,'');
+  onActionEvidenceDeleted(db,['generated-chunk']);db.exec("DELETE FROM file_chunks WHERE id='generated-chunk'");assert.equal(read('generated-chunk-proposal').status,'stale');assert.equal(read('generated-chunk-proposal').event.description,'');
  }finally{db.close();}
 });
 
@@ -75,7 +79,7 @@ for(const borrowed of [false,true])test(`the real Actions constructor installs e
  const f=realOwners(t),engine=borrowed?new ExecutionEngine(f.store):undefined;if(engine)f.engines.push(engine);
  install(f.store.db,actionsSchemaInstallation);const key='a'.repeat(64),id=randomUUID();f.store.db.prepare("INSERT INTO action_jobs VALUES(?,?,0,1,?,'completed',2)").run(key,id,'b'.repeat(64));
  const action=new Actions(f.store,f.files,f.query,()=>false,{executor:engine});f.actions.push(action);
- assert.equal(action.engine===engine,borrowed);assert.ok(exists(f.store.db,'action_execution_created'));assert.ok(exists(f.store.db,'actions_captures_deleted'));assert.equal(action.engine.get('actions:'+key)!.state,'succeeded');assert.equal(action.engine.get('actions:'+key)!.attempts,2);assert.equal(JSON.parse(String(f.store.db.prepare("SELECT json FROM action_meta WHERE key='chunksInitialized'").get()!.json)),true);
+ assert.equal(action.engine===engine,borrowed);assert.equal(exists(f.store.db,'action_execution_created'),false);assert.equal(exists(f.store.db,'actions_captures_deleted'),false);assert.equal(action.engine.get('actions:'+key)!.state,'succeeded');assert.equal(action.engine.get('actions:'+key)!.attempts,2);assert.equal(JSON.parse(String(f.store.db.prepare("SELECT json FROM action_meta WHERE key='chunksInitialized'").get()!.json)),true);
  await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(f.modelCalls(),0);assert.equal(f.store.db.isTransaction,false);
 });
 
@@ -86,7 +90,7 @@ test('a failed retirement stage releases only this registration and a borrowed E
  const captureSql=String(f.store.db.prepare("SELECT sql FROM sqlite_master WHERE name='captures'").get()!.sql);f.store.db.exec('DROP TABLE captures');
  assert.throws(()=>new Actions(f.store,f.files,f.query,()=>true,{executor:engine}),/^Error: actions schema requires capture object\(s\): table:captures$/);assert.equal(drains.length,1);await Promise.all(drains);assert.equal(engine.closed,false);assert.equal(closeCalls,0);assert.equal(f.store.db.isTransaction,false);assert.equal(f.modelCalls(),0);assert.throws(()=>engine.enqueue(randomUUID(),'actions.extract',{jobKey:'not-admitted'}),/Execution handler unavailable/);
  const step=engine.enqueue(randomUUID(),'generated.sibling',{});await engine.drain([step]);assert.equal(engine.get(step)!.state,'succeeded');assert.equal(siblingRuns,1);
- f.store.db.exec(captureSql);const action=new Actions(f.store,f.files,f.query,()=>false,{executor:engine});f.actions.push(action);assert.ok(exists(f.store.db,'actions_related_captures_deleted'));assert.equal(f.modelCalls(),0);
+ f.store.db.exec(captureSql);const action=new Actions(f.store,f.files,f.query,()=>false,{executor:engine});f.actions.push(action);assert.equal(exists(f.store.db,'actions_related_captures_deleted'),false);assert.equal(f.modelCalls(),0);
  // A second failed constructor must not unregister the first successful owner.
  assert.throws(()=>new Actions(f.store,f.files,f.query,()=>false,{executor:engine}),/Duplicate execution handler/);assert.equal(closeCalls,0);const retained=engine.enqueue(randomUUID(),'actions.extract',{jobKey:'retained-owner'},{initial:{state:'succeeded',attempts:0,availableAt:0}});assert.equal(engine.get(retained)!.state,'succeeded');
 });

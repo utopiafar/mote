@@ -128,9 +128,9 @@ test('T4-2a migrateVaultV1ToV2 migrates a rich synthetic v1 vault cleanly, enfor
   // Coding conversation item in v1 `items`
   store.db.prepare("INSERT INTO items(id,kind,modality,source_id,source_kind,external_id,revision,title,body_text,content_text,occurred_at,created_at,updated_at) VALUES('coding-item-1','coding-agent','conversation','coding','coding-agent','coding-session:codex:proj:s1','rev1','proj','owner: ship it','owner: ship it','2026-10-12T11:00:00Z','2026-10-12T11:00:00Z','2026-10-12T11:00:00Z')").run();
 
-  // Forbidden non-output dirty flags & queue rows in legacy `item_artifacts` (must be skipped!)
-  store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('dirty-1',?,'ctx_dirty','1','','{}',1,'2026-10-12T00:00:00Z','2026-10-12T00:00:00Z')").run(idLark);
-  store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('spw-1',?,'source_pipeline_work','pending','','{}',1,'2026-10-12T00:00:00Z','2026-10-12T00:00:00Z')").run(idLark);
+  // Forbidden non-output dirty flags & queue rows in `pipeline_work_queue` (must be skipped!)
+  store.db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('dirty-1',?,'ctx_dirty','1','','{}',1,'2026-10-12T00:00:00Z','2026-10-12T00:00:00Z')").run(idLark);
+  store.db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('spw-1',?,'source_pipeline_work','pending','','{}',1,'2026-10-12T00:00:00Z','2026-10-12T00:00:00Z')").run(idLark);
 
   // Memories + dependencies
   const memJson = JSON.stringify({

@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import type {Transcript,TranscriptionEvidence} from '@mote/shared';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {recordActionChunkChanges,recordUpsertChange} from './retirement-hooks.js';
 
 type ChunkRow={id:string;text:string;start_ms:number|null;end_ms:number|null;metadata:string};
 
@@ -36,6 +37,8 @@ export function writeFileTranscriptChunks(store:Store,captureId:string,artifactI
   const move=db.prepare('UPDATE file_chunks SET artifact_id=?,ordinal=? WHERE id=?');
   const insert=db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata,ordinal) VALUES(?,?,?,?,?,?,?,?)');
   const notices=noticesBySegment(transcript);
+  const addedIds:string[]=[];
+  let touched=false;
   for(const [ordinal,segment] of transcript.segments.entries()){
     const original=correction?rows[ordinal]:undefined;
     const {speaker,uncertain,overlap,documentLocation,imageLocation}=segment;
@@ -45,7 +48,9 @@ export function writeFileTranscriptChunks(store:Store,captureId:string,artifactI
     const transcription=!untimed&&transcript.transcription?{automatic:transcript.transcription.automatic,notices:notices.get(ordinal)}:undefined;
     const metadata=original?.metadata??JSON.stringify({speaker,uncertain,overlap,documentLocation,imageLocation,transcription});
     const existing=prior.get(identity(segment.text,start,end,metadata))?.shift();
-    if(existing)move.run(artifactId,ordinal,existing);
-    else insert.run(randomUUID(),artifactId,captureId,start,end,segment.text,metadata,ordinal);
+    if(existing){move.run(artifactId,ordinal,existing);touched=true;}
+    else{const id=randomUUID();insert.run(id,artifactId,captureId,start,end,segment.text,metadata,ordinal);addedIds.push(id);touched=true;}
   }
+  if(addedIds.length)recordActionChunkChanges(db,addedIds);
+  if(touched)recordUpsertChange(db,captureId);
 }

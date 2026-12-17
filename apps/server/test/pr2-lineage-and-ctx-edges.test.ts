@@ -13,6 +13,7 @@ import {MaterialStore,materialId} from '../src/materials.js';
 import {SourceStore} from '../src/sources.js';
 import {installEvidenceDependencies} from '../src/evidence-dependencies.js';
 import {resolveDependencies} from '../src/conversation-lineage.js';
+import {deleteContextArtifacts} from '../src/retirement-hooks.js';
 import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
 import {ModelAuthorizationHost,agentModelConnection} from '../src/model-authorization-host.js';
 
@@ -26,7 +27,7 @@ function fixture(t:import('node:test').TestContext){
   return {dir,store,sources,materials};
 }
 
-test('ctx_artifact_edges stays synchronized via triggers, powers indexed plans, and cascades invalidation',async t=>{
+test('ctx_artifact edges live in evidence_links, power indexed plans, and cascade invalidation explicitly',async t=>{
   const {dir,store,sources,materials}=fixture(t);
   sources.register({id:'src-1',name:'Generated Source',kind:'upload',deviceId:'dev-1',platform:'import',retention:'archive'});
   const cap=await sources.upsert('src-1',{externalId:'ext-1',revision:'r1',observedAt:'2026-10-01T10:00:00Z',kind:'message',layer:'original',text:'Generated capture body'});
@@ -45,23 +46,23 @@ test('ctx_artifact_edges stays synchronized via triggers, powers indexed plans, 
   assert.equal(seg.id,'art-seg-1');
   assert.equal(sem.id,'art-sem-1');
 
-  const edges=store.db.prepare('SELECT artifact_id,edge_kind,target_id,target_revision FROM ctx_artifact_edges ORDER BY artifact_id,edge_kind,target_id').all() as {artifact_id:string;edge_kind:string;target_id:string;target_revision:string}[];
-  assert.ok(edges.some(e=>e.artifact_id==='art-seg-1'&&e.edge_kind==='input'&&e.target_id===cap.id));
-  assert.ok(edges.some(e=>e.artifact_id==='art-seg-1'&&e.edge_kind==='material'&&e.target_id===mat.id&&e.target_revision===mat.revision));
-  assert.ok(edges.some(e=>e.artifact_id==='art-sem-1'&&e.edge_kind==='parent'&&e.target_id==='art-seg-1'));
+  const edges=store.db.prepare("SELECT owner_id AS artifact_id,role,target_type,target_id FROM evidence_links WHERE owner_type='ctx_artifact' ORDER BY owner_id,role,target_id").all() as {artifact_id:string;role:string;target_type:string;target_id:string}[];
+  assert.ok(edges.some(e=>e.artifact_id==='art-seg-1'&&e.role==='input'&&e.target_id===cap.id));
+  assert.ok(edges.some(e=>e.artifact_id==='art-seg-1'&&e.role==='material:'+mat.revision&&e.target_type==='material'&&e.target_id===mat.id));
+  assert.ok(edges.some(e=>e.artifact_id==='art-sem-1'&&e.role==='parent'&&e.target_type==='ctx_artifact'&&e.target_id==='art-seg-1'));
 
-  // Verify EXPLAIN QUERY PLAN for candidates() uses ctx_artifact_edges_target (no json_each on item_artifacts).
+  // Verify EXPLAIN QUERY PLAN for candidates() uses evidence_links_target and PK lookup on item_outputs.
   const candidatesPlan=store.db.prepare(`EXPLAIN QUERY PLAN WITH RECURSIVE related(id) AS (
-    SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='input' AND e.target_id IN (SELECT value FROM json_each(?))
-    UNION SELECT e.artifact_id FROM ctx_artifact_edges e WHERE e.edge_kind='material' AND e.target_id=? AND e.target_revision=?
-    UNION SELECT e.artifact_id FROM ctx_artifact_edges e JOIN related r ON e.target_id=r.id WHERE e.edge_kind='parent'
-  ) SELECT a.id,a.revision FROM related r JOIN item_artifacts a ON a.id=r.id
+    SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id IN (SELECT value FROM json_each(?))
+    UNION SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type='material' AND e.target_id=? AND e.role='material:'||?
+    UNION SELECT e.owner_id FROM related r CROSS JOIN evidence_links e ON e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact' AND e.role='parent' AND e.target_id=r.id
+  ) SELECT a.id,a.revision FROM related r CROSS JOIN item_outputs a ON a.id=r.id
     WHERE +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='semantic' ORDER BY a.id`)
     .all(JSON.stringify([cap.id]),mat.id,mat.revision).map(r=>String(r.detail)).join(' | ');
-  assert.match(candidatesPlan,/ctx_artifact_edges_target/);
-  assert.doesNotMatch(candidatesPlan,/item_artifacts_kind/);
+  assert.match(candidatesPlan,/evidence_links_target/);
+  assert.doesNotMatch(candidatesPlan,/item_outputs_kind/);
 
-  // Verify resolveDependencies finds parents & capture via ctx_artifact_edges without scanning unrelated branches.
+  // Verify resolveDependencies finds parents & capture via evidence_links without scanning unrelated branches.
   const otherCap=await sources.upsert('src-1',{externalId:'ext-2',revision:'r1',observedAt:'2026-10-01T11:00:00Z',kind:'message',layer:'original',text:'Unrelated capture body'});
   store.archive.save('art-other','grp-2','rev-1',{kind:'segment',text:'Unrelated seg',metadata:{}},[{id:otherCap.id,fingerprint:store.archive.fingerprint(otherCap.id)!}],'proc','1','cfg',[otherCap.id],[],[]);
   const resolved=resolveDependencies(store,{version:1,complete:true,ids:['art-sem-1']})!;
@@ -70,18 +71,18 @@ test('ctx_artifact_edges stays synchronized via triggers, powers indexed plans, 
   assert.ok(!resolved.ids.includes('art-other'));
   assert.ok(!resolved.ids.includes(otherCap.id));
 
-  // Verify legacy backfill when ctx-artifact-edges-v1 marker is absent and edges table is cleared.
-  store.db.exec("DELETE FROM ctx_artifact_edges; DELETE FROM settings WHERE key='ctx-artifact-edges-v1';");
-  assert.equal(Number(store.db.prepare('SELECT COUNT(*) n FROM ctx_artifact_edges').get()!.n),0);
+  // Verify retired tables remain absent across reopen and evidence_links edges persist.
   const reopened=new Store(dir);
   try{
-    assert.ok(Number(reopened.db.prepare('SELECT COUNT(*) n FROM ctx_artifact_edges').get()!.n)>=6,'reopen must backfill ctx_artifact_edges from existing ctx_artifact rows');
+    assert.equal(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ctx_artifact_edges'").get(),undefined);
+    assert.equal(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_artifacts'").get(),undefined);
+    assert.ok(Number(reopened.db.prepare("SELECT COUNT(*) n FROM evidence_links WHERE owner_type='ctx_artifact'").get()!.n)>=6,'ctx_artifact edges persist in evidence_links across reopen');
   }finally{reopened.close();}
 
   // Deleting parent segment cascades to child semantic artifact and removes all deleted artifact edges.
-  store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='ctx_artifact'").run('art-seg-1');
+  deleteContextArtifacts(store.db,['art-seg-1']);
   assert.equal(store.archive.get('art-sem-1'),undefined,'descendant semantic artifact must cascade delete');
-  assert.equal(Number(store.db.prepare("SELECT COUNT(*) n FROM ctx_artifact_edges WHERE artifact_id IN ('art-seg-1','art-sem-1')").get()!.n),0,'all deleted artifact edges must be cleaned up');
+  assert.equal(Number(store.db.prepare("SELECT COUNT(*) n FROM evidence_links WHERE owner_type='ctx_artifact' AND owner_id IN ('art-seg-1','art-sem-1')").get()!.n),0,'all deleted artifact edges must be cleaned up');
 });
 
 test('ModelAuthorizationHost.disclosure uses metadata-only reads and batched SQL without loading full capture bodies',async t=>{

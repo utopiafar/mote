@@ -60,11 +60,7 @@ export function fileSchema(db:DatabaseSync){db.exec(`
  DROP TABLE IF EXISTS file_steps;
  DROP TABLE IF EXISTS file_assets;
  DROP TABLE IF EXISTS file_reviews;
- CREATE TRIGGER IF NOT EXISTS file_version_artifacts_cascade AFTER DELETE ON file_versions BEGIN
-  DELETE FROM item_artifacts WHERE item_id=old.capture_id AND kind IN ('file_diarization_override','file_config_snapshot','file_summary_page','file_semantic_withdrawal','file_semantic_call','file_snapshot_input','file_snapshot_text','file_snapshot_index','file_step','file_review','media_model_intent','file_coverage');
- END;
- CREATE TRIGGER IF NOT EXISTS file_artifact_reviews_cascade AFTER DELETE ON file_artifacts BEGIN
-  DELETE FROM item_artifacts WHERE kind='file_review' AND revision=old.id;
- END;
+ DROP TRIGGER IF EXISTS file_version_artifacts_cascade;
+ DROP TRIGGER IF EXISTS file_artifact_reviews_cascade;
  `);
 }

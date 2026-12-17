@@ -27,8 +27,12 @@ import {
   cleanupMemoryDeletionDependencies,
   deleteSourceConnectionInTransaction,
   finishCaptureDeletion,
+  finishMaterialsDeletion,
+  onCodingItemsDeleted,
+  onMaterialHeadUpdated,
   onMemoriesDeleted,
   onMaterialsDeleted,
+  onSourceHeadMarkedDeleted,
   prepareCaptureDeletion,
 } from './retirement-hooks.js';
 import { ASSISTANT_REVISION, IDEAS_BASE_REVISION, LIBRARY_REVISION, bumpProjectionRevision } from './projection-revisions.js';
@@ -289,6 +293,7 @@ export class DeletionService {
           }
           if (hasSourceHeads) {
             this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id=?').run(id);
+            onSourceHeadMarkedDeleted(this.db, [id]);
           }
           if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) {
             deleteItemFts(this.db, id, 'capture');
@@ -298,9 +303,10 @@ export class DeletionService {
 
       if (materialIdSet.size && hasTable(this.db, 'material_heads')) {
         for (const id of materialIdSet) {
-          const head = this.db.prepare('SELECT id FROM material_heads WHERE id=? AND retired=0').get(id);
+          const head = this.db.prepare('SELECT id,source_id,sequence,revision,min_visible_sequence FROM material_heads WHERE id=? AND retired=0').get(id) as { id: string; source_id: string; sequence: number; revision: string; min_visible_sequence: number } | undefined;
           if (!head) continue;
           this.db.prepare('UPDATE material_heads SET retired=1,updated_at=? WHERE id=?').run(ts, id);
+          onMaterialHeadUpdated(this.db, id, head.source_id, head.sequence, head.revision, 1, head.min_visible_sequence);
           if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id, 'material');
           if (hasTable(this.db, 'material_evidence')) {
             for (const a of this.db.prepare('SELECT id FROM material_evidence WHERE material_id=?').all(id) as Array<{ id: string }>) {
@@ -584,9 +590,9 @@ export class DeletionService {
       // 8. Remove export registrations (and derived artifacts/outputs/chunks).
       let removedExports = 0;
       const exportTargets = [...new Set([...itemIdSet, ...captureIdSet, ...materialIdSet, ...sourceIdSet])];
-      if (exportTargets.length && hasTable(this.db, 'item_artifacts')) {
+      if (exportTargets.length && hasTable(this.db, 'outbound_exports')) {
         removedExports = Number(
-          this.db.prepare("DELETE FROM item_artifacts WHERE kind='outbound_export_item' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(exportTargets)).changes ?? 0,
+          this.db.prepare("DELETE FROM outbound_exports WHERE kind='outbound_export_item' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(exportTargets)).changes ?? 0,
         );
       }
 
@@ -596,6 +602,12 @@ export class DeletionService {
         if (hasOutputs) this.db.prepare('DELETE FROM item_outputs WHERE item_id=?').run(id);
         if (hasChunks) this.db.prepare('DELETE FROM item_chunks WHERE item_id=?').run(id);
         if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id);
+        const itemMeta = hasColumn(this.db, 'items', 'external_id')
+          ? (this.db.prepare('SELECT source_id,external_id FROM items WHERE id=?').get(id) as { source_id: string | null; external_id: string | null } | undefined)
+          : undefined;
+        if (itemMeta?.source_id && itemMeta.external_id?.startsWith('coding-session:')) {
+          onCodingItemsDeleted(this.db, [{ sourceId: itemMeta.source_id, externalId: itemMeta.external_id }]);
+        }
         this.db.prepare('DELETE FROM items WHERE id=?').run(id);
       }
 
@@ -612,11 +624,12 @@ export class DeletionService {
         });
         const delCaps = this.db.prepare('DELETE FROM captures WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(existingCaptureIds)).map(r => String(r.id));
         forgottenCaptureIds.push(...delCaps);
-        if (delCaps.length && hasTable(this.db, 'item_artifacts')) {
-          this.db.prepare("DELETE FROM item_artifacts WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(delCaps));
+        if (delCaps.length && hasTable(this.db, 'file_control_state')) {
+          this.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(delCaps));
         }
         if (delCaps.length && hasTable(this.db, 'source_heads')) {
           this.db.prepare('UPDATE source_heads SET deleted=1 WHERE capture_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(delCaps));
+          onSourceHeadMarkedDeleted(this.db, delCaps);
         }
         if (delCaps.length && hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation')) {
           const insChange = this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)");
@@ -628,12 +641,10 @@ export class DeletionService {
       const forgottenMaterialIds: string[] = [];
       if (materialIdSet.size && hasTable(this.db, 'material_heads')) {
         const matList = [...materialIdSet];
-        const { pendingChangeTasks } = onMaterialsDeleted(this.db, matList, { removeQuestionLinks: true, removeExports: true });
+        const preparedMat = onMaterialsDeleted(this.db, matList, { removeQuestionLinks: true, removeExports: true });
         const delMats = this.db.prepare('DELETE FROM material_heads WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(JSON.stringify(matList)).map(r => String(r.id));
         forgottenMaterialIds.push(...delMats);
-        if (pendingChangeTasks.length) {
-          reconcileRetiredTaskRecords(this.db, pendingChangeTasks);
-        }
+        finishMaterialsDeletion(this.db, preparedMat);
       }
 
       // 10. Delete sources (both `source_connections` and v2 `sources`).

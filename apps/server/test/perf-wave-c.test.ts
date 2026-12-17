@@ -11,6 +11,7 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {slimFunasrFileArtifacts} from '../src/file-processing.js';
 import {funasrDialogueOutput,funasrTranscriptOutput,parseFunasrResponse} from '../src/funasr-contract.js';
 import {pruneCompletedMemoryPhaseOutputs} from '../src/memory-phase-outputs.js';
+import {onMemoryBatchChanged} from '../src/retirement-hooks.js';
 import {sha256} from '../src/evidence-store.js';
 
 const token='generated-wave-c-owner';
@@ -45,7 +46,7 @@ test('Wave C3: memory_phase_output prunes on completed jobs while preserving sib
   db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(b2,jobId,1,JSON.stringify({id:b2,index:1,status:'failed'}));
 
   const insertPhase=(batchId:string,phase:'extract'|'review')=>{
-    db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,'hash','{\"output_hash\":\"h\",\"private\":\"{}\"}',1,?,?)")
+    db.prepare("INSERT INTO memory_phase_drafts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,'hash','{\"output_hash\":\"h\",\"private\":\"{}\"}',1,?,?)")
       .run(`mpo:${batchId}:${phase}`,batchId,phase,now,now);
   };
   insertPhase(b1,'extract');
@@ -55,12 +56,14 @@ test('Wave C3: memory_phase_output prunes on completed jobs while preserving sib
   // Completing b1 while sibling b2 is still failed deletes b1's review immediately,
   // but preserves b1's extract so sibling b2 retry can reuse it via findSharedExtraction.
   db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=?").run(b1);
-  assert.equal(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='review'").get(b1)!.n,0);
-  assert.equal(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").get(b1)!.n,1);
+  onMemoryBatchChanged(db,b1,jobId,'completed');
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='review'").get(b1)!.n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").get(b1)!.n,1);
 
   // Completing b2 (no pending/running/failed batches left in job) clears all phase outputs for the job.
   db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=?").run(b2);
-  assert.equal(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='memory_phase_output' AND item_id IN (?,?)").get(b1,b2)!.n,0);
+  onMemoryBatchChanged(db,b2,jobId,'completed');
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id IN (?,?)").get(b1,b2)!.n,0);
 
   // Test idempotent startup migration on legacy completed + failed jobs.
   const legacyDoneJob=randomUUID(),legacyDoneBatch=randomUUID(),legacyFailedJob=randomUUID(),legacyFailedBatch=randomUUID();
@@ -75,8 +78,9 @@ test('Wave C3: memory_phase_output prunes on completed jobs while preserving sib
   // check waiting_for_input with all batches completed vs failed job!
   db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','waiting_for_input') WHERE id=?").run(legacyDoneJob);
   db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed') WHERE id=?").run(legacyDoneBatch);
-  assert.equal(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=?").get(legacyDoneBatch)!.n,0);
-  assert.equal(db.prepare("SELECT count(*) n FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=?").get(legacyFailedBatch)!.n,1,'failed job phase output is preserved for retry');
+  onMemoryBatchChanged(db,legacyDoneBatch,legacyDoneJob,'completed');
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(legacyDoneBatch)!.n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(legacyFailedBatch)!.n,1,'failed job phase output is preserved for retry');
   assert.equal(pruneCompletedMemoryPhaseOutputs(db),0);
 });
 

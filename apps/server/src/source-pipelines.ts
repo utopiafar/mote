@@ -279,7 +279,7 @@ export class SourcePipelineRuntime {
     return (
       (
         this.store.db
-          .prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='source_pipeline_config'")
+          .prepare("SELECT metadata_json AS json FROM connector_sync_state WHERE id=? AND kind='source_pipeline_config'")
           .get(`sp_cfg:${sourceId}`) as { json: string } | undefined
       )?.json ?? null
     );
@@ -287,7 +287,7 @@ export class SourcePipelineRuntime {
 
   private binding(sourceId: string): { pipeline_id: string; storage: string | null } | undefined {
     const row = this.store.db
-      .prepare("SELECT revision AS pipeline_id,content_text AS storage FROM item_artifacts WHERE id=? AND kind='source_pipeline_binding'")
+      .prepare("SELECT revision AS pipeline_id,content_text AS storage FROM connector_sync_state WHERE id=? AND kind='source_pipeline_binding'")
       .get(`sp_bind:${sourceId}`) as { pipeline_id: string; storage: string } | undefined;
     if (!row) return undefined;
     // Legacy `archive` bindings for `mote.coding` map seamlessly to `conversation`.
@@ -350,7 +350,7 @@ export class SourcePipelineRuntime {
       });
       const nowIso = new Date().toISOString();
       db.prepare(
-        "INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)",
+        "INSERT OR IGNORE INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)",
       ).run(`sp_bind:${source.id}`, source.id, pipeline.id, pipeline.storage, nowIso, nowIso);
       db.exec('COMMIT');
       return result;
@@ -406,7 +406,7 @@ export class SourcePipelineRuntime {
         }
         if (!this.registry.accepting(selected.id)) throw new StoreError('Source pipeline unavailable', 409);
         db.prepare(
-          `INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+          `INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
            VALUES(?,?,'source_pipeline_binding',?,?,'{}',1,?,?)
            ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`,
         ).run(`sp_bind:${sourceId}`, sourceId, selected.id, selected.storage, nowIso, nowIso);
@@ -414,7 +414,7 @@ export class SourcePipelineRuntime {
         selected = this.select(source);
       }
       db.prepare(
-        `INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        `INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
          VALUES(?,?,'source_pipeline_config','1','',?,1,?,?)
          ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,
       ).run(`sp_cfg:${sourceId}`, sourceId, JSON.stringify(value), nowIso, nowIso);
@@ -489,7 +489,8 @@ export class SourcePipelineRuntime {
         this.materials.forget(String(row.id));
       }
       this.memoryWork.inputs.forgetSource(sourceId);
-      db.prepare("DELETE FROM item_artifacts WHERE kind IN ('source_pipeline_work','source_pipeline_binding','source_archive_version') AND item_id=?").run(sourceId);
+      db.prepare("DELETE FROM pipeline_work_queue WHERE kind='source_pipeline_work' AND item_id=?").run(sourceId);
+      db.prepare("DELETE FROM connector_sync_state WHERE kind IN ('source_pipeline_binding','source_archive_version') AND item_id=?").run(sourceId);
       forgetCodingSource(db, sourceId, this.store.directory);
       db.exec('COMMIT');
     } catch (error) {

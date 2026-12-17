@@ -13,6 +13,7 @@ import {FileStore} from '../src/files.js';
 import {Actions,registerActions} from '../src/actions.js';
 import {actionsRuntimeSettingsSchema} from '../src/actions-configuration.js';
 import {Connections} from '../src/connections.js';
+import {recordActionChunkChanges,recordActionChunkChangesForArtifacts} from '../src/retirement-hooks.js';
 import Fastify from 'fastify';
 const event={title:'合成方案评审',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'合成三楼',description:'仅用于自动化测试'};
 const empty=()=>({answer:'{"actions":[]}',citations:[],trace:[],runId:'fixture'});
@@ -93,8 +94,9 @@ test('late file text is available to action models and reused chunk rowids do no
  const begun=f.files.begin(manifest,()=>{});f.files.part(begun.uploadId,0,bytes,()=>{});const ack=await f.files.commit(begun.uploadId,()=>{});await f.actions.tick();assert.equal(f.calls.length,0);
  const artifact=randomUUID(),chunk=randomUUID();f.store.db.prepare('INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)').run(artifact,ack.id,'text',new Date().toISOString(),'fixture','{}');
  f.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,NULL,NULL,?,?)').run(chunk,artifact,ack.id,text,'{}');
- f.store.db.prepare('UPDATE file_artifacts SET current=1 WHERE id=?').run(artifact);await f.actions.tick();assert.equal(f.calls.length,1);assert.equal(f.actions.list()[0].evidence[0].id,chunk);
- f.store.db.prepare('DELETE FROM file_chunks WHERE id=?').run(chunk);const second=randomUUID();f.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,NULL,NULL,?,?)').run(second,artifact,ack.id,text,'{}');await f.actions.tick();assert.equal(f.calls.length,2);assert.ok(f.actions.list().some(a=>a.evidence.some(e=>e.id===second)));
+ recordActionChunkChanges(f.store.db,[chunk]);
+ f.store.db.prepare('UPDATE file_artifacts SET current=1 WHERE id=?').run(artifact);recordActionChunkChangesForArtifacts(f.store.db,[artifact]);await f.actions.tick();assert.equal(f.calls.length,1);assert.equal(f.actions.list()[0].evidence[0].id,chunk);
+ f.store.db.prepare('DELETE FROM file_chunks WHERE id=?').run(chunk);const second=randomUUID();f.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,NULL,NULL,?,?)').run(second,artifact,ack.id,text,'{}');recordActionChunkChanges(f.store.db,[second]);await f.actions.tick();assert.equal(f.calls.length,2);assert.ok(f.actions.list().some(a=>a.evidence.some(e=>e.id===second)));
 });
 
 test('deleting evidence scrubs quotes immediately even with discovery disabled and pending delivery is invalidated',async t=>{

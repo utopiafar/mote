@@ -23,7 +23,7 @@ export function browseSourceCatalog(db:DatabaseSync,sourceId:string,input:Range&
  const catalog=`(SELECT sh.source_id,sh.external_id,sh.capture_id,mote_catalog_parent(c0.json) AS parent_uri,
      COALESCE(json_extract(c0.json,'$.windowTitle'),'') AS title,
      COALESCE(
-       (SELECT ia.content_text FROM item_artifacts ia WHERE ia.id='file_coverage:'||sh.capture_id),
+       (SELECT ia.content_text FROM item_outputs ia WHERE ia.id='file_coverage:'||sh.capture_id),
        CASE WHEN json_extract(c0.json,'$.ocrText')='' THEN 'catalog' ELSE COALESCE(json_extract(c0.json,'$.provenance.document.fileIndex.coverage'),'full') END
      ) AS coverage
    FROM source_heads sh JOIN captures c0 ON c0.id=sh.capture_id
@@ -31,10 +31,10 @@ export function browseSourceCatalog(db:DatabaseSync,sourceId:string,input:Range&
    UNION ALL SELECT h.source_id,h.external_id,h.capture_id,mote_catalog_parent(original.json),
      COALESCE(json_extract(original.json,'$.windowTitle'),''),
      COALESCE(
-       (SELECT ia.content_text FROM item_artifacts ia WHERE ia.id='file_coverage:'||h.capture_id),
+       (SELECT ia.content_text FROM item_outputs ia WHERE ia.id='file_coverage:'||h.capture_id),
        COALESCE(json_extract(si.metadata_json,'$.coverage'),'catalog')
      )
-   FROM file_heads h JOIN captures original ON original.id=h.capture_id LEFT JOIN item_artifacts si ON si.id='fsx:'||h.capture_id AND si.kind='file_snapshot_index'
+   FROM file_heads h JOIN captures original ON original.id=h.capture_id LEFT JOIN item_outputs si ON si.id='fsx:'||h.capture_id AND si.kind='file_snapshot_index'
    WHERE h.origin_missing=1 AND NOT EXISTS(SELECT 1 FROM source_heads existing JOIN captures ec ON ec.id=existing.capture_id WHERE existing.source_id=h.source_id AND existing.external_id=h.external_id AND existing.deleted=0 AND json_extract(ec.json,'$.source')='file'))`;
  const from=`FROM ${catalog} sc JOIN captures c ON c.id=sc.capture_id JOIN source_connections s ON s.id=sc.source_id WHERE ${clauses.join(' AND ')}`;
  if(args.parent===undefined){

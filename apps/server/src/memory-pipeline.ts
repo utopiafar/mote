@@ -11,7 +11,7 @@ import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type Execu
 import {publishStepOperationChanges} from './operation-projection.js';
 import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks} from './evidence-links.js';
-import {deleteMemoryBatchLinks} from './retirement-hooks.js';
+import {deleteMemoryBatchLinks,onExecutionJobsDeleted,onMemoryBatchChanged,onMemoryJobChanged} from './retirement-hooks.js';
 import {finalizeIdentityReprocessBatch} from './owner-identity-reprocess.js';
 import {failureContext,isProviderQuotaWait,recoverableProviderFailure,retainFailureContext} from './execution-failures.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
@@ -589,7 +589,7 @@ export class MemoryPipeline {
       const evidenceIds=artifact.kind==='segment'?artifact.members:
         artifact.kind==='semantic'&&Array.isArray(artifact.metadata.evidenceRanges)?
           artifact.metadata.evidenceRanges.flatMap(range=>range&&typeof range==='object'&&'id' in range&&typeof range.id==='string'?[range.id]:[]):[];
-      return !evidenceIds.some(evidenceId=>this.inputAdmission.rawSourceItem(evidenceId)||Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='image_input'").get(`img_in:${evidenceId}`)));
+      return !evidenceIds.some(evidenceId=>this.inputAdmission.rawSourceItem(evidenceId)||Boolean(this.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE id=? AND kind='image_input'").get(`img_in:${evidenceId}`)));
     });
   }
   private storedJob(id:string):MemoryJob {
@@ -644,7 +644,7 @@ export class MemoryPipeline {
     return rows.map(row=>decodeMemoryBatch<StoredBatch>(row.json));
   }
   private batch(id:string):StoredBatch {const row=this.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(id);if(!row)throw new StoreError('Memory batch not found',404);return decodeMemoryBatch<StoredBatch>(String(row.json));}
-  private saveJob(job:MemoryJob,markDirty=true){const {batches:_batches,inputPlans:_plans,recipeProgress:_recipes,memoryCount:_count,supersededBatches:_superseded,priorValidationFailure:_validation,...value}=job as MemoryJobDetail;const waitReason=memoryJobWaitReason(value.status,value.errorCode);if(waitReason)value.waitReason=waitReason;else delete value.waitReason;value.updatedAt=new Date().toISOString();const prior=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id),priorObj=prior?JSON.parse(String(prior.json)) as Partial<MemoryJob>&{privateRetired?:boolean}:undefined,json=encodeMemoryJob(value,Boolean(priorObj?.privateRetired));this.store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(json,job.id);if(!priorObj||priorObj.status!==value.status||priorObj.cancellationCause!==value.cancellationCause||priorObj.modelProfileId!==value.modelProfileId||priorObj.modelOverride!==value.modelOverride||JSON.stringify(priorObj.configuration)!==JSON.stringify(value.configuration)||JSON.stringify(priorObj.recipes)!==JSON.stringify(value.recipes)){bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}if(markDirty)this.dirtyJobs.add(job.id);}
+  private saveJob(job:MemoryJob,markDirty=true){const {batches:_batches,inputPlans:_plans,recipeProgress:_recipes,memoryCount:_count,supersededBatches:_superseded,priorValidationFailure:_validation,...value}=job as MemoryJobDetail;const waitReason=memoryJobWaitReason(value.status,value.errorCode);if(waitReason)value.waitReason=waitReason;else delete value.waitReason;value.updatedAt=new Date().toISOString();const prior=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id),priorObj=prior?JSON.parse(String(prior.json)) as Partial<MemoryJob>&{privateRetired?:boolean}:undefined,json=encodeMemoryJob(value,Boolean(priorObj?.privateRetired));this.store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(json,job.id);if(!priorObj||priorObj.status!==value.status)onMemoryJobChanged(this.store.db,job.id,value.status);if(!priorObj||priorObj.status!==value.status||priorObj.cancellationCause!==value.cancellationCause||priorObj.modelProfileId!==value.modelProfileId||priorObj.modelOverride!==value.modelOverride||JSON.stringify(priorObj.configuration)!==JSON.stringify(value.configuration)||JSON.stringify(priorObj.recipes)!==JSON.stringify(value.recipes)){bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}if(markDirty)this.dirtyJobs.add(job.id);}
   private saveBatch(batch:StoredBatch){
     const priorRow=this.store.db.prepare('SELECT job_id,json FROM memory_batches WHERE id=?').get(batch.id) as {job_id:string;json:string}|undefined,prior=priorRow?JSON.parse(String(priorRow.json)) as StoredBatch&{privateRetired?:boolean}:undefined;
     const transitioned=prior!==undefined&&prior.status!==batch.status;
@@ -656,6 +656,9 @@ export class MemoryPipeline {
     const json=encodeMemoryBatch(batch,retire);this.store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(json,batch.id);
     if(retire&&priorRow&&!prior?.privateRetired){
       this.store.db.prepare("UPDATE memory_jobs SET json=json_set(json_remove(json,'$.private','$.workPackage.goal','$.workPackage.instruction'),'$.privateRetired',json('true')) WHERE id=?").run(priorRow.job_id);
+    }
+    if(transitioned||Boolean(prior?.privateRetired)!==retire){
+      if(priorRow)onMemoryBatchChanged(this.store.db,batch.id,String(priorRow.job_id),batch.status,retire);
     }
     if(transitioned||Boolean(prior?.privateRetired)!==retire||JSON.stringify(prior?.coverage)!==JSON.stringify(batch.coverage)){
       bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
@@ -1308,6 +1311,9 @@ export class MemoryPipeline {
         AND NOT EXISTS(SELECT 1 FROM memory_batches b WHERE b.job_id=memory_jobs.id AND json_extract(b.json,'$.status') IN ('failed','running','pending'))
         ${noPendingOrFailedInputs}
         AND (EXISTS(SELECT 1 FROM memory_batches b WHERE b.job_id=memory_jobs.id AND json_extract(b.json,'$.status')='superseded') ${hasSupersededInput})`);
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_phase_drafts'").get()){
+      db.exec("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND (item_id IN (SELECT id FROM memory_batches WHERE json_extract(json,'$.status')='superseded') OR item_id IN (SELECT b.id FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE json_extract(j.json,'$.status') IN ('cancelled','completed','superseded')))");
+    }
     // Backfill waitReason on persisted waiting/paused jobs.
     db.exec(`UPDATE memory_jobs SET json=json_set(json,'$.waitReason','owner_question') WHERE json_extract(json,'$.status')='waiting_for_input' AND json_extract(json,'$.errorCode')='memory_owner_input_required' AND json_extract(json,'$.waitReason') IS NOT 'owner_question'`);
     db.exec(`UPDATE memory_jobs SET json=json_set(json,'$.waitReason','dependency') WHERE json_extract(json,'$.status')='waiting_for_input' AND coalesce(json_extract(json,'$.errorCode'),'')!='memory_owner_input_required' AND json_extract(json,'$.waitReason') IS NOT 'dependency'`);
@@ -1405,7 +1411,7 @@ export class MemoryPipeline {
     SELECT DISTINCT c.parent_id AS id, c.child_state AS childState
     FROM candidates c
     WHERE (c.child_state='failed' OR (json_array_length(c.child_payload,'$.outputs')>0 AND NOT EXISTS(
-        SELECT 1 FROM json_each(c.child_payload,'$.outputs') output LEFT JOIN item_artifacts artifact ON artifact.id=output.value AND artifact.kind='ctx_artifact' AND artifact.item_id=c.child_id
+        SELECT 1 FROM json_each(c.child_payload,'$.outputs') output LEFT JOIN item_outputs artifact ON artifact.id=output.value AND artifact.kind='ctx_artifact' AND artifact.item_id=c.child_id
         WHERE artifact.id IS NULL)))
       AND NOT EXISTS(SELECT 1 FROM jobs sibling
         WHERE sibling.payload_json IS NOT NULL
@@ -1680,6 +1686,7 @@ export class MemoryPipeline {
         deleteMemoryBatchLinks(db,[oldId]);
         deleteBatchRow.run(oldId);
         deleteJobStep.run(oldId);
+        onExecutionJobsDeleted(db,[oldId]);
       }
       for(const parent of batches){
         if(replacedSet.has(parent.id)||!parent.supersededBy?.some(cid=>replacedSet.has(cid)))continue;
@@ -1833,7 +1840,7 @@ export class MemoryPipeline {
     this.assertOwnerQuestionMaterials(job,batch,output);
     this.options.memories.extract(result,model,{workContract:output.workContract,timeZone:job.timeZone,strategy:output.strategy,profile,reviewReceipt:output.reviewReceipt,reviewRunId:output.reviewReceipt?output.reviewReceipt.reviewRunId:this.options.phases.review?result.runId:undefined,skillVersion,evidenceRanges:ranges,expectedFingerprints:Object.fromEntries(processingChunks.map(c=>[c.id,c.fingerprint])),onSaved:items=>{
       const nowIso=new Date().toISOString();
-      for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_artifact_dep',?,'','{}',1,?,?)").run(`mem_art_dep:${item.id}:${ref.id}`,ref.id,item.id,nowIso,nowIso);
+      for(const item of items)for(const ref of batch.artifactRefs??[])this.store.db.prepare("INSERT OR IGNORE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'ctx_artifact',?,'artifact_dep','{}',?)").run(item.id,ref.id,nowIso);
       this.options.onPublished?.(step,items,job);
       finalizeIdentityReprocessBatch(this.store.db,items,chunks.map(c=>c.id),job.originKey);
       batch.reviewReceipt=output.reviewReceipt;batch.memoryIds=items.map(m=>m.id);

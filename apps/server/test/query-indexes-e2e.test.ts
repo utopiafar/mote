@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import type { StatementSync } from 'node:sqlite';
 import { buildApp } from '../src/app.js';
 import { EvidenceStore } from '../src/evidence-store.js';
+import { updateMemoryRowJson } from '../src/memory-storage-schema.js';
 import { materialId } from '../src/materials.js';
 import { fixtureMemoryResult } from './fixtures/memory-result.js';
 
@@ -130,11 +131,11 @@ test('E2E: SQLite query plans use targeted indexes with zero temp B-tree sorts o
   // 7. UsageStatistics tool attempts time range
   const toolPlan = planOf(
     store,
-    "SELECT content_text FROM item_artifacts WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<?",
+    "SELECT content_text FROM plugin_control_state WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<?",
     '2026-10-01T00:00:00.000Z',
     '2026-10-31T00:00:00.000Z',
   );
-  assert.match(toolPlan, /USING INDEX item_artifacts_kind_created/, `toolPlan: ${toolPlan}`);
+  assert.match(toolPlan, /USING INDEX plugin_control_state_kind_created/, `toolPlan: ${toolPlan}`);
 
   // 8. CaptureTimeline browse scope uses captures_time + captures_state_series instead of full SCAN captures
   const scope = store.captureBrowseScope({ after: '2026-10-01T00:00:00.000Z', before: '2026-10-02T00:00:00.000Z' });
@@ -463,9 +464,9 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
   // Verify sort_at updates transactionally and rolls back cleanly.
   const beforeSortAt = Number(store.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
   store.db.exec('BEGIN');
-  store.db
-    .prepare("UPDATE memories SET json=json_set(json,'$.evidence[0].capturedAt','2026-11-01T00:00:00.000Z') WHERE id=?")
-    .run(mEarly.id);
+  const existingEarly = JSON.parse(String((store.db.prepare('SELECT json FROM memories WHERE id=?').get(mEarly.id) as { json: string }).json));
+  existingEarly.evidence[0].capturedAt = '2026-11-01T00:00:00.000Z';
+  updateMemoryRowJson(store.db, mEarly.id, existingEarly);
   const inTxSortAt = Number(store.db.prepare('SELECT sort_at FROM memories WHERE id=?').get(mEarly.id)!.sort_at);
   assert.equal(inTxSortAt, Date.parse('2026-11-01T00:00:00.000Z'));
   store.db.exec('ROLLBACK');

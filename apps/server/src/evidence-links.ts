@@ -10,23 +10,31 @@ export const EVIDENCE_LINK_OWNER={
   assistantCommitmentEvent:'assistant_commitment_event',
   task:'task',
   item:'item',
+  ctxArtifact:'ctx_artifact',
 } as const;
 
 export const EVIDENCE_LINK_TARGET={
   item:'item',
   source:'source',
+  ctxArtifact:'ctx_artifact',
+  material:'material',
 } as const;
 
 export const EVIDENCE_LINK_ROLE={
   evidence:'evidence',
   context:'context',
   attachment:'attachment',
+  input:'input',
+  parent:'parent',
+  artifactDep:'artifact_dep',
 } as const;
 
 export const CARD_EVIDENCE_ROLE_PREFIX='evidence:';
 export const CARD_CONTEXT_ROLE_PREFIX='context:';
+export const CTX_MATERIAL_ROLE_PREFIX='material:';
 export const cardEvidenceRole=(version:string)=>`${CARD_EVIDENCE_ROLE_PREFIX}${version}`;
 export const cardContextRole=(version:string)=>`${CARD_CONTEXT_ROLE_PREFIX}${version}`;
+export const ctxMaterialRole=(revision:string)=>`${CTX_MATERIAL_ROLE_PREFIX}${revision}`;
 
 const PAGE_SIZE=512;
 
@@ -118,4 +126,36 @@ export function listEvidenceLinkTargets(
   return db.prepare(
     'SELECT target_id FROM evidence_links WHERE owner_type=? AND owner_id=? AND target_type=? AND role=? ORDER BY target_id',
   ).all(ownerType,ownerId,targetType,role).map(row=>String(row.target_id));
+}
+
+/** Explicitly maintain `ctx_artifact` input/parent/material edges in `evidence_links`
+ * (replacing the retired `ctx_artifact_edges` table and its 3 triggers). */
+export function syncContextArtifactEdges(
+  db:DatabaseSync,
+  artifactId:string,
+  inputs:readonly {id:string}[],
+  parents:readonly {id:string}[],
+  materialDeps:readonly {materialId:string;revision?:string}[],
+  createdAt=new Date().toISOString(),
+):void{
+  deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.ctxArtifact,[artifactId]);
+  if(inputs.length){
+    addEvidenceLinks(db,EVIDENCE_LINK_OWNER.ctxArtifact,artifactId,EVIDENCE_LINK_TARGET.item,inputs.map(i=>i.id),EVIDENCE_LINK_ROLE.input,{createdAt});
+  }
+  if(parents.length){
+    addEvidenceLinks(db,EVIDENCE_LINK_OWNER.ctxArtifact,artifactId,EVIDENCE_LINK_TARGET.ctxArtifact,parents.map(p=>p.id),EVIDENCE_LINK_ROLE.parent,{createdAt});
+  }
+  if(materialDeps.length){
+    const stmt=db.prepare(
+      'INSERT OR IGNORE INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES(?,?,?,?,?,?,?)',
+    );
+    for(const dep of materialDeps){
+      const rev=dep.revision??'';
+      stmt.run(EVIDENCE_LINK_OWNER.ctxArtifact,artifactId,EVIDENCE_LINK_TARGET.material,dep.materialId,ctxMaterialRole(rev),JSON.stringify({revision:rev}),createdAt);
+    }
+  }
+}
+
+export function deleteContextArtifactEdges(db:DatabaseSync,artifactIds:readonly string[]):number{
+  return deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.ctxArtifact,artifactIds);
 }

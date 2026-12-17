@@ -697,7 +697,7 @@ test('dense conversation understanding output bounds derived artifact text to 12
  const id=runtime.enqueue([{name:'understand',processor:p.id,materialInputs:[{ref:f.page().material.ref,offset:0,length:body.length}],config:input(f.page()).config}]).understand;
  await runtime.engine.drain([id]);
  assert.equal(runtime.engine.get(id)?.state,'succeeded');
- const artifactRow=f.store.db.prepare("SELECT content_text,metadata_json FROM item_artifacts WHERE kind='ctx_artifact' ORDER BY rowid DESC LIMIT 1").get() as {content_text:string;metadata_json:string};
+ const artifactRow=f.store.db.prepare("SELECT content_text,metadata_json FROM item_outputs WHERE kind='ctx_artifact' ORDER BY rowid DESC LIMIT 1").get() as {content_text:string;metadata_json:string};
  assert.ok(artifactRow.content_text.length<=ARTIFACT_OUTPUT_TEXT_MAX_CHARS);
  assert.ok(artifactRow.content_text.endsWith('…'));
  const stored=JSON.parse(artifactRow.metadata_json) as {metadata:{workRecords:unknown[];characters:number}};

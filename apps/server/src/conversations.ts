@@ -13,6 +13,7 @@ import {assertSourceContextDependencies,combineSourceContextDependencies,sourceC
 import {fileAttachmentAvailable} from './file-attachments.js';
 import {recordConversationLifecycleEvent} from './memory-lifecycle-events.js';
 import {onConversationTurnsDeleted} from './task-evidence.js';
+import {deleteWorkingMemoryForConversation} from './retirement-hooks.js';
 
 export type ConversationScope = Pick<QueryInput,'after'|'before'|'deviceId'|'timeZone'|'evidenceIds'|'anchorEvidenceIds'|'anchorMaterialRef'> & {kind?:'all'|'selection';sourceIds?:string[]};
 export type ConversationStatus = 'accepted'|'queued'|'running'|'completed'|'failed'|'cancelled';
@@ -459,6 +460,7 @@ export class Conversations {
       const turns=db.prepare('SELECT id,conversation_id FROM conversation_turns WHERE conversation_id=?').all(id) as Array<{id:string;conversation_id:string}>;
       if(turns.length)onConversationTurnsDeleted(db,turns);
       const deleted=Number(db.prepare('DELETE FROM conversations WHERE id=?').run(id).changes);
+      if(deleted)deleteWorkingMemoryForConversation(db,id);
       db.exec('DELETE FROM conversation_retired_roots WHERE NOT EXISTS(SELECT 1 FROM conversation_retired_turn_roots r WHERE r.evidence_id=conversation_retired_roots.id)');
       db.exec('RELEASE delete_conversation');return {deleted};
     }catch(error){if(db.isTransaction){db.exec('ROLLBACK TO delete_conversation; RELEASE delete_conversation');}throw error;}

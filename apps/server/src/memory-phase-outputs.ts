@@ -5,54 +5,35 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {parseStoredJson} from './private-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
+import {assertMemoryPhaseAuthority} from './retirement-hooks.js';
 
 export const memoryPhaseOutputsSchemaInstallation={owner:'memory-phase-outputs',requires:[],prerequisites:[{owner:'memory',objects:[{type:'table',name:'memory_batches'},{type:'table',name:'memory_jobs'}]},{owner:'execution',objects:[{type:'table',name:'jobs'}]}],install:memoryPhaseOutputsSchema} as const satisfies SchemaInstallation;
 
 function memoryPhaseOutputsSchema(db:DatabaseSync){
   installUnifiedStorageSchema(db);
   db.exec(`DROP TABLE IF EXISTS memory_phase_outputs;
+   DROP TRIGGER IF EXISTS memory_phase_job_deleted;
+   DROP TRIGGER IF EXISTS memory_phase_batch_deleted;
    DROP TRIGGER IF EXISTS memory_phase_batch_retired;
    DROP TRIGGER IF EXISTS memory_phase_batch_completed;
    DROP TRIGGER IF EXISTS memory_phase_job_cancelled;
    DROP TRIGGER IF EXISTS memory_phase_job_retired;
    DROP TRIGGER IF EXISTS memory_phase_dependency_removed;
-   DROP TRIGGER IF EXISTS memory_phase_late_insert;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_job_deleted AFTER DELETE ON jobs BEGIN
-    DELETE FROM item_artifacts WHERE id='mpo:'||old.id AND kind='memory_phase_output'; END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_batch_deleted AFTER DELETE ON memory_batches BEGIN
-    DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=old.id; END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_batch_retired AFTER UPDATE OF json ON memory_batches
-   WHEN json_extract(new.json,'$.status')='superseded' OR coalesce(json_extract(new.json,'$.privateRetired'),0)=1 BEGIN
-    DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=new.id; END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_batch_completed AFTER UPDATE OF json ON memory_batches
-   WHEN json_extract(new.json,'$.status')='completed' BEGIN
-    DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=new.id AND revision='review';
-    DELETE FROM item_artifacts WHERE kind='memory_phase_output'
-     AND item_id IN (SELECT id FROM memory_batches WHERE job_id=new.job_id)
-     AND NOT EXISTS(SELECT 1 FROM memory_batches s WHERE s.job_id=new.job_id AND json_extract(s.json,'$.status') IN ('pending','running','failed'));
-   END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_job_retired AFTER UPDATE OF json ON memory_jobs
-   WHEN json_extract(new.json,'$.status') IN ('cancelled','completed','superseded') BEGIN
-    DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id IN (SELECT id FROM memory_batches WHERE job_id=new.id); END;
-   CREATE TRIGGER IF NOT EXISTS memory_phase_late_insert BEFORE INSERT ON item_artifacts
-   WHEN new.kind='memory_phase_output' AND NOT EXISTS(SELECT 1 FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id WHERE b.id=new.item_id
-    AND json_extract(b.json,'$.status') NOT IN ('superseded','completed') AND coalesce(json_extract(b.json,'$.privateRetired'),0)=0
-    AND json_extract(j.json,'$.status') NOT IN ('cancelled','paused','superseded'))
-   BEGIN SELECT RAISE(ABORT,'Memory phase authority retired'); END;`);
+   DROP TRIGGER IF EXISTS memory_phase_late_insert;`);
 }
 
 /** Idempotently prune phase outputs belonging to already-settled batches/jobs.
  * Preserves extract outputs for jobs that still have pending/running/failed
  * sibling batches so findSharedExtraction can reuse them across retries. */
 export function pruneCompletedMemoryPhaseOutputs(db:DatabaseSync){
-  if(!db.prepare("SELECT 1 FROM item_artifacts WHERE kind='memory_phase_output' LIMIT 1").get())return 0;
+  if(!db.prepare("SELECT 1 FROM memory_phase_drafts WHERE kind='memory_phase_output' LIMIT 1").get())return 0;
   let removed=0;
-  removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output'
+  removed+=Number(db.prepare(`DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output'
     AND item_id IN (SELECT b.id FROM memory_batches b JOIN memory_jobs j ON j.id=b.job_id
       WHERE json_extract(j.json,'$.status') IN ('completed','cancelled','superseded'))`).run().changes);
-  removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND revision='review'
+  removed+=Number(db.prepare(`DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND revision='review'
     AND item_id IN (SELECT id FROM memory_batches WHERE json_extract(json,'$.status')='completed')`).run().changes);
-  removed+=Number(db.prepare(`DELETE FROM item_artifacts WHERE kind='memory_phase_output'
+  removed+=Number(db.prepare(`DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output'
     AND item_id IN (SELECT b.id FROM memory_batches b WHERE json_extract(b.json,'$.status')='completed'
       AND NOT EXISTS(SELECT 1 FROM memory_batches s WHERE s.job_id=b.job_id AND json_extract(s.json,'$.status') IN ('pending','running','failed')))`).run().changes);
   return removed;
@@ -65,9 +46,9 @@ export class MemoryPhaseOutputs {
   pruneCompletedMemoryPhaseOutputs(store.db);
  }
  id(batchId:string,phase:'extract'|'review',inputHash:string){return 'memory-phase:'+sha256([batchId,phase,inputHash].join(':'));}
- hasExtraction(batchId:string,inputHash?:string){return Boolean(this.store.db.prepare("SELECT 1 FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract' AND (? IS NULL OR content_text=?) LIMIT 1").get(batchId,inputHash??null,inputHash??null));}
+ hasExtraction(batchId:string,inputHash?:string){return Boolean(this.store.db.prepare("SELECT 1 FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract' AND (? IS NULL OR content_text=?) LIMIT 1").get(batchId,inputHash??null,inputHash??null));}
  findSharedExtraction<T>(inputHash:string):T|undefined{
-  for(const row of this.store.db.prepare(`SELECT p.metadata_json AS json FROM item_artifacts p
+  for(const row of this.store.db.prepare(`SELECT p.metadata_json AS json FROM memory_phase_drafts p
    JOIN memory_batches b ON b.id=p.item_id JOIN memory_jobs j ON j.id=b.job_id
    WHERE p.kind='memory_phase_output' AND p.revision='extract' AND p.content_text=?
     AND json_extract(b.json,'$.status')!='superseded'
@@ -82,7 +63,7 @@ export class MemoryPhaseOutputs {
   }
  }
  findBatchExtractionByDraftKey<T extends {draftKey?:string}>(batchId:string,draftKey:string):T|undefined{
-  for(const row of this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract' ORDER BY rowid DESC").all(batchId) as {json:string}[]){
+  for(const row of this.store.db.prepare("SELECT metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract' ORDER BY rowid DESC").all(batchId) as {json:string}[]){
    try{
     const parsed=JSON.parse(row.json) as {output_hash:string;private:string};
     const payload=parseStoredJson<T>(parsed.private);
@@ -91,7 +72,7 @@ export class MemoryPhaseOutputs {
   }
  }
  read<T>(stepId:string,inputHash:string):T|undefined{
-  const row=this.store.db.prepare("SELECT content_text AS input_hash,metadata_json AS json FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").get('mpo:'+stepId);if(!row)return;
+  const row=this.store.db.prepare("SELECT content_text AS input_hash,metadata_json AS json FROM memory_phase_drafts WHERE id=? AND kind='memory_phase_output'").get('mpo:'+stepId);if(!row)return;
   try{if(row.input_hash!==inputHash)throw Error();const parsed=JSON.parse(String(row.json)) as {output_hash:string;private:string};const payload=parseStoredJson<T>(parsed.private);if(sha256(JSON.stringify(payload))!==parsed.output_hash)throw Error();return payload;}
   catch{throw new ExecutionFailure('permanent','memory_phase_output_invalid');}
  }
@@ -100,7 +81,7 @@ export class MemoryPhaseOutputs {
   this.retireWaiting(jobId,batchId,phase,id);
   return this.engine.runStep({id,operationId:'memory:'+jobId,kind:'memory.phase',pool:'memory.phase',generation:{slot:`memory-phase:${batchId}:${phase}`,version:inputHash},input:{batchId,jobId,phase,inputHash,generation:options.generation},signal:options.signal,
    policy:EXECUTION_POLICIES.modelCall,missingDurableResultCode:'memory_phase_output_missing',validate:options.validate,
-   execute:options.execute,commit:output=>{options.assertCommit();const plain=JSON.stringify(output),json=JSON.stringify({output_hash:sha256(plain),private:JSON.stringify(output)}),now=new Date().toISOString();this.store.db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,?,?,1,?,?)").run('mpo:'+id,batchId,phase,inputHash,json,now,now);},
+   execute:options.execute,commit:output=>{options.assertCommit();assertMemoryPhaseAuthority(this.store.db,batchId);const plain=JSON.stringify(output),json=JSON.stringify({output_hash:sha256(plain),private:JSON.stringify(output)}),now=new Date().toISOString();this.store.db.prepare("INSERT INTO memory_phase_drafts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'memory_phase_output',?,?,?,1,?,?)").run('mpo:'+id,batchId,phase,inputHash,json,now,now);},
    read:()=>{if(!options.validate())throw new ExecutionFailure('stale','input_changed');return this.read<T>(id,inputHash);},project:()=>{},classify:error=>error instanceof StoreError&&error.statusCode===507?new ExecutionFailure('blocked','storage_full'):new ExecutionFailure('permanent','memory_phase_failed')});
  }
  retireWaiting(jobId:string,batchId:string,phase?:'extract'|'review',keepStepId?:string){
@@ -151,7 +132,7 @@ export class MemoryPhaseOutputs {
  /** Discard a saved extraction output when its independent review deterministically
   * overflows model context before dispatch, so retry can repartition the batch. */
  discardExtraction(batchId:string){
-  this.store.db.prepare("DELETE FROM item_artifacts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").run(batchId);
+  this.store.db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").run(batchId);
  }
  retryFailed(batchId:string,ownerAction:boolean,generation:string,wakeWaiting=false){
   let extractionFailure:ExecutionFailureReceipt|undefined;
@@ -184,7 +165,7 @@ export class MemoryPhaseOutputs {
    for(const row of rows){
     const matches=!generation||row.generation===generation;
     if(!retried&&row.active&&matches&&['succeeded','failed','blocked'].includes(row.state)){
-     this.store.db.prepare("DELETE FROM item_artifacts WHERE id=? AND kind='memory_phase_output'").run('mpo:'+row.id);
+     this.store.db.prepare("DELETE FROM memory_phase_drafts WHERE id=? AND kind='memory_phase_output'").run('mpo:'+row.id);
      if(phase==='extract')this.discardExtraction(batchId);
      this.engine.retry(row.id,ownerAction);
      retried=true;

@@ -190,11 +190,11 @@ test('changing only a block context invalidates its Memory, preserves other evid
   assert.equal(materials.evidence([old[0]!.id])[0]!.provenance?.document?.recordedAt,recordedAt);
   assert.equal(materials.publish(revised,{expectedRevision:second.revision}).changed,false);
   store.logicalBytes();
-  assert.ok(store.tableBytes('item_artifacts')>0,'shared storage accounting includes the provenance payload');
+  assert.ok(store.tableBytes('material_state')>0,'shared storage accounting includes the provenance payload');
   store.close();store=new Store(directory);materials=new MaterialStore(store);
   assert.deepEqual(materials.evidence(current.map(record=>record.id)),current);
   store.delete(captureId);
-  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM item_artifacts WHERE kind='material_evidence_context'").get()!.n,0,'deletion propagates to all historical contexts');
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM material_state WHERE kind='material_evidence_ctx'").get()!.n,0,'deletion propagates to all historical contexts');
   assert.equal(materials.evidence([...old,...current].map(record=>record.id)).length,0);
 });
 

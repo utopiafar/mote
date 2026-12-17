@@ -149,9 +149,9 @@ test('control JSON rows are counted and a SQLite receipt failure rolls intent, s
   control.command('select',input,()=>control.revision(),()=>control.saveBuild({id:'fixture',packageId:'fixture.build',installationId:randomUUID(),revision:1,desired:selection,retired:false,observed:'queued',blockers:[],operationId:input.operationId}));
   const rows=['plugin_build_instance','plugin_control_receipt'].map(kind=>({
     kind,
-    bytes:Number(store.db.prepare('SELECT COALESCE(SUM(length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128),0) AS bytes FROM item_artifacts WHERE kind=?').get(kind)!.bytes),
+    bytes:Number(store.db.prepare('SELECT COALESCE(SUM(length(CAST(content_text AS BLOB))+length(CAST(metadata_json AS BLOB))+128),0) AS bytes FROM plugin_control_state WHERE kind=?').get(kind)!.bytes),
   }));
-  assert.equal(rows.length,2);assert.ok(rows.every(row=>row.bytes>128));assert.ok(store.tableBytes('item_artifacts')>=rows[0]!.bytes+rows[1]!.bytes);assert.ok(store.logicalBytes()>before);
+  assert.equal(rows.length,2);assert.ok(rows.every(row=>row.bytes>128));assert.ok(store.tableBytes('plugin_control_state')>=rows[0]!.bytes+rows[1]!.bytes);assert.ok(store.logicalBytes()>before);
   const queued=control.build('fixture')!,grown={...queued,blockers:['Generated quota detail 🌱']};
   const grownBytes=store.logicalBytes()+Buffer.byteLength(JSON.stringify(grown))-Buffer.byteLength(JSON.stringify(queued));
   control.saveBuild(grown);assert.equal(store.logicalBytes(),grownBytes,'a replacement counts exactly its UTF-8 growth');
@@ -162,7 +162,7 @@ test('control JSON rows are counted and a SQLite receipt failure rolls intent, s
   const previous=control.build('fixture')!,revision=control.revision(),failed=command(revision);
   // Fail the actual receipt INSERT after the build intent has been written.
   const triggerName='generated_receipt_write_failure_'+randomUUID().replaceAll('-','');
-  store.db.exec(`CREATE TRIGGER ${triggerName} BEFORE INSERT ON item_artifacts WHEN NEW.kind='plugin_control_receipt' BEGIN SELECT RAISE(ABORT,'Generated SQLite write failure'); END`);
+  store.db.exec(`CREATE TRIGGER ${triggerName} BEFORE INSERT ON plugin_control_state WHEN NEW.kind='plugin_control_receipt' BEGIN SELECT RAISE(ABORT,'Generated SQLite write failure'); END`);
   const recover=()=>store.db.exec(`DROP TRIGGER ${triggerName}`);
   assert.throws(()=>control.command('select',failed,()=>control.revision(),()=>control.saveBuild({...previous,blockers:['x'.repeat(1024)]})),/Generated SQLite write failure/);recover();
   assert.deepEqual(control.build('fixture'),previous);assert.equal(control.revision(),revision);assert.equal(control.receipt(failed.operationId),undefined);
@@ -186,8 +186,8 @@ test('a release resolve returning after owner shutdown cannot persist a late pre
   const f=await platform(path,[],r.releases);t.after(()=>f.close());
   const resolving=f.plugins.resolve({repository:r.repository,tag:r.tag}),rejected=assert.rejects(resolving,/quiescing/);
   await waiting;await f.handle.close('disabled');release();await rejected;
-  assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM item_artifacts WHERE kind='plugin_release_preview'").get()!.count,0);
-  assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM item_artifacts WHERE kind='plugin_command'").get()!.count,0);
+  assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM plugin_control_state WHERE kind='plugin_release_preview'").get()!.count,0);
+  assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM plugin_control_state WHERE kind='plugin_command'").get()!.count,0);
 });
 
 test('an unstarted restart selection does not prevent hot activation while a live restart provider is preserved',async t=>{

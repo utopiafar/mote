@@ -35,7 +35,7 @@ export class MemoryAutomation {
     let afterCommit:void|(()=>void)=undefined;
     db.exec('BEGIN IMMEDIATE');
     try{
-      const prior=db.prepare("SELECT content_text AS fingerprint FROM item_artifacts WHERE id=? AND kind='mem_ctrl_cmd'").get(`mcc:${input.operationId}`);
+      const prior=db.prepare("SELECT content_text AS fingerprint FROM memory_control_state WHERE id=? AND kind='mem_ctrl_cmd'").get(`mcc:${input.operationId}`);
       if(prior){if(prior.fingerprint!==fingerprint)throw new StoreError('Memory command identity conflict',409);db.exec('COMMIT');return this.view();}
       const state=this.state();if(state.revision!==input.expectedRevision)throw new StoreError('Memory settings changed; refresh before applying',409);
       if(state.barrier&&kind!=='stop')throw new StoreError('Finish or cancel the prepared switch before changing automatic admission',409);
@@ -47,7 +47,7 @@ export class MemoryAutomation {
       }
       state.revision++;this.save(state);
       const ts=String(this.now());
-      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_ctrl_cmd','1',?,'{}',1,?,?)").run(`mcc:${input.operationId}`,input.operationId,fingerprint,ts,ts);db.exec('COMMIT');
+      db.prepare("INSERT INTO memory_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_ctrl_cmd','1',?,'{}',1,?,?)").run(`mcc:${input.operationId}`,input.operationId,fingerprint,ts,ts);db.exec('COMMIT');
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
     try{afterCommit?.();}catch(error){throw new Error('Memory command committed; local cleanup failed',{cause:error});}
     return this.view();
@@ -61,7 +61,7 @@ export class MemoryAutomation {
     const db=this.store.db,own=!db.isTransaction;
     if(own)db.exec('BEGIN IMMEDIATE');
     try{
-      if(db.prepare("SELECT 1 FROM item_artifacts WHERE id=? AND kind='mem_auto_fence'").get(`maf:${operationId}:${kind}`)){if(own)db.exec('COMMIT');return;}
+      if(db.prepare("SELECT 1 FROM memory_control_state WHERE id=? AND kind='mem_auto_fence'").get(`maf:${operationId}:${kind}`)){if(own)db.exec('COMMIT');return;}
       const state=this.state();
       if(kind==='freeze'){
         if(state.barrier&&state.barrier!==operationId)throw new StoreError('Another Memory switch owns admission',409);
@@ -71,7 +71,7 @@ export class MemoryAutomation {
         delete state.barrier;state.generation++;state.revision++;this.save(state);
       }
       const ts=String(this.now());
-      db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_auto_fence',?,'','{}',1,?,?)").run(`maf:${operationId}:${kind}`,operationId,kind,ts,ts);
+      db.prepare("INSERT INTO memory_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_auto_fence',?,'','{}',1,?,?)").run(`maf:${operationId}:${kind}`,operationId,kind,ts,ts);
       if(own)db.exec('COMMIT');
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
@@ -89,7 +89,7 @@ export class MemoryAutomation {
       const holder=state.barrier;
       delete state.barrier;state.generation++;state.revision++;this.save(state);
       const ts=String(this.now());
-      db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_auto_fence','release','','{}',1,?,?)").run(`maf:${holder}:release`,holder,ts,ts);
+      db.prepare("INSERT OR IGNORE INTO memory_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_auto_fence','release','','{}',1,?,?)").run(`maf:${holder}:release`,holder,ts,ts);
       if(own)db.exec('COMMIT');
       return true;
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}

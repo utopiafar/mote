@@ -90,7 +90,7 @@ export class UsageStatistics {
     this.missingSince=typeof coverage.missing_since==='string'?coverage.missing_since:null;
     this.missingUntil=typeof coverage.missing_until==='string'?coverage.missing_until:null;
     // Interrupted deliveries have a measured start and an unknown outcome.
-    store.db.prepare("UPDATE item_artifacts SET revision='unknown' WHERE kind='usage_tool_attempt' AND revision='running'").run();
+    store.db.prepare("UPDATE plugin_control_state SET revision='unknown' WHERE kind='usage_tool_attempt' AND revision='running'").run();
   }
 
   private record(write:()=>void) {
@@ -114,9 +114,9 @@ export class UsageStatistics {
       if(event.kind==='started'){
         const tool=/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(event.tool)?event.tool:'unknown_tool';
         const at=iso(this.now());
-        this.store.db.prepare("INSERT OR IGNORE INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'usage_tool_attempt','running',?,?,1,?,?)")
+        this.store.db.prepare("INSERT OR IGNORE INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'usage_tool_attempt','running',?,?,1,?,?)")
           .run(`uta:${event.id}`,event.runId,tool,JSON.stringify({id:event.id,attempt_id:event.attemptId,duration_ms:null,reason:null,retry:null}),at,at);
-      }else this.store.db.prepare("UPDATE item_artifacts SET revision=?,metadata_json=json_set(metadata_json,'$.duration_ms',?,'$.reason',?) WHERE id=? AND kind='usage_tool_attempt' AND revision='running'")
+      }else this.store.db.prepare("UPDATE plugin_control_state SET revision=?,metadata_json=json_set(metadata_json,'$.duration_ms',?,'$.reason',?) WHERE id=? AND kind='usage_tool_attempt' AND revision='running'")
         .run(event.result,event.durationMs,safeCode(event.reason),`uta:${event.id}`);
     });
   }
@@ -128,7 +128,7 @@ export class UsageStatistics {
     const result=kind==='completed'?'completed':kind==='cancelled'?'cancelled':'failed';
     // The same Host run issued a different attempt. This records the run's
     // retry outcome, independent of which tools a later attempt invoked.
-    this.record(()=>{this.store.db.prepare("UPDATE item_artifacts SET metadata_json=json_set(metadata_json,'$.retry',?) WHERE kind='usage_tool_attempt' AND item_id=? AND json_extract(metadata_json,'$.attempt_id')<>? AND revision='failed'")
+    this.record(()=>{this.store.db.prepare("UPDATE plugin_control_state SET metadata_json=json_set(metadata_json,'$.retry',?) WHERE kind='usage_tool_attempt' AND item_id=? AND json_extract(metadata_json,'$.attempt_id')<>? AND revision='failed'")
       .run(result,envelope.identity.runId,envelope.attemptId);});
   }
 
@@ -139,7 +139,7 @@ export class UsageStatistics {
       return {total:{captures:emptyCaptureCounts(),turns:0,turnFailures:0,processingFailures:0,toolCalls:unknown,toolFailures:unknown},days:[],tools:[]};
     }
     const db=this.store.db;
-    const tools=db.prepare(`SELECT content_text AS name,count(*) AS calls,sum(revision='failed') AS failures FROM item_artifacts
+    const tools=db.prepare(`SELECT content_text AS name,count(*) AS calls,sum(revision='failed') AS failures FROM plugin_control_state
       WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? GROUP BY content_text ORDER BY calls DESC,content_text LIMIT 10`).all(window.after,window.before)
       .map(row=>({name:String(row.name),calls:Number(row.calls),failures:Number(row.failures)}));
     const bucketParam=JSON.stringify(days.map((d,idx)=>({idx,after:d.after,before:d.before})));
@@ -175,7 +175,7 @@ export class UsageStatistics {
     if(!windowBeforeCoverage){
       for(const row of db.prepare(`${bucketCte} SELECT b.idx,count(*) AS total,sum(a.revision='failed') AS failed,
         sum(a.revision IN ('running','unknown')) AS unknown
-        FROM b CROSS JOIN item_artifacts a ON a.kind='usage_tool_attempt' AND a.created_at>=b.after_at AND a.created_at<b.before_at
+        FROM b CROSS JOIN plugin_control_state a ON a.kind='usage_tool_attempt' AND a.created_at>=b.after_at AND a.created_at<b.before_at
         GROUP BY b.idx`).all(bucketParam)){
         const entry=daily[Number(row.idx)]!;
         entry.toolTotal=Number(row.total);
@@ -230,7 +230,7 @@ export class UsageStatistics {
       }
     }
     if(!kind||kind==='tool'){
-      for(const row of db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,revision AS result,json_extract(metadata_json,'$.duration_ms') AS duration_ms FROM item_artifacts
+      for(const row of db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,revision AS result,json_extract(metadata_json,'$.duration_ms') AS duration_ms FROM plugin_control_state
         WHERE kind='usage_tool_attempt' AND created_at>=? AND created_at<? AND (? IS NULL OR created_at<? OR (created_at=? AND 'tool:' || json_extract(metadata_json,'$.id')<?))
         ORDER BY created_at DESC,json_extract(metadata_json,'$.id') DESC LIMIT ?`).all(...params)){
         rows.push({kind:'tool',id:String(row.id),at:String(row.at),name:String(row.tool),state:row.result as UsageToolResult,
@@ -246,7 +246,7 @@ export class UsageStatistics {
     const {kind,cursor,limit}=query,db=this.store.db;
     const params=[window.after,window.before,...seek(cursor),limit+1];
     if(kind==='tool'){
-      const rows=db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,json_extract(metadata_json,'$.reason') AS reason,json_extract(metadata_json,'$.retry') AS retry FROM item_artifacts
+      const rows=db.prepare(`SELECT json_extract(metadata_json,'$.id') AS id,created_at AS at,content_text AS tool,json_extract(metadata_json,'$.reason') AS reason,json_extract(metadata_json,'$.retry') AS retry FROM plugin_control_state
         WHERE kind='usage_tool_attempt' AND revision='failed' AND created_at>=? AND created_at<? AND (? IS NULL OR created_at<? OR (created_at=? AND 'tool:' || json_extract(metadata_json,'$.id')<?))
         ORDER BY created_at DESC,json_extract(metadata_json,'$.id') DESC LIMIT ?`).all(...params);
       return page(rows.map(row=>({kind,id:String(row.id),at:String(row.at),tool:String(row.tool),reason:safeCode(row.reason),retry:(row.retry??'unrecorded') as UsageRetryResult})),limit);

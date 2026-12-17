@@ -65,7 +65,7 @@ export class InstanceState implements StateStore {
       this.rejectNamespace(namespace);
       this.prefix(prefix);
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > this.limits.listMax) throw new StateError('invalid_limit');
-      const rows = this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM item_artifacts
+      const rows = this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM plugin_control_state
         WHERE kind='plugin_instance_state' AND item_id=? ORDER BY content_text`).all(this.nsKey()) as Row[];
       return rows.filter(row => String(row.key).startsWith(prefix)).slice(0, limit).map(row => this.record(row));
     });
@@ -88,7 +88,7 @@ export class InstanceState implements StateStore {
   checkpoint(...namespace: never[]): Promise<StateCheckpoint> {
     return this.admit(() => {
       this.rejectNamespace(namespace);
-      const rows = this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM item_artifacts
+      const rows = this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM plugin_control_state
         WHERE kind='plugin_instance_state' AND item_id=? ORDER BY content_text`).all(this.nsKey()) as Row[];
       const digest = createHash('sha256').update(JSON.stringify({
         namespace: this.namespace,
@@ -126,7 +126,7 @@ export class InstanceState implements StateStore {
       }
       const existing = this.row(key);
       const usage = db.prepare(`SELECT COALESCE(SUM(current + length(CAST(content_text AS BLOB))),0) AS bytes, COUNT(*) AS records
-        FROM item_artifacts WHERE kind='plugin_instance_state' AND item_id=?`).get(this.nsKey()) as {bytes: number; records: number};
+        FROM plugin_control_state WHERE kind='plugin_instance_state' AND item_id=?`).get(this.nsKey()) as {bytes: number; records: number};
       const prior = existing ? Number(existing.bytes) + Buffer.byteLength(String(existing.key)) : 0;
       const namespaceDelta = keyBytes + bytes - prior;
       if (Number(usage.bytes) + namespaceDelta > this.limits.namespaceBytes || (!existing && Number(usage.records) >= this.limits.namespaceRecords)) {
@@ -135,13 +135,13 @@ export class InstanceState implements StateStore {
       let revision: number;
       if (expectedRevision === null) {
         if (existing) throw new StateError('conflict');
-        db.prepare(`INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+        db.prepare(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
           VALUES(?,?,'plugin_instance_state','1',?,?,?,?,?)`).run(this.rowId(key), this.nsKey(), key, json, bytes, now, now);
         revision = 1;
       } else {
         if (!existing) throw new StateError('not_found');
         if (Number(existing.revision) !== expectedRevision) throw new StateError('conflict');
-        const result = db.prepare(`UPDATE item_artifacts SET metadata_json=?,current=?,revision=?,updated_at=?
+        const result = db.prepare(`UPDATE plugin_control_state SET metadata_json=?,current=?,revision=?,updated_at=?
           WHERE id=? AND kind='plugin_instance_state' AND revision=?`)
           .run(json, bytes, String(expectedRevision + 1), now, this.rowId(key), String(expectedRevision));
         if (Number(result.changes) !== 1) throw new StateError('conflict');
@@ -161,7 +161,7 @@ export class InstanceState implements StateStore {
   private nsKey(): string { return JSON.stringify([this.namespace.packageId, this.namespace.installationId, this.namespace.instanceId]); }
   private rowId(key: string): string { return `pis:${createHash('sha256').update(JSON.stringify([this.namespace.packageId, this.namespace.installationId, this.namespace.instanceId, key])).digest('hex')}`; }
   private row(key: string): Row | undefined {
-    return this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM item_artifacts
+    return this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM plugin_control_state
       WHERE id=? AND kind='plugin_instance_state'`).get(this.rowId(key)) as Row | undefined;
   }
 

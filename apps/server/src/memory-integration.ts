@@ -83,7 +83,7 @@ export function registerMemoryIntegration({lifecycle,memories,pipeline,settings,
       const deliveryOperationId=`${execution?.operationId??window.id}:integration:${profile}`,deliveryStepId=execution?'lifecycle:'+window.id:null;
       const persistDelivery=()=>{
         assertInputs();const db=memories.store.db,json=JSON.stringify(delivery),now=new Date().toISOString();
-        db.prepare("INSERT INTO item_artifacts(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_int_delivery',?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`mid:${deliveryOperationId}:${inputsHash}`,deliveryOperationId,inputsHash,deliveryStepId??'',json,now,now);
+        db.prepare("INSERT INTO memory_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'mem_int_delivery',?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`mid:${deliveryOperationId}:${inputsHash}`,deliveryOperationId,inputsHash,deliveryStepId??'',json,now,now);
       };
 
       const expected=Object.fromEntries(candidates.flatMap(m=>(m.evidence??[]).map(e=>[e.id,e.contentHash])));

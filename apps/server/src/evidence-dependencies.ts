@@ -2,7 +2,7 @@ import {installSchemaPlan} from './schema-installation.js';
 import {evidenceDependenciesWithoutMaterialsInstallation,evidenceDependenciesWithMaterialsInstallation} from './asset-evidence-schema.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {reconcileSupersededMemoryJobs} from './memory-evidence-revocation.js';
-import {onMemoriesUpdated} from './retirement-hooks.js';
+import {onMemoriesUpdated,onMemoryBatchChanged} from './retirement-hooks.js';
 export type EvidenceNode={kind:'capture'|'context_artifact'|'file_artifact'|'file_chunk'|'material_evidence'|'memory'|'memory_batch';id:string};
 function materialEvidenceInstalled(store:Store){
  return Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_evidence_dependencies'").get());
@@ -47,6 +47,6 @@ export function invalidateRetiredFileEvidence(store:Store,captureId:string){
   OR evidence_id IN (SELECT target_id FROM evidence_links WHERE owner_type='memory_batch' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?)))`).run(JSON.stringify(ids.file_chunk),batches);
  const updatedBatches=db.prepare(`UPDATE memory_batches SET json=json_set(json,'$.status','superseded','$.errorCode','evidence_changed')
   WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(json,'$.status')!='superseded'
-  RETURNING id`).all(batches) as {id:string}[];
- if(updatedBatches.length)reconcileSupersededMemoryJobs(db,updatedBatches.map(row=>String(row.id)),'evidence_changed');
+  RETURNING id,job_id`).all(batches) as {id:string;job_id:string}[];
+ if(updatedBatches.length){for(const row of updatedBatches)onMemoryBatchChanged(db,String(row.id),String(row.job_id),'superseded',false);reconcileSupersededMemoryJobs(db,updatedBatches.map(row=>String(row.id)),'evidence_changed');}
 }

@@ -364,7 +364,7 @@ export class Actions {
     const ranges:{id:string;offset:number;length:number}[]=[],cues:unknown[]=[],refs:{id:string;revision:string}[]=[];
     if(this.options.semanticArtifacts)this.store.archive.aggregate(32);
     for(const job of jobs){
-      const row=this.options.semanticArtifacts?this.store.db.prepare("SELECT a.id FROM ctx_artifact_edges e JOIN item_artifacts a ON a.id=e.artifact_id WHERE e.edge_kind='input' AND e.target_id=? AND +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='segment' AND json_extract(a.metadata_json,'$.metadata.complete')=1 LIMIT 1").get(job.id):undefined;
+      const row=this.options.semanticArtifacts?this.store.db.prepare("SELECT a.id FROM evidence_links e JOIN item_outputs a ON a.id=e.owner_id WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id=? AND +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='segment' AND json_extract(a.metadata_json,'$.metadata.complete')=1 LIMIT 1").get(job.id):undefined;
       if(!row){ranges.push({id:job.id,offset:job.offset,length:job.length});continue;}
       const ids=await this.options.semanticArtifacts!([String(row.id)],operationId,'lifecycle'),artifact=ids.map(id=>this.store.archive.get(id)).find(a=>a?.kind==='semantic'&&a.metadata.productsVersion===1);
       if(!artifact)throw new StoreError('Unified semantic input is not ready',409);
