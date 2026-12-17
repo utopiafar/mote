@@ -3,6 +3,9 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import type {BundledCordisConfig,MotePluginRegistration} from '../plugin-center.js';
 import type {BuildSelection} from './plugin-control-store.js';
+import {audioConfigDomain} from '../config.js';
+import type {ConfigService} from '../config-service.js';
+import {enqueueConfigDomainUpdate,tryReadDomain} from '../config-migration.js';
 import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 
 export const AUXILIARY_ASR_INSTANCE='audio-auxiliary-asr';
@@ -49,33 +52,53 @@ const auxResponseSchema=z.object({
 const DEFAULT_AUX_ENGINE='GLM-ASR-Nano-2512-8bit';
 const DEFAULT_AUX_ENDPOINT='http://127.0.0.1:9012/transcribe';
 
-function installAuxAsrSchema(store:Store){
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS audio_auxiliary_asr_config (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-  `);
-}
-
 /** Optional pluggable Auxiliary Dual-ASR plugin slot (default OFF).
- * When enabled and pointed at a local, LAN, or private ASR worker (e.g., GLM-ASR-Nano-2512-8bit),
- * supplies an independent second acoustic hypothesis for Combo-3 Dual-ASR fusion. */
-export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof fetch}){
-  installAuxAsrSchema(store);
+ * Persists configuration in `ConfigService` (`audio.auxiliaryAsr`) when wired,
+ * falling back to `settings` keys only in isolated unit fixtures without `ConfigService`. */
+export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof fetch;configService?:ConfigService}){
   let active=true;
-  const get=(key:string)=>((store.db.prepare('SELECT value FROM audio_auxiliary_asr_config WHERE key=?').get(key) as {value:string}|undefined)?.value);
-  const set=(key:string,value:string)=>{store.db.prepare('INSERT INTO audio_auxiliary_asr_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value);};
-  const del=(key:string)=>{store.db.prepare('DELETE FROM audio_auxiliary_asr_config WHERE key=?').run(key);};
+  const configService=options?.configService;
+  const settingsKey=(key:string)=>`audio.auxiliaryAsr.${key}`;
+  const hasSettings=()=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get());
+  let override:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string}={};
+  const readFallback=(key:string)=>hasSettings()?((store.db.prepare('SELECT value FROM settings WHERE key=?').get(settingsKey(key)) as {value:string}|undefined)?.value):undefined;
+  const writeFallback=(key:string,value:string|undefined)=>{
+    if(!hasSettings())return;
+    if(value===undefined)store.db.prepare('DELETE FROM settings WHERE key=?').run(settingsKey(key));
+    else store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingsKey(key),value);
+  };
+  const currentRaw=()=>{
+    const dom=tryReadDomain(configService,audioConfigDomain)?.auxiliaryAsr;
+    if(dom){
+      return {
+        enabled:override.enabled??dom.enabled,
+        endpoint:override.endpoint??(dom.endpoint||DEFAULT_AUX_ENDPOINT),
+        engine:override.engine??(dom.engine||DEFAULT_AUX_ENGINE),
+        apiKey:override.apiKey??dom.apiKey,
+      };
+    }
+    return {
+      enabled:override.enabled??(readFallback('enabled')==='true'),
+      endpoint:override.endpoint??(readFallback('endpoint')||DEFAULT_AUX_ENDPOINT),
+      engine:override.engine??(readFallback('engine')||DEFAULT_AUX_ENGINE),
+      apiKey:override.apiKey??(readFallback('apiKey')||''),
+    };
+  };
+  const get=(key:'apiKey')=>currentRaw()[key];
 
-  const state=():AuxiliaryAsrConfig=>({
-    enabled:active&&get('enabled')==='true',
-    endpoint:get('endpoint')||DEFAULT_AUX_ENDPOINT,
-    engine:get('engine')||DEFAULT_AUX_ENGINE,
-    apiKeyConfigured:Boolean(get('apiKey')),
-  });
+  const state=():AuxiliaryAsrConfig=>{
+    const cur=currentRaw();
+    return {
+      enabled:active&&cur.enabled,
+      endpoint:cur.endpoint,
+      engine:cur.engine,
+      apiKeyConfigured:Boolean(cur.apiKey),
+    };
+  };
 
   const configure=(patch:{enabled?:boolean;endpoint?:string;engine?:string;apiKey?:string|null}):AuxiliaryAsrConfig=>{
+    const prev=currentRaw();
+    let endpoint=prev.endpoint;
     if(patch.endpoint!==undefined){
       const trimmed=patch.endpoint.trim();
       if(trimmed){
@@ -85,12 +108,20 @@ export function createAuxiliaryAsrPlugin(store:Store,options?:{fetchImpl?:typeof
           throw new StoreError('Auxiliary ASR plugin requires a valid credential-free HTTP(S) endpoint',400);
         }
       }
-      set('endpoint',trimmed||DEFAULT_AUX_ENDPOINT);
+      endpoint=trimmed||DEFAULT_AUX_ENDPOINT;
     }
-    if(patch.engine!==undefined)set('engine',patch.engine.trim().slice(0,120)||DEFAULT_AUX_ENGINE);
-    if(patch.apiKey===null||patch.apiKey==='')del('apiKey');
-    else if(typeof patch.apiKey==='string')set('apiKey',patch.apiKey);
-    if(patch.enabled!==undefined)set('enabled',patch.enabled?'true':'false');
+    const engine=patch.engine!==undefined?(patch.engine.trim().slice(0,120)||DEFAULT_AUX_ENGINE):prev.engine;
+    const apiKey=(patch.apiKey===null||patch.apiKey==='')?'':typeof patch.apiKey==='string'?patch.apiKey:prev.apiKey;
+    const enabled=patch.enabled!==undefined?Boolean(patch.enabled):prev.enabled;
+    override={enabled,endpoint,engine,apiKey};
+    if(configService&&tryReadDomain(configService,audioConfigDomain)){
+      void enqueueConfigDomainUpdate(configService,audioConfigDomain,cur=>({...cur,auxiliaryAsr:{enabled,endpoint,engine,apiKey}}));
+    }else{
+      writeFallback('enabled',enabled?'true':'false');
+      writeFallback('endpoint',endpoint);
+      writeFallback('engine',engine);
+      writeFallback('apiKey',apiKey||undefined);
+    }
     return state();
   };
 

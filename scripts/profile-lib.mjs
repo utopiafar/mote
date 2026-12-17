@@ -505,10 +505,16 @@ export async function verifiedBackup(backup) {
   }
   const db = new DatabaseSync(join(directory, 'mote.sqlite'), { readOnly: true });
   try {
-    const settings=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get();
-    if (!settings || db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value !== '7') throw Error('Unsupported backup database epoch; existing destination data was not changed');
+    const hasTable=name=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+    const settings=hasTable('settings');
+    const isV2=hasTable('schema_meta')&&db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value==='2';
+    const isEpoch7=settings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7';
+    if (!isV2 && !isEpoch7) throw Error('Unsupported backup database epoch; existing destination data was not changed');
     if (hasLegacyEncryptedSqliteState(db)) throw Error(LEGACY_ENCRYPTION_ERROR);
-    const referenced=db.prepare('SELECT a.hash,a.parts,a.format FROM assets a WHERE a.hash IN (SELECT hash FROM asset_references)');
+    const hasAssetRefs=hasTable('asset_references');
+    const referenced=hasAssetRefs
+      ? db.prepare('SELECT a.hash,a.parts,a.format FROM assets a WHERE a.hash IN (SELECT hash FROM asset_references)')
+      : db.prepare('SELECT a.hash,a.parts,a.format FROM assets a');
     for(const asset of referenced.iterate()){
       if(!/^[a-f0-9]{64}$/.test(asset.hash)||asset.format!=='chunks'||!Number.isSafeInteger(asset.parts)||asset.parts<0||asset.parts>Math.ceil(Number.MAX_SAFE_INTEGER/(4*1024*1024)))throw Error('Invalid backup asset metadata');
       for(let part=0;part<asset.parts;part++){
@@ -516,7 +522,9 @@ export async function verifiedBackup(backup) {
         if(!Object.hasOwn(manifest.checksums,path))throw Error('Backup manifest does not match referenced asset parts');
       }
     }
-    const selected=db.prepare('SELECT a.parts FROM assets a WHERE a.hash=? AND a.hash IN (SELECT hash FROM asset_references)');
+    const selected=hasAssetRefs
+      ? db.prepare('SELECT a.parts FROM assets a WHERE a.hash=? AND a.hash IN (SELECT hash FROM asset_references)')
+      : db.prepare('SELECT a.parts FROM assets a WHERE a.hash=?');
     for(const name of Object.keys(manifest.checksums)){
       const part=/^files\/objects\/([a-f0-9]{64})\/(0|[1-9][0-9]*)\.plain$/.exec(name);if(!part)continue;
       const asset=selected.get(part[1]);if(!asset||Number(part[2])>=asset.parts)throw Error('Backup contains an undeclared asset part');

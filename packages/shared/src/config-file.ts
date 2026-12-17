@@ -9,7 +9,7 @@ export const MAX_CONFIG_FILE_BYTES = 1024 * 1024;
 export function isConfigSecretPath(path: readonly (string | number)[]): boolean {
   const key = path.join('.');
   return ['server.token', 'models.deployment.apiKey', 'models.embedding.apiKey',
-    'connectors.mcpReadToken', 'connectors.mcpWriteToken', 'connectors.googleClientId', 'connectors.googleClientSecret', 'media.workerToken', 'processing.settings.apiKey', 'processing.settings.localWorkerApiKey'].includes(key)
+    'connectors.mcpReadToken', 'connectors.mcpWriteToken', 'connectors.googleClientId', 'connectors.googleClientSecret', 'media.workerToken', 'processing.settings.apiKey', 'processing.settings.localWorkerApiKey', 'audio.auxiliaryAsr.apiKey'].includes(key)
     || /^processing\.policy\.services\.\d+\.apiKey$/.test(key)
     || /^models\.profiles\.\d+\.settings\.apiKey$/.test(key)
     || /^models\.(deployment|profiles\.\d+\.settings)\.(headers|extraBody)(\.|$)/.test(key);

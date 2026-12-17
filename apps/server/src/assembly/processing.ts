@@ -39,6 +39,7 @@ import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImagePro
 import {HotwordService,registerBuiltinHotwordProviders} from '../hotwords.js';
 import {VoiceprintService} from '../voiceprints.js';
 import {createVoiceprintIdentityPlugin} from '../plugins/voiceprint-identity.js';
+import {migrateLegacyAudioAndIdentityConfig} from '../config-migration.js';
 import {createAuxiliaryAsrPlugin} from '../plugins/auxiliary-asr.js';
 import {TranscriptRefinementService} from '../transcript-refinement.js';
 
@@ -201,9 +202,10 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     catch(error){meter.failed(error);throw error;}finally{await model?.close();}
   };
   const semanticFingerprint=()=>{const selected=modelSettings.select('memory');return modelConfiguration(selected.id,selected.settings,modelSettings.view().revision).fingerprint;};
-  const voiceprints=new VoiceprintService(store);
+  await migrateLegacyAudioAndIdentityConfig(store.db,configService);
+  const voiceprints=new VoiceprintService(store,configService);
   const voiceprintPlugin=createVoiceprintIdentityPlugin(voiceprints);
-  const auxiliaryAsr=createAuxiliaryAsrPlugin(store);
+  const auxiliaryAsr=createAuxiliaryAsrPlugin(store,{configService});
   let hotwords:HotwordService|undefined;
   let refinement:TranscriptRefinementService|undefined;
   const processingServices=createProcessingServices({
@@ -227,7 +229,7 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
   hotwords=new HotwordService(store,processing.runtime.hotwords);
   const disposeHotwordProviders=registerBuiltinHotwordProviders(processing.runtime.hotwords,store);
   resources.defer(disposeHotwordProviders);
-  refinement=new TranscriptRefinementService(store,hotwords,auxiliaryAsr.port);
+  refinement=new TranscriptRefinementService(store,hotwords,auxiliaryAsr.port,configService);
   processing.onHotwordCaptured=entry=>{
     hotwords?.upsert({term:entry.term,tier:'T1',source:'transcript-edit',weight:10,...(entry.alias?{aliases:[entry.alias]}:{})});
   };

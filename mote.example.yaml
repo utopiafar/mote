@@ -18,3 +18,16 @@ execution:
 perception:
   allowQueryImages: false
   allowExternalProcessing: false
+audio:
+  auxiliaryAsr:
+    enabled: false
+    endpoint: http://127.0.0.1:9012/transcribe
+    engine: GLM-ASR-Nano-2512-8bit
+    # apiKey: "${MOTE_AUX_ASR_API_KEY}"
+  refinement:
+    mode: auto
+  voiceprint:
+    enabled: true
+identity:
+  canonicalName: ""
+  confirmed: false

@@ -3,6 +3,9 @@ import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {transcriptSchema,type FileProcessingSettings,type Transcript} from '@mote/shared';
 import type {ContextRecord} from '@mote/agent';
+import {audioConfigDomain} from './config.js';
+import type {ConfigService} from './config-service.js';
+import {enqueueConfigDomainUpdate,tryReadDomain} from './config-migration.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {FileAnalysis,FileRefinementOutput} from './file-processing.js';
 import type {FileOutputType} from './file-recipes.js';
@@ -192,34 +195,36 @@ export function applyVerifiedRefinementEdits(base:Transcript,proposed:readonly R
   return {transcript:transcriptSchema.parse(next),applied};
 }
 
-function installRefinementSchema(store:Store){
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS audio_refinement_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-  `);
-}
-
 /** Unified auto-refinement service using Mote's existing FileAnalysis seam
  * (`models.defaults.file`), personal hotwords, and optional Dual-ASR plugin.
- * Never hardcodes any CLI provider and silently degrades offline when no LLM is configured. */
+ * Persists `mode` in `ConfigService` (`audio.refinement.mode`) when wired. */
 export class TranscriptRefinementService {
+  private cachedMode?:RefinementMode;
   constructor(
     private readonly store:Store,
     private readonly hotwords?:HotwordService,
     private readonly auxiliaryAsr?:AuxiliaryAsrPort,
-  ){
-    installRefinementSchema(store);
-  }
+    private readonly configService?:ConfigService,
+  ){}
 
   mode():RefinementMode {
-    const row=this.store.db.prepare("SELECT value FROM audio_refinement_settings WHERE key='mode'").get() as {value:string}|undefined;
-    return row&&REFINEMENT_MODES.includes(row.value as RefinementMode)?row.value as RefinementMode:'auto';
+    if(this.cachedMode)return this.cachedMode;
+    const dom=tryReadDomain(this.configService,audioConfigDomain);
+    if(dom)return dom.refinement.mode;
+    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+      const row=this.store.db.prepare("SELECT value FROM settings WHERE key='audio.refinement.mode'").get() as {value:string}|undefined;
+      if(row&&REFINEMENT_MODES.includes(row.value as RefinementMode))return row.value as RefinementMode;
+    }
+    return 'auto';
   }
 
   setMode(mode:RefinementMode):{mode:RefinementMode} {
-    this.store.db.prepare("INSERT INTO audio_refinement_settings(key,value) VALUES('mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(mode);
+    this.cachedMode=mode;
+    if(this.configService&&tryReadDomain(this.configService,audioConfigDomain)){
+      void enqueueConfigDomainUpdate(this.configService,audioConfigDomain,cur=>({...cur,refinement:{...cur.refinement,mode}}));
+    }else if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()){
+      this.store.db.prepare("INSERT INTO settings(key,value) VALUES('audio.refinement.mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(mode);
+    }
     return {mode};
   }
 

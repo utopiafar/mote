@@ -500,7 +500,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Fastify/Pino request and Error serializers may contain raw URLs, bodies or SDK text.
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
-  const ownerIdentity=new OwnerIdentityService(store,{voiceprints});
+  const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService});
   materials.bindIdentityServices({ownerIdentity,voiceprints});
   ownerIdentity.onChange(profile=>{
     if(!profile.confirmed)return;

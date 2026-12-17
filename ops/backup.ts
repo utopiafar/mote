@@ -74,10 +74,17 @@ try {
   await ordinarySource(join(source, 'mote.sqlite'));
   const db = new DatabaseSync(join(source, 'mote.sqlite'), { readOnly: true });
   try {
-    const hasSettings=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get();
-    if(!hasSettings||db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value!=='7')throw new Error('Unsupported Mote vault epoch. Back up older vaults with their matching older binary or a stopped full-directory copy. Existing source data was preserved.');
+    const hasTableSrc=(name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+    const hasSettings=hasTableSrc('settings');
+    const isV2=hasTableSrc('schema_meta')&&db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value==='2';
+    const isEpoch7=hasSettings&&db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value==='7';
+    if(!isV2&&!isEpoch7)throw new Error('Unsupported Mote vault epoch. Back up older vaults with their matching older binary or a stopped full-directory copy. Existing source data was preserved.');
     if(hasLegacyEncryptedSqliteState(db))throw new Error(LEGACY_ENCRYPTION_ERROR);
-    const assets=db.prepare('SELECT hash,parts,format FROM assets WHERE hash IN (SELECT hash FROM asset_references)').all() as {hash:string;parts:number;format:string}[];
+    const assets=hasTableSrc('asset_references')
+      ? db.prepare('SELECT hash,parts,format FROM assets WHERE hash IN (SELECT hash FROM asset_references)').all() as {hash:string;parts:number;format:string}[]
+      : hasTableSrc('assets')
+        ? db.prepare('SELECT hash,parts,format FROM assets').all() as {hash:string;parts:number;format:string}[]
+        : [];
     const pluginMemory=await pluginMemoryBackup(source,db);
     const paths:string[]=[];
     for(const asset of assets){
@@ -100,7 +107,7 @@ try {
         // Upload staging is excluded. Clients open new sessions from their own durable queues.
         if(hasTable('file_uploads'))snapshot.exec('DELETE FROM file_uploads');
         if(hasTable('asset_pins'))snapshot.exec('DELETE FROM asset_pins');
-        if(hasTable('assets'))snapshot.exec('DELETE FROM assets WHERE hash NOT IN (SELECT hash FROM asset_references)');
+        if(hasTable('assets')&&hasTable('asset_references'))snapshot.exec('DELETE FROM assets WHERE hash NOT IN (SELECT hash FROM asset_references)');
         if(hasTable('file_parts'))snapshot.exec('DELETE FROM file_parts');
         if(hasTable('file_jobs'))snapshot.exec("UPDATE file_jobs SET state='waiting' WHERE state='running'; UPDATE file_jobs SET summary_state='waiting' WHERE summary_state='running'");
         if(hasTable('file_steps'))snapshot.exec("UPDATE file_steps SET state='waiting' WHERE state='running'");
