@@ -2,37 +2,46 @@ import type { DatabaseSync } from 'node:sqlite';
 import { resolveCaptureEventTime, type CaptureInput, type CaptureRecord, type EventTimeBasis } from '@mote/shared';
 import type { EvidenceStore as Store } from './evidence-store.js';
 import { localDayUtcBounds, normalizeTimeZone, splitIntervalByLocalDay } from './plugins/insight-dates.js';
+import { ContextReadService, type ContextItemView } from './context-read-service.js';
 import { hydrateDerivedCaptureText, listAllShadowedIds } from './ingest-adapters.js';
 
 /** Read currently excluded source IDs from persisted `background-model-authorization`
- * settings when no live authorization callback is provided. */
+ * state when no live authorization callback is provided. */
 export function readExcludedSourceIds(db: DatabaseSync): string[] {
-  try {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE key = 'background-model-authorization'")
-      .get() as { value?: string } | undefined;
-    if (!row?.value) return [];
-    const parsed = JSON.parse(String(row.value)) as { excludedSourceIds?: unknown };
-    if (!Array.isArray(parsed.excludedSourceIds)) return [];
-    return [...new Set(parsed.excludedSourceIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
-  } catch {
-    return [];
+  for (const table of ['runtime_state', 'settings']) {
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
+      const row = db
+        .prepare(`SELECT value FROM ${table} WHERE key = 'background-model-authorization'`)
+        .get() as { value?: string } | undefined;
+      if (!row?.value) continue;
+      const parsed = JSON.parse(String(row.value)) as { excludedSourceIds?: unknown };
+      if (!Array.isArray(parsed.excludedSourceIds)) return [];
+      return [...new Set(parsed.excludedSourceIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+    } catch {
+      /* ignore */
+    }
   }
+  return [];
 }
 
 /** Read whether the owner's global background model processing switch is ON.
- * Defaults to true when the authorization settings table is absent in isolated fixtures. */
+ * Defaults to true when the authorization state is absent in isolated fixtures. */
 export function readBackgroundModelAuthorized(db: DatabaseSync): boolean {
-  try {
-    const row = db
-      .prepare("SELECT value FROM settings WHERE key = 'background-model-authorization'")
-      .get() as { value?: string } | undefined;
-    if (!row?.value) return true;
-    const parsed = JSON.parse(String(row.value)) as { state?: unknown };
-    return parsed.state === 'on';
-  } catch {
-    return true;
+  for (const table of ['runtime_state', 'settings']) {
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) continue;
+      const row = db
+        .prepare(`SELECT value FROM ${table} WHERE key = 'background-model-authorization'`)
+        .get() as { value?: string } | undefined;
+      if (!row?.value) continue;
+      const parsed = JSON.parse(String(row.value)) as { state?: unknown };
+      return parsed.state === 'on';
+    } catch {
+      /* ignore */
+    }
   }
+  return true;
 }
 
 export interface FactStreamReaderOptions {
@@ -295,11 +304,50 @@ function spreadSampleFacts(facts: readonly NormalizedFact[], cap: number): Norma
   return selected.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id));
 }
 
+export function contextItemToNormalizedFact(item: ContextItemView): NormalizedFact {
+  const payload = item.payload as {
+    kind?: string;
+    durationMs?: number;
+    appId?: string;
+    appName?: string;
+  };
+  const sourceRaw = payload.kind ?? (item.modality === 'blob' ? 'file' : item.sourceKind === 'note' ? 'note' : 'screen');
+  const durationMs = typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) ? Math.max(0, payload.durationMs) : 0;
+  const eventEnd = item.occurredEnd ?? (durationMs > 0 ? new Date(Date.parse(item.occurredAt) + durationMs).toISOString() : item.occurredAt);
+  return {
+    id: item.id,
+    deviceId: item.deviceId,
+    deviceName: item.deviceName,
+    platform: item.platform,
+    source: sourceRaw as FactSource,
+    capturedAt: item.observedAt,
+    occurredAt: item.occurredAt,
+    eventEnd,
+    eventTimeBasis: item.timeBasis,
+    eventTimeSource: item.timeSource,
+    durationMs,
+    appId: typeof payload.appId === 'string' ? payload.appId : '',
+    appName: typeof payload.appName === 'string' ? payload.appName : '',
+    windowTitle: item.title,
+    ...(item.uri ? { url: item.uri } : {}),
+    text: item.contentText,
+  };
+}
+
 export class FactStreamReader {
+  private readonly contextReader: ContextReadService;
   constructor(
-    private readonly store: Store,
+    private readonly store: Pick<Store, 'db' | 'currentEvidenceIds' | 'evidence'>,
     private readonly options?: FactStreamReaderOptions,
-  ) {}
+  ) {
+    this.contextReader = new ContextReadService(store.db, {
+      getExcludedSourceIds: options?.getExcludedSourceIds,
+    });
+  }
+
+  private hasLegacyCaptures(): boolean {
+    return Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'").get());
+  }
 
   private excludedSourceIds(): string[] {
     const raw = this.options?.getExcludedSourceIds
@@ -367,6 +415,26 @@ export class FactStreamReader {
   }
 
   query(args: FactStreamQuery = {}): NormalizedFact[] {
+    if (!this.hasLegacyCaptures()) {
+      const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
+      const items = this.contextReader.query({
+        after: args.after,
+        before: args.before,
+        excludedSourceIds: this.excludedSourceIds(),
+        limit,
+      });
+      return items
+        .map(contextItemToNormalizedFact)
+        .filter(fact => {
+          if (args.deviceId && fact.deviceId !== args.deviceId) return false;
+          if (args.platform && fact.platform !== args.platform) return false;
+          if (args.sources?.length && !args.sources.includes(fact.source)) return false;
+          if (args.appIds?.length && !args.appIds.includes(fact.appId)) return false;
+          if (args.timeMode === 'event' && fact.eventTimeBasis === 'unknown') return false;
+          return true;
+        })
+        .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id));
+    }
     const { where, params, orderBy } = this.buildWhere(args);
     const limit = Math.max(1, Math.min(2000, args.limit ?? 500));
     const rows = this.store.db
@@ -374,7 +442,7 @@ export class FactStreamReader {
       .all(...params, limit) as { id: string }[];
     if (!rows.length) return [];
     const current = this.store.currentEvidenceIds(rows.map(row => row.id));
-    const shadowed = listAllShadowedIds(this.store.db, this.store);
+    const shadowed = listAllShadowedIds(this.store.db, this.store as Store);
     const ids = rows.map(row => row.id).filter(id => current.has(id) && !shadowed.has(id));
     if (!ids.length) return [];
     const records = this.store.evidence(ids);
@@ -398,6 +466,16 @@ export class FactStreamReader {
   queryDay(args: FactDayQuery): FactDayResult {
     const tz = normalizeTimeZone(args.timeZone);
     const { after, before } = localDayUtcBounds(args.date, args.date, tz);
+    if (!this.hasLegacyCaptures()) {
+      const items = this.query({ after, before, sources: args.sources, timeMode: args.timeMode ?? 'event_or_added', limit: 2000 });
+      const dated = items.filter(f => f.eventTimeBasis !== 'unknown');
+      const undated = items.filter(f => f.eventTimeBasis === 'unknown');
+      return {
+        dated: spreadSampleFacts(dated, args.maxDated ?? 400),
+        undated: spreadSampleFacts(undated, args.maxUndated ?? 8),
+        totalMatched: items.length,
+      };
+    }
     const { where, params, orderBy } = this.buildWhere({
       after,
       before,
@@ -411,7 +489,7 @@ export class FactStreamReader {
     const lastSeenKey = new Map<string, number>();
     let totalMatched = 0;
 
-    const shadowed = listAllShadowedIds(this.store.db, this.store);
+    const shadowed = listAllShadowedIds(this.store.db, this.store as Store);
     const flushBatch = (batchIds: string[]) => {
       if (!batchIds.length) return;
       const current = this.store.currentEvidenceIds(batchIds);
@@ -465,6 +543,23 @@ export class FactStreamReader {
     const afterMs = Date.parse(args.after);
     const beforeMs = Date.parse(args.before);
     if (!Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) return;
+    if (!this.hasLegacyCaptures()) {
+      const items = this.contextReader.query({ after: args.after, before: args.before, excludedSourceIds: this.excludedSourceIds(), limit: 10_000 });
+      for (const item of items) {
+        const fact = contextItemToNormalizedFact(item);
+        if (fact.source !== 'activity' && fact.source !== 'media') continue;
+        if (fact.durationMs <= 0) continue;
+        const startMs = Date.parse(fact.occurredAt);
+        const endMs = startMs + fact.durationMs;
+        if (!Number.isFinite(startMs)) continue;
+        const cs = Math.max(afterMs, startMs);
+        const ce = Math.min(beforeMs, endMs);
+        if (ce > cs) {
+          yield { capturedAt: fact.capturedAt, startAt: new Date(cs).toISOString(), deviceId: fact.deviceId, source: fact.source, platform: fact.platform, appId: fact.appId, appName: fact.appName, durationMs: ce - cs };
+        }
+      }
+      return;
+    }
     // Widen SQL scan start by 6h (max stateSeries span) and end by 5m (max scalar
     // durationMs) so intervals crossing either boundary are clipped accurately.
     const scanAfter = new Date(afterMs - 6 * 3600_000).toISOString();

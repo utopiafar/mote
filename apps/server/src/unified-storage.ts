@@ -511,10 +511,11 @@ export function installV2StorageSchema(db:DatabaseSync){
 
     CREATE TABLE IF NOT EXISTS plugin_kv(
       plugin_id TEXT NOT NULL,
+      namespace TEXT NOT NULL DEFAULT 'default',
       key TEXT NOT NULL,
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      PRIMARY KEY(plugin_id,key)
+      PRIMARY KEY(plugin_id,namespace,key)
     ) WITHOUT ROWID;
 
     CREATE TABLE IF NOT EXISTS plugin_center(
