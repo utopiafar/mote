@@ -3289,7 +3289,7 @@
   "按添加日期": "By added date",
   "推断日期": "Inferred date",
   "自动分析": "Auto-analyze",
-  "本人身份已确认，相关归属与声纹规则已生效。": "Owner identity confirmed; attribution and voiceprint rules are now active.",
+  "本人身份已确认：将自动应用到后续排队任务，已完成的历史记忆保持不变；相关归属与声纹规则已生效。": "Owner identity confirmed. It applies automatically to queued tasks while completed memories stay unchanged; attribution and voiceprint rules are now active.",
   "身份设置已保存。": "Identity settings saved.",
   "已撤销本人身份确认。": "Owner identity confirmation revoked.",
   "点子与目标处理策略已保存并生效。": "Ideas & Goals policy saved and active.",

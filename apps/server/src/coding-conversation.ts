@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { memoryJobInputInvalidatedSql } from './memory-pipeline.js';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -1329,7 +1330,7 @@ export function mountCodingRoutes(app: FastifyInstance, dependencies: CodingRout
           ),
           memory: store.db
             .prepare(
-              "SELECT coalesce(json_extract(j.json,'$.status'),CASE WHEN w.auto_authorized=0 THEN 'not_requested' WHEN w.error IS NOT NULL THEN 'blocked' ELSE 'waiting' END) AS state,count(*) AS count FROM material_memory_requests w JOIN material_heads h ON h.id=w.material_id LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE h.source_id=? AND h.retired=0 GROUP BY state",
+              `SELECT CASE WHEN j.id IS NOT NULL AND ${memoryJobInputInvalidatedSql(store.db, 'j')} THEN 'invalidated' WHEN j.id IS NOT NULL THEN json_extract(j.json,'$.status') WHEN w.auto_authorized=0 THEN 'not_requested' WHEN w.error IS NOT NULL THEN 'blocked' ELSE 'waiting' END AS state,count(*) AS count FROM material_memory_requests w JOIN material_heads h ON h.id=w.material_id LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE h.source_id=? AND h.retired=0 GROUP BY state`,
             )
             .all(source.id),
           pipeline: (() => {

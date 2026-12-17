@@ -168,4 +168,5 @@ test('OwnerIdentitySettings confirms owner identity and saves assistant backfill
   assert.ok(confirmCall);
   assert.equal((confirmCall.body as {canonicalName:string}).canonicalName,'林舟');
   assert.equal((confirmCall.body as {confirmed:boolean}).confirmed,true);
+  assert.match(d.body.textContent??'',/已完成的历史记忆保持不变/);
 });

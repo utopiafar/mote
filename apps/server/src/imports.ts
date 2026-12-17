@@ -1,4 +1,5 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
+import {isMemoryJobInputInvalidated} from './memory-pipeline.js';
 import { moteText } from './i18n.js';
 import {randomUUID} from 'node:crypto';
 import {readdir,lstat} from 'node:fs/promises';
@@ -125,8 +126,8 @@ export class ImportStore {
     if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_memory_requests'").get()){
       const externalId=this.runtime.fileStore.version(item.captureId).external_id;
       const requests=this.store.db.prepare('SELECT r.auto_authorized,r.job_id,r.error,j.json FROM material_memory_requests r LEFT JOIN memory_jobs j ON j.id=r.job_id WHERE r.material_id=?').all(materialId(job.sourceId,externalId));
-      const states=requests.map(r=>r.json?String(JSON.parse(String(r.json)).status):r.error?'failed':r.auto_authorized?'waiting':'disabled');
-      const state=states.includes('failed')?'failed':states.includes('waiting_for_model')?'waiting_for_model':states.some(state=>['running','pausing'].includes(state))?'running':states.some(state=>['waiting','queued','waiting_for_input'].includes(state))?'waiting':states.includes('paused')?'paused':states.includes('cancelled')?'cancelled':states.includes('completed')?'completed':requests.length?'disabled':'waiting';
+      const states=requests.map(r=>{if(r.json){const st=String(JSON.parse(String(r.json)).status);return st==='failed'&&r.job_id&&isMemoryJobInputInvalidated(this.store.db,String(r.job_id))?'invalidated':st;}return r.error==='memory_job_input_invalidated'?'invalidated':r.error?'failed':r.auto_authorized?'waiting':'disabled';});
+      const state=states.includes('failed')?'failed':states.includes('waiting_for_model')?'waiting_for_model':states.some(state=>['running','pausing'].includes(state))?'running':states.some(state=>['waiting','queued','waiting_for_input'].includes(state))?'waiting':states.includes('paused')?'paused':states.includes('cancelled')?'cancelled':states.includes('invalidated')?'invalidated':states.includes('completed')?'completed':requests.length?'disabled':'waiting';
       memory={state,jobIds:requests.flatMap(r=>r.job_id?[String(r.job_id)]:[])};
     }
     return {...item,processing:{state:String(row.state),stage:String(row.stage),...(row.error?{error:String(row.error)}:{})},searchable,memory};

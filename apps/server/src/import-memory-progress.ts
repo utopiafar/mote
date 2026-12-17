@@ -1,5 +1,6 @@
 import type {ImportMemoryProgress} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import {isMemoryJobInputInvalidated} from './memory-pipeline.js';
 import type {MemoryWorkMember} from './memory-work-contract.js';
 
 type State=Exclude<keyof ImportMemoryProgress,'total'|'receipts'|'jobIds'>;
@@ -30,7 +31,8 @@ function memberProgress(job:Job,batches:Batch[],checkpoints:Set<string>,sourceId
   });
   if(complete)return 'completed';
   if(['cancelled','paused','pausing','waiting_for_model'].includes(job.status))return;
-  if(leaves.some(batch=>['failed','invalidated'].includes(batch.status)&&!inputWaitErrors.has(batch.errorCode??'')))return 'failed';
+  if(leaves.some(batch=>batch.status==='failed'&&!inputWaitErrors.has(batch.errorCode??'')))return 'failed';
+  if(leaves.some(batch=>batch.status==='invalidated'&&!inputWaitErrors.has(batch.errorCode??'')))return 'unavailable';
   if(leaves.some(batch=>batch.status==='running'))return 'running';
   if(leaves.some(batch=>batch.status==='pending'||inputWaitErrors.has(batch.errorCode??'')))return 'pending';
 }
@@ -71,11 +73,12 @@ export function importMemoryProgress(store:Store,captureIds:readonly string[]):I
       if(member==='completed'||status==='completed'&&!job?.workPackage)state='completed';
       else if(!row.authorized||row.revoked_at!==null&&row.revoked_at!==undefined)state='disabled';
       else if(member)state=member;
-      else if(status==='failed')state='failed';
+      else if(status==='failed')state=row.job_id&&isMemoryJobInputInvalidated(store.db,String(row.job_id))?'unavailable':'failed';
       else if(status==='waiting_for_model')state='waitingForModel';
       else if(status==='running'||status==='pausing')state='running';
       else if(status==='paused')state='paused';
       else if(status==='cancelled')state='cancelled';
+      else if(row.error==='memory_job_input_invalidated')state='unavailable';
       else if(row.error)state='failed';
       else state='pending';
     }

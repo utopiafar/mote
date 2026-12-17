@@ -107,13 +107,23 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    return {kind:'continued',continuationId:'memory:'+raw.id,outcome:direct?moteText('回答已保存到这份资料。相关范围将重新提取并校验。'):moteText('回答已保存到这份资料。相关范围将重新提取并独立复核。')};
   }
  });
+ const findActiveQuestion=(filter:Omit<Parameters<typeof questions.page>[0],'limit'|'cursor'>)=>{
+  let cursor:string|undefined;
+  do{
+   const page=questions.page({...filter,limit:100,cursor});
+   const active=page.items.find(item=>['open','deferred'].includes(item.state)&&!item.ignoredAt);
+   if(active)return active;
+   cursor=page.nextCursor??undefined;
+  }while(cursor);
+  return undefined;
+ };
  continuations.setQuestions({
   create:({job,batchId,member,question})=>{
    if(!member.materialRef)throw new StoreError('Owner questions require a published material',409);
    const material=materials.get(member.materialRef);if(!material)throw new StoreError('Material no longer available',409);
    // Deduplicate at Material granularity: at most one open/deferred question per
    // Material prevents multi-segment transcript splits from spamming identical prompts.
-   const existing=questions.page({materialId:material.id,state:['open','deferred'],limit:1}).items.find(item=>!item.ignoredAt);
+   const existing=findActiveQuestion({materialId:material.id,state:['open','deferred']});
    if(existing)return existing.id;
    const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare('SELECT 1 FROM material_evidence WHERE id=?').get(id));
    const created=questions.create(provider,{key:member.key,operationId:'memory:'+job.id,workId:'memory:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
@@ -121,7 +131,7 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
     dependencyIds,context:{jobId:job.id,batchId,member}});
    return created.id;
   },
-  pending:jobId=>questions.page({operationId:'memory:'+jobId,state:['open','deferred'],limit:1}).items.some(question=>['open','deferred'].includes(question.state))
+  pending:jobId=>Boolean(findActiveQuestion({operationId:'memory:'+jobId,state:['open','deferred']}))
  });
  return ()=>{continuations.setQuestions(undefined);unregister();};
 }

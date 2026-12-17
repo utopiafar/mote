@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import {
+  hasMeaningfulAttribution,
+  hasReadTimeAttribution,
+  stripReadTimeAttribution,
+  type AttributionContext,
+  type QueryInput,
+  type QueryResult,
+} from '@mote/shared';
+import {buildApp} from '../src/app.js';
+import {identityConfigSchema,type ConfigurationPlatformOptions} from '../src/config.js';
+import {importMemoryProgress} from '../src/import-memory-progress.js';
+import {materialId} from '../src/materials.js';
+import {isMemoryJobInputInvalidated} from '../src/memory-pipeline.js';
+import {DEFAULT_MEMORY_INPUT_SCOPE} from '../src/memory-input-authorization.js';
+import {authorizeFixtureModels} from './fixtures/model-authorization.js';
+
+const token='generated-read-time-attr-token';
+const headers={authorization:'Bearer '+token};
+
+async function createNode(t:test.TestContext,onQuery?:(input:QueryInput)=>Promise<QueryResult>){
+  const dir=mkdtempSync(join(tmpdir(),'mote-rt-attr-'));
+  const config:ConfigurationPlatformOptions={
+    path:join(dir,'mote.yaml'),
+    privateCredential:{token,tokenPath:'fixture'},
+    initialDocument:{
+      version:1,revision:0,
+      storage:{dataDir:dir,maxExportBytes:1_000_000},
+      server:{host:'127.0.0.1',port:0,allowedOrigins:[]},
+      execution:{insightIntervalHours:0},
+      models:{
+        deployment:{model:onQuery?'generated-model':'',apiKey:onQuery?'generated-key':'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},
+        embedding:{model:'',baseUrl:'',apiKey:''},
+      },
+      diagnostics:{level:'silent'},
+    },
+  };
+  const node=await buildApp(config,{
+    backgroundWorker:false,
+    agent:{
+      configured:Boolean(onQuery),
+      configuredFor:()=>Boolean(onQuery),
+      query:onQuery??(async()=>{throw Error('Unexpected model call');}),
+      close:async()=>{},
+    },
+  });
+  await node.app.ready();
+  if(onQuery)await authorizeFixtureModels(node);
+  t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
+  return node;
+}
+
+test('stripReadTimeAttribution removes only the 3 read-time enrichment fields and preserves formal statements',()=>{
+  const replyId=randomUUID();
+  const base:AttributionContext={
+    version:1,
+    ownerRelation:'unknown',
+    basis:'owner_material',
+    correction:{version:1,ownerRelation:'unknown'},
+    declarations:[{id:replyId,version:1,fingerprint:'b'.repeat(64)}],
+    ownerStatements:[{id:replyId,question:'Who spoke?',answer:'The owner.'}],
+  };
+  const enriched:AttributionContext={
+    ...base,
+    ownerIdentity:{version:1,fingerprint:'a'.repeat(64),canonicalName:'林舟',confirmed:true,personalMonologueIsOwner:true},
+    voiceprintSpeakers:[{speakerLabel:'SPEAKER_00',name:'林舟',role:'owner',confidence:0.97,matchBasis:'anchor'}],
+    callParticipantContext:{isCallRecording:true,contactName:'陈明',isServiceNumber:false,ownerAlwaysPresent:true},
+  };
+  assert.equal(hasReadTimeAttribution(base),false);
+  assert.equal(hasReadTimeAttribution(enriched),true);
+  assert.deepEqual(stripReadTimeAttribution(enriched),base);
+  assert.equal(hasMeaningfulAttribution({version:1,ownerRelation:'unknown',basis:'default',ownerIdentity:enriched.ownerIdentity}),false);
+  assert.equal(hasMeaningfulAttribution(enriched),true);
+});
+
+test('identityConfigSchema matches shared ownerIdentityProfileSchema bounds and accepts offset datetimes',()=>{
+  const valid=identityConfigSchema.safeParse({
+    version:1,
+    attributionVersion:1,
+    canonicalName:'林舟',
+    aliases:['阿舟'],
+    phoneNumbers:['13900139000'],
+    knownPeople:[{id:'p-1',name:'陈明',aliases:[],phoneNumbers:['13800138000']}],
+    confirmed:true,
+    confirmedAt:'2026-12-17T18:00:00+08:00',
+    updatedAt:'2026-12-17T18:00:00+08:00',
+    fingerprint:'a'.repeat(64),
+  });
+  assert.equal(valid.success,true);
+  assert.equal(identityConfigSchema.safeParse({canonicalName:'x'.repeat(101)}).success,false);
+  assert.equal(identityConfigSchema.safeParse({fingerprint:'not-a-sha256'}).success,false);
+  assert.equal(identityConfigSchema.safeParse({fingerprint:''}).success,true);
+  assert.equal(identityConfigSchema.safeParse({
+    knownPeople:Array.from({length:201},(_,i)=>({id:`p-${i}`,name:`人${i}`,aliases:[],phoneNumbers:[]})),
+  }).success,false);
+});
+
+test('confirming OwnerIdentity preserves MaterialStore.input, conflict digest, catalog receipt, and queued memory jobs while still invalidating on formal declaration changes',async t=>{
+  let observedCalls=0;
+  let observedOwnerIdentity:unknown;
+  const node=await createNode(t,async input=>{
+    observedCalls++;
+    const members=input.taskContext?.memoryWork?.members??[];
+    observedOwnerIdentity=members[0]?.attributionContext?.ownerIdentity;
+    return {
+      runId:'generated-rt-run',
+      trace:[],
+      citations:[],
+      answer:JSON.stringify({
+        memories:[],
+        coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]})),
+      }),
+    };
+  });
+  node.sources.register({id:'generated-notes',name:'Generated notes',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  node.sources.register({id:'generated-notes-2',name:'Generated notes 2',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  const capture=await node.sources.upsert('generated-notes',{
+    externalId:'note-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
+    title:'陈明(13900139000)_20261217080000.mp3',kind:'message',layer:'original',
+    text:'Generated transcript body for queued memory check.',
+  });
+  while(await node.materialOrganizer.tick(50));
+  const matA=node.materials.get(materialId('generated-notes','note-1'))!;
+  // Second conflicting Material on the same capture to exercise materialDeclarations.digest.
+  const matB=node.materials.publish({
+    id:materialId('generated-notes-2','note-1-alt'),kind:'mote.message',schemaVersion:1,title:'Alt projection',
+    origin:{sourceId:'generated-notes-2',externalId:'note-1-alt'},
+    members:[{id:capture.id,kind:'capture',ref:'capture:'+capture.id,revision:'1'}],
+    blocks:[{id:'body',kind:'text',format:'plain',text:'Alt body',memberIds:[capture.id]}],
+    coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'},
+  });
+  node.materials.correctContext(matB.id,matB.revision,'third_party');
+
+  const inputBefore=node.materials.input(matA.ref,['material'])!;
+  const conflictBefore=node.materials.contextForEvidence(node.store.evidence([capture.id])[0]).materialDeclarations?.digest;
+  assert.ok(conflictBefore);
+
+  // Capture a MemoryCatalogMetadataReceipt before confirming identity.
+  const anchorId=node.materials.evidenceIds(matA.ref)[0];
+  const evidenceRecord=node.materials.evidence([anchorId])[0];
+  const receipt=node.evidenceReader.memoryCatalogMetadata({
+    memoryWork:{members:[{id:anchorId,materialId:matA.id,sourceId:'generated-notes',attributionContext:evidenceRecord.attributionContext}]},
+  })!;
+  assert.equal(node.evidenceReader.memoryCatalogMetadataAllowed(receipt),true);
+
+  // Enqueue a queued memory job BEFORE confirming OwnerIdentity.
+  const queued=node.memoryPipeline.create({evidenceIds:[anchorId]});
+  assert.equal(queued.status,'queued');
+
+  // Confirm OwnerIdentity AND add a known person matching the call-recording filename.
+  const res=await node.app.inject({
+    method:'POST',url:'/api/owner-identity/confirm',headers,
+    payload:{
+      canonicalName:'林舟',aliases:['阿舟'],
+      knownPeople:[{id:'p-1',name:'陈明',aliases:[],phoneNumbers:['13900139000'],relation:'同事'}],
+    },
+  });
+  assert.equal(res.statusCode,200,res.body);
+
+  // All 3 fingerprints/digests/receipts must stay identical after confirming identity.
+  const inputAfter=node.materials.input(matA.ref,['material'])!;
+  assert.equal(inputAfter.fingerprint,inputBefore.fingerprint);
+  assert.equal(node.materials.contextForEvidence(node.store.evidence([capture.id])[0]).materialDeclarations?.digest,conflictBefore);
+  assert.equal(node.evidenceReader.memoryCatalogMetadataAllowed(receipt),true);
+  // Open read still carries the live enriched ownerIdentity & callParticipantContext.
+  assert.equal(node.materials.get(matA.ref)?.attributionContext?.ownerIdentity?.confirmed,true);
+  assert.equal(node.materials.get(matA.ref)?.attributionContext?.callParticipantContext?.knownPersonName,'陈明');
+
+  // The pre-existing queued job must run cleanly and receive the confirmed ownerIdentity.
+  const completed=await node.memoryPipeline.run(queued.id);
+  assert.equal(completed.status,'completed');
+  assert.equal(observedCalls,1);
+  assert.equal((observedOwnerIdentity as {canonicalName?:string}|undefined)?.canonicalName,'林舟');
+
+  // Formal owner declaration (ownerStatements) MUST still change the input fingerprint.
+  const latestA=node.materials.get(matA.id)!;
+  const declared=node.materials.declareContext(latestA.id,latestA.revision,{id:randomUUID(),question:'Who spoke?',answer:'Only 林舟.'});
+  assert.notEqual(node.materials.input(declared.ref,['material'])!.fingerprint,inputAfter.fingerprint);
+});
+
+test('input_invalidated jobs project outcome consistently across state(), material-memory-work, memoryControl, and importMemoryProgress',async t=>{
+  const node=await createNode(t,async()=>{throw Error('Unexpected model call');});
+  node.sources.register({id:'generated-src',name:'Generated src',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  const cap=await node.sources.upsert('generated-src',{
+    externalId:'doc-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
+    title:'Doc 1',kind:'message',layer:'original',text:'Initial body',
+  });
+  while(await node.materialOrganizer.tick(50));
+  const mat=node.materials.get(materialId('generated-src','doc-1'))!;
+  const anchorId=node.materials.evidenceIds(mat.ref)[0];
+  const job=node.memoryPipeline.create({evidenceIds:[anchorId]});
+
+  // Simulate formal source correction that invalidates the queued batch before execution.
+  node.materials.correctContext(mat.id,mat.revision,'owner');
+  const done=await node.memoryPipeline.run(job.id);
+  assert.equal(done.status,'failed');
+  assert.equal(done.outcome,'input_invalidated');
+  assert.equal(node.memoryPipeline.state(job.id).outcome,'input_invalidated');
+  assert.equal(isMemoryJobInputInvalidated(node.store.db,job.id),true);
+
+  // Terminal input_invalidated job stays tracked in memoryControl (un-cancelled claimed receipt contract)
+  // while importMemoryProgress classifies it under unavailable, not failed.
+  assert.equal(node.memoryBindingControl.port.pendingTail(),1);
+
+  // importMemoryProgress classifies invalidated non-workPackage jobs under unavailable, not failed.
+  node.store.db.prepare('INSERT OR REPLACE INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json,revoked_at) VALUES(?,?,?,?,1,?,?,NULL,NULL)')
+    .run('generated-src',cap.id,DEFAULT_MEMORY_INPUT_SCOPE,cap.id,Date.now(),job.id);
+  const progress=importMemoryProgress(node.store,[cap.id])!;
+  assert.equal(progress.failed,0);
+  assert.equal(progress.unavailable,1);
+
+  // MaterialMemoryWork parks input_invalidated under memory_job_input_invalidated (not memory_job_failed).
+  node.store.db.prepare(`INSERT OR REPLACE INTO material_memory_requests(material_id,scope,revision,required_json,ready_at,job_id,error,input_key,auto_authorized,binding_json,context_time,source_required_json,input_fingerprint)
+    VALUES(?,?,?,'["material"]',0,?,NULL,?,1,NULL,?, '["material"]',NULL)`)
+    .run(mat.id,DEFAULT_MEMORY_INPUT_SCOPE,node.materials.get(mat.id)!.revision,job.id,cap.id,new Date().toISOString());
+  await node.materialMemoryWork.drainBounded(node.memoryPipeline,true,10);
+  const req=node.store.db.prepare('SELECT ready_at,error FROM material_memory_requests WHERE material_id=? AND scope=?').get(mat.id,DEFAULT_MEMORY_INPUT_SCOPE) as {ready_at:number;error:string};
+  assert.equal(req.ready_at,Number.MAX_SAFE_INTEGER);
+  assert.equal(req.error,'memory_job_input_invalidated');
+});
+
+test('ignoring or obsoleting memory owner questions unblocks waiting_for_input without masking remaining active questions',async t=>{
+  const node=await createNode(t);
+  const questions=node.featureServices.ownerQuestions;
+  const provider={
+    id:'mote.memory-owner-question',version:'99',installationEpoch:'test-ignore-refresh',
+    validate:()=>true,
+    answer:async()=>({kind:'continued' as const,continuationId:'test'}),
+  };
+  questions.register(provider);
+
+  node.sources.register({id:'generated-rec',name:'Generated rec',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  const cap=await node.sources.upsert('generated-rec',{
+    externalId:'rec-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
+    title:'Rec 1',kind:'message',layer:'original',text:'林舟 and another speaker discussed the release.',
+  });
+  while(await node.materialOrganizer.tick(50));
+  const mat=node.materials.get(materialId('generated-rec','rec-1'))!;
+  const anchorId=node.materials.evidenceIds(mat.ref)[0];
+  const jobId=randomUUID();
+  const now=new Date().toISOString();
+  node.store.db.prepare('INSERT INTO memory_jobs(id,created_at,json) VALUES(?,?,?)').run(jobId,now,JSON.stringify({
+    id:jobId,status:'waiting_for_input',errorCode:'memory_owner_input_required',activationRequired:false,
+    inputPlanVersion:1,inputPlans:{total:0,waiting:0,blocked:0,stale:0,completed:0},recipeProgress:[],
+    authorizedChunks:[],materialInputs:[],materialRefs:{[anchorId]:mat.ref},batchCharacters:12000,
+    contextTime:now,language:'zh-CN',createdAt:now,updatedAt:now,evidenceIds:[anchorId],
+    skillVersion:'memory-extraction@1',totalBatches:0,completedBatches:0,failedBatches:0,skippedChunks:0,memoryIds:[],memoryCount:0,
+  }));
+
+  // First question matches 林舟 (auto-ignored on confirm); second does NOT (must remain pending!).
+  questions.create(provider,{
+    key:'q-owner',operationId:'memory:'+jobId,workId:'memory:'+jobId,
+    materialId:mat.id,title:'请确认「林舟」是否为本人',prompt:'林舟是你本人吗？',
+    choices:[],evidence:[{id:cap.id,quote:'林舟'}],dependencyIds:[cap.id],
+  });
+  const qOther=questions.create(provider,{
+    key:'q-other',operationId:'memory:'+jobId,workId:'memory:'+jobId,
+    materialId:mat.id,title:'另一位发言人归属',prompt:'第二位发言人是谁？',
+    choices:[],evidence:[{id:cap.id,quote:'another speaker'}],dependencyIds:[cap.id],
+  });
+
+  const confirmRes=await node.app.inject({method:'POST',url:'/api/owner-identity/confirm',headers,payload:{canonicalName:'林舟'}});
+  assert.equal(confirmRes.statusCode,200,confirmRes.body);
+  // Ignored first question must NOT mask the second still-open question.
+  assert.equal(node.memoryPipeline.get(jobId).status,'waiting_for_input');
+
+  // Once the remaining question is obsoleted, tickInputs clears the stale waiting_for_input status.
+  questions.obsolete(qOther.id);
+  await node.memoryPipeline.tickInputs();
+  assert.equal(node.memoryPipeline.get(jobId).status,'completed');
+
+  // When confirming identity ignores the ONLY open question on a job, host refreshes it immediately.
+  const job2=randomUUID();
+  node.store.db.prepare('INSERT INTO memory_jobs(id,created_at,json) VALUES(?,?,?)').run(job2,now,JSON.stringify({
+    id:job2,status:'waiting_for_input',errorCode:'memory_owner_input_required',activationRequired:false,
+    inputPlanVersion:1,inputPlans:{total:0,waiting:0,blocked:0,stale:0,completed:0},recipeProgress:[],
+    authorizedChunks:[],materialInputs:[],materialRefs:{[anchorId]:mat.ref},batchCharacters:12000,
+    contextTime:now,language:'zh-CN',createdAt:now,updatedAt:now,evidenceIds:[anchorId],
+    skillVersion:'memory-extraction@1',totalBatches:0,completedBatches:0,failedBatches:0,skippedChunks:0,memoryIds:[],memoryCount:0,
+  }));
+  questions.create(provider,{
+    key:'q-owner-2',operationId:'memory:'+job2,workId:'memory:'+job2,
+    materialId:mat.id,title:'请确认「阿舟」是否为本人',prompt:'阿舟是你本人吗？',
+    choices:[],evidence:[{id:cap.id,quote:'林舟'}],dependencyIds:[cap.id],
+  });
+  const confirm2=await node.app.inject({method:'POST',url:'/api/owner-identity/confirm',headers,payload:{canonicalName:'林舟',aliases:['阿舟']}});
+  assert.equal(confirm2.statusCode,200,confirm2.body);
+  assert.equal(node.memoryPipeline.get(job2).status,'completed');
+});
+
+test('ProcessingRuntime attributionFingerprint stays stable across OwnerIdentity confirm when meaningful source context exists',async t=>{
+  const node=await createNode(t);
+  node.sources.register({id:'generated-ctx',name:'Generated ctx',kind:'custom',deviceId:'dev-1',platform:'import',retention:'archive'});
+  node.store.db.exec('BEGIN IMMEDIATE');
+  try{node.sources.contexts.set('generated-ctx',{expectedVersion:0,description:'Generated owner source context'});node.store.db.exec('COMMIT');}
+  catch(error){node.store.db.exec('ROLLBACK');throw error;}
+  const cap=await node.sources.upsert('generated-ctx',{
+    externalId:'c-1',revision:'1',observedAt:'2026-12-17T08:00:00Z',
+    title:'C1',kind:'message',layer:'original',text:'Generated content with source context.',
+  });
+  while(await node.materialOrganizer.tick(50));
+  const mat=node.materials.get(materialId('generated-ctx','c-1'))!;
+  assert.ok(hasMeaningfulAttribution(node.materials.contextForEvidence(node.store.evidence([cap.id])[0])));
+  const runtime=node.workflows as unknown as {attributionFingerprint(id:string):string};
+  const before=runtime.attributionFingerprint(cap.id);
+  node.featureServices.ownerIdentity.update({canonicalName:'林舟',confirmed:true});
+  const after=runtime.attributionFingerprint(cap.id);
+  assert.equal(after,before);
+  // Formal Material correction must still change ProcessingRuntime.attributionFingerprint.
+  node.materials.correctContext(mat.id,mat.revision,'owner');
+  assert.notEqual(runtime.attributionFingerprint(cap.id),before);
+});

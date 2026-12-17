@@ -3,7 +3,7 @@ import type {StatementSync} from 'node:sqlite';
 import {MaterialCatalog} from './material-catalog.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {materialSchemaInstallation} from './material-schema.js';
-import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
+import {CODING_DIALOGUE_SCHEMA_VERSION,documentSchema,attributionContextSchema,ownerRelationSchema,sourceOwnerAccountSchema,unknownAttributionContext,stripReadTimeAttribution,type AttributionContext,type OwnerRelation,type CaptureRecord} from '@mote/shared';
 import {encodeMemoryPrivate,decodeMemoryPrivate} from './plugins/memory-private-storage.js';
 import {parseCallRecordingFilename} from '@mote/shared';
 import type {OwnerIdentityService} from './owner-identity.js';
@@ -128,7 +128,7 @@ export function prepareMaterialEvidenceUriLookup(db:Store['db']){
 type BlockRow={block_id:string;anchor_id?:string|null;kind:'text'|'asset';format:string|null;payload:string;asset_hash:string|null;mime_type:string|null;member_ids:string;locator:string|null;start_offset:number;end_offset:number};
 const canonicalContext=(value:unknown):unknown=>Array.isArray(value)?value.map(canonicalContext):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonicalContext(item)])):value;
 /** Catalogs and range descriptors carry authority identities, never declaration prose. */
-const contextMetadata=(context:AttributionContext):AttributionContext=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...metadata}=context;return metadata;};
+const contextMetadata=(context:AttributionContext):AttributionContext=>{const {ownerStatements:_,importStatements:__,sourceContextStatements:___,recordContextStatements:____,...metadata}=stripReadTimeAttribution(context);return metadata;};
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const parseId=(id:string)=>materialIdSchema.parse(id);
 const parseRevision=(revision:string)=>revisionSchema.parse(revision);
@@ -387,7 +387,7 @@ export class MaterialStore {
     for(const parent of parents){
       const context=this.withImportContext(this.openContext(String(parent.id),attributionContextSchema.parse(JSON.parse(String(parent.manifest)).attributionContext??unknownAttributionContext())),[captureId],true,false);
       for(const pin of context.sourceContextDeclarations??[])sourceContexts.set(JSON.stringify([pin.sourceId,pin.version,pin.fingerprint]),pin);
-      const contextJson=JSON.stringify(canonicalContext(context));
+      const contextJson=JSON.stringify(canonicalContext(stripReadTimeAttribution(context)));
       if(firstJson===undefined){first=context;firstJson=contextJson;}else if(firstJson!==contextJson)conflict=true;
       total++;digest.update(JSON.stringify([parent.id,parent.revision,contextJson])+'\n');
       if(items.length<32)items.push({materialId:String(parent.id),revision:String(parent.revision),ownerRelation:context.ownerRelation});
@@ -502,7 +502,7 @@ export class MaterialStore {
   private openContext(id:string,context:AttributionContext):AttributionContext {
     const ownerStatements=(context.declarations??[]).flatMap(value=>{const row=this.store.db.prepare("SELECT metadata_json AS json FROM item_artifacts WHERE id=? AND kind='material_owner_decl'").get(`mat_od:${id}:${value.id}:${value.version}`);if(!row)return [];const body=decodeMemoryPrivate<{question:string;answer:string}>(this.store,JSON.parse(String(row.json)).private);return [{id:value.id,...body}];});
     const members=(this.contextMembersStatement??=this.store.db.prepare("SELECT m.ref FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision WHERE h.id=? AND m.kind='capture'")).all(id).map(row=>String(row.ref).slice('capture:'.length));
-    const {importStatements:_,sourceContextStatements:__,recordContextStatements:___,ownerIdentity:_oi,voiceprintSpeakers:_vp,callParticipantContext:_cp,...base}=context,recordContextStatements=this.recordContexts.open(context.recordContextDeclarations??[]),importStatements=this.importAttribution.open(context.importDeclarations??[]),sourceContextStatements=this.scopedSourceStatements(context.sourceContextDeclarations??[],captureContextMembers(this.store,members));
+    const {importStatements:_,sourceContextStatements:__,recordContextStatements:___,...base}=stripReadTimeAttribution(context),recordContextStatements=this.recordContexts.open(context.recordContextDeclarations??[]),importStatements=this.importAttribution.open(context.importDeclarations??[]),sourceContextStatements=this.scopedSourceStatements(context.sourceContextDeclarations??[],captureContextMembers(this.store,members));
     return this.enrichOpenAttribution({...base,...(recordContextStatements.length?{recordContextStatements}:{}),...(ownerStatements.length?{ownerStatements}:{}),...(importStatements.length?{importStatements}:{}),...(sourceContextStatements.length?{sourceContextStatements}:{})},members);
   }
   /** Semantic dependencies follow original and excerpt lineage without revoking either original. */
@@ -749,7 +749,7 @@ export class MaterialStore {
       const anchors=this.evidenceAnchors(material,mapped?[...new Set(artifacts.flatMap(a=>a!.blockIds!))]:undefined,undefined,true);
       const evidenceIds=anchors.map(row=>row.anchor_id);
       const pin={...status,ready:status.ready&&anchors.length>0&&anchors.every(row=>row.active===1),materialId:material.id,required,evidenceIds,
-        fingerprint:hash(JSON.stringify([material.id,material.attributionContext,required,mapped?artifacts.map(a=>[a!.key,a!.revision??null,a!.blockIds]):material.ref,evidenceIds]))};
+        fingerprint:hash(JSON.stringify([material.id,stripReadTimeAttribution(material.attributionContext),required,mapped?artifacts.map(a=>[a!.key,a!.revision??null,a!.blockIds]):material.ref,evidenceIds]))};
       this.readScope?.inputs.set(canonicalKey,pin);
       this.readScope?.inputs.set(reqKey,pin);
       return pin;

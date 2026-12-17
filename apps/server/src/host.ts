@@ -220,6 +220,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     assistantRoutines?:AssistantRoutines;
     assistantFollowup?:AssistantFollowup;
     assistantOnboarding?:AssistantOnboarding;
+    refreshMemoryOwnerInputWait?:(jobId:string)=>void;
     tickAssistantFollowup:()=>void;
     playbackAuthorization:(req:FastifyRequest)=>boolean;
   }={
@@ -505,21 +506,24 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   ownerIdentity.onChange(profile=>{
     if(!profile.confirmed)return;
     const shadowed=configService.current(assistantConfigDomain).dedupCrossSourceContent?listShadowedCaptureIds(store):new Set<string>();
+    const affectedJobs=new Set<string>();
+    const mark=(question:{operationId?:string})=>{if(question.operationId?.startsWith('memory:'))affectedJobs.add(question.operationId.slice('memory:'.length));return true;};
     ownerQuestions.ignoreWhere(question=>{
       if(question.provider.id!=='mote.memory-owner-question')return false;
       let mat:ReturnType<typeof materials.get>|undefined;
       if(question.materialId){try{mat=materials.get(question.materialId);}catch{mat=undefined;}}
       const callCtx=mat?ownerIdentity.resolveCallContext(mat.title):undefined;
-      if(callCtx?.ownerAlwaysPresent)return true;
+      if(callCtx?.ownerAlwaysPresent)return mark(question);
       const text=`${question.title}\n${question.prompt}\n${question.reason??''}`;
-      if(profile.canonicalName&&text.includes(profile.canonicalName))return true;
-      if(profile.aliases.some(alias=>alias.length>=2&&text.includes(alias)))return true;
+      if(profile.canonicalName&&text.includes(profile.canonicalName))return mark(question);
+      if(profile.aliases.some(alias=>alias.length>=2&&text.includes(alias)))return mark(question);
       if(profile.rules.personalRecordingMonologueIsOwner&&mat&&(mat.title.includes('录音')||mat.origin.sourceId.includes('recordings'))&&!callCtx){
-        return /(?:是不是你|是否是您|是否本人|为你本人|说话人|发言人|哪一位是你|主讲人)/.test(text);
+        return /(?:是不是你|是否是您|是否本人|为你本人|说话人|发言人|哪一位是你|主讲人)/.test(text)?mark(question):false;
       }
-      if(shadowed.size>0&&question.evidence.length>0&&question.evidence.every(e=>shadowed.has(e.id)))return true;
+      if(shadowed.size>0&&question.evidence.length>0&&question.evidence.every(e=>shadowed.has(e.id)))return mark(question);
       return false;
     });
+    for(const affectedJobId of affectedJobs)late.refreshMemoryOwnerInputWait?.(affectedJobId);
   });
   const resolveAssistantTimeZone=()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
   const goalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({
@@ -725,6 +729,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const {memoryOwnerPublication,memoryPipeline,memoryLifecycleService,memoryPhasePipeline,reviewExtraction,lifecycle,working,memoryTopics,conversationMemory}=memoryRuntime({store,resources,routes,configService,diagnostics,executor,memories,conversations,files,materials,materialMemoryWork,sourcePipelines,inputReader:evidenceReader,memoryRead:evidenceReader,contextTrees,memoryStrategies,memoryRecipeSettings,memoryIntegrationSettings,ownerQuestions,assistantCommitments,assertRequestActive,credential,modelAuthorization,modelAuthorizationHost,modelSettings,cliRuntimeHost,agent,runtimeSettings,codex,runModelFor,memoryConfiguration,semanticContextTime:dependencies?.semanticContextTime,memoryBindingControl,topics,conversationAvailable:()=>true,scheduleMemoryTopics:dependencies?.memoryExecutionScope!=='extraction-review',defaultMemoryReviewMode:dependencies?.defaultMemoryReviewMode,topicsCanPublish:()=>late.catalogChangesEnabled&&!serverLifecycle.isClosing(),lifecycle:{automatic:dependencies?.backgroundWorker!==false,whenReady:task=>{app.addHook('onReady',async()=>{task();});},semanticArtifacts,providerCooldownCheck:()=>providerAdmission.check(modelSettings.select('memory').settings),insights:workDomains.insights.runs,insightTimeout:()=>modelSettings.select('insight').settings.agentTimeoutMs,query:(input,module)=>queryAgent(input,input.skill==='personal-insight'?'insight':'query',module),replacements:dependencies?.memoryExtensions},availableModelConnections:()=>late.availableModelConnections(),queryAgent,understand:dependencies?.memoryExecutionScope==='extraction-review'?undefined:understandConversation,query:input=>queryAgent(input,'query','memories')});
   memoryWorkingHost=working;memoryLifecycleHost=lifecycle;
+  late.refreshMemoryOwnerInputWait=id=>memoryPipeline.refreshOwnerInputWait(id);
 
   const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;

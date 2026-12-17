@@ -36,7 +36,7 @@ function uniqueStrings(values:readonly string[],limit:number):string[] {
   return out;
 }
 
-function profileFingerprint(input:Omit<OwnerIdentityProfile,'fingerprint'|'updatedAt'>):string {
+function profileFingerprint(input:Omit<OwnerIdentityProfile,'fingerprint'|'updatedAt'|'attributionVersion'>):string {
   return sha256(JSON.stringify([
     'owner-identity@1',
     input.version,
@@ -46,6 +46,19 @@ function profileFingerprint(input:Omit<OwnerIdentityProfile,'fingerprint'|'updat
     [...input.phoneNumbers].sort(),
     input.knownPeople.map(p=>[p.id,p.name,[...p.aliases].sort(),[...p.phoneNumbers].sort(),p.relation??'']).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
     input.rules,
+  ]));
+}
+
+/** Semantic fingerprint covering only fields emitted into attributionSnapshot().
+ * Edits to unrelated profile fields (e.g. knownPeople, phoneNumbers) bump
+ * profile.version/fingerprint without churning attributionVersion or snapshots. */
+function attributionSemanticFingerprint(input:Pick<OwnerIdentityProfile,'confirmed'|'canonicalName'|'aliases'|'rules'>):string {
+  return sha256(JSON.stringify([
+    'owner-identity-attribution@1',
+    input.confirmed,
+    input.canonicalName,
+    [...input.aliases].sort(),
+    input.rules.personalRecordingMonologueIsOwner,
   ]));
 }
 
@@ -81,6 +94,7 @@ export class OwnerIdentityService {
   private defaultProfile():OwnerIdentityProfile {
     const base={
       version:0,
+      attributionVersion:0,
       canonicalName:'',
       aliases:[] as string[],
       phoneNumbers:[] as string[],
@@ -150,7 +164,10 @@ export class OwnerIdentityService {
     const confirmed=input.confirmed!==undefined?input.confirmed:current.confirmed;
     const confirmedAt=confirmed?(current.confirmed&&current.confirmedAt?current.confirmedAt:now):undefined;
     const version=current.version+1;
-    const core={version,canonicalName,aliases,phoneNumbers,knownPeople,rules,confirmed,...(confirmedAt?{confirmedAt}:{})};
+    const priorAttributionVersion=current.attributionVersion??(current.confirmed?Math.max(1,current.version):0);
+    const attributionChanged=attributionSemanticFingerprint({confirmed,canonicalName,aliases,rules})!==attributionSemanticFingerprint(current);
+    const attributionVersion=attributionChanged?priorAttributionVersion+1:priorAttributionVersion;
+    const core={version,attributionVersion,canonicalName,aliases,phoneNumbers,knownPeople,rules,confirmed,...(confirmedAt?{confirmedAt}:{})};
     const next=ownerIdentityProfileSchema.parse({...core,updatedAt:now,fingerprint:profileFingerprint(core)});
 
     if(this.options.configService&&tryReadDomain(this.options.configService,identityConfigDomain)){
@@ -296,9 +313,10 @@ export class OwnerIdentityService {
   attributionSnapshot(){
     const profile=this.get();
     if(!profile.confirmed)return undefined;
+    const attributionVersion=profile.attributionVersion??Math.max(1,profile.version);
     return {
-      version:profile.version,
-      fingerprint:profile.fingerprint,
+      version:attributionVersion,
+      fingerprint:sha256(JSON.stringify(['owner-identity-snapshot@1',attributionVersion,attributionSemanticFingerprint(profile)])),
       ...(profile.canonicalName?{canonicalName:profile.canonicalName}:{}),
       ...(profile.aliases.length?{aliases:profile.aliases}:{}),
       confirmed:true,

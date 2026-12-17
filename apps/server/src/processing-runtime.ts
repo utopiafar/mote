@@ -1,7 +1,7 @@
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {MaterialConsumerRegistry} from './material-consumers.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep,type ExecutionState} from './execution-engine.js';
-import type {ProcessingJobView} from '@mote/shared';
+import {hasMeaningfulAttribution,stripReadTimeAttribution,type ProcessingJobView} from '@mote/shared';
 import {createHash} from 'node:crypto';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import {z} from 'zod';
@@ -202,8 +202,8 @@ export class ProcessingRuntime {
   /** All execution ownership is in the shared engine, including dependency admission. */
   async tick(){if(this.stopping||!this.accepting)return;await this.ready;const ids=this.store.db.prepare("SELECT id,state FROM jobs WHERE (kind LIKE 'context-dag.%' OR kind='material-consumer.plan') AND state IN ('waiting','running') ORDER BY rowid LIMIT 1000").all().filter(row=>row.state==='waiting'||!this.engine.isActiveStep(String(row.id))).map(row=>String(row.id));await this.engine.drain(ids);}
   private attributionFingerprint(id:string){
-    const record=this.store.evidence([id])[0],context=record&&this.materials?.contextForEvidence(record);
-    return fingerprint(context&&(context.basis!=='default'||context.correction||context.sourceDeclaration||context.materialDeclarations||context.declarations||context.ownerStatements||context.importDeclarations||context.importStatements||context.sourceContextDeclarations?.length||context.sourceContextStatements?.length||context.recordContextDeclarations?.length||context.recordContextStatements?.length)?context:null);
+    const record=this.store.evidence([id])[0],context=stripReadTimeAttribution(record?this.materials?.contextForEvidence(record):undefined);
+    return fingerprint(context&&hasMeaningfulAttribution(context)?context:null);
   }
   private valid(job:Job){
     return !this.stopping&&(!this.materials||(job.contextInputs??job.inputs.map(input=>({id:input.id,fingerprint:fingerprint(null)}))).every(input=>input.fingerprint===this.attributionFingerprint(input.id)))&&(!job.consumerGrant||this.consumerAllowed(job.consumerGrant.sourceId,job.consumerGrant.bindingId)&&fingerprint(this.consumers.get(job.consumerGrant.bindingId))===job.consumerGrant.bindingFingerprint)&&(job.productInputs??[]).every(product=>{try{return product.authority==='artifact'?this.store.archive.revision(product.id)===product.revision:Boolean(this.materials?.product(product.ref,product.key,product));}catch{return false;}})&&(!job.parentGrant||job.outputs.length>0||this.engine.isCurrentInputAuthority(job.parentGrant.stepId))&&(job.artifactInputs??[]).every(ref=>this.store.archive.revision(ref.id)===ref.revision)&&(job.materialInputs??[]).every(ref=>{const {id,revision}=parseMaterialRef(ref.ref);return this.materials?.get(id)?.revision===revision;})&&job.inputs.every(i=>this.store.archive.fingerprint(i.id)===i.fingerprint)&&job.dependencies.every(dep=>{

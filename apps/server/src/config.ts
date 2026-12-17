@@ -144,15 +144,16 @@ export const audioConfigDomain = Object.freeze({id:'audio',schema:audioConfigSch
 
 export const identityConfigSchema = z.object({
   version: z.number().int().min(0).default(0),
-  canonicalName: z.string().max(120).default(''),
-  aliases: z.array(z.string().max(120)).max(50).default([]),
-  phoneNumbers: z.array(z.string().max(40)).max(10).default([]),
-  knownPeople: z.array(knownPersonSchema).max(500).default([]),
+  attributionVersion: z.number().int().min(0).optional(),
+  canonicalName: z.string().trim().max(100).default(''),
+  aliases: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
+  phoneNumbers: z.array(z.string().trim().min(3).max(32)).max(10).default([]),
+  knownPeople: z.array(knownPersonSchema).max(200).default([]),
   rules: ownerIdentityRulesSchema.default({}),
   confirmed: z.boolean().default(false),
-  confirmedAt: z.string().datetime().optional(),
-  updatedAt: z.string().datetime().default('1970-01-01T00:00:00.000Z'),
-  fingerprint: z.string().max(128).default(''),
+  confirmedAt: z.string().datetime({ offset: true }).optional(),
+  updatedAt: z.string().datetime({ offset: true }).default('1970-01-01T00:00:00.000Z'),
+  fingerprint: z.union([z.literal(''), z.string().regex(/^[a-f0-9]{64}$/)]).default(''),
 }).strict();
 export type IdentityConfiguration = z.infer<typeof identityConfigSchema>;
 export const identityConfigDomain = Object.freeze({id:'identity',schema:identityConfigSchema}) satisfies ConfigDomainReference<typeof identityConfigSchema>;

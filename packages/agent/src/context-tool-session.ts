@@ -24,7 +24,7 @@ import {extractionSeedScopeValid} from './extraction-seed-scope.js';
 import {randomBytes,createHash} from "node:crypto";
 import type {BridgeToolHandler,PreparedToolDelivery,PrepareToolDelivery} from "./bridge-contracts.js";
 import { displayTime } from './time.js';
-import {sourceSchema,documentSchema,sourceContentTime,attributionContextSchema,sourceContextDeclarationSchema,type SourceContextDeclaration} from '@mote/shared';
+import {sourceSchema,documentSchema,sourceContentTime,attributionContextSchema,sourceContextDeclarationSchema,stripReadTimeAttribution,type SourceContextDeclaration} from '@mote/shared';
 import type {
   ContextReader,
   ContextRecord,
@@ -228,7 +228,7 @@ export async function createContextToolSession(
   const ranges = bounds.evidenceRanges ?? bounds.evidenceIds?.map(id=>({id,offset:0,length:12000})) ?? [];
   const readRanges=bounds.evidenceReadRanges??[];
   const originalPins=new Map<string,string>();
-  const originalPin=(record:ContextRecord)=>JSON.stringify([record.id,record.ocrText,record.capturedAt,record.deviceId,record.provenance,record.attributionContext,record.fileEvidence,record.metadata]);
+  const originalPin=(record:ContextRecord)=>JSON.stringify([record.id,record.ocrText,record.capturedAt,record.deviceId,record.provenance,stripReadTimeAttribution(record.attributionContext),record.fileEvidence,record.metadata]);
   const splitsPair=(text:string,at:number)=>at>0&&at<text.length&&/[\uD800-\uDBFF]/.test(text[at-1])&&/[\uDC00-\uDFFF]/.test(text[at]);
   if(bounds.evidenceRanges&&!restricted)throw hostError('Evidence ranges require explicit evidence IDs');
   if(bounds.evidenceReadRanges&&!restricted)throw hostError('Context read ranges require a bounded extraction session');

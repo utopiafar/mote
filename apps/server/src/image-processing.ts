@@ -2,7 +2,8 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
-import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,resolveScreenImageProcessing,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
+import {isMemoryJobInputInvalidated} from './memory-pipeline.js';
+import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,hasMeaningfulAttribution,resolveScreenImageProcessing,stripReadTimeAttribution,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
 import {liveSourceContextPins} from './source-context-lineage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
@@ -183,7 +184,7 @@ export class ImageProcessing {
   const products=this.store.db.prepare("SELECT id,revision AS name,json_extract(metadata_json,'$.kind') AS kind,metadata_json AS json FROM item_artifacts WHERE item_id=? AND kind='image_product' AND current=1").all(id).map(p=>{const value=JSON.parse(String(p.json));return {id:String(p.id),name:String(p.name),kind:String(p.kind),text:p.kind==='ocr'?transcriptSchema.parse(value.payload).segments.map(s=>s.text).join('\n'):String(value.payload.text),generatedAt:value.generatedAt,evidence:value.evidence,regions:value.payload.regions};});
   const jobs=this.store.db.prepare("SELECT revision AS name,content_text AS state,json_extract(metadata_json,'$.error') AS error,CAST(json_extract(metadata_json,'$.attempts') AS INTEGER) AS attempts FROM item_artifacts WHERE item_id=? AND kind='perception_job'").all(id);
   const materials=exists('material_members')?this.store.db.prepare(`SELECT DISTINCT h.id,r.content_text AS state FROM material_members m JOIN material_heads h ON h.id=m.material_id AND h.revision=m.revision LEFT JOIN item_artifacts r ON r.id='mat_idx:'||h.id AND r.kind='material_index_request' WHERE m.ref=? AND h.retired=0`).all('capture:'+id):[];
-  const memory=exists('material_memory_requests')&&exists('memory_jobs')?materials.flatMap(m=>this.store.db.prepare('SELECT w.auto_authorized,w.error,j.json FROM material_memory_requests w LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE w.material_id=?').all(m.id).map(w=>{const job=w.json?JSON.parse(String(w.json)):undefined;return {state:job?.status??(w.auto_authorized?'waiting':'not_scheduled'),count:job?.memoryCount??job?.memoryIds?.length??0,error:w.error};})):[];
+  const memory=exists('material_memory_requests')&&exists('memory_jobs')?materials.flatMap(m=>this.store.db.prepare('SELECT w.auto_authorized,w.job_id,w.error,j.json FROM material_memory_requests w LEFT JOIN memory_jobs j ON j.id=w.job_id WHERE w.material_id=?').all(m.id).map(w=>{const job=w.json?JSON.parse(String(w.json)):undefined;const invalidated=Boolean(job?.status==='failed'&&w.job_id&&isMemoryJobInputInvalidated(this.store.db,String(w.job_id)));return {state:invalidated?'invalidated':job?.status??(w.auto_authorized?'waiting':'not_scheduled'),count:job?.memoryCount??job?.memoryIds?.length??0,error:w.error};})):[];
   let policy;try{policy=this.binding(row).applied;}catch{policy=row.policy_json?JSON.parse(row.policy_json):null;}
   return {id,exclusion:this.exclusion(id),wait:this.processing.imageProcessorWait(id),original:{state:this.original(row)?'ready':'unavailable',hash:row.hash,mimeType:row.mime},policy,automatic:Boolean(row.auto_eligible),understandingEnabled:Boolean(row.understanding_enabled&&this.settings().understandingEnabled),products,jobs,materials:materials.map(m=>({id:m.id,state:m.state??'pending'})),memory};
  }
@@ -234,8 +235,8 @@ export class ImageProcessing {
   const {binding,fingerprint:recipe}=this.recipe(row),settings=this.settings(),processor=this.processing.runtime.registry.get(binding.applied.profile.processorId);
   const model=step.kind==='ocr'?null:this.options.understanding?.selection(binding.settings.analysisModel).fingerprint??'unconfigured';
   const record=this.store.evidence([row.capture_id])[0];
-  const attribution=step.kind==='ocr'?undefined:this.materials()?.contextForEvidence(record);
-  const meaningful=attribution&&(attribution.basis!=='default'||attribution.correction||attribution.sourceDeclaration||attribution.materialDeclarations||attribution.declarations||attribution.ownerStatements||attribution.importDeclarations||attribution.importStatements||attribution.sourceContextDeclarations?.length||attribution.sourceContextStatements?.length||attribution.recordContextDeclarations?.length||attribution.recordContextStatements?.length);
+  const attribution=step.kind==='ocr'?undefined:stripReadTimeAttribution(this.materials()?.contextForEvidence(record));
+  const meaningful=hasMeaningfulAttribution(attribution);
   // Truly unknown/default context retains the pre-attribution cache identity.
   // Declaration and correction versions (including cleared values) fence ABA.
   const privacy=this.inputPrivacy(row);

@@ -161,3 +161,44 @@ test('a record-only context changes the evidence fingerprint even with the defau
  const bridge=await startBridge({...fixture.reader,evidence:async()=>[{...record,attributionContext}]},{question:'Generated record context',evidenceIds:[record.id],evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}]},10);t.after(()=>bridge.close());
  assert.notEqual(bridge.seedEvidence[0].evidenceFingerprint,legacy);
 });
+
+test('read-time enrichments keep evidenceFingerprint and restricted originalPin stable while staying visible and still fencing pagination',async t=>{
+ const fixture=generatedMaterialPages({text:'Generated unchanged transcript for identity enrichment check.'}),record=fixture.originals[0];
+ const baseContext={version:1,ownerRelation:'unknown',basis:'owner_material',correction:{version:1,ownerRelation:'unknown'}};
+ let current=baseContext;
+ const reader={...fixture.reader,evidence:async({ids})=>ids.includes(record.id)?[{...record,attributionContext:current}]:[],
+  materialCatalog:async()=>({items:[{...fixture.material,attributionContext:current}],nextCursor:null}),
+  materialRead:async args=>{const page=await fixture.reader.materialRead(args);return {...page,material:{...page.material,attributionContext:current},spans:page.spans.map(span=>({...span,attributionContext:current}))};}};
+ const bridge=await startBridge(reader,{question:'Generated restricted session',evidenceIds:[record.id],evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}],evidenceReadRanges:[{id:record.id,offset:0,length:record.ocrText.length}]},20);
+ t.after(()=>bridge.close());
+ const call=async(tool,args={})=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});return {status:response.status,body:await response.json()};};
+ const beforeFp=bridge.seedEvidence[0].evidenceFingerprint;
+ // Mid-session read-time enrichment update must not abort restricted context_evidence or change evidenceFingerprint.
+ const enriched={...baseContext,
+  ownerIdentity:{version:1,fingerprint:'a'.repeat(64),canonicalName:'林舟',aliases:['阿舟'],confirmed:true,personalMonologueIsOwner:true},
+  voiceprintSpeakers:[{speakerLabel:'SPEAKER_00',name:'林舟',role:'owner',confidence:0.98,matchBasis:'anchor'}],
+  callParticipantContext:{isCallRecording:true,contactName:'陈明',isServiceNumber:false,ownerAlwaysPresent:true,knownPersonName:'陈明',knownPersonRelation:'同事'}};
+ current=enriched;
+ const read=await call('context_evidence',{id:record.id,offset:0,length:30});
+ assert.equal(read.status,200,JSON.stringify(read.body));
+ const enrichedBridge=await startBridge(reader,{question:'Generated enriched session',evidenceIds:[record.id],evidenceRanges:[{id:record.id,offset:0,length:record.ocrText.length}]},10);
+ t.after(()=>enrichedBridge.close());
+ assert.equal(enrichedBridge.seedEvidence[0].evidenceFingerprint,beforeFp);
+ assert.deepEqual(enrichedBridge.seedEvidence[0].attributionContext.ownerIdentity,enriched.ownerIdentity);
+ // Real formal attribution correction must still fail restricted originalPin.
+ current={...enriched,correction:{version:2,ownerRelation:'third_party'},ownerRelation:'third_party'};
+ const aborted=await call('context_evidence',{id:record.id,offset:0,length:30});
+ assert.equal(aborted.status,400);
+ assert.equal(aborted.body.toolError.code,'evidence_changed');
+ // Raw JSON pagination of attribution_context still fences enrichment changes to prevent offset drift.
+ current=baseContext;
+ const pageBridge=await startBridge(reader,{question:'Generated pagination guard'},20);t.after(()=>pageBridge.close());
+ const callPage=async(tool,args={})=>{const response=await fetch(pageBridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+pageBridge.token},body:JSON.stringify(args)});return {status:response.status,body:await response.json()};};
+ await callPage('material_catalog',{limit:1});
+ const firstPage=await callPage('attribution_context',{ref:materialRef,length:24});
+ assert.equal(firstPage.status,200);
+ current=enriched;
+ const nextPage=await callPage('attribution_context',{ref:materialRef,offset:firstPage.body.data.nextOffset,expectedFingerprint:firstPage.body.data.contextFingerprint});
+ assert.equal(nextPage.status,400);
+ assert.equal(nextPage.body.toolError.code,'attribution_context_changed');
+});

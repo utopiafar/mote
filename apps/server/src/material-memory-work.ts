@@ -15,7 +15,7 @@ type WorkRow={material_id:string;scope:string;revision:string;required_json:stri
 const TERMINAL_AT=Number.MAX_SAFE_INTEGER,RESUME_DELAY_MS=5000,ACTIVE_POLL_DELAY_MS=60000,RETRY_DELAY_MS=60000;
 export type MaterialMemoryRunner={
   create:(input:{evidenceIds:string[];originKey:string;contextTime?:string;recipes?:MemoryStrategyRef[];automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage})=>{id:string};
-  state:(id:string)=>{status:string;errorCode?:string;availableAt?:number};configurationStillChanged?:(id:string)=>boolean;run:(id:string)=>Promise<unknown>;cancel:(id:string,options?:{cause:'authority'})=>unknown;
+  state:(id:string)=>{status:string;outcome?:string;errorCode?:string;availableAt?:number};configurationStillChanged?:(id:string)=>boolean;run:(id:string)=>Promise<unknown>;cancel:(id:string,options?:{cause:'authority'})=>unknown;
 };
 const isConfigurationWait=(job:{status:string;errorCode?:string})=>job.status==='waiting_for_model'&&job.errorCode==='configuration_changed';
 const isParkedInputWait=(job:{status:string;errorCode?:string})=>job.status==='waiting_for_input'&&['memory_owner_input_required','memory_context_required','memory_owner_material_required','image_disclosure_disabled'].includes(job.errorCode??'');
@@ -199,7 +199,7 @@ export class MaterialMemoryWork {
     const rows=this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at=? AND error IS NOT NULL AND (material_id,scope)>(?,?) ORDER BY material_id,scope LIMIT ?').all(TERMINAL_AT,...this.dormantCursor,limit) as WorkRow[];
     this.dormantCursor=rows.length===limit?[rows.at(-1)!.material_id,rows.at(-1)!.scope]:['',''];
     if(!rows.length)return;
-    const states=new Map<string,{status:string;errorCode?:string;availableAt?:number}|null>();
+    const states=new Map<string,{status:string;outcome?:string;errorCode?:string;availableAt?:number}|null>();
     const readState=(id:string)=>{
       if(states.has(id))return states.get(id);
       try{const job=runner.state(id);states.set(id,job);return job;}catch{states.set(id,null);return null;}
@@ -246,7 +246,7 @@ export class MaterialMemoryWork {
       const dueRows=this.store.db.prepare('SELECT * FROM material_memory_requests WHERE auto_authorized=1 AND job_id IS NOT NULL AND ready_at<=? ORDER BY ready_at LIMIT ?').all(this.now(),limit) as WorkRow[];
       const toLaunch:WorkRow[]=[];
       if(dueRows.length){
-        const states=new Map<string,{status:string;errorCode?:string;availableAt?:number}|null>();
+        const states=new Map<string,{status:string;outcome?:string;errorCode?:string;availableAt?:number}|null>();
         const configChanged=new Map<string,boolean>();
         const readState=(id:string)=>{
           if(states.has(id))return states.get(id);
@@ -271,7 +271,7 @@ export class MaterialMemoryWork {
               this.update(row,'ready_at=?',[nextAt]);
               if(!deferredInput&&!alreadyActive)toLaunch.push(row);
             }
-            else this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_'+job.status]);
+            else this.update(row,'ready_at=?,error=?',[TERMINAL_AT,job.outcome==='input_invalidated'?'memory_job_input_invalidated':'memory_job_'+job.status]);
           }
         });
       }
@@ -340,12 +340,12 @@ export class MaterialMemoryWork {
           if(!claimed){this.revoke({...row,job_id:job.id});continue;}row.job_id=job.id;
         }catch(error){this.failedEnqueue(row,error);continue;}
       }
-      let job:{status:string;errorCode?:string};
+      let job:{status:string;outcome?:string;errorCode?:string};
       try{job=runner.state(row.job_id!);}catch{this.update(row,"error='memory_job_unavailable',ready_at=?",[TERMINAL_AT]);continue;}
       if(job.status==='completed')this.update(row,'ready_at=?,error=NULL',[TERMINAL_AT]);
       else if(isConfigurationWait(job)&&configurationStillChanged(runner,row.job_id!))this.update(row,'ready_at=?,error=?',[TERMINAL_AT,'memory_job_configuration_changed']);
       else if(['queued','running','waiting_for_model'].includes(job.status)){if(existing)this.update(row,'ready_at=?',[this.now()+RESUME_DELAY_MS]);this.launch(runner,row,allowed);started++;}
-      else this.update(row,'ready_at=?,error=?',[TERMINAL_AT,['failed','cancelled','paused','pausing'].includes(job.status)?`memory_job_${job.status}`:'memory_job_unavailable']);
+      else this.update(row,'ready_at=?,error=?',[TERMINAL_AT,job.outcome==='input_invalidated'?'memory_job_input_invalidated':['failed','cancelled','paused','pausing'].includes(job.status)?`memory_job_${job.status}`:'memory_job_unavailable']);
     }
     return started;
   }
