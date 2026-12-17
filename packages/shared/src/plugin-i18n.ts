@@ -14,7 +14,7 @@ import {
   type UiAvailabilityFacts,
   type UiContributionDescriptor,
   type UiContributionPresentation,
-} from './plugin-ui.js';
+} from './plugin-descriptors.js';
 
 /** Why a plugin message did not use an exact translation for the active locale. */
 export type PluginTextFallback = 'namespace_missing' | 'locale_missing' | 'key_missing';

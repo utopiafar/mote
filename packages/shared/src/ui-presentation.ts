@@ -2,7 +2,7 @@ import {FeatureRegistry} from './feature-packs.js';
 import {linearThemeTokens,linearLightThemeTokens} from './ui-theme.generated.js';
 import {PresentationContributionRegistry,resolveContributionPresentation,type PluginI18nRegistry,type ResolvedUiPresentation} from './plugin-i18n.js';
 import {getLocale,type Locale} from './i18n.js';
-import type {PluginPlatform,ScopedContribution,UiAvailabilityFacts} from './plugin-ui.js';
+import type {PluginPlatform,ScopedContribution,UiAvailabilityFacts} from './plugin-descriptors.js';
 
 /** Presentation identities describe explicit owner-selected UI, never captured content. */
 export type UiReference={id:string;version:string};

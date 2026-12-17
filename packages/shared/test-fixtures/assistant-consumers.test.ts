@@ -13,8 +13,7 @@ import {ExecutionEngine} from '../../../apps/server/src/execution-engine.js';
 import {PluginCenter} from '../../../apps/server/src/plugin-center.js';
 import {testPluginControl} from '../../../apps/server/test/fixtures/plugin-storage.js';
 import {GitHubPluginReleases,type PluginManifest,type PluginReleaseTransport} from '../../../apps/server/src/plugin-release.js';
-import {instanceCommandActions,pluginInstanceDescriptor,pluginInstanceInvoker,pluginInstanceSpec} from '../../../apps/web/src/features/runtime.js';
-import {DeclarativeViewSession} from '../../../apps/web/src/declarative-view.js';
+import {instanceCommandActions,pluginInstanceActions,pluginInstanceDescriptor,pluginInstanceInvoker} from '../../../apps/web/src/features/runtime.js';
 
 const serviceEntry=`export const connector={apiVersion:1,id:'generated-assistant-contract',statusKey:'generated-assistant-contract',sourceKinds:[{kind:'generated.assistant-contract',capabilities:{lifecycle:'external-push',discovery:'explicit-selection',listening:'none',readOriginal:'none',synchronization:'push-only',externalWrite:false}}],create(){return {status:()=>({ready:true})};}};export default connector;\n`;
 async function waitFor(check:()=>boolean){const deadline=Date.now()+5000;while(!check()){assert.ok(Date.now()<deadline,'generated plugin state did not settle');await delay(5);}}
@@ -43,21 +42,19 @@ test('real plugin states expose exactly the executable declarative instance acti
   const instance=plugins.configure(undefined,{packageId:plugins.view().packages[0]!.id,name:'Generated instance',scope:'default',configuration:{label:'one'},operationId:randomUUID(),expectedRevision:plugins.revision()});
 
   const exercise=async(action:typeof instanceCommandActions[number])=>{
-    const emitted=plugins.instanceView(instance.id),descriptor=pluginInstanceDescriptor(emitted),spec=pluginInstanceSpec(emitted);
+    const emitted=plugins.instanceView(instance.id),descriptor=pluginInstanceDescriptor(emitted),displayed=pluginInstanceActions(emitted);
     const declared=descriptor.commands!.map(command=>pluginInstanceCommandSchema.parse(command).id);
-    const displayed=spec.components.flatMap(component=>component.type==='action'?[component.command]:[]);
     assert.deepEqual(displayed,declared);
     assert.deepEqual(declared,instanceCommandActions.filter(value=>emitted.allowedActions.includes(value)));
     assert.ok(declared.includes(action));
     const calls:{path:string;revision:number}[]=[];
-    const session=new DeclarativeViewSession(descriptor,spec,pluginInstanceInvoker(emitted,(path,revision)=>{
+    const invoke=pluginInstanceInvoker(emitted,(path,revision)=>{
       calls.push({path,revision});
       const command=pluginInstanceCommandSchema.parse({id:path.split('/').at(-1),apiVersion:'1'});
       return plugins.action(instance.id,command.id,{operationId:randomUUID(),expectedRevision:revision});
-    }));
-    session.lifetime.show();
-    assert.deepEqual(await session.command('uninstall'),{ok:false,reason:'undeclared'});
-    assert.equal((await session.command(action)).ok,true);
+    });
+    assert.equal(declared.includes('uninstall' as typeof instanceCommandActions[number]),false);
+    await invoke({id:action});
     assert.deepEqual(calls,[{path:`/api/plugin-instances/${encodeURIComponent(instance.id)}/${action}`,revision:emitted.revision}]);
   };
   await exercise('check');
@@ -70,10 +67,7 @@ test('real plugin states expose exactly the executable declarative instance acti
   assert.equal(pluginInstanceCommandSchema.safeParse({id:'enable',apiVersion:'2'}).success,false);
   const disabled={...plugins.instanceView(instance.id),allowedActions:[]};
   assert.deepEqual(pluginInstanceDescriptor(disabled).commands,[]);
-  assert.equal(pluginInstanceSpec(disabled).components.some(component=>component.type==='action'),false);
-  const disabledSession=new DeclarativeViewSession(pluginInstanceDescriptor(disabled),pluginInstanceSpec(disabled),async()=>{throw Error('must not execute');});
-  disabledSession.lifetime.show();
-  assert.deepEqual(await disabledSession.command('enable'),{ok:false,reason:'undeclared'});
+  assert.deepEqual(pluginInstanceActions(disabled),[]);
 });
 
 test('existing semantic consumer keeps unknown claims on original evidence; workRecords do not mint roots',()=>{

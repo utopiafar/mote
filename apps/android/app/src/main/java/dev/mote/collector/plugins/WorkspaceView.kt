@@ -141,10 +141,61 @@ data class WorkspaceDescriptor(
     val commands: List<WorkspaceCommandRef>,
 )
 
+enum class WorkspaceStatusState { PENDING, ERROR, EMPTY, UNAVAILABLE }
+
+data class WorkspaceFieldRef(val key: String, val labelKey: String? = null, val format: String = "text")
+data class WorkspaceFormField(val key: String, val labelKey: String? = null, val input: String = "text", val required: Boolean = false)
+
+sealed interface WorkspaceBlock {
+    data class Status(val state: WorkspaceStatusState, val textKey: String? = null) : WorkspaceBlock
+    data class Listing(val itemKey: String, val fields: List<WorkspaceFieldRef>) : WorkspaceBlock
+    data class Detail(val fields: List<WorkspaceFieldRef>) : WorkspaceBlock
+    data class Form(val fields: List<WorkspaceFormField>, val submitCommand: String? = null) : WorkspaceBlock
+    data class Action(val command: String, val labelKey: String?) : WorkspaceBlock
+}
+
+data class WorkspaceSpec(val components: List<WorkspaceBlock>)
+
+sealed interface WorkspaceFormSubmit {
+    data class Ready(val input: JSONObject) : WorkspaceFormSubmit
+    data class Rejected(val index: Int, val field: String, val reason: String) : WorkspaceFormSubmit
+    data object Busy : WorkspaceFormSubmit
+}
+
+object WorkspaceSubmit {
+    fun dispatch(fields: List<WorkspaceFormField>, read: (WorkspaceFormField) -> Any?, busy: () -> Boolean): WorkspaceFormSubmit {
+        if (busy()) return WorkspaceFormSubmit.Busy
+        val input = JSONObject()
+        for ((index, f) in fields.withIndex()) when (f.input) {
+            "boolean" -> {
+                val checked = read(f) as? Boolean ?: return WorkspaceFormSubmit.Rejected(index, f.key, "boolean required")
+                if (f.required && !checked) return WorkspaceFormSubmit.Rejected(index, f.key, "required")
+                input.put(f.key, checked)
+            }
+            "number" -> {
+                val raw = (read(f) as? String) ?: return WorkspaceFormSubmit.Rejected(index, f.key, "text required")
+                if (raw.isBlank()) {
+                    if (f.required) return WorkspaceFormSubmit.Rejected(index, f.key, "required")
+                } else {
+                    val number = raw.toDoubleOrNull()?.takeIf { it.isFinite() }
+                        ?: return WorkspaceFormSubmit.Rejected(index, f.key, "number required")
+                    input.put(f.key, number)
+                }
+            }
+            else -> {
+                val raw = (read(f) as? String) ?: return WorkspaceFormSubmit.Rejected(index, f.key, "text required")
+                if (f.required && raw.isBlank()) return WorkspaceFormSubmit.Rejected(index, f.key, "required")
+                input.put(f.key, raw)
+            }
+        }
+        return WorkspaceFormSubmit.Ready(input)
+    }
+}
+
 data class WorkspaceView(
     val request: WorkspaceRequest,
     val descriptor: WorkspaceDescriptor,
-    val spec: DeclarativeSpec,
+    val spec: WorkspaceSpec,
     val data: JSONObject,
     val commands: List<WorkspaceCommand>,
 ) {
@@ -252,9 +303,67 @@ object WorkspaceDecode {
             "workspace.commands: descriptor directory mismatch"
         }
         val specJson = raw.opt("spec") as? JSONObject ?: throw IllegalArgumentException("workspace.spec: object required")
-        val spec = DeclarativePluginView.parse(specJson, commands.map { it.id }.toSet())
+        val spec = parseSpec(specJson, commands.map { it.id }.toSet())
         val data = raw.opt("data") as? JSONObject ?: throw IllegalArgumentException("workspace.data: object required")
         return WorkspaceView(request, descriptor, spec, data, commands)
+    }
+
+    private fun optToken(obj: JSONObject, name: String, path: String): String? =
+        string(obj, name, path)?.also { require(token.matches(it)) { "$path.$name: token required" } }
+
+    private fun parseSpec(input: JSONObject, declaredCommands: Set<String>): WorkspaceSpec {
+        keys(input, setOf("components"), "root")
+        val components = array(input, "components", "root")
+        require(components.length() <= 64) { "components: too large" }
+        return WorkspaceSpec(List(components.length()) { i ->
+            val c = components.opt(i) as? JSONObject ?: throw IllegalArgumentException("components[$i]: object required")
+            val path = "components[$i]"
+            keys(c, setOf("type", "state", "textKey", "itemKey", "fields", "submitCommand", "command", "labelKey"), path)
+            when (val type = token(c, "type", path)) {
+                "status" -> when (val wire = token(c, "state", path)) {
+                    "pending" -> WorkspaceBlock.Status(WorkspaceStatusState.PENDING, optToken(c, "textKey", path))
+                    "error" -> WorkspaceBlock.Status(WorkspaceStatusState.ERROR, optToken(c, "textKey", path))
+                    "empty" -> WorkspaceBlock.Status(WorkspaceStatusState.EMPTY, optToken(c, "textKey", path))
+                    "unavailable" -> WorkspaceBlock.Status(WorkspaceStatusState.UNAVAILABLE, optToken(c, "textKey", path))
+                    else -> throw IllegalArgumentException("$path.state: unknown state '$wire'")
+                }
+                "list" -> WorkspaceBlock.Listing(token(c, "itemKey", path), parseFields(array(c, "fields", path), "$path.fields"))
+                "detail" -> WorkspaceBlock.Detail(parseFields(array(c, "fields", path), "$path.fields"))
+                "form" -> WorkspaceBlock.Form(
+                    parseFormFields(array(c, "fields", path), "$path.fields"),
+                    optToken(c, "submitCommand", path)?.also {
+                        require(it in declaredCommands) { "$path.submitCommand: undeclared" }
+                    },
+                )
+                "action" -> WorkspaceBlock.Action(
+                    token(c, "command", path).also { require(it in declaredCommands) { "$path.command: undeclared" } },
+                    optToken(c, "labelKey", path),
+                )
+                else -> throw IllegalArgumentException("$path: unknown component type '$type'")
+            }
+        })
+    }
+
+    private fun parseFields(array: JSONArray, path: String): List<WorkspaceFieldRef> {
+        require(array.length() <= 32) { "$path: too large" }
+        return List(array.length()) { j ->
+            val f = array.opt(j) as? JSONObject ?: throw IllegalArgumentException("$path[$j]: object required")
+            keys(f, setOf("key", "labelKey", "format"), "$path[$j]")
+            val format = string(f, "format", "$path[$j]") ?: "text"
+            require(format in setOf("text", "number", "date", "badge")) { "$path[$j].format: unknown" }
+            WorkspaceFieldRef(token(f, "key", "$path[$j]"), optToken(f, "labelKey", "$path[$j]"), format)
+        }
+    }
+
+    private fun parseFormFields(array: JSONArray, path: String): List<WorkspaceFormField> {
+        require(array.length() <= 32) { "$path: too large" }
+        return List(array.length()) { j ->
+            val f = array.opt(j) as? JSONObject ?: throw IllegalArgumentException("$path[$j]: object required")
+            keys(f, setOf("key", "labelKey", "input", "required"), "$path[$j]")
+            val input = token(f, "input", "$path[$j]")
+            require(input in setOf("text", "number", "boolean")) { "$path[$j].input: invalid" }
+            WorkspaceFormField(token(f, "key", "$path[$j]"), optToken(f, "labelKey", "$path[$j]"), input, boolean(f, "required", "$path[$j]") ?: false)
+        }
     }
 }
 

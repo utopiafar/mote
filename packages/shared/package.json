@@ -142,11 +142,11 @@
       "require": "./dist/native-status.js",
       "default": "./dist/native-status.js"
     },
-    "./plugin-ui": {
-      "types": "./dist/plugin-ui.d.ts",
-      "import": "./dist/plugin-ui.js",
-      "require": "./dist/plugin-ui.js",
-      "default": "./dist/plugin-ui.js"
+    "./plugin-descriptors": {
+      "types": "./dist/plugin-descriptors.d.ts",
+      "import": "./dist/plugin-descriptors.js",
+      "require": "./dist/plugin-descriptors.js",
+      "default": "./dist/plugin-descriptors.js"
     },
     "./plugin-native": {
       "types": "./dist/plugin-native.d.ts",
@@ -301,8 +301,8 @@
       "native-status": [
         "dist/native-status.d.ts"
       ],
-      "plugin-ui": [
-        "dist/plugin-ui.d.ts"
+      "plugin-descriptors": [
+        "dist/plugin-descriptors.d.ts"
       ],
       "plugin-native": [
         "dist/plugin-native.d.ts"

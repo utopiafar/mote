@@ -16,7 +16,7 @@ export const uiContributionKinds = [
 ] as const;
 export type UiContributionKind = typeof uiContributionKinds[number];
 
-/** The frozen plugin-api Availability is the single contract: independent of
+/** The frozen plugin-contracts Availability is the single contract: independent of
  * installed/desired/verified and of whether an upgrade requires a restart.
  * OS grants are a separate fact and never appear here. */
 export type UiAvailability = Availability;
@@ -47,20 +47,6 @@ export interface UiContributionCommand {
   readonly id: string;
   readonly apiVersion: string;
 }
-
-/** The existing declarative-view vocabulary, shared by fixed producers and
- * their decoders. This carries field and command references, never code. */
-export type DeclarativeState = 'pending' | 'error' | 'empty' | 'unavailable';
-export type FieldFormat = 'text' | 'number' | 'date' | 'badge';
-export interface FieldRef { readonly key: string; readonly labelKey?: string; readonly format?: FieldFormat }
-export interface FormFieldSpec extends FieldRef { readonly input: 'text' | 'number' | 'boolean'; readonly required?: boolean }
-export type DeclarativeComponent =
-  | { readonly type: 'status'; readonly state: DeclarativeState; readonly textKey?: string }
-  | { readonly type: 'list'; readonly itemKey: string; readonly fields: readonly FieldRef[] }
-  | { readonly type: 'detail'; readonly fields: readonly FieldRef[] }
-  | { readonly type: 'form'; readonly fields: readonly FormFieldSpec[]; readonly submitCommand?: string }
-  | { readonly type: 'action'; readonly command: string; readonly labelKey: string };
-export interface DeclarativeViewSpec { readonly components: readonly DeclarativeComponent[] }
 
 export const uiDraftScopes = ['owner', 'connection', 'plugin-instance', 'view'] as const;
 export type UiDraftScope = typeof uiDraftScopes[number];
@@ -101,9 +87,7 @@ export interface UiContributionRejection {
 /** Deterministic admission of one candidate against already-accepted
  * contributions. A duplicate (same packageId + contribution id) or
  * schema-incompatible candidate is rejected whole; the existing shell and
- * plugins are kept, registration order never wins. `supportedDataVersions`
- * is the host's declared data-schema compatibility map: an absent schemaRef
- * or version is rejected, never defaulted to supported. */
+ * plugins are kept, registration order never wins. */
 export function acceptUiContribution(
   accepted: readonly ScopedContribution[],
   candidate: ScopedContribution,
@@ -163,8 +147,7 @@ const isPlain = (value: unknown): value is Record<string, unknown> => {
 };
 
 /** Own-property descriptors only: accessors are rejected before any value is
- * read, so validation never executes getter code. Mirrors the frozen
- * plugin-api contract parser's strict plain-data boundary. */
+ * read, so validation never executes getter code. */
 export function strictDataObject(input: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!isPlain(input)) throw new TypeError('Invalid object');
   const properties = Object.getOwnPropertyDescriptors(input);

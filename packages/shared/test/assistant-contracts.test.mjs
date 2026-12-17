@@ -8,7 +8,7 @@ import {
   documentSchema, evidenceDependenciesSchema, fileViewSchema, modelBudgetSchema, conversationSettingsSchema, queryScopeSchema,
   sourceEvidenceRevisionSchema, transcriptSchema, workspaceTemplateSchema,
 } from '../dist/index.js';
-import {acceptUiContribution,parseUiContribution} from '../dist/plugin-ui.js';
+import {acceptUiContribution,parseUiContribution} from '../dist/plugin-descriptors.js';
 
 const roundTrip=(schema,value)=>schema.parse(JSON.parse(JSON.stringify(schema.parse(value))));
 const sourceA='generated.source-a',sourceB='generated.source-b';

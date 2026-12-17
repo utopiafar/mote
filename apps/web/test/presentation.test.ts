@@ -4,7 +4,7 @@ import React, { act, useEffect, useState } from 'react';
 import { JSDOM } from 'jsdom';
 import { UiPresentationHost, defaultUiLayout, linearUiTheme } from '@mote/shared';
 import { PluginI18nRegistry } from '@mote/shared/plugin-i18n';
-import { parseUiContribution } from '@mote/shared/plugin-ui';
+import { parseUiContribution } from '@mote/shared/plugin-descriptors';
 import { configureLocale } from '@mote/shared/i18n';
 import {webAppearance} from '../src/appearance';
 import { PresentationSurface, WorkspaceShell, type WebShellProps, type WebShellRenderer } from '../src/presentation';

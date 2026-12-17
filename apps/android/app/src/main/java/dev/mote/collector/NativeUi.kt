@@ -459,8 +459,8 @@ fun Activity.showMoteAddActions() {
 // U07: declarative plugin surface — maps a strictly-parsed spec into real
 // Views. Only declared command actions can fire; the invoker carries the
 // same revision the DOMAIN issued.
-fun Context.declarativePluginView(
-    spec: dev.mote.collector.plugins.DeclarativeSpec,
+fun Context.workspaceSpecView(
+    spec: dev.mote.collector.plugins.WorkspaceSpec,
     data: org.json.JSONObject,
     label: (String) -> String,
     busy: () -> Boolean,
@@ -470,7 +470,7 @@ fun Context.declarativePluginView(
     val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     fun surfaceCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = MoteUi.shape(this@declarativePluginView, NativeColorRole.SURFACE, NativeRadiusRole.CONTAINER, outline = true)
+        background = MoteUi.shape(this@workspaceSpecView, NativeColorRole.SURFACE, NativeRadiusRole.CONTAINER, outline = true)
     }.also { body.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = moteDp(10) }) }
     fun sectionHeading(title: String) {
         body.addView(TextView(this).apply {
@@ -483,16 +483,16 @@ fun Context.declarativePluginView(
         parent.addView(View(this).apply { MoteUi.backgroundColor(this, NativeColorRole.HAIR) }, LinearLayout.LayoutParams(-1, moteDp(1).coerceAtLeast(1)))
     }
     for (component in spec.components) when (component) {
-        is dev.mote.collector.plugins.DeclarativeNode.Status -> {
+        is dev.mote.collector.plugins.WorkspaceBlock.Status -> {
             val card = surfaceCard()
             card.addView(TextView(this).apply {
                 text = component.textKey?.let(label) ?: component.state.name.lowercase()
                 MoteUi.type(this, NativeFontRole.SUPPORT)
-                MoteUi.textColor(this, if (component.state == dev.mote.collector.plugins.DeclarativeState.ERROR) NativeColorRole.DANGER else NativeColorRole.MUTED)
+                MoteUi.textColor(this, if (component.state == dev.mote.collector.plugins.WorkspaceStatusState.ERROR) NativeColorRole.DANGER else NativeColorRole.MUTED)
                 setPadding(moteDp(14), moteDp(12), moteDp(14), moteDp(12))
             })
         }
-        is dev.mote.collector.plugins.DeclarativeNode.Listing -> {
+        is dev.mote.collector.plugins.WorkspaceBlock.Listing -> {
             val heading = label(component.itemKey)
             if (heading.isNotBlank() && heading != component.itemKey) sectionHeading(heading)
             val card = surfaceCard()
@@ -519,14 +519,14 @@ fun Context.declarativePluginView(
                         isClickable = true
                         isFocusable = true
                         contentDescription = summary
-                        background = MoteUi.clickable(this@declarativePluginView, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTROL, outline = false)
+                        background = MoteUi.clickable(this@workspaceSpecView, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTROL, outline = false)
                         setOnClickListener { if (!busy()) onItem(component.itemKey, row) }
                     }
                 }
                 card.addView(rowView, LinearLayout.LayoutParams(-1, -2))
             }
         }
-        is dev.mote.collector.plugins.DeclarativeNode.Detail -> {
+        is dev.mote.collector.plugins.WorkspaceBlock.Detail -> {
             val card = surfaceCard()
             component.fields.forEachIndexed { index, f ->
                 if (index > 0) hairline(card)
@@ -539,7 +539,7 @@ fun Context.declarativePluginView(
                 }, LinearLayout.LayoutParams(-1, -2))
             }
         }
-        is dev.mote.collector.plugins.DeclarativeNode.Form -> {
+        is dev.mote.collector.plugins.WorkspaceBlock.Form -> {
             val card = surfaceCard().apply { setPadding(moteDp(14), moteDp(12), moteDp(14), moteDp(12)) }
             val inputs = component.fields.map { f ->
                 if (f.input == "boolean") CheckBox(this).apply {
@@ -560,27 +560,27 @@ fun Context.declarativePluginView(
                 // Ready is the only path to onCommand, Rejected marks the
                 // offending control, Busy reads nothing and submits nothing.
                 card.addView(MoteUi.button(Button(this).apply { text = label(command); isEnabled = !busy(); setOnClickListener {
-                    when (val outcome = dev.mote.collector.plugins.DeclarativeSubmit.dispatch(component.fields, { f ->
+                    when (val outcome = dev.mote.collector.plugins.WorkspaceSubmit.dispatch(component.fields, { f ->
                         inputs.firstOrNull { it.second === f }?.first?.let { view ->
                             if (f.input == "boolean") (view as CheckBox).isChecked else (view as EditText).text.toString()
                         }
                     }, busy)) {
-                        is dev.mote.collector.plugins.FormSubmit.Ready -> onCommand(command, outcome.input)
-                        is dev.mote.collector.plugins.FormSubmit.Rejected -> inputs.getOrNull(outcome.index)?.first?.let { view ->
+                        is dev.mote.collector.plugins.WorkspaceFormSubmit.Ready -> onCommand(command, outcome.input)
+                        is dev.mote.collector.plugins.WorkspaceFormSubmit.Rejected -> inputs.getOrNull(outcome.index)?.first?.let { view ->
                             if (view is EditText) view.error = label(view.hint?.toString() ?: outcome.field)
                             view.requestFocus()
                         }
-                        dev.mote.collector.plugins.FormSubmit.Busy -> Unit
+                        dev.mote.collector.plugins.WorkspaceFormSubmit.Busy -> Unit
                     }
                 } }, primary = true), LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(4) })
             }
         }
-        is dev.mote.collector.plugins.DeclarativeNode.Action -> body.addView(MoteUi.button(Button(this).apply {
+        is dev.mote.collector.plugins.WorkspaceBlock.Action -> body.addView(MoteUi.button(Button(this).apply {
             text = component.labelKey?.let(label) ?: component.command
             isEnabled = !busy()
             // Actions share the same production gate (zero-field dispatch).
             setOnClickListener {
-                if (dev.mote.collector.plugins.DeclarativeSubmit.dispatch(emptyList(), { null }, busy) is dev.mote.collector.plugins.FormSubmit.Ready)
+                if (dev.mote.collector.plugins.WorkspaceSubmit.dispatch(emptyList(), { null }, busy) is dev.mote.collector.plugins.WorkspaceFormSubmit.Ready)
                     onCommand(component.command, org.json.JSONObject())
             }
         }), LinearLayout.LayoutParams(-1, -2).apply { topMargin = moteDp(8); bottomMargin = moteDp(8) })

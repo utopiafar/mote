@@ -1,8 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import {formatEvidenceRef,sourceContentTime,workspaceRequestSchema,workspaceCommandSchema,
-  type QueryScope,type WorkspaceRequest,type WorkspaceView,type WorkspaceCommandReference} from '@mote/shared';
-import type {DeclarativeComponent} from '@mote/shared/plugin-ui';
+  type QueryScope,type WorkspaceBlock,type WorkspaceRequest,type WorkspaceView,type WorkspaceCommandReference} from '@mote/shared';
 import {AssistantMatters,type Matter,type MatterAuthority} from './assistant-matters.js';
 import type {AssistantCommitments} from './assistant-commitments.js';
 import {readCurrentMemoryPage} from './current-memory.js';
@@ -15,7 +14,7 @@ import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 const LIMIT=20;
 const emptyScope=(scope:QueryScope)=>scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0;
 const fields=(...keys:string[])=>keys.map(key=>({key,labelKey:key}));
-const list=(itemKey:string,...keys:string[]):DeclarativeComponent=>({type:'list',itemKey,fields:fields(...keys)});
+const list=(itemKey:string,...keys:string[]):WorkspaceBlock=>({type:'list',itemKey,fields:fields(...keys)});
 
 /** A saved scope can narrow a workbench, never expand the request. In
  * particular, a broad owner goal must not appear in a narrow source view. */
@@ -82,7 +81,7 @@ export class AssistantWorkbench {
     const request=workspaceRequestSchema.parse(raw),scope=request.scope;
     const data:Record<string,unknown>={matters:[],memories:[],commitments:[],progress:[],files:[],evidence:[]};
     const commands:WorkspaceCommandReference[]=[{id:'refresh',apiVersion:'1'}];
-    const problems:DeclarativeComponent[]=[];
+    const problems:WorkspaceBlock[]=[];
     const failed=()=>problems.push({type:'status',state:'error',textKey:'failed'});
     const unavailable=()=>problems.push({type:'status',state:'unavailable',textKey:'unavailable'});
     const limited=()=>problems.push({type:'status',state:'unavailable',textKey:'limited'});
@@ -172,13 +171,13 @@ export class AssistantWorkbench {
       data.matters=visible.slice(0,LIMIT).map(item=>({id:item.id,title:item.goal,state:item.state}));
       if(visible.length>LIMIT)limited();
     }catch{failed();}
-    const sections:Record<WorkspaceRequest['template'],DeclarativeComponent[]>={
+    const sections:Record<WorkspaceRequest['template'],WorkspaceBlock[]>={
       project:[list('matters','title','state'),list('commitments','title','state','deadline'),list('progress','summary','occurredAt','recordedAt'),list('files','title','extraction'),list('memories','title','statement')],
       person:[list('memories','title','statement','source'),list('commitments','title','state','deadline'),list('progress','summary','occurredAt','recordedAt'),list('evidence','title','observedAt','occurredAt','recordedAt')],
       travel:[list('matters','title','state'),list('commitments','title','deadline','state'),list('files','title','original','extraction'),list('memories','title','statement')],
       reading:[list('matters','title','state'),list('files','title','extraction','reason','semantic','embedding','original'),list('memories','title','statement'),list('evidence','title','observedAt','occurredAt','recordedAt')],
     };
-    const components:DeclarativeComponent[]=[{type:'detail',fields:request.template==='person'?fields('title','statement','state'):fields('goal','state')},
+    const components:WorkspaceBlock[]=[{type:'detail',fields:request.template==='person'?fields('title','statement','state'):fields('goal','state')},
       ...sections[request.template],...problems];
     if(commands.some(command=>command.id==='matter.edit'))components.push({type:'form',fields:[{key:'goal',labelKey:'goal',input:'text',required:true}],submitCommand:'matter.edit'});
     if(commands.some(command=>command.id==='memory.correct'))components.push({type:'form',fields:[

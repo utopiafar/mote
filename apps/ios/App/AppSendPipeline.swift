@@ -22,8 +22,32 @@ final class AppSendPipeline {
     }
 
     private var active: (binding: Binding, pipeline: SendPipeline)?
+    private var policySync: (binding: Binding, sync: CapturePolicySync)?
     var canSend: Bool { (try? Binding.current()) != nil }
     private let logger = Logger(subsystem: "dev.mote.ios", category: "send-pipeline")
+
+    func currentCapturePolicy() -> CentralCapturePolicy {
+        guard let dir = try? MoteStorage.capturePolicyDirectoryURL() else { return .default }
+        return CapturePolicyStore(directoryURL: dir).read()
+    }
+
+    func syncCapturePolicy(force: Bool = false) async {
+        do {
+            guard let binding = try Binding.current() else { policySync = nil; return }
+            let sync: CapturePolicySync
+            if let existing = policySync, existing.binding == binding {
+                sync = existing.sync
+            } else {
+                let store = CapturePolicyStore(directoryURL: try MoteStorage.capturePolicyDirectoryURL())
+                let client = try CentralClient(serverUrl: binding.connection.serverUrl, token: binding.connection.token)
+                sync = CapturePolicySync(store: store, client: client)
+                policySync = (binding, sync)
+            }
+            _ = await sync.syncIfDue(force: force)
+        } catch {
+            logger.debug("Capture policy sync skipped: \(String(describing: error), privacy: .private)")
+        }
+    }
 
     private func currentPipeline() throws -> SendPipeline? {
         guard let binding = try Binding.current() else { active = nil; return nil }
@@ -38,6 +62,7 @@ final class AppSendPipeline {
 
     func reconcileAndSend() async {
         guard !MoteSendPause.isPaused() else { return }
+        await syncCapturePolicy()
         do {
             guard let pipeline = try currentPipeline() else { return }
             try? MoteStorage.runtimeLog().record(.sendStarted)

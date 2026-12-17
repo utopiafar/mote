@@ -71,15 +71,13 @@ export function FeatureActions({position,...props}:ViewProps&{position:'card'|'d
   return <>{webFeatures.views('action',props.value).filter(entry=>'position' in entry&&entry.position===position&&(!props.catalog?.actions||props.catalog.actions.includes(entry.id))).map(entry=><ViewBoundary key={entry.id+props.value.ref+props.value.revision} fallback={null}><ViewContent entry={entry} props={{...props,fallback:null}}/></ViewBoundary>)}</>;
 }
 
-// --- Plugins-domain declarative consumption -------------------------------------
+// --- Plugins-domain instance surface -----------------------------------------
 // The real plugins DOMAIN (PluginCenterView/PluginInstanceView: identity,
-// revision, desired/observed, allowedActions) drives declared declarative
-// surfaces. Commands are the same precise revision-carried API paths the
-// inline buttons issued — nothing is relabeled or guessed.
+// revision, desired/observed, allowedActions) drives this surface directly.
+// Commands are the exact revision-carried API paths — nothing is guessed.
 import type { PluginInstanceView } from '@mote/shared';
-import type { UiContributionDescriptor } from '@mote/shared/plugin-ui';
-import { parseDeclarativeView, DeclarativeViewSession, DeclarativeView } from '../declarative-view';
-import { createElement, useMemo } from 'react';
+import type { UiContributionDescriptor } from '@mote/shared/plugin-descriptors';
+import { createElement, Fragment } from 'react';
 import { Loading } from '../Loading';
 
 /** Command actions whose semantics are precise DOMAIN commands (revision
@@ -87,23 +85,16 @@ import { Loading } from '../Loading';
 export const instanceCommandActions = ['check', 'enable', 'disable'] as const;
 export type InstanceCommandAction = typeof instanceCommandActions[number];
 
+/** Only actions the DOMAIN actually allowed — undefined/empty fails closed. */
+export function pluginInstanceActions(instance: PluginInstanceView): InstanceCommandAction[] {
+  return instanceCommandActions.filter(a => instance.allowedActions.includes(a));
+}
+
 /** Descriptor for one instance's action surface: only actions the DOMAIN
  * actually allowed are declared — nothing else can be invoked. */
 export function pluginInstanceDescriptor(instance: PluginInstanceView): UiContributionDescriptor {
-  const commands = instanceCommandActions.filter(a => instance.allowedActions.includes(a)).map(id => ({ id, apiVersion: '1' }));
-  return { id: `instance:${instance.id}`, kind: 'declarative-view', apiVersion: '1', platforms: ['web'], presentation: { labelKey: 'instance', i18nNamespace: 'mote' }, commands };
-}
-
-/** Spec + data for the instance action surface driven by the real DOMAIN
- * fields; undefined allowedActions fail closed. */
-export function pluginInstanceSpec(instance: PluginInstanceView) {
-  return parseDeclarativeView({ components: [
-    { type: 'detail', fields: [
-      { key: 'scope', labelKey: 'scope' },
-      { key: 'observed', labelKey: 'state', format: 'badge' },
-    ] },
-    ...(instanceCommandActions.filter(a => instance.allowedActions.includes(a)).map(a => ({ type: 'action' as const, command: a, labelKey: a }))),
-  ] }, pluginInstanceDescriptor(instance));
+  const commands = pluginInstanceActions(instance).map(id => ({ id, apiVersion: '1' }));
+  return { id: `instance:${instance.id}`, kind: 'page', apiVersion: '1', platforms: ['web'], presentation: { labelKey: 'instance', i18nNamespace: 'mote' }, commands };
 }
 
 /** The real invoker: each declared action is the same URL+revision the
@@ -112,8 +103,8 @@ export function pluginInstanceInvoker(instance: PluginInstanceView, invoke: (pat
   return (command: { id: string }) => invoke(`/api/plugin-instances/${encodeURIComponent(instance.id)}/${command.id}`, instance.revision);
 }
 
-/** Delegated instance action surface for PluginCenter: same DOMAIN fields
- * and the same precise commands, rendered through the schema-bound runtime. */
+/** Plain React instance action surface for PluginCenter: renders the same
+ * DOMAIN fields and invokes the exact revision-carried commands. */
 export function PluginInstanceSurface({ instance, busy, command, labels, stateLabel }: {
   instance: PluginInstanceView;
   busy: boolean;
@@ -123,12 +114,23 @@ export function PluginInstanceSurface({ instance, busy, command, labels, stateLa
    * observed value never reaches the UI. */
   stateLabel: (observed: string) => string;
 }) {
-  const session = useMemo(() => new DeclarativeViewSession(
-    pluginInstanceDescriptor(instance),
-    pluginInstanceSpec(instance),
-    async cmd => pluginInstanceInvoker(instance, command)(cmd),
-  ), [instance, command]);
-  const data = { scope: instance.scope, observed: stateLabel(instance.observed) };
   if (busy) return null;
-  return createElement(DeclarativeView, { session, data, translate: k => labels[k] ?? k });
+  const invoke = pluginInstanceInvoker(instance, command);
+  const actions = pluginInstanceActions(instance);
+  const t = (key: string) => labels[key] ?? key;
+  return createElement(
+    Fragment,
+    null,
+    createElement(
+      'dl',
+      { className: 'declarative-detail' },
+      createElement('div', null, createElement('dt', null, t('scope')), createElement('dd', null, instance.scope || '—')),
+      createElement('div', null, createElement('dt', null, t('state')), createElement('dd', null, createElement('span', { className: 'badge' }, stateLabel(instance.observed)))),
+    ),
+    ...actions.map(action => createElement(
+      'button',
+      { key: action, type: 'button', className: 'button declarative-action', onClick: () => invoke({ id: action }) },
+      t(action),
+    )),
+  );
 }

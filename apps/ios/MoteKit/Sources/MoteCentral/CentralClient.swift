@@ -57,6 +57,29 @@ public struct CentralClient: Sendable {
         try await request("POST", "/api/devices/heartbeat", body: heartbeat)
     }
 
+    /// Fetch Central's unified capture policy scoped to iOS, supporting conditional ETag revalidation.
+    public func fetchCapturePolicy(ifNoneMatch: String? = nil) async throws -> CapturePolicyFetchResult {
+        var request = try makeRequest(
+            "GET",
+            "/api/capture-policy",
+            query: [URLQueryItem(name: "platform", value: "ios")],
+            authenticated: true
+        )
+        if let ifNoneMatch, !ifNoneMatch.isEmpty {
+            request.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
+        }
+        let (data, response) = try await session.data(for: request, delegate: RejectRedirects.shared)
+        guard let http = response as? HTTPURLResponse else { throw CentralError.invalidResponse }
+        if http.statusCode == 304 {
+            return .notModified
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw CentralError.http(status: http.statusCode, code: Self.failureCode(data))
+        }
+        let headerETag = http.value(forHTTPHeaderField: "ETag")
+        return .updated(data: data, etag: headerETag)
+    }
+
     @discardableResult
     public func upload(_ capture: CaptureUpload) async throws -> CaptureReceipt {
         try await upload(payload: JSONEncoder().encode(capture))
