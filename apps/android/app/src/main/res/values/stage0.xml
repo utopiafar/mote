@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="stage0_calibration_title">Calibration Mode</string>
+    <string name="stage0_calibration_enable">Enable calibration</string>
+    <string name="stage0_calibration_disclosure">Uploads screenshots and redacted UI to your configured Central. Calibration ends automatically after 5 minutes. Stop ends calibration capture; queued uploads may continue retrying.</string>
+    <string name="stage0_calibration_requirements">Requires Android 11 (API 30) or later, a connected accessibility capture service, and capture already started in Mote. This switch does not request permissions or start normal capture.</string>
+    <string name="stage0_calibration_active">Captured %1$d frames · Auto-stop in %2$s</string>
+    <string name="stage0_calibration_inactive">Inactive · %1$d frames</string>
+    <string name="stage0_calibration_stop">Stop calibration</string>
+    <string name="stage0_calibration_start_failed">Calibration could not start. Check your Central configuration and try again.</string>
+    <string name="stage0_restricted_settings">Android 13+ sideloaded APK: if accessibility or notification access is disabled, open Settings → Apps → Mote → the top-right menu → Allow restricted settings, then return to the relevant permission page to grant access. Menu names vary by system.</string>
+    <string name="stage0_hyperos4_autostart">HyperOS — 1. Settings → Apps → Permissions → Background autostart: enable Mote.</string>
+    <string name="stage0_hyperos4_battery">2. Settings → Apps → Manage apps → Mote → Battery saver: choose No restrictions (unrestricted battery).</string>
+    <string name="stage0_hyperos4_popup">3. Mote app info → Other permissions: allow displaying pop-up windows while running in the background (background pop-up permission).</string>
+    <string name="stage0_hyperos4_recents">4. Open Recents, long-press the Mote card and tap the lock icon to keep it out of Clear all. Paths and labels may vary by HyperOS version.</string>
+    <string name="stage0_notification_recommendation">Optional recommended whitelist: WeChat, Alipay, Meituan, Taobao, JD, Lark, DingTalk, and system calendars. Apply replaces only the draft scope and package list; existing consent is unchanged until you review and save. It does not enable notification collection or notification body capture.</string>
+    <string name="stage0_notification_apply_draft">Use recommended whitelist in draft</string>
+</resources>

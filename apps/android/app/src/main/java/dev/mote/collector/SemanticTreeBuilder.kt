@@ -26,7 +26,9 @@ internal data class AxNode(
     val checked: Boolean = false,
     val selected: Boolean = false,
     val checkable: Boolean = false,
-    val children: List<AxNode> = emptyList()
+    val children: List<AxNode> = emptyList(),
+    val clickable: Boolean = false,
+    val scrollable: Boolean = false
 )
 
 /**
@@ -389,5 +391,8 @@ internal class CapturePrivacyGeneration {
 
         fun isPrivacyRelevantEvent(eventType: Int): Boolean =
             eventType == TYPE_WINDOWS_CHANGED || eventType == TYPE_WINDOW_STATE_CHANGED
+
+        fun isCalibrationRelevantEvent(eventType: Int): Boolean = isPrivacyRelevantEvent(eventType) ||
+            eventType in setOf(8, 16, 2048, 4096, 8192)
     }
 }

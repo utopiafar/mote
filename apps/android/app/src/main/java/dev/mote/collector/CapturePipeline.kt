@@ -143,7 +143,10 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                     val reason = PrivacyRules.excludedReason(PrivacyRules.exclusions(config.excludedPackages), windows.packages + windows.imePackages, windows.trustworthy)
                     if (reason != null) { Operations.record(context, OperationKind.FRAME_BLOCKED, if (windows.trustworthy) OperationReason.EXCLUDED else OperationReason.WINDOW_UNKNOWN); pause(reason); return@execute }
                 }
-                if (CapturedFrame.isBlank(bitmap)) { pause("系统返回空白屏幕帧，已跳过；下一周期重试", OperationReason.SYSTEM); return@execute }
+                if (CapturedFrame.isBlank(bitmap)) {
+                    if (!sample.screenshotFallback) pause("系统返回空白屏幕帧，已跳过；下一周期重试", OperationReason.SYSTEM)
+                    return@execute
+                }
                 stage = EventStage.QUEUE
                 checkStorage(config)
                 if(config.effectiveMode()=="projection")recordDuration(windows,config,sample,isCurrent)
@@ -177,6 +180,7 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                 val masks = Mask.parse(config.masks)
                 val appliedMasks = masks + windows.imeMasks
                 ImagePrivacy.applyMasks(output, appliedMasks)
+                if (sample.nodes != null && !ImagePrivacy.applyOcrRegions(output, sample.nodes)) return@execute
                 val scale = minOf(1f, config.captureMaxSide.toFloat() / maxOf(output.width, output.height))
                 if (scale < 1f) {
                     val resized = Bitmap.createScaledBitmap(output, (output.width * scale).roundToInt(), (output.height * scale).roundToInt(), true)
@@ -199,7 +203,7 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                 val event = JSONObject().put("id", UUID.randomUUID().toString()).put("deviceId", settings.deviceId)
                     .put("deviceName", config.deviceName).put("platform", "android").put("capturedAt", capturedAt)
                     .put("durationMs", duration).put("appId", windows.foreground).put("appName", windows.foreground?.let { CollectorMetadata.appName(context, it) })
-                    .put("imageMime", "image/jpeg").put("ocrText", text).put("source", "screen")
+                    .put("imageMime", if (sample.screenshotFallback) "image/webp" else "image/jpeg").put("ocrText", text).put("source", "screen")
                     .put("ocr", JSONObject().put("status", "disabled"))
                     .apply { if (config.metadataEnabled) put("metadata", CollectorMetadata.snapshot(context, if (config.effectiveMode() == "projection") "media_projection" else "accessibility", config.intervalSeconds * 1000L).apply {
                         put("captureObservation",sample.metadata(config,windows))
@@ -222,12 +226,17 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                         // Diagnostic pixels are encoded only after every privacy gate and final state check.
                 // The local pair is never included in the upload event or upload queue.
                 val encodeStart = SystemClock.elapsedRealtime()
-                val encoded = if (!duplicate) jpeg(output, config.jpegQuality) else null
+                val encoded = if (duplicate) null else if (sample.screenshotFallback) ByteArrayOutputStream().use { stream ->
+                    val format = if (android.os.Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else {
+                        @Suppress("DEPRECATION") Bitmap.CompressFormat.WEBP
+                    }
+                    check(output.compress(format, 75, stream)); stream.toByteArray()
+                } else jpeg(output, config.jpegQuality)
                 if (!duplicate) diagnostics.timing("encodeMs", SystemClock.elapsedRealtime() - encodeStart)
                 val queueStart = SystemClock.elapsedRealtime()
                 if (!isCurrent() || !allows(config,windows,AppCollectionChannel.SCREENSHOT)) return@execute
                 val correlation=event.optJSONObject("metadata")?:JSONObject().put("version",1).put("observedAt",capturedAt)
-                event.put("metadata",correlation.put("captureObservation",sample.metadata(config,windows)))
+                event.put("metadata",sample.enrich(correlation.put("captureObservation",sample.metadata(config,windows))))
                 val committedId = context.queue().enqueue(event, encoded, gate == "hold")
                 diagnostics.timing("queueMs", SystemClock.elapsedRealtime() - queueStart)
                 if (!duplicate) runCatching {

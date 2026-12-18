@@ -16,13 +16,7 @@ internal data class AdaptiveScreenshotDecision(
     val reason: String
 )
 
-/**
- * Pure deterministic adaptive screenshot policy mirroring `@mote/shared`'s `decideAdaptiveScreenshot`.
- *
- * Suppresses redundant screenshots when Accessibility structured capture succeeded cleanly, while
- * falling back to screenshot capture (-> Central free offline PP-OCRv5) when structured capture is
- * empty, sparse, truncated, image/WebView-heavy, or belongs to a configured dual-capture app.
- */
+// Normal collection commits one representation; only calibration may capture both.
 internal object AdaptiveScreenshotPolicy {
     private val MEDIA_SURFACE_SIMPLE_NAMES = setOf(
         "ImageView",
@@ -64,22 +58,15 @@ internal object AdaptiveScreenshotPolicy {
         if (!UiPageCaptureChoice.screenshot(input.screenshotsSelected, input.outcome)) {
             return AdaptiveScreenshotDecision(false, "channel_or_privacy_blocked")
         }
-        val adaptive = policy.adaptiveScreenshot
-        if (!adaptive.enabled) {
-            return AdaptiveScreenshotDecision(true, "adaptive_disabled")
+        if (input.outcome in setOf(UiPageOutcome.EXTRACTED, UiPageOutcome.CAPTURED, UiPageOutcome.SAVE_FAILED)) {
+            return AdaptiveScreenshotDecision(false, "structured_sufficient")
         }
+        val adaptive = policy.adaptiveScreenshot
         val ageMs = input.lastScreenshotAgeMs
-        if (ageMs != null && ageMs < policy.captureCadence.screenshotMinIntervalMs) {
+        if (ageMs != null && ageMs < maxOf(1_000L, policy.captureCadence.screenshotMinIntervalMs)) {
             return AdaptiveScreenshotDecision(false, "screenshot_cooldown")
         }
-        if (input.appId.isNotBlank() && input.appId in policy.dualCaptureApps) {
-            return AdaptiveScreenshotDecision(true, "dual_capture_app")
-        }
-        val structuredSucceeded = input.outcome in setOf(UiPageOutcome.EXTRACTED, UiPageOutcome.CAPTURED)
-        if (!structuredSucceeded) {
-            return AdaptiveScreenshotDecision(true, "structured_unavailable")
-        }
-        if (adaptive.triggerOnEmptyTree && input.emptyTree) {
+        if (input.emptyTree) {
             return AdaptiveScreenshotDecision(true, "empty_tree")
         }
         if (input.structuredTextChars < adaptive.minTextChars) {
@@ -91,6 +78,22 @@ internal object AdaptiveScreenshotPolicy {
         if (adaptive.triggerOnLargeMediaSurface && input.largestMediaAreaRatio >= adaptive.largeMediaAreaRatio) {
             return AdaptiveScreenshotDecision(true, "large_media_surface")
         }
-        return AdaptiveScreenshotDecision(false, "structured_sufficient")
+        return AdaptiveScreenshotDecision(true, "structured_unavailable")
     }
+
+    fun sufficient(textChars: Int, truncated: Boolean, emptyTree: Boolean, mediaRatio: Double, policy: CentralCapturePolicy): Boolean {
+        val adaptive = policy.adaptiveScreenshot
+        return !emptyTree && textChars >= maxOf(1, adaptive.minTextChars) &&
+            !(adaptive.triggerOnTruncated && truncated) &&
+            !(adaptive.triggerOnLargeMediaSurface && mediaRatio >= adaptive.largeMediaAreaRatio)
+    }
+}
+
+internal object ScreenshotEnginePolicy {
+    fun engine(sdkInt: Int, projectionSelected: Boolean = false): String =
+        if (projectionSelected || sdkInt < 30) "projection" else "accessibility"
+
+    fun canRequest(nowMs: Long, lastRequestMs: Long?): Boolean = lastRequestMs == null || nowMs - lastRequestMs >= 1_000L
+    // Before API 34, secure-window failures may use the generic internal-error code.
+    fun silentFailure(errorCode: Int, sdkInt: Int): Boolean = errorCode == 3 || errorCode == 6 || sdkInt < 34 && errorCode == 1
 }

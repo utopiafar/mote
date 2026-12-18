@@ -89,6 +89,17 @@ internal object OemKeepAliveGuide {
         OemFamily.GENERIC_ANDROID -> emptyList()
     }
 
+    /** Native-resource additions keep the existing shared translations and pure guide intact. */
+    fun supplementaryStepResources(family: OemFamily, sdkInt: Int = Build.VERSION.SDK_INT): List<Int> = buildList {
+        if (sdkInt >= 33) add(R.string.stage0_restricted_settings)
+        if (family == OemFamily.XIAOMI) {
+            add(R.string.stage0_hyperos4_autostart)
+            add(R.string.stage0_hyperos4_battery)
+            add(R.string.stage0_hyperos4_popup)
+            add(R.string.stage0_hyperos4_recents)
+        }
+    }
+
     fun guide(family: OemFamily, sdkInt: Int = Build.VERSION.SDK_INT): GuideContent {
         val restrictedStep = MoteI18n.text("Android 13+ 侧载安装后若无障碍或通知使用权呈灰色，进入应用详情右上角菜单开启「允许受限制的设置」。")
         return when (family) {

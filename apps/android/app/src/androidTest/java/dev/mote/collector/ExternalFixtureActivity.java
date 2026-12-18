@@ -21,12 +21,19 @@ public class ExternalFixtureActivity extends android.app.Activity {
         content.setBackgroundColor(android.graphics.Color.WHITE);
         content.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         String scene = getIntent().getStringExtra("pageScene");
+        if ("secure".equals(scene)) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         // API 35 draws behind system bars. Generated field fixtures stay fully visible
         // beneath them; the collector must keep its real overlay/privacy checks.
         if (scene!=null) content.setPadding(32,(int)(80f*getResources().getDisplayMetrics().density),32,32);
-        if ("article".equals(scene) || "missingBody".equals(scene) || "private".equals(scene) || "deepArticle".equals(scene)) {
+        if ("article".equals(scene) || "missingBody".equals(scene) || "private".equals(scene) || "deepArticle".equals(scene) || "secure".equals(scene) || "password".equals(scene)) {
             content.setId(fixtureId("article"));
-            content.addView(label("title", "Generated article title"));
+            content.addView(label("title", "secure".equals(scene) ? "Generated secure article title" : "password".equals(scene) ? "Generated password article title" : "Generated article title"));
+            if ("password".equals(scene)) {
+                android.widget.EditText password = new android.widget.EditText(this);
+                password.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                password.setText("generated-secret-only"); password.setFocusable(false);
+                content.addView(password);
+            }
             content.addView(label("author", "Generated author"));
             content.addView(label("url", "https://example.invalid/articles/generated"));
             if ("deepArticle".equals(scene)) {

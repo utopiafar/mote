@@ -61,6 +61,10 @@ class MainActivity : MoteActivity() {
     private lateinit var totalsStatus: TextView
     private lateinit var technicalStatus: TextView
     private var diagnosticExportStatus: TextView? = null
+    private var calibrationSwitch: Switch? = null
+    private var calibrationStatus: TextView? = null
+    private var calibrationStop: Button? = null
+    private var renderingCalibration = false
     private lateinit var captureAction: Button
     private lateinit var centralConnectionTitle: TextView
     private lateinit var centralConnectionStatus: TextView
@@ -225,6 +229,14 @@ class MainActivity : MoteActivity() {
         val hasDraft: Boolean, val phoneSync: PhoneSyncView)
     private val refresh = object : Runnable {
         override fun run() { refreshStatus(); loadSourceRows(); refreshBadges(); handler.postDelayed(this, 2000) }
+    }
+    // UI observation only: the calibration session and durable retries outlive this page.
+    private val calibrationRefresh = object : Runnable {
+        override fun run() {
+            if (!calibrationPageActive()) return
+            renderCalibrationStatus()
+            handler.postDelayed(this, 1000)
+        }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1277,6 +1289,13 @@ class MainActivity : MoteActivity() {
         }
         content.addView(notificationScopeMode); track(notificationScopeMode, "notificationScopeMode")
         notificationPackages = sourceField("通知范围包名列表（每行一个或逗号分隔）", config.notificationPackages, "com.example.private", multiline = true)
+        text(getString(R.string.stage0_notification_recommendation), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
+        button(getString(R.string.stage0_notification_apply_draft)) {
+            // Only tracked draft fields change; the usual review/save flow owns consent.
+            notificationScopeMode.setSelection(scopeModes.indexOf(ScopeMode.WHITELIST.wire))
+            notificationPackages.setText(RecommendedNotificationApps.packages.joinToString("\n"))
+            updateSaveBar()
+        }.tag = "notification-recommended-draft"
         deviceEventCollectionEnabled = sourceCheck("采集亮屏、熄屏与锁定 / 解锁事件", config.deviceEventCollectionEnabled)
         help(MoteI18n.text("通知与设备事件说明"), MoteI18n.text("通知与设备事件可独立开启，通过系统通知服务观察，按同步策略上传。通知正文与黑/白名单范围独立于屏幕采集策略，关闭正文则仅记事件元数据。系统可能隐藏敏感内容；熄屏不等同于锁定。"))
         mediaCollectionEnabled = sourceCheck("采集媒体播放状态（需通知使用权）", config.mediaCollectionEnabled)
@@ -1366,8 +1385,76 @@ class MainActivity : MoteActivity() {
         content=pageContent
     }
 
+    private fun calibrationCanStart(): Boolean = Build.VERSION.SDK_INT >= 30 &&
+        CaptureAccessibilityService.connected && ::settings.isInitialized && settings.enabled
+
+    private fun calibrationPageActive(): Boolean = resumed && !isDestroyed &&
+        currentPage == Page.DIAGNOSTICS && calibrationSwitch?.isAttachedToWindow == true &&
+        calibrationSwitch?.isShown == true
+
+    private fun updateCalibrationPolling() {
+        handler.removeCallbacks(calibrationRefresh)
+        if (calibrationPageActive()) calibrationRefresh.run()
+    }
+
+    private fun renderCalibrationStatus() {
+        val state = CalibrationMode.status()
+        renderingCalibration = true
+        try {
+            calibrationSwitch?.apply {
+                isChecked = state.active
+                // An active session must remain stoppable if prerequisites disappear.
+                isEnabled = state.active || calibrationCanStart()
+            }
+        } finally { renderingCalibration = false }
+        calibrationStatus?.text = if (state.active) getString(
+            R.string.stage0_calibration_active, state.frames,
+            ((state.remainingMs + 999L) / 1000L).let { seconds -> java.lang.String.format(java.util.Locale.ROOT, "%02d:%02d", seconds / 60L, seconds % 60L) }
+        ) else getString(R.string.stage0_calibration_inactive, state.frames)
+        calibrationStop?.isEnabled = state.active
+    }
+
+    private fun buildCalibrationControls() {
+        handler.removeCallbacks(calibrationRefresh)
+        section(getString(R.string.stage0_calibration_title))
+        text(getString(R.string.stage0_calibration_disclosure), NativeFontRole.SUPPORT, NativeColorRole.MUTED)
+        text(getString(R.string.stage0_calibration_requirements), NativeFontRole.META, NativeColorRole.MUTED)
+        // Runtime control, not a saved config field or part of settings consent.
+        calibrationSwitch = Switch(this).apply {
+            text = getString(R.string.stage0_calibration_enable)
+            tag = "calibration-mode-switch"
+            minHeight = dp(52)
+            MoteUi.type(this, NativeFontRole.BODY)
+            MoteUi.textColor(this, NativeColorRole.INK)
+            setOnCheckedChangeListener { _, checked ->
+                if (renderingCalibration) return@setOnCheckedChangeListener
+                if (checked) {
+                    if (!calibrationCanStart()) {
+                        toast(getString(R.string.stage0_calibration_requirements))
+                    } else {
+                        runCatching {
+                            CalibrationMode.start()
+                            CalibrationQueue.schedule(applicationContext)
+                        }.onFailure {
+                            CalibrationMode.stop()
+                            toast(getString(R.string.stage0_calibration_start_failed))
+                        }
+                    }
+                } else CalibrationMode.stop()
+                renderCalibrationStatus()
+            }
+        }.also { content.addView(it, LinearLayout.LayoutParams(-1, -2)) }
+        calibrationStatus = text("", NativeFontRole.SUPPORT).apply { tag = "calibration-mode-status" }
+        calibrationStop = button(getString(R.string.stage0_calibration_stop)) {
+            CalibrationMode.stop()
+            renderCalibrationStatus()
+        }.apply { tag = "calibration-mode-stop" }
+        renderCalibrationStatus()
+    }
+
     private fun buildDiagnostics(config: CollectorConfig) {
         page(Page.DIAGNOSTICS,null)
+        buildCalibrationControls()
         val logSettings = RuntimeLogSettings(this)
         val logPolicy = logSettings.read()
         section(MoteI18n.text("运行日志"))
@@ -1770,7 +1857,7 @@ class MainActivity : MoteActivity() {
         val primaryGuide = OemKeepAliveGuide.guide(detectedFamily)
         card(NativeColorRole.TINT) {
             text(MoteI18n.text("当前机型保活向导 · {0}", primaryGuide.familyName), NativeFontRole.SUPPORT).apply { tag = "oem-keepalive-title" }
-            text(primaryGuide.bodyText(), NativeFontRole.META, NativeColorRole.MUTED).apply { tag = "oem-keepalive-body" }
+            text(oemGuideBody(primaryGuide), NativeFontRole.META, NativeColorRole.MUTED).apply { tag = "oem-keepalive-body" }
             button(MoteI18n.text("查看其他机型保活指引")) {
                 val families = OemFamily.entries
                 val labels = families.map { OemKeepAliveGuide.displayName(it) }.toTypedArray()
@@ -1778,7 +1865,7 @@ class MainActivity : MoteActivity() {
                     .setItems(labels) { _, idx ->
                         val chosen = OemKeepAliveGuide.guide(families[idx])
                         MoteDialogBuilder(this@MainActivity).setTitle(chosen.title)
-                            .setMessage(chosen.bodyText())
+                            .setMessage(oemGuideBody(chosen))
                             .setPositiveButton(MoteI18n.text("关闭"), null)
                             .show()
                     }.setNegativeButton(MoteI18n.text("取消"), null).show()
@@ -1787,6 +1874,11 @@ class MainActivity : MoteActivity() {
         text(MoteI18n.text("授权后仍需明确开始。"),NativeFontRole.SUPPORT,NativeColorRole.MUTED)
         projectionButton = button(MoteI18n.text("返回采集范围")) { showPage(Page.PRIVACY) }
         if (permissionReturnPage != Page.PRIVACY) button(MoteI18n.text("返回原配置页面")) { showPage(permissionReturnPage) }
+    }
+
+    private fun oemGuideBody(guide: OemKeepAliveGuide.GuideContent): String {
+        val additional = OemKeepAliveGuide.supplementaryStepResources(guide.family)
+        return (listOf(guide.bodyText()) + additional.map { getString(it) }).joinToString("\n\n")
     }
 
     private fun permissionRow(key: String, label: String, action: () -> Unit) {
@@ -2361,6 +2453,7 @@ class MainActivity : MoteActivity() {
         if (currentPage == Page.ACTIVITY) activityContent?.resume()
         tabCentrals[currentPage]?.resume()
         notePoll?.let { handler.removeCallbacks(it); handler.post(it) }
+        updateCalibrationPolling()
         loadSourceRows()
         updatePermissionStatuses()
         refreshBadges(force = true)
@@ -2397,6 +2490,7 @@ class MainActivity : MoteActivity() {
         localStateJob?.cancel(); localStateJob = null
         RuntimeSettings.observeProjectionConsent(null); RuntimeSettings.observeConfiguration(null)
         handler.removeCallbacks(refresh); notePoll?.let(handler::removeCallbacks)
+        handler.removeCallbacks(calibrationRefresh)
         super.onPause()
     }
     override fun onStop() { super.onStop() }
@@ -2602,6 +2696,7 @@ class MainActivity : MoteActivity() {
         if (pageChanged) (pages[page] as? ScrollView)?.let { scroll ->
             scroll.post { if (currentPage == page) scroll.scrollTo(0, scrollPositions[page] ?: 0) }
         }
+        updateCalibrationPolling()
         if (enteringAsk && resumed) centralContent?.resume()
         if (enteringActivity && resumed) activityContent?.resume()
         if (enteringTabCentral && resumed) tabCentrals[page]?.resume()
