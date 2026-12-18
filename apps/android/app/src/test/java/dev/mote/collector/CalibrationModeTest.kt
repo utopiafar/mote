@@ -76,7 +76,7 @@ class CalibrationModeTest {
         sample.post(client)
         assertTrue(called)
         val optional = sample.copy(details = JSONObject().put("rawUiTree", tree).put("screenWidth", 1).put("screenHeight", 2).put("densityDpi", 3), screenshot = null).json()
-        assertFalse(optional.has("activityName")); assertFalse(optional.has("appVersionName")); assertFalse(optional.has("appVersionCode")); assertFalse(optional.has("screenshotBase64"))
+        assertFalse(optional.has("activityName")); assertFalse(optional.has("appVersionName")); assertFalse(optional.has("appVersionCode")); assertFalse(optional.has("screenshotBase64")); assertFalse(optional.has("screenshotMime"))
     }
 }
 

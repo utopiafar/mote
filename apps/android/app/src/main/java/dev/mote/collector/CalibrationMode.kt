@@ -66,11 +66,14 @@ internal data class CalibrationSample(
             .put("platform", "android").put("packageName", packageName)
             .put("screenWidth", details.getInt("screenWidth")).put("screenHeight", details.getInt("screenHeight"))
             .put("densityDpi", details.getInt("densityDpi")).put("rawUiTree", tree)
-            .put("screenshotMime", "image/webp").put("notes", "stage1-calibration")
+            .put("notes", "stage1-calibration")
         for (key in listOf("activityName", "appVersionName", "appVersionCode")) {
             if (details.has(key)) json.put(key, details.get(key))
         }
-        screenshot?.let { json.put("screenshotBase64", java.util.Base64.getEncoder().encodeToString(it)) }
+        screenshot?.takeIf { it.isNotEmpty() }?.let {
+            json.put("screenshotMime", "image/webp")
+            json.put("screenshotBase64", java.util.Base64.getEncoder().encodeToString(it))
+        }
         return json
     }
     fun post(client: CentralUploadClient) = client.post(PATH, json())
