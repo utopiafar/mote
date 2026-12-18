@@ -1,5 +1,5 @@
 import type {SourceDocument} from '@mote/shared';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {yieldTurn} from './event-loop-yield.js';
 import {sourceModelIdentity} from './model-authorization-host.js';
 import {materialId,type MaterialRecord,type MaterialStore} from './materials.js';
 import {BackgroundModelAuthorization} from './background-model-authorization.js';

@@ -250,7 +250,7 @@ class AssistantFeedViewModelTest {
         val model = AssistantFeedViewModel(api, disk::read, disk::write)
         val task = AssistantTask.read(f.task("needs_input"))
         val questions = model.questions(task)
-        assertEquals(5, questions.size)
+        assertEquals(7, questions.size)
         val link = AssistantOpen.Question(questions.first().id, questions.first().workId, api.scope)
         assertEquals(task.workId, link.workId); assertTrue(link.scope.same(api.scope))
         foreign = true

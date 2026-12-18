@@ -4,7 +4,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import {realpathSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {DEFAULT_EVENT_LOOP_BUDGET_MS,scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {failureContext,retainFailureContext,safeFailureContext,type FailureContext} from './execution-failures.js';
@@ -192,7 +192,7 @@ export class JobQueue {
 
  private pumping=false;
  private pumpAgain=false;
- private scheduled:ReturnType<typeof setImmediate>|undefined;
+ private scheduled:(()=>void)|undefined;
  private failureReceiptWriteFailures=0;
 
  constructor(readonly store:Store,private now=Date.now){
@@ -533,7 +533,7 @@ export class JobQueue {
 
  private scheduleTick(){
   if(this.stopping||this.quiescing||this.scheduled)return;
-  this.scheduled=setImmediate(()=>{this.scheduled=undefined;if(!this.stopping)void this.tick().catch(()=>{});});
+  this.scheduled=scheduleNextTick(()=>{this.scheduled=undefined;if(!this.stopping)void this.tick().catch(()=>{});});
  }
 
  async drain(ids:string[]){
@@ -644,7 +644,7 @@ export class JobQueue {
    admission:for(const pool of pools){
     const lanes:ExecutionLane[]=this.admissions.has(pool)?['background','interactive']:['background'];
     for(const lane of lanes){
-     if(performance.now()-turnStarted>=50&&!this.store.db.isTransaction){
+     if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.isTransaction){
       await yieldTurn();
       if(this.stopping||this.quiescing)break admission;
       turnStarted=performance.now();
@@ -1001,7 +1001,7 @@ export class JobQueue {
   }finally{options.signal.removeEventListener('abort',abort);await dispose();}
  }
 
- quiesce(){this.quiescing=true;if(this.scheduled){clearImmediate(this.scheduled);this.scheduled=undefined;}}
+ quiesce(){this.quiescing=true;if(this.scheduled){this.scheduled();this.scheduled=undefined;}}
  async close(){this.stopping=true;this.quiesce();for(const active of this.active.values())active.controller.abort(interrupted);await Promise.allSettled([...this.active.values()].map(a=>a.task));await Promise.allSettled([...this.programs.values()]);}
 }
 

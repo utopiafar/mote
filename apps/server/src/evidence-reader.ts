@@ -357,14 +357,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(!ids.length)return new Set<string>();
     // A source's saved grant is itself a write-time mark. Archive reads stay
     // available to the owner when a source is paused.
-    return new Set(this.store.db.prepare(`SELECT DISTINCT d.owner_id AS memory_id FROM evidence_links d
-      JOIN json_each(?) wanted ON wanted.value=d.owner_id
+    return new Set(this.store.db.prepare(`SELECT DISTINCT d.owner_id AS memory_id FROM json_each(?) wanted
+      CROSS JOIN evidence_links d ON d.owner_type='memory' AND d.owner_id=wanted.value AND d.target_type IN ('item','capture') AND d.role='evidence'
       LEFT JOIN item_chunks chunk ON chunk.id=d.target_id
       LEFT JOIN items c ON c.id=coalesce(chunk.item_id,d.target_id) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
       ${this.materials?"LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'":''}
       JOIN sources s ON (s.id=json_extract(c.payload_json,'$.provenance.sourceId') ${this.materials?'OR s.id=h.content_text':''}) AND json_extract(s.config_json,'$.id') IS NOT NULL
-      WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence'
-       AND (json_extract(s.config_json,'$.enabled')=0
+      WHERE (json_extract(s.config_json,'$.enabled')=0
         OR (json_extract(s.config_json,'$.retention')='reference' AND coalesce(json_extract(c.payload_json,'$.provenance.layer'),'')!='reference'))`)
       .all(JSON.stringify(ids)).map(row=>String(row.memory_id)));
   }
@@ -1023,9 +1022,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     let anchorStatement=this.dependencyAnchorStatements.get(historical);
     if(this.materials&&!anchorStatement){
       anchorStatement=db.prepare(`SELECT e.content_text AS id,e.item_id AS material_id,e.revision,json_extract(e.metadata_json,'$.block_id') AS block_id FROM json_each(?) wanted
-      JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
-      JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
-      JOIN material_state r ON r.id='mr:'||e.item_id||'@'||e.revision AND r.kind='material_revision'
+      CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
+      CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
+      CROSS JOIN material_state r ON r.id='mr:'||e.item_id||'@'||e.revision AND r.kind='material_revision'
       WHERE h.current=1 AND ${historical?'1':"CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER)"} AND (
         EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=e.item_id AND b.revision=e.revision AND json_extract(b.metadata_json,'$.block_id')=json_extract(e.metadata_json,'$.block_id'))
         OR EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND b.item_id=e.item_id AND b.revision=e.revision AND json_extract(b.metadata_json,'$.block_id')=json_extract(e.metadata_json,'$.block_id') AND json_extract(b.metadata_json,'$.anchor_id')=+e.content_text))`);
@@ -1186,7 +1185,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   memoryCatalogMetadataAllowed(receipt:MemoryCatalogMetadataReceipt,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy):boolean {
     if(!receipt.complete||!sourceContextDeclarationsIntact(this.sources.contexts,receipt.sourceContextDependencies)||!sourceContextDependenciesCurrent(this.sources.contexts,receipt.liveSourceContextDependencies))return false;
     const ids=[...new Set(receipt.members.map(member=>member.id))],encoded=JSON.stringify(ids),db=this.store.db;
-    const anchors=new Map(this.materials?db.prepare("SELECT e.content_text AS id,e.item_id AS material_id FROM json_each(?) wanted JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'").all(encoded).map(row=>[String(row.id),String(row.material_id)]):[]);
+    const anchors=new Map(this.materials?db.prepare("SELECT e.content_text AS id,e.item_id AS material_id FROM json_each(?) wanted CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'").all(encoded).map(row=>[String(row.id),String(row.material_id)]):[]);
     const chunks=new Map(this.files?db.prepare('SELECT c.id,c.item_id AS capture_id FROM json_each(?) wanted JOIN item_chunks c ON c.id=wanted.value').all(encoded).map(row=>[String(row.id),String(row.capture_id)]):[]);
     const captures=new Map(this.store.evidenceMetadata([...ids,...chunks.values()]).map(record=>[record.id,record]));
     const currentMaterials=new Map<string,MaterialRecord|undefined>(),permissions=new Map<string,boolean>();

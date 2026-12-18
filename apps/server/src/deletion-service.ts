@@ -481,7 +481,7 @@ export class DeletionService {
         }
       }
       if (existingAllIds.length && hasEvidenceLinksTable(this.db)) {
-        for (const r of this.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE owner_type='material_rev' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(existingAllIds)) as Array<{ material_id: string }>) {
+        for (const r of this.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE +owner_type='material_rev' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))").all(JSON.stringify(existingAllIds)) as Array<{ material_id: string }>) {
           materialIdSet.add(r.material_id);
         }
       }

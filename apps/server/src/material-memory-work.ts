@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {yieldTurn} from './event-loop-yield.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {MaterialStore} from './materials.js';
@@ -162,12 +162,14 @@ export class MaterialMemoryWork {
   /** Selection changes revoke work, without creating receipts or deleting products. */
   reconcile(runner:MaterialMemoryRunner){
     this.inputs.revokeDisabled();
-    for(const rawRow of this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='material_memory_request' AND current=1").all()){
-      const row=parseMmr(rawRow.metadata_json);
-      const material=this.materials.get(row.material_id);
-      if(material&&this.available(row,material.origin.sourceId,row.job_id??undefined))continue;
-      this.revoke(row);this.patch(row,{auto_authorized:0});
-    }
+    this.materials.withReadMetadata(()=>{
+      for(const rawRow of this.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='material_memory_request' AND current=1").all()){
+        const row=parseMmr(rawRow.metadata_json);
+        const material=this.materials.get(row.material_id);
+        if(material&&this.available(row,material.origin.sourceId,row.job_id??undefined))continue;
+        this.revoke(row);this.patch(row,{auto_authorized:0});
+      }
+    });
     this.cancelRevocations(runner,Number.MAX_SAFE_INTEGER);
   }
   private cancelRevocations(runner:MaterialMemoryRunner,limit:number){for(const row of this.store.db.prepare("SELECT content_text AS job_id FROM pipeline_work_queue WHERE kind='material_mem_revocation' ORDER BY rowid LIMIT ?").all(limit)){
@@ -226,21 +228,23 @@ export class MaterialMemoryWork {
   /** A metadata catalog supports model planning without another full-corpus read. */
   catalog(limit=64,allowed:(materialId:string)=>boolean=()=>true,allowCandidate:(candidate:MemoryWorkCandidate)=>boolean=()=>true):MemoryWorkCandidate[]{
     if(!Number.isSafeInteger(limit)||limit<1||limit>64)throw Error('Invalid Memory planning catalog limit');
-    const catalog:MemoryWorkCandidate[]=[];
-    // Interleave source queues before applying the metadata bound. This is
-    // admission fairness, not a decision about which inputs belong together.
-    for(const rawRow of this.store.db.prepare(`SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_state m ON m.id='mh:'||r.item_id AND m.kind='material_head'
-      WHERE r.kind='material_memory_request' AND r.current=1 AND json_extract(r.metadata_json,'$.job_id') IS NULL AND CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER)<=?
-      ORDER BY row_number() OVER (PARTITION BY m.content_text ORDER BY CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision),CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision LIMIT ?`).all(this.now(),limit)){
-      const row=parseMmr(rawRow.metadata_json);
-      const material=this.materials.get(row.material_id),selection=this.selection(row);
-      if(!material||material.revision!==row.revision||!selection?.ready||selection.fingerprint!==row.input_fingerprint||!allowed(material.id)||!this.available(row,material.origin.sourceId)){this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}
-      if(selection.evidenceIds.length&&findShadowedMaterialDuplicate(this.store,selection.evidenceIds)){this.patch(row,{ready_at:TERMINAL_AT,auto_authorized:0,error:'shadowed_duplicate'});continue;}
-      const binding=row.binding_json?memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json)):undefined;
-      const candidate:MemoryWorkCandidate={key:sha256(JSON.stringify([material.ref,row.scope,row.input_key,selection.fingerprint])),materialId:material.id,ref:material.ref,title:material.title.slice(0,200),sourceId:material.origin.sourceId,inputKey:row.input_key,scope:row.scope,contextTime:row.context_time??new Date(this.now()).toISOString(),fingerprint:selection.fingerprint,characters:material.textLength,evidenceCount:selection.evidenceIds.length,evidenceIds:selection.evidenceIds.slice(0,8),recipe:binding?{id:binding.recipe.id,version:binding.recipe.version}:undefined};
-      if(!allowCandidate(candidate)){this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}catalog.push(candidate);
-    }
-    return catalog;
+    return this.materials.withReadMetadata(()=>{
+      const catalog:MemoryWorkCandidate[]=[];
+      // Interleave source queues before applying the metadata bound. This is
+      // admission fairness, not a decision about which inputs belong together.
+      for(const rawRow of this.store.db.prepare(`SELECT r.metadata_json FROM pipeline_work_queue r JOIN material_state m ON m.id='mh:'||r.item_id AND m.kind='material_head'
+        WHERE r.kind='material_memory_request' AND r.current=1 AND json_extract(r.metadata_json,'$.job_id') IS NULL AND CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER)<=?
+        ORDER BY row_number() OVER (PARTITION BY m.content_text ORDER BY CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision),CAST(json_extract(r.metadata_json,'$.ready_at') AS INTEGER),r.item_id,r.revision LIMIT ?`).all(this.now(),limit)){
+        const row=parseMmr(rawRow.metadata_json);
+        const material=this.materials.get(row.material_id),selection=this.selection(row);
+        if(!material||material.revision!==row.revision||!selection?.ready||selection.fingerprint!==row.input_fingerprint||!allowed(material.id)||!this.available(row,material.origin.sourceId)){this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}
+        if(selection.evidenceIds.length&&findShadowedMaterialDuplicate(this.store,selection.evidenceIds)){this.patch(row,{ready_at:TERMINAL_AT,auto_authorized:0,error:'shadowed_duplicate'});continue;}
+        const binding=row.binding_json?memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json)):undefined;
+        const candidate:MemoryWorkCandidate={key:sha256(JSON.stringify([material.ref,row.scope,row.input_key,selection.fingerprint])),materialId:material.id,ref:material.ref,title:material.title.slice(0,200),sourceId:material.origin.sourceId,inputKey:row.input_key,scope:row.scope,contextTime:row.context_time??new Date(this.now()).toISOString(),fingerprint:selection.fingerprint,characters:material.textLength,evidenceCount:selection.evidenceIds.length,evidenceIds:selection.evidenceIds.slice(0,8),recipe:binding?{id:binding.recipe.id,version:binding.recipe.version}:undefined};
+        if(!allowCandidate(candidate)){this.patch(row,{ready_at:this.now()+RETRY_DELAY_MS});continue;}catalog.push(candidate);
+      }
+      return catalog;
+    });
   }
   /** Ready receipt inputs are independent tasks. Packing is transport capacity,
    * never a claim that their topics or evaluation times are interchangeable. */
@@ -297,6 +301,7 @@ export class MaterialMemoryWork {
       const goal='Independently inspect each authorized original range';
       const instruction='These members share a transport batch only. Interpret each member using its own contextTime and attributionContext. Preserve every source and its supported time. Do not infer shared authorship, chronology, topic or evaluation time from this batch.';
       for(const members of groups){
+        if(this.disposed)return started;
         const keys=members.map(member=>member.key);
         let created:{id:string}|undefined,rows:WorkRow[]=[];
         try{this.transaction(()=>{
@@ -314,6 +319,7 @@ export class MaterialMemoryWork {
           continue;
         }
         if(created){this.launch(runner,{...rows[0],job_id:created.id},allowed);started++;}
+        await yieldTurn();
       }
       return started;
     }finally{this.planning=false;}

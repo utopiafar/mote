@@ -50,7 +50,8 @@ export class AmbientContextResolver {
     return present;
   }
 
-  private captureIdsForMaterial(materialIdOrRef:string):string[] {
+  private captureIdsForMaterial(materialIdOrRef:string,cache?:Map<string,string[]>):string[] {
+    if(cache?.has(materialIdOrRef))return cache.get(materialIdOrRef)!;
     if(!this.hasTable('evidence_links'))return [];
     const {id,revision}=splitMaterialRef(materialIdOrRef);
     let rows:{ref:string}[];
@@ -64,18 +65,23 @@ export class AmbientContextResolver {
         "SELECT m.target_id AS ref FROM material_state h JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision WHERE h.id='mh:'||? AND h.kind='material_head' AND m.target_type='capture' ORDER BY CAST(json_extract(m.metadata_json,'$.idx') AS INTEGER) LIMIT ?",
       )).all(id,MAX_CAPTURE_IDS) as {ref:string}[];
     }
-    return rows.map(row=>row.ref.startsWith('capture:')?row.ref.slice('capture:'.length):row.ref);
+    const mapped=rows.map(row=>row.ref.startsWith('capture:')?row.ref.slice('capture:'.length):row.ref);
+    cache?.set(materialIdOrRef,mapped);
+    return mapped;
   }
 
-  private normalizeToCaptureId(id:string):string {
+  private normalizeToCaptureId(id:string,cache?:Map<string,string>):string {
+    if(cache?.has(id))return cache.get(id)!;
     if(!this.hasTable('item_chunks'))return id;
     const row=(this.chunkParentStmt??=this.options.store.db.prepare(
       'SELECT item_id AS capture_id FROM item_chunks WHERE id=?',
     )).get(id) as {capture_id?:string}|undefined;
-    return row?.capture_id??id;
+    const mapped=row?.capture_id??id;
+    cache?.set(id,mapped);
+    return mapped;
   }
 
-  private captureIdsForEvidence(evidenceId:string):string[] {
+  private captureIdsForEvidence(evidenceId:string,caches?:{materials:Map<string,string[]>;chunks:Map<string,string>}):string[] {
     if(this.hasTable('material_state')){
       const anchor=(this.anchorMaterialStmt??=this.options.store.db.prepare(
         "SELECT item_id AS material_id,revision FROM material_state WHERE id='me:'||? AND kind='material_evidence'",
@@ -86,14 +92,14 @@ export class AmbientContextResolver {
           const deps=(this.anchorDepsStmt??=this.options.store.db.prepare(
             "SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'",
           )).all(evidenceId) as {evidence_id:string}[];
-          for(const dep of deps)ids.push(this.normalizeToCaptureId(dep.evidence_id));
+          for(const dep of deps)ids.push(this.normalizeToCaptureId(dep.evidence_id,caches?.chunks));
         }
         const ref=anchor.revision?`${anchor.material_id}@${anchor.revision}`:anchor.material_id;
-        for(const memberId of this.captureIdsForMaterial(ref))ids.push(memberId);
+        for(const memberId of this.captureIdsForMaterial(ref,caches?.materials))ids.push(memberId);
         return ids;
       }
     }
-    return [this.normalizeToCaptureId(evidenceId)];
+    return [this.normalizeToCaptureId(evidenceId,caches?.chunks)];
   }
 
   private resolveCallContextForTitle(title:string):AmbientContext['callParticipantContext'] {
@@ -240,9 +246,12 @@ export class AmbientContextResolver {
     if(!evidenceIds.length)return result;
     const ownerIdentity=this.options.ownerIdentity?.attributionSnapshot();
     const byCaptureSet=new Map<string,AmbientContext|undefined>();
+    const seen=new Set<string>();
+    const caches={materials:new Map<string,string[]>(),chunks:new Map<string,string>()};
     for(const evidenceId of evidenceIds){
-      if(result.has(evidenceId))continue;
-      const captureIds=this.captureIdsForEvidence(evidenceId);
+      if(seen.has(evidenceId))continue;
+      seen.add(evidenceId);
+      const captureIds=this.captureIdsForEvidence(evidenceId,caches);
       const cacheKey=JSON.stringify(captureIds);
       let resolved:AmbientContext|undefined;
       if(byCaptureSet.has(cacheKey)){

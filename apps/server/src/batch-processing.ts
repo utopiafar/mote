@@ -1,6 +1,6 @@
 import type {QueryInput} from '@mote/agent';
 import type {EvidenceDependencies,QueryResult} from '@mote/shared';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {DEFAULT_EVENT_LOOP_BUDGET_MS,yieldTurn} from './event-loop-yield.js';
 import {BackgroundModelAuthorization,type AutomaticModelPurpose,type ModelConnection} from './background-model-authorization.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
@@ -207,7 +207,7 @@ export class BatchProcessing {
     };
     // A large saved request can spend a full turn validating before the Agent
     // starts. The grant below is checked after servicing pending HTTP and timers.
-    if(performance.now()-started>=50)await yieldTurn();
+    if(performance.now()-started>=DEFAULT_EVENT_LOOP_BUDGET_MS)await yieldTurn();
     assert();
     const result=await this.query({...frozen,executionLane:'background',...(frozen.evidenceIds.length?{}:{hostRetrieval:'none' as const}),
       contextTime:plan.contextTime,contextEvidenceDependencies:deps(frozen.evidenceIds),...(sourceContexts?.length?{contextSourceContextDependencies:sourceContexts}:{}),assertContextAuthority:assert,signal,...(taskContext?{taskContext}:{}),

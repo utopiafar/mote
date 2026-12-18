@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {setImmediate as yieldEventLoop} from 'node:timers/promises';
+import {yieldTurn as yieldEventLoop} from './event-loop-yield.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {AgentNotConfiguredError,AgentYieldError,type AgentOptions,type ContextReader,type QueryInput} from '@mote/agent';
 import {DEPLOYMENT_MODEL_PROFILE_ID,type ModelProfile,type ModelSettings} from '@mote/shared/models';

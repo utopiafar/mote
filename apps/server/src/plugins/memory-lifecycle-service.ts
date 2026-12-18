@@ -1,4 +1,4 @@
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {yieldTurn} from '../event-loop-yield.js';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {QueryInput} from '@mote/agent';
 import {schedulePeriodicTask} from '../periodic-poller.js';
