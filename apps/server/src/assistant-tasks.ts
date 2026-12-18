@@ -1,6 +1,6 @@
 import {assistantTaskStorageSchemaInstallation} from './chat-storage-schema.js';
 import {isDeepStrictEqual} from 'node:util';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {yieldTurn} from './event-loop-yield.js';
 import type {QueryInput} from '@mote/agent';
 import {assistantTaskRecordSchema,assistantTaskOutputSchema,actionEvidenceText,formatEvidenceRef,type AssistantTaskInput,type CaptureRecord,type ConversationTaskStatus,type QueryResult,type QueryScope,type WorkState} from '@mote/shared';
 import {AssistantTaskAcceptance,type FrozenDraftTask} from './assistant-task-acceptance.js';

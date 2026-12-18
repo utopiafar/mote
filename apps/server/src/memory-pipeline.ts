@@ -24,7 +24,7 @@ import {MemoryStrategies} from './memory-strategies.js';
 import {defaultMemoryReviewStrategy} from './memory-integration-policy.js';
 import {memoryStrategyRefSchema,memoryStrategyPin,memoryCandidateOutputContract,type MemoryWorkContract,type MemoryStrategyRef,type MemoryRecipeBinding,type MemoryReviewStrategy} from './memory-strategy-contract.js';
 import {randomUUID} from 'node:crypto';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {z} from 'zod';
 import type {DatabaseSync} from 'node:sqlite';
 import {modelProfileIdSchema} from './model-settings.js';
@@ -364,7 +364,7 @@ export class MemoryPipeline {
   private scheduled=false;
   isActive(id:string):boolean{return this.active.has(id);}
   /** Coalesce completion observers on the next loop turn, then fill slots. */
-  wake(){this.engine.localEffect(()=>{if(this.scheduled)return;this.scheduled=true;setImmediate(()=>{this.scheduled=false;this.settle();if(!this.closed)void this.engine.tick().catch(error=>{for(const done of this.completions.values())done.reject(error);this.completions.clear();this.active.clear();this.dirtyJobs.clear();});});});}
+  wake(){this.engine.localEffect(()=>{if(this.scheduled)return;this.scheduled=true;scheduleNextTick(()=>{this.scheduled=false;this.settle();if(!this.closed)void this.engine.tick().catch(error=>{for(const done of this.completions.values())done.reject(error);this.completions.clear();this.active.clear();this.dirtyJobs.clear();});});});}
   private settle(ids?:Iterable<string>){
     const targets=ids!==undefined?[...ids]:this.closed?[...this.active.keys()]:[...this.dirtyJobs].filter(id=>this.active.has(id));
     if(ids===undefined)this.dirtyJobs.clear();

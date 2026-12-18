@@ -91,7 +91,7 @@ export function onTaskRecordsRetired(db:DatabaseSync,rows:readonly RetiredTaskRo
         db.prepare(`UPDATE assistant_cards SET accepted_task_id=NULL,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE accepted_task_id IN (SELECT value FROM json_each(?))`).run(encodedStale);
       }
       if(hasTable(db,'assistant_control_state')){
-        db.prepare(`UPDATE assistant_control_state SET metadata_json=json_set(metadata_json,'$.snapshot_json',null) WHERE kind='assistant_task_scope' AND id IN (SELECT 'ats:'||value FROM json_each(?))`).run(encodedStale);
+        db.prepare(`UPDATE assistant_control_state SET metadata_json=json_set(metadata_json,'$.snapshot_json',null) WHERE +kind='assistant_task_scope' AND id IN (SELECT 'ats:'||value FROM json_each(?))`).run(encodedStale);
       }
     }
     if(allIds.length){
@@ -168,7 +168,7 @@ export function onTaskRecordsDeleted(db:DatabaseSync,taskIds:readonly string[]):
   }
   if(hasTable(db,'assistant_control_state')){
     db.prepare("DELETE FROM assistant_control_state WHERE kind IN ('assistant_action_link','assistant_task_scope','assistant_task_turn','assistant_onboarding_item') AND item_id IN (SELECT value FROM json_each(?))").run(encoded);
-    db.prepare("DELETE FROM assistant_control_state WHERE kind='assistant_task_runtime' AND id IN (SELECT 'atr:'||value FROM json_each(?))").run(encoded);
+    db.prepare("DELETE FROM assistant_control_state WHERE +kind='assistant_task_runtime' AND id IN (SELECT 'atr:'||value FROM json_each(?))").run(encoded);
   }
   deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.task,unique);
 }

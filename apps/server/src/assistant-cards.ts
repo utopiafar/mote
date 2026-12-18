@@ -548,7 +548,7 @@ export class AssistantCards {
    const evidenceByVersion=new Map<string,string[]>();
    const versionPairs=rows.map(row=>({card_id:row.id,version:row.current_version}));
    for(const ev of db.prepare(`SELECT e.owner_id AS card_id,json_extract(req.value,'$.version') AS version,e.target_id AS evidence_id FROM json_each(?) req
-    JOIN evidence_links e ON e.owner_type='assistant_card' AND e.owner_id=json_extract(req.value,'$.card_id') AND e.role='evidence:'||json_extract(req.value,'$.version') AND e.target_type IN ('item','capture')
+    CROSS JOIN evidence_links e ON e.owner_type='assistant_card' AND e.owner_id=json_extract(req.value,'$.card_id') AND e.role='evidence:'||json_extract(req.value,'$.version') AND e.target_type IN ('item','capture')
     ORDER BY e.owner_id,version,e.target_id`).all(JSON.stringify(versionPairs)) as {card_id:string;version:string;evidence_id:string}[]){
     const k=`${ev.card_id}\0${ev.version}`;
     let list=evidenceByVersion.get(k);

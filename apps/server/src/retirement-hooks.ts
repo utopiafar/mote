@@ -664,7 +664,7 @@ export function onMaterialsDeleted(
     db.prepare("DELETE FROM material_state WHERE item_id IN (SELECT value FROM json_each(?)) AND kind IN ('material_searchable','material_coding_snapshot','material_coding_relation')").run(encoded);
     if(anchorIds.length){
       db.prepare("DELETE FROM material_state WHERE kind='material_evidence_ctx' AND item_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(anchorIds));
-      db.prepare("DELETE FROM material_state WHERE kind='material_evidence_ctx' AND id IN (SELECT 'mat_ec:'||value FROM json_each(?))").run(JSON.stringify(anchorIds));
+      db.prepare("DELETE FROM material_state WHERE +kind='material_evidence_ctx' AND id IN (SELECT 'mat_ec:'||value FROM json_each(?))").run(JSON.stringify(anchorIds));
     }
   }
   if(hasTable(db,'pipeline_work_queue')){
@@ -815,7 +815,7 @@ export function prepareCaptureDeletion(
     ?db.prepare("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id IN (SELECT value FROM json_each(?))").all(encoded).map(r=>String(r.id))
     :[];
   const materialIds=hasEvidenceLinksTable(db)
-    ?db.prepare(`SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE owner_type='${MATERIAL_REV_OWNER}' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))`).all(encoded).map(r=>String(r.material_id))
+    ?db.prepare(`SELECT DISTINCT json_extract(metadata_json,'$.material_id') AS material_id FROM evidence_links WHERE +owner_type='${MATERIAL_REV_OWNER}' AND target_type='capture' AND target_id IN (SELECT 'capture:'||value FROM json_each(?))`).all(encoded).map(r=>String(r.material_id))
     :[];
   const anchorIds=materialIds.length&&hasTable(db,'material_state')
     ?db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(materialIds)).map(r=>String(r.id))
@@ -947,7 +947,7 @@ export function onMemoryJobChanged(db:DatabaseSync,jobId:string,status:string):v
 /** Explicit replacement for `memory_phase_job_deleted` trigger. */
 export function onExecutionJobsDeleted(db:DatabaseSync,stepIds:readonly string[]):void{
   if(!stepIds.length||!hasTable(db,'memory_phase_drafts'))return;
-  db.prepare("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND id IN (SELECT 'mpo:'||value FROM json_each(?))").run(JSON.stringify([...new Set(stepIds)]));
+  db.prepare("DELETE FROM memory_phase_drafts WHERE +kind='memory_phase_output' AND id IN (SELECT 'mpo:'||value FROM json_each(?))").run(JSON.stringify([...new Set(stepIds)]));
 }
 
 /** Explicit replacement for `memory_phase_late_insert` trigger. */

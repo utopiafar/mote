@@ -69,9 +69,9 @@ export class ModelAuthorizationHost {
       if(hasMaterials){
         if(hasRequests){
           for(const row of db.prepare(`SELECT e.content_text AS id,h.content_text AS source_id,r.content_text AS input_key
-            FROM json_each(?) w JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence'
-            JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
-            JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=e.item_id AND json_extract(r.metadata_json,'$.revision')=e.revision`).all(encoded) as {id:string;source_id:string;input_key:string}[]){
+            FROM json_each(?) w CROSS JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence'
+            CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
+            CROSS JOIN pipeline_work_queue r ON r.kind='material_memory_request' AND r.item_id=e.item_id AND json_extract(r.metadata_json,'$.revision')=e.revision`).all(encoded) as {id:string;source_id:string;input_key:string}[]){
             matched.add(row.id);result.add(sourceModelIdentity(row.source_id,row.input_key));
           }
         }
@@ -80,9 +80,9 @@ export class ModelAuthorizationHost {
           const chunkJoin=hasChunks?'LEFT JOIN item_chunks fc ON fc.id=d.target_id':'';
           const captureExpr=hasChunks?'coalesce(fc.item_id,d.target_id)':'d.target_id';
           for(const row of db.prepare(`SELECT e.content_text AS id,c.id AS capture_id
-            FROM json_each(?) w JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence'
-            JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
-            JOIN evidence_links d ON d.owner_type='material_anchor' AND d.owner_id=e.content_text AND d.target_type='item' AND d.role='evidence'
+            FROM json_each(?) w CROSS JOIN material_state e ON e.id='me:'||w.value AND e.kind='material_evidence'
+            CROSS JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' AND h.current=1
+            CROSS JOIN evidence_links d ON d.owner_type='material_anchor' AND d.owner_id=e.content_text AND d.target_type='item' AND d.role='evidence'
             ${chunkJoin}
             JOIN items c ON c.id=${captureExpr} AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
             WHERE e.revision!=h.revision AND e.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) ${withoutRequests}`).all(encoded) as {id:string;capture_id:string}[]){

@@ -577,7 +577,7 @@ export class EvidenceStore {
     }
     if(!pending.length)return;
     const retired=pending.map(row=>String(row.id));
-    db.prepare("UPDATE material_state SET current=0 WHERE kind='material_evidence' AND current=1 AND id IN (SELECT 'me:'||value FROM json_each(?))").run(JSON.stringify(retired));
+    db.prepare("UPDATE material_state SET current=0 WHERE +kind='material_evidence' AND current=1 AND id IN (SELECT 'me:'||value FROM json_each(?))").run(JSON.stringify(retired));
     retireOwnerQuestionsForEvidence(db,retired,true);
     this.invalidateSemanticEvidence(retired);
   }

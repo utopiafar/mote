@@ -1,6 +1,6 @@
 import type {QueryInput} from '@mote/agent';
 import {ProviderFailure,type CaptureRecord,type EvidenceDependencies} from '@mote/shared';
-import {setImmediate as yieldEventLoop} from 'node:timers/promises';
+import {yieldTurn as yieldEventLoop} from './event-loop-yield.js';
 import type {EvidenceReader,MemoryCatalogMetadataReceipt} from './evidence-reader.js';
 import type {Conversations} from './conversations.js';
 import type {BackgroundModelAuthorization} from './background-model-authorization.js';

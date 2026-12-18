@@ -58,7 +58,7 @@ export function fileAttachmentVersions(store:Store,ids:readonly string[]):Map<st
  if(!ids.length)return new Map();
  let statement=attachmentVersionStatements.get(store);
  if(!statement){statement=store.db.prepare(`SELECT wanted.value id,v.item_id AS capture_id,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') parent
-  FROM json_each(?) wanted JOIN file_control_state v ON v.kind='file_version' AND v.id IN ('fv:'||wanted.value,(SELECT 'fv:'||item_id FROM item_chunks WHERE id=wanted.value AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL))`);
+  FROM json_each(?) wanted CROSS JOIN file_control_state v ON v.kind='file_version' AND v.id IN ('fv:'||wanted.value,(SELECT 'fv:'||item_id FROM item_chunks WHERE id=wanted.value AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL))`);
   attachmentVersionStatements.set(store,statement);}
  const attached=new Map<string,string>(),seen=new Set<string>();
  for(const candidate of statement.all(JSON.stringify([...new Set(ids)]))){

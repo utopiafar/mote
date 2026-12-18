@@ -11,7 +11,7 @@ import {importRecordSchema,type PreparedRecord} from './import-record.js';
 export {importRecordSchema} from './import-record.js';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {yieldTurn} from './event-loop-yield.js';
 import {z} from 'zod';
 import {FILE_PART_BYTES,ProviderFailure,importRequestSchema,importReviewDecisionSchema,sourceItemSchema,type ArchivedFile,type ImportDispositions,type ImportHostMedia,type ImportJob,type ImportRequest,type ImportReviewDecision,type ImportReviewGate,type SourceItem} from '@mote/shared';
 import {ArchivedFileStore,MAX_FILE_BYTES,archiveRelativePath} from './archived-files.js';

@@ -17,7 +17,7 @@ export function browseFilePreviewMetadata(
   const result=new Map<string,BrowseFilePreview>();
   const unique=[...new Set(captureIds)];
   if(!unique.length)return result;
-  const rows=files.store.db.prepare("SELECT item_id AS capture_id,NULLIF(content_text,'') AS object_hash,json_extract(metadata_json,'$.manifest.item.mimeType') mime_type FROM file_control_state WHERE kind='file_version' AND id IN (SELECT 'fv:'||value FROM json_each(?))")
+  const rows=files.store.db.prepare("SELECT v.item_id AS capture_id,NULLIF(v.content_text,'') AS object_hash,json_extract(v.metadata_json,'$.manifest.item.mimeType') mime_type FROM json_each(?) wanted CROSS JOIN file_control_state v ON v.id='fv:'||wanted.value AND v.kind='file_version'")
     .all(JSON.stringify(unique)) as {capture_id:string;object_hash:string|null;mime_type:string|null}[];
   const eligible=new Map<string,{hasOriginal:boolean;mimeType?:string}>();
   const currentRefs:string[]=[];

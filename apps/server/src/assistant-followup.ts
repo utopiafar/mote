@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import {yieldTurn} from './event-loop-yield.js';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import {assistantBatchContext,assistantQueryWithinCapacity,assistantRequestBreakdown,assistantRequestUsage,type AssistantRequestCapacity} from './assistant-request-budget.js';
@@ -681,7 +681,7 @@ export class AssistantFollowup {
   // A saved owner answer can supersede a Material's attribution without
   // replacing its original. Only the current scoped Material and that exact
   // validated answer authorize reading its earlier assistant interpretation.
-  const anchors=this.store.db.prepare("SELECT content_text AS id,item_id AS material_id FROM material_state WHERE kind='material_evidence' AND content_text IN (SELECT value FROM json_each(?)) AND current=0").all(JSON.stringify(ids));
+  const anchors=this.store.db.prepare("SELECT e.content_text AS id,e.item_id AS material_id FROM json_each(?) wanted CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence' WHERE e.current=0").all(JSON.stringify([...new Set(ids)]));
   const declared=new Set<string>();
   for(const materialId of unique(anchors.map(row=>String(row.material_id)))){
    const material=this.materials.get(materialId);if(!material)continue;

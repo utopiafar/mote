@@ -1,5 +1,5 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {setImmediate as yieldEventLoop} from 'node:timers/promises';
+import {yieldTurn as yieldEventLoop} from '../event-loop-yield.js';
 import {dirname,join,resolve} from 'node:path';
 import {AgentYieldError} from '@mote/agent';
 import type {QueryInput} from '@mote/agent';
