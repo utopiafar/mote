@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { resolveCaptureEventTime, type CaptureInput, type CaptureRecord, type EventTimeBasis } from '@mote/shared';
+import { resolveCaptureEventTime, structuredMobileFactSchema, type CaptureInput, type CaptureRecord, type EventTimeBasis, type StructuredMobileFact } from '@mote/shared';
 import type { EvidenceStore as Store } from './evidence-store.js';
 import { localDayUtcBounds, normalizeTimeZone, splitIntervalByLocalDay } from './plugins/insight-dates.js';
 import { ContextReadService, type ContextItemView } from './context-read-service.js';
@@ -87,6 +87,10 @@ export interface NormalizedFact {
   readonly url?: string;
   readonly pageKind?: string;
   readonly adapterId?: string;
+  readonly appVersion?: string;
+  readonly structuredKind?: StructuredMobileFact['kind'];
+  readonly structuredConfidence?: number;
+  readonly structuredFact?: StructuredMobileFact;
   readonly text: string;
   readonly fields?: Record<string, readonly string[]>;
   readonly notification?: NormalizedNotificationFact;
@@ -310,7 +314,33 @@ export function contextItemToNormalizedFact(item: ContextItemView): NormalizedFa
     durationMs?: number;
     appId?: string;
     appName?: string;
+    fields?: unknown;
+    pageKind?: unknown;
+    url?: unknown;
+    appVersion?: unknown;
+    appVersionName?: unknown;
+    structuredKind?: unknown;
+    structuredConfidence?: unknown;
+    structuredFact?: unknown;
+    metadata?: {appVersionName?:unknown};
   };
+  const output = item.outputs?.find(candidate => candidate.kind === 'structured_fact');
+  const metadata = output?.metadata ?? {};
+  const rawFact = metadata.fact ?? payload.structuredFact;
+  const parsedFact=structuredMobileFactSchema.safeParse(rawFact);
+  const structuredFact:StructuredMobileFact|undefined=parsedFact.success?parsedFact.data:undefined;
+  const readFields = (raw:unknown):Record<string,readonly string[]>|undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const entries = Object.entries(raw as Record<string,unknown>).flatMap(([key,value]) => Array.isArray(value) && value.every(entry => typeof entry === 'string') ? [[key,[...value]] as const] : []);
+    return entries.length ? Object.fromEntries(entries) : undefined;
+  };
+  const fields = readFields(metadata.fields) ?? readFields(payload.fields);
+  const stringValue = (...values:unknown[]) => values.find((value):value is string => typeof value === 'string' && value.length > 0);
+  const structuredKind = stringValue(metadata.structuredKind,payload.structuredKind,structuredFact?.kind) as StructuredMobileFact['kind']|undefined;
+  const pageKind = stringValue(metadata.pageKind,payload.pageKind,structuredFact?.kind === 'content_view' ? structuredFact.pageKind : undefined);
+  const url = stringValue(item.uri,metadata.url,payload.url,structuredFact?.kind === 'content_view' ? structuredFact.url : undefined);
+  const appVersion = stringValue(metadata.appVersion,payload.appVersion,payload.appVersionName,payload.metadata?.appVersionName);
+  const confidence = typeof metadata.confidence === 'number' && Number.isFinite(metadata.confidence) ? metadata.confidence : typeof payload.structuredConfidence === 'number' ? payload.structuredConfidence : undefined;
   const sourceRaw = payload.kind ?? (item.modality === 'blob' ? 'file' : item.sourceKind === 'note' ? 'note' : 'screen');
   const durationMs = typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) ? Math.max(0, payload.durationMs) : 0;
   const eventEnd = item.occurredEnd ?? (durationMs > 0 ? new Date(Date.parse(item.occurredAt) + durationMs).toISOString() : item.occurredAt);
@@ -329,8 +359,28 @@ export function contextItemToNormalizedFact(item: ContextItemView): NormalizedFa
     appId: typeof payload.appId === 'string' ? payload.appId : '',
     appName: typeof payload.appName === 'string' ? payload.appName : '',
     windowTitle: item.title,
-    ...(item.uri ? { url: item.uri } : {}),
+    ...(url ? {url} : {}),
+    ...(pageKind ? {pageKind} : {}),
+    ...(appVersion ? {appVersion} : {}),
+    ...(structuredKind ? {structuredKind} : {}),
+    ...(confidence !== undefined ? {structuredConfidence:confidence} : {}),
+    ...(structuredFact ? {structuredFact} : {}),
     text: item.contentText,
+    ...(fields ? {fields} : {}),
+  };
+}
+
+function mergeStructuredProjection(base:NormalizedFact,structured:NormalizedFact|undefined):NormalizedFact{
+  if(!structured)return base;
+  return {
+    ...base,
+    ...(structured.url?{url:structured.url}:{}),
+    ...(structured.pageKind?{pageKind:structured.pageKind}:{}),
+    ...(structured.appVersion?{appVersion:structured.appVersion}:{}),
+    ...(structured.structuredKind?{structuredKind:structured.structuredKind}:{}),
+    ...(structured.structuredConfidence!==undefined?{structuredConfidence:structured.structuredConfidence}:{}),
+    ...(structured.structuredFact?{structuredFact:structured.structuredFact}:{}),
+    ...(structured.fields?{fields:structured.fields}:{}),
   };
 }
 
@@ -454,7 +504,10 @@ export class FactStreamReader {
     for (const id of ids) {
       const record = byId.get(id);
       if (!record) continue;
-      const fact = normalizeCaptureFact(record);
+      const base = normalizeCaptureFact(record);
+      const contextItem = this.contextReader.getById(id,{includeDeleted:true,includePrivacyExcluded:true});
+      const structured = contextItem ? contextItemToNormalizedFact(contextItem) : undefined;
+      const fact=mergeStructuredProjection(base,structured);
       const extra = !fact.text ? hydrated.get(id) : undefined;
       result.push(extra ? { ...fact, text: extra } : fact);
     }
@@ -504,8 +557,10 @@ export class FactStreamReader {
         const record = byId.get(id);
         if (!record) continue;
         const baseFact = normalizeCaptureFact(record);
-        const extra = !baseFact.text ? hydrated.get(id) : undefined;
-        const fact = extra ? { ...baseFact, text: extra } : baseFact;
+        const contextItem=this.contextReader.getById(id,{includeDeleted:true,includePrivacyExcluded:true});
+        const merged=mergeStructuredProjection(baseFact,contextItem?contextItemToNormalizedFact(contextItem):undefined);
+        const extra = !merged.text ? hydrated.get(id) : undefined;
+        const fact = extra ? { ...merged, text: extra } : merged;
         totalMatched++;
         if (dedupeWindowMs > 0 && fact.source !== 'notification' && fact.source !== 'note') {
           const ts = Date.parse(fact.occurredAt);

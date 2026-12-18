@@ -20,6 +20,8 @@ export const ALLOWED_ITEM_OUTPUT_KINDS = [
   'ctx_artifact',
   'perception_result',
   'image_product',
+  'ocr_layout',
+  'structured_fact',
   'file_summary_page',
   'file_snapshot_index',
   'file_snapshot_text',

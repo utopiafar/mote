@@ -1,4 +1,5 @@
 import {uiPageSchema} from './ui-page.js';
+import {rawUiTreeNodeSchema} from './mobile-layout.js';
 import { moteText } from './i18n.js';
 import { z } from 'zod';
 
@@ -66,6 +67,12 @@ export const recordMetadataSchema = z.object({
   ownerDescription:z.string().max(12000).optional(),
   memoryCorrection:z.object({memoryId:z.string().uuid(),domain:z.enum(['personal','coding']),scopeRefs:z.array(memoryScopeRefSchema).max(30),coding:z.object({kind:z.enum(['pitfall','decision','principle','preference']),scope:z.enum(['session','project','shared']),applicability:z.string().max(2000),validation:z.literal('user_confirmed')}).strict().optional()}).strict().optional(),
   uiPage: uiPageSchema.optional(),
+  appVersionName:z.string().max(200).optional(),
+  appVersionCode:z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  activityName:z.string().max(1000).optional(),
+  screenWidth:z.number().int().positive().max(32768).optional(),
+  screenHeight:z.number().int().positive().max(32768).optional(),
+  rawUiTree:rawUiTreeNodeSchema.optional(),
   captureObservation:z.object({id:z.string().uuid(),objectIndex:z.number().int().min(0).max(63).optional(),selected:z.object({duration:z.boolean(),screenshots:z.boolean(),structured:z.boolean()}).strict()}).strict().optional(),
   attachments: z.array(z.string().uuid()).max(10).optional(),
   /** Explicit input provenance, never an assertion of the owner's beliefs. */

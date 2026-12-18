@@ -32,6 +32,7 @@ export interface ContextItemView {
   readonly mime: string | null;
   readonly assetHash: string | null;
   readonly payload: Record<string, unknown>;
+  readonly outputs?: readonly ContextItemOutputView[];
   readonly providerMeta: Record<string, unknown>;
   readonly privacyExcluded: boolean;
   readonly deletedAt: string | null;
@@ -198,6 +199,24 @@ export class ContextReadService {
     this.externalFts = isV2ExternalContentFts(db);
   }
 
+  private attachStructuredFacts(items: ContextItemView[]): ContextItemView[] {
+    if (!items.length || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_outputs'").get()) return items;
+    const byItem = new Map<string, ContextItemOutputView[]>();
+    for (let offset = 0; offset < items.length; offset += 400) {
+      const ids = items.slice(offset, offset + 400).map(item => item.id);
+      const rows = this.db.prepare(
+        "SELECT id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='structured_fact' AND current=1 ORDER BY created_at ASC",
+      ).all(JSON.stringify(ids)) as Array<{id:string;item_id:string;kind:string;revision:string;content_text:string;metadata_json:string;current:number;created_at:string;updated_at:string}>;
+      for (const row of rows) {
+        const output: ContextItemOutputView = {id:row.id,itemId:row.item_id,kind:row.kind,revision:row.revision,contentText:row.content_text,metadata:parseJson<Record<string,unknown>>(row.metadata_json,{}),current:Boolean(row.current),createdAt:row.created_at,updatedAt:row.updated_at};
+        const list = byItem.get(row.item_id) ?? [];
+        list.push(output);
+        byItem.set(row.item_id, list);
+      }
+    }
+    return items.map(item => byItem.has(item.id) ? {...item, outputs:byItem.get(item.id)} : item);
+  }
+
   isBackgroundAuthorized(): boolean {
     if (this.options.isBackgroundAuthorized) return this.options.isBackgroundAuthorized();
     const setting = readAuthSetting(this.db);
@@ -238,7 +257,7 @@ export class ContextReadService {
     if (!options.includeDeleted && row.deleted_at !== null) return undefined;
     if (!options.includePrivacyExcluded && row.privacy_excluded) return undefined;
     if (this.isExcluded(row.source_id, row.device_id, this.excludedSourceIds(options.excludedSourceIds))) return undefined;
-    return mapRow(row, true);
+    return this.attachStructuredFacts([mapRow(row, true)])[0];
   }
 
   query(options: ContextQueryOptions = {}): ContextItemView[] {
@@ -289,7 +308,7 @@ export class ContextReadService {
     ).all(...params, limit, offset) as RawItemRow[];
 
     const filtered = excludedList.length > 500 ? rows.filter(r => !this.isExcluded(r.source_id, r.device_id, excluded)) : rows;
-    return filtered.map(r => mapRow(r, includeText));
+    return this.attachStructuredFacts(filtered.map(r => mapRow(r, includeText)));
   }
 
   queryDay(date: string, timeZone?: string, options: Omit<ContextQueryOptions, 'after' | 'before'> = {}): ContextItemView[] {

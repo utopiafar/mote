@@ -73,12 +73,36 @@ export function buildSpendingPrompt(input: {
   ].join('\n');
 }
 
+export function deterministicSpendingDraft(fact:NormalizedFact):SpendingEntryDraft|undefined {
+  if (!['payment_receipt','order_record'].includes(fact.structuredKind??'')) return undefined;
+  if (fact.structuredConfidence!==undefined&&fact.structuredConfidence<0.8) return undefined;
+  const structured=fact.structuredFact;
+  if (structured&&structured.kind!==fact.structuredKind) return undefined;
+  const status=structured&&'status' in structured?structured.status:fact.fields?.status?.[0];
+  if (status&&/退款|关闭|失败|取消|refund|closed|failed|cancelled/i.test(status)) return undefined;
+  const rawAmount=structured&&'amount' in structured?structured.amount:fact.fields?.amount?.[0];
+  const amount=typeof rawAmount==='number'?rawAmount:Number(String(rawAmount??'').replace(/,/g,''));
+  const merchant=(structured&&'merchant' in structured?structured.merchant:fact.fields?.merchant?.[0])?.trim();
+  const occurredAt=(structured&&'occurredAt' in structured?structured.occurredAt:undefined)??fact.fields?.occurredAt?.[0];
+  if (!Number.isFinite(amount)||amount<=0||!merchant||!occurredAt||!Number.isFinite(Date.parse(occurredAt))) return undefined;
+  const currency=(structured&&'currency' in structured?structured.currency:undefined)??fact.fields?.currency?.[0]??'CNY';
+  const items=structured?.kind==='order_record'?structured.items:fact.fields?.item??[];
+  return {
+    occurredAt:new Date(occurredAt).toISOString(),merchant,itemSummary:items.join('、'),amount,currency:currency.toUpperCase(),category:'other',
+    channel:fact.appName||fact.appId||fact.source,evidenceId:fact.id,evidenceExcerpt:fact.text.replace(/\s+/g,' ').slice(0,180),
+  };
+}
+
 export function createQueryAgentSpendingRunner(
   queryAgent: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>,
 ): SpendingModelRunner {
   return async ({ date, timeZone, locale, facts, executionLane, modelProfileId, evidenceIds, signal }) => {
-    const byId = new Map(facts.map(f => [f.id, f]));
-    const question = buildSpendingPrompt({ date, timeZone, locale, facts });
+    const deterministic=facts.flatMap(fact=>{const draft=deterministicSpendingDraft(fact);return draft?[draft]:[];});
+    const fallbackFacts=facts.filter(fact=>!deterministicSpendingDraft(fact));
+    if (!fallbackFacts.length) return deterministic;
+    const byId = new Map(fallbackFacts.map(f => [f.id, f]));
+    const question = buildSpendingPrompt({ date, timeZone, locale, facts:fallbackFacts });
+    const fallbackEvidenceIds=evidenceIds?.filter(id=>byId.has(id))??fallbackFacts.map(fact=>fact.id);
     const result = await queryAgent(
       {
         question,
@@ -86,7 +110,7 @@ export function createQueryAgentSpendingRunner(
         signal,
         executionLane: executionLane ?? 'interactive',
         ...(modelProfileId ? { modelProfileId } : {}),
-        ...(evidenceIds?.length ? { evidenceIds: [...evidenceIds] } : {}),
+        ...(fallbackEvidenceIds.length ? { evidenceIds:fallbackEvidenceIds } : {}),
         hostRetrieval: 'none',
         hostToolSelection: [],
         responseMode: 'other',
@@ -109,7 +133,7 @@ export function createQueryAgentSpendingRunner(
       'insights',
     );
     const parsed = llmSpendingSchema.parse(extractJsonObject(result.answer));
-    const drafts: SpendingEntryDraft[] = [];
+    const drafts: SpendingEntryDraft[] = [...deterministic];
     for (const tx of parsed.transactions) {
       const fact = byId.get(tx.evidenceId);
       if (!fact) continue;
