@@ -42,6 +42,34 @@ class OemKeepAliveGuideTest {
         }
     }
 
+    @Test fun hyperOs4GuidanceIncludesAllFourNativeStepsInOrder() {
+        val fourSteps = listOf(
+            R.string.stage0_hyperos4_autostart,
+            R.string.stage0_hyperos4_battery,
+            R.string.stage0_hyperos4_popup,
+            R.string.stage0_hyperos4_recents
+        )
+        assertEquals(fourSteps, OemKeepAliveGuide.supplementaryStepResources(OemFamily.XIAOMI, sdkInt = 32))
+        assertEquals(
+            listOf(R.string.stage0_restricted_settings) + fourSteps,
+            OemKeepAliveGuide.supplementaryStepResources(OemFamily.XIAOMI, sdkInt = 33)
+        )
+        for (family in OemFamily.entries.filter { it != OemFamily.XIAOMI }) {
+            assertTrue("HyperOS steps must not appear for $family", OemKeepAliveGuide.supplementaryStepResources(family, sdkInt = 32).isEmpty())
+            assertEquals(listOf(R.string.stage0_restricted_settings), OemKeepAliveGuide.supplementaryStepResources(family, sdkInt = 35))
+        }
+    }
+
+    @Test fun nativeRestrictedSettingsGuidanceStartsAtApi33ForEveryFamily() {
+        for (family in OemFamily.entries) {
+            val before = OemKeepAliveGuide.supplementaryStepResources(family, sdkInt = 32)
+            val atBoundary = OemKeepAliveGuide.supplementaryStepResources(family, sdkInt = 33)
+            assertFalse("API 32 must not add restricted settings for $family", before.contains(R.string.stage0_restricted_settings))
+            assertEquals(listOf(R.string.stage0_restricted_settings) + before, atBoundary)
+            assertEquals(atBoundary, OemKeepAliveGuide.supplementaryStepResources(family, sdkInt = 35))
+        }
+    }
+
     @Test fun configOverviewSummarizesEngineScopeProcessingAndPermissions() {
         val accessibilityConfig = CollectorConfig(
             deviceName = "test-phone",

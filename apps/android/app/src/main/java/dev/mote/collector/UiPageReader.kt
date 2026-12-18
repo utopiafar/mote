@@ -12,7 +12,8 @@ internal data class UiPageReadResult(
     val viewport: AxBounds,
     val masks: List<AxBounds>,
     val occlusions: List<AxBounds>,
-    val truncated: Boolean
+    val truncated: Boolean,
+    val hasPassword: Boolean = false
 )
 
 internal object UiPageReader {
@@ -40,6 +41,7 @@ internal object UiPageReader {
         var chars = 0
         var truncated = false
         var ocrSafe = true
+        var hasPassword = false
         val deadline = SystemClock.elapsedRealtime() + MAX_SCAN_MS
 
         data class VisitOutcome(val axNode: AxNode?, val prunedPrivate: Boolean)
@@ -56,7 +58,9 @@ internal object UiPageReader {
             val isEditable = n.isEditable
             val isDataSensitive = android.os.Build.VERSION.SDK_INT >= 34 && n.isAccessibilityDataSensitive
             val pkg = n.packageName?.toString().orEmpty()
-            val sensitive = isPassword || isEditable || isDataSensitive
+            val privateControl = PrivacyRules.sensitiveControl(n.className?.toString().orEmpty(), n.viewIdResourceName.orEmpty(), n.inputType)
+            hasPassword = hasPassword || isPassword || privateControl || isDataSensitive
+            val sensitive = isPassword || isEditable || isDataSensitive || privateControl
             val crossPackage = pkg != appId
             val maskedOrOccluded = masks.any { Rect.intersects(it, bounds) } || occlusions.any { Rect.intersects(it, bounds) }
 
@@ -169,7 +173,9 @@ internal object UiPageReader {
                 checked = if (safe) n.isChecked else false,
                 selected = if (safe) n.isSelected else false,
                 checkable = if (safe) n.isCheckable else false,
-                children = axChildren
+                children = axChildren,
+                clickable = n.isClickable,
+                scrollable = n.isScrollable
             )
             return VisitOutcome(axNode, childPrunedPrivate || maskedOrOccluded || ownTruncated || !insideViewport)
         }
@@ -193,7 +199,8 @@ internal object UiPageReader {
             viewport = AxBounds(viewport.left, viewport.top, viewport.right, viewport.bottom),
             masks = masks.map { AxBounds(it.left, it.top, it.right, it.bottom) },
             occlusions = occlusions.map { AxBounds(it.left, it.top, it.right, it.bottom) },
-            truncated = truncated
+            truncated = truncated,
+            hasPassword = hasPassword
         )
     }
 }

@@ -27,6 +27,20 @@ object PrivacyRules {
         return null
     }
 
+    internal fun sensitiveControl(className: String, viewId: String, inputType: Int = 0): Boolean {
+        val variation = inputType and 0xfff
+        val passwordInput = variation in setOf(0x81, 0x91, 0xe1, 0x12)
+        val identity = "$className:$viewId".lowercase(java.util.Locale.ROOT)
+        return passwordInput || listOf("password", "passwd", "pwd", "pin_entry", "pay_pin", "payment_pin", "支付密码").any(identity::contains)
+    }
+
+    internal fun calibrationAllowed(packages: Set<String>, excluded: Set<String>, trustworthy: Boolean,
+                                    password: Boolean, secure: Boolean): Boolean {
+        val bankPackages = SuggestedPrivacyExclusions.packages.toSet()
+        return trustworthy && packages.isNotEmpty() && packages.none { it.isBlank() || it in bankPackages } &&
+            !password && !secure && excludedReason(excluded, packages, trustworthy) == null
+    }
+
     fun validateEndpoint(value: String, debugHttp: Boolean, isDebug: Boolean): String {
         val uri = URI(value.trim())
         require(!uri.host.isNullOrBlank() && uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) { MoteI18n.text("输入不含账号、参数或片段的节点 URL") }

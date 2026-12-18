@@ -99,6 +99,15 @@ object SuggestedPrivacyExclusions {
     )
 }
 
+internal object RecommendedNotificationApps {
+    val packages = listOf(
+        "com.tencent.mm", "com.eg.android.AlipayGphone", "com.sankuai.meituan",
+        "com.taobao.taobao", "com.jingdong.app.mall", "com.ss.android.lark",
+        "com.alibaba.android.rimet", "com.android.calendar", "com.google.android.calendar",
+        "com.miui.calendar"
+    )
+}
+
 /** Orthogonal runtime policy decisions for non-screen capture channels. */
 object CapturePolicies {
     fun screenScope(config: CollectorConfig): AppScopePolicy {

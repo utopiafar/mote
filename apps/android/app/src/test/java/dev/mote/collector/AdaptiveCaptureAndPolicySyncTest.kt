@@ -125,7 +125,7 @@ class AdaptiveCaptureAndPolicySyncTest {
         assertFalse(privacyRejected.takeScreenshot)
         assertEquals("channel_or_privacy_blocked", privacyRejected.reason)
 
-        // Dual-capture app (Xiaohongshu) triggers screenshot even with healthy structured text
+        // Legacy dual-capture policy never overrides a committed structured page.
         val dual = AdaptiveScreenshotPolicy.decide(
             AdaptiveScreenshotInput(
                 appId = "com.xingin.xhs",
@@ -138,15 +138,15 @@ class AdaptiveCaptureAndPolicySyncTest {
             ),
             policy
         )
-        assertTrue(dual.takeScreenshot)
-        assertEquals("dual_capture_app", dual.reason)
+        assertFalse(dual.takeScreenshot)
+        assertEquals("structured_sufficient", dual.reason)
 
         // Sparse text triggers screenshot fallback
         val sparse = AdaptiveScreenshotPolicy.decide(
             AdaptiveScreenshotInput(
                 appId = "com.example.canvas",
                 screenshotsSelected = true,
-                outcome = UiPageOutcome.CAPTURED,
+                outcome = UiPageOutcome.EMPTY,
                 structuredTextChars = 15,
                 truncated = false,
                 emptyTree = false,
@@ -176,7 +176,7 @@ class AdaptiveCaptureAndPolicySyncTest {
             AdaptiveScreenshotInput(
                 appId = "com.example.gallery",
                 screenshotsSelected = true,
-                outcome = UiPageOutcome.CAPTURED,
+                outcome = UiPageOutcome.EMPTY,
                 structuredTextChars = 180,
                 truncated = false,
                 emptyTree = false,
@@ -192,7 +192,7 @@ class AdaptiveCaptureAndPolicySyncTest {
             AdaptiveScreenshotInput(
                 appId = "com.xingin.xhs",
                 screenshotsSelected = true,
-                outcome = UiPageOutcome.CAPTURED,
+                outcome = UiPageOutcome.EMPTY,
                 structuredTextChars = 10,
                 truncated = true,
                 emptyTree = false,
