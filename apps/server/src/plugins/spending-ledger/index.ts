@@ -33,7 +33,7 @@ import {
   type InsightAutoRegistration,
 } from '../insight-auto-analyzer.js';
 import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
-import { createQueryAgentSpendingRunner, type SpendingModelRunner } from './analyzer.js';
+import { createQueryAgentSpendingRunner, deterministicSpendingDraft, type SpendingModelRunner } from './analyzer.js';
 import { SpendingLedgerStore } from './store.js';
 
 export interface SpendingLedgerPluginDeps {
@@ -283,9 +283,6 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
       config.onReconfigure(applyConfiguration);
 
       const analyzeDates = async (dates: string[], timeZone: string, force: boolean): Promise<SpendingAnalyzeResponse> => {
-        if (!ctx.motePluginModel.isConfigured()) {
-          throw new StoreError(moteText('模型未配置，可先手动记账。'), 409);
-        }
         const locale = requestLocale.getStore() ?? 'zh-CN';
         abortInFlight();
         const controller = new AbortController();
@@ -307,6 +304,9 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
             if (!dayFacts.length) {
               skippedDates.push(date);
               continue;
+            }
+            if (!ctx.motePluginModel.isConfigured() && dayFacts.some(fact => !deterministicSpendingDraft(fact))) {
+              throw new StoreError(moteText('模型未配置，可先手动记账。'), 409);
             }
             try {
               const drafts = await runner({

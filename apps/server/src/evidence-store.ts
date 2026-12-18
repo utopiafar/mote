@@ -18,6 +18,8 @@ import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-del
 import {exportPortableMaterials,preparePortableMaterials,restorePortableMaterials,portableMaterialEstimate} from './material-portable.js';
 import {CAPTURE_ITEM_SQL,captureItemSql,CAPTURE_ROW_COLS,captureRowCols,deleteItemFts,insertItemFts,SOURCE_REGISTERED_SQL,sourceCaptureCurrentSql,sourceHeadId,sourceVersionId,upsertRegisteredSource} from './unified-storage.js';
 import {DeletionService} from './deletion-service.js';
+import {captureLayoutInput,defaultAppLayoutParserRegistry} from './mobile-layout-parsers/registry.js';
+import {publishMobileLayoutOutputs} from './mobile-layout-parsers/outputs.js';
 
 /** Exact provider-field projection. Original transport JSON stays immutable;
  * all textual readers share this surface and its stable quotation offsets.
@@ -169,6 +171,18 @@ export class EvidenceStore {
       throw error;
     }
   }
+  private normalizeOcrOutput(kind:string,json:string):string|undefined {
+    try {
+      const value=JSON.parse(json) as Record<string,unknown>;
+      if(kind==='perception_result')return JSON.stringify(value);
+      if(kind!=='image_product'||value.kind!=='ocr')return undefined;
+      const transcript=value.payload as {segments?:Array<{text?:unknown}>}|undefined;
+      if(!transcript||!Array.isArray(transcript.segments))return undefined;
+      const text=transcript.segments.map(segment=>typeof segment.text==='string'?segment.text:'').filter(Boolean).join('\n');
+      const {payload:_,...metadata}=value;
+      return JSON.stringify({...metadata,text,transcript});
+    } catch {return undefined;}
+  }
   private assembleRecord(row:Row,metadataOnly:boolean,ocrJson:string|undefined,jobs:Array<{kind:unknown;state:unknown;error:unknown}>,snapshotIndexJson:string|undefined,perceptionEnabled:boolean):CaptureRecord {
     const ocr=ocrJson?JSON.parse(ocrJson):undefined;
     const original=JSON.parse(row.json);
@@ -182,10 +196,10 @@ export class EvidenceStore {
     return this.db.prepare("SELECT json_extract(value,'$.enabled') AS enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled!==0;
   }
   private record(row:Row,metadataOnly=false,enabled?:boolean):CaptureRecord {
-    const ocrRow=this.db.prepare(`SELECT ${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript')":"metadata_json"} json FROM item_outputs WHERE item_id=? AND kind='perception_result' AND revision='ocr' AND current=1`).get(row.id);
+    const ocrRow=this.db.prepare(`SELECT kind,${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript','$.payload')":"metadata_json"} json FROM item_outputs WHERE item_id=? AND current=1 AND ((kind='perception_result' AND revision='ocr') OR (kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr')) ORDER BY CASE kind WHEN 'perception_result' THEN 0 ELSE 1 END LIMIT 1`).get(row.id) as {kind:string;json:string}|undefined;
     const jobs=row.blob_hash?this.db.prepare("SELECT revision AS kind,content_text AS state,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE item_id=? AND kind='perception_job' AND revision='ocr'").all(row.id).map(job=>({kind:job.kind,state:job.state,error:job.error})):[];
     const snapshotIndex=this.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE id=? AND kind='file_snapshot_index'").get(`fsx:${row.id}`);
-    return this.assembleRecord(row,metadataOnly,ocrRow?String(ocrRow.json):undefined,jobs,snapshotIndex?String(snapshotIndex.json):undefined,enabled??this.perceptionEnabled());
+    return this.assembleRecord(row,metadataOnly,ocrRow?this.normalizeOcrOutput(ocrRow.kind,ocrRow.json):undefined,jobs,snapshotIndex?String(snapshotIndex.json):undefined,enabled??this.perceptionEnabled());
   }
   private records(rows:readonly Row[],metadataOnly=false):CaptureRecord[] {
     if(!rows.length)return [];
@@ -196,11 +210,15 @@ export class EvidenceStore {
     const snapshotById=new Map<string,string>();
     const uniqueIds=[...new Set(rows.map(row=>row.id))];
     const blobRowIds=[...new Set(rows.filter(row=>Boolean(row.blob_hash)).map(row=>row.id))];
-    const ocrStmt=this.db.prepare(`SELECT item_id AS capture_id,${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript')":"metadata_json"} json FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_result' AND revision='ocr' AND current=1`);
+    const ocrStmt=this.db.prepare(`SELECT item_id AS capture_id,kind,${metadataOnly?"json_remove(metadata_json,'$.text','$.transcript','$.payload')":"metadata_json"} json FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND current=1 AND ((kind='perception_result' AND revision='ocr') OR (kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr')) ORDER BY CASE kind WHEN 'perception_result' THEN 0 ELSE 1 END`);
     const snapshotStmt=this.db.prepare("SELECT item_id AS capture_id,metadata_json AS json FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='file_snapshot_index'");
     for(let offset=0;offset<uniqueIds.length;offset+=500){
       const chunk=JSON.stringify(uniqueIds.slice(offset,offset+500));
-      for(const row of ocrStmt.all(chunk))ocrById.set(String(row.capture_id),String(row.json));
+      for(const row of ocrStmt.all(chunk) as Array<{capture_id:string;kind:string;json:string}>){
+        if(ocrById.has(String(row.capture_id)))continue;
+        const normalized=this.normalizeOcrOutput(String(row.kind),String(row.json));
+        if(normalized)ocrById.set(String(row.capture_id),normalized);
+      }
       for(const row of snapshotStmt.all(chunk))snapshotById.set(String(row.capture_id),String(row.json));
     }
     if(blobRowIds.length){
@@ -235,7 +253,7 @@ export class EvidenceStore {
     if(range.sources){clauses.push("json_extract(payload_json,'$.source') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sources));}
     if(range.source) {clauses.push("json_extract(payload_json,'$.source') = ?");values.push(range.source);}
     if(range.ocrStatus) {
-      clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM item_outputs pr WHERE pr.item_id=items.id AND pr.kind='perception_result' AND pr.revision='ocr' AND pr.current=1) THEN 'completed' WHEN mote_ocr_status(payload_json)='disabled' AND json_extract(payload_json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM pipeline_work_queue pj WHERE pj.item_id=items.id AND pj.kind='perception_job' AND pj.revision='ocr') THEN (SELECT mote_central_ocr_status(pj.content_text,json_extract(pj.metadata_json,'$.error'),COALESCE((SELECT json_extract(value,'$.enabled') FROM runtime_state WHERE key='perception-effective'),1)) FROM pipeline_work_queue pj WHERE pj.item_id=items.id AND pj.kind='perception_job' AND pj.revision='ocr') ELSE mote_ocr_status(payload_json) END) = ?");
+      clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM item_outputs pr WHERE pr.item_id=items.id AND pr.current=1 AND ((pr.kind='perception_result' AND pr.revision='ocr') OR (pr.kind='image_product' AND json_extract(pr.metadata_json,'$.kind')='ocr'))) THEN 'completed' WHEN mote_ocr_status(payload_json)='disabled' AND json_extract(payload_json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM pipeline_work_queue pj WHERE pj.item_id=items.id AND pj.kind='perception_job' AND pj.revision='ocr') THEN (SELECT mote_central_ocr_status(pj.content_text,json_extract(pj.metadata_json,'$.error'),COALESCE((SELECT json_extract(value,'$.enabled') FROM runtime_state WHERE key='perception-effective'),1)) FROM pipeline_work_queue pj WHERE pj.item_id=items.id AND pj.kind='perception_job' AND pj.revision='ocr') ELSE mote_ocr_status(payload_json) END) = ?");
       values.push(range.ocrStatus);
     }
     if(range.collection==='activity')clauses.push("json_extract(payload_json,'$.privacy.collection') = 'activity'");
@@ -358,6 +376,8 @@ export class EvidenceStore {
       eventTime.effectiveAt,eventTime.effectiveEnd,eventTime.basis,eventTime.basis,obsKey,
       json,status,p.input.privacy?.excluded?1:0,receivedAt,receivedAt,
     );
+    const layoutInput=captureLayoutInput(p.input);
+    if(layoutInput)publishMobileLayoutOutputs(this.db,p.input.id,layoutInput,defaultAppLayoutParserRegistry.parse(layoutInput),receivedAt,['screen','ui_page'].includes(p.input.source));
     onCaptureInserted(this.db,p.input.id);
     bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     if(automatic)this.captureInputReceived?.(p.input);

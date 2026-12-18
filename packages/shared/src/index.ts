@@ -14,6 +14,7 @@ export * from './ingest.js';
 export * from './owner-identity.js';
 export * from './source-presentation.js';
 export * from './metadata.js';
+export * from './mobile-layout.js';
 export * from './imports.js';
 export type { ServerConfiguration, ConfigurationSource, ConfigurationEffect, ConfigFieldMetadata, ConfigDomainView, ConfigServiceView } from './configuration.js';
 

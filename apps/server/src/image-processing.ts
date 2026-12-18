@@ -31,6 +31,8 @@ import type {ModelProcessingAuthority} from './model-processing-authority.js';
 import type {MaterialStore} from './materials.js';
 import {APPLEDOUBLE_REASON,isAppleDouble} from './appledouble.js';
 import type {ModelConnection} from './background-model-authorization.js';
+import {captureLayoutInput,defaultAppLayoutParserRegistry} from './mobile-layout-parsers/registry.js';
+import {MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,publishMobileLayoutOutputs} from './mobile-layout-parsers/outputs.js';
 
 const settingsSchema=imageSettingsSchema;
 export type ImageSettings=z.infer<typeof settingsSchema>;
@@ -522,7 +524,11 @@ export class ImageProcessing {
   onImageProductPublished(db,row.capture_id,nowIso);
   this.processing.completeMediaStep(step.id);
   if(result.kind==='ocr'){
-   const transcript=transcriptSchema.parse(result.payload),text=transcript.segments.map(s=>s.text).join('\n');
+   const transcript=transcriptSchema.parse(result.payload),rawText=transcript.segments.map(s=>s.text).join('\n');
+   const record=this.store.evidence([row.capture_id])[0],layoutInput=record?captureLayoutInput(record,transcript):undefined;
+   const layoutResult=layoutInput?defaultAppLayoutParserRegistry.parse(layoutInput):undefined;
+   const layout=layoutInput&&layoutResult?publishMobileLayoutOutputs(db,row.capture_id,layoutInput,layoutResult,nowIso,row.adapter==='mote.capture-image'):undefined;
+   const text=layoutResult&&layoutResult.confidence>=MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD&&layout?.structuredText?[rawText,layout.structuredText].filter(Boolean).join('\n'):rawText;
    if(row.adapter==='mote.capture-image')this.store.savePerception(row.capture_id,'ocr',{id:randomUUID(),fingerprint:String(step.input.fingerprint),text,transcript,inputHash:row.hash,engine:this.binding(row).applied.profile.processorId,engineVersion:this.processing.runtime.registry.get(this.binding(row).applied.profile.processorId).version,configRevision:this.settings().providerRevision,generatedAt:new Date().toISOString()},false);
    else if(row.adapter==='mote.file-image'){
     const retiredArtifacts=(db.prepare("SELECT id FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='image-text' AND current=1").all(row.capture_id) as {id:string}[]).map(r=>r.id);
@@ -532,7 +538,7 @@ export class ImageProcessing {
     recordUpsertChange(db,row.capture_id,nowIso);
     writeFileTranscriptChunks(this.store,row.capture_id,artifactId,transcript,{kind:'image-text'});invalidateRetiredFileEvidence(this.store,row.capture_id);
     db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.policy_json',?,'$.config_revision',?),updated_at=? WHERE id=? AND kind='file_job'").run(row.policy_json,String(step.input.fingerprint),nowIso,'fj:'+row.capture_id);
-    if(this.processing.files.detail(row.capture_id,false).item.layer==='snapshot'){this.processing.files.saveSnapshotText(row.capture_id,text);this.processing.files.publishSnapshotIndex(row.capture_id,text.length,text.length,this.binding(row).applied.profile.processorId,transcript.coverage==='partial',transcript.warnings);}
+    if(this.processing.files.detail(row.capture_id,false).item.layer==='snapshot'){this.processing.files.saveSnapshotText(row.capture_id,rawText);this.processing.files.publishSnapshotIndex(row.capture_id,rawText.length,rawText.length,this.binding(row).applied.profile.processorId,transcript.coverage==='partial',transcript.warnings);}
    }
   }
   this.store.invalidateConversationAnswers([row.capture_id]);

@@ -15,6 +15,7 @@ import {registerHotwordRoutes} from './hotwords.js';
 import {registerVoiceprintRoutes} from './voiceprints.js';
 import {registerRefinementRoutes} from './transcript-refinement.js';
 import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
+import {registerCalibrationSampleRoutes} from './calibration-samples.js';
 import {queryModelBudget} from './query-model-budget.js';
 import {codexContextCapacity,moteAgentPlugin,resolveTaskBudget} from '@mote/agent';
 import type {ConversationSettings} from '@mote/shared';
@@ -1003,6 +1004,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   await pluginControl.startBuilds();
   registerPluginControlHttp(app,{plugins:pluginCenter,bindings:memoryBindingControl.port,automation:memoryAutomation,uiPagesConfig:()=>({revision:configService.view().revision,pinnedPages:configService.current(uiConfigDomain).pinnedPages}),owner:request=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required for plugin control',403);}});
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
+  registerCalibrationSampleRoutes(app,{dataDir:facts.dataDir,owner:ownerAudioGuard});
   registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard,{
     preview:()=>scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id)).summary,
     reprocess:async()=>{
