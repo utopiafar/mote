@@ -8,6 +8,9 @@ export const CLIMATE_MAP_ROUTE = 'climate-map';
 export const CLIMATE_WEATHERS = ['flow', 'bright', 'calm', 'steady', 'tense', 'drained', 'blank'] as const;
 export type ClimateWeather = (typeof CLIMATE_WEATHERS)[number];
 
+export const CLIMATE_ANALYSIS_STATES = ['analyzed', 'pending', 'unscanned', 'quiet', 'failed'] as const;
+export type ClimateAnalysisState = (typeof CLIMATE_ANALYSIS_STATES)[number];
+
 export const CLIMATE_ACTIVITY_CATEGORIES = ['create', 'collab', 'life', 'chores'] as const;
 export type ClimateActivityCategory = (typeof CLIMATE_ACTIVITY_CATEGORIES)[number];
 
@@ -52,6 +55,7 @@ export interface ClimateDayRecord {
   evidenceCount: number;
   analyzedAt: string | null;
   updatedAt: string;
+  analysisState: ClimateAnalysisState;
 }
 
 export interface ClimateYearDay {
@@ -137,6 +141,18 @@ export interface ClimateAnalyzeResponse {
   analyzed: ClimateDayRecord[];
   skipped: string[];
   failed: Array<{ date: string; reason: string }>;
+}
+
+export interface ClimateMonthEnsureRequest {
+  year: number;
+  month: number;
+}
+
+export interface ClimateMonthEnsureResponse {
+  queuedDates: string[];
+  pendingDates: string[];
+  alreadyAnalyzed: number;
+  modelAuthorized: boolean;
 }
 
 export const DEFAULT_CLIMATE_ACTIVITY_MIX: ClimateActivityMix = Object.freeze({

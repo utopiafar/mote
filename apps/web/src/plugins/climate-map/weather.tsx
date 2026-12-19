@@ -6,7 +6,7 @@ export function weatherName(weather: ClimateWeather): string {
     case 'flow': return moteText('澄晴');
     case 'bright': return moteText('暖阳');
     case 'calm': return moteText('轻雾');
-    case 'steady': return moteText('多云');
+    case 'steady': return moteText('平稳日常');
     case 'tense': return moteText('雷雨');
     case 'drained': return moteText('微雨');
     case 'blank': return moteText('静夜');

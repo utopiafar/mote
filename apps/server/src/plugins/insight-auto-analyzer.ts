@@ -88,6 +88,7 @@ export interface InsightAutoDayPlan {
   readonly inputHash: string;
   readonly evidenceIds: readonly string[];
   readonly ownerLocked?: boolean;
+  readonly analyzed?: boolean;
 }
 
 export interface InsightAutoTarget {
@@ -122,10 +123,24 @@ export interface InsightAutoAnalyzerOptions {
   readonly now?: () => number;
   readonly tickIntervalMs?: number;
   readonly startupDelayMs?: number;
+  readonly dirtyDebounceMs?: number;
+  readonly retryBackoffMs?: number;
+}
+
+export type InsightAutoDateState = 'pending' | 'failed';
+
+export interface InsightAutoEnsureResult {
+  queuedDates: string[];
+  pendingDates: string[];
+  alreadyAnalyzed: number;
+  modelAuthorized: boolean;
 }
 
 const INSIGHT_AUTO_JOB_KIND = 'plugin.insight.analyze';
 const MAX_ENQUEUE_PER_SCAN = 31;
+const MAX_AUTOMATIC_RETRIES = 3;
+const DEFAULT_DIRTY_DEBOUNCE_MS = 2 * 60_000;
+const DEFAULT_RETRY_BACKOFF_MS = 60_000;
 
 /** Shared ExecutionEngine-backed background auto-analyzer for insight plugins.
  * Runs strictly on the background lane with input-fingerprint dedup so
@@ -139,6 +154,11 @@ export class InsightAutoAnalyzer {
   private readonly now: () => number;
   private readonly targets = new Map<string, InsightAutoTarget>();
   private readonly disposeHandler: () => Promise<void>;
+  private readonly dirtyDebounceMs: number;
+  private readonly retryBackoffMs: number;
+  private readonly dirtyDates = new Map<string, Set<string>>();
+  private readonly dirtyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private schemaReady = false;
   private closed = false;
   private timer: (() => void) | null = null;
@@ -151,6 +171,8 @@ export class InsightAutoAnalyzer {
     this.isBackgroundAuthorized = options.isBackgroundAuthorized ?? (() => readBackgroundModelAuthorized(this.db));
     this.enabled = options.enabled ?? true;
     this.now = options.now ?? (() => Date.now());
+    this.dirtyDebounceMs = Math.max(0, options.dirtyDebounceMs ?? DEFAULT_DIRTY_DEBOUNCE_MS);
+    this.retryBackoffMs = Math.max(1, options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS);
 
     this.disposeHandler = this.executor.register({
       kind: INSIGHT_AUTO_JOB_KIND,
@@ -197,6 +219,9 @@ export class InsightAutoAnalyzer {
           if (error instanceof ProviderFailure && error.details.code === 'background_model_authorization_required') {
             throw new ExecutionFailure('waiting', 'background_model_authorization_required', error.details.retryAfterMs ?? 60_000);
           }
+          const finalTransient = step.attempts >= EXECUTION_POLICIES.modelCall.maxAttempts && (!(error instanceof ProviderFailure) || error.details.category === 'transient');
+          const permanent = error instanceof ExecutionFailure && error.category === 'permanent';
+          if (finalTransient || permanent) this.deferFailedStep(pluginId, date, step.id);
           throw error;
         }
       },
@@ -251,6 +276,11 @@ export class InsightAutoAnalyzer {
       CREATE TABLE IF NOT EXISTS plugin_insight_auto_runs (
         plugin_id TEXT PRIMARY KEY,
         last_scan_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS plugin_insight_auto_retries (
+        step_id TEXT PRIMARY KEY,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER NOT NULL DEFAULT 0
       );
     `);
     this.schemaReady = true;
@@ -313,14 +343,66 @@ export class InsightAutoAnalyzer {
     return total;
   }
 
+  markDirtyDates(dates: readonly string[]): void {
+    if (!this.enabled || this.closed) return;
+    for (const pluginId of this.targets.keys()) this.markTargetDirty(pluginId, dates);
+  }
+
+  notifyContentChanged(occurredAt: readonly string[]): void {
+    if (!this.enabled || this.closed || !occurredAt.length) return;
+    for (const [pluginId, target] of this.targets) {
+      void (async () => {
+        if (!target.isActive() || !target.getAutoConfig().autoAnalyze) return;
+        const timeZone = normalizeTimeZone(await target.resolveTimeZone());
+        const dates = [...new Set(occurredAt.map(value => localDateKey(value, timeZone)).filter(Boolean))];
+        const today = localDateKey(new Date(this.now()), timeZone);
+        const earliest = shiftDateKey(today, -(Math.max(1, Math.min(365, target.getAutoConfig().backfillDays)) - 1));
+        const eligible = dates.filter(date => date >= earliest && date <= today);
+        if (eligible.length) this.scheduleDirtyScan(pluginId, eligible);
+      })().catch(() => {});
+    }
+  }
+
+  private markTargetDirty(pluginId: string, dates: readonly string[]): void {
+    const target = this.targets.get(pluginId);
+    if (!target) return;
+    void (async () => {
+      if (!target.isActive() || !target.getAutoConfig().autoAnalyze) return;
+      const timeZone = normalizeTimeZone(await target.resolveTimeZone());
+      const today = localDateKey(new Date(this.now()), timeZone);
+      const earliest = shiftDateKey(today, -(Math.max(1, Math.min(365, target.getAutoConfig().backfillDays)) - 1));
+      const eligible = dates.filter(date => date >= earliest && date <= today);
+      if (eligible.length) this.scheduleDirtyScan(pluginId, eligible);
+    })().catch(() => {});
+  }
+
+  private scheduleDirtyScan(pluginId: string, dates: readonly string[]): void {
+    if (this.closed) return;
+    let pending = this.dirtyDates.get(pluginId);
+    if (!pending) {
+      pending = new Set<string>();
+      this.dirtyDates.set(pluginId, pending);
+    }
+    for (const date of dates) pending.add(date);
+    const prior = this.dirtyTimers.get(pluginId);
+    if (prior) clearTimeout(prior);
+    const timer = setTimeout(() => {
+      this.dirtyTimers.delete(pluginId);
+      const batch = [...(this.dirtyDates.get(pluginId) ?? [])];
+      this.dirtyDates.delete(pluginId);
+      if (batch.length) void this.scanDates(pluginId, batch, true).catch(() => {});
+    }, this.dirtyDebounceMs);
+    timer.unref();
+    this.dirtyTimers.set(pluginId, timer);
+  }
+
   /** Scan one insight plugin across its configured `backfillDays` window (default 30 days). */
   async scanPlugin(pluginId: string, forceScan = false): Promise<number> {
     if (this.closed) return 0;
     const target = this.targets.get(pluginId);
     if (!target || !target.isActive()) return 0;
     const cfg = target.getAutoConfig();
-    if (!cfg.autoAnalyze) return 0;
-    if (!this.isModelConfigured()) return 0;
+    if (!cfg.autoAnalyze || !this.isModelConfigured()) return 0;
 
     this.ensureSchema();
     const nowMs = this.now();
@@ -329,50 +411,160 @@ export class InsightAutoAnalyzer {
         .prepare('SELECT last_scan_at FROM plugin_insight_auto_runs WHERE plugin_id = ?')
         .get(pluginId) as { last_scan_at?: number } | undefined;
       const intervalMs = cfg.autoAnalyzeIntervalHours * 3600_000;
-      if (lastRow?.last_scan_at && nowMs - lastRow.last_scan_at < intervalMs) {
-        return 0;
-      }
+      if (lastRow?.last_scan_at && nowMs - lastRow.last_scan_at < intervalMs) return 0;
     }
 
     const timeZone = normalizeTimeZone(await target.resolveTimeZone());
-    if (this.closed || !target.isActive()) return 0;
     const today = localDateKey(new Date(nowMs), timeZone);
     const totalDays = Math.max(1, Math.min(365, cfg.backfillDays));
-    let enqueued = 0;
-    const operationId = `insight-auto:${pluginId}:${today}`;
-
-    for (let offset = 0; offset < totalDays && enqueued < MAX_ENQUEUE_PER_SCAN; offset++) {
-      if (this.closed || !target.isActive()) break;
-      const date = offset === 0 ? today : shiftDateKey(today, -offset);
-      const plan = await target.planDay(date, timeZone);
-      if (!plan.hasEvidence || plan.ownerLocked) continue;
-      if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) continue;
-      const digest = createHash('sha256').update(`${pluginId}:${date}:${plan.inputHash}`).digest('hex').slice(0, 24);
-      const stepId = `insight-auto:${digest}`;
-      const existing = this.executor.get(stepId);
-      if (existing && (existing.state === 'waiting' || existing.state === 'running' || existing.state === 'succeeded')) {
-        continue;
-      }
-      if (existing) continue;
-      this.executor.enqueue(
-        operationId,
-        INSIGHT_AUTO_JOB_KIND,
-        { pluginId, date, timeZone, inputHash: plan.inputHash },
-        { id: stepId },
-      );
-      enqueued++;
-    }
-
+    const dates = Array.from({ length: totalDays }, (_, offset) => offset === 0 ? today : shiftDateKey(today, -offset));
+    const result = await this.scanDates(pluginId, dates, false);
     this.db.prepare(`
       INSERT INTO plugin_insight_auto_runs (plugin_id, last_scan_at)
       VALUES (?, ?)
       ON CONFLICT(plugin_id) DO UPDATE SET last_scan_at = excluded.last_scan_at
     `).run(pluginId, nowMs);
+    return result.queuedDates.length;
+  }
 
-    if (enqueued > 0) {
-      void this.executor.tick().catch(() => {});
+  async ensureDates(pluginId: string, dates: readonly string[]): Promise<InsightAutoEnsureResult> {
+    const target = this.targets.get(pluginId);
+    const modelAuthorized = this.isModelConfigured() && this.isBackgroundAuthorized();
+    if (!modelAuthorized) return { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: false };
+    if (this.closed || !target || !target.isActive() || !target.getAutoConfig().autoAnalyze) {
+      return { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: true };
     }
-    return enqueued;
+    return this.scanDates(pluginId, dates, false, true);
+  }
+
+  private async scanDates(pluginId: string, dates: readonly string[], restrictBackfill: boolean, onlyUnscanned = false): Promise<InsightAutoEnsureResult> {
+    const target = this.targets.get(pluginId);
+    const modelAuthorized = this.isModelConfigured() && this.isBackgroundAuthorized();
+    if (this.closed || !target || !target.isActive() || !target.getAutoConfig().autoAnalyze || !this.isModelConfigured()) {
+      return { queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized };
+    }
+    this.ensureSchema();
+    const timeZone = normalizeTimeZone(await target.resolveTimeZone());
+    const today = localDateKey(new Date(this.now()), timeZone);
+    const earliest = shiftDateKey(today, -(Math.max(1, Math.min(365, target.getAutoConfig().backfillDays)) - 1));
+    const queuedDates: string[] = [];
+    const pendingDates: string[] = [];
+    let alreadyAnalyzed = 0;
+    const dateStates = onlyUnscanned ? this.getDateStates(pluginId, dates) : new Map<string, InsightAutoDateState>();
+
+    for (const date of [...new Set(dates)].slice(0, MAX_ENQUEUE_PER_SCAN)) {
+      if (this.closed || !target.isActive()) break;
+      if (restrictBackfill && (date < earliest || date > today)) continue;
+      const dateState = dateStates.get(date);
+      if (dateState === 'pending') {
+        pendingDates.push(date);
+        continue;
+      }
+      if (dateState === 'failed') continue;
+      const plan = await target.planDay(date, timeZone);
+      if (!plan.hasEvidence) continue;
+      if (plan.ownerLocked || onlyUnscanned && plan.analyzed) {
+        alreadyAnalyzed++;
+        continue;
+      }
+      if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) {
+        alreadyAnalyzed++;
+        continue;
+      }
+      const digest = createHash('sha256').update(`${pluginId}:${date}:${plan.inputHash}`).digest('hex').slice(0, 24);
+      const stepId = `insight-auto:${digest}`;
+      const existing = this.executor.get(stepId);
+      if (existing?.state === 'waiting' || existing?.state === 'running') {
+        pendingDates.push(date);
+        continue;
+      }
+      if (existing?.state === 'succeeded' || existing && existing.state !== 'failed') continue;
+      if (existing?.state === 'failed') {
+        const retry = await this.retryFailedStep(pluginId, date, stepId);
+        if (retry === 'queued') queuedDates.push(date);
+        continue;
+      }
+      this.executor.enqueue(
+        `insight-auto:${pluginId}:${today}`,
+        INSIGHT_AUTO_JOB_KIND,
+        { pluginId, date, timeZone, inputHash: plan.inputHash },
+        { id: stepId },
+      );
+      queuedDates.push(date);
+    }
+    if (queuedDates.length) void this.executor.tick().catch(() => {});
+    return { queuedDates, pendingDates, alreadyAnalyzed, modelAuthorized };
+  }
+
+  private async retryFailedStep(pluginId: string, date: string, stepId: string): Promise<'queued' | 'scheduled' | 'exhausted'> {
+    this.ensureSchema();
+    const nowMs = this.now();
+    const existing = this.db.prepare('SELECT retry_count, next_retry_at FROM plugin_insight_auto_retries WHERE step_id = ?').get(stepId) as { retry_count: number; next_retry_at: number } | undefined;
+    const retryCount = Number(existing?.retry_count ?? 0);
+    if (retryCount >= MAX_AUTOMATIC_RETRIES) return 'exhausted';
+    if (!existing || existing.next_retry_at === 0) {
+      this.deferFailedStep(pluginId, date, stepId);
+      return 'scheduled';
+    }
+    if (nowMs < existing.next_retry_at) {
+      this.scheduleRetry(pluginId, date, stepId, existing.next_retry_at);
+      return 'scheduled';
+    }
+    this.db.prepare('UPDATE plugin_insight_auto_retries SET retry_count = ?, next_retry_at = 0 WHERE step_id = ?').run(retryCount + 1, stepId);
+    this.executor.retry(stepId, true);
+    return 'queued';
+  }
+
+  private deferFailedStep(pluginId: string, date: string, stepId: string): void {
+    if (this.closed) return;
+    this.ensureSchema();
+    const existing = this.db.prepare('SELECT retry_count, next_retry_at FROM plugin_insight_auto_retries WHERE step_id = ?').get(stepId) as { retry_count: number; next_retry_at: number } | undefined;
+    const retryCount = Number(existing?.retry_count ?? 0);
+    if (retryCount >= MAX_AUTOMATIC_RETRIES) return;
+    const nextRetryAt = existing?.next_retry_at || this.now() + this.retryBackoffMs * 2 ** retryCount;
+    this.db.prepare(`
+      INSERT INTO plugin_insight_auto_retries(step_id, retry_count, next_retry_at) VALUES(?, ?, ?)
+      ON CONFLICT(step_id) DO UPDATE SET next_retry_at = excluded.next_retry_at
+    `).run(stepId, retryCount, nextRetryAt);
+    this.scheduleRetry(pluginId, date, stepId, nextRetryAt);
+  }
+
+  private scheduleRetry(pluginId: string, date: string, stepId: string, at: number): void {
+    const prior = this.retryTimers.get(stepId);
+    if (prior) clearTimeout(prior);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(stepId);
+      if (!this.closed) void this.scanDates(pluginId, [date], false).catch(() => {});
+    }, Math.max(0, at - this.now()));
+    timer.unref();
+    this.retryTimers.set(stepId, timer);
+  }
+
+  getDateStates(pluginId: string, dates: readonly string[]): ReadonlyMap<string, InsightAutoDateState> {
+    const states = new Map<string, InsightAutoDateState>();
+    if (!dates.length) return states;
+    const sorted = [...dates].sort();
+    const rows = this.db.prepare(`
+      SELECT id, state, input FROM jobs
+      WHERE kind = ? AND json_extract(input, '$.pluginId') = ?
+        AND json_extract(input, '$.date') BETWEEN ? AND ?
+      ORDER BY rowid ASC
+    `).all(INSIGHT_AUTO_JOB_KIND, pluginId, sorted[0], sorted[sorted.length - 1]) as Array<{ id: string; state: string; input: string }>;
+    const wanted = new Set(dates);
+    const latest = new Map<string, { id: string; state: string }>();
+    for (const row of rows) {
+      const date = String((JSON.parse(row.input) as { date?: unknown }).date ?? '');
+      if (wanted.has(date)) latest.set(date, { id: row.id, state: row.state });
+    }
+    const hasRetries = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_insight_auto_retries'").get());
+    for (const [date, step] of latest) {
+      if (step.state === 'waiting' || step.state === 'running') states.set(date, 'pending');
+      if (step.state === 'failed' && hasRetries) {
+        const retry = this.db.prepare('SELECT retry_count FROM plugin_insight_auto_retries WHERE step_id = ?').get(step.id) as { retry_count?: number } | undefined;
+        if (Number(retry?.retry_count ?? 0) >= MAX_AUTOMATIC_RETRIES) states.set(date, 'failed');
+      }
+    }
+    return states;
   }
 
   async close(): Promise<void> {
@@ -386,6 +578,11 @@ export class InsightAutoAnalyzer {
       clearTimeout(this.startupTimer);
       this.startupTimer = null;
     }
+    for (const timer of this.dirtyTimers.values()) clearTimeout(timer);
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.dirtyTimers.clear();
+    this.retryTimers.clear();
+    this.dirtyDates.clear();
     this.targets.clear();
     await this.disposeHandler();
   }

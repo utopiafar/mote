@@ -9,6 +9,11 @@ import {
   type ProjectionScope,
 } from './projection-revisions.js';
 
+export interface ContentChangedEvent {
+  readonly occurredAt?:readonly string[];
+  readonly materialIds?:readonly string[];
+}
+
 export interface ItemUpdatedEvent {
   readonly materialId?:string;
   readonly captureId?:string;
@@ -60,6 +65,7 @@ export interface AuthorityChangedEvent {
 }
 
 export type InvalidationEventMap={
+  contentChanged:ContentChangedEvent;
   itemUpdated:ItemUpdatedEvent;
   itemAnnotated:ItemAnnotatedEvent;
   sourceAnnotated:SourceAnnotatedEvent;
@@ -126,6 +132,10 @@ export class InvalidationCoordinator {
     if(this.db&&scopes.length)bumpProjectionRevision(this.db,...scopes);
     this.emit('authorityChanged',{domain,version:this.authority});
     return this.authority;
+  }
+
+  onContentChanged(event:ContentChangedEvent):void{
+    this.emit('contentChanged',event);
   }
 
   onItemUpdated(event:ItemUpdatedEvent):void{

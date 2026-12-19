@@ -13,6 +13,7 @@ import {
   type ClimateDayRecord,
   type ClimateMonthResponse,
   type ClimateMapSettings,
+  type ClimateMonthEnsureResponse,
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
 import { StoreError, type EvidenceStore } from '../../evidence-store.js';
@@ -57,6 +58,11 @@ const monthQuerySchema = z.object({
   month: z.coerce.number().int().min(1).max(12),
   tz: z.string().max(80).optional(),
 });
+
+const monthEnsureBodySchema = z.object({
+  year: z.number().int().min(1970).max(2100),
+  month: z.number().int().min(1).max(12),
+}).strict();
 
 const yearQuerySchema = z.object({
   year: z.coerce.number().int().min(1970).max(2100),
@@ -156,6 +162,7 @@ function climateConfigurationFields(): PluginConfigurationField[] {
 
 interface ClimateMapController {
   getMonth(query: z.infer<typeof monthQuerySchema>): Promise<ClimateMonthResponse>;
+  ensureMonth(body: z.infer<typeof monthEnsureBodySchema>): Promise<ClimateMonthEnsureResponse>;
   getYear(query: z.infer<typeof yearQuerySchema>): Promise<ClimateYearResponse>;
   getDay(date: string, tz?: string): Promise<ClimateDayRecord>;
   upsertOwnerDay(date: string, body: z.infer<typeof dayPatchSchema>): Promise<ClimateDayRecord>;
@@ -184,6 +191,12 @@ export function createClimateMapRouteRegistration(routes: MotePluginRoutesServic
         routes.ownerGuard(request);
         const query = monthQuerySchema.parse(request.query);
         return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).getMonth(query);
+      });
+
+      app.post('/api/climate-map/month/ensure', async (request): Promise<ClimateMonthEnsureResponse> => {
+        routes.ownerGuard(request);
+        const body = monthEnsureBodySchema.parse(request.body ?? {});
+        return routes.requireController<ClimateMapController>(CLIMATE_MAP_PLUGIN_ID).ensureMonth(body);
       });
 
       app.get('/api/climate-map/year', async (request): Promise<ClimateYearResponse> => {
@@ -290,6 +303,7 @@ export function createClimateMapCordisPlugin(overrides?: {
           return {
             hasEvidence: dayCtx.promptLines.length > 0,
             ownerLocked: existing?.source === 'owner',
+            analyzed: Boolean(existing && existing.weather !== 'blank'),
             evidenceIds,
             inputHash: hashInsightInputs([
               settings.sources,
@@ -411,6 +425,14 @@ export function createClimateMapCordisPlugin(overrides?: {
         return { analyzed, skipped, failed };
       };
 
+      const applyAnalysisStates = (days: ClimateDayRecord[]): ClimateDayRecord[] => {
+        const states = ctx.motePluginJobs.insightDateStates(CLIMATE_MAP_PLUGIN_ID, days.map(day => day.date));
+        return days.map(day => {
+          const state = states.get(day.date);
+          return state ? { ...day, analysisState: state } : day;
+        });
+      };
+
       const controller: ClimateMapController = {
         async getMonth(query) {
           const data = await dataStore.getMonth(query.year, query.month, query.tz);
@@ -420,7 +442,7 @@ export function createClimateMapCordisPlugin(overrides?: {
             timeZone: data.timeZone,
             today: data.today,
             modelConfigured: ctx.motePluginModel.isConfigured(),
-            days: data.days,
+            days: applyAnalysisStates(data.days),
             summary: {
               recordedDays: data.recordedDays,
               blankDays: data.blankDays,
@@ -431,6 +453,12 @@ export function createClimateMapCordisPlugin(overrides?: {
               counts: data.counts,
             },
           };
+        },
+        async ensureMonth(body) {
+          const settings = await dataStore.getSettings();
+          const today = localDateKey(new Date(), settings.timeZone);
+          const dates = monthDateKeys(body.year, body.month).filter(date => date <= today);
+          return ctx.motePluginJobs.ensureInsightDates(CLIMATE_MAP_PLUGIN_ID, dates);
         },
         async getYear(query) {
           const data = await dataStore.getYear(query.year, query.tz);
@@ -449,7 +477,10 @@ export function createClimateMapCordisPlugin(overrides?: {
             },
           };
         },
-        getDay: (date, tz) => dataStore.getDay(date, tz),
+        async getDay(date, tz) {
+          const day = await dataStore.getDay(date, tz);
+          return applyAnalysisStates([day])[0]!;
+        },
         upsertOwnerDay: (date, body) => dataStore.upsertOwnerDay(date, body, body.timeZone),
         confirmDay: (date, tz) => dataStore.confirmDay(date, tz),
         async analyze(body) {

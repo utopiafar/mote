@@ -968,6 +968,23 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     enabled:dependencies?.backgroundWorker!==false,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
+  const notifyInsightCaptures=(ids:readonly string[])=>{
+    if(!ids.length)return;
+    const rows=store.db.prepare("SELECT context_at FROM items WHERE kind='capture' AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...new Set(ids)])) as Array<{context_at:string|null}>;
+    insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at).filter((value):value is string=>Boolean(value)));
+  };
+  resources.defer(store.onEvidenceInvalidated((ids,deleted)=>{if(ids&&!deleted)notifyInsightCaptures(ids);}));
+  resources.defer(invalidation.subscribe('itemUpdated',event=>{if(event.captureId)notifyInsightCaptures([event.captureId]);}));
+  resources.defer(invalidation.subscribe('contentChanged',event=>{
+    if(event.occurredAt?.length)insightAutoAnalyzer.notifyContentChanged(event.occurredAt);
+    if(event.materialIds?.length){
+      const rows=store.db.prepare(`SELECT DISTINCT i.context_at FROM items i
+        JOIN evidence_links e ON e.target_type='capture' AND e.target_id='capture:'||i.id
+        WHERE e.owner_type='material_rev' AND json_extract(e.metadata_json,'$.material_id') IN (SELECT value FROM json_each(?))`)
+        .all(JSON.stringify([...new Set(event.materialIds)])) as Array<{context_at:string|null}>;
+      insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at).filter((value):value is string=>Boolean(value)));
+    }
+  }));
   pluginCenter.onPluginStall=(pluginId,durationMs,label)=>{
     diagnostics.record('request.event_loop_stall',{category:'timeout',reason:'plugin_sync_stall',problem:`${pluginId}:${label}`,durationMs:Math.round(durationMs)},'warn');
   };

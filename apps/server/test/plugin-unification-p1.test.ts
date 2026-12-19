@@ -292,11 +292,9 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
   }
 
   // Insert one recent note (2 days ago, inside 30d backfill) and one old note (45 days ago, outside 30d backfill)
-  const insertNote = (atIso: string, text: string) => {
+  const insertNote = async (atIso: string, text: string) => {
     const id = randomUUID();
-    node.store.db.prepare(
-      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
-    ).run(id, 'mac-1', atIso, atIso, JSON.stringify({
+    await node.store.ingest({
       id,
       deviceId: 'mac-1',
       deviceName: 'Mac',
@@ -306,18 +304,17 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
       appName: 'Notes',
       windowTitle: 'Daily Note',
       capturedAt: atIso,
-      receivedAt: atIso,
       durationMs: 0,
       ocrText: text,
       privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' },
-    }), `fp-${id}`, null, null, 'indexed');
+    });
     return id;
   };
 
   const recentIso = new Date(Date.now() - 2 * 86400_000).toISOString();
   const oldIso = new Date(Date.now() - 45 * 86400_000).toISOString();
-  insertNote(recentIso, 'Deep focus day working on architecture.');
-  insertNote(oldIso, 'Old note beyond 30 day default backfill window.');
+  await insertNote(recentIso, 'Deep focus day working on architecture.');
+  await insertNote(oldIso, 'Old note beyond 30 day default backfill window.');
 
   const drainAuto = async () => {
     const ids = node.executor.list({ kind: 'plugin.insight.analyze' }).items.map(s => s.id);
@@ -353,7 +350,7 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
   assert.equal(secondScan, 0, 'unchanged day is skipped by input-fingerprint dedup');
 
   // 4. Adding a new note on that same day changes the input fingerprint and triggers re-analysis!
-  insertNote(recentIso, 'Evening reflection: wrapped up the milestone.');
+  await insertNote(recentIso, 'Evening reflection: wrapped up the milestone.');
   const thirdScan = await node.insightAutoAnalyzer.scanPlugin(CLIMATE_MAP_PLUGIN_ID, true);
   assert.equal(thirdScan, 1, 'changed input fingerprint triggers fresh background analysis');
   await drainAuto();

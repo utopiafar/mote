@@ -5,6 +5,7 @@ import {
   type ClimateActivityCategory,
   type ClimateActivityItem,
   type ClimateActivityMix,
+  type ClimateAnalysisState,
   type ClimateDayPatch,
   type ClimateDayRecord,
   type ClimateEvidenceItem,
@@ -449,7 +450,13 @@ export class ClimateMapStore {
       evidenceCount,
       analyzedAt: null,
       updatedAt: '',
+      analysisState: evidenceCount > 0 ? 'unscanned' : 'quiet',
     };
+  }
+
+  private storedRecord(stored: StoredClimateDay, evidenceCount: number, evidence: ClimateEvidenceItem[] = []): ClimateDayRecord {
+    const analysisState: ClimateAnalysisState = stored.weather !== 'blank' ? 'analyzed' : evidenceCount > 0 ? 'unscanned' : 'quiet';
+    return { ...stored, evidence, evidenceCount, analysisState };
   }
 
   async getDay(date: string, timeZone?: string): Promise<ClimateDayRecord> {
@@ -458,11 +465,7 @@ export class ClimateMapStore {
     const stored = await this.getStoredDay(date);
     const ctx = await this.gatherDayContext(date, tz, settings.sources);
     if (!stored) return this.emptyRecord(date, ctx.totalEvidenceCount, ctx.evidence);
-    return {
-      ...stored,
-      evidence: ctx.evidence,
-      evidenceCount: ctx.totalEvidenceCount,
-    };
+    return this.storedRecord(stored, ctx.totalEvidenceCount, ctx.evidence);
   }
 
   async getMonth(year: number, month: number, timeZone?: string): Promise<{
@@ -504,7 +507,7 @@ export class ClimateMapStore {
       const evCount = evidenceCounts.get(date) ?? 0;
       const existing = stored.get(date);
       const record: ClimateDayRecord = existing
-        ? { ...existing, evidence: [], evidenceCount: evCount }
+        ? this.storedRecord(existing, evCount)
         : this.emptyRecord(date, evCount);
 
       if (date <= today) {
@@ -635,14 +638,14 @@ export class ClimateMapStore {
         summary: '',
         highlight: null,
         ownerNote: patch.ownerNote !== undefined ? patch.ownerNote.trim() : (existing?.ownerNote ?? ''),
-        source: 'empty',
+        source: 'owner',
         activityMix: { ...DEFAULT_CLIMATE_ACTIVITY_MIX },
         activities: [],
         analyzedAt: existing?.analyzedAt ?? null,
         updatedAt: now,
       };
       await this.saveStored(blankRecord);
-      return { ...blankRecord, evidence: ctx.evidence, evidenceCount: ctx.totalEvidenceCount };
+      return this.storedRecord(blankRecord, ctx.totalEvidenceCount, ctx.evidence);
     }
 
     const defaults = WEATHER_DEFAULTS[weather];
@@ -679,7 +682,7 @@ export class ClimateMapStore {
       updatedAt: now,
     };
     await this.saveStored(saved);
-    return { ...saved, evidence: ctx.evidence, evidenceCount: ctx.totalEvidenceCount };
+    return this.storedRecord(saved, ctx.totalEvidenceCount, ctx.evidence);
   }
 
   async confirmDay(date: string, timeZone?: string): Promise<ClimateDayRecord> {

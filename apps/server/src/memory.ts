@@ -541,7 +541,8 @@ export class MemoryStore {
       for(const relation of m.relations??[]){const target=this.get(relation.memoryId);if(target.status==='stale'||target.supersededBy||target.fingerprint!==relation.fingerprint||target.version!==relation.version||target.evidenceIds.some(id=>!this.isCurrentEvidence(id)))throw new StoreError('Related memory changed; review the relationship again',409);
         if(relation.kind==='supersedes'){target.supersededBy=m.id;target.supersededAt=m.validFrom??m.reviewReceipt?.contextTime??at;target.version=target.version+1;target.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,target.id,target,target.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id:target.id,tier:upd.tier}]);this.invalidateInterpretation(target.id);}
       }
-      m.status='published';m.version=m.version+1;m.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,id,m,m.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);if(own)this.store.db.exec('COMMIT');return m;
+      m.status='published';m.version=m.version+1;m.updatedAt=at;const upd=updateMemoryRowJson(this.store.db,id,m,m.createdAt);if(upd.changes>0)onMemoriesUpdated(this.store.db,[{id,tier:upd.tier}]);bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);if(own)this.store.db.exec('COMMIT');
+      this.store.invalidation.onContentChanged({occurredAt:[m.eventTime?.start??m.validFrom??m.createdAt]});return m;
     }catch(error){if(own){if(this.store.db.isTransaction){this.store.db.exec('ROLLBACK');}}throw error;}
   }
   /** An explicit owner correction is original user evidence, never an automatic model overwrite. */
