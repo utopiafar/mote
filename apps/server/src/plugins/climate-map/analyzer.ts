@@ -66,6 +66,14 @@ function extractJsonObject(raw: string): unknown {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
+function parseSynthesis(raw: string, evidenceCount: number): z.infer<typeof synthesisSchema> {
+  const parsed = synthesisSchema.parse(extractJsonObject(raw));
+  if (evidenceCount > 0 && parsed.weather === 'blank') {
+    throw new Error('blank is only valid when evidenceCount is zero; use steady for ordinary days without a clear emotional signal');
+  }
+  return parsed;
+}
+
 export function buildClimatePrompt(input: {
   date: string;
   timeZone: string;
@@ -83,10 +91,12 @@ export function buildClimatePrompt(input: {
     '- flow: deep focus, creative momentum, clear progress',
     '- bright: joyful, upbeat, rewarding highlights',
     '- calm: restful, relaxed, recharging',
-    '- steady: routine, balanced, ordinary progress',
+    '- steady: real life/work/study/code/meeting evidence with no clear emotional high or low; give an objective, gentle routine summary',
     '- tense: overloaded, fragmented by meetings, high stress or urgent firefighting',
     '- drained: low energy, tired, recovering from fatigue',
-    '- blank: too little evidence to infer a state honestly',
+    '- blank: only when there is genuinely zero evidence or the owner manually cleared the day',
+    '',
+    'HONESTY RULE: When evidence exists but emotions are neutral or unclear, choose steady. Never invent happiness, anxiety, or other emotions, and never use blank for a day with evidence.',
     '',
     'TIME ATTRIBUTION RULE:',
     '- Items tagged `[added on this date, original event date unknown]` were imported or added on this day without a verified occurrence date; you may note organizing/importing files if relevant, but NEVER treat their historical contents as events that happened on this day.',
@@ -130,7 +140,7 @@ export function createQueryAgentClimateRunner(
         },
         validateOutput: answer => {
           try {
-            synthesisSchema.parse(extractJsonObject(answer.answer));
+            parseSynthesis(answer.answer, context.totalEvidenceCount);
           } catch (error) {
             return {
               code: 'climate_map_invalid_json',
@@ -142,7 +152,7 @@ export function createQueryAgentClimateRunner(
       'insight',
       'insights',
     );
-    const parsed = synthesisSchema.parse(extractJsonObject(result.answer));
+    const parsed = parseSynthesis(result.answer, context.totalEvidenceCount);
     return {
       weather: parsed.weather,
       keyword: parsed.keyword,

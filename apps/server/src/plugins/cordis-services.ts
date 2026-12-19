@@ -9,7 +9,7 @@ import type { FactStreamReader } from '../fact-stream.js';
 import type { FeatureRoute } from '../features/index.js';
 import type { ServerRouteRegistry } from '../foundation.js';
 import type { BundledCordisConfig, PluginConnectorHost, PluginOutboundHost } from '../plugin-center.js';
-import type { InsightAutoAnalyzer, InsightAutoRegistration, InsightAutoTarget } from './insight-auto-analyzer.js';
+import type { InsightAutoAnalyzer, InsightAutoDateState, InsightAutoEnsureResult, InsightAutoRegistration, InsightAutoTarget } from './insight-auto-analyzer.js';
 import { MoteContextService } from './plugin-context-service.js';
 import type { PluginCircuitBreaker } from './plugin-guardrails.js';
 import { MotePluginStorageService } from './plugin-storage.js';
@@ -299,6 +299,16 @@ export class MotePluginJobsService extends Service {
       registration.dispose();
     }, `motePluginJobs:${target.pluginId}`);
     return registration;
+  }
+
+  insightDateStates(pluginId: string, dates: readonly string[]): ReadonlyMap<string, InsightAutoDateState> {
+    return this.analyzer?.getDateStates(pluginId, dates) ?? new Map<string, InsightAutoDateState>();
+  }
+
+  ensureInsightDates(pluginId: string, dates: readonly string[]): Promise<InsightAutoEnsureResult> {
+    return this.analyzer?.ensureDates(pluginId, dates) ?? Promise.resolve({
+      queuedDates: [], pendingDates: [], alreadyAnalyzed: 0, modelAuthorized: false,
+    });
   }
 }
 

@@ -12,7 +12,6 @@ import { TIME_ALLOCATION_BUILD_ID } from '@mote/shared/time-allocation';
 import { BROWSING_FOOTPRINT_BUILD_ID } from '@mote/shared/browsing-footprint';
 import { buildApp } from '../src/app.js';
 import { EvidenceStore } from '../src/evidence-store.js';
-import { onCaptureInserted } from '../src/retirement-hooks.js';
 import { FactStreamReader } from '../src/fact-stream.js';
 import { ExecutionEngine } from '../src/execution-engine.js';
 import { InsightAutoAnalyzer } from '../src/plugins/insight-auto-analyzer.js';
@@ -20,41 +19,43 @@ import { ClimateMapStore } from '../src/plugins/climate-map/store.js';
 import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
 import { PluginStorageEngine } from '../src/plugins/plugin-storage.js';
 
-function insertCapture(
+async function insertCapture(
   store: EvidenceStore,
   capturedAt: string,
   deviceId: string,
   payload: Record<string, unknown>,
-): string {
+): Promise<string> {
   const id = randomUUID();
-  store.db.prepare(
-    'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
-  ).run(
+  const { provenance, ...input } = payload;
+  if (input.source === 'activity') {
+    delete input.ocrText;
+    input.durationMs = Math.min(300_000, Number(input.durationMs ?? 0));
+    input.privacy = { excluded: false, redacted: false, mode: 'none', collection: 'activity' };
+  }
+  await store.ingest({
     id,
     deviceId,
+    deviceName: deviceId,
+    platform: 'macos',
     capturedAt,
-    capturedAt,
-    JSON.stringify({
-      id,
-      deviceId,
-      deviceName: deviceId,
-      platform: 'macos',
-      capturedAt,
-      receivedAt: capturedAt,
-      durationMs: 0,
-      privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' },
-      ...payload,
-    }),
-    `fp-${id}`,
-    null,
-    null,
-    'indexed',
-  );
-  onCaptureInserted(store.db, id);
+    durationMs: 0,
+    privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' },
+    ...input,
+  });
+  if (provenance && typeof provenance === 'object') {
+    const sourceId = String((provenance as { sourceId?: unknown }).sourceId ?? '');
+    store.db.prepare("UPDATE items SET source_id=?,payload_json=json_set(payload_json,'$.provenance',json(?)) WHERE id=?")
+      .run(sourceId, JSON.stringify(provenance), id);
+    const calendar = (provenance as { calendar?: { start?: string; end?: string } }).calendar;
+    if (calendar?.start) {
+      store.db.prepare('UPDATE items SET occurred_at=?,context_at=?,occurred_end=?,context_end=? WHERE id=?')
+        .run(calendar.start, calendar.start, calendar.end ?? calendar.start, calendar.end ?? calendar.start, id);
+    }
+  }
   return id;
 }
 
-test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay, durationFacts, windows, and summarizeRange', t => {
+test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay, durationFacts, windows, and summarizeRange', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t1-0-facts-'));
   const store = new EvidenceStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -64,14 +65,14 @@ test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay,
   const at2 = '2026-12-10T05:00:00.000Z';
 
   // Source-backed capture (explicit provenance.sourceId)
-  const excludedSourceCapture = insertCapture(store, at1, 'mac-1', {
+  const excludedSourceCapture = await insertCapture(store, at1, 'mac-1', {
     source: 'note',
     windowTitle: 'Private Lark Doc',
     ocrText: 'Secret financial note from excluded source',
     provenance: { sourceId: 'lark-private', externalId: 'doc-1', revision: '1', layer: 'snapshot' },
   });
   // Device-backed capture (falls back to 'device:dev-secret')
-  const excludedDeviceCapture = insertCapture(store, at1, 'dev-secret', {
+  const excludedDeviceCapture = await insertCapture(store, at1, 'dev-secret', {
     source: 'activity',
     appId: 'com.secret.app',
     appName: 'SecretApp',
@@ -79,12 +80,12 @@ test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay,
     ocrText: 'Activity on excluded device',
   });
   // Allowed captures
-  const allowedNote = insertCapture(store, at2, 'mac-allowed', {
+  const allowedNote = await insertCapture(store, at2, 'mac-allowed', {
     source: 'note',
     windowTitle: 'Public Note',
     ocrText: 'Allowed daily note',
   });
-  const allowedActivity = insertCapture(store, at2, 'mac-allowed', {
+  const allowedActivity = await insertCapture(store, at2, 'mac-allowed', {
     source: 'activity',
     appId: 'com.allowed.editor',
     appName: 'Editor',
@@ -126,13 +127,13 @@ test('T1-0-01 FactStreamReader filters excludedSourceIds across query, queryDay,
   assert.equal(summary.totalActiveDurationMs, 300_000);
 });
 
-test('T1-0-02 FactStreamReader.windows() buckets records by occurredAt rather than capturedAt', t => {
+test('T1-0-02 FactStreamReader.windows() buckets records by occurredAt rather than capturedAt', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-t1-0-windows-'));
   const store = new EvidenceStore(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   // Calendar event synced on Dec 16, actually occurred on Dec 10 06:00–07:00 UTC
-  const historicalId = insertCapture(store, '2026-12-16T02:00:00.000Z', 'mac-1', {
+  const historicalId = await insertCapture(store, '2026-12-16T02:00:00.000Z', 'mac-1', {
     source: 'calendar',
     windowTitle: 'Architecture Review',
     ocrText: 'Reviewed milestones',
@@ -171,13 +172,13 @@ test('T1-0-03 ClimateMapStore filters excludedSourceIds across captures, convers
   `);
 
   const at = '2026-12-10T06:00:00.000Z';
-  const excludedCapId = insertCapture(store, at, 'mac-1', {
+  const excludedCapId = await insertCapture(store, at, 'mac-1', {
     source: 'note',
     windowTitle: 'Excluded Private Note',
     ocrText: 'Must not appear in climate map',
     provenance: { sourceId: 'excluded-src', externalId: 'n1', revision: '1', layer: 'snapshot' },
   });
-  const allowedCapId = insertCapture(store, at, 'mac-1', {
+  const allowedCapId = await insertCapture(store, at, 'mac-1', {
     source: 'note',
     windowTitle: 'Allowed Note',
     ocrText: 'Visible reflection',
@@ -380,13 +381,13 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
 
   const day = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
   const dayIso = `${day}T06:00:00.000Z`;
-  const excludedCaptureId = insertCapture(node.store, dayIso, 'mac-1', {
+  const excludedCaptureId = await insertCapture(node.store, dayIso, 'mac-1', {
     source: 'note',
     windowTitle: 'Confidential Excluded Source',
     ocrText: 'CONFIDENTIAL_EXCLUDED_TOKEN_999 Paid ¥888 at SecretStore',
     provenance: { sourceId: 'secret-vault-src', externalId: 's1', revision: '1', layer: 'snapshot' },
   });
-  const allowedCaptureId = insertCapture(node.store, dayIso, 'mac-1', {
+  const allowedCaptureId = await insertCapture(node.store, dayIso, 'mac-1', {
     source: 'note',
     windowTitle: 'Ordinary Allowed Note',
     ocrText: 'ALLOWED_PUBLIC_TOKEN_111 Bought coffee ¥28',

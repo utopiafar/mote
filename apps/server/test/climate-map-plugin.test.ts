@@ -189,20 +189,11 @@ test('climate-map analyzer uses model for days with evidence, keeps empty days h
   // Insert a real capture at 2026-12-10T17:15:00.000Z -> local 2026-12-11 01:15 in Asia/Shanghai!
   const capId = randomUUID();
   const capTs = '2026-12-10T17:15:00.000Z';
-  store.db.prepare(
-    'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-  ).run(
-    capId,
-    'fixture-device',
-    capTs,
-    capTs,
-    JSON.stringify({ id: capId, source: 'note', appName: 'Notes', windowTitle: 'Late note', ocrText: 'Generated midnight note text', capturedAt: capTs, privacy: { collection: 'content' } }),
-    'fp-1',
-    null,
-    null,
-    'indexed',
-    capTs,
-  );
+  await store.ingest({
+    id: capId, deviceId: 'fixture-device', deviceName: 'Generated device', platform: 'macos',
+    source: 'note', appName: 'Notes', windowTitle: 'Late note', ocrText: 'Generated midnight note text',
+    capturedAt: capTs, durationMs: 0, privacy: { collection: 'content' },
+  });
 
   // Verify Asia/Shanghai date bucketing puts capture on 2026-12-11, NOT 2026-12-10
   const dec10 = (await app.inject('/api/climate-map/day/2026-12-10?tz=Asia/Shanghai')).json();
@@ -279,7 +270,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
   await plugin.build.enable();
   t.after(() => plugin.close());
 
-  const insertCapture = (args: {
+  const insertCapture = async (args: {
     id?: string;
     capturedAt: string;
     contextAt?: string;
@@ -287,31 +278,33 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     mime?: string | null;
   }) => {
     const id = args.id ?? randomUUID();
-    store.db.prepare(
-      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-    ).run(
+    const { provenance, ...json } = args.json;
+    await store.ingest({
       id,
-      'fixture-device',
-      args.capturedAt,
-      args.capturedAt,
-      JSON.stringify({ id, capturedAt: args.capturedAt, ...args.json }),
-      `fp-${id}`,
-      null,
-      args.mime ?? null,
-      'indexed',
-      args.contextAt ?? args.capturedAt,
-    );
+      deviceId: 'fixture-device',
+      deviceName: 'Generated device',
+      platform: 'macos',
+      capturedAt: args.capturedAt,
+      durationMs: 0,
+      ...(args.mime ? { mime: args.mime } : {}),
+      ...json,
+    });
+    if (provenance || args.contextAt) {
+      store.db.prepare("UPDATE items SET context_at=coalesce(?,context_at),payload_json=json_set(payload_json,'$.provenance',json(coalesce(?,json_extract(payload_json,'$.provenance'),'{}'))) WHERE id=?")
+        .run(args.contextAt ?? null, provenance ? JSON.stringify(provenance) : null, id);
+    }
     return id;
   };
 
   // 1. Privacy-excluded capture must never be counted or returned
-  insertCapture({
+  const excludedId = await insertCapture({
     capturedAt: '2026-12-05T04:00:00.000Z',
-    json: { source: 'note', windowTitle: 'Private excluded', ocrText: 'Secret excluded text', privacy: { collection: 'content', excluded: true } },
+    json: { source: 'note', windowTitle: 'Private excluded', ocrText: 'Secret excluded text', privacy: { collection: 'content', excluded: false } },
   });
+  store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(excludedId);
 
   // 2. Tombstoned source capture must never be counted or returned
-  const tombstonedId = insertCapture({
+  const tombstonedId = await insertCapture({
     capturedAt: '2026-12-05T04:05:00.000Z',
     json: { source: 'note', windowTitle: 'Deleted note', ocrText: 'Deleted source body', privacy: { collection: 'content', excluded: false } },
   });
@@ -321,7 +314,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
     .run('sh:' + JSON.stringify(['src-1', 'ext-1']), 'src-1', 'ext-1', tombstonedId, '2026-12-05T04:06:00.000Z', '2026-12-05T04:06:00.000Z');
 
   // 3. Recording transcript imported on Dec 12 with recordedAt/context_at on Dec 5
-  insertCapture({
+  await insertCapture({
     capturedAt: '2026-12-12T03:00:00.000Z',
     contextAt: '2026-12-05T05:00:00.000Z',
     json: {
@@ -335,7 +328,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
 
   // 4. Duplicate chat capture + conversation_turns row sharing the same turn ID
   const sharedTurnId = randomUUID();
-  insertCapture({
+  await insertCapture({
     id: sharedTurnId,
     capturedAt: '2026-12-05T06:00:00.000Z',
     json: { source: 'message', appName: 'Mote', ocrText: 'Owner chat question once', privacy: { collection: 'content', excluded: false } },
@@ -492,20 +485,11 @@ test('climate-map keeps blank weather on note-only update and preserves true evi
   for (let i = 0; i < 45; i++) {
     const id = randomUUID();
     const at = new Date(Date.parse('2026-12-06T02:00:00.000Z') + i * 60_000).toISOString();
-    store.db.prepare(
-      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-    ).run(
-      id,
-      'fixture-device',
-      at,
-      at,
-      JSON.stringify({ id, capturedAt: at, source: 'note', windowTitle: `Note ${i}`, ocrText: `Generated note body ${i}`, privacy: { collection: 'content', excluded: false } }),
-      `fp-${id}`,
-      null,
-      null,
-      'indexed',
-      at,
-    );
+    await store.ingest({
+      id, deviceId: 'fixture-device', deviceName: 'Generated device', platform: 'macos',
+      capturedAt: at, source: 'note', windowTitle: `Note ${i}`, ocrText: `Generated note body ${i}`,
+      durationMs: 0, privacy: { collection: 'content', excluded: false },
+    });
   }
 
   const day = await plugin.store.getDay('2026-12-06', 'Asia/Shanghai');

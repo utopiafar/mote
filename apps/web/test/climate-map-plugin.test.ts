@@ -36,7 +36,7 @@ const { pluginContributions } = await import('../src/plugins/default-inventory.j
 const tick = () => new Promise(resolve => setTimeout(resolve, 25));
 
 function makeDay(date: string, overrides: Partial<ClimateDayRecord> = {}): ClimateDayRecord {
-  return {
+  const day: ClimateDayRecord = {
     date,
     weather: 'blank',
     keyword: '',
@@ -52,8 +52,13 @@ function makeDay(date: string, overrides: Partial<ClimateDayRecord> = {}): Clima
     evidenceCount: 0,
     analyzedAt: null,
     updatedAt: '',
+    analysisState: 'quiet',
     ...overrides,
   };
+  if (!overrides.analysisState) {
+    day.analysisState = day.weather !== 'blank' ? 'analyzed' : day.evidenceCount > 0 ? 'unscanned' : 'quiet';
+  }
+  return day;
 }
 
 test('ClimateMapPage renders Month, Year, Widgets, Settings and calibrates state live', async t => {
@@ -214,6 +219,91 @@ test('ClimateMapPage renders Month, Year, Widgets, Settings and calibrates state
   const settingsTab = [...container.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent === '设置')!;
   await act(async () => { settingsTab.click(); await tick(); await tick(); });
   assert.ok(container.textContent?.includes('长期记忆'), 'Settings tab includes long-term memories toggle');
+});
+
+test('ClimateMapPage renders honest analysis states, ensures once, and polls only while pending', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let days = [
+    makeDay('2026-12-07', { weather: 'blank', evidenceCount: 1, analysisState: 'failed' }),
+    makeDay('2026-12-08', {
+      weather: 'steady', analysisState: 'analyzed', source: 'inferred', evidenceCount: 2,
+      energy: 62, pressure: 30, summary: '专注推进代码与会议，节奏平稳',
+    }),
+    makeDay('2026-12-09', { weather: 'blank', evidenceCount: 1, analysisState: 'pending' }),
+    makeDay('2026-12-10', { weather: 'blank', evidenceCount: 2, analysisState: 'unscanned' }),
+    makeDay('2026-12-11', { weather: 'blank', evidenceCount: 0, analysisState: 'quiet' }),
+  ];
+  let ensureCalls = 0;
+  let monthCalls = 0;
+  const api = {
+    request: async (path: string, init?: RequestInit) => {
+      if (path === '/api/climate-map/month/ensure') {
+        ensureCalls++;
+        assert.deepEqual(JSON.parse(String(init?.body)), { year: 2026, month: 12 });
+        return { queuedDates: ['2026-12-10'], pendingDates: ['2026-12-09'], alreadyAnalyzed: 1, modelAuthorized: true };
+      }
+      if (path.startsWith('/api/climate-map/month')) {
+        monthCalls++;
+        const counts = { flow: 0, bright: 0, calm: 0, steady: days.filter(day => day.weather === 'steady').length, tense: 0, drained: 0, blank: days.filter(day => day.weather === 'blank').length };
+        const response: ClimateMonthResponse = {
+          year: 2026, month: 12, timeZone: 'Asia/Shanghai', today: '2026-12-11', modelConfigured: true, days,
+          summary: {
+            recordedDays: days.filter(day => day.weather !== 'blank').length,
+            blankDays: days.filter(day => day.weather === 'blank').length,
+            sunnyDays: 0, stormDays: 0, avgEnergy: 62, avgPressure: 30, counts,
+          },
+        };
+        return response;
+      }
+      if (path.startsWith('/api/climate-map/day/')) {
+        const date = path.split('/')[4]!.split('?')[0]!;
+        return days.find(day => day.date === date)!;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+  } as unknown as Api;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+  await act(async () => {
+    root.render(React.createElement(ClimateMapPage, { api, onOpen: () => {}, onPage: () => {} }));
+    await tick();
+    await tick();
+  });
+
+  assert.equal(ensureCalls, 1, 'one unscanned month triggers one ensure');
+  assert.match(container.querySelector('[data-climate-day="2026-12-07"]')!.textContent!, /整理失败/);
+  assert.match(container.querySelector('[data-climate-day="2026-12-08"]')!.textContent!, /平稳日常/);
+  assert.match(container.querySelector('[data-climate-day="2026-12-09"]')!.textContent!, /整理中/);
+  assert.match(container.querySelector('[data-climate-day="2026-12-10"]')!.textContent!, /待梳理 · 2 条资料/);
+  assert.match(container.querySelector('[data-climate-day="2026-12-11"]')!.textContent!, /静夜/);
+  assert.equal(container.querySelectorAll('.cm-analysis-dot').length > 0, true);
+
+  const beforePoll = monthCalls;
+  await act(async () => {
+    t.mock.timers.tick(5_000);
+    await tick();
+  });
+  assert.equal(monthCalls, beforePoll + 1, 'pending day causes a five-second refresh');
+  assert.equal(ensureCalls, 1, 'refresh never repeats ensure');
+
+  days = days.map(day => day.date === '2026-12-09'
+    ? makeDay(day.date, { weather: 'steady', analysisState: 'analyzed', source: 'inferred', evidenceCount: 1, summary: 'Generated steady update' })
+    : day);
+  await act(async () => {
+    t.mock.timers.tick(5_000);
+    await tick();
+    await tick();
+  });
+  assert.equal(ensureCalls, 1);
+  const stoppedAt = monthCalls;
+  await act(async () => { t.mock.timers.tick(10_000); await tick(); });
+  assert.equal(monthCalls, stoppedAt, 'polling stops after every day leaves pending');
 });
 
 test('ClimateMapPage keeps quick-stamp composer open and preserves draft when save fails', async t => {

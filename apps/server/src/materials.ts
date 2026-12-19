@@ -917,6 +917,7 @@ export class MaterialStore {
    * publication. Callers record their own delivery status separately. */
   private notifyPublished(event:MaterialPublicationEvent){
     bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+    this.invalidation.onContentChanged({materialIds:[event.id]});
     try{this.onPublished?.(event);}catch{}
   }
   /** Same draft is idempotent. A changed head requires explicit compare-and-swap. */

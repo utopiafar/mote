@@ -400,7 +400,12 @@ export class EvidenceStore {
     const size=prepared.reduce((n,p)=>n+Buffer.byteLength(JSON.stringify(p.input)),0);
     if(size>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
     this.db.exec('BEGIN IMMEDIATE');
-    try {before?.();const results=prepared.map((p,i)=>{const result=this.insert(p);transaction?.(result,i);return result;});this.db.exec('COMMIT');return results;}
+    try {
+      before?.();const results=prepared.map((p,i)=>{const result=this.insert(p);transaction?.(result,i);return result;});this.db.exec('COMMIT');
+      const occurredAt=prepared.filter((_,index)=>!results[index]?.duplicate).map(p=>resolveCaptureEventTime(p.input).effectiveAt);
+      if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
+      return results;
+    }
     catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}this.sweep();throw e;}
   }
   async ingestSettled(raw:CaptureInput[],authorize?:()=>void,transaction?:(result:{id:string;duplicate:boolean},index:number)=>void) {
@@ -418,7 +423,10 @@ export class EvidenceStore {
         try{const result=this.insert(p.value);transaction?.(result,i);this.captureReceived(p.value.input.deviceId);this.db.exec('RELEASE capture_member');return {id:raw[i].id,result};}
         catch(error){failed=true;if(!this.db.isTransaction)throw error;this.db.exec('ROLLBACK TO capture_member; RELEASE capture_member');return {id:raw[i].id,error};}
       });
-      this.db.exec('COMMIT');if(failed)this.sweep();return results;
+      this.db.exec('COMMIT');if(failed)this.sweep();
+      const occurredAt=prepared.flatMap((p,index)=>p.status==='fulfilled'&&results[index]?.result&&!results[index].result.duplicate?[resolveCaptureEventTime(p.value.input).effectiveAt]:[]);
+      if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
+      return results;
     }catch(error){if(this.db.isTransaction){this.db.exec('ROLLBACK');}this.sweep();throw error;}
   }
   async importArchive(raw:unknown) {

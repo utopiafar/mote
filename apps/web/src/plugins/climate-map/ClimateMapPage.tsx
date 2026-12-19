@@ -9,6 +9,7 @@ import {
   type ClimateDayPatch,
   type ClimateDayRecord,
   type ClimateMapSettings,
+  type ClimateMonthEnsureResponse,
   type ClimateMonthResponse,
   type ClimateWeather,
   type ClimateYearResponse,
@@ -114,6 +115,7 @@ export function ClimateMapPage({
   const yearReqRef = useRef(0);
   const dayReqRef = useRef(0);
   const analyzeControllerRef = useRef<AbortController | null>(null);
+  const ensuredMonthsRef = useRef(new Set<string>());
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
   const loadMonth = useCallback(async (y: number, m: number, signal?: AbortSignal) => {
@@ -169,6 +171,38 @@ export function ClimateMapPage({
       });
     return () => { controller.abort(); };
   }, [year, month, loadMonth]);
+
+  useEffect(() => {
+    if (!monthData || !monthData.days.some(day => day.analysisState === 'unscanned')) return;
+    const key = `${monthData.year}-${String(monthData.month).padStart(2, '0')}`;
+    if (ensuredMonthsRef.current.has(key)) return;
+    ensuredMonthsRef.current.add(key);
+    let active = true;
+    void api.request<ClimateMonthEnsureResponse>('/api/climate-map/month/ensure', {
+      method: 'POST',
+      body: JSON.stringify({ year: monthData.year, month: monthData.month }),
+    }).then(result => {
+      if (active && (result.queuedDates.length > 0 || result.pendingDates.length > 0)) {
+        void loadMonth(monthData.year, monthData.month).catch(() => {});
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [api, loadMonth, monthData]);
+
+  useEffect(() => {
+    if (!monthData?.days.some(day => day.analysisState === 'pending')) return;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void loadMonth(monthData.year, monthData.month)
+        .catch(() => {})
+        .finally(() => { inFlight = false; });
+    }, 5_000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [loadMonth, monthData]);
 
   useEffect(() => {
     if (!selectedDate) return;
@@ -312,13 +346,30 @@ export function ClimateMapPage({
     const isFuture = selectedDay.date > todayKey;
     const wd = weekdays[weekdayIndexOf(selectedDay.date)] ?? '';
     const kw = selectedDay.keyword || weatherName(selectedDay.weather);
-    const sourceText = selectedDay.source === 'owner'
-      ? moteText('已确认')
-      : selectedDay.source === 'mixed'
-        ? moteText('手记 + 感知')
-        : selectedDay.source === 'inferred'
-          ? moteText('Mote 感知')
-          : moteText('静夜留白');
+    const analysisState = selectedDay.analysisState;
+    const stateTitle = analysisState === 'pending'
+      ? moteText('整理中…')
+      : analysisState === 'unscanned'
+        ? moteText('待梳理')
+        : analysisState === 'failed'
+          ? moteText('整理失败')
+          : `${weatherName(selectedDay.weather)} · ${kw}`;
+    const stateDescription = analysisState === 'pending'
+      ? moteText('整理中…')
+      : analysisState === 'unscanned'
+        ? moteText('待梳理 · {0} 条资料', String(selectedDay.evidenceCount))
+        : analysisState === 'failed'
+          ? moteText('整理失败，可重试')
+          : weatherDescription(selectedDay.weather);
+    const sourceText = analysisState === 'pending' || analysisState === 'unscanned'
+      ? stateTitle
+      : selectedDay.source === 'owner'
+        ? moteText('已确认')
+        : selectedDay.source === 'mixed'
+          ? moteText('手记 + 感知')
+          : selectedDay.source === 'inferred'
+            ? moteText('Mote 感知')
+            : moteText('静夜留白');
 
     if (isFuture) {
       return (
@@ -350,9 +401,9 @@ export function ClimateMapPage({
             <div className="cm-drawer-date">{selectedDay.date}</div>
             <div className="cm-drawer-sub">{wd}</div>
             <div className="cm-drawer-weather" style={{ color: selectedDay.weather === 'blank' ? 'var(--mote-muted)' : `var(--cm-w-${selectedDay.weather})` }}>
-              {weatherName(selectedDay.weather)} · {kw}
+              {stateTitle}
             </div>
-            <div className="cm-drawer-sub">{weatherDescription(selectedDay.weather)}</div>
+            <div className="cm-drawer-sub">{stateDescription}</div>
           </div>
           <WeatherGlyph weather={selectedDay.weather} size={46} />
         </div>
@@ -373,7 +424,7 @@ export function ClimateMapPage({
                 onClick={() => void runAnalyze({ date: selectedDay.date, force: true })}
               >
                 <Sparkles size={13} aria-hidden="true" />
-                {moteText('重新分析')}
+                {analysisState === 'failed' ? moteText('重试') : selectedDay.weather === 'blank' ? moteText('立即分析') : moteText('重新分析')}
               </button>
             )}
           </div>
@@ -656,6 +707,8 @@ export function ClimateMapPage({
               const dayNum = Number(day.date.slice(8));
               const isToday = day.date === monthData.today;
               const kw = day.keyword || weatherName(day.weather);
+              const analysisState = day.analysisState ?? (day.weather !== 'blank' ? 'analyzed' : day.evidenceCount > 0 ? 'unscanned' : 'quiet');
+              const isOrganizing = analysisState === 'pending' || analysisState === 'unscanned';
               const domCat = CAT_ORDER.reduce((best, cur) => (day.activityMix[cur] > day.activityMix[best] ? cur : best), 'create');
 
               return (
@@ -663,13 +716,15 @@ export function ClimateMapPage({
                   key={day.date}
                   type="button"
                   data-climate-day={day.date}
-                  className={`cm-tile w-${day.weather}${day.weather === 'blank' ? ' blank' : ''}${isFuture ? ' future' : ''}${isSelected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}`}
+                  data-analysis-state={analysisState}
+                  className={`cm-tile w-${day.weather} state-${analysisState}${day.weather === 'blank' ? ' blank' : ''}${isFuture ? ' future' : ''}${isSelected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}`}
                   onClick={() => setSelectedDate(day.date)}
                 >
                   <div className="cm-tile-head">
                     <span className={`cm-day-num${isToday ? ' today' : ''}`}>{dayNum}</span>
                     <span className="cm-tile-marks">
                       {day.highlight && <span style={{ color: 'var(--cm-w-bright)' }}>✦</span>}
+                      {isOrganizing && <span className="cm-analysis-dot" aria-hidden="true" />}
                       {!isFuture && day.weather !== 'blank' && (
                         <span
                           className={`cm-src-dot${day.source === 'inferred' ? ' inferred' : ''}`}
@@ -684,8 +739,16 @@ export function ClimateMapPage({
                   ) : day.weather === 'blank' ? (
                     <div>
                       <div className="cm-tile-mid">
-                        <WeatherGlyph weather="blank" size={22} />
-                        <span className="cm-tile-muted">{day.evidenceCount > 0 ? moteText('{0} 条资料', String(day.evidenceCount)) : moteText('静夜')}</span>
+                        {isOrganizing ? <span className="cm-analysis-dot large" aria-hidden="true" /> : <WeatherGlyph weather="blank" size={22} />}
+                        <span className="cm-tile-muted">
+                          {analysisState === 'pending'
+                            ? moteText('整理中…')
+                            : analysisState === 'unscanned'
+                              ? moteText('待梳理 · {0} 条资料', String(day.evidenceCount))
+                              : analysisState === 'failed'
+                                ? moteText('整理失败')
+                                : moteText('静夜')}
+                        </span>
                       </div>
                     </div>
                   ) : lens === 'weather' ? (
@@ -1592,6 +1655,22 @@ const climateMapStyles = `
 .cm-tile-marks { display: inline-flex; align-items: center; gap: 4px; }
 .cm-src-dot { width: 6px; height: 6px; border-radius: 999px; }
 .cm-src-dot.inferred { background: transparent !important; border: 1px dashed var(--mote-muted); }
+.cm-analysis-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--cm-w-steady);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cm-w-steady) 12%, transparent);
+  animation: cm-breathe 2.4s ease-in-out infinite;
+}
+.cm-analysis-dot.large { width: 10px; height: 10px; margin: 7px 6px; }
+.cm-tile.state-pending,
+.cm-tile.state-unscanned { border-style: solid; background: color-mix(in srgb, var(--cm-w-steady) 5%, transparent); }
+.cm-tile.state-failed { border-color: color-mix(in srgb, var(--cm-w-tense) 45%, var(--mote-border)); }
+@keyframes cm-breathe { 0%, 100% { opacity: 0.42; transform: scale(0.86); } 50% { opacity: 1; transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .cm-analysis-dot { animation: none; } }
 
 .cm-tile-mid {
   display: flex;
