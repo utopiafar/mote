@@ -5,6 +5,7 @@ import type {OwnerQuestion} from '@mote/shared';
 import {ApiError,dateTime,errorMessage,type Api} from '../../api';
 import {useResource} from '../../useResource';
 import {resources} from '../../resource-cache';
+import {useEventsStream} from '../../lib/events-stream';
 import {ConversationHeading} from '../ask/ConversationShell';
 import {ownerQuestionListPath,ownerQuestionRoute,ownerQuestionListOrigin,clearOwnerQuestionListOrigin,readOwnerQuestion} from '../../owner-question-route';
 import { Loading } from '../../Loading';
@@ -53,15 +54,16 @@ export function OwnerQuestionLinks({api,workId,materialId,operationIds,history=f
   const setCursor=(cursor?:string)=>{setPaging({api,scope,cursor});if(standalone)questionVisits.set(api,{filter,cursor});};
   useEffect(()=>{if(standalone)questionVisits.set(api,{filter,cursor});},[api,standalone,filter,cursor]);
   const path=ownerQuestionListPath({...(workId?{workId}:{}),...(materialId?{materialId}:{}),...(operationScope?{operationIds:JSON.parse(operationScope) as string[]}:{})},cursor,history?(filter==='pending'?'open,deferred':'open,deferred,answered,closed,ignored,auto_resolved_by_identity,superseded'):'open,deferred,closed,answered');
+  const eventsStatus=useEventsStream(api);
   const [pollMs,setPollMs]=useState(QUESTION_POLL_ACTIVE_MS);
   const page=useResource<QuestionPage>(api,path,pollMs);
   useQuestionForeground(api,path);
   const items=page.error===undefined&&Array.isArray(page.data?.items)?page.data.items:[];
   useEffect(()=>{
     const hasPending=items.some(item=>item.state==='open'||item.state==='deferred');
-    const next=page.error!==undefined||hasPending?QUESTION_POLL_ACTIVE_MS:QUESTION_POLL_IDLE_MS;
+    const next=eventsStatus==='online'?60_000:page.error!==undefined||hasPending?QUESTION_POLL_ACTIVE_MS:QUESTION_POLL_IDLE_MS;
     setPollMs(current=>current===next?current:next);
-  },[page.error,items]);
+  },[eventsStatus,page.error,items]);
   useLayoutEffect(()=>{
     const position=questionReturns.get(api);if(!standalone||!page.data||page.error||!position||position.hash!==window.location.hash)return;
     const frame=window.requestAnimationFrame(()=>{if(questionReturns.get(api)!==position||window.location.hash!==position.hash)return;questionReturns.delete(api);const opener=position.opener?.isConnected?position.opener:[...document.querySelectorAll<HTMLAnchorElement>('.owner-question-history a')].find(link=>link.getAttribute('href')===ownerQuestionRoute(position.questionId));opener?.focus({preventScroll:true});window.scrollTo(0,position.scroll);});
@@ -85,6 +87,7 @@ function QuestionSource({api,reference}:{api:Api;reference?:string}){
  return <>{!read.error&&read.data?.material?.ref===reference&&read.data?.material?read.data.material.title:moteText('资料')}</>;
 }
 export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:Api;id:string;onOpen:(ref:string)=>void;standalone?:boolean}){
+  const eventsStatus=useEventsStream(api);
   const [pollMs,setPollMs]=useState(QUESTION_POLL_ACTIVE_MS);
   const path='/api/owner-questions/'+encodeURIComponent(id),detail=useResource<OwnerQuestion>(api,path,pollMs);
   useQuestionForeground(api,path);
@@ -99,9 +102,9 @@ export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:
   const question=detail.error===undefined?(copied&&(!detail.data||copied.revision>=detail.data.revision)?copied:detail.data):undefined;
   useEffect(()=>{
     const active=!question||question.state==='open'||question.state==='deferred';
-    const next=detail.error!==undefined||active?QUESTION_POLL_ACTIVE_MS:QUESTION_POLL_IDLE_MS;
+    const next=eventsStatus==='online'?60_000:detail.error!==undefined||active?QUESTION_POLL_ACTIVE_MS:QUESTION_POLL_IDLE_MS;
     setPollMs(current=>current===next?current:next);
-  },[detail.error,question]);
+  },[eventsStatus,detail.error,question]);
   const assistantTask=question?.provider.id==='mote.assistant-task-question';
   useEffect(()=>{setAccepted(undefined);setDraftState({api,id,...draftFor(api,id)});setBusy(false);setError('');setWorkBusy(false);setWorkError('');pending.current=draftFor(api,id).pending;return()=>{controller.current?.abort();controller.current=null;workController.current?.abort();workController.current=null;};},[api,id]);
   useEffect(()=>{if(detail.error instanceof ApiError&&[401,403,404,410].includes(detail.error.status)){controller.current?.abort();controller.current=null;setBusy(false);setError('');setAccepted(undefined);edit({draft:'',choiceId:undefined,reopened:false,pending:undefined});pending.current=undefined;}},[detail.error]);

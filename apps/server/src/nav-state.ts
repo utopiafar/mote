@@ -4,6 +4,7 @@ import type {FastifyInstance} from 'fastify';
 import type {StatementSync} from 'node:sqlite';
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import {registerEventsSseRoute} from './events-sse.js';
 
 type NavBadgeRead=()=>number|boolean;
 type RevisionReader=()=>string;
@@ -120,4 +121,5 @@ export function registerNavStateRoutes(app:FastifyInstance,navState:Pick<NavStat
     if(ifNoneMatch(request.headers['if-none-match'],value.etag))return reply.code(304).send();
     return reply.type('application/json; charset=utf-8').send(value.body);
   });
+  return registerEventsSseRoute(app);
 }
