@@ -43,6 +43,14 @@ export interface AdmittedUsageMeter {
 export type AdmittedUsageFactory=(provider:string,model:string,operation:string,attribution?:UsageAttribution)=>AdmittedUsageMeter;
 
 type FlatValue=string|number|boolean|null|undefined;
+export interface EventLoopSnapshot {
+  readonly p50Ms:number;
+  readonly p95Ms:number;
+  readonly p99Ms:number;
+  readonly maxMs:number;
+  readonly meanMs:number;
+  readonly overloaded:boolean;
+}
 export interface DiagnosticReadEvent {readonly [field:string]:FlatValue}
 export interface ObservabilityRead {
   /** Flat primitive counters; nested diagnostics limits/runtime are flattened. */
@@ -79,12 +87,18 @@ export interface ObservabilityAssembly {
   readonly admittedUsage:AdmittedUsageFactory;
   readonly eventLoop:ReturnType<typeof monitorEventLoopDelay>;
   readonly softwareUpdate:ReturnType<typeof createUpdateService>;
+  eventLoopSnapshot():Readonly<EventLoopSnapshot>;
   read():ObservabilityRead;
   /** Invalidates this access only; it neither closes sibling accesses nor stops the platform. */
   release():void;
 }
 
 const unavailable=()=>Object.assign(new Error('Observability platform is unavailable'),{statusCode:503});
+const eventLoopMs=(nanoseconds:number)=>Number.isFinite(nanoseconds)&&nanoseconds>0?Math.round(nanoseconds/10_000)/100:0;
+const snapshotEventLoop=(monitor:ReturnType<typeof monitorEventLoopDelay>):Readonly<EventLoopSnapshot>=>{
+  const p50Ms=eventLoopMs(monitor.percentile(50)),p95Ms=eventLoopMs(monitor.percentile(95)),p99Ms=eventLoopMs(monitor.percentile(99));
+  return Object.freeze({p50Ms,p95Ms,p99Ms,maxMs:eventLoopMs(monitor.max),meanMs:eventLoopMs(monitor.mean),overloaded:p95Ms>=50});
+};
 const flatSnapshot=(diagnostics:ServerDiagnostics):Readonly<Record<string,FlatValue>>=>{
   const value=diagnostics.snapshot();
   return Object.freeze({
@@ -184,6 +198,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
       get admittedUsage(){check();return admitted;},
       get eventLoop(){check();return eventLoop!;},
       get softwareUpdate(){check();return softwareUpdate!;},
+      eventLoopSnapshot:()=>{check();return snapshotEventLoop(eventLoop!);},
       read:()=>{check();return view(check);},
       release,
     });
@@ -224,6 +239,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
         return views.system.updates(cursor,limit);
       });
       child.get('/api/build-info',async()=>views.system.buildInfo());
+      child.get('/api/observability/event-loop',async()=>({eventLoop:snapshotEventLoop(eventLoop!)}));
       registerUpdateRoutes(child,softwareUpdate!);
       child.get('/api/diagnostics',async()=>{await diagnostics!.retention();return diagnosticSnapshot();});
       const diagnosticFileParam=z.union([z.string().uuid(),z.string().regex(/^(central|supervisor)\.(error|warn|info|debug|trace)\.(?:\d{4}-\d{2}-\d{2}\.\d{3,}|\d{13}\.\d{13}\.[a-f0-9-]{36})\.ndjson$/),z.coerce.number().int().min(0).max(100000)]);

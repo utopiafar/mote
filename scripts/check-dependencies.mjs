@@ -68,6 +68,100 @@ const AMBIENT_FORBIDDEN_TOKENS = [
   'callParticipantContext',
 ];
 
+const EVENT_LOOP_YIELD_HELPER = 'apps/server/src/event-loop-yield.ts';
+const HOT_JSON_SCAN_TABLES = '(?:items|memories|evidence_links|jobs|owner_questions|conversation_turns)';
+const HOT_JSON_SCAN_BASELINE = {
+  'apps/server/src/action-input-scope.ts': 3,
+  'apps/server/src/actions.ts': 4,
+  'apps/server/src/activity.ts': 38,
+  'apps/server/src/ambient-context.ts': 4,
+  'apps/server/src/archived-files.ts': 4,
+  'apps/server/src/asset-evidence-schema.ts': 8,
+  'apps/server/src/assistant-card-storage.ts': 12,
+  'apps/server/src/assistant-cards.ts': 13,
+  'apps/server/src/assistant-change-feed.ts': 12,
+  'apps/server/src/assistant-commitment-storage.ts': 1,
+  'apps/server/src/assistant-commitments.ts': 1,
+  'apps/server/src/assistant-followup.ts': 31,
+  'apps/server/src/assistant-goals.ts': 1,
+  'apps/server/src/assistant-ideas.ts': 3,
+  'apps/server/src/assistant-task-acceptance.ts': 4,
+  'apps/server/src/assistant-task-steering.ts': 2,
+  'apps/server/src/assistant-tasks.ts': 3,
+  'apps/server/src/assistant-understanding.ts': 2,
+  'apps/server/src/background-model-authorization.ts': 6,
+  'apps/server/src/batch-processing.ts': 3,
+  'apps/server/src/capture-context.ts': 7,
+  'apps/server/src/capture-raw-reader.ts': 7,
+  'apps/server/src/capture-session-members.ts': 4,
+  'apps/server/src/capture-timeline.ts': 7,
+  'apps/server/src/coding-conversation.ts': 3,
+  'apps/server/src/connectors/lark-state.ts': 2,
+  'apps/server/src/connectors/recording-state.ts': 16,
+  'apps/server/src/context-annotations.ts': 2,
+  'apps/server/src/context-recall.ts': 8,
+  'apps/server/src/conversation-lineage.ts': 4,
+  'apps/server/src/conversation-queue.ts': 1,
+  'apps/server/src/conversation-retention.ts': 8,
+  'apps/server/src/conversations.ts': 27,
+  'apps/server/src/cross-source-dedup.ts': 11,
+  'apps/server/src/deletion-service.ts': 14,
+  'apps/server/src/evidence-archive.ts': 17,
+  'apps/server/src/evidence-dependencies.ts': 7,
+  'apps/server/src/evidence-image.ts': 2,
+  'apps/server/src/evidence-links.ts': 5,
+  'apps/server/src/evidence-reader.ts': 24,
+  'apps/server/src/evidence-scope-record.ts': 1,
+  'apps/server/src/evidence-store.ts': 31,
+  'apps/server/src/fact-stream.ts': 8,
+  'apps/server/src/features/memory/runtime.ts': 3,
+  'apps/server/src/file-access.ts': 7,
+  'apps/server/src/file-attachments.ts': 6,
+  'apps/server/src/file-observations.ts': 1,
+  'apps/server/src/file-processing.ts': 5,
+  'apps/server/src/files.ts': 10,
+  'apps/server/src/first-device-data.ts': 6,
+  'apps/server/src/host.ts': 3,
+  'apps/server/src/hotwords.ts': 3,
+  'apps/server/src/image-processing.ts': 6,
+  'apps/server/src/import-memory-progress.ts': 2,
+  'apps/server/src/imports.ts': 6,
+  'apps/server/src/insight-snapshots.ts': 13,
+  'apps/server/src/job-queue.ts': 9,
+  'apps/server/src/material-derivation.ts': 1,
+  'apps/server/src/material-note-deletion.ts': 1,
+  'apps/server/src/material-organizers.ts': 27,
+  'apps/server/src/material-portable.ts': 16,
+  'apps/server/src/material-type-filter.ts': 4,
+  'apps/server/src/materials.ts': 32,
+  'apps/server/src/memory-evidence-revocation.ts': 11,
+  'apps/server/src/memory-original-retention.ts': 1,
+  'apps/server/src/memory-phase-outputs.ts': 11,
+  'apps/server/src/memory-pipeline.ts': 33,
+  'apps/server/src/memory.ts': 28,
+  'apps/server/src/model-authorization-host.ts': 9,
+  'apps/server/src/nav-state.ts': 1,
+  'apps/server/src/operation-projection.ts': 13,
+  'apps/server/src/operations.ts': 8,
+  'apps/server/src/owner-identity-reprocess.ts': 9,
+  'apps/server/src/owner-identity.ts': 3,
+  'apps/server/src/owner-library-browse.ts': 18,
+  'apps/server/src/owner-questions-schema.ts': 11,
+  'apps/server/src/owner-questions.ts': 4,
+  'apps/server/src/plugins/insight-auto-analyzer.ts': 2,
+  'apps/server/src/plugins/memory-deletions.ts': 5,
+  'apps/server/src/plugins/plugin-context-service.ts': 14,
+  'apps/server/src/processing-runtime.ts': 1,
+  'apps/server/src/retirement-hooks.ts': 27,
+  'apps/server/src/source-catalog.ts': 7,
+  'apps/server/src/source-pipelines.ts': 2,
+  'apps/server/src/sources.ts': 2,
+  'apps/server/src/task-evidence.ts': 2,
+  'apps/server/src/unified-storage.ts': 2,
+  'apps/server/src/usage-statistics.ts': 14,
+  'apps/server/src/working-memory.ts': 1,
+};
+
 function walkSourceFiles(dir) {
   const out = [];
   if (!existsSync(dir)) return out;
@@ -205,11 +299,39 @@ function runArchitectureChecks(repoRoot) {
 
   // Strip `DROP TABLE/TRIGGER/INDEX/VIEW [IF EXISTS] ...` clauses so cleanup DDL is allowed.
   const dropStmtRe = /\bDROP\s+(?:TABLE|TRIGGER|INDEX|VIEW)\s+(?:IF\s+EXISTS\s+)?(?:main\.)?[A-Za-z_]\w*/gi;
+  const rawSetImmediateRe = /(?<![A-Za-z0-9_$.])setImmediate\s*\(/g;
+  const sqlLiteralRe = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/gs;
+  const hotTableRe = new RegExp(`\\b(?:FROM|JOIN|UPDATE|INTO|TABLE)\\s+(?:main\\.)?["'\`\\[]?${HOT_JSON_SCAN_TABLES}\\b`, 'i');
+  const hotJsonScanRe = /\bjson_(?:extract|each)\s*\(|\bCOALESCE\s*\(\s*context_end\s*,\s*context_at\s*,\s*occurred_at/gi;
 
   for (const file of files) {
     const raw = readFileSync(file, 'utf8');
     const code = stripComments(raw);
     const rel = relative(repoRoot, file).replaceAll('\\', '/');
+
+    // Gate 4: Event-loop yielding is centralized so every call retains the burst budget.
+    if (rel !== EVENT_LOOP_YIELD_HELPER) {
+      rawSetImmediateRe.lastIndex = 0;
+      let sm;
+      while ((sm = rawSetImmediateRe.exec(code)) !== null) {
+        violations.push(`[gate-4:no-raw-setImmediate] ${rel}:${lineNumberAt(raw, sm.index)} bare setImmediate call (use ${EVENT_LOOP_YIELD_HELPER})`);
+      }
+    }
+
+    // Gate 5: Existing large-table JSON scans may only decrease, per file.
+    let hotJsonScans = 0;
+    let firstHotJsonScan = -1;
+    for (const literal of code.matchAll(sqlLiteralRe)) {
+      if (!hotTableRe.test(literal[0])) continue;
+      for (const scan of literal[0].matchAll(hotJsonScanRe)) {
+        if (firstHotJsonScan < 0) firstHotJsonScan = literal.index + scan.index;
+        hotJsonScans++;
+      }
+    }
+    const hotJsonBaseline = HOT_JSON_SCAN_BASELINE[rel] ?? 0;
+    if (hotJsonScans > hotJsonBaseline) {
+      violations.push(`[gate-5:no-new-hot-json-scan] ${rel}:${lineNumberAt(raw, firstHotJsonScan)} large-table JSON scans increased from ${hotJsonBaseline} to ${hotJsonScans} (per-file ratchet baseline)`);
+    }
 
     // Gate 1
     triggerRe.lastIndex = 0;
@@ -299,7 +421,7 @@ if (process.argv.includes('--architecture')) {
     for (const v of violations) console.error(`  - ${v}`);
     process.exitCode = 1;
   } else {
-    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2)');
+    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, no-raw-setImmediate, no-new-hot-json-scan)');
   }
 } else {
   // Check manifests without importing packages: workspace builds have not run yet,

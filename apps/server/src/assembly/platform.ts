@@ -98,5 +98,5 @@ export async function assemblePlatform(dependencies:PlatformAssemblyDependencies
     queryAccounting.getStore()?.modelQueued();
     return llmGate.run(executeAdmitted,effectiveSignal,input?.traceContext?.operationId??modelOperation.getStore(),lane,providerConcurrencyScope(settings));
   };
-  return Object.freeze({authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,llmGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor});
+  return Object.freeze({authorizationPlatform,modelAuthorization,runtimeSettings,observabilityPlatform,observabilityScope,observabilityAssembly,diagnostics,eventLoop,eventLoopSnapshot:observabilityAssembly.eventLoopSnapshot,usageLedger,softwareUpdate,executionPlatform,executor,providerAdmission,llmGate,modelContext,modelOperation,queryAccounting,assertModelPurpose,authorizeModelRequest,runModelFor});
 }
