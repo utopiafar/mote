@@ -4,6 +4,8 @@ import {randomUUID,createHash} from 'node:crypto';
 import {realpathSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {resolveDiskSqlitePath} from './background-worker-protocol.js';
+import {BackgroundWorkerRunner} from './background-worker-runner.js';
 import {DEFAULT_EVENT_LOOP_BUDGET_MS,scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
@@ -194,11 +196,16 @@ export class JobQueue {
  private pumpAgain=false;
  private scheduled:(()=>void)|undefined;
  private failureReceiptWriteFailures=0;
+ private backgroundWorker:BackgroundWorkerRunner|undefined;
 
  constructor(readonly store:Store,private now=Date.now){
   this.vaultId=vaultKey(store);
   installExecutionSchema(store.db);
  }
+
+ /** Attach the shared background worker so dependency-failure graph scans run
+  * off the HTTP main thread on disk SQLite vaults. */
+ attachBackgroundWorker(worker:BackgroundWorkerRunner|undefined){this.backgroundWorker=worker;}
 
  clock(){return this.now();}
  get closed(){return this.stopping;}
@@ -627,6 +634,20 @@ export class JobQueue {
   return [...blockedWaiting];
  }
 
+ private async findBlockedDependentJobsAsync():Promise<string[]>{
+  const worker=this.backgroundWorker;
+  const dbPath=worker&&!worker.isClosed?resolveDiskSqlitePath(this.store.db):undefined;
+  if(worker&&dbPath){
+   try{
+    const res=await worker.run({type:'jobs.findBlockedDependents',dbPath});
+    return res.blockedIds;
+   }catch{
+    // Fall back cleanly to inline scan when the worker is restarting or closing.
+   }
+  }
+  return this.findBlockedDependentJobs();
+ }
+
  async tick(){
   if(this.stopping||this.quiescing)return;
   if(this.startup){this.startup.tickRequested=true;return;}
@@ -635,8 +656,16 @@ export class JobQueue {
   let turnStarted=performance.now();
   try{
    this.recover();
-   const blocked=this.findBlockedDependentJobs();
+   const blocked=this.backgroundWorker&&!this.backgroundWorker.isClosed
+    ?await this.findBlockedDependentJobsAsync()
+    :this.findBlockedDependentJobs();
+   if(this.stopping||this.quiescing)return;
    for(const id of blocked){
+    if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.isTransaction){
+     await yieldTurn();
+     if(this.stopping||this.quiescing)return;
+     turnStarted=performance.now();
+    }
     if(this.store.db.prepare("UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=? WHERE id=? AND state='waiting'").run(this.now(),id).changes)publishStepOperationChanges(this.store.db,id);
     this.project(id);
    }
