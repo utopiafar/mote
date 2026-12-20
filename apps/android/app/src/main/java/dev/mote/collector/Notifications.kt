@@ -230,7 +230,7 @@ internal class Notifications(
         status.enabled || status.live || screenStatus != null || mediaStatus != null || eventStatus != null
 
     private fun publicationKey(status: CaptureNotificationStatus): String = listOf(
-        status.title.orEmpty(), status.detail, availability().active.toString(),
+        status.title.orEmpty(), status.detail, availability().active.toString(), CalibrationMode.status().active.toString(),
         SystemEntriesPlugin.notificationActions(availability(), status.screenCapturing, status.screenPaused, status.row.level == CaptureStatusLevel.NEEDS_ACTION).joinToString(","),
     ).joinToString("\n")
 
@@ -243,6 +243,9 @@ internal class Notifications(
         val builder = Notification.Builder(app, CHANNEL).setSmallIcon(R.drawable.ic_mote).setContentTitle(title)
             .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text.ifBlank { title })).setContentIntent(open)
             .setOngoing(true).setOnlyAlertOnce(true)
+        if (availability.active && CalibrationMode.status().active) builder.addAction(Notification.Action.Builder(null,
+            app.getString(R.string.stage0_calibration_manual), PendingIntent.getBroadcast(app, 57,
+                Intent(app, CalibrationFrameReceiver::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())
         for (action in SystemEntriesPlugin.notificationActions(availability, status.screenCapturing, status.screenPaused, status.row.level == CaptureStatusLevel.NEEDS_ACTION)) when (action) {
             SystemEntriesPlugin.Action.PAUSE_SCREEN -> builder.addAction(Notification.Action.Builder(null, MoteI18n.text("暂停屏幕采集"),
                 PendingIntent.getBroadcast(app, 2, Intent(app, PauseScreenReceiver::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())

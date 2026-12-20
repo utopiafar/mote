@@ -24,7 +24,12 @@ class CaptureAccessibilityService : AccessibilityService() {
     private val pixels = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(1))
     @Volatile private var destroyed = false
     private val privacyGeneration = CapturePrivacyGeneration()
-    private val calibrationPrivacyGeneration = CapturePrivacyGeneration()
+    private val calibrationCapture by lazy { CalibrationCapture(this, { now ->
+        if (!ScreenshotEnginePolicy.canRequest(now, lastScreenshotRequestMs)) false
+        else { lastScreenshotRequestMs = now; true }
+    }, { app -> if (pagePackage == app) pageActivity else "" }) }
+    fun refreshCalibrationSchedule() { calibrationCapture.refresh() }
+    fun captureCalibrationFrame() { calibrationCapture.manual() }
     @Volatile private var pageActivity = ""
     @Volatile private var pagePackage = ""
     private val activityClasses = linkedMapOf<Pair<String,String>, Boolean>()
@@ -76,7 +81,7 @@ class CaptureAccessibilityService : AccessibilityService() {
         if (event != null && CapturePrivacyGeneration.isPrivacyRelevantEvent(event.eventType)) {
             privacyGeneration.bump()
         }
-        if (event != null && CapturePrivacyGeneration.isCalibrationRelevantEvent(event.eventType)) calibrationPrivacyGeneration.bump()
+        if (event != null) calibrationCapture.event(event)
         ProjectionService.instance?.onWindowChanged()
         if (event?.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             val app = event.packageName?.toString().orEmpty()
@@ -298,7 +303,6 @@ class CaptureAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < 30) { stateWorker.execute { settings.status("permission_required", MoteI18n.text("此系统需投屏模式采集内容；仅应用活动无需截图API")) }; return }
         val now = android.os.SystemClock.elapsedRealtime()
         if (!ScreenshotEnginePolicy.canRequest(now, lastScreenshotRequestMs)) return
-        if (sample.calibrationSession != null && !sample.screenshotFallback && !CalibrationMode.current(sample.calibrationSession)) return
         lastScreenshotRequestMs = now
         val capturePipeline = pipeline!!
         val generation = configurationGeneration
@@ -323,20 +327,12 @@ class CaptureAccessibilityService : AccessibilityService() {
                             val hardware = if (settingsValid) Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace) else null
                             try { hardware?.copy(Bitmap.Config.ARGB_8888, false) } finally { hardware?.recycle() }
                         } catch (_: Exception) { null } finally { result.hardwareBuffer.close() }
-                        if (bitmap != null && sample.calibrationSession != null && sample.calibrationCurrent() &&
-                            sample.contentCurrent() && captureCurrent(snapshot, config, generation) && calibrationFrameCurrent(snapshot, config, sample)) {
-                            CalibrationQueue.submit(this@CaptureAccessibilityService, bitmap, snapshot, config, sample) {
-                                sample.contentCurrent() && captureCurrent(snapshot, config, generation)
-                            }
-                        }
                         handler.post {
                             if (generation == configurationGeneration) inFlight = false
                             if (bitmap != null) {
                                 if (!destroyed && generation == configurationGeneration && !ConnectionGuard.changing() && settings.enabled && windowSnapshot() == snapshot && CapturePipeline.unlocked(this@CaptureAccessibilityService))
                                 {
-                                    if (sample.calibrationSession == null || sample.screenshotFallback)
-                                        capturePipeline.submit(bitmap, snapshot, config, at, observedAtMs, sample) { sample.contentCurrent() && captureCurrent(snapshot, config, generation) }
-                                    else bitmap.recycle()
+                                    capturePipeline.submit(bitmap, snapshot, config, at, observedAtMs, sample) { sample.contentCurrent() && captureCurrent(snapshot, config, generation) }
                                 }
                                 else { bitmap.recycle(); Operations.record(this@CaptureAccessibilityService, OperationKind.FRAME_BLOCKED, OperationReason.WINDOW_CHANGED) }
                             } else if (settingsValid) Operations.record(this@CaptureAccessibilityService, OperationKind.CAPTURE_FAILED, OperationReason.PIXEL_COPY)
@@ -351,7 +347,7 @@ class CaptureAccessibilityService : AccessibilityService() {
             override fun onFailure(errorCode: Int) {
                 if (generation != configurationGeneration) return
                 inFlight = false
-                if (ScreenshotEnginePolicy.silentFailure(errorCode, Build.VERSION.SDK_INT) || sample.calibrationSession != null && !sample.screenshotFallback) return
+                if (ScreenshotEnginePolicy.silentFailure(errorCode, Build.VERSION.SDK_INT)) return
                 Operations.record(this@CaptureAccessibilityService, OperationKind.CAPTURE_FAILED, OperationReason.SYSTEM)
                 runCatching { SupportEvents.runtime(this@CaptureAccessibilityService).screenshotFailure(errorCode) }
                 pipeline?.pause(MoteI18n.text("系统未提供截图（代码 {0}）。或因安全窗口、权限变化，内容未保存。", errorCode))
@@ -378,36 +374,10 @@ class CaptureAccessibilityService : AccessibilityService() {
         val rotation = defaultDisplay.rotation
         return Triple(size.widthPixels, size.heightPixels, rotation)
     }
-    private fun calibrationFrameCurrent(snapshot: WindowSnapshot, config: CollectorConfig, sample: CaptureObservation): Boolean {
-        return runCatching {
-            val details = sample.rawMetadata ?: return false
-            val appId = snapshot.foreground ?: return false
-            val excluded = CapturePolicySync.mergeExcludedPackages(PrivacyRules.exclusions(config.excludedPackages), CapturePolicySync.current(this))
-            if (!PrivacyRules.calibrationAllowed(snapshot.packages + snapshot.imePackages, excluded, snapshot.trustworthy, false,
-                    CapturePipeline.protectedWindow(snapshot))) return false
-            val root = rootInActiveWindow ?: return false
-            val read = try {
-                if (root.packageName?.toString() != appId) return false
-                val width = details.getInt("screenWidth"); val height = details.getInt("screenHeight")
-                val viewport = android.graphics.Rect(); root.getBoundsInScreen(viewport)
-                if (!viewport.intersect(0, 0, width, height)) return false
-                val all = windows
-                val target = all.firstOrNull { it.id == root.windowId } ?: return false
-                val occlusions = all.filter { it.layer > target.layer }.map { android.graphics.Rect().also(it::getBoundsInScreen) }
-                val masks = Mask.parse(config.masks).map { android.graphics.Rect((it.left * width).toInt(), (it.top * height).toInt(),
-                    kotlin.math.ceil(it.right * width.toDouble()).toInt(), kotlin.math.ceil(it.bottom * height.toDouble()).toInt()) }
-                UiPageReader.readTree(root, appId, details.optString("appVersionName"), details.optString("activityName"), viewport, masks, occlusions)
-            } finally { @Suppress("DEPRECATION") root.recycle() }
-            !read.hasPassword && read.snapshot.optBoolean("ocrSafe") && sample.calibrationCurrent() &&
-                RawUiTree.serialize(read.root, appId, excluded)?.toString() == details.optJSONObject("rawUiTree")?.toString()
-        }.getOrDefault(false)
-    }
-
     private fun collectPage(snapshot: WindowSnapshot, config: CollectorConfig, sample:CaptureObservation, centralPolicy: CentralCapturePolicy = CapturePolicySync.current(this)) {
         inFlight=true
         val generation=configurationGeneration
         val sampledAt=sample.at
-        val calibrationGeneration = calibrationPrivacyGeneration.current()
         val activity=if(pagePackage==snapshot.foreground) pageActivity else ""
         ConnectionGuard.processing.incrementAndGet()
         try { pageWorker.execute {
@@ -415,7 +385,6 @@ class CaptureAccessibilityService : AccessibilityService() {
             var queued = 0
             var localSnapshot:org.json.JSONObject?=null
             var rawMetadata: org.json.JSONObject? = null
-            var calibrationSession: Long? = null
             var structuredTextChars = 0
             var pageTruncated = false
             var emptyTree = true
@@ -452,10 +421,6 @@ class CaptureAccessibilityService : AccessibilityService() {
                 localSnapshot=read.snapshot
                 val excluded = CapturePolicySync.mergeExcludedPackages(PrivacyRules.exclusions(config.excludedPackages), centralPolicy)
                 RawUiTree.serialize(read.root, appId, excluded)?.let { details.put("rawUiTree", it) }
-                val calibration = CalibrationMode.status()
-                if (calibration.active && details.has("rawUiTree") && read.snapshot.optBoolean("ocrSafe") &&
-                    PrivacyRules.calibrationAllowed(snapshot.packages + snapshot.imePackages, excluded, snapshot.trustworthy,
-                        read.hasPassword, CapturePipeline.protectedWindow(snapshot))) calibrationSession = calibration.sessionId
                 emptyTree = read.root == null || read.snapshot.getJSONArray("nodes").length() == 0
                 largestMediaAreaRatio = AdaptiveScreenshotPolicy.largestMediaAreaRatio(read.root, read.viewport)
                 pageTruncated = read.truncated
@@ -514,7 +479,6 @@ class CaptureAccessibilityService : AccessibilityService() {
                     return@execute
                 }
                 val reviewHeld = effectiveGate == "hold"
-                if (reviewHeld) calibrationSession = null
                 if (read.snapshot.optBoolean("ocrSafe") && CapturePipeline.allows(config, snapshot, AppCollectionChannel.SCREENSHOT) &&
                     !AdaptiveScreenshotPolicy.sufficient(structuredTextChars, pageTruncated, emptyTree, largestMediaAreaRatio, centralPolicy)) {
                     pageMerge.reset()
@@ -584,16 +548,13 @@ class CaptureAccessibilityService : AccessibilityService() {
                         ),
                         centralPolicy
                     )
-                    val calibrationId = calibrationSession?.takeIf { CalibrationMode.current(it) && calibrationPrivacyGeneration.isCurrent(calibrationGeneration) && outcome !in setOf(UiPageOutcome.PRIVACY_REJECTED, UiPageOutcome.STATE_CHANGED, UiPageOutcome.FAILED) }
-                    if (screenshotDecision.takeScreenshot || calibrationId != null) {
+                    if (screenshotDecision.takeScreenshot) {
                         if (screenshotDecision.takeScreenshot) {
                             lastScreenshotByPage[pageKey] = nowMs
                             while (lastScreenshotByPage.size > 32) lastScreenshotByPage.remove(lastScreenshotByPage.keys.first())
                         }
                         captureScreen(snapshot, config, sample.copy(nodes = localSnapshot, rawMetadata = rawMetadata,
-                            calibrationSession = calibrationId, screenshotFallback = screenshotDecision.takeScreenshot,
-                            calibrationCurrent = { calibrationPrivacyGeneration.isCurrent(calibrationGeneration) &&
-                                (pagePackage != appId || pageActivity == activity) && displayGeometry().let { it.first == rawMetadata?.optInt("screenWidth") && it.second == rawMetadata?.optInt("screenHeight") } }))
+                            screenshotFallback = true))
                     }
                 } }
             }
@@ -612,6 +573,8 @@ class CaptureAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         destroyed = true
         if (instance === this) { connected = false; instance = null }
+        calibrationCapture.close()
+        CalibrationMode.stop()
         runCatching { unregisterReceiver(screenReceiver) }; pixels.shutdown(); pageWorker.shutdown()
         handler.removeCallbacks(tick)
         stopCapture()

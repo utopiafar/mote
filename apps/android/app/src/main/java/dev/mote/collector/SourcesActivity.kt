@@ -378,7 +378,7 @@ class SourcesActivity : MoteActivity() {
     }
 
     private fun openSourceRow(row: CaptureSyncPresentation.SourceRow) = when (row.kind) {
-        CaptureSyncPresentation.SourceKind.SCREEN -> openMoteLocalPage("CAPTURE")
+        CaptureSyncPresentation.SourceKind.SCREEN -> openMoteLocalPage("CAPTURE_SCOPE")
         CaptureSyncPresentation.SourceKind.MEETING -> startActivity(Intent(this, MeetingRecordingActivity::class.java))
         CaptureSyncPresentation.SourceKind.OBSERVATIONS, CaptureSyncPresentation.SourceKind.MEDIA -> openMoteLocalPage("OBSERVATIONS")
         CaptureSyncPresentation.SourceKind.ALBUMS -> startActivity(Intent(this, SourcesActivity::class.java).putExtra("kind", MediaAlbumSources.KIND))
@@ -389,7 +389,7 @@ class SourcesActivity : MoteActivity() {
     private fun handleSourceRow(row: CaptureSyncPresentation.SourceRow) {
         row.attentionSourceId?.let { startActivity(Intent(this, SourcesActivity::class.java).putExtra("detailSourceId", it)); return }
         if (row.kind == CaptureSyncPresentation.SourceKind.MEETING) startActivity(Intent(this, MeetingRecordingActivity::class.java))
-        else if (row.kind == CaptureSyncPresentation.SourceKind.SCREEN) openMoteLocalPage("CAPTURE") else openMoteLocalPage("PERMISSIONS")
+        else if (row.kind == CaptureSyncPresentation.SourceKind.SCREEN) openMoteLocalPage("CAPTURE_SCOPE") else openMoteLocalPage("PERMISSIONS")
     }
 
     private fun sendAction(send: CaptureSyncPresentation.SendView) = when (send.state) {
@@ -472,9 +472,8 @@ class SourcesActivity : MoteActivity() {
 
     /** Repair and resume return to the app where the preview, permissions and system consent live. */
     private fun handOff(key: String, value: String) {
-        startActivity(Intent(this, MainActivity::class.java).putExtra(key, value)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-        finish()
+        startActivity(Intent(this, MainActivity::class.java).putExtra("page", "CAPTURE_SCOPE")
+            .putExtra(MainActivity.EXTRA_RETURN_TO_CALLER, true).putExtra(key, value))
     }
 
     private fun showSendMethod() {
@@ -489,7 +488,10 @@ class SourcesActivity : MoteActivity() {
         val intervalLabel = TextView(this).apply { text = MoteI18n.text("同步间隔 / 分钟（批量模式下也是最长等待时间）") }
         val interval = MoteUi.field(EditText(this).apply { setText(config.syncIntervalMinutes.toString()); inputType = InputType.TYPE_CLASS_NUMBER })
         val batchLabel = TextView(this).apply { text = MoteI18n.text("批量同步条数") }
-        val batch = MoteUi.field(EditText(this).apply { setText(config.syncBatchSize.toString()); inputType = InputType.TYPE_CLASS_NUMBER })
+        val batch = MoteUi.field(EditText(this).apply {
+            setText(config.syncBatchSize.toString()); inputType = InputType.TYPE_CLASS_NUMBER
+            hint = getString(R.string.sync_batch_range)
+        })
         form.addView(intervalLabel); form.addView(interval); form.addView(batchLabel); form.addView(batch)
         val wifi = CheckBox(this).apply { text = MoteI18n.text("仅非计费 Wi-Fi"); isChecked = config.wifiOnly; minHeight = moteDp(44) }
         form.addView(wifi)
@@ -577,7 +579,7 @@ class SourcesActivity : MoteActivity() {
         CaptureSyncPresentation.AddKind.FILE -> startActivity(Intent(this, FileTaskActivity::class.java).putExtra("addAction", "FILE"))
         CaptureSyncPresentation.AddKind.FOLDER -> startActivity(Intent(this, FileTaskActivity::class.java).putExtra("addAction", "FOLDER"))
         CaptureSyncPresentation.AddKind.CALENDAR -> connectCalendar()
-        CaptureSyncPresentation.AddKind.SCREEN -> openMoteLocalPage("CAPTURE")
+        CaptureSyncPresentation.AddKind.SCREEN -> openMoteLocalPage("CAPTURE_SCOPE")
         CaptureSyncPresentation.AddKind.CLOUD -> startActivity(Intent(this, CentralActivity::class.java).putExtra("page", "sources"))
     }
 

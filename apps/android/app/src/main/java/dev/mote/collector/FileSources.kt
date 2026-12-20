@@ -54,6 +54,11 @@ internal class FileIngressRejection(val httpStatus: Int) : IllegalStateException
 internal class FileTransportFailure(val httpStatus: Int, message: String) : IllegalStateException(message)
 
 object FileUpload {
+    // SourceWorkers can call sync repeatedly within one shared source slice.
+    private val slices = java.util.WeakHashMap<UploadSlice, FileUploadSlice>()
+    internal fun requestSlice(slice: UploadSlice): FileUploadSlice = synchronized(slices) {
+        slices.getOrPut(slice) { FileUploadSlice() }
+    }
     internal fun requireAccepted(status: Int) {
         if (status in setOf(409, 410, 426)) throw FileIngressRejection(status)
         if (status !in 200..299) throw FileTransportFailure(status, if (status == 404) MoteI18n.text("中央未支持文件同步，先升级") else MoteI18n.text("中央未确认文件（HTTP {0}）", status))
@@ -67,7 +72,9 @@ object FileUpload {
         val output = java.io.ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
+            TransferRequestGuard.check()
             val count = input.read(buffer, 0, minOf(buffer.size, limit - output.size() + 1))
+            TransferRequestGuard.check()
             if (count < 0) break
             check(output.size() + count <= limit) { MoteI18n.text("中央响应超过 1 MiB") }
             output.write(buffer, 0, count)
@@ -75,7 +82,7 @@ object FileUpload {
         return output.toByteArray()
     }
 
-    private fun request(context: Context, stage: EventStage, config: CollectorConfig, path: String, method: String, body: ByteArray? = null, binary: Boolean = false): Pair<Int, JSONObject> {
+    private fun request(context: Context, stage: EventStage, config: CollectorConfig, path: String, method: String, body: ByteArray? = null, binary: Boolean = false): Pair<Int, JSONObject> = UploadBudget.background {
         val started = android.os.SystemClock.elapsedRealtime()
         SupportEvents.record(context, stage, EventCode.STARTED)
         val connection = URL(config.server.trimEnd('/') + path).openConnection() as HttpURLConnection
@@ -88,12 +95,12 @@ object FileUpload {
             connection.setRequestProperty("Accept-Language", MoteI18n.language())
             connection.setRequestProperty("Authorization", "Bearer ${config.connectionToken()}")
             if (IngressV2Protocol.uploadWrite(method, config.server.trimEnd('/') + path)) connection.setRequestProperty(IngressV2Protocol.HEADER, IngressV2Protocol.VERSION)
-            if (body != null) { connection.doOutput = true; connection.setRequestProperty("Content-Type", if (binary) "application/octet-stream" else "application/json"); connection.setFixedLengthStreamingMode(body.size); connection.outputStream.use { out -> var offset = 0; while (offset < body.size) { val count = minOf(64 * 1024, body.size - offset); out.write(body, offset, count); offset += count; UploadMeter.add(count.toLong()) } } }
+            if (body != null) { connection.doOutput = true; connection.setRequestProperty("Content-Type", if (binary) "application/octet-stream" else "application/json"); connection.setFixedLengthStreamingMode(body.size); connection.outputStream.use { out -> var offset = 0; while (offset < body.size) { TransferRequestGuard.check(); val count = minOf(64 * 1024, body.size - offset); out.write(body, offset, count); offset += count; UploadMeter.add(count.toLong()) } } }
             TransferRequestGuard.check()
             status = connection.responseCode
             requireAccepted(status)
             val bytes = connection.inputStream.use { readResponse(it) }
-            return status to JSONObject(String(bytes, Charsets.UTF_8)).also { SupportEvents.record(context, stage, EventCode.OK, android.os.SystemClock.elapsedRealtime() - started, status) }
+            status to JSONObject(String(bytes, Charsets.UTF_8)).also { SupportEvents.record(context, stage, EventCode.OK, android.os.SystemClock.elapsedRealtime() - started, status) }
         } catch (error: Exception) { SupportEvents.record(context, stage, status?.takeIf { it !in 200..299 }?.let { EventJournal.httpFailure(it) } ?: EventJournal.failure(error, stage), android.os.SystemClock.elapsedRealtime() - started, status, errorName = EventJournal.errorName(error)); throw error } finally { HttpJson.untrack(connection); connection.disconnect() }
     }
     /** Originals yield between acknowledged parts; a yield never spends a failure attempt. */
@@ -107,6 +114,7 @@ object FileUpload {
         val connectionLease = ConnectionLease(context, config)
         val sourceLease = queue.sourceLease(source)
         val owner = Any(); val transferKey = queue.transferKey(source.id)
+        val fileSlice = requestSlice(slice)
         var observedRow: JSONObject? = null
         var selectedRow: JSONObject? = null
         var phase = FileSyncPhase.PREPARING
@@ -120,16 +128,16 @@ object FileUpload {
             LocalStateChanges.changed(records = true, storage = false)
         }
         try {
-            fun send(stage: EventStage, path: String, method: String, body: ByteArray? = null, binary: Boolean = false): JSONObject {
+            fun send(stage: EventStage, path: String, method: String, body: ByteArray? = null, binary: Boolean = false): JSONObject = UploadBudget.background {
                 SyncSchedule.requireConditions(context, config)
-                if (!slice.admit(body?.size ?: 0)) throw SliceYield()
+                if (!fileSlice.admit(body?.size ?: 0) || !slice.admit(body?.size ?: 0)) throw SliceYield()
                 current()
                 observedRow?.let { queue.clearFailure(source.id, it) }
                 val manifest = selectedRow?.optJSONObject("pending")?.optJSONObject("manifest")
-                if (manifest == null || method == "GET") return TransferRequestGuard.within(::current) { request(context, stage, config, path, method, body, binary).second }
+                if (manifest == null || method == "GET") return@background TransferRequestGuard.within(::current) { request(context, stage, config, path, method, body, binary).second }
                 val identity = history.identity("file", source.id, manifest.getJSONObject("item"), manifest)
                 val phase = if (binary) "part" else if (path.endsWith("/commit")) "commit" else "manifest"
-                return history.send(identity, phase, (body?.size ?: 0).toLong(), { _, ack ->
+                history.send(identity, phase, (body?.size ?: 0).toLong(), { _, ack ->
                     if (binary) FileUploadConfirmation.part(checkNotNull(ack), path.substringAfterLast('/').toInt(), checkNotNull(body))
                     val final = ack?.optJSONObject("ack") ?: ack?.takeIf { it.has("receipt") }
                     if (final != null) { FileUploadConfirmation.canonicalId(source.id, manifest, final); "received" } else "transferred"
@@ -161,17 +169,27 @@ object FileUpload {
             begun.optJSONObject("ack")?.let { ack -> checkSelection(); history.received(history.identity("file", source.id, item, manifest), FileUploadConfirmation.canonicalId(source.id, manifest, ack)); return queue.pendingCount(source.id) == 0 }
             val uploadId = begun.getString("uploadId"); check(uploadId.matches(Regex("[a-fA-F0-9-]{36}"))); check(begun.getInt("partBytes") == FileArchiveQueue.PART_BYTES)
             val size = FileTransfer.number(manifest, "sizeBytes"); val total = FileTransfer.count(size)
-            val received = FilePartReceipts(begun, size, "uploadId", uploadId) { after -> checkSelection(); send(EventStage.FILE_UPLOAD, "/api/file-sync/v1/uploads/$uploadId?afterPart=$after", "GET") }
-            var part = 0L
+            // A tighter slice must not replay ever more receipt pages from part zero.
+            // Only locally verified parts of this exact immutable server upload are skipped.
+            val progress = context.getSharedPreferences("file-upload-progress", Context.MODE_PRIVATE)
+            val progressKey = SourceRules.hash(config.server.trimEnd('/') + "\u0000" + source.id)
+            val cursor = FileUploadCursor(uploadId, total, progress.getString("$progressKey.upload", null), progress.getLong("$progressKey.next", 0))
+            var part = cursor.next
+            val statusPage = if (part == 0L) begun else send(EventStage.FILE_UPLOAD, "/api/file-sync/v1/uploads/$uploadId?afterPart=${part - 1}", "GET")
+            val received = FilePartReceipts(statusPage, size, "uploadId", uploadId) { after -> checkSelection(); send(EventStage.FILE_UPLOAD, "/api/file-sync/v1/uploads/$uploadId?afterPart=$after", "GET") }
             while (part < total) {
                 val prior = received.receipt(part)
                 if (prior == null && slice.exhausted) return false
                 checkSelection(); val bytes = queue.part(source.id, FileTransfer.index(part))
                 val ack = prior ?: send(EventStage.FILE_PART, "/api/file-sync/v1/uploads/$uploadId/parts/$part", "PUT", bytes, true)
-                FileUploadConfirmation.part(ack, FileTransfer.index(part), bytes); part++
+                FileUploadConfirmation.part(ack, FileTransfer.index(part), bytes); checkSelection()
+                cursor.confirmed(part)
+                check(progress.edit().putString("$progressKey.upload", uploadId).putLong("$progressKey.next", cursor.next).commit()) { "Cannot persist verified file part cursor" }
+                part = cursor.next
             }
             received.finish()
             checkSelection(); val ack = send(EventStage.FILE_COMMIT, "/api/file-sync/v1/uploads/$uploadId/commit", "POST", "{}".toByteArray()); checkSelection(); history.received(history.identity("file", source.id, item, manifest), FileUploadConfirmation.canonicalId(source.id, manifest, ack))
+            progress.edit().remove("$progressKey.upload").remove("$progressKey.next").apply()
             return queue.pendingCount(source.id) == 0
         } catch (error: Exception) {
             if (error !is SliceYield && error !is SyncConditionsUnavailable && stillSelected()) observedRow?.let {
@@ -187,6 +205,36 @@ object FileUpload {
             FileSyncTransfers.clear(transferKey, owner)
             LocalStateChanges.changed(records = true, storage = false)
         }
+    }
+}
+/** A cursor is only written after hash/length receipt validation and current-source checks.
+ * A recreated/expired server upload has a different ID and always starts at zero.
+ */
+internal class FileUploadCursor(uploadId: String, private val total: Long, savedUploadId: String?, savedNext: Long) {
+    var next: Long = if (uploadId == savedUploadId && savedNext in 0..total) savedNext else 0
+        private set
+    fun confirmed(part: Long) { check(part == next && part < total); next++ }
+}
+
+/** Hard per-source-slice byte/count ceiling with a cooperative time ceiling. The v1
+ * handshake still requires 4 MiB parts; neither this nor global admission splits them.
+ * A started request can exceed 5 s: connect/read timeouts are unchanged and there
+ * is no hard wall-clock or socket-write deadline.
+ */
+internal class FileUploadSlice(private val now: () -> Long = { System.nanoTime() / 1_000_000 }) {
+    companion object {
+        const val MAX_REQUESTS = 8
+        const val MAX_BYTES = 4L * 1024 * 1024 + 64 * 1024
+        const val MAX_MILLIS = 5_000L
+    }
+    private val started = now()
+    private var bytes = 0L
+    private var requests = 0
+    fun admit(size: Int): Boolean {
+        require(size >= 0)
+        if (requests >= MAX_REQUESTS || bytes + size > MAX_BYTES || requests > 0 && now() - started >= MAX_MILLIS) return false
+        bytes += size; requests++
+        return true
     }
 }
 private object MessageDigestCompat { fun hash(bytes: ByteArray) = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } }

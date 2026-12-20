@@ -34,6 +34,37 @@ class UploadSliceTest {
         val duration = UploadSlice(now = { time }); assertTrue(duration.admit(10)); time = 15000; assertFalse(duration.admit(1))
         assertEquals(1,duration.requests);assertEquals(10L,duration.bytes)
     }
+    @Test fun fileSlicePreservesFourMiBPartsWithStrictBytesRequestsAndCooperativeTime() {
+        assertEquals(4 * 1024 * 1024, FileArchiveQueue.PART_BYTES)
+        val file = FileUploadSlice()
+        assertTrue(file.admit(512)); assertTrue(file.admit(FileArchiveQueue.PART_BYTES))
+        assertFalse(file.admit(FileArchiveQueue.PART_BYTES))
+        assertTrue(file.admit(2))
+        val exact = FileUploadSlice()
+        assertTrue(exact.admit(FileUploadSlice.MAX_BYTES.toInt())); assertFalse(exact.admit(1))
+        val count = FileUploadSlice()
+        repeat(FileUploadSlice.MAX_REQUESTS) { assertTrue(count.admit(0)) }; assertFalse(count.admit(0))
+        val shared = UploadSlice(); val firstCall = FileUpload.requestSlice(shared)
+        assertSame(firstCall, FileUpload.requestSlice(shared))
+        repeat(FileUploadSlice.MAX_REQUESTS) { assertTrue(FileUpload.requestSlice(shared).admit(0)) }
+        assertFalse(FileUpload.requestSlice(shared).admit(0))
+        assertTrue(FileUpload.requestSlice(UploadSlice()).admit(0))
+        var now = 0L; val duration = FileUploadSlice { now }
+        assertTrue(duration.admit(0)); now = FileUploadSlice.MAX_MILLIS; assertFalse(duration.admit(0))
+    }
+    @Test fun verifiedFileCursorResumesBeyondEightReceiptPagesAndResetsForNewUploads() {
+        val total = 2200L // More than eight server pages of 256 receipts.
+        val cursor = FileUploadCursor("generated-upload", total, "generated-upload", 2100L)
+        assertEquals(2100L, cursor.next)
+        assertThrows(IllegalStateException::class.java) { cursor.confirmed(2101L) }
+        cursor.confirmed(2100L)
+        assertEquals(2101L, FileUploadCursor("generated-upload", total, "generated-upload", cursor.next).next)
+        assertEquals(0L, FileUploadCursor("recreated-upload", total, "generated-upload", cursor.next).next)
+        assertEquals(0L, FileUploadCursor("generated-upload", total, "generated-upload", -1).next)
+        assertEquals(0L, FileUploadCursor("generated-upload", total, "generated-upload", total + 1).next)
+        val done = FileUploadCursor("generated-upload", total, "generated-upload", total)
+        assertEquals(total, done.next); assertThrows(IllegalStateException::class.java) { done.confirmed(total) }
+    }
     @Test fun rotationResumesAfterTheLastServedSourceAcrossDispatches() {
         assertEquals(listOf("b","c","a"),rotateUploadSources(listOf("a","b","c"),"a") { it })
         assertEquals(listOf("a","c"),rotateUploadSources(listOf("a","c"),"removed") { it })

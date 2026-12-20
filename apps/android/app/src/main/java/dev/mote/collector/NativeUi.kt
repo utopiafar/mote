@@ -325,7 +325,8 @@ class MotePrimaryNavigation(private val activity: Activity, private val onSelect
 
 fun Activity.openMoteLocalPage(page: String) {
     startActivity(Intent(this, MainActivity::class.java).putExtra("page", page)
-        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        .putExtra(MainActivity.EXTRA_RETURN_TO_CALLER,
+            Page.requested(page) !in setOf(Page.ASK, Page.FEED, Page.IDEAS, Page.GOALS, Page.LIBRARY)))
 }
 
 fun Activity.openMotePrimary(tab: MotePrimaryTab) {
