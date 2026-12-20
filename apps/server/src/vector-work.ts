@@ -1,6 +1,7 @@
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {captureOcrState} from '@mote/shared';
+import {yieldTurn} from './event-loop-yield.js';
 
 export type VectorQuery={sql:string;values:(string|number)[]};
 export type VectorTask={path:string;queries:VectorQuery[];vector:number[];limit:number};
@@ -11,24 +12,7 @@ const YIELD_MS=8;
 let active=0;
 
 function yieldSlice(signal:AbortSignal):Promise<void>{
-  return new Promise((resolve,reject)=>{
-    if(signal.aborted){reject(signal.reason);return;}
-    let settled=false;
-    const onAbort=()=>{
-      if(settled)return;
-      settled=true;
-      clearImmediate(handle);
-      reject(signal.reason);
-    };
-    const handle=setImmediate(()=>{
-      if(settled)return;
-      settled=true;
-      signal.removeEventListener('abort',onAbort);
-      if(signal.aborted)reject(signal.reason);
-      else resolve();
-    });
-    signal.addEventListener('abort',onAbort,{once:true});
-  });
+  return yieldTurn(undefined,{signal,budgetMs:YIELD_MS});
 }
 
 /** No unbounded queue of expensive searches. Lexical results remain available.
@@ -41,7 +25,7 @@ export async function scanVectors(task:VectorTask,signal:AbortSignal):Promise<Ve
   let db:DatabaseSync|undefined;
   try{
     db=new DatabaseSync(task.path,{readOnly:true});
-    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=250;');
+    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=250; PRAGMA cache_size=-16000;');
     db.function('mote_ocr_status',(json)=>captureOcrState(JSON.parse(String(json))).status);
     const norm=Math.hypot(...task.vector),scans:VectorScan[]=[];
     db.exec('BEGIN');

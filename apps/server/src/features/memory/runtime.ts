@@ -18,6 +18,7 @@ import type {ModelAuthorizationHost} from '../../model-authorization-host.js';
 import type {ModelConnection} from '../../background-model-authorization.js';
 import {EvidenceExposurePolicy} from '../../evidence-exposure.js';
 import type {ManualMemoryInputPlanRequest} from '../../memory-input-plans.js';
+import {yieldTurn} from '../../event-loop-yield.js';
 
 export interface MemoryRuntimeRouteDependencies {
   readonly pipeline:()=>MemoryPipeline;
@@ -185,7 +186,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       for(const candidate of candidates){
         if(jobIds.length>=limit)break;
         // Yield between candidate inspections so bulk retries never starve HTTP requests.
-        await new Promise<void>(resolve=>setImmediate(resolve));
+        await yieldTurn();
         let job:ReturnType<MemoryPipeline['get']>;
         try{job=pipeline.get(candidate.id);}catch{continue;}
         const failedBatches=job.batches.filter(batch=>batch.status==='failed');

@@ -78,6 +78,7 @@ export const EVIDENCE_LINKS_DDL=`
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS evidence_links_target ON evidence_links(target_type,target_id,owner_type,owner_id);
   CREATE INDEX IF NOT EXISTS evidence_links_owner_role ON evidence_links(owner_type,owner_id,role,target_type,target_id);
+  CREATE INDEX IF NOT EXISTS evidence_links_material_id ON evidence_links(json_extract(metadata_json,'$.material_id')) WHERE json_extract(metadata_json,'$.material_id') IS NOT NULL;
 `;
 
 export const RETIRED_DEPENDENCY_TABLES=[

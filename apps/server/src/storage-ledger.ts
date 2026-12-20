@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {yieldTurn} from './event-loop-yield.js';
 
 /** Lightweight in-memory storage meter registry (no SQLite meter table or triggers). */
 export const storageLedgerSchemaInstallation={owner:'vault',requires:[],install:storageLedgerSchema} as const satisfies SchemaInstallation;
@@ -106,7 +107,7 @@ export class StorageLedger {
       const tables=new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
       const totals=new Map<string,number>();
       for(const row of rows){
-        await new Promise<void>(resolve=>setImmediate(resolve));
+        await yieldTurn();
         if(!this.db.isOpen||this.registerSeq!==seq)return;
         if(!identifier.test(row.name)||!tables.has(row.name)){totals.set(row.name,0);continue;}
         try{totals.set(row.name,Number((this.db.prepare(`SELECT COALESCE(SUM(${row.expression}),0) AS n FROM "${row.name}"`).get() as {n:number}).n));}
