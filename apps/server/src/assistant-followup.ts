@@ -32,6 +32,7 @@ import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,readProjectionRevision} from './projection-revisions.js';
 
 // The transport ceiling is not a packing target. Leave room for small context
 // changes while the complete provider request keeps its own budget gate.
@@ -285,6 +286,7 @@ export class AssistantFollowup {
  private polling?:Promise<void>;
  private rerun=false;
  private closed=false;
+ private feedStatusCache?:{key:string;value:FeedFollowupStatus};
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
   private readonly cards:AssistantCards,private readonly commitments:AssistantCommitments,private readonly matters:AssistantMatters,
   private readonly batch:BatchProcessing,private readonly assertCurrent:AssertTaskCurrent,private readonly now=()=>new Date().toISOString(),private readonly control?:BackgroundModelAuthorization,
@@ -1937,8 +1939,12 @@ export class AssistantFollowup {
  /** Bounded owner-facing count of eligible recent change-feed items still
   * waiting/running or blocked from publishing Dynamics cards. */
  feedStatus():FeedFollowupStatus {
-  const excluded=new Set(this.control?.view().excludedSourceIds??[]);
-  const autoOn=this.control?.view().state==='on';
+  const control=this.control?.view();
+  const revision=[readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,IDEAS_BASE_REVISION)];
+  const key=canonicalRecipeJson({revision,control:control??null,timeZone:this.resolveTimeZone()??null,backfillMaxAgeMs:this.backfillMaxAgeMs()});
+  if(this.feedStatusCache?.key===key)return this.feedStatusCache.value;
+  const excluded=new Set(control?.excludedSourceIds??[]);
+  const autoOn=control?.state==='on';
   const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,json_extract(w.metadata_json,'$.capture_id') AS capture_id,json_extract(w.metadata_json,'$.material_id') AS material_id,NULLIF(w.revision,'') AS started_batch,t.state task_state,
    f.state followup_state,
    COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
@@ -1977,7 +1983,9 @@ export class AssistantFollowup {
    if(row.followup_state==='stale'||row.followup_state==='cancelled'||row.followup_state==='succeeded')continue;
    if(row.task_state==='running'||(row.task_state==='waiting'&&autoOn))pendingCount++;
   }
-  return {pendingCount,blockedCount,canRetry:Boolean(autoOn&&blockedCount>0)};
+  const value={pendingCount,blockedCount,canRetry:Boolean(autoOn&&blockedCount>0)};
+  this.feedStatusCache={key,value};
+  return value;
  }
  /** Explicit owner action: release blocked automatic follow-up batches and
   * deferred items for isolated single-item re-analysis, newest content first. */
@@ -2041,7 +2049,10 @@ export class AssistantFollowup {
    .filter(row=>!excluded.has(row.source_id)&&row.source_kind!=='upload'&&!this.isHistoricalItem({contentAt:row.content_at,ingestedAt:row.ingested_at,title:row.title_hint,modifiedAt:row.modified_at,timeZone:row.device_time_zone}))
    .map(row=>row.task_id);
   for(const id of changes.requeueBlockedWork(eligibleDeferred)){addIsolated(id);retried++;}
-  if(retried>0)void this.tick(changes).catch(()=>{});
+  if(retried>0){
+   this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
+   void this.tick(changes).catch(()=>{});
+  }
   const status=this.feedStatus();
   this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches:blockedBatches.length,blockedDeferred:deferredRows.length,
    eligibleDeferred:eligibleDeferred.length,blockedAfter:status.blockedCount,pendingAfter:status.pendingCount}},'info');
