@@ -42,7 +42,7 @@ export function publishMobileLayoutOutputs(
       writeOutput(db,{itemId,kind:'structured_fact',revision:`${result.parserId}@${result.parserVersion}`,text:structuredText,now,metadata:{
         version:1,fact,fields,structuredKind:fact.kind,appId:input.packageName,
         ...(input.appVersionName?{appVersion:input.appVersionName}:{}),
-        ...(fact.kind==='content_view'&&fact.pageKind?{pageKind:fact.pageKind}:{}),
+        ...(['content_view','content_feed','media_view'].includes(fact.kind)&&'pageKind' in fact&&fact.pageKind?{pageKind:fact.pageKind}:{}),
         ...(fact.kind==='content_view'&&fact.url?{url:fact.url}:{}),
         ...('occurredAt' in fact&&fact.occurredAt?{occurredAt:fact.occurredAt}:{}),
         parserId:result.parserId,parserVersion:result.parserVersion,confidence:result.confidence,

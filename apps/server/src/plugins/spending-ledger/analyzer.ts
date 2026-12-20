@@ -98,7 +98,7 @@ export function createQueryAgentSpendingRunner(
 ): SpendingModelRunner {
   return async ({ date, timeZone, locale, facts, executionLane, modelProfileId, evidenceIds, signal }) => {
     const deterministic=facts.flatMap(fact=>{const draft=deterministicSpendingDraft(fact);return draft?[draft]:[];});
-    const fallbackFacts=facts.filter(fact=>!deterministicSpendingDraft(fact));
+    const fallbackFacts=facts.filter(fact=>!fact.structuredKind&&!deterministicSpendingDraft(fact));
     if (!fallbackFacts.length) return deterministic;
     const byId = new Map(fallbackFacts.map(f => [f.id, f]));
     const question = buildSpendingPrompt({ date, timeZone, locale, facts:fallbackFacts });

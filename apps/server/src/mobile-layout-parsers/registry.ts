@@ -3,6 +3,11 @@ import {polygonToBBox} from './geometry.js';
 import {parseWechatChatOcr} from './wechat-chat-ocr.js';
 import {parsePaymentReceiptOcr} from './payment-receipt-ocr.js';
 import {parseArticleContent} from './article-content-parser.js';
+import {parseXhsLayout} from './xhs-parser.js';
+import {parseZhihuLayout} from './zhihu-parser.js';
+import {parseBilibiliLayout} from './bilibili-parser.js';
+import {parseIdlefishLayout} from './idlefish-parser.js';
+import {parseLarkLayout} from './lark-parser.js';
 
 export interface AppLayoutParser {
   readonly id:string;
@@ -17,6 +22,11 @@ function parser(id:string,version:string,parse:(input:AppLayoutParseInput)=>AppL
 export const defaultAppLayoutParsers:readonly AppLayoutParser[]=[
   parser('wechat-chat-ocr','1.0.0',parseWechatChatOcr),
   parser('payment-receipt-ocr','1.0.0',parsePaymentReceiptOcr),
+  parser('xhs-layout','1.0.0',parseXhsLayout),
+  parser('zhihu-layout','1.0.0',parseZhihuLayout),
+  parser('bilibili-layout','1.0.0',parseBilibiliLayout),
+  parser('idlefish-layout','1.0.0',parseIdlefishLayout),
+  parser('lark-layout','1.0.0',parseLarkLayout),
   parser('article-content-parser','1.0.0',parseArticleContent),
 ];
 
@@ -77,6 +87,7 @@ export function structuredMobileFactFields(fact:StructuredMobileFact):Record<str
     const strings=values.filter(item=>['string','number','boolean'].includes(typeof item)).map(String).filter(Boolean);
     if(strings.length)fields[name]=strings;
   };
+  const addStats=(stats:Record<string,string|undefined>|undefined)=>{for(const [key,value] of Object.entries(stats??{}))add(key,value);};
   switch(fact.kind){
     case 'chat_session':
       add('chatTitle',fact.chatTitle);add('isGroup',fact.isGroup);add('message',fact.messages.map(message=>message.text));add('sender',fact.messages.map(message=>message.sender).filter(Boolean));break;
@@ -85,7 +96,13 @@ export function structuredMobileFactFields(fact:StructuredMobileFact):Record<str
     case 'order_record':
       add('merchant',fact.merchant);add('item',fact.items);add('amount',fact.amount);add('currency',fact.currency);add('status',fact.status);add('orderId',fact.orderId);add('occurredAt',fact.occurredAt);break;
     case 'content_view':
-      add('title',fact.title);add('author',fact.author);add('url',fact.url);add('bodyPreview',fact.bodyPreview);add('pageKind',fact.pageKind);break;
+      add('title',fact.title);add('author',fact.author);add('url',fact.url);add('bodyPreview',fact.bodyPreview);add('pageKind',fact.pageKind);add('tag',fact.tags);addStats(fact.stats);break;
+    case 'content_feed':
+      add('title',fact.title);add('pageKind',fact.pageKind);add('itemTitle',fact.items.map(item=>item.title));add('author',fact.items.map(item=>item.author));add('summary',fact.items.map(item=>item.summary));add('interaction',fact.items.map(item=>item.interaction));break;
+    case 'media_view':
+      add('title',fact.title);add('author',fact.author);add('bodyPreview',fact.bodyPreview);add('pageKind',fact.pageKind);add('tag',fact.tags);addStats(fact.stats);break;
+    case 'product_listing':
+      add('title',fact.title);add('price',fact.price);add('currency',fact.currency);add('seller',fact.seller);add('location',fact.location);add('condition',fact.condition);add('description',fact.description);break;
     case 'notification_event':
       add('title',fact.title);add('body',fact.body);add('sender',fact.sender);add('occurredAt',fact.occurredAt);break;
   }
@@ -93,11 +110,15 @@ export function structuredMobileFactFields(fact:StructuredMobileFact):Record<str
 }
 
 export function structuredMobileFactText(fact:StructuredMobileFact):string{
+  const stats=(values:Record<string,string|undefined>|undefined)=>Object.entries(values??{}).map(([key,value])=>`${key}: ${value}`).join('\n');
   switch(fact.kind){
     case 'chat_session':return [fact.chatTitle,...fact.messages.map(message=>[message.timestamp,message.sender??(message.isOwner?'我':undefined),message.text].filter(Boolean).join(': '))].join('\n');
     case 'payment_receipt':return [`${fact.merchant} ${fact.currency} ${fact.amount}`,fact.status,fact.paymentMethod,fact.occurredAt,fact.orderId].filter(Boolean).join('\n');
     case 'order_record':return [fact.merchant,...fact.items,[fact.currency,fact.amount].filter(Boolean).join(' '),fact.status,fact.occurredAt,fact.orderId].filter(Boolean).join('\n');
-    case 'content_view':return [fact.title,fact.author,fact.url,fact.bodyPreview].filter(Boolean).join('\n');
+    case 'content_view':return [fact.title,fact.author,fact.url,fact.bodyPreview,fact.tags?.join(' '),stats(fact.stats)].filter(Boolean).join('\n');
+    case 'content_feed':return [fact.title,...fact.items.map(item=>[item.title,item.author,item.summary,item.interaction].filter(Boolean).join(' '))].join('\n');
+    case 'media_view':return [fact.title,fact.author,fact.bodyPreview,fact.tags?.join(' '),stats(fact.stats)].filter(Boolean).join('\n');
+    case 'product_listing':return [fact.title,`${fact.currency} ${fact.price}`,fact.seller,fact.location,fact.condition,fact.description].filter(Boolean).join('\n');
     case 'notification_event':return [fact.title,fact.sender,fact.body,fact.occurredAt].filter(Boolean).join('\n');
   }
 }
