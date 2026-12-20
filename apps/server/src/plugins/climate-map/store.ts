@@ -333,6 +333,30 @@ export class ClimateMapStore {
     const { after, before } = localDayUtcBounds(startDate, endDate, timeZone);
     const seenCaptureIds = new Set<string>();
 
+    if (this.context.queryDailyEvidence && (await this.context.excludedSourceIds()).length === 0) {
+      const rows = await this.context.queryDailyEvidence({ startDate, endDate, timeZone });
+      for (const row of rows) {
+        if (row.recordKind === 'memory') {
+          if (sources.memories) counts.set(row.dateKey, (counts.get(row.dateKey) ?? 0) + row.count);
+          continue;
+        }
+        if (this.undatedPolicy === 'exclude' && row.basis === 'unknown') continue;
+        const bucket = captureBucket(row.sourceKind, row.mime || null, row.contentRole || null);
+        if (sources[bucket]) counts.set(row.dateKey, (counts.get(row.dateKey) ?? 0) + row.count);
+      }
+      if (sources.chat) {
+        const turns = await this.context.queryConversationTurns({ after, before, limit: 50_000 });
+        if (turns.length) {
+          const captures = await this.context.queryVisibleCaptures({ after, before, excludeActivityAndDeviceEvents: true, includeText: false, limit: 100_000 });
+          for (const capture of captures) seenCaptureIds.add(capture.id);
+        }
+        for (const turn of turns) {
+          if (!seenCaptureIds.has(turn.id)) bump(localDateKey(turn.createdAt, timeZone));
+        }
+      }
+      return counts;
+    }
+
     const needsCaptures = sources.notes || sources.calendar || sources.recordings || sources.chat || sources.captures;
     if (needsCaptures) {
       const captures = await this.context.queryVisibleCaptures({

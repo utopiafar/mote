@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
+import {installDailyEvidenceStats,memoryDailyProjectionSnapshot,prepareDailyEvidenceStatsForWrites,recordDailyMemoryInserted,recordDailyMemoryUpdated,rebuildAllDailyEvidenceStats} from './daily-evidence-stats.js';
 
 export const MEMORY_CHANGE_TABLE='_mote_op_memory_changes';
 const memoryHooked=new WeakSet<DatabaseSync>();
@@ -29,6 +30,8 @@ export function recordMemoryOperationChange(db:DatabaseSync,ids:string|readonly 
   const exists=db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?").get(MEMORY_CHANGE_TABLE);
   if(!exists)return;
  }
+ synchronizeMemoryMaterialColumns(db,list);
+ rebuildAllDailyEvidenceStats(db);
  const stmt=db.prepare(`INSERT OR IGNORE INTO temp.${MEMORY_CHANGE_TABLE}(id) VALUES(?)`);
  for(const id of list)stmt.run(id);
 }
@@ -42,9 +45,34 @@ type MemoryEvidenceLike={
 };
 type MemoryTemporalLike={
  tier?:string|null;
+ kind?:string|null;
+ status?:string|null;
+ supersededBy?:string|null;
+ supersededAt?:string|null;
+ validFrom?:string|null;
+ validUntil?:string|null;
  eventTime?:{start?:string|null;end?:string|null;basis?:string|null}|null;
  evidence?:readonly MemoryEvidenceLike[]|null;
 };
+
+type MemoryMaterialColumns={
+ status:string|null;
+ supersededBy:string|null;
+ supersededAt:string|null;
+ validFrom:string|null;
+ validUntil:string|null;
+ tier:string|null;
+ kind:string|null;
+};
+
+function memoryMaterialColumns(memoryOrJson:string|MemoryTemporalLike):MemoryMaterialColumns{
+ let parsed:MemoryTemporalLike={};
+ if(typeof memoryOrJson==='string'){
+  try{const raw=JSON.parse(memoryOrJson);if(raw&&typeof raw==='object')parsed=raw as MemoryTemporalLike;}catch{/* keep empty fallback */}
+ }else parsed=memoryOrJson;
+ const text=(value:unknown)=>typeof value==='string'&&value?value:null;
+ return {status:text(parsed.status),supersededBy:text(parsed.supersededBy),supersededAt:text(parsed.supersededAt),validFrom:text(parsed.validFrom),validUntil:text(parsed.validUntil),tier:text(parsed.tier),kind:text(parsed.kind)};
+}
 
 function parseSqliteTimestampMs(value:unknown):number|null{
  if(typeof value!=='string'||!value)return null;
@@ -128,13 +156,20 @@ export function insertMemoryRow(
  memoryOrJson:string|MemoryTemporalLike,
  options:{ignore?:boolean;replace?:boolean}={},
 ):{changes:number;tier:string|null}{
+ prepareDailyEvidenceStatsForWrites(db);
  const json=typeof memoryOrJson==='string'?memoryOrJson:JSON.stringify(memoryOrJson);
  const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(createdAt,typeof memoryOrJson==='string'?json:memoryOrJson);
  const verb=options.replace?'INSERT OR REPLACE':options.ignore?'INSERT OR IGNORE':'INSERT';
+ const material=memoryMaterialColumns(memoryOrJson);
  const res=db.prepare(
-  `${verb} INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis) VALUES(?,?,?,?,?,?,?)`,
- ).run(id,createdAt,json,sortAt,eventStart,eventEnd,eventTimeBasis);
- return {changes:Number(res.changes??0),tier};
+  `${verb} INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis,status,superseded_by,superseded_at,valid_from,valid_until,tier,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+ ).run(id,createdAt,json,sortAt,eventStart,eventEnd,eventTimeBasis,material.status,material.supersededBy,material.supersededAt,material.validFrom,material.validUntil,material.tier,material.kind);
+ const changes=Number(res.changes??0);
+ if(changes>0){
+  if(options.replace)rebuildAllDailyEvidenceStats(db);
+  else recordDailyMemoryInserted(db,id);
+ }
+ return {changes,tier};
 }
 
 /** Update a row's JSON in `memories` and recompute temporal ordering columns in one statement. */
@@ -144,13 +179,57 @@ export function updateMemoryRowJson(
  memoryOrJson:string|MemoryTemporalLike,
  createdAt?:string,
 ):{changes:number;tier:string|null}{
+ prepareDailyEvidenceStatsForWrites(db);
  const json=typeof memoryOrJson==='string'?memoryOrJson:JSON.stringify(memoryOrJson);
  const resolvedCreatedAt=createdAt??String((db.prepare('SELECT created_at FROM memories WHERE id=?').get(id) as {created_at?:string}|undefined)?.created_at??'');
  const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(resolvedCreatedAt,typeof memoryOrJson==='string'?json:memoryOrJson);
+ const material=memoryMaterialColumns(memoryOrJson),before=memoryDailyProjectionSnapshot(db,id);
  const res=db.prepare(
-  'UPDATE memories SET json=?,sort_at=?,event_start=?,event_end=?,event_time_basis=? WHERE id=?',
- ).run(json,sortAt,eventStart,eventEnd,eventTimeBasis,id);
- return {changes:Number(res.changes??0),tier};
+  'UPDATE memories SET json=?,sort_at=?,event_start=?,event_end=?,event_time_basis=?,status=?,superseded_by=?,superseded_at=?,valid_from=?,valid_until=?,tier=?,kind=? WHERE id=?',
+ ).run(json,sortAt,eventStart,eventEnd,eventTimeBasis,material.status,material.supersededBy,material.supersededAt,material.validFrom,material.validUntil,material.tier,material.kind,id);
+ const changes=Number(res.changes??0);
+ if(changes>0)recordDailyMemoryUpdated(db,id,before);
+ return {changes,tier};
+}
+
+export function synchronizeMemoryMaterialColumns(db:DatabaseSync,ids:readonly string[]):number{
+ if(!ids.length||!(db.prepare('PRAGMA table_info(memories)').all() as Array<{name:string}>).some(row=>row.name==='superseded_by'))return 0;
+ const select=db.prepare('SELECT json FROM memories WHERE id=?');
+ const update=db.prepare('UPDATE memories SET status=?,superseded_by=?,superseded_at=?,valid_from=?,valid_until=?,tier=?,kind=? WHERE id=?');
+ let updated=0;
+ for(const id of new Set(ids)){
+  const row=select.get(id) as {json:string}|undefined;
+  if(!row)continue;
+  const material=memoryMaterialColumns(String(row.json));
+  update.run(material.status,material.supersededBy,material.supersededAt,material.validFrom,material.validUntil,material.tier,material.kind,id);
+  updated++;
+ }
+ return updated;
+}
+
+export function hasUnmaterializedMemoryRows(db:DatabaseSync):boolean{
+ if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get())return false;
+ if(!(db.prepare('PRAGMA table_info(memories)').all() as Array<{name:string}>).some(row=>row.name==='status'))return true;
+ return Boolean(db.prepare("SELECT 1 FROM memories WHERE status IS NULL AND json_extract(json,'$.status') IS NOT NULL LIMIT 1").get());
+}
+
+export function backfillMemoryMaterialColumns(db:DatabaseSync,batchSize=500):number{
+ const done=db.prepare("SELECT value FROM schema_meta WHERE key='memories_materialized_version'").get();
+ if(done?.value==='1')return 0;
+ let lastRowId=0,updated=0;
+ const update=db.prepare('UPDATE memories SET status=?,superseded_by=?,superseded_at=?,valid_from=?,valid_until=?,tier=?,kind=? WHERE rowid=?');
+ while(true){
+  const rows=db.prepare('SELECT rowid AS row_id,json FROM memories WHERE rowid>? ORDER BY rowid LIMIT ?').all(lastRowId,batchSize) as Array<{row_id:number;json:string}>;
+  if(!rows.length)break;
+  for(const row of rows){
+   const material=memoryMaterialColumns(String(row.json));
+   update.run(material.status,material.supersededBy,material.supersededAt,material.validFrom,material.validUntil,material.tier,material.kind,row.row_id);
+   lastRowId=row.row_id;updated++;
+  }
+  if(rows.length<batchSize)break;
+ }
+ db.prepare("INSERT INTO schema_meta(key,value,updated_at) VALUES('memories_materialized_version','1',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(new Date().toISOString());
+ return updated;
 }
 
 const memoryScopeAtSql=`CASE json_extract(e.value,'$.timeBasis') WHEN 'occurred' THEN coalesce(json_extract(e.value,'$.occurredAt'),json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.inferredAt'),json_extract(e.value,'$.capturedAt')) ELSE coalesce(json_extract(e.value,'$.recordedAt'),json_extract(e.value,'$.inferredAt'),json_extract(e.value,'$.capturedAt')) END`;
@@ -166,12 +245,13 @@ export const memoryStorageSchemaInstallation={owner:'memory',requires:[],install
 export function memoryStorageSchema(db:DatabaseSync){
  db.exec(`
  ${EVIDENCE_LINKS_DDL}
+ CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at TEXT NOT NULL) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL,sort_at INTEGER,event_start TEXT,event_end TEXT,event_time_basis TEXT);`);
  const memoryCols=db.prepare('PRAGMA table_info(memories)').all() as {name:string}[];
- if(!memoryCols.some(col=>col.name==='sort_at'))db.exec('ALTER TABLE memories ADD COLUMN sort_at INTEGER');
- if(!memoryCols.some(col=>col.name==='event_start'))db.exec('ALTER TABLE memories ADD COLUMN event_start TEXT');
- if(!memoryCols.some(col=>col.name==='event_end'))db.exec('ALTER TABLE memories ADD COLUMN event_end TEXT');
- if(!memoryCols.some(col=>col.name==='event_time_basis'))db.exec('ALTER TABLE memories ADD COLUMN event_time_basis TEXT');
+ for(const [column,definition] of [
+  ['sort_at','INTEGER'],['event_start','TEXT'],['event_end','TEXT'],['event_time_basis','TEXT'],
+  ['status','TEXT'],['superseded_by','TEXT'],['superseded_at','TEXT'],['valid_from','TEXT'],['valid_until','TEXT'],['tier','TEXT'],['kind','TEXT'],
+ ] as const)if(!memoryCols.some(col=>col.name===column))db.exec(`ALTER TABLE memories ADD COLUMN ${column} ${definition}`);
  db.exec(`
  DROP TRIGGER IF EXISTS memories_sort_at_insert;
  DROP TRIGGER IF EXISTS memories_sort_at_update;
@@ -189,6 +269,10 @@ export function memoryStorageSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS memories_valid_from ON memories(julianday(json_extract(json,'$.validFrom'))) WHERE json_extract(json,'$.validFrom') IS NOT NULL;
  CREATE INDEX IF NOT EXISTS memories_valid_until ON memories(julianday(json_extract(json,'$.validUntil'))) WHERE json_extract(json,'$.validUntil') IS NOT NULL;
  CREATE INDEX IF NOT EXISTS memories_superseded_at ON memories(julianday(json_extract(json,'$.supersededAt'))) WHERE json_extract(json,'$.supersededBy') IS NOT NULL AND json_extract(json,'$.supersededAt') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memories_materialized_status_sort ON memories(status,superseded_by,sort_at DESC,created_at DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS memories_materialized_validity ON memories(valid_from,valid_until,status,superseded_by);
+ CREATE INDEX IF NOT EXISTS memories_materialized_tier_kind ON memories(tier,kind,status,sort_at DESC);
+ CREATE INDEX IF NOT EXISTS memories_materialized_pending ON memories(id) WHERE status IS NULL;
  CREATE TABLE IF NOT EXISTS memory_provider_evidence_revocations(id TEXT PRIMARY KEY,generation INTEGER NOT NULL,json TEXT NOT NULL,state TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS memory_jobs (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS memory_jobs_automatic ON memory_jobs(id) WHERE json_extract(json,'$.automatic')=1;
@@ -203,5 +287,7 @@ export function memoryStorageSchema(db:DatabaseSync){
  if(db.prepare('SELECT 1 FROM memories WHERE sort_at IS NULL OR event_start IS NULL LIMIT 1').get()){
   db.exec(`UPDATE memories SET sort_at=${memorySortAtExpr('memories')},event_start=${memoryEventStartExpr('memories')},event_end=${memoryEventEndExpr('memories')},event_time_basis=${memoryEventBasisExpr('memories')} WHERE sort_at IS NULL OR event_start IS NULL`);
  }
+ backfillMemoryMaterialColumns(db);
+ installDailyEvidenceStats(db);
  ensureMemoryOperationChangeHook(db);
 }

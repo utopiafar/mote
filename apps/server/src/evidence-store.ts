@@ -21,6 +21,7 @@ import {CAPTURE_ITEM_SQL,captureItemSql,CAPTURE_ROW_COLS,captureRowCols,deleteIt
 import {DeletionService} from './deletion-service.js';
 import {captureLayoutInput,defaultAppLayoutParserRegistry} from './mobile-layout-parsers/registry.js';
 import {publishMobileLayoutOutputs} from './mobile-layout-parsers/outputs.js';
+import {captureDailyProjectionSnapshot,prepareDailyEvidenceStatsForWrites,recordDailyCaptureInserted,recordDailyCaptureRemoved,recordDailyCaptureUpdated} from './daily-evidence-stats.js';
 
 /** Exact provider-field projection. Original transport JSON stays immutable;
  * all textual readers share this surface and its stable quotation offsets.
@@ -244,21 +245,22 @@ export class EvidenceStore {
     if(range.after) {clauses.push(range.capturedOrder?'occurred_at >= ?':'context_end >= ?');values.push(new Date(range.after).toISOString());}
     if(range.before) {clauses.push(range.capturedOrder?'occurred_at < ?':'context_at < ?');values.push(new Date(range.before).toISOString());}
     if(range.deviceId) {clauses.push('device_id = ?');values.push(range.deviceId);}
-    if(range.sourceIds!==undefined){clauses.push("json_extract(payload_json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sourceIds));}
-    for(const [key,path] of [['sourceId','sourceId'],['projectKey','document.coding.projectKey'],['repositoryKey','document.coding.repositoryKey'],['provider','document.coding.provider'],['sessionId','document.coding.sessionId']] as const)if(range[key]){clauses.push("json_extract(payload_json,'$.provenance."+path+"') = ?");values.push(range[key]!);}
+    if(range.sourceIds!==undefined){clauses.push("provenance_source_id IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sourceIds));}
+    if(range.sourceId){clauses.push('provenance_source_id = ?');values.push(range.sourceId);}
+    for(const [key,path] of [['projectKey','document.coding.projectKey'],['repositoryKey','document.coding.repositoryKey'],['provider','document.coding.provider'],['sessionId','document.coding.sessionId']] as const)if(range[key]){clauses.push("json_extract(payload_json,'$.provenance."+path+"') = ?");values.push(range[key]!);}
 
     if(range.appId!==undefined) {
-      clauses.push("((json_extract(payload_json,'$.source') != 'media' AND json_extract(payload_json,'$.appId') = ?) OR (json_extract(payload_json,'$.source') = 'media' AND EXISTS (SELECT 1 FROM json_each(items.payload_json,'$.metadata.media.sessions') AS session WHERE json_extract(session.value,'$.appId') = ?)))");
+      clauses.push("((capture_source != 'media' AND json_extract(payload_json,'$.appId') = ?) OR (capture_source = 'media' AND EXISTS (SELECT 1 FROM json_each(items.payload_json,'$.metadata.media.sessions') AS session WHERE json_extract(session.value,'$.appId') = ?)))");
       values.push(range.appId,range.appId);
     }
-    if(range.sources){clauses.push("json_extract(payload_json,'$.source') IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sources));}
-    if(range.source) {clauses.push("json_extract(payload_json,'$.source') = ?");values.push(range.source);}
+    if(range.sources){clauses.push("capture_source IN (SELECT value FROM json_each(?))");values.push(JSON.stringify(range.sources));}
+    if(range.source) {clauses.push("capture_source = ?");values.push(range.source);}
     if(range.ocrStatus) {
       clauses.push("(CASE WHEN EXISTS (SELECT 1 FROM item_outputs pr WHERE pr.item_id=items.id AND pr.current=1 AND ((pr.kind='perception_result' AND pr.revision='ocr') OR (pr.kind='image_product' AND json_extract(pr.metadata_json,'$.kind')='ocr'))) THEN 'completed' WHEN mote_ocr_status(payload_json)='disabled' AND json_extract(payload_json,'$.ocrText')='' AND EXISTS (SELECT 1 FROM pipeline_work_queue pj WHERE pj.item_id=items.id AND pj.kind='perception_job' AND pj.revision='ocr') THEN (SELECT mote_central_ocr_status(pj.content_text,json_extract(pj.metadata_json,'$.error'),COALESCE((SELECT json_extract(value,'$.enabled') FROM runtime_state WHERE key='perception-effective'),1)) FROM pipeline_work_queue pj WHERE pj.item_id=items.id AND pj.kind='perception_job' AND pj.revision='ocr') ELSE mote_ocr_status(payload_json) END) = ?");
       values.push(range.ocrStatus);
     }
-    if(range.collection==='activity')clauses.push("json_extract(payload_json,'$.privacy.collection') = 'activity'");
-    if(range.collection==='content')clauses.push("json_extract(payload_json,'$.source') != 'activity' AND COALESCE(json_extract(payload_json,'$.privacy.collection'),'content') = 'content'");
+    if(range.collection==='activity')clauses.push("privacy_collection = 'activity'");
+    if(range.collection==='content')clauses.push("capture_source != 'activity' AND COALESCE(privacy_collection,'content') = 'content'");
     if(range.cursor) {
       try {const c=JSON.parse(Buffer.from(range.cursor,'base64url').toString());if(typeof c.t!=='string'||typeof c.id!=='string')throw Error();clauses.push('(context_at < ? OR (context_at = ? AND id < ?))');values.push(c.t,c.t,c.id);}catch {throw new StoreError('Invalid pagination cursor');}
     }
@@ -314,17 +316,20 @@ export class EvidenceStore {
   }
   private writeBlob(hash:string,bytes:Buffer) {this.assets.putParts([bytes],bytes.length,hash).release();}
   private insert(p:Prepared,automatic=true) {
+    prepareDailyEvidenceStatsForWrites(this.db);
     const prior=this.db.prepare('SELECT fingerprint,asset_hash AS blob_hash,index_status,payload_json AS json,mime,deleted_at FROM items WHERE id=? AND fingerprint IS NOT NULL').get(p.input.id) as {fingerprint:string;blob_hash:string|null;index_status:string;json:string;mime:string|null;deleted_at:string|null}|undefined;
     if(prior) {
       if(prior.deleted_at!==null)throw new StoreError('This event was deleted; queued retries cannot restore it. Import into a fresh vault or create a new explicitly authorized event.',410);
       if(p.input.stateSeries){const previous=JSON.parse(prior.json) as CaptureInput;
         if(isStateExtension(previous,p.input)){
           const json=JSON.stringify(p.input);
-          const prevObs=observationKey(previous);
-          this.db.prepare('UPDATE items SET payload_json=?,fingerprint=?,body_text=?,content_text=?,updated_at=? WHERE id=?').run(json,p.fingerprint,p.input.ocrText,searchText(p.input),new Date().toISOString(),p.input.id);
+          const prevObs=observationKey(previous),dailyBefore=captureDailyProjectionSnapshot(this.db,p.input.id),nextProv=p.input.provenance;
+          this.db.prepare('UPDATE items SET payload_json=?,fingerprint=?,body_text=?,content_text=?,capture_source=?,provenance_source_id=?,content_role=?,privacy_collection=?,privacy_excluded=?,updated_at=? WHERE id=?')
+            .run(json,p.fingerprint,p.input.ocrText,searchText(p.input),p.input.source,nextProv?.sourceId??null,nextProv?.document?.contentRole??null,p.input.privacy?.collection??null,p.input.privacy?.excluded?1:0,new Date().toISOString(),p.input.id);
           if(json!==prior.json){
             onCaptureJsonUpdated(this.db,p.input.id,prevObs);markDependentMemoriesStale(this.db,[p.input.id]);
             bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
+            recordDailyCaptureUpdated(this.db,p.input.id,dailyBefore);
           }
           return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
         }
@@ -371,18 +376,19 @@ export class EvidenceStore {
       external_id,revision,fingerprint,title,body_text,content_text,uri,
       asset_hash,mime,observed_at,modified_at,occurred_at,occurred_end,
       context_at,context_end,time_basis,event_time_basis,observation_key,
-      payload_json,index_status,privacy_excluded,created_at,updated_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      payload_json,capture_source,provenance_source_id,content_role,privacy_collection,index_status,privacy_excluded,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       p.input.id,'capture',modality,prov?.sourceId??null,p.input.source,p.input.deviceId,p.input.deviceName,p.input.platform,
       prov?.externalId??null,prov?.revision??'1',p.fingerprint,p.input.windowTitle??'',body,searchText(p.input),prov?.uri??null,
       p.hash,imageMime??null,p.input.capturedAt,prov?.modifiedAt??null,p.input.capturedAt,eventTime.effectiveEnd,
       eventTime.effectiveAt,eventTime.effectiveEnd,eventTime.basis,eventTime.basis,obsKey,
-      json,status,p.input.privacy?.excluded?1:0,receivedAt,receivedAt,
+      json,p.input.source,prov?.sourceId??null,prov?.document?.contentRole??null,p.input.privacy?.collection??null,status,p.input.privacy?.excluded?1:0,receivedAt,receivedAt,
     );
     const layoutInput=captureLayoutInput(p.input);
     if(layoutInput)publishMobileLayoutOutputs(this.db,p.input.id,layoutInput,defaultAppLayoutParserRegistry.parse(layoutInput),receivedAt,['screen','ui_page'].includes(p.input.source));
     onCaptureInserted(this.db,p.input.id);
     bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
+    recordDailyCaptureInserted(this.db,p.input.id);
     if(automatic)this.captureInputReceived?.(p.input);
     this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(p.input.id,'upsert',new Date().toISOString());
     const device=this.db.prepare('SELECT json FROM devices WHERE id=?').get(p.input.deviceId) as {json:string}|undefined;
@@ -945,6 +951,7 @@ export class EvidenceStore {
    * lineage and provider revocation outbox changes commit or roll back together. */
   deleteInTransaction(id:string,preserveDialogue=false,retainPublishedMemory=false) {
     if(!this.db.isTransaction)throw new StoreError('Evidence deletion requires a transaction');
+    const dailyBefore=captureDailyProjectionSnapshot(this.db,id);
     // Resolve every anchor of a Material removed by the capture cascade before
     // its original identities disappear, including other members of that Material.
     if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get())for(const anchor of this.db.prepare("SELECT DISTINCT e.content_text AS id FROM material_state e JOIN evidence_links m ON m.owner_type='material_rev' AND json_extract(m.metadata_json,'$.material_id')=e.item_id WHERE e.kind='material_evidence' AND m.target_type='capture' AND m.target_id=?").all('capture:'+id))this.invalidateMemoryEvidence(String(anchor.id),true,preserveDialogue,retainPublishedMemory);
@@ -957,6 +964,7 @@ export class EvidenceStore {
       removeAnnotations:!retainPublishedMemory,
       gcAssets:false,
     });
+    if(deletedIds.length)recordDailyCaptureRemoved(this.db,dailyBefore);
     return {deleted:deletedIds.length};
   }
   /** Physical reclamation is allowed only after the deletion transaction commits. */
@@ -970,9 +978,12 @@ export class EvidenceStore {
     return result;
   }
   normalDelete(id:string) {
-    return this.deletion.normalDelete({itemIds:[id],captureIds:[id]});
+    const dailyBefore=captureDailyProjectionSnapshot(this.db,id),result=this.deletion.normalDelete({itemIds:[id],captureIds:[id]});
+    if(result.hiddenCaptureIds.length)recordDailyCaptureRemoved(this.db,dailyBefore);
+    return result;
   }
   forget(id:string) {
+    const dailyBefore=captureDailyProjectionSnapshot(this.db,id);
     this.db.exec('BEGIN IMMEDIATE');
     let result:ReturnType<DeletionService['privacyForget']>;
     try{
@@ -985,7 +996,7 @@ export class EvidenceStore {
       result=this.deletion.privacyForget({itemIds:[id],captureIds:[id]},{gcAssets:false});
       this.db.exec('COMMIT');
     }catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw error;}
-    if(result.deletedItemIds.length||result.forgottenCaptureIds.length)this.invalidation.onItemsForgotten({captureIds:[id]});
+    if(result.deletedItemIds.length||result.forgottenCaptureIds.length){recordDailyCaptureRemoved(this.db,dailyBefore);this.invalidation.onItemsForgotten({captureIds:[id]});}
     this.collectDeletedEvidence();
     return result;
   }
@@ -1001,13 +1012,14 @@ export class EvidenceStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const removed=this.db.prepare(`SELECT id FROM items WHERE ${CAPTURE_ITEM_SQL} AND context_end < ? AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version')`).all(before) as {id:string}[];
+      const dailyBefore=new Map(removed.map(row=>[row.id,captureDailyProjectionSnapshot(this.db,row.id)]));
       // Journal/count the selected set before invalidation can delete excerpts
       // through their parent. The whole operation remains one transaction.
       for(const row of removed)this.invalidateMemoryEvidence(row.id,true);
       const expiredHistory=this.db.prepare('SELECT id FROM conversation_retired_roots WHERE expires_at<?').all(before).map(row=>String(row.id));
       if(expiredHistory.length)this.invalidateConversationAnswers(expiredHistory,true);
       this.deletion.purgeItemsInTransaction(removed.map(r=>r.id),{removeQuestionLinks:true,removeExports:true,removeAllTargetLinks:true,removeAnnotations:true,gcAssets:false});
-      if(removed.length){this.db.exec(`UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text NOT IN (SELECT id FROM items WHERE ${CAPTURE_ITEM_SQL})`);onSourceHeadMarkedDeleted(this.db,removed.map(r=>r.id));bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);}
+      if(removed.length){this.db.exec(`UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text NOT IN (SELECT id FROM items WHERE ${CAPTURE_ITEM_SQL})`);onSourceHeadMarkedDeleted(this.db,removed.map(r=>r.id));bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);for(const row of removed)recordDailyCaptureRemoved(this.db,dailyBefore.get(row.id));}
       this.db.exec('COMMIT');if(removed.length)this.invalidation.onItemsDeleted({captureIds:removed.map(r=>r.id)});this.sweep();this.archive.collect();return removed.length;
     }catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}throw e;}
   }

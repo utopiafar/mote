@@ -14,7 +14,7 @@ import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {installSchemaPlan} from './schema-installation.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';
-import {memoryStorageSchema,insertMemoryRow,updateMemoryRowJson} from './memory-storage-schema.js';
+import {memoryStorageSchema,insertMemoryRow,updateMemoryRowJson,hasUnmaterializedMemoryRows} from './memory-storage-schema.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,insertEvidenceLink} from './evidence-links.js';
 import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import {onMemoriesUpdated} from './retirement-hooks.js';
@@ -180,13 +180,15 @@ export class MemoryStore {
     return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
   }
   private buildPageQuery(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string;eventAfter?:string;eventBefore?:string}){
+    const materialized=!hasUnmaterializedMemoryRows(this.store.db);
+    const column=(name:string,path:string)=>materialized?`memories.${name}`:`json_extract(memories.json,'$.${path}')`;
     const conditions:string[]=[],values:(string|number)[]=[];
-    if(!args.includeStale)conditions.push("json_extract(memories.json,'$.status')!='stale'");
+    if(!args.includeStale)conditions.push(`${column('status','status')}!='stale'`);
     if(args.excludeWithdrawn){
       conditions.push(`NOT EXISTS(SELECT 1 FROM evidence_links d JOIN memory_provider_evidence_revocations r ON r.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND json_extract(r.json,'$.releasedOriginal.memoryFingerprints.'||memories.id)=json_extract(memories.json,'$.fingerprint'))`);
     }
-    if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push("(json_extract(memories.json,'$.supersededBy') IS NULL OR julianday(json_extract(memories.json,'$.supersededAt'))>julianday(?))");values.push(at);conditions.push("(json_extract(memories.json,'$.validFrom') IS NULL OR julianday(json_extract(memories.json,'$.validFrom'))<=julianday(?)) AND (json_extract(memories.json,'$.validUntil') IS NULL OR julianday(json_extract(memories.json,'$.validUntil'))>julianday(?))");values.push(at,at);}
-    for(const key of ['tier','kind','status'] as const)if(args[key]){conditions.push(`json_extract(memories.json,'$.${key}')=?`);values.push(args[key]!);}
+    if(!args.includeHistory){const at=args.asOf??new Date().toISOString();conditions.push(`(${column('superseded_by','supersededBy')} IS NULL OR julianday(${column('superseded_at','supersededAt')})>julianday(?))`);values.push(at);conditions.push(`(${column('valid_from','validFrom')} IS NULL OR julianday(${column('valid_from','validFrom')})<=julianday(?)) AND (${column('valid_until','validUntil')} IS NULL OR julianday(${column('valid_until','validUntil')})>julianday(?))`);values.push(at,at);}
+    for(const key of ['tier','kind','status'] as const)if(args[key]){conditions.push(`${column(key,key)}=?`);values.push(args[key]!);}
     if(args.id){conditions.push('memories.id=?');values.push(args.id);}
     if(args.layer&&args.layer!=='all'){conditions.push("json_extract(memories.json,'$.admission.layer')=?");values.push(args.layer);}
     if(args.contextPriority){conditions.push("json_extract(memories.json,'$.contextPriority')=?");values.push(args.contextPriority);}
@@ -197,14 +199,14 @@ export class MemoryStore {
     if(args.sourceIds!==undefined){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
       const materialJoin=materialTables?" LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' ":'';
-      const source=materialTables?"coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),json_extract(parent.payload_json,'$.provenance.sourceId'),h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),json_extract(parent.payload_json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
+      const source=materialTables?"coalesce(c.provenance_source_id,parent.provenance_source_id,h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(c.provenance_source_id,parent.provenance_source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
       conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL LEFT JOIN item_chunks chunk ON chunk.id=d.target_id LEFT JOIN items parent ON parent.id=chunk.item_id AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source} NOT IN (SELECT value FROM json_each(?)))`);
       values.push(JSON.stringify(args.sourceIds));
     }
     if(args.sourceId){
       const materialTables=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
       const materialJoin=materialTables?" LEFT JOIN material_state e ON e.id='me:'||d.target_id AND e.kind='material_evidence' LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' ":'';
-      const source=materialTables?"coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),json_extract(parent.payload_json,'$.provenance.sourceId'),h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(json_extract(c.payload_json,'$.provenance.sourceId'),json_extract(parent.payload_json,'$.provenance.sourceId'),json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
+      const source=materialTables?"coalesce(c.provenance_source_id,parent.provenance_source_id,h.content_text,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')":"coalesce(c.provenance_source_id,parent.provenance_source_id,json_extract(released.json,'$.releasedOriginal.record.provenance.sourceId'),'')";
       conditions.push(`EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d LEFT JOIN items c ON c.id=d.target_id AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL LEFT JOIN item_chunks chunk ON chunk.id=d.target_id LEFT JOIN items parent ON parent.id=chunk.item_id AND parent.fingerprint IS NOT NULL AND parent.deleted_at IS NULL ${materialJoin} LEFT JOIN memory_provider_evidence_revocations released ON released.id=d.target_id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND ${source}!=?)`);values.push(args.sourceId);
     }
     if(args.query?.trim()){
@@ -296,10 +298,13 @@ export class MemoryStore {
   }
   /** Earliest future validity/supersession timestamp after nowIso, or Infinity when none exists. */
   nextTimedVisibilityBoundary(nowIso:string):number{
+    const materialized=!hasUnmaterializedMemoryRows(this.store.db);
+    const validFrom=materialized?'valid_from':"json_extract(json,'$.validFrom')",validUntil=materialized?'valid_until':"json_extract(json,'$.validUntil')";
+    const supersededBy=materialized?'superseded_by':"json_extract(json,'$.supersededBy')",supersededAt=materialized?'superseded_at':"json_extract(json,'$.supersededAt')";
     const row=this.store.db.prepare(`SELECT MIN(ts) AS next_at FROM (
-      SELECT json_extract(json,'$.validFrom') AS ts FROM memories WHERE json_extract(json,'$.validFrom') IS NOT NULL AND julianday(json_extract(json,'$.validFrom'))>julianday(?)
-      UNION ALL SELECT json_extract(json,'$.validUntil') AS ts FROM memories WHERE json_extract(json,'$.validUntil') IS NOT NULL AND julianday(json_extract(json,'$.validUntil'))>julianday(?)
-      UNION ALL SELECT json_extract(json,'$.supersededAt') AS ts FROM memories WHERE json_extract(json,'$.supersededBy') IS NOT NULL AND json_extract(json,'$.supersededAt') IS NOT NULL AND julianday(json_extract(json,'$.supersededAt'))>julianday(?)
+      SELECT ${validFrom} AS ts FROM memories WHERE ${validFrom} IS NOT NULL AND julianday(${validFrom})>julianday(?)
+      UNION ALL SELECT ${validUntil} AS ts FROM memories WHERE ${validUntil} IS NOT NULL AND julianday(${validUntil})>julianday(?)
+      UNION ALL SELECT ${supersededAt} AS ts FROM memories WHERE ${supersededBy} IS NOT NULL AND ${supersededAt} IS NOT NULL AND julianday(${supersededAt})>julianday(?)
     )`).get(nowIso,nowIso,nowIso) as {next_at?:string|null}|undefined;
     const parsed=row?.next_at?Date.parse(String(row.next_at)):NaN;
     return Number.isFinite(parsed)?parsed:Infinity;
