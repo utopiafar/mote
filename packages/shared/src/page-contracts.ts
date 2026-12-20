@@ -228,7 +228,7 @@ export const ideasViewSchema=z.object({
 }).strict();
 export type IdeasView=z.infer<typeof ideasViewSchema>;
 
-export const ideasQuerySchema=z.object({scope:scopeParam}).strict();
+export const ideasQuerySchema=z.object({scope:scopeParam,refresh:z.literal('1').optional()}).strict();
 export type IdeasQuery=z.infer<typeof ideasQuerySchema>;
 
 /** Ignore only what the surface has already seen. Newer cards and

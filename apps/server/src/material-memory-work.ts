@@ -1,7 +1,6 @@
 import {z} from 'zod';
 import {yieldTurn} from './event-loop-yield.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {MaterialStore} from './materials.js';
 import {materialRequirementsSchema} from './material-readiness.js';
 import {DEFAULT_MEMORY_INPUT_SCOPE,MemoryInputAuthorization,type AutomaticMemoryGrant} from './memory-input-authorization.js';
@@ -74,14 +73,13 @@ export class MaterialMemoryWork {
     if(current.revision!==row.revision)return {changes:0};
     const next:WorkRow={...current,...changes};
     const res=this.store.db.prepare("UPDATE pipeline_work_queue SET content_text=?,current=?,metadata_json=?,updated_at=? WHERE id=? AND kind='material_memory_request'").run(next.input_key,next.auto_authorized?1:0,JSON.stringify(next),new Date().toISOString(),id);
-    if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
     return res;
   }
   private failedEnqueue(row:WorkRow,error:unknown){
     const tooLarge=error instanceof StoreError&&error.statusCode===413;
     this.patch(row,{error:tooLarge?'memory_input_too_large':'memory_enqueue_failed',ready_at:tooLarge?TERMINAL_AT:this.now()+RETRY_DELAY_MS});
   }
-  private revoke(row:WorkRow){if(row.job_id){const nowIso=new Date().toISOString();const res=this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_mem_revocation',?,?,'{}',1,?,?)").run(`mat_mr:${row.job_id}`,row.material_id,row.revision,row.job_id,nowIso,nowIso);if(res.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);}}
+  private revoke(row:WorkRow){if(row.job_id){const nowIso=new Date().toISOString();this.store.db.prepare("INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'material_mem_revocation',?,?,'{}',1,?,?)").run(`mat_mr:${row.job_id}`,row.material_id,row.revision,row.job_id,nowIso,nowIso);}}
   private available(row:WorkRow,sourceId:string,jobId?:string){
     if(row.binding_json){const binding=memoryRecipeBindingSchema.parse(JSON.parse(row.binding_json));if(!this.recipes?.enabled(sourceId,binding))return false;}
     else if(this.recipes)return false;

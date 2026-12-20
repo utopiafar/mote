@@ -56,9 +56,8 @@ export class MemoryInputAuthorization {
     const value=identity.parse(raw);
     if(this.store.db.prepare('SELECT 1 FROM memory_input_authorizations WHERE source_id=? AND input_key=? AND scope=?').get(value.sourceId,value.inputKey,value.scope))return;
     const json=binding?JSON.stringify(binding):null;
-    const inserted=this.store.db.prepare('INSERT OR IGNORE INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES(?,?,?,?,?,?,NULL,?)')
+    this.store.db.prepare('INSERT OR IGNORE INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES(?,?,?,?,?,?,NULL,?)')
       .run(value.sourceId,value.inputKey,value.scope,value.captureId??null,Number(automatic&&this.enabled()),receivedAt,json);
-    if(inserted.changes)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
   }
   list(sourceId:string,inputKey:string):MemoryInputGrant[]{return this.store.db.prepare('SELECT scope,binding_json,received_at,authorized,revoked_at FROM memory_input_authorizations WHERE source_id=? AND input_key=? ORDER BY rowid').all(sourceId,inputKey).map(row=>({scope:String(row.scope),binding:row.binding_json?memoryRecipeBindingSchema.parse(JSON.parse(String(row.binding_json))):undefined,contextTime:new Date(Number(row.received_at)).toISOString(),authorized:Boolean(row.authorized&&row.revoked_at===null)}));}
   revokeDisabled(){if(!this.recipes)return;this.notifyInvalidated();let changed=false;for(const row of this.store.db.prepare('SELECT source_id,input_key,scope,binding_json FROM memory_input_authorizations WHERE authorized=1 AND revoked_at IS NULL').all()){

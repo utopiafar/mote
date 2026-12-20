@@ -478,6 +478,11 @@ export class InsightAutoAnalyzer {
         pendingDates.push(date);
         continue;
       }
+      if (existing?.state === 'superseded' || existing?.state === 'cancelled') {
+        this.executor.retry(stepId, false);
+        queuedDates.push(date);
+        continue;
+      }
       if (existing?.state === 'succeeded' || existing && existing.state !== 'failed') continue;
       if (existing?.state === 'failed') {
         const retry = await this.retryFailedStep(pluginId, date, stepId);

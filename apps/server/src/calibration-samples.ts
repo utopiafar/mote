@@ -1,4 +1,5 @@
-import {mkdirSync,readdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readdirSync,readFileSync} from 'node:fs';
+import {mkdir,rename,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
@@ -31,23 +32,23 @@ const extensions:Record<CalibrationSampleInput['screenshotMime']&string,string>=
 
 export class CalibrationSampleStore {
   constructor(readonly directory:string){}
-  save(raw:unknown){
+  async save(raw:unknown){
     const input=calibrationSampleInputSchema.parse(raw),savedAt=new Date().toISOString();
-    mkdirSync(this.directory,{recursive:true,mode:0o700});
+    await mkdir(this.directory,{recursive:true,mode:0o700});
     const {screenshotBase64,screenshotMime,...metadata}=input;
     let screenshot:{file:string;mime:string;sizeBytes:number}|undefined;
     if(screenshotBase64&&screenshotMime){
       const bytes=Buffer.from(screenshotBase64,'base64');
       if(!bytes.length||bytes.length>8*1024*1024||bytes.toString('base64')!==screenshotBase64)throw new StoreError('Invalid calibration screenshot',400);
       const file=`${input.sampleId}.${extensions[screenshotMime]}`;
-      writeFileSync(join(this.directory,`${file}.tmp`),bytes,{mode:0o600});
-      renameSync(join(this.directory,`${file}.tmp`),join(this.directory,file));
+      await writeFile(join(this.directory,`${file}.tmp`),bytes,{mode:0o600});
+      await rename(join(this.directory,`${file}.tmp`),join(this.directory,file));
       screenshot={file,mime:screenshotMime,sizeBytes:bytes.length};
     }
     const document={...metadata,savedAt,...(screenshot?{screenshot}:{})};
     const path=join(this.directory,`${input.sampleId}.json`);
-    writeFileSync(`${path}.tmp`,JSON.stringify(document,null,2),{mode:0o600});
-    renameSync(`${path}.tmp`,path);
+    await writeFile(`${path}.tmp`,JSON.stringify(document,null,2),{mode:0o600});
+    await rename(`${path}.tmp`,path);
     return {ok:true as const,sampleId:input.sampleId,savedAt};
   }
   list(){
@@ -80,7 +81,7 @@ export function registerCalibrationSampleRoutes(app:FastifyInstance,input:{dataD
   const store=input.store??new CalibrationSampleStore(join(input.dataDir,'calibration-samples'));
   app.post('/api/dev/calibration-samples',{bodyLimit:12*1024*1024},async(request,reply)=>{
     input.owner(request);
-    const result=store.save(request.body);
+    const result=await store.save(request.body);
     return reply.code(201).send(result);
   });
   app.get('/api/dev/calibration-samples',async request=>{

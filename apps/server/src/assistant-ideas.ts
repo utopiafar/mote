@@ -12,6 +12,7 @@ import {isHistoricalContentBackfill} from '@mote/shared';
 import {listShadowedCaptureIds} from './cross-source-dedup.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
 import {sha256,StoreError,type EvidenceStore} from './evidence-store.js';
+import {yieldTurn} from './event-loop-yield.js';
 import {etagMatches} from './file-thumbnails.js';
 import {computeJsonEtag} from './http-etag.js';
 import {moteText,requestLocale} from './i18n.js';
@@ -29,6 +30,7 @@ type IdeaCard=ReturnType<AssistantCards['ideaCandidates']>[number];
 type QuestionSeen={watermark:number;items:Array<{id:string;revision:number}>;operationIds:Set<string>};
 type BaseCacheEntry={
  baseKey:string;
+ contentRevision:number;
  mine:IdeaItem[];
  yoursCards:IdeaItem[];
  clarifications:IdeaItem[];
@@ -40,6 +42,7 @@ type BaseCacheEntry={
 };
 type ViewCacheEntry={
  baseKey:string;
+ contentRevision:number;
  startedRevision:number;
  view:IdeasView;
  body:string;
@@ -87,6 +90,7 @@ export class AssistantIdeas{
  private readonly revisions:IdeasProjectionRevisions;
  private baseCache?:BaseCacheEntry;
  private readonly viewCache=new Map<string,ViewCacheEntry>();
+ private readonly refreshes=new Map<string,Promise<void>>();
  private viewCacheBytes=0;
 
  constructor(
@@ -369,7 +373,7 @@ export class AssistantIdeas{
   return this.cards.restoreAutoArchivedCard(id);
  }
 
- private computeCachedView(scope:QueryScope,locale:string):{view:IdeasView;body:string;etag:string}{
+ private computeCachedView(scope:QueryScope,locale:string,recordSurface=true):{view:IdeasView;body:string;etag:string}{
   const db=this.store.db,now=Date.now(),isUnfiltered=unfiltered(scope);
   const canCache=!db.isTransaction;
   const scopeKey=canonicalRecipeJson(scope);
@@ -378,12 +382,12 @@ export class AssistantIdeas{
    if(state.rev.ready){
     const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
     const hit=this.viewCache.get(viewKey);
-    if(hit&&now<hit.nextSnoozeAt){
+    if(hit&&hit.contentRevision===state.rev.contentRevision&&now<hit.nextSnoozeAt){
      this.viewCache.delete(viewKey);
      this.viewCache.set(viewKey,hit);
-     if(isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
+     if(recordSurface&&isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
      const fence=this.revisionState();
-     if(fence.rev.ready&&fence.baseKey===hit.baseKey&&fence.rev.startedRevision===hit.startedRevision){
+     if(fence.rev.ready&&fence.baseKey===hit.baseKey&&fence.rev.contentRevision===hit.contentRevision&&fence.rev.startedRevision===hit.startedRevision){
       return {view:hit.view,body:hit.body,etag:hit.etag};
      }
     }
@@ -392,11 +396,11 @@ export class AssistantIdeas{
   for(let attempt=0;attempt<2;attempt++){
    const attemptNow=attempt===0?now:Date.now();
    const before=canCache?this.revisionState():undefined;
-   const reusableBase=canCache&&isUnfiltered&&before?.rev.ready&&this.baseCache&&this.baseCache.baseKey===before.baseKey&&attemptNow<this.baseCache.nextSnoozeAt
+   const reusableBase=canCache&&isUnfiltered&&before?.rev.ready&&this.baseCache&&this.baseCache.baseKey===before.baseKey&&this.baseCache.contentRevision===before.rev.contentRevision&&attemptNow<this.baseCache.nextSnoozeAt
     ?this.baseCache
     :undefined;
    let nextSnoozeAt=Infinity;
-   const computed=this.snapshot(()=>this.viewAt(scope,attemptNow,true,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},reusableBase));
+   const computed=this.snapshot(()=>this.viewAt(scope,attemptNow,recordSurface,at=>{if(at<nextSnoozeAt)nextSnoozeAt=at;},reusableBase));
    const {body,etag}=computeJsonEtag(computed.view);
    if(!canCache)return {view:computed.view,body,etag};
    const after=this.revisionState();
@@ -408,6 +412,7 @@ export class AssistantIdeas{
     if(isUnfiltered){
      this.baseCache={
       baseKey:after.baseKey,
+      contentRevision:after.rev.contentRevision,
       mine:computed.view.mine,
       yoursCards:computed.yoursCards,
       clarifications:computed.clarifications,
@@ -421,6 +426,7 @@ export class AssistantIdeas{
     const viewKey=JSON.stringify([scopeKey,locale,after.baseKey,after.rev.startedRevision]);
     this.rememberView(viewKey,{
      baseKey:after.baseKey,
+     contentRevision:after.rev.contentRevision,
      startedRevision:after.rev.startedRevision,
      view:computed.view,
      body,
@@ -443,6 +449,37 @@ export class AssistantIdeas{
  viewResponse(scope:QueryScope,locale=requestLocale.getStore()??''):{body:string;etag:string}{
   const {body,etag}=this.computeCachedView(scope,locale);
   return {body,etag};
+ }
+
+ private revalidate(viewKey:string,scope:QueryScope,locale:string):void{
+  if(this.refreshes.has(viewKey))return;
+  const work=(async()=>{
+   await yieldTurn();
+   this.computeCachedView(scope,locale,false);
+  })().catch(()=>{});
+  this.refreshes.set(viewKey,work);
+  void work.finally(()=>{if(this.refreshes.get(viewKey)===work)this.refreshes.delete(viewKey);});
+ }
+
+ async viewResponseSwr(scope:QueryScope,locale=requestLocale.getStore()??'',force=false):Promise<{body:string;etag:string;stale:boolean}>{
+  const now=Date.now(),scopeKey=canonicalRecipeJson(scope),isUnfiltered=unfiltered(scope);
+  if(!force&&!this.store.db.isTransaction){
+   const state=this.revisionState();
+   if(state.rev.ready){
+    const viewKey=JSON.stringify([scopeKey,locale,state.baseKey,state.rev.startedRevision]);
+    const hit=this.viewCache.get(viewKey);
+    if(hit&&hit.contentRevision!==state.rev.contentRevision&&now<hit.nextSnoozeAt){
+     this.viewCache.delete(viewKey);this.viewCache.set(viewKey,hit);
+     if(isUnfiltered&&hit.questionSeen.length)this.questions.markSurfaced(hit.questionWatermark,hit.view.revision,hit.questionSeen);
+     const fence=this.revisionState();
+     if(fence.rev.ready&&fence.baseKey===hit.baseKey&&fence.rev.startedRevision===hit.startedRevision&&fence.rev.contentRevision!==hit.contentRevision){
+      this.revalidate(viewKey,scope,locale);
+      return {body:hit.body,etag:hit.etag,stale:true};
+     }
+    }
+   }
+  }
+  return {...this.computeCachedView(scope,locale),stale:false};
  }
 
  count():number{
@@ -468,6 +505,7 @@ export class AssistantIdeas{
    if(after.rev.ready){
     this.baseCache={
      baseKey:after.baseKey,
+     contentRevision:after.rev.contentRevision,
      mine:data.mine,
      yoursCards:data.yoursCards,
      clarifications:data.clarifications,
@@ -503,9 +541,9 @@ export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantI
  scope?.defer(registerNavBadge('ideas',()=>ideas.count()));
  app.get('/api/assistant/ideas',async(request,reply)=>{
   owner(request);
-  const {scope:queryScope}=ideasQuerySchema.parse(request.query);
-  const {body,etag}=ideas.viewResponse(queryScope,requestLocale.getStore()??'');
-  reply.header('Cache-Control','no-store').header('ETag',etag);
+  const {scope:queryScope,refresh}=ideasQuerySchema.parse(request.query);
+  const {body,etag,stale}=await ideas.viewResponseSwr(queryScope,requestLocale.getStore()??'',refresh==='1');
+  reply.header('Cache-Control','no-store').header('ETag',etag).header('X-Ideas-Stale',stale?'1':'0');
   if(etagMatches(request.headers['if-none-match'],etag))return reply.code(304).send();
   return reply.type('application/json; charset=utf-8').send(body);
  });

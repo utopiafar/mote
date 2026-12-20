@@ -100,7 +100,7 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
     });
     app.post('/api/captures',async(req,reply)=>{const input=captureSchema.parse(req.body),c=credential(req);assertExternalCaptures([input],!c);assertCaptureAttachments([input],files,c);if(c)connections.assertCapture(c,input);const result=await diagnostics.measure('ingest','capture',()=>ingress.capture(input,()=>{assertRequestActive(req);assertCaptureAttachments([input],files,c);if(c)connections.assertCapture(c,input);}),r=>({count:r.duplicate?0:1}));return reply.code(result.duplicate?200:201).send(result);});
     app.post('/api/captures/bundle',{bodyLimit:12*1024*1024},async req=>{
-      const captures=parseCaptureBundle(req.body);assertExternalCaptures(captures,!credential(req));
+      const captures=await parseCaptureBundle(req.body);assertExternalCaptures(captures,!credential(req));
       if(new Set(captures.map(c=>c.id)).size!==captures.length)throw new StoreError('Duplicate IDs in bundle');
       const c=credential(req);
       assertCaptureAttachments(captures,files,c);

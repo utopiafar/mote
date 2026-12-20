@@ -613,3 +613,42 @@ test('upgrading a legacy vault drops owner_question surface-cache tables and nor
  // Idempotent on second construction.
  new OwnerQuestions(f.store);
 });
+
+test('Ideas SWR coalesces capture refresh, honors force and keeps owner writes strongly consistent',async t=>{
+ const f=await fixture(t),original=await f.capture('Generated SWR original'),firstCard=f.publish('suggestion',original);
+ const cold=await f.read();
+ const candidates=t.mock.method(f.cards,'ideaCandidates');
+ const {IdeasProjectionRevisions}=await import('../src/projection-revisions.js'),revisions=new IdeasProjectionRevisions(f.store.db);
+ const beforeUpload=revisions.read();
+ await f.capture('Generated upload that does not directly create an Idea');
+ const afterUpload=revisions.read();
+ assert.equal(afterUpload.baseRevision,beforeUpload.baseRevision,'raw capture is not a strong Ideas write');
+ assert.equal(afterUpload.contentRevision,beforeUpload.contentRevision+1);
+ const staleResponses=await Promise.all(Array.from({length:5},()=>f.app.inject({url:ideasUrl(),headers})));
+ for(const response of staleResponses){
+  assert.equal(response.statusCode,200,response.body);
+  assert.equal(response.headers['x-ideas-stale'],'1');
+  assert.equal(response.json().revision,cold.revision);
+  assert.deepEqual(response.json().mine.map(item=>item.id),[firstCard.id]);
+ }
+ await until(()=>candidates.mock.callCount()===1,'single background Ideas refresh');
+ assert.equal(candidates.mock.callCount(),1,'five stale reads share one revalidation');
+ const refreshed=await f.app.inject({url:ideasUrl(),headers});
+ assert.equal(refreshed.headers['x-ideas-stale'],'0');
+ assert.equal(refreshed.json().revision,cold.revision);
+
+ await f.capture('Generated second upload');
+ const forced=await f.app.inject({url:ideasUrl()+'&refresh=1',headers});
+ assert.equal(forced.statusCode,200,forced.body);
+ assert.equal(forced.headers['x-ideas-stale'],'0');
+ assert.equal(candidates.mock.callCount(),2,'refresh=1 recomputes before responding');
+
+ const secondCard=f.publish('suggestion');
+ const afterPublish=await f.app.inject({url:ideasUrl(),headers});
+ assert.equal(afterPublish.headers['x-ideas-stale'],'0');
+ assert.deepEqual(afterPublish.json().mine.map(item=>item.id),[secondCard.id,firstCard.id]);
+ f.cards.feedback(secondCard.id,{expectedRevision:secondCard.revision,action:'ignore'},all);
+ const afterIgnore=await f.app.inject({url:ideasUrl(),headers});
+ assert.equal(afterIgnore.headers['x-ideas-stale'],'0');
+ assert.deepEqual(afterIgnore.json().mine.map(item=>item.id),[firstCard.id],'an ignored Idea cannot flash back from a stale snapshot');
+});

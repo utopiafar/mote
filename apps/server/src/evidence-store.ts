@@ -4,6 +4,7 @@ import {captureSessionMembersSql} from './capture-session-members.js';
 import {installVaultSchema,vaultStorageLedgerInstallations} from './vault-schema-installation.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
 import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
+import {yieldTurn} from './event-loop-yield.js';
 import {AssetStore} from './assets.js';
 import {archivedTodoSchema} from './todos.js';
 import {EvidenceArchive,observationKey} from './evidence-archive.js';
@@ -64,7 +65,7 @@ import {installAssistantCommitments,invalidateAssistantCommitmentEvidence} from 
 import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,releasedMemoryOriginal,releasedMemoryOriginalsSchema,type ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,hasEvidenceLinksTable} from './evidence-links.js';
 import {insertMemoryRow} from './memory-storage-schema.js';
 import {recordConversationLifecycleEvent,recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
@@ -321,8 +322,10 @@ export class EvidenceStore {
           const json=JSON.stringify(p.input);
           const prevObs=observationKey(previous);
           this.db.prepare('UPDATE items SET payload_json=?,fingerprint=?,body_text=?,content_text=?,updated_at=? WHERE id=?').run(json,p.fingerprint,p.input.ocrText,searchText(p.input),new Date().toISOString(),p.input.id);
-          if(json!==prior.json){onCaptureJsonUpdated(this.db,p.input.id,prevObs);markDependentMemoriesStale(this.db,[p.input.id]);}
-          bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+          if(json!==prior.json){
+            onCaptureJsonUpdated(this.db,p.input.id,prevObs);markDependentMemoriesStale(this.db,[p.input.id]);
+            bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
+          }
           return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
         }
         if(isStateExtension(p.input,previous))return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
@@ -379,7 +382,7 @@ export class EvidenceStore {
     const layoutInput=captureLayoutInput(p.input);
     if(layoutInput)publishMobileLayoutOutputs(this.db,p.input.id,layoutInput,defaultAppLayoutParserRegistry.parse(layoutInput),receivedAt,['screen','ui_page'].includes(p.input.source));
     onCaptureInserted(this.db,p.input.id);
-    bumpProjectionRevision(this.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+    bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
     if(automatic)this.captureInputReceived?.(p.input);
     this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(p.input.id,'upsert',new Date().toISOString());
     const device=this.db.prepare('SELECT json FROM devices WHERE id=?').get(p.input.deviceId) as {json:string}|undefined;
@@ -389,45 +392,72 @@ export class EvidenceStore {
   async ingest(raw:unknown,transaction?:(result:{id:string;duplicate:boolean})=>void) {
     return (await this.ingestBatch([raw],transaction))[0];
   }
-  /** Validation and image decoding happen before a single bounded durable commit.
-   * No await is allowed inside the transaction. A failed item acknowledges nothing. */
+  /** Validation and image decoding happen before bounded durable commits.
+   * No await is allowed inside a transaction. A failed item acknowledges nothing. */
   async ingestBatch(raw:unknown[],transaction?:(result:{id:string;duplicate:boolean},index:number)=>void,before?:()=>void) {
     if(!Array.isArray(raw)||!raw.length)throw new StoreError('Expected at least one observation',413);
     if(Buffer.byteLength(JSON.stringify(raw))>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
     const prepared:Prepared[]=[];
     // Bound decoder memory independently of caller batch size.
-    for(let i=0;i<raw.length;i+=4)prepared.push(...await Promise.all(raw.slice(i,i+4).map(item=>this.prepare(item))));
+    for(let i=0;i<raw.length;i+=4){
+      prepared.push(...await Promise.all(raw.slice(i,i+4).map(item=>this.prepare(item))));
+      if(i+4<raw.length)await yieldTurn();
+    }
     const size=prepared.reduce((n,p)=>n+Buffer.byteLength(JSON.stringify(p.input)),0);
     if(size>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      before?.();const results=prepared.map((p,i)=>{const result=this.insert(p);transaction?.(result,i);return result;});this.db.exec('COMMIT');
-      const occurredAt=prepared.filter((_,index)=>!results[index]?.duplicate).map(p=>resolveCaptureEventTime(p.input).effectiveAt);
+    const results:Array<{id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string}>=[];
+    const chunkSize=25;
+    for(let offset=0;offset<prepared.length;offset+=chunkSize){
+      const end=Math.min(offset+chunkSize,prepared.length);
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if(offset===0)before?.();
+        for(let i=offset;i<end;i++){
+          const result=this.insert(prepared[i]!);transaction?.(result,i);results.push(result);
+        }
+        this.db.exec('COMMIT');
+      }catch(e){if(this.db.isTransaction)this.db.exec('ROLLBACK');this.sweep();throw e;}
+      const occurredAt=prepared.slice(offset,end).filter((_,index)=>!results[offset+index]?.duplicate).map(p=>resolveCaptureEventTime(p.input).effectiveAt);
       if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
-      return results;
+      if(end<prepared.length)await yieldTurn();
     }
-    catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}this.sweep();throw e;}
+    return results;
   }
   async ingestSettled(raw:CaptureInput[],authorize?:()=>void,transaction?:(result:{id:string;duplicate:boolean},index:number)=>void) {
     if(!raw.length)throw new StoreError('Expected at least one observation',413);
     if(Buffer.byteLength(JSON.stringify(raw))>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
     const prepared:PromiseSettledResult<Prepared>[]=[];
-    for(let i=0;i<raw.length;i+=4)prepared.push(...await Promise.allSettled(raw.slice(i,i+4).map(item=>this.prepare(item))));
-    this.db.exec('BEGIN IMMEDIATE');
+    for(let i=0;i<raw.length;i+=4){
+      prepared.push(...await Promise.allSettled(raw.slice(i,i+4).map(item=>this.prepare(item))));
+      if(i+4<raw.length)await yieldTurn();
+    }
+    type InsertResult={id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string};
+    const results:Array<{id:string;result?:InsertResult;error?:unknown}>=[];
     let failed=false;
-    try {
-      authorize?.();
-      const results=prepared.map((p,i)=>{
-        if(p.status==='rejected')return {id:raw[i].id,error:p.reason as unknown};
-        this.db.exec('SAVEPOINT capture_member');
-        try{const result=this.insert(p.value);transaction?.(result,i);this.captureReceived(p.value.input.deviceId);this.db.exec('RELEASE capture_member');return {id:raw[i].id,result};}
-        catch(error){failed=true;if(!this.db.isTransaction)throw error;this.db.exec('ROLLBACK TO capture_member; RELEASE capture_member');return {id:raw[i].id,error};}
+    const chunkSize=25;
+    for(let offset=0;offset<prepared.length;offset+=chunkSize){
+      const end=Math.min(offset+chunkSize,prepared.length);
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        authorize?.();
+        for(let i=offset;i<end;i++){
+          const p=prepared[i]!;
+          if(p.status==='rejected'){results.push({id:raw[i]!.id,error:p.reason as unknown});continue;}
+          this.db.exec('SAVEPOINT capture_member');
+          try{const result=this.insert(p.value);transaction?.(result,i);this.captureReceived(p.value.input.deviceId);this.db.exec('RELEASE capture_member');results.push({id:raw[i]!.id,result});}
+          catch(error){failed=true;if(!this.db.isTransaction)throw error;this.db.exec('ROLLBACK TO capture_member; RELEASE capture_member');results.push({id:raw[i]!.id,error});}
+        }
+        this.db.exec('COMMIT');
+      }catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');this.sweep();throw error;}
+      const occurredAt=prepared.slice(offset,end).flatMap((p,index)=>{
+        const result=results[offset+index]?.result;
+        return p.status==='fulfilled'&&result&&!result.duplicate?[resolveCaptureEventTime(p.value.input).effectiveAt]:[];
       });
-      this.db.exec('COMMIT');if(failed)this.sweep();
-      const occurredAt=prepared.flatMap((p,index)=>p.status==='fulfilled'&&results[index]?.result&&!results[index].result.duplicate?[resolveCaptureEventTime(p.value.input).effectiveAt]:[]);
       if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
-      return results;
-    }catch(error){if(this.db.isTransaction){this.db.exec('ROLLBACK');}this.sweep();throw error;}
+      if(end<prepared.length)await yieldTurn();
+    }
+    if(failed)this.sweep();
+    return results;
   }
   async importArchive(raw:unknown) {
     const archive=raw as {version?:number;captures?:unknown[];sources?:unknown[];sourceHeads?:unknown[];sourceVersions?:unknown[];memories?:unknown[];memoryDeletions?:unknown[];memoryOriginalReleases?:unknown[];files?:unknown[];captureFiles?:unknown[];perceptionResults?:unknown[];todos?:unknown[];materials?:unknown};

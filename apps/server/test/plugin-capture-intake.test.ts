@@ -156,3 +156,22 @@ test('capture bundle accepts more than 500 observations under the gzip and 32 Mi
   assert.equal(results.length,501);
   assert.ok(results.every(result=>result.status===201));
 });
+
+test('Android Dev 56 Stage 0 bundle accepts bounded density metadata and persists every field',async t=>{
+  const f=await fixture(t),at=new Date().toISOString();
+  const input=captureSchema.parse({
+   id:randomUUID(),deviceId:'generated-phone-a',deviceName:'Generated phone',platform:'android',source:'screen',
+   capturedAt:at,durationMs:0,appId:'fixture.reader',appName:'Fixture Reader',ocrText:'Generated Stage 0 evidence',
+   privacy:{excluded:false,redacted:false,mode:'local',collection:'content'},
+   metadata:{version:1,observedAt:at,collector:{method:'accessibility'},appVersionName:'56.0.0',appVersionCode:56,
+    activityName:'fixture.ReaderActivity',screenWidth:1080,screenHeight:2400,densityDpi:440,
+    rawUiTree:{className:'android.widget.FrameLayout',bounds:{x:0,y:0,w:1080,h:2400},children:[{viewId:'title',text:'Generated title'}]}},
+  });
+  const accepted=await f.post('/api/captures/bundle',ownerToken,f.bundleBody([input]),'application/gzip');
+  assert.equal(accepted.statusCode,200,accepted.body);
+  assert.equal(accepted.json().results[0].status,201);
+  const stored=f.store.evidence([input.id])[0]!;
+  assert.equal(stored.metadata?.densityDpi,440);
+  assert.equal(stored.metadata?.appVersionCode,56);
+  assert.equal(stored.metadata?.rawUiTree?.children?.[0]?.viewId,'title');
+});

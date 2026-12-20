@@ -2,18 +2,21 @@ import type {DatabaseSync,StatementSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 
 export const IDEAS_BASE_REVISION='ideas-base';
+export const IDEAS_CONTENT_REVISION='ideas-content';
 export const IDEAS_STARTED_REVISION='ideas-started';
 export const LIBRARY_REVISION='library';
 export const ASSISTANT_REVISION='assistant';
 
 export type ProjectionScope=
   |typeof IDEAS_BASE_REVISION
+  |typeof IDEAS_CONTENT_REVISION
   |typeof IDEAS_STARTED_REVISION
   |typeof LIBRARY_REVISION
   |typeof ASSISTANT_REVISION;
 
 const ALL_SCOPES:readonly ProjectionScope[]=[
   IDEAS_BASE_REVISION,
+  IDEAS_CONTENT_REVISION,
   IDEAS_STARTED_REVISION,
   LIBRARY_REVISION,
   ASSISTANT_REVISION,
@@ -49,6 +52,7 @@ export const projectionRevisionsSchemaInstallation={
     );
     INSERT OR IGNORE INTO projection_revisions(name,value) VALUES
       ('${IDEAS_BASE_REVISION}',0),
+      ('${IDEAS_CONTENT_REVISION}',0),
       ('${IDEAS_STARTED_REVISION}',0),
       ('${LIBRARY_REVISION}',0),
       ('${ASSISTANT_REVISION}',0);`);
@@ -96,6 +100,7 @@ export type IdeasRevisionSnapshot={
   readonly schemaVersion:number;
   readonly dataVersion:number;
   readonly baseRevision:number;
+  readonly contentRevision:number;
   readonly startedRevision:number;
 };
 
@@ -141,13 +146,14 @@ export class IdeasProjectionRevisions {
     const schemaVersion=this.schemaVersion();
     const dataVersion=this.dataVersion();
     const rows=(this.readRevisionsStmt??=this.db.prepare(
-      `SELECT name,value FROM projection_revisions WHERE name IN ('${IDEAS_BASE_REVISION}','${IDEAS_STARTED_REVISION}')`,
+      `SELECT name,value FROM projection_revisions WHERE name IN ('${IDEAS_BASE_REVISION}','${IDEAS_CONTENT_REVISION}','${IDEAS_STARTED_REVISION}')`,
     )).all() as {name:string;value:number}[];
-    let baseRevision=0,startedRevision=0;
+    let baseRevision=0,contentRevision=0,startedRevision=0;
     for(const row of rows){
       if(row.name===IDEAS_BASE_REVISION)baseRevision=Number(row.value);
+      else if(row.name===IDEAS_CONTENT_REVISION)contentRevision=Number(row.value);
       else if(row.name===IDEAS_STARTED_REVISION)startedRevision=Number(row.value);
     }
-    return {ready,schemaVersion,dataVersion,baseRevision,startedRevision};
+    return {ready,schemaVersion,dataVersion,baseRevision,contentRevision,startedRevision};
   }
 }
