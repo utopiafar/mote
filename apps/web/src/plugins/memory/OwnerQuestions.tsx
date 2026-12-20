@@ -19,6 +19,8 @@ const questionReturns=new WeakMap<Api,QuestionReturn>();
 function rememberQuestion(api:Api,id:string){let all=questionOrigins.get(api);if(!all){all=new Map();questionOrigins.set(api,all);}all.set(id,{hash:window.location.hash,scroll:window.scrollY,opener:document.activeElement as HTMLElement|null,questionId:id});}
 function draftFor(api:Api,id:string){let all=questionDrafts.get(api);if(!all){all=new Map();questionDrafts.set(api,all);}let value=all.get(id);if(!value){value={draft:'',reopened:false};all.set(id,value);}return value;}
 type QuestionPage={items:OwnerQuestion[];nextCursor:string|null};
+const QUESTION_POLL_ACTIVE_MS=15_000;
+const QUESTION_POLL_IDLE_MS=30_000;
 const foregroundQuestions=new WeakSet<object>();
 function useQuestionForeground(api:Api,path:string){
  useEffect(()=>{
@@ -51,9 +53,15 @@ export function OwnerQuestionLinks({api,workId,materialId,operationIds,history=f
   const setCursor=(cursor?:string)=>{setPaging({api,scope,cursor});if(standalone)questionVisits.set(api,{filter,cursor});};
   useEffect(()=>{if(standalone)questionVisits.set(api,{filter,cursor});},[api,standalone,filter,cursor]);
   const path=ownerQuestionListPath({...(workId?{workId}:{}),...(materialId?{materialId}:{}),...(operationScope?{operationIds:JSON.parse(operationScope) as string[]}:{})},cursor,history?(filter==='pending'?'open,deferred':'open,deferred,answered,closed,ignored,auto_resolved_by_identity,superseded'):'open,deferred,closed,answered');
-  const page=useResource<QuestionPage>(api,path,5000);
+  const [pollMs,setPollMs]=useState(QUESTION_POLL_ACTIVE_MS);
+  const page=useResource<QuestionPage>(api,path,pollMs);
   useQuestionForeground(api,path);
   const items=page.error===undefined&&Array.isArray(page.data?.items)?page.data.items:[];
+  useEffect(()=>{
+    const hasPending=items.some(item=>item.state==='open'||item.state==='deferred');
+    const next=page.error!==undefined||hasPending?QUESTION_POLL_ACTIVE_MS:QUESTION_POLL_IDLE_MS;
+    setPollMs(current=>current===next?current:next);
+  },[page.error,items]);
   useLayoutEffect(()=>{
     const position=questionReturns.get(api);if(!standalone||!page.data||page.error||!position||position.hash!==window.location.hash)return;
     const frame=window.requestAnimationFrame(()=>{if(questionReturns.get(api)!==position||window.location.hash!==position.hash)return;questionReturns.delete(api);const opener=position.opener?.isConnected?position.opener:[...document.querySelectorAll<HTMLAnchorElement>('.owner-question-history a')].find(link=>link.getAttribute('href')===ownerQuestionRoute(position.questionId));opener?.focus({preventScroll:true});window.scrollTo(0,position.scroll);});
@@ -77,7 +85,8 @@ function QuestionSource({api,reference}:{api:Api;reference?:string}){
  return <>{!read.error&&read.data?.material?.ref===reference&&read.data?.material?read.data.material.title:moteText('资料')}</>;
 }
 export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:Api;id:string;onOpen:(ref:string)=>void;standalone?:boolean}){
-  const path='/api/owner-questions/'+encodeURIComponent(id),detail=useResource<OwnerQuestion>(api,path,3000);
+  const [pollMs,setPollMs]=useState(QUESTION_POLL_ACTIVE_MS);
+  const path='/api/owner-questions/'+encodeURIComponent(id),detail=useResource<OwnerQuestion>(api,path,pollMs);
   useQuestionForeground(api,path);
   const [accepted,setAccepted]=useState<{api:Api;id:string;value:OwnerQuestion}>(),[draftState,setDraftState]=useState(()=>({api,id,...draftFor(api,id)})),[busy,setBusy]=useState(false),[error,setError]=useState(''),[workBusy,setWorkBusy]=useState(false),[workError,setWorkError]=useState('');
   const retained=draftState.api===api&&draftState.id===id?draftState:draftFor(api,id);
@@ -88,6 +97,11 @@ export function OwnerQuestionConversation({api,id,onOpen,standalone=false}:{api:
   const controller=useRef<AbortController|null>(null),pending=useRef<{fingerprint:string;body:Reply}|undefined>(draftFor(api,id).pending),identity=useRef({api,id});identity.current={api,id};
   const copied=accepted?.api===api&&accepted.id===id?accepted.value:undefined;
   const question=detail.error===undefined?(copied&&(!detail.data||copied.revision>=detail.data.revision)?copied:detail.data):undefined;
+  useEffect(()=>{
+    const active=!question||question.state==='open'||question.state==='deferred';
+    const next=detail.error!==undefined||active?QUESTION_POLL_ACTIVE_MS:QUESTION_POLL_IDLE_MS;
+    setPollMs(current=>current===next?current:next);
+  },[detail.error,question]);
   const assistantTask=question?.provider.id==='mote.assistant-task-question';
   useEffect(()=>{setAccepted(undefined);setDraftState({api,id,...draftFor(api,id)});setBusy(false);setError('');setWorkBusy(false);setWorkError('');pending.current=draftFor(api,id).pending;return()=>{controller.current?.abort();controller.current=null;workController.current?.abort();workController.current=null;};},[api,id]);
   useEffect(()=>{if(detail.error instanceof ApiError&&[401,403,404,410].includes(detail.error.status)){controller.current?.abort();controller.current=null;setBusy(false);setError('');setAccepted(undefined);edit({draft:'',choiceId:undefined,reopened:false,pending:undefined});pending.current=undefined;}},[detail.error]);

@@ -123,19 +123,19 @@ async function originClockFixture(t:import('node:test').TestContext){
  return{d:dom.window.document,api,other,opened,base,citation,snapshot,reads,tick,render,visibility,mode:(value:typeof mode)=>mode=value,hold:(value:typeof hold)=>hold=value,act:React.act};
 }
 
-test('saved exact-turn reader stops hidden timer GETs for 60s and coalesces foreground before keeping visible 5s',async t=>{
+test('saved exact-turn reader stops hidden timer GETs for 60s and coalesces foreground before keeping visible 15s backoff',async t=>{
  const f=await originClockFixture(t);await f.render();await f.tick();assert.ok(f.d.querySelector('.quoted-answer-markdown'));assert.equal(f.d.querySelector('a')!.getAttribute('href'),pageHash('chat',{conversation:'generated-conversation',turn:'exact-older-turn'}));
  const count=(path:string)=>f.reads.filter(read=>read.path===path).length;assert.equal(count(f.base),1);assert.equal(count(f.base+'?cursor=older-page'),1);
  await f.visibility(true);await f.tick(60000);assert.equal(count(f.base),1);assert.equal(count(f.base+'?cursor=older-page'),1);
  await f.visibility(false);await f.visibility(false);await f.tick();assert.equal(count(f.base),2);assert.equal(count(f.base+'?cursor=older-page'),2);
- await f.tick(4999);assert.equal(count(f.base),2);await f.tick(1);assert.equal(count(f.base),3);assert.equal(count(f.base+'?cursor=older-page'),3);
+ await f.tick(29999);assert.equal(count(f.base),2);await f.tick(1);assert.equal(count(f.base),3);assert.equal(count(f.base+'?cursor=older-page'),3);
  assert.doesNotMatch(f.d.body.textContent!,/similar answer/);assert.deepEqual(f.opened,[]);
 });
 
 test('foreground exact-turn refresh coalesces behind a held page read and does not starve it',async t=>{
  const f=await originClockFixture(t);await f.render();await f.tick();let release!:()=>void;
  f.hold((path,response)=>path===f.base?new Promise(done=>release=()=>done(response)):undefined);
- await f.tick(5000);assert.equal(typeof release,'function');await f.visibility(true);await f.tick(60000);await f.visibility(false);await f.visibility(false);
+ await f.tick(30000);assert.equal(typeof release,'function');await f.visibility(true);await f.tick(60000);await f.visibility(false);await f.visibility(false);
  assert.equal(f.reads.filter(read=>read.path===f.base).length,2);
  f.hold(undefined);await f.act(async()=>release());await f.tick();assert.equal(f.reads.filter(read=>read.path===f.base).length,3,'one fresh read follows the held request');assert.ok(f.d.querySelector('.quoted-answer-markdown'));
 });
@@ -143,7 +143,7 @@ test('foreground exact-turn refresh coalesces behind a held page read and does n
 test('held old-Api source pages cannot publish or run a queued foreground check after owner change',async t=>{
  const f=await originClockFixture(t);await f.render();await f.tick();let release!:()=>void;
  f.hold((path,response)=>path===f.base?new Promise(done=>release=()=>done(response)):undefined);
- await f.tick(5000);await f.visibility(true);await f.visibility(false);const old=f.reads.at(-1)!;assert.equal(typeof release,'function');
+ await f.tick(30000);await f.visibility(true);await f.visibility(false);const old=f.reads.at(-1)!;assert.equal(typeof release,'function');
  f.hold(undefined);await f.render(f.other);await f.tick();assert.equal(old.signal?.aborted,true);await f.act(async()=>release());await f.tick(60000);
  assert.equal(f.reads.filter(read=>read.owner==='Bearer generated-origin-owner'&&read.path===f.base).length,2);
  assert.equal(Boolean(f.d.querySelector('.quoted-answer-markdown')),false);assert.equal(f.d.querySelector('pre')!.textContent,f.snapshot);assert.match(f.d.body.textContent!,/暂不可读/);assert.deepEqual(f.opened,[]);

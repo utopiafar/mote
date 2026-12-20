@@ -58,21 +58,32 @@ test('late responses from another owner cannot restore an old result',async t=>{
  await act(async()=>root.render(React.createElement(View,{api:second.api,opened})));assert.match(d.body.textContent!,new RegExp('Generated '+id(2)));await act(async()=>gate.resolve({id:id(1),title:'Old owner private title',status:'published'}));assert.doesNotMatch(d.body.textContent!,/Old owner private title/);assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,1);
 });
 test('an already visible title disappears on the next actual authorization refresh',async t=>{
- const {root,d}=await fixture(t),c=client([id(1)]),opened:string[]=[];await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));const focused=d.querySelector<HTMLButtonElement>('[data-activity-memory-id]')!;focused.focus();c.fail(403);
- await act(async()=>new Promise(resolve=>setTimeout(resolve,3200)));assert.equal(d.querySelector('[data-activity-memory-id]'),null);assert.equal(d.activeElement,focused,'withdrawal keeps focus on the same non-opening result row');assert.match(d.body.textContent!,/暂不可用/);assert.deepEqual(opened,[]);
+ const {root,d}=await fixture(t),c=client([id(1)]),opened:string[]=[];
+ t.mock.timers.enable({apis:['setTimeout']});t.after(()=>t.mock.timers.reset());
+ await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));const focused=d.querySelector<HTMLButtonElement>('[data-activity-memory-id]')!;focused.focus();c.fail(403);
+ for(const ms of [15000,30000,30000,30000]){
+  await act(async()=>{t.mock.timers.tick(ms);await new Promise(resolve=>setImmediate(resolve));});
+ }
+ assert.equal(d.querySelector('[data-activity-memory-id]'),null);assert.equal(d.activeElement,focused,'withdrawal keeps focus on the same non-opening result row');assert.match(d.body.textContent!,/暂不可用/);assert.deepEqual(opened,[]);
 });
 test('automatic refresh preserves a focused result and does not cancel a slow intentional open',async t=>{
- const {root,d}=await fixture(t),c=client([id(1)]),opened:string[]=[];await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));const focused=d.querySelector<HTMLButtonElement>('[data-activity-memory-id]')!;focused.focus();
- await act(async()=>new Promise(resolve=>setTimeout(resolve,3200)));assert.equal(d.activeElement,focused);assert.ok(d.querySelector('[data-activity-memory-id]'));
- const gate=c.block();await act(async()=>focused.click());await act(async()=>new Promise(resolve=>setTimeout(resolve,3200)));await act(async()=>gate.resolve({id:id(1),title:'Generated '+id(1),status:'published'}));assert.deepEqual(opened,[id(1)],'opening is not aborted by an unrelated refresh timer');
+ const {root,d}=await fixture(t),c=client([id(1)]),opened:string[]=[];
+ t.mock.timers.enable({apis:['setTimeout']});t.after(()=>t.mock.timers.reset());
+ await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));const focused=d.querySelector<HTMLButtonElement>('[data-activity-memory-id]')!;focused.focus();
+ await act(async()=>{t.mock.timers.tick(15000);await new Promise(resolve=>setImmediate(resolve));});assert.equal(d.activeElement,focused);assert.ok(d.querySelector('[data-activity-memory-id]'));
+ const gate=c.block();await act(async()=>focused.click());await act(async()=>{t.mock.timers.tick(60000);await new Promise(resolve=>setImmediate(resolve));});await act(async()=>gate.resolve({id:id(1),title:'Generated '+id(1),status:'published'}));assert.deepEqual(opened,[id(1)],'opening is not aborted by an unrelated refresh timer');
 });
 test('a failed activity result-page refresh moves focus to Retry and removes the old private titles',async t=>{
- const {root,d}=await fixture(t),c=client([id(1)]),opened:string[]=[];await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));d.querySelector<HTMLButtonElement>('[data-activity-memory-id]')!.focus();c.failPage(503);
- await act(async()=>new Promise(resolve=>setTimeout(resolve,3200)));assert.doesNotMatch(d.body.textContent!,/Generated 00000000/);assert.equal(d.activeElement?.textContent,'重试');assert.ok(d.querySelector('[role=alert]'));assert.deepEqual(opened,[]);
+ const {root,d}=await fixture(t),c=client([id(1)]),opened:string[]=[];
+ t.mock.timers.enable({apis:['setTimeout']});t.after(()=>t.mock.timers.reset());
+ await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));d.querySelector<HTMLButtonElement>('[data-activity-memory-id]')!.focus();c.failPage(503);
+ await act(async()=>{t.mock.timers.tick(15000);await new Promise(resolve=>setImmediate(resolve));});assert.doesNotMatch(d.body.textContent!,/Generated 00000000/);assert.equal(d.activeElement?.textContent,'重试');assert.ok(d.querySelector('[role=alert]'));assert.deepEqual(opened,[]);
 });
 test('a removed focused result returns focus to the results heading',async t=>{
- const {root,d}=await fixture(t),c=client([id(1),id(2)]),opened:string[]=[];await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));d.querySelector<HTMLButtonElement>(`[data-activity-memory-id="${id(1)}"]`)!.focus();c.remove(id(1));
- await act(async()=>new Promise(resolve=>setTimeout(resolve,3200)));assert.equal(d.querySelector(`[data-activity-memory-id="${id(1)}"]`),null);assert.equal(d.activeElement?.textContent,'已保存成果');assert.ok(d.querySelector(`[data-activity-memory-id="${id(2)}"]`));
+ const {root,d}=await fixture(t),c=client([id(1),id(2)]),opened:string[]=[];
+ t.mock.timers.enable({apis:['setTimeout']});t.after(()=>t.mock.timers.reset());
+ await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));d.querySelector<HTMLButtonElement>(`[data-activity-memory-id="${id(1)}"]`)!.focus();c.remove(id(1));
+ await act(async()=>{t.mock.timers.tick(15000);await new Promise(resolve=>setImmediate(resolve));});assert.equal(d.querySelector(`[data-activity-memory-id="${id(1)}"]`),null);assert.equal(d.activeElement?.textContent,'已保存成果');assert.ok(d.querySelector(`[data-activity-memory-id="${id(2)}"]`));
 });
 
 test('completed work reads twenty authorized results once and stays idle for sixty seconds',async t=>{
@@ -95,18 +106,20 @@ test('a completed work version change reads exactly one new twenty-result round'
  await render('two');await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,44,'the same version and elapsed time add no reads');
 });
 
-test('live results poll every three seconds, pause while hidden and refresh once when visible',async t=>{
+test('live results check membership at backed-off 15s/30s cadence, pause while hidden and refresh fully when visible',async t=>{
  const {root,d}=await fixture(t),c=client(Array.from({length:20},(_,i)=>id(i+1))),opened:string[]=[];
+ Object.defineProperty(d,'hidden',{configurable:true,value:false});
  t.mock.timers.enable({apis:['setTimeout']});
  await act(async()=>root.render(React.createElement(View,{api:c.api,opened})));assert.equal(c.reads.length,22);
- await act(async()=>t.mock.timers.tick(2999));assert.equal(c.reads.length,22);
- await act(async()=>t.mock.timers.tick(1));assert.equal(c.reads.length,44);
- await act(async()=>t.mock.timers.tick(3000));assert.equal(c.reads.length,66);
+ await act(async()=>t.mock.timers.tick(14999));assert.equal(c.reads.length,22,'no 3s x 22 polling storm');
+ await act(async()=>{t.mock.timers.tick(1);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,23,'first live poll checks membership with 1 request');
+ await act(async()=>{t.mock.timers.tick(29999);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,23,'unchanged poll backs off to 30s');
+ await act(async()=>{t.mock.timers.tick(1);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,24);
  Object.defineProperty(d,'hidden',{configurable:true,value:true});await act(async()=>d.dispatchEvent(new d.defaultView!.Event('visibilitychange')));
- await act(async()=>t.mock.timers.tick(9000));assert.equal(c.reads.length,66,'hidden pages issue no periodic result or Memory reads');
- Object.defineProperty(d,'hidden',{configurable:true,value:false});await act(async()=>d.dispatchEvent(new d.defaultView!.Event('visibilitychange')));assert.equal(c.reads.length,88);
- await act(async()=>t.mock.timers.tick(3000));assert.equal(c.reads.length,110,'only one timer survives visibility recovery');
- await act(async()=>root.unmount());await act(async()=>{d.dispatchEvent(new d.defaultView!.Event('visibilitychange'));t.mock.timers.tick(60000);});assert.equal(c.reads.length,110,'unmount removes polling and the visibility listener');
+ await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,24,'hidden pages issue no periodic result or Memory reads');
+ Object.defineProperty(d,'hidden',{configurable:true,value:false});await act(async()=>{d.dispatchEvent(new d.defaultView!.Event('visibilitychange'));await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,46,'returning visible performs a full authorization round');
+ await act(async()=>{t.mock.timers.tick(15000);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,47,'only one timer survives visibility recovery');
+ await act(async()=>root.unmount());await act(async()=>{d.dispatchEvent(new d.defaultView!.Event('visibilitychange'));t.mock.timers.tick(60000);});assert.equal(c.reads.length,47,'unmount removes polling and the visibility listener');
 });
 
 test('visibility recovery does not restart a pending round or interrupt an intentional open',async t=>{
@@ -129,7 +142,7 @@ test('Activity passes work state and updatedAt to result refreshes without rerea
  const update=(value:Partial<WorkActivity>)=>act(async()=>{work={...work,...value};resources(api).get(path).refresh();});
  await update({updatedAt:'two'});assert.equal(c.reads.length,44,'the parent propagates updatedAt');
  for(const state of ['needs_input','completed','failed','cancelled','stale','excluded'] satisfies WorkState[]){await update({state});const count=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,state+' does not poll results');}
- for(const state of ['running','waiting'] satisfies WorkState[]){await update({state});const count=c.reads.length;await act(async()=>t.mock.timers.tick(3000));assert.equal(c.reads.length,count+22,state+' polls results');}
+ for(const [index,state] of (['running','waiting'] satisfies WorkState[]).entries()){await update({state});const count=c.reads.length;const waitMs=index===0?15000:30000;await act(async()=>{t.mock.timers.tick(waitMs);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,count+1,state+' performs lightweight membership check');}
  await update({state:'completed',updatedAt:'three'});const count=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,'entering a terminal state clears an existing live timer');assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,20);
 });
 

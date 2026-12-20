@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, EyeOff, Pencil, Plus, Receipt, RotateCcw, Sparkles, Trash2, X } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
 import {
@@ -10,6 +10,8 @@ import {
 } from '@mote/shared/spending-ledger';
 import { errorMessage, isAbortError, type Api } from '../../api';
 import { Loading } from '../../Loading';
+import { resources } from '../../resource-cache';
+import { useResource } from '../../useResource';
 
 function browserTimeZone(): string {
   try {
@@ -61,11 +63,17 @@ export function SpendingLedgerPage({
   const today = useMemo(() => localToday(tz), [tz]);
   const [from, setFrom] = useState(() => shiftDate(today, -29));
   const [to, setTo] = useState(today);
-  const [data, setData] = useState<SpendingLedgerSummaryResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const summaryPath = useMemo(() => {
+    const qs = new URLSearchParams({ from, to, tz });
+    return `/api/plugins/spending-ledger/summary?${qs}`;
+  }, [from, to, tz]);
+  const summary = useResource<SpendingLedgerSummaryResponse>(api, summaryPath);
+  const data = summary.data ?? null;
+  const loading = summary.loading && !data;
   const [analyzing, setAnalyzing] = useState(false);
-  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [notice, setNotice] = useState('');
+  const error = actionError || (summary.error !== undefined && !isAbortError(summary.error) ? errorMessage(summary.error) : '');
 
   const [entryDate, setEntryDate] = useState(today);
   const [merchant, setMerchant] = useState('');
@@ -81,45 +89,21 @@ export function SpendingLedgerPage({
   const [editCategory, setEditCategory] = useState<SpendingCategory>('other');
   const [editSummary, setEditSummary] = useState('');
 
-  const loadControllerRef = useRef<AbortController | null>(null);
   const analyzeControllerRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    loadControllerRef.current?.abort();
-    const controller = new AbortController();
-    loadControllerRef.current = controller;
-    const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    setLoading(true);
-    setError('');
-    try {
-      const qs = new URLSearchParams({ from, to, tz });
-      const res = await api.request<SpendingLedgerSummaryResponse>(`/api/plugins/spending-ledger/summary?${qs}`, { signal: effectiveSignal });
-      if (effectiveSignal.aborted) return;
-      setData(res);
-    } catch (err) {
-      if (!effectiveSignal.aborted && !isAbortError(err)) setError(errorMessage(err));
-    } finally {
-      if (loadControllerRef.current === controller) {
-        loadControllerRef.current = null;
-        if (!effectiveSignal.aborted) setLoading(false);
-      }
-    }
-  }, [api, from, to, tz]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => { controller.abort(); loadControllerRef.current?.abort(); };
-  }, [load]);
-
+  useEffect(() => { setActionError(''); }, [api, summaryPath]);
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
+
+  const invalidateSummary = () => {
+    resources(api).invalidate(key => key.startsWith('/api/plugins/spending-ledger/summary'));
+  };
 
   const runAnalyze = async (force = false) => {
     analyzeControllerRef.current?.abort();
     const controller = new AbortController();
     analyzeControllerRef.current = controller;
     setAnalyzing(true);
-    setError('');
+    setActionError('');
     setNotice('');
     try {
       const res = await api.request<SpendingAnalyzeResponse>('/api/plugins/spending-ledger/analyze', {
@@ -136,10 +120,10 @@ export function SpendingLedgerPage({
           ? `${baseNotice} · ${moteText('单次最多分析最近 31 天（自 {0} 起，略过更早的 {1} 天）。', res.cappedFrom, String(res.truncatedDays))}`
           : baseNotice,
       );
-      if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
-      await load(controller.signal);
+      if (res.failed.length) setActionError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
+      invalidateSummary();
     } catch (err) {
-      if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
+      if (!controller.signal.aborted && !isAbortError(err)) setActionError(errorMessage(err));
     } finally {
       if (analyzeControllerRef.current === controller) {
         analyzeControllerRef.current = null;
@@ -152,7 +136,7 @@ export function SpendingLedgerPage({
     e.preventDefault();
     const num = Number(amount);
     if (!merchant.trim() || !Number.isFinite(num) || num <= 0) return;
-    setError('');
+    setActionError('');
     try {
       await api.request('/api/plugins/spending-ledger/entries', {
         method: 'POST',
@@ -168,9 +152,9 @@ export function SpendingLedgerPage({
       setMerchant('');
       setAmount('');
       setItemSummary('');
-      await load();
+      invalidateSummary();
     } catch (err) {
-      setError(errorMessage(err));
+      setActionError(errorMessage(err));
     }
   };
 
@@ -187,7 +171,7 @@ export function SpendingLedgerPage({
     e.preventDefault();
     const num = Number(editAmount);
     if (!editMerchant.trim() || !Number.isFinite(num) || num <= 0) return;
-    setError('');
+    setActionError('');
     try {
       await api.request(`/api/plugins/spending-ledger/entries/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -200,9 +184,9 @@ export function SpendingLedgerPage({
         }),
       });
       setEditingId(null);
-      await load();
+      invalidateSummary();
     } catch (err) {
-      setError(errorMessage(err));
+      setActionError(errorMessage(err));
     }
   };
 
@@ -212,18 +196,18 @@ export function SpendingLedgerPage({
         method: 'PATCH',
         body: JSON.stringify({ status }),
       });
-      await load();
+      invalidateSummary();
     } catch (err) {
-      setError(errorMessage(err));
+      setActionError(errorMessage(err));
     }
   };
 
   const removeEntry = async (id: string) => {
     try {
       await api.request(`/api/plugins/spending-ledger/entries/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      await load();
+      invalidateSummary();
     } catch (err) {
-      setError(errorMessage(err));
+      setActionError(errorMessage(err));
     }
   };
 

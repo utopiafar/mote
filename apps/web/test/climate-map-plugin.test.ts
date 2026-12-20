@@ -222,7 +222,16 @@ test('ClimateMapPage renders Month, Year, Widgets, Settings and calibrates state
 });
 
 test('ClimateMapPage renders honest analysis states, ensures once, and polls only while pending', async t => {
-  t.mock.timers.enable({ apis: ['setInterval'] });
+  const previousHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true });
+  t.after(() => {
+    if (previousHidden) Object.defineProperty(document, 'hidden', previousHidden);
+    else Reflect.deleteProperty(document, 'hidden');
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => t.mock.timers.reset());
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   let days = [
     makeDay('2026-12-07', { weather: 'blank', evidenceCount: 1, analysisState: 'failed' }),
     makeDay('2026-12-08', {
@@ -272,8 +281,8 @@ test('ClimateMapPage renders honest analysis states, ensures once, and polls onl
   });
   await act(async () => {
     root.render(React.createElement(ClimateMapPage, { api, onOpen: () => {}, onPage: () => {} }));
-    await tick();
-    await tick();
+    await flush();
+    await flush();
   });
 
   assert.equal(ensureCalls, 1, 'one unscanned month triggers one ensure');
@@ -287,22 +296,27 @@ test('ClimateMapPage renders honest analysis states, ensures once, and polls onl
   const beforePoll = monthCalls;
   await act(async () => {
     t.mock.timers.tick(5_000);
-    await tick();
+    await flush();
   });
-  assert.equal(monthCalls, beforePoll + 1, 'pending day causes a five-second refresh');
+  assert.equal(monthCalls, beforePoll, 'pending polling no longer hammers /month every 5s');
+  await act(async () => {
+    t.mock.timers.tick(3_000);
+    await flush();
+  });
+  assert.equal(monthCalls, beforePoll + 1, 'pending day refreshes after 8s backoff');
   assert.equal(ensureCalls, 1, 'refresh never repeats ensure');
 
   days = days.map(day => day.date === '2026-12-09'
     ? makeDay(day.date, { weather: 'steady', analysisState: 'analyzed', source: 'inferred', evidenceCount: 1, summary: 'Generated steady update' })
     : day);
   await act(async () => {
-    t.mock.timers.tick(5_000);
-    await tick();
-    await tick();
+    t.mock.timers.tick(10_000);
+    await flush();
+    await flush();
   });
   assert.equal(ensureCalls, 1);
   const stoppedAt = monthCalls;
-  await act(async () => { t.mock.timers.tick(10_000); await tick(); });
+  await act(async () => { t.mock.timers.tick(30_000); await flush(); });
   assert.equal(monthCalls, stoppedAt, 'polling stops after every day leaves pending');
 });
 

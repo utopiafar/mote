@@ -127,7 +127,7 @@ test('a mounted saved quote stops timer reads for 60s hidden and coalesces its f
   const count=()=>f.seen.filter(value=>value===path).length;assert.equal(count(),1);
   await visible(true);await quoteTick(t,60000);assert.equal(count(),1,'hidden timers must not read the saved quote');
   await visible(false);await visible(false);await quoteTick(t);assert.equal(count(),2,'one foreground transition reads the exact quote once');
-  await quoteTick(t,4999);assert.equal(count(),2);await quoteTick(t,1);assert.equal(count(),3,'visible 5s safety revalidation remains');
+  await quoteTick(t,29999);assert.equal(count(),2);await quoteTick(t,1);assert.equal(count(),3,'visible matched quote uses backed-off 30s safety revalidation');
   assert.equal(f.d.querySelector('.note-material-quote pre')!.textContent,'Generated saved question?');
   assert.ok(f.seen.some(value=>value.includes('/read?revision='+f.exact.material.revision)),'the Material revision stays pinned');
  }finally{t.mock.timers.reset();}
@@ -139,11 +139,11 @@ test('foreground quote revalidation lets a held read finish then performs one fr
  try{
   await f.render(f.exact.material);await quoteTick(t);assert.ok(f.d.querySelector('.note-material-quote nav'));
   f.hold((value,response)=>value===path?new Promise(done=>{release=()=>done(response);}):undefined);
-  await quoteTick(t,5000);const count=()=>f.seen.filter(value=>value===path).length;assert.equal(count(),2);
+  await quoteTick(t,30000);const count=()=>f.seen.filter(value=>value===path).length;assert.equal(count(),2);
   await visible(true);await quoteTick(t,60000);await visible(false);await visible(false);assert.equal(count(),2,'do not replace the held read');
   f.hold(undefined);await act(async()=>release());await quoteTick(t);assert.equal(count(),3,'coalesce visibility hints into one fresh read after completion');
   assert.ok(f.d.querySelector('.note-material-quote nav'));
-  await quoteTick(t,5000);assert.equal(count(),4);
+  await quoteTick(t,30000);assert.equal(count(),4);
  }finally{t.mock.timers.reset();}
 });
 
@@ -153,7 +153,7 @@ test('an old Api cannot publish its held quote or run a queued foreground refres
  try{
   await f.render(f.exact.material);await quoteTick(t);
   f.hold((value,response)=>value===path?new Promise(done=>{release=()=>done(response);}):undefined);
-  await quoteTick(t,5000);assert.equal(typeof release,'function');await visible(true);await visible(false);
+  await quoteTick(t,30000);assert.equal(typeof release,'function');await visible(true);await visible(false);
   f.hold(undefined);await f.render(f.exact.material,createApi({token:'generated-denied-owner'}));await quoteTick(t);
   await act(async()=>release());await quoteTick(t,60000);
   assert.equal(f.seen.filter(value=>value===path).length,2,'the detached owner must not run its queued follow-up');

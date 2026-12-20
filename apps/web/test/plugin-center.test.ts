@@ -244,42 +244,42 @@ async function pluginClock(t:import('node:test').TestContext,api:Api,hash='#/sys
  return{element,render,leave:()=>act(async()=>root.render(null)),tick:flush,visibility:async(value:boolean)=>{hidden=value;await act(async()=>{document.dispatchEvent(new dom.window.Event('visibilitychange'));});},click:async(name:string)=>{await act(async()=>button(element,name).click());await flush();},memory:async()=>{mode='memory';await render(currentOwner);await flush();},installed:async()=>{mode='plugins';await render(currentOwner);await flush();await act(async()=>button(element,'已安装插件').click());await act(async()=>element.querySelector<HTMLButtonElement>('.provider-card')!.click());await flush();}};
 }
 
-test('plugin foreground coalesces four idle shared resources after hidden 60s and preserves all 3s fallbacks',async t=>{
+test('plugin foreground coalesces four idle shared resources after hidden 60s and backs off idle polling to 30s',async t=>{
  const f=generatedPluginApi();f.binding.admission.queued=0;f.binding.admission.running=0;
  const ui=await pluginClock(t,f.api,undefined,2);for(const path of pluginReadPaths)assert.equal(f.count(path),1);assert.equal(f.feeds.length,1,'one existing feed subscription per Api');
  await ui.visibility(true);f.binding.activePlan.name='Generated remote plan';f.authorization.authorization.state='off';await ui.tick(60000);
  for(const path of pluginReadPaths)assert.equal(f.count(path),1,'hidden resource timers do not GET');assert.equal(f.feeds.length,1,'hidden feed timers do not GET');
  await ui.visibility(false);await ui.visibility(false);await ui.tick();for(const path of pluginReadPaths)assert.equal(f.count(path),2,'one foreground GET per exact key');assert.match(ui.element.textContent!,/Generated remote plan/);assert.match(ui.element.textContent!,/等待开启自动处理/);
- await ui.tick(2999);for(const path of pluginReadPaths)assert.equal(f.count(path),2);await ui.tick(1);for(const path of pluginReadPaths)assert.equal(f.count(path),3,'idle still uses the visible3s correctness fallback');assert.ok(f.feeds.length>1,'feed GETs are counted separately, not called push');
+ await ui.tick(29999);for(const path of pluginReadPaths)assert.equal(f.count(path),2);await ui.tick(1);for(const path of pluginReadPaths)assert.equal(f.count(path),3,'idle uses the backed-off visible 30s correctness fallback');assert.ok(f.feeds.length>1,'feed GETs are counted separately, not called push');
 });
 
-test('plugin feed uses existing plugin/binding matches while no-event remote stop still needs 3s reads',async t=>{
+test('plugin feed uses existing plugin/binding matches while no-event remote stop still uses 5s active reads',async t=>{
  const f=generatedPluginApi(),ui=await pluginClock(t,f.api,'#/system/plugins?tab=installed');assert.equal(ui.element.querySelectorAll('.provider-card').length,0);
  f.plugins.packages=[structuredClone(packageFixture)];f.emit(['plugin:generated-install']);await ui.tick(1500);
  assert.equal(ui.element.querySelectorAll('.provider-card').length,1);assert.equal(f.count('/api/plugins'),2);assert.equal(f.count(bindingPath),2);assert.equal(f.count('/api/model-authorization'),1,'existing mapping does not cover global authorization');
  await ui.memory();f.binding.admission={...f.binding.admission,desired:false,state:'stopping',queued:0,running:0,resultUnknown:1};f.binding.allowedActions=['resume','prepare'];f.binding.activePlan.name='Generated remotely changed binding';
- await ui.tick(1500);assert.equal(ui.element.querySelector('[role=switch]')!.getAttribute('aria-checked'),'false');assert.match(ui.element.textContent!,/Generated remotely changed binding/);assert.match(ui.element.textContent!,/外部结果仍待确认/);assert.equal(f.writes.length,0);
+ await ui.tick(5000);assert.equal(ui.element.querySelector('[role=switch]')!.getAttribute('aria-checked'),'false');assert.match(ui.element.textContent!,/Generated remotely changed binding/);assert.match(ui.element.textContent!,/外部结果仍待确认/);assert.equal(f.writes.length,0);
 });
 
 test('plugin foreground hint follows a held read once without aborting it or duplicating shared observers',async t=>{
  const f=generatedPluginApi(),ui=await pluginClock(t,f.api,undefined,2);let release!:(value:unknown)=>void;let captured:unknown;
  f.read((path,value)=>path==='/api/plugins'?new Promise(resolve=>{captured=value;release=resolve;}):undefined);
- await ui.tick(3000);assert.equal(f.count('/api/plugins'),2);const held=f.reads.filter(read=>read.path==='/api/plugins').at(-1)!;
+ await ui.tick(5000);assert.equal(f.count('/api/plugins'),2);const held=f.reads.filter(read=>read.path==='/api/plugins').at(-1)!;
  await ui.visibility(true);await ui.tick(60000);await ui.visibility(false);await ui.visibility(false);assert.equal(f.count('/api/plugins'),2);assert.equal(held.signal?.aborted,false);
  f.read(undefined);await act(async()=>release(captured));await ui.tick();assert.equal(f.count('/api/plugins'),3,'one fresh follow-up after held completion');
 });
 
-test('plugin foreground keeps four 3s resource reads while an installation preview command is busy',async t=>{
+test('plugin foreground keeps four 5s resource reads while an installation preview command is busy',async t=>{
  const f=generatedPluginApi(),ui=await pluginClock(t,f.api,'#/system/plugins?tab=discover');let finish!:(value:unknown)=>void;
  f.write(path=>path==='/api/plugins/resolve'?new Promise(resolve=>finish=resolve):undefined);
  await ui.click('预览并安装');assert.equal(typeof finish,'function');const before=pluginReadPaths.map(path=>f.count(path));
- await ui.tick(3000);for(const[index,path]of pluginReadPaths.entries())assert.equal(f.count(path),before[index]+1,'busy installation must not stop its resource reads');
+ await ui.tick(5000);for(const[index,path]of pluginReadPaths.entries())assert.equal(f.count(path),before[index]+1,'busy installation must not stop its resource reads');
  await act(async()=>finish(structuredClone(preview)));await ui.tick();assert.equal(Boolean(ui.element.querySelector('[role=dialog]')),true);
 });
 
 test('plugin foreground old Api responses and its feed cannot revive after an owner switch',async t=>{
  const old=generatedPluginApi();old.plugins.packages=[structuredClone(packageFixture)];const ui=await pluginClock(t,old.api,'#/system/plugins?tab=installed');let finish!:(value:unknown)=>void;
- old.read(path=>path==='/api/plugins'?new Promise(resolve=>finish=resolve):undefined);await ui.tick(3000);const held=old.reads.filter(read=>read.path==='/api/plugins').at(-1)!;
+ old.read(path=>path==='/api/plugins'?new Promise(resolve=>finish=resolve):undefined);await ui.tick(5000);const held=old.reads.filter(read=>read.path==='/api/plugins').at(-1)!;
  await ui.visibility(true);await ui.visibility(false);const fresh=generatedPluginApi();fresh.plugins.packages=[{...structuredClone(packageFixture),name:'Generated new owner package'}];await ui.render(fresh.api);await ui.tick();const feeds=old.feeds.length;
  assert.equal(held.signal?.aborted,true);old.read(undefined);await act(async()=>finish({...old.plugins,packages:[{...packageFixture,name:'LATE OLD PACKAGE'}]}));await ui.tick(60000);
  assert.equal(old.count('/api/plugins'),2);assert.equal(old.feeds.length,feeds,'unmounted old owner has no feed polls');assert.match(ui.element.textContent!,/Generated new owner package/);assert.doesNotMatch(ui.element.textContent!,/LATE OLD PACKAGE/);
@@ -294,8 +294,8 @@ for(const path of pluginReadPaths)test('plugin foreground '+path+' 503 remains u
 
 test('plugin feed error retry is 3s rather than push and returns to its existing 1.5s interval',async t=>{
  const f=generatedPluginApi();let failed=true;f.feed(value=>{if(failed)throw new ApiError('Generated feed503',503);return value;});const ui=await pluginClock(t,f.api);
- assert.equal(f.feeds.length,1);await ui.tick(2999);assert.equal(f.feeds.length,1);await ui.tick(1);assert.equal(f.feeds.length,2);for(const path of pluginReadPaths)assert.equal(f.count(path),2,'resource fallback survives a broken feed');
- failed=false;await ui.tick(3000);assert.equal(f.feeds.length,3);await ui.tick(1500);assert.equal(f.feeds.length,4);
+ assert.equal(f.feeds.length,1);await ui.tick(2999);assert.equal(f.feeds.length,1);await ui.tick(1);assert.equal(f.feeds.length,2);await ui.tick(2000);for(const path of pluginReadPaths)assert.equal(f.count(path),2,'resource fallback survives a broken feed');
+ failed=false;await ui.tick(1000);assert.equal(f.feeds.length,3);await ui.tick(1500);assert.equal(f.feeds.length,4);
 });
 
 for(const deniedPath of ['/api/plugins',bindingPath])test('plugin foreground denial of '+deniedPath+' closes configuration and discards its draft',async t=>{
@@ -316,8 +316,8 @@ for(const status of [403,404])test('official catalog install stays blocked throu
  const f=generatedPluginApi(),ui=await pluginClock(t,f.api,'#/system/plugins?tab=discover');
  await ui.visibility(true);f.read(path=>{if(path===bindingPath)throw new ApiError('Generated binding owner denied',status);});await ui.visibility(false);await ui.tick();
  assert.equal(button(ui.element,'预览并安装').disabled,true);assert.match(ui.element.textContent!,/Generated binding owner denied/,'official catalog explains why its required owner read is blocked');
- await ui.tick(3000);assert.equal(f.count(bindingPath),3,'the second denied timer read remains blocked');assert.equal(button(ui.element,'预览并安装').disabled,true);assert.match(ui.element.textContent!,/Generated binding owner denied/);assert.equal(f.writes.length,0);
- let finish!:(value:unknown)=>void;f.read((path)=>path===bindingPath?new Promise(resolve=>finish=resolve):undefined);await ui.tick(3000);assert.equal(typeof finish,'function');assert.equal(button(ui.element,'预览并安装').disabled,true,'clearing the old cache error during a pending recheck is not recovery');assert.equal(f.writes.length,0);
+ await ui.tick(10000);assert.equal(f.count(bindingPath),3,'the second denied timer read remains blocked');assert.equal(button(ui.element,'预览并安装').disabled,true);assert.match(ui.element.textContent!,/Generated binding owner denied/);assert.equal(f.writes.length,0);
+ let finish!:(value:unknown)=>void;f.read((path)=>path===bindingPath?new Promise(resolve=>finish=resolve):undefined);await ui.tick(10000);assert.equal(typeof finish,'function');assert.equal(button(ui.element,'预览并安装').disabled,true,'clearing the old cache error during a pending recheck is not recovery');assert.equal(f.writes.length,0);
  f.read(undefined);await act(async()=>finish(structuredClone(f.binding)));await ui.tick();assert.equal(button(ui.element,'预览并安装').disabled,false);assert.doesNotMatch(ui.element.textContent!,/Generated binding owner denied/);
  f.write(path=>path==='/api/plugins/resolve'?structuredClone(preview):undefined);await ui.click('预览并安装');assert.equal(f.writes.length,1);assert.equal(f.writes[0].path,'/api/plugins/resolve');assert.equal(Boolean(ui.element.querySelector('[role=dialog]')),true);
 });
