@@ -135,6 +135,7 @@ export class InvalidationCoordinator {
   }
 
   onContentChanged(event:ContentChangedEvent):void{
+    this.bumpProjection(ASSISTANT_REVISION);
     this.emit('contentChanged',event);
   }
 

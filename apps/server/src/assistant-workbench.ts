@@ -9,7 +9,9 @@ import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import type {Memory} from './memory-schema.js';
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
-import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,readProjectionRevision} from './projection-revisions.js';
+import {canonicalRecipeJson} from './recipe-contract.js';
 
 const LIMIT=20;
 const emptyScope=(scope:QueryScope)=>scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0;
@@ -28,13 +30,20 @@ function containsScope(request:QueryScope,saved:QueryScope){
   return true;
 }
 
-/** Fixed compositions over existing domain readers. There is no workspace
- * store or cached body to retire: every request and command rebuilds its
- * projection under current evidence/source/Memory authority. */
+/** Fixed compositions over existing domain readers, cached by the same
+ * projection authority as the owner feed. Writes advance that authority before
+ * the command's resulting view is assembled. */
 export class AssistantWorkbench {
+  private readonly views=new Map<string,Promise<WorkspaceView>>();
+
   constructor(private readonly store:Store,private readonly reader:EvidenceReader,
     private readonly matters:AssistantMatters,private readonly commitments:AssistantCommitments,
     private readonly memoryOwner:Pick<MemoryOwnerPublication,'correct'|'withOwnerWork'>){}
+
+  private rememberView(key:string,value:Promise<WorkspaceView>){
+    this.views.delete(key);this.views.set(key,value);
+    if(this.views.size>64){const oldest=this.views.keys().next().value;if(oldest!==undefined)this.views.delete(oldest);}
+  }
 
   private policy(scope:QueryScope){
     return scope.kind==='selection'&&scope.sourceIds!==undefined?
@@ -78,7 +87,19 @@ export class AssistantWorkbench {
   }
 
   async read(raw:unknown):Promise<WorkspaceView>{
-    const request=workspaceRequestSchema.parse(raw),scope=request.scope;
+    const request=workspaceRequestSchema.parse(raw);
+    const revision=[readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,IDEAS_BASE_REVISION)];
+    const key=sha256(canonicalRecipeJson({request,revision}));
+    const cached=this.views.get(key);
+    if(cached){this.rememberView(key,cached);return cached;}
+    const pending=this.build(request);
+    this.rememberView(key,pending);
+    try{return await pending;}
+    catch(error){if(this.views.get(key)===pending)this.views.delete(key);throw error;}
+  }
+
+  private async build(request:WorkspaceRequest):Promise<WorkspaceView>{
+    const scope=request.scope;
     const data:Record<string,unknown>={matters:[],memories:[],commitments:[],progress:[],files:[],evidence:[]};
     const commands:WorkspaceCommandReference[]=[{id:'refresh',apiVersion:'1'}];
     const problems:WorkspaceBlock[]=[];
@@ -139,7 +160,9 @@ export class AssistantWorkbench {
             else{
               const sourceId=readScope.kind==='selection'&&readScope.sourceIds?.length===1?readScope.sourceIds[0]:undefined;
               const page=files.list({after:readScope.after,before:readScope.before,deviceId:readScope.deviceId,sourceId,limit:100});
-              const visible=page.items.filter(item=>(!related||related.has(item.captureId))&&this.evidence([item.captureId],readScope).length);
+              const candidates=page.items.filter(item=>!related||related.has(item.captureId));
+              const readable=new Set(this.evidence(candidates.map(item=>item.captureId),readScope).map(record=>record.id));
+              const visible=candidates.filter(item=>readable.has(item.captureId));
               data.files=visible.slice(0,LIMIT).map(item=>{
                 const view=files.fileView(item.captureId);
                 // Keep FileView coverage, independent original availability
@@ -210,6 +233,7 @@ export class AssistantWorkbench {
       const authority:MatterAuthority={currentEvidence:ids=>this.evidence(ids,request.scope).map(record=>({id:record.id,
         title:record.windowTitle,sourceId:record.provenance?.sourceId,deviceId:record.deviceId,at:sourceContentTime(record)})),currentTask:()=>undefined};
       this.matters.command({type:command.id.slice('matter.'.length),matterId:command.matterId,expectedRevision:command.expectedRevision,...values},authority);
+      this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
     }else z.object({}).strict().parse(input??{});
     return this.read(request);
   }

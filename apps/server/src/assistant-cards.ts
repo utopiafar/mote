@@ -8,7 +8,7 @@ import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {retireTaskRecords,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,cardContextRole,cardEvidenceRole,listEvidenceLinkTargets} from './evidence-links.js';
 import {onAssistantCardFeedbackInserted,onAssistantCardHeadUpdated} from './assistant-card-storage.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
@@ -705,8 +705,10 @@ export class AssistantCards {
    if(row.state==='stale')throw new StoreError('Assistant card evidence changed',409);
    if(input.action==='read'&&row.read_at!==null)return this.view(row,scope);
    const at=this.now();
-   if(input.action==='read')this.writeReadAt(id,at,at);
-   else {
+   if(input.action==='read'){
+    this.writeReadAt(id,at,at);
+    bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
+   }else {
     const value=JSON.stringify({...(input.note?{note:input.note}:{}),...(input.until?{until:input.until}:{})});
     const stale=this.store.db.prepare('SELECT 1 FROM assistant_card_versions WHERE card_id=? AND private_json IS NOT NULL AND stale=1 LIMIT 1').get(id)?1:0;
     const saved=this.store.db.prepare('INSERT INTO assistant_card_feedback(card_id,version,action,private_json,stale,created_at) VALUES(?,?,?,?,?,?)').run(id,row.current_version,input.action,value,stale,at);
@@ -848,33 +850,12 @@ export class AssistantCards {
    insights=Number((this.store.db.prepare('SELECT coalesce(max(rowid),0) AS n FROM insights').get() as {n:number}).n);
   return `feed:${this.store.deletionRevision()}:${cards.seq}:${cards.revision}:${feedback}:${insights}`;
  }
- /** Fast domain-scoped cache key for pre-computation 304 ETag checks on GET /api/assistant-cards. */
+ /** Lightweight projection revisions key both conditional requests and hot snapshots. */
  feedCacheKey(query:FeedQuery,extra?:unknown):string{
-  const db=this.store.db;
-  const hasTable=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-  const schema=Number((db.prepare('PRAGMA schema_version').get() as {schema_version:number}).schema_version);
-  const data=Number((db.prepare('PRAGMA data_version').get() as {data_version:number}).data_version);
-  const cards=db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r,COALESCE(MAX(seq),0) AS s,COALESCE(MAX(updated_at),'') AS u,COALESCE(SUM(CASE WHEN read_at IS NOT NULL THEN 1 ELSE 0 END),0) AS rd FROM assistant_cards").get() as {c:number;r:number;s:number;u:string;rd:number};
-  const feedback=db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(seq),0) AS s FROM assistant_card_feedback').get() as {c:number;s:number};
-  const insights=hasTable('insights')?db.prepare('SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM insights').get() as {c:number;r:number}:{c:0,r:0};
-  const sources=hasTable('sources')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(json_extract(config_json,'$.updatedAt')),'') AS u FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL").get() as {c:number;u:string}:{c:0,u:''};
-  const sourceHeads=hasTable('connector_sync_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS d FROM connector_sync_state WHERE kind='source_head'").get() as {c:number;d:number}:{c:0,d:0};
-  const memories=hasTable('memories')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(json_extract(json,'$.version')),0) AS v FROM memories").get() as {c:number;v:number}:{c:0,v:0};
-  const contexts=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
-  const excluded=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.privacy.excluded')=1").get() as {c:number;m:string};
-  const materials=hasTable('material_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_state WHERE kind='material_head'").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
-  const files=hasTable('file_control_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_control_state WHERE kind='file_version'").get() as {c:number;r:number}:{c:0,r:0};
-  const accepted=hasTable('task_records')?db.prepare('SELECT COUNT(*) AS c,COALESCE(SUM(revision),0) AS r FROM task_records WHERE id IN (SELECT accepted_task_id FROM assistant_cards WHERE accepted_task_id IS NOT NULL)').get() as {c:number;r:number}:{c:0,r:0};
-  const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
-  const settings=hasTable('runtime_state')?db.prepare(`SELECT key,
-   CASE WHEN key='background-model-authorization' THEN json_object('revision',json_extract(value,'$.revision'),'state',json_extract(value,'$.state'),'excludedSourceIds',json_extract(value,'$.excludedSourceIds')) ELSE value END AS value
-   FROM runtime_state WHERE key NOT IN ('material-organizer-cursor','physical-storage-snapshot','usage-tool-coverage') AND key NOT LIKE 'wm:%' AND key NOT LIKE 'import_job:%' ORDER BY key`).all() as {key:string;value:string}[]:[];
   const timeZone=query.tz??query.scope.timeZone??'UTC';
   const bounds=feedWindow(query.window,timeZone,this.now());
-  return sha256(canonicalRecipeJson({
-   schema,data,del:this.store.deletionRevision(),cards,feedback,insights,sources,sourceHeads,
-   memories,contexts,excluded,materials,files,accepted,revocations,settings,bounds,query,extra:extra??null,
-  }));
+  const revision=[readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,IDEAS_BASE_REVISION)];
+  return sha256(canonicalRecipeJson({revision,bounds,query,extra:extra??null}));
  }
  /** Discoveries are saved owner reports, not evidence-bearing cards. They are
   * projected into the same list shape and filtered only by the same time window
