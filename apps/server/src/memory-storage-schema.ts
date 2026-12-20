@@ -184,6 +184,11 @@ export function memoryStorageSchema(db:DatabaseSync){
  CREATE INDEX IF NOT EXISTS memories_status_sort_order ON memories(json_extract(json,'$.status'),sort_at DESC,created_at DESC,id DESC);
  CREATE INDEX IF NOT EXISTS memories_event_window ON memories(event_start DESC,event_end DESC,id DESC);
  CREATE INDEX IF NOT EXISTS memories_fingerprint ON memories(json_extract(json,'$.fingerprint')) WHERE json_extract(json,'$.fingerprint') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memories_tier ON memories(json_extract(json,'$.tier')) WHERE json_extract(json,'$.tier') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memories_kind ON memories(json_extract(json,'$.kind')) WHERE json_extract(json,'$.kind') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memories_valid_from ON memories(julianday(json_extract(json,'$.validFrom'))) WHERE json_extract(json,'$.validFrom') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memories_valid_until ON memories(julianday(json_extract(json,'$.validUntil'))) WHERE json_extract(json,'$.validUntil') IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS memories_superseded_at ON memories(julianday(json_extract(json,'$.supersededAt'))) WHERE json_extract(json,'$.supersededBy') IS NOT NULL AND json_extract(json,'$.supersededAt') IS NOT NULL;
  CREATE TABLE IF NOT EXISTS memory_provider_evidence_revocations(id TEXT PRIMARY KEY,generation INTEGER NOT NULL,json TEXT NOT NULL,state TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS memory_jobs (id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS memory_jobs_automatic ON memory_jobs(id) WHERE json_extract(json,'$.automatic')=1;

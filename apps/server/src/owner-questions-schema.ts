@@ -20,6 +20,10 @@ function ownerQuestionsSchema(db:DatabaseSync){
  db.exec(`${EVIDENCE_LINKS_DDL}
   CREATE TABLE IF NOT EXISTS owner_questions(id TEXT PRIMARY KEY,identity TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,json TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS owner_questions_recent ON owner_questions(updated_at DESC,id DESC);
+  CREATE INDEX IF NOT EXISTS owner_questions_state_recent ON owner_questions(json_extract(json,'$.state'),updated_at DESC,id DESC);
+  CREATE INDEX IF NOT EXISTS owner_questions_operation_recent ON owner_questions(json_extract(json,'$.operationId'),updated_at DESC,id DESC) WHERE json_extract(json,'$.operationId') IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS owner_questions_work_recent ON owner_questions(json_extract(json,'$.workId'),updated_at DESC,id DESC) WHERE json_extract(json,'$.workId') IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS owner_questions_material_recent ON owner_questions(json_extract(json,'$.materialId'),updated_at DESC,id DESC) WHERE json_extract(json,'$.materialId') IS NOT NULL;
   DROP TRIGGER IF EXISTS owner_question_original_deleted;
   DROP TRIGGER IF EXISTS owner_question_file_chunks_retired;
   DROP TRIGGER IF EXISTS owner_question_material_evidence_retired;

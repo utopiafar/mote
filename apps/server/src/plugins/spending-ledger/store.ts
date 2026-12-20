@@ -12,6 +12,7 @@ import type { NormalizedFact } from '../../fact-stream.js';
 import { localDateKey, normalizeTimeZone } from '../insight-dates.js';
 import type { MoteContextPort } from '../plugin-context-service.js';
 import type { PluginStorageOp, PluginStorageScope } from '../plugin-storage.js';
+import { yieldTurn } from '../../event-loop-yield.js';
 
 export interface SpendingEntryDraft {
   occurredAt: string;
@@ -242,17 +243,25 @@ export class SpendingLedgerStore {
   }
 
   async listEntries(from: string, to: string, includeIgnored = true): Promise<SpendingLedgerEntry[]> {
-    const rows = await this.storage.list<SpendingLedgerEntry>({
-      namespace: NS_ENTRIES,
-      gte: `${from}/`,
-      lte: `${to}/\uffff`,
-      limit: 20_000,
-    });
+    const pageSize = 500;
     const out: SpendingLedgerEntry[] = [];
-    for (const row of rows) {
-      const entry = normalizeEntry(row.value);
-      if (!includeIgnored && entry.status === 'ignored') continue;
-      out.push(entry);
+    let cursor: string | undefined;
+    while (true) {
+      const rows = await this.storage.list<SpendingLedgerEntry>({
+        namespace: NS_ENTRIES,
+        gte: `${from}/`,
+        ...(cursor === undefined ? {} : { gt: cursor }),
+        lte: `${to}/\uffff`,
+        limit: pageSize,
+      });
+      for (const row of rows) {
+        const entry = normalizeEntry(row.value);
+        if (!includeIgnored && entry.status === 'ignored') continue;
+        out.push(entry);
+      }
+      if (rows.length < pageSize) break;
+      cursor = rows.at(-1)!.key;
+      await yieldTurn();
     }
     out.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || a.id.localeCompare(b.id));
     return out;

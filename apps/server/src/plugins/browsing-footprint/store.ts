@@ -9,6 +9,7 @@ import type { NormalizedFact } from '../../fact-stream.js';
 import { localDateKey, normalizeTimeZone } from '../insight-dates.js';
 import type { MoteContextPort } from '../plugin-context-service.js';
 import type { PluginStorageOp, PluginStorageScope } from '../plugin-storage.js';
+import { yieldTurn } from '../../event-loop-yield.js';
 
 export interface BrowsingFootprintItemDraft {
   capturedAt: string;
@@ -238,22 +239,32 @@ export class BrowsingFootprintStore {
   }
 
   async listItems(args: { from: string; to: string; appId?: string; kind?: BrowsingItemKind; limit?: number }): Promise<BrowsingFootprintItem[]> {
-    const entries = await this.storage.list<BrowsingFootprintItem>({
-      namespace: NS_ITEMS,
-      gte: `${args.from}/`,
-      lte: `${args.to}/\uffff`,
-      limit: 20_000,
-    });
     const limit = Math.max(1, Math.min(500, args.limit ?? 200));
+    const pageSize = 500;
     const filtered: BrowsingFootprintItem[] = [];
-    for (const entry of entries) {
-      const item = normalizeItem(entry.value);
-      if (args.appId && item.appId !== args.appId) continue;
-      if (args.kind && item.kind !== args.kind) continue;
-      filtered.push(item);
+    const byRecency = (a: BrowsingFootprintItem, b: BrowsingFootprintItem) => b.capturedAt.localeCompare(a.capturedAt) || a.id.localeCompare(b.id);
+    let cursor: string | undefined;
+    while (true) {
+      const entries = await this.storage.list<BrowsingFootprintItem>({
+        namespace: NS_ITEMS,
+        gte: `${args.from}/`,
+        ...(cursor === undefined ? {} : { gt: cursor }),
+        lte: `${args.to}/\uffff`,
+        limit: pageSize,
+      });
+      for (const entry of entries) {
+        const item = normalizeItem(entry.value);
+        if (args.appId && item.appId !== args.appId) continue;
+        if (args.kind && item.kind !== args.kind) continue;
+        filtered.push(item);
+      }
+      filtered.sort(byRecency);
+      if (filtered.length > limit) filtered.length = limit;
+      if (entries.length < pageSize) break;
+      cursor = entries.at(-1)!.key;
+      await yieldTurn();
     }
-    filtered.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt) || a.id.localeCompare(b.id));
-    return filtered.slice(0, limit);
+    return filtered;
   }
 
   async getSummary(from: string, to: string, timeZone?: string) {

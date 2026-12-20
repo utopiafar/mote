@@ -362,6 +362,9 @@ export class MemoryPipeline {
   private owned:boolean;
   private completions=new Map<string,{resolve:(job:MemoryJobDetail)=>void;reject:(error:unknown)=>void}>();
   private scheduled=false;
+  private terminalPreparationCursor='';
+  private terminalPreparationCursorReady=false;
+  private terminalPreparationChanges=-1;
   isActive(id:string):boolean{return this.active.has(id);}
   /** Coalesce completion observers on the next loop turn, then fill slots. */
   wake(){this.engine.localEffect(()=>{if(this.scheduled)return;this.scheduled=true;scheduleNextTick(()=>{this.scheduled=false;this.settle();if(!this.closed)void this.engine.tick().catch(error=>{for(const done of this.completions.values())done.reject(error);this.completions.clear();this.active.clear();this.dirtyJobs.clear();});});});}
@@ -431,6 +434,7 @@ export class MemoryPipeline {
     this.retireLegacyPipelineState();
     this.inputPlans=new MemoryInputPlans(this.store);
     this.engine=options.executor??new ExecutionEngine(this.store);this.owned=!options.executor;
+    this.store.db.exec("CREATE INDEX IF NOT EXISTS jobs_context_dag_cursor ON jobs(updated_at DESC,id DESC,kind,state) WHERE kind LIKE 'context-dag.%'");
     this.phaseOutputs=new MemoryPhaseOutputs(this.store,this.engine);
     this.phaseOutputs.reconcileOrphans();
     this.engine.configurePool('memory.phase',{concurrency:{background:options.concurrency??(()=>1),interactive:options.concurrency??(()=>1)},lane:()=> 'background'});
@@ -1387,6 +1391,12 @@ export class MemoryPipeline {
   private terminalPreparationParents(now:number):{id:string;childState:'failed'|'succeeded'}[]{
     const db=this.store.db;
     if(!db.prepare("SELECT 1 FROM jobs WHERE pool='memory.batch' AND state='waiting' AND available_at<=? AND error IN ('semantic_processing_pending','background_model_authorization_required','interrupted') LIMIT 1").get(now))return [];
+    const changes=Number(db.prepare('SELECT total_changes() AS n').get()!.n);
+    if(this.terminalPreparationCursorReady&&this.terminalPreparationChanges===changes)return [];
+    const latest=db.prepare("SELECT id,kind,state,updated_at FROM jobs INDEXED BY jobs_context_dag_cursor WHERE kind LIKE 'context-dag.%' AND updated_at>=0 ORDER BY updated_at DESC,id DESC LIMIT 1").get() as {id:string;kind:string;state:string;updated_at:number}|undefined;
+    const simultaneous=latest?db.prepare("SELECT id,kind,state,updated_at FROM jobs INDEXED BY jobs_context_dag_cursor WHERE kind LIKE 'context-dag.%' AND updated_at=? ORDER BY id").all(latest.updated_at):[];
+    const cursor=JSON.stringify(simultaneous);
+    if(this.terminalPreparationCursorReady&&this.terminalPreparationCursor===cursor){this.terminalPreparationChanges=changes;return [];}
     const rows=db.prepare(`WITH candidates AS MATERIALIZED (
       SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
       FROM jobs child
@@ -1422,6 +1432,9 @@ export class MemoryPipeline {
           AND coalesce(json_extract(sibling.payload_json,'$.config.modelFingerprint'),'')=json_extract(c.child_payload,'$.config.modelFingerprint')
           AND json_extract(sibling.payload_json,'$.processor')=json_extract(c.child_payload,'$.processor')
           AND sibling.id!=c.child_id)`).all(now);
+    this.terminalPreparationCursor=cursor;
+    this.terminalPreparationCursorReady=true;
+    this.terminalPreparationChanges=changes;
     return rows as {id:string;childState:'failed'|'succeeded'}[];
   }
   private pendingPreparation(jobId:string,batchId:string,modelFingerprint:string){

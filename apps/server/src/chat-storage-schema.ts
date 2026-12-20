@@ -7,7 +7,9 @@ import {installUnifiedStorageSchema} from './unified-storage.js';
 
 class ConversationTurnStorage {
  constructor(db:DatabaseSync){db.exec(`CREATE TABLE IF NOT EXISTS conversation_turns(conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,idx INTEGER NOT NULL,id TEXT NOT NULL UNIQUE,json TEXT NOT NULL,PRIMARY KEY(conversation_id,idx));
-      CREATE UNIQUE INDEX IF NOT EXISTS conversation_turns_client_request ON conversation_turns(json_extract(json,'$.clientRequestId')) WHERE json_extract(json,'$.clientRequestId') IS NOT NULL;`);}
+      CREATE UNIQUE INDEX IF NOT EXISTS conversation_turns_client_request ON conversation_turns(json_extract(json,'$.clientRequestId')) WHERE json_extract(json,'$.clientRequestId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS conversation_turns_run_id ON conversation_turns(json_extract(json,'$.runId')) WHERE json_extract(json,'$.runId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS conversation_turns_steering_target ON conversation_turns(json_extract(json,'$.taskSteering.targetTaskId')) WHERE json_extract(json,'$.taskSteering.targetTaskId') IS NOT NULL;`);}
 }
 
 export const conversationTurnsSchemaInstallation={
