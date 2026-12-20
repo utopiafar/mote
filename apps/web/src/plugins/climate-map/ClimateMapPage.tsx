@@ -16,7 +16,9 @@ import {
 } from '@mote/shared/climate-map';
 import { errorMessage, isAbortError, type Api } from '../../api';
 import type { Page } from '../../navigation';
-import { Loading } from '../../Loading';
+import { Loading, LoadingText } from '../../Loading';
+import { resources } from '../../resource-cache';
+import { useResource } from '../../useResource';
 import {
   activityCategoryLabel,
   downloadPostcardPng,
@@ -33,6 +35,79 @@ type YearMode = 'barcode' | 'heatmap' | 'seasons';
 
 const ACTIVE_WEATHERS: readonly ClimateWeather[] = ['flow', 'bright', 'calm', 'steady', 'tense', 'drained'];
 const CAT_ORDER: readonly ClimateActivityCategory[] = ['create', 'collab', 'life', 'chores'];
+const DAY_CACHE_MAX = 120;
+const PENDING_POLL_DELAYS_MS = [8_000, 10_000, 12_000, 15_000] as const;
+
+const climateDayCaches = new WeakMap<Api, Map<string, ClimateDayRecord>>();
+
+function getDayCache(api: Api): Map<string, ClimateDayRecord> {
+  let cache = climateDayCaches.get(api);
+  if (!cache) {
+    cache = new Map();
+    climateDayCaches.set(api, cache);
+  }
+  return cache;
+}
+
+function writeDayCache(api: Api, key: string, record: ClimateDayRecord): void {
+  const cache = getDayCache(api);
+  cache.delete(key);
+  cache.set(key, record);
+  while (cache.size > DAY_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function dayCacheKey(tz: string, date: string): string {
+  return `${tz}\u0000${date}`;
+}
+
+function climateMonthPath(year: number, month: number, tz: string): string {
+  return `/api/climate-map/month?year=${year}&month=${month}&tz=${encodeURIComponent(tz)}`;
+}
+
+function climateYearPath(year: number, tz: string): string {
+  return `/api/climate-map/year?year=${year}&tz=${encodeURIComponent(tz)}`;
+}
+
+function isCachedDayStale(cached: ClimateDayRecord, summary: ClimateDayRecord): boolean {
+  if (cached.analysisState !== summary.analysisState) return true;
+  if (cached.weather !== summary.weather) return true;
+  if (cached.evidenceCount !== summary.evidenceCount) return true;
+  if (summary.updatedAt && cached.updatedAt !== summary.updatedAt) return true;
+  return false;
+}
+
+function optimisticDayFromSummary(
+  date: string,
+  monthData: ClimateMonthResponse | undefined,
+  yearData: ClimateYearResponse | undefined,
+): ClimateDayRecord | null {
+  const monthDay = monthData?.days.find(d => d.date === date);
+  if (monthDay) return monthDay;
+  const yearDay = yearData?.days.find(d => d.date === date);
+  if (!yearDay) return null;
+  return {
+    date: yearDay.date,
+    weather: yearDay.weather,
+    keyword: yearDay.keyword,
+    energy: yearDay.energy,
+    pressure: yearDay.pressure,
+    summary: yearDay.summary,
+    highlight: yearDay.highlight,
+    ownerNote: '',
+    source: yearDay.source,
+    activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
+    activities: [],
+    evidence: [],
+    evidenceCount: yearDay.evidenceCount,
+    analyzedAt: null,
+    updatedAt: '',
+    analysisState: yearDay.weather !== 'blank' ? 'analyzed' : yearDay.evidenceCount > 0 ? 'unscanned' : 'quiet',
+  };
+}
 
 function browserTimeZone(): string {
   try {
@@ -87,13 +162,22 @@ export function ClimateMapPage({
   const [yearMode, setYearMode] = useState<YearMode>('barcode');
   const [yearFilter, setYearFilter] = useState<ClimateWeather | null>(null);
 
-  const [monthData, setMonthData] = useState<ClimateMonthResponse | null>(null);
-  const [yearData, setYearData] = useState<ClimateYearResponse | null>(null);
-  const [selectedDate, setSelectedDate] = useState<string>('');
-  const [selectedDay, setSelectedDay] = useState<ClimateDayRecord | null>(null);
-  const [settings, setSettings] = useState<ClimateMapSettings | null>(null);
+  const monthPath = useMemo(() => climateMonthPath(year, month, tz), [year, month, tz]);
+  const yearPath = tab === 'year' || tab === 'widgets' ? climateYearPath(year, tz) : null;
+  const settingsPath = tab === 'settings' ? '/api/climate-map/settings' : null;
 
-  const [loading, setLoading] = useState(true);
+  const monthResource = useResource<ClimateMonthResponse>(api, monthPath);
+  const yearResource = useResource<ClimateYearResponse>(api, yearPath);
+  const settingsResource = useResource<ClimateMapSettings>(api, settingsPath);
+
+  const monthData = monthResource.data ?? null;
+  const yearData = yearResource.data ?? null;
+  const settings = settingsResource.data ?? null;
+
+  const [selectedDate, setSelectedDate] = useState<string>('');
+  const [dayDetail, setDayDetail] = useState<{ api: Api; tz: string; date: string; record: ClimateDayRecord } | null>(null);
+  const [dayLoadState, setDayLoadState] = useState<{ api: Api; tz: string; date: string; status: 'loading' | 'loaded' | 'error' } | null>(null);
+
   const [analyzing, setAnalyzing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -111,66 +195,77 @@ export function ClimateMapPage({
     [],
   );
 
-  const monthReqRef = useRef(0);
-  const yearReqRef = useRef(0);
   const dayReqRef = useRef(0);
+  const noteDirtyDateRef = useRef<string | null>(null);
   const analyzeControllerRef = useRef<AbortController | null>(null);
   const ensuredMonthsRef = useRef(new Set<string>());
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
 
-  const loadMonth = useCallback(async (y: number, m: number, signal?: AbortSignal) => {
-    const reqId = ++monthReqRef.current;
-    const res = await api.request<ClimateMonthResponse>(`/api/climate-map/month?year=${y}&month=${m}&tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
-    if (signal?.aborted || reqId !== monthReqRef.current) return null;
-    setMonthData(res);
-    return res;
-  }, [api, tz]);
-
-  const loadYear = useCallback(async (y: number, signal?: AbortSignal) => {
-    const reqId = ++yearReqRef.current;
-    const res = await api.request<ClimateYearResponse>(`/api/climate-map/year?year=${y}&tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
-    if (signal?.aborted || reqId !== yearReqRef.current) return null;
-    setYearData(res);
-    return res;
-  }, [api, tz]);
-
-  const loadDay = useCallback(async (date: string, signal?: AbortSignal) => {
-    const reqId = ++dayReqRef.current;
-    const res = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}?tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
-    if (signal?.aborted || reqId !== dayReqRef.current) return null;
-    setSelectedDay(res);
-    setNoteDraft(res.ownerNote);
-    return res;
-  }, [api, tz]);
-
-  const loadSettings = useCallback(async (signal?: AbortSignal) => {
-    const res = await api.request<ClimateMapSettings>('/api/climate-map/settings', signal ? { signal } : {});
-    if (signal?.aborted) return null;
-    setSettings(res);
-    return res;
-  }, [api]);
+  const loading = monthResource.loading && !monthData;
+  const resourceError = monthResource.error ?? yearResource.error ?? settingsResource.error;
+  const displayError = error || (resourceError !== undefined && !isAbortError(resourceError) ? errorMessage(resourceError) : '');
 
   useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
     setError('');
-    loadMonth(year, month, controller.signal)
-      .then(res => {
-        if (controller.signal.aborted || !res) return;
-        const pick = res.days.find(d => d.date === res.today)?.date
-          ?? res.days.find(d => d.weather !== 'blank')?.date
-          ?? res.days[0]?.date
-          ?? '';
-        setSelectedDate(prev => (prev && res.days.some(d => d.date === prev) ? prev : pick));
-      })
-      .catch(err => {
-        if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+  }, [api, monthPath]);
+
+  const loadDay = useCallback(async (date: string, options?: { signal?: AbortSignal; force?: boolean }) => {
+    const signal = options?.signal;
+    const key = dayCacheKey(tz, date);
+    const cache = getDayCache(api);
+    if (!options?.force) {
+      const cached = cache.get(key);
+      if (cached) {
+        dayReqRef.current++;
+        setDayDetail({ api, tz, date, record: cached });
+        setDayLoadState({ api, tz, date, status: 'loaded' });
+        if (noteDirtyDateRef.current !== date) setNoteDraft(cached.ownerNote);
+        return cached;
+      }
+    }
+    const reqId = ++dayReqRef.current;
+    setDayLoadState({ api, tz, date, status: 'loading' });
+    const res = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}?tz=${encodeURIComponent(tz)}`, signal ? { signal } : {});
+    if (signal?.aborted || reqId !== dayReqRef.current) return null;
+    writeDayCache(api, key, res);
+    setDayDetail({ api, tz, date, record: res });
+    setDayLoadState({ api, tz, date, status: 'loaded' });
+    if (noteDirtyDateRef.current !== date) setNoteDraft(res.ownerNote);
+    return res;
+  }, [api, tz]);
+
+  useEffect(() => {
+    if (!monthData) return;
+    const pick = monthData.days.find(d => d.date === monthData.today)?.date
+      ?? monthData.days.find(d => d.weather !== 'blank')?.date
+      ?? monthData.days[0]?.date
+      ?? '';
+    setSelectedDate(prev => (prev && monthData.days.some(d => d.date === prev) ? prev : pick));
+  }, [monthData]);
+
+  // Precisely invalidate cached day details when refreshed month summary reports state changes.
+  useEffect(() => {
+    if (!monthData) return;
+    const cache = getDayCache(api);
+    let selectedInvalidated = false;
+    for (const summary of monthData.days) {
+      const key = dayCacheKey(tz, summary.date);
+      const cached = cache.get(key);
+      if (cached && isCachedDayStale(cached, summary)) {
+        cache.delete(key);
+        if (summary.date === selectedDate) selectedInvalidated = true;
+      }
+    }
+    if (selectedInvalidated && selectedDate) {
+      const controller = new AbortController();
+      void loadDay(selectedDate, { signal: controller.signal, force: true }).catch(err => {
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setDayLoadState({ api, tz, date: selectedDate, status: 'error' });
+        }
       });
-    return () => { controller.abort(); };
-  }, [year, month, loadMonth]);
+      return () => { controller.abort(); };
+    }
+  }, [api, tz, monthData, selectedDate, loadDay]);
 
   useEffect(() => {
     if (!monthData || !monthData.days.some(day => day.analysisState === 'unscanned')) return;
@@ -183,58 +278,125 @@ export function ClimateMapPage({
       body: JSON.stringify({ year: monthData.year, month: monthData.month }),
     }).then(result => {
       if (active && (result.queuedDates.length > 0 || result.pendingDates.length > 0)) {
-        void loadMonth(monthData.year, monthData.month).catch(() => {});
+        resources(api).get<ClimateMonthResponse>(climateMonthPath(monthData.year, monthData.month, tz)).refresh();
       }
     }).catch(() => {});
     return () => { active = false; };
-  }, [api, loadMonth, monthData]);
+  }, [api, tz, monthData]);
 
+  const hasPending = Boolean(monthData?.days.some(day => day.analysisState === 'pending'));
   useEffect(() => {
-    if (!monthData?.days.some(day => day.analysisState === 'pending')) return;
+    if (!hasPending) return;
+    let active = true;
     let inFlight = false;
-    const timer = setInterval(() => {
-      if (inFlight) return;
-      inFlight = true;
-      void loadMonth(monthData.year, monthData.month)
-        .catch(() => {})
-        .finally(() => { inFlight = false; });
-    }, 5_000);
-    return () => {
-      clearInterval(timer);
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopWait: (() => void) | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
     };
-  }, [loadMonth, monthData]);
+    const isHidden = () => typeof document !== 'undefined' && document.hidden;
+    const schedule = () => {
+      clearTimer();
+      if (!active || isHidden()) return;
+      const delay = PENDING_POLL_DELAYS_MS[Math.min(attempt, PENDING_POLL_DELAYS_MS.length - 1)]!;
+      attempt++;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!active || isHidden() || inFlight) return;
+        trigger();
+      }, delay);
+    };
+    const trigger = () => {
+      if (!active || isHidden() || inFlight) return;
+      inFlight = true;
+      const res = resources(api).get<ClimateMonthResponse>(monthPath);
+      res.refresh();
+      stopWait?.();
+      const finish = () => {
+        stopWait?.();
+        stopWait = undefined;
+        inFlight = false;
+        schedule();
+      };
+      stopWait = res.subscribe(() => {
+        if (!res.getSnapshot().loading) finish();
+      });
+      if (!res.getSnapshot().loading) finish();
+    };
+    const onVisibility = () => {
+      if (isHidden()) {
+        clearTimer();
+        return;
+      }
+      attempt = 0;
+      if (!inFlight) trigger();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+    schedule();
+    return () => {
+      active = false;
+      clearTimer();
+      stopWait?.();
+      stopWait = undefined;
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [api, hasPending, monthPath]);
+
+  const cachedSelectedDay = selectedDate ? getDayCache(api).get(dayCacheKey(tz, selectedDate)) : undefined;
+  const optimisticSelectedDay = useMemo(
+    () => (selectedDate ? optimisticDayFromSummary(selectedDate, monthData ?? undefined, yearData ?? undefined) : null),
+    [selectedDate, monthData, yearData],
+  );
+  const selectedDay = dayDetail?.api === api && dayDetail.tz === tz && dayDetail.date === selectedDate
+    ? dayDetail.record
+    : (cachedSelectedDay ?? optimisticSelectedDay);
+
+  const selectDate = useCallback((date: string) => {
+    noteDirtyDateRef.current = null;
+    setEvidenceOpen(false);
+    setSelectedDate(date);
+    const cached = getDayCache(api).get(dayCacheKey(tz, date));
+    const immediate = cached ?? optimisticDayFromSummary(date, monthData ?? undefined, yearData ?? undefined);
+    if (immediate) setNoteDraft(immediate.ownerNote);
+    else setNoteDraft('');
+  }, [api, tz, monthData, yearData]);
 
   useEffect(() => {
     if (!selectedDate) return;
+    const cached = getDayCache(api).get(dayCacheKey(tz, selectedDate));
+    if (cached) {
+      dayReqRef.current++;
+      setDayDetail({ api, tz, date: selectedDate, record: cached });
+      setDayLoadState({ api, tz, date: selectedDate, status: 'loaded' });
+      if (noteDirtyDateRef.current !== selectedDate) setNoteDraft(cached.ownerNote);
+      return;
+    }
+    const immediate = optimisticDayFromSummary(selectedDate, monthData ?? undefined, yearData ?? undefined);
+    if (immediate && noteDirtyDateRef.current !== selectedDate) {
+      setNoteDraft(immediate.ownerNote);
+    }
     const controller = new AbortController();
     setEvidenceOpen(false);
-    loadDay(selectedDate, controller.signal).catch(err => {
-      if (!controller.signal.aborted && !isAbortError(err)) setSelectedDay(null);
+    loadDay(selectedDate, { signal: controller.signal }).catch(err => {
+      if (!controller.signal.aborted && !isAbortError(err)) {
+        setDayLoadState({ api, tz, date: selectedDate, status: 'error' });
+      }
     });
     return () => { controller.abort(); };
-  }, [selectedDate, loadDay]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    if (tab === 'year' || tab === 'widgets') {
-      loadYear(year, controller.signal).catch(err => {
-        if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
-      });
-    }
-    if (tab === 'settings' && !settings) {
-      loadSettings(controller.signal).catch(err => {
-        if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
-      });
-    }
-    return () => { controller.abort(); };
-  }, [tab, year, loadYear, loadSettings, settings]);
+    // Only fetch when selectedDate, owner api, or tz changes; monthData updates handle invalidation explicitly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, tz, selectedDate, loadDay]);
 
   const refreshViews = useCallback(async (targetDate?: string) => {
-    const tasks: Promise<unknown>[] = [loadMonth(year, month)];
-    if (yearData || tab === 'year' || tab === 'widgets') tasks.push(loadYear(year));
-    if (targetDate) tasks.push(loadDay(targetDate));
-    await Promise.all(tasks);
-  }, [loadMonth, loadYear, loadDay, year, month, yearData, tab]);
+    resources(api).invalidate(key => key.startsWith('/api/climate-map/month') || key.startsWith('/api/climate-map/year'));
+    if (targetDate) {
+      await loadDay(targetDate, { force: true }).catch(() => {});
+    }
+  }, [api, loadDay]);
 
   const patchDay = useCallback(async (date: string, patch: ClimateDayPatch, feedback?: string): Promise<boolean> => {
     setSaving(true);
@@ -244,12 +406,14 @@ export function ClimateMapPage({
         method: 'PUT',
         body: JSON.stringify({ ...patch, timeZone: tz }),
       });
+      getDayCache(api).delete(dayCacheKey(tz, date));
+      if (noteDirtyDateRef.current === date) noteDirtyDateRef.current = null;
       if (date === selectedDate) {
         dayReqRef.current++;
-        setSelectedDay(updated);
+        setDayDetail({ api, tz, date, record: updated });
         setNoteDraft(updated.ownerNote);
       }
-      await refreshViews();
+      await refreshViews(date);
       if (feedback) setStatusNote(feedback);
       return true;
     } catch (err) {
@@ -262,16 +426,18 @@ export function ClimateMapPage({
 
   const confirmSelectedDay = useCallback(async () => {
     if (!selectedDay) return;
+    const date = selectedDay.date;
     setSaving(true);
     setError('');
     try {
-      const updated = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(selectedDay.date)}/confirm?tz=${encodeURIComponent(tz)}`, {
+      const updated = await api.request<ClimateDayRecord>(`/api/climate-map/day/${encodeURIComponent(date)}/confirm?tz=${encodeURIComponent(tz)}`, {
         method: 'POST',
         body: '{}',
       });
+      getDayCache(api).delete(dayCacheKey(tz, date));
       dayReqRef.current++;
-      setSelectedDay(updated);
-      await refreshViews();
+      setDayDetail({ api, tz, date, record: updated });
+      await refreshViews(date);
       setStatusNote(moteText('已确认当日状态'));
     } catch (err) {
       setError(errorMessage(err));
@@ -294,6 +460,15 @@ export function ClimateMapPage({
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
+      const cache = getDayCache(api);
+      if (body.date) {
+        cache.delete(dayCacheKey(tz, body.date));
+      } else if (body.year && body.month) {
+        const prefix = `${tz}\u0000${body.year}-${String(body.month).padStart(2, '0')}-`;
+        for (const key of cache.keys()) {
+          if (key.startsWith(prefix)) cache.delete(key);
+        }
+      }
       await refreshViews(body.date ?? selectedDate);
       if (controller.signal.aborted) return;
       if (res.analyzed.length > 0) {
@@ -317,11 +492,12 @@ export function ClimateMapPage({
     setSaving(true);
     setError('');
     try {
-      const next = await api.request<ClimateMapSettings>('/api/climate-map/settings', {
+      await api.request<ClimateMapSettings>('/api/climate-map/settings', {
         method: 'PUT',
         body: JSON.stringify(patch),
       });
-      setSettings(next);
+      getDayCache(api).clear();
+      resources(api).invalidate(key => key === '/api/climate-map/settings');
       await refreshViews(selectedDate);
     } catch (err) {
       setError(errorMessage(err));
@@ -338,6 +514,13 @@ export function ClimateMapPage({
 
   const todayKey = monthData?.today ?? `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const todayRecord = monthData?.days.find(d => d.date === todayKey) ?? selectedDay;
+
+  const evidenceLoading = Boolean(
+    selectedDay
+    && selectedDay.date <= todayKey
+    && !cachedSelectedDay
+    && !(dayLoadState?.api === api && dayLoadState.tz === tz && dayLoadState.date === selectedDay.date && dayLoadState.status !== 'loading'),
+  );
 
   const renderDrawer = () => {
     if (!selectedDay) {
@@ -441,7 +624,10 @@ export function ClimateMapPage({
               className="cm-input"
               value={noteDraft}
               placeholder={moteText('记一句这天的感受')}
-              onChange={event => setNoteDraft(event.target.value)}
+              onChange={event => {
+                noteDirtyDateRef.current = selectedDay.date;
+                setNoteDraft(event.target.value);
+              }}
               onKeyDown={event => {
                 if (event.key === 'Enter') {
                   void patchDay(selectedDay.date, {
@@ -477,7 +663,7 @@ export function ClimateMapPage({
               value={selectedDay.energy ?? 60}
               onChange={event => {
                 const value = Number(event.target.value);
-                setSelectedDay(prev => (prev ? { ...prev, energy: value } : prev));
+                setDayDetail({ api, tz, date: selectedDay.date, record: { ...selectedDay, energy: value } });
               }}
               onMouseUp={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
               onTouchEnd={event => void patchDay(selectedDay.date, { energy: Number(event.currentTarget.value) })}
@@ -538,15 +724,24 @@ export function ClimateMapPage({
         <div>
           <button type="button" className="cm-ev-btn" onClick={() => setEvidenceOpen(open => !open)}>
             <span>
-              {selectedDay.evidenceCount > selectedDay.evidence.length
+              {!evidenceLoading && selectedDay.evidenceCount > selectedDay.evidence.length
                 ? moteText('原始依据（显示 {0} / 共 {1}）', String(selectedDay.evidence.length), String(selectedDay.evidenceCount))
                 : moteText('原始依据（{0}）', String(selectedDay.evidenceCount))}
+              {evidenceLoading && (
+                <span data-climate-evidence-loading="true" style={{ marginInlineStart: 8 }}>
+                  <LoadingText label={moteText('正在加载…')} />
+                </span>
+              )}
             </span>
             <span>{evidenceOpen ? '▲' : '▼'}</span>
           </button>
           {evidenceOpen && (
             <div className="cm-list">
-              {selectedDay.evidence.length === 0 ? (
+              {evidenceLoading ? (
+                <div className="cm-tile-muted" data-climate-evidence-loading="true">
+                  <LoadingText label={moteText('正在加载…')} />
+                </div>
+              ) : selectedDay.evidence.length === 0 ? (
                 <div className="cm-tile-muted">{moteText('当日没有已授权资料。')}</div>
               ) : (
                 <>
@@ -718,7 +913,7 @@ export function ClimateMapPage({
                   data-climate-day={day.date}
                   data-analysis-state={analysisState}
                   className={`cm-tile w-${day.weather} state-${analysisState}${day.weather === 'blank' ? ' blank' : ''}${isFuture ? ' future' : ''}${isSelected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}`}
-                  onClick={() => setSelectedDate(day.date)}
+                  onClick={() => selectDate(day.date)}
                 >
                   <div className="cm-tile-head">
                     <span className={`cm-day-num${isToday ? ' today' : ''}`}>{dayNum}</span>
@@ -898,7 +1093,7 @@ export function ClimateMapPage({
                             title={`${d.date} · ${weatherName(d.weather)}`}
                             className={`cm-barcode-sliver${empty ? ' empty' : ''}${dimmed ? ' dimmed' : ''}${d.date === selectedDate ? ' selected' : ''}`}
                             style={empty ? undefined : { background: `var(--cm-w-${d.weather})` }}
-                            onClick={() => setSelectedDate(d.date)}
+                            onClick={() => selectDate(d.date)}
                           />
                         );
                       })}
@@ -934,7 +1129,7 @@ export function ClimateMapPage({
                               title={`${d.date} · ${weatherName(d.weather)}`}
                               className={`cm-heatmap-cell${empty ? ' empty' : ''}${dimmed ? ' dimmed' : ''}${d.date === selectedDate ? ' selected' : ''}`}
                               style={empty ? undefined : { background: `var(--cm-w-${d.weather})`, opacity: 0.52 + ((d.energy ?? 60) / 100) * 0.48 }}
-                              onClick={() => setSelectedDate(d.date)}
+                              onClick={() => selectDate(d.date)}
                             />
                           );
                         })}
@@ -1258,7 +1453,7 @@ export function ClimateMapPage({
               if (ok) {
                 setStampNote('');
                 setStampOpen(false);
-                setSelectedDate(todayKey);
+                selectDate(todayKey);
               }
             }}
           >
@@ -1267,8 +1462,8 @@ export function ClimateMapPage({
         </section>
       )}
 
-      {error && <p className="notice error" role="alert">{error}</p>}
-      {statusNote && !error && <div className="cm-status-msg" role="status">{statusNote}</div>}
+      {displayError && <p className="notice error" role="alert">{displayError}</p>}
+      {statusNote && !displayError && <div className="cm-status-msg" role="status">{statusNote}</div>}
 
       {tab === 'month' && renderMonthTab()}
       {tab === 'year' && renderYearTab()}

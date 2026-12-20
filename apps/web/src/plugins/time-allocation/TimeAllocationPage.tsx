@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, RotateCcw, Sparkles } from 'lucide-react';
 import { moteText } from '@mote/shared/i18n';
 import {
@@ -9,6 +9,8 @@ import {
 } from '@mote/shared/time-allocation';
 import { errorMessage, isAbortError, type Api } from '../../api';
 import { Loading } from '../../Loading';
+import { resources } from '../../resource-cache';
+import { useResource } from '../../useResource';
 
 function browserTimeZone(): string {
   try {
@@ -67,51 +69,33 @@ export function TimeAllocationPage({ api }: { api: Api }) {
   const today = useMemo(() => localToday(tz), [tz]);
   const [from, setFrom] = useState(() => shiftDate(today, -6));
   const [to, setTo] = useState(today);
-  const [data, setData] = useState<TimeAllocationSummaryResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const summaryPath = useMemo(() => {
+    const qs = new URLSearchParams({ from, to, tz });
+    return `/api/plugins/time-allocation/summary?${qs}`;
+  }, [from, to, tz]);
+  const summary = useResource<TimeAllocationSummaryResponse>(api, summaryPath);
+  const data = summary.data ?? null;
+  const loading = summary.loading && !data;
   const [analyzing, setAnalyzing] = useState(false);
-  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [notice, setNotice] = useState('');
+  const error = actionError || (summary.error !== undefined && !isAbortError(summary.error) ? errorMessage(summary.error) : '');
 
-  const loadControllerRef = useRef<AbortController | null>(null);
   const analyzeControllerRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    loadControllerRef.current?.abort();
-    const controller = new AbortController();
-    loadControllerRef.current = controller;
-    const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    setLoading(true);
-    setError('');
-    try {
-      const qs = new URLSearchParams({ from, to, tz });
-      const res = await api.request<TimeAllocationSummaryResponse>(`/api/plugins/time-allocation/summary?${qs}`, { signal: effectiveSignal });
-      if (effectiveSignal.aborted) return;
-      setData(res);
-    } catch (err) {
-      if (!effectiveSignal.aborted && !isAbortError(err)) setError(errorMessage(err));
-    } finally {
-      if (loadControllerRef.current === controller) {
-        loadControllerRef.current = null;
-        if (!effectiveSignal.aborted) setLoading(false);
-      }
-    }
-  }, [api, from, to, tz]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => { controller.abort(); loadControllerRef.current?.abort(); };
-  }, [load]);
-
+  useEffect(() => { setActionError(''); }, [api, summaryPath]);
   useEffect(() => () => { analyzeControllerRef.current?.abort(); }, [api]);
+
+  const invalidateSummary = () => {
+    resources(api).invalidate(key => key.startsWith('/api/plugins/time-allocation/summary'));
+  };
 
   const runAnalyze = async (force = false) => {
     analyzeControllerRef.current?.abort();
     const controller = new AbortController();
     analyzeControllerRef.current = controller;
     setAnalyzing(true);
-    setError('');
+    setActionError('');
     setNotice('');
     try {
       const res = await api.request<TimeAllocationAnalyzeResponse>('/api/plugins/time-allocation/analyze', {
@@ -128,10 +112,10 @@ export function TimeAllocationPage({ api }: { api: Api }) {
           ? `${baseNotice} · ${moteText('单次最多分析最近 31 天（自 {0} 起，略过更早的 {1} 天）。', res.cappedFrom, String(res.truncatedDays))}`
           : baseNotice,
       );
-      if (res.failed.length) setError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
-      await load(controller.signal);
+      if (res.failed.length) setActionError(res.failed.map(f => `${f.date}: ${f.reason}`).join('; '));
+      invalidateSummary();
     } catch (err) {
-      if (!controller.signal.aborted && !isAbortError(err)) setError(errorMessage(err));
+      if (!controller.signal.aborted && !isAbortError(err)) setActionError(errorMessage(err));
     } finally {
       if (analyzeControllerRef.current === controller) {
         analyzeControllerRef.current = null;
@@ -146,9 +130,9 @@ export function TimeAllocationPage({ api }: { api: Api }) {
         method: 'PUT',
         body: JSON.stringify({ appId, category }),
       });
-      await load();
+      invalidateSummary();
     } catch (err) {
-      setError(errorMessage(err));
+      setActionError(errorMessage(err));
     }
   };
 

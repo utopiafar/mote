@@ -67,7 +67,7 @@ export function affectedResource(key:string,ids:Set<string>,reset:boolean){
  const changed=(...values:string[])=>reset||values.some(kind=>kinds.has(kind));
  if(path==='/api/library/browse')return changed('material-index','workflow','file','capture','import');
  if(path==='/api/devices/first-data')return changed('capture','file','import');
- if(/^\/api\/(plugins|plugin-instances)(\/|$)/.test(path))return changed('plugin','memory');
+ if(/^\/api\/(plugins|plugin-instances|plugin-builds)(\/|$)/.test(path))return changed('plugin','memory');
  if(/^\/api\/memory-spaces(\/|$)/.test(path))return changed('memory','plugin','workflow');
  if(/^\/api\/(memories|memory-jobs)(\/|$)/.test(path))return changed('memory','import','capture','file','workflow');
  if(path==='/api/assistant/commitments')return changed('memory','import','capture','file','workflow');

@@ -31,19 +31,21 @@ export function isNavManagedCollectionKey(key:string):boolean{
  * cannot publish, even when the underlying transport ignores cancellation. */
 export class Resource<T>{
  private snapshot:ResourceSnapshot<T>={loading:true};private listeners=new Set<()=>void>();private controller?:AbortController;private generation=0;private settled=0;private dirty=true;private followup=false;private etag?:string;
- private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;private hydrated=false;
+ private pollers=new Map<number,number>();private timer?:ReturnType<typeof setTimeout>;private hydrated=false;private hydration?:Promise<void>;private hydrationGen=0;
  constructor(readonly key:string,private api:Api,private isNavManaged:()=>boolean=()=>false,private persist?:{scope:string;store:OfflineSwrCache}){}
  getSnapshot=()=>this.snapshot;
- private hydrateFromCache(){
-  if(this.hydrated||this.snapshot.data!==undefined||!this.persist||!isCacheableApiPath(this.key))return;
+ private hydrateFromCache():Promise<void>|undefined{
+  if(this.hydrated||this.snapshot.data!==undefined||!this.persist||!isCacheableApiPath(this.key))return this.hydration;
   this.hydrated=true;
   const {scope,store}=this.persist;
-  const generation=this.generation;
-  void store.get<T>(scope,this.key).then(hit=>{
-   if(!hit||this.generation!==generation||this.snapshot.data!==undefined)return;
+  const token=++this.hydrationGen;
+  const pending=store.get<T>(scope,this.key).then(hit=>{
+   if(!hit||this.hydrationGen!==token||this.snapshot.data!==undefined)return;
    if(hit.etag&&!this.etag)this.etag=hit.etag;
    this.publish({...this.snapshot,data:hit.data,stale:true});
-  }).catch(()=>{});
+  }).catch(()=>{}).finally(()=>{if(this.hydration===pending)this.hydration=undefined;});
+  this.hydration=pending;
+  return pending;
  }
  subscribe=(listener:()=>void)=>{this.listeners.add(listener);if(this.dirty&&!this.controller)this.refresh();return()=>{this.listeners.delete(listener);if(!this.listeners.size){const keepFresh=!this.controller&&!this.followup&&this.isNavManaged()&&isNavManagedCollectionKey(this.key)&&this.snapshot.data!==undefined&&this.snapshot.error===undefined;if(!keepFresh)this.dirty=true;this.followup=false;}if(!this.listeners.size&&this.controller){this.controller.abort();this.controller=undefined;this.generation++;this.dirty=true;this.snapshot={...this.snapshot,loading:false};}};};
  get observed(){return this.listeners.size>0;}
@@ -52,23 +54,30 @@ export class Resource<T>{
  // Change notifications are hints, not ownership changes. Let a slow read finish
  // and coalesce all in-flight hints into one follow-up instead of starving it.
  invalidate(retire=false){
-  if(retire){this.controller?.abort();this.controller=undefined;this.generation++;this.followup=false;this.etag=undefined;this.hydrated=true;this.publish({loading:this.observed});if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.delete(this.persist.scope,this.key);}
+  if(retire){this.controller?.abort();this.controller=undefined;this.generation++;this.followup=false;this.etag=undefined;this.hydrationGen++;this.hydration=undefined;this.hydrated=true;this.publish({loading:this.observed});if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.delete(this.persist.scope,this.key);}
   this.dirty=true;if(!this.observed)return;if(this.controller){this.followup=true;return;}this.refresh();
  }
- refresh=()=>{this.controller?.abort();const controller=new AbortController(),generation=++this.generation;this.controller=controller;this.dirty=false;this.followup=false;const conditionalEtag=this.snapshot.data!==undefined?this.etag:undefined;this.publish({...this.snapshot,error:undefined,loading:true});this.hydrateFromCache();
-  const read:Promise<ConditionalReadResult<T>>=typeof this.api.requestConditional==='function'
-   ?this.api.requestConditional<T>(this.key,{signal:controller.signal,...(conditionalEtag?{etag:conditionalEtag}:{})})
-   :this.api.request<T>(this.key,{signal:controller.signal}).then(data=>({status:200,data}));
-  void read.then(result=>{
+ refresh=()=>{this.controller?.abort();const controller=new AbortController(),generation=++this.generation;this.controller=controller;this.dirty=false;this.followup=false;this.publish({...this.snapshot,error:undefined,loading:true});
+  const startRequest=()=>{
    if(this.generation!==generation||controller.signal.aborted)return;
-   if(result.status===304){
-    if(this.snapshot.data!==undefined){if(result.etag)this.etag=result.etag;this.publish({data:this.snapshot.data,loading:false,settled:++this.settled});}
-    else{this.etag=undefined;this.dirty=true;this.followup=true;}
-    return;
-   }
-   this.etag=result.etag;this.publish({data:result.data,loading:false,settled:++this.settled});
-   if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.set(this.persist.scope,this.key,result.data,result.etag);
-  }).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){const revoked=error instanceof ApiError&&[401,403,404,410].includes(error.status);if(revoked){this.etag=undefined;if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.delete(this.persist.scope,this.key);}this.dirty=true;this.publish({...(revoked?{}:{...this.snapshot,...(this.snapshot.data!==undefined?{stale:true}:{})}),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
+   const conditionalEtag=this.snapshot.data!==undefined?this.etag:undefined;
+   const read:Promise<ConditionalReadResult<T>>=typeof this.api.requestConditional==='function'
+    ?this.api.requestConditional<T>(this.key,{signal:controller.signal,...(conditionalEtag?{etag:conditionalEtag}:{})})
+    :this.api.request<T>(this.key,{signal:controller.signal}).then(data=>({status:200,data}));
+   void read.then(result=>{
+    if(this.generation!==generation||controller.signal.aborted)return;
+    if(result.status===304){
+     if(this.snapshot.data!==undefined){if(result.etag)this.etag=result.etag;this.publish({data:this.snapshot.data,loading:false,settled:++this.settled});}
+     else{this.etag=undefined;this.dirty=true;this.followup=true;}
+     return;
+    }
+    this.etag=result.etag;this.publish({data:result.data,loading:false,settled:++this.settled});
+    if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.set(this.persist.scope,this.key,result.data,result.etag);
+   }).catch(error=>{if(this.generation===generation&&!controller.signal.aborted){const revoked=error instanceof ApiError&&[401,403,404,410].includes(error.status);if(revoked){this.etag=undefined;if(this.persist&&isCacheableApiPath(this.key))void this.persist.store.delete(this.persist.scope,this.key);}this.dirty=true;this.publish({...(revoked?{}:{...this.snapshot,...(this.snapshot.data!==undefined?{stale:true}:{})}),error,loading:false});}}).finally(()=>{if(this.controller===controller){this.controller=undefined;if(this.followup&&this.observed)this.refresh();}});
+  };
+  const hydrating=this.hydrateFromCache();
+  if(hydrating)void hydrating.then(startRequest);
+  else startRequest();
  };
  private publish(value:ResourceSnapshot<T>){this.snapshot=value;this.listeners.forEach(listener=>listener());}
 }
@@ -97,7 +106,8 @@ export function resources(api:Api){let cache=caches.get(api);if(!cache){cache=ne
 /** Compare the two navigation snapshots and pick the collections whose opaque
  * revision strings changed. The first snapshot only establishes the baseline. */
 export function changedNavigationRevisions(previous:NavState|undefined,next:NavState):NavRevisionKey[]{
- return (Object.keys(navResourceMatchers) as NavRevisionKey[]).filter(key=>!previous||previous.revisions[key]!==next.revisions[key]);
+ if(!previous)return [];
+ return (Object.keys(navResourceMatchers) as NavRevisionKey[]).filter(key=>previous.revisions[key]!==next.revisions[key]);
 }
 /** One visible NV2 read both updates badges and retires exactly the cached
  * reads owned by changed collections. A failed read retires nothing. */

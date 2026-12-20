@@ -9,39 +9,126 @@ type ResultPage={ids:string[];total:number;nextCursor:string|null};
 type ResultRow={id:string;memory?:Memory;error?:unknown};
 type Snapshot={api:Api;workId:string;cursor:string|undefined;revision:number;page?:ResultPage;rows:ResultRow[];error?:unknown;loading:boolean};
 
+const LIVE_POLL_BASE_MS=15_000;
+const LIVE_POLL_BACKOFF_MS=30_000;
+const FULL_REVALIDATE_EVERY_POLLS=4;
+const MEMORY_READ_CONCURRENCY=4;
+
+function isValidResultPage(page:ResultPage):boolean{
+ return Array.isArray(page.ids)&&new Set(page.ids).size===page.ids.length&&page.ids.every(id=>typeof id==='string')&&Number.isSafeInteger(page.total)&&page.total>=0&&(page.nextCursor===null||typeof page.nextCursor==='string');
+}
+
+function sameResultPage(a:ResultPage|undefined,b:ResultPage):boolean{
+ return Boolean(a&&a.total===b.total&&a.nextCursor===b.nextCursor&&a.ids.length===b.ids.length&&a.ids.every((id,index)=>id===b.ids[index]));
+}
+
+async function mapWithConcurrency<T,R>(items:readonly T[],limit:number,worker:(item:T)=>Promise<R>):Promise<R[]>{
+ if(!items.length)return [];
+ const results=new Array<R>(items.length);
+ let cursor=0;
+ const runners=Array.from({length:Math.min(limit,items.length)},async()=>{
+  while(cursor<items.length){
+   const index=cursor++;
+   results[index]=await worker(items[index]!);
+  }
+ });
+ await Promise.all(runners);
+ return results;
+}
+
 /** The activity receipt identifies results, but is not authorization to read
- * their content. Every visible row and every open receives a fresh owner read. */
+ * their content. Initial loads, version changes, foreground returns, manual
+ * retries, periodic checks and every open perform fresh owner reads. */
 export function ActivityMemoryResults({api,workId,cursors,onCursors,onOpen,revision,onSettled,live,version,active=true}:{
  api:Api;workId:string;cursors:(string|undefined)[];onCursors:(value:(string|undefined)[])=>void;onOpen:(id:string)=>void;revision:number;onSettled:()=>void;live:boolean;version:string;active?:boolean;
 }){
  const cursor=cursors.at(-1),[retry,setRetry]=useState(0),[snapshot,setSnapshot]=useState<Snapshot>(),[opening,setOpening]=useState<string>();
  const sequence=useRef(0),openingRead=useRef<AbortController|undefined>(undefined),errorFocus=useRef<HTMLElement|undefined>(undefined),retryButton=useRef<HTMLButtonElement>(null),section=useRef<HTMLElement>(null),rowHeights=useRef(new Map<string,number>()),identity=useRef({api,workId,cursor,revision,version});identity.current={api,workId,cursor,revision,version};
+ const latestSnapshot=useRef<Snapshot|undefined>(undefined);latestSnapshot.current=snapshot;
+ const nextModeRef=useRef<'full'|'poll'>('full');
+ const unchangedPollsRef=useRef(0);
+ const lastContextRef=useRef({api,workId,cursor,revision,version});
+ if(lastContextRef.current.api!==api||lastContextRef.current.workId!==workId||lastContextRef.current.cursor!==cursor||lastContextRef.current.revision!==revision||lastContextRef.current.version!==version){
+  lastContextRef.current={api,workId,cursor,revision,version};
+  nextModeRef.current='full';
+  unchangedPollsRef.current=0;
+ }
  const path='/api/work-activity/'+encodeURIComponent(workId)+'/memory-results?'+new URLSearchParams({limit:'20',...(cursor?{cursor}:{})});
  const visible=snapshot?.api===api&&snapshot.workId===workId&&snapshot.cursor===cursor&&snapshot.revision===revision?snapshot:undefined;
  useEffect(()=>{
   if(!active)return;
+  const mode=nextModeRef.current;nextModeRef.current='full';
   const serial=++sequence.current,controller=new AbortController();openingRead.current?.abort();setOpening(undefined);
   const current=()=>!controller.signal.aborted&&serial===sequence.current;
-  rowHeights.current.clear();for(const row of section.current?.querySelectorAll<HTMLButtonElement>('[data-activity-result-id]')??[]){const id=row.dataset.activityResultId;if(id)rowHeights.current.set(id,row.getBoundingClientRect().height);}
-  setSnapshot(value=>value?.api===api&&value.workId===workId&&value.cursor===cursor&&value.revision===revision&&value.page?{...value,error:undefined,rows:value.rows.map(row=>({id:row.id})),loading:true}:{api,workId,cursor,revision,rows:[],loading:true});
+  const prior=latestSnapshot.current;
+  const matchingPrior=prior?.api===api&&prior.workId===workId&&prior.cursor===cursor&&prior.revision===revision&&prior.page?prior:undefined;
+  const canLightPoll=mode==='poll'&&Boolean(matchingPrior)&&unchangedPollsRef.current<FULL_REVALIDATE_EVERY_POLLS-1;
+  if(!canLightPoll){
+   rowHeights.current.clear();for(const row of section.current?.querySelectorAll<HTMLButtonElement>('[data-activity-result-id]')??[]){const id=row.dataset.activityResultId;if(id)rowHeights.current.set(id,row.getBoundingClientRect().height);}
+   setSnapshot(value=>value?.api===api&&value.workId===workId&&value.cursor===cursor&&value.revision===revision&&value.page?{...value,error:undefined,rows:value.rows.map(row=>({id:row.id})),loading:true}:{api,workId,cursor,revision,rows:[],loading:true});
+  }
   void (async()=>{try{
    const page=await api.request<ResultPage>(path,{signal:controller.signal});
-   if(!Array.isArray(page.ids)||new Set(page.ids).size!==page.ids.length||!page.ids.every(id=>typeof id==='string')||!Number.isSafeInteger(page.total)||page.total<0||!(page.nextCursor===null||typeof page.nextCursor==='string'))throw Error(moteText('中央响应格式无效，刷新后重试。'));
-   const rows=await Promise.all(page.ids.map(async id=>{try{const memory=await api.request<Memory>('/api/memories/'+encodeURIComponent(id),{signal:controller.signal});if(memory.id!==id)throw Error('Memory identity mismatch');return {id,memory};}catch(error){return {id,error};}}));
+   if(!isValidResultPage(page))throw Error(moteText('中央响应格式无效，刷新后重试。'));
+   if(canLightPoll&&matchingPrior){
+    const hasRowError=matchingPrior.rows.some(row=>row.error!==undefined||!row.memory);
+    if(sameResultPage(matchingPrior.page,page)&&!hasRowError){
+     unchangedPollsRef.current++;
+     if(current())setSnapshot({...matchingPrior,error:undefined,page,loading:false});
+     return;
+    }
+    // Membership changed during poll: reuse still-authorized rows and fetch only added/missing IDs.
+    unchangedPollsRef.current=0;
+    const retained=new Map<string,ResultRow>();
+    for(const row of matchingPrior.rows){if(row.memory&&row.error===undefined)retained.set(row.id,row);}
+    const inflight=new Map<string,Promise<ResultRow>>();
+    const readRow=(id:string)=>{
+     const existing=retained.get(id);
+     if(existing)return Promise.resolve(existing);
+     let task=inflight.get(id);
+     if(!task){
+      task=(async():Promise<ResultRow>=>{try{const memory=await api.request<Memory>('/api/memories/'+encodeURIComponent(id),{signal:controller.signal});if(memory.id!==id)throw Error('Memory identity mismatch');return {id,memory};}catch(error){return {id,error};}})();
+      inflight.set(id,task);
+     }
+     return task;
+    };
+    const rows=await mapWithConcurrency(page.ids,MEMORY_READ_CONCURRENCY,readRow);
+    const verified=await api.request<ResultPage>(path,{signal:controller.signal});
+    if(JSON.stringify(verified)!==JSON.stringify(page))throw Error(moteText('操作状态已变。刷新后确认。'));
+    if(current()){const focused=document.activeElement;if(focused instanceof HTMLElement&&focused.dataset.activityResultId&&!page.ids.includes(focused.dataset.activityResultId))errorFocus.current=focused;setSnapshot({api,workId,cursor,revision,page,rows,loading:false});}
+    return;
+   }
+   unchangedPollsRef.current=0;
+   const inflight=new Map<string,Promise<ResultRow>>();
+   const readRow=(id:string)=>{
+    let task=inflight.get(id);
+    if(!task){
+     task=(async():Promise<ResultRow>=>{try{const memory=await api.request<Memory>('/api/memories/'+encodeURIComponent(id),{signal:controller.signal});if(memory.id!==id)throw Error('Memory identity mismatch');return {id,memory};}catch(error){return {id,error};}})();
+     inflight.set(id,task);
+    }
+    return task;
+   };
+   const rows=await mapWithConcurrency(page.ids,MEMORY_READ_CONCURRENCY,readRow);
    const verified=await api.request<ResultPage>(path,{signal:controller.signal});
    if(JSON.stringify(verified)!==JSON.stringify(page))throw Error(moteText('操作状态已变。刷新后确认。'));
    if(current()){const focused=document.activeElement;if(focused instanceof HTMLElement&&focused.dataset.activityResultId&&!page.ids.includes(focused.dataset.activityResultId))errorFocus.current=focused;setSnapshot({api,workId,cursor,revision,page,rows,loading:false});}
-  }catch(error){if(current()){const focused=document.activeElement;if(focused instanceof HTMLElement&&focused.hasAttribute('data-activity-result-id'))errorFocus.current=focused;setSnapshot({api,workId,cursor,revision,rows:[],error,loading:false});}}})();
+  }catch(error){unchangedPollsRef.current=0;if(current()){const focused=document.activeElement;if(focused instanceof HTMLElement&&focused.hasAttribute('data-activity-result-id'))errorFocus.current=focused;setSnapshot({api,workId,cursor,revision,rows:[],error,loading:false});}}})();
   return()=>{controller.abort();openingRead.current?.abort();++sequence.current;};
  },[api,workId,cursor,revision,version,retry,active]);
  useEffect(()=>{if(active&&visible&&!visible.loading)onSettled();},[visible,active]);
  useLayoutEffect(()=>{const previous=errorFocus.current;if(!previous||!visible||visible.loading)return;errorFocus.current=undefined;if(!previous.isConnected&&(document.activeElement===document.body||!document.activeElement))(retryButton.current??section.current?.querySelector<HTMLElement>('h2')??document.querySelector<HTMLElement>('.activity-detail h1'))?.focus({preventScroll:true});},[visible]);
  useEffect(()=>{
   if(!live||!active||!visible||visible.loading||opening)return;
-  const refresh=()=>{if(!document.hidden&&!openingRead.current)setRetry(value=>value+1);};
-  const timer=setTimeout(refresh,3000);
-  document.addEventListener('visibilitychange',refresh);
-  return()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);};
+  let hidden=document.hidden;
+  const triggerPoll=()=>{if(!document.hidden&&!openingRead.current){nextModeRef.current='poll';setRetry(value=>value+1);}};
+  const onVisibility=()=>{
+   if(hidden===document.hidden)return;hidden=document.hidden;
+   if(!hidden&&!openingRead.current){unchangedPollsRef.current=0;nextModeRef.current='full';setRetry(value=>value+1);}
+  };
+  const delay=unchangedPollsRef.current>0?LIVE_POLL_BACKOFF_MS:LIVE_POLL_BASE_MS;
+  const timer=setTimeout(triggerPoll,delay);
+  document.addEventListener('visibilitychange',onVisibility);
+  return()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',onVisibility);};
  },[visible,active,opening,live]);
  const open=async(id:string)=>{
   openingRead.current?.abort();const controller=new AbortController();openingRead.current=controller;const serial=sequence.current,origin={api,workId,cursor,revision,version};setOpening(id);

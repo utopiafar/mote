@@ -19,7 +19,7 @@ const DB_VERSION = 1;
 const DEFAULT_MAX_ENTRIES = 120;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
-const CACHEABLE_PATH_RE = /^\/api\/(?:nav-state|activity|memories|assistant\/(?:goals|ideas|commitments|matters)|assistant-cards|conversations|insights|library\/(?:browse|catalog)|materials|capture-browser|ui\/plugin-pages|plugins|coding\/uploads|sources)(?:\/|\?|$)/;
+const CACHEABLE_PATH_RE = /^\/api\/(?:nav-state|activity|memories|assistant\/(?:goals|ideas|commitments|matters)|assistant-cards|conversations|insights|library\/(?:browse|catalog)|materials|capture-browser|ui\/plugin-pages|plugins|coding\/uploads|sources|climate-map|context-trees|topics|owner-questions)(?:\/|\?|$)/;
 
 export function isCacheableApiPath(path: string): boolean {
   return CACHEABLE_PATH_RE.test(path);

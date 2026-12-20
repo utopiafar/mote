@@ -79,7 +79,7 @@ test('assistant task questions explain the unchanged scope and retire the compos
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api,id:generated.id,onOpen:()=>{}})));
  assert.match(d.body.textContent!,/继续当前任务，资料范围和行动授权保持不变/);assert.equal(send(d).disabled,true,'no default answer is selected');
  current={...current,state:'superseded',revision:2,prompt:'',evidence:[],messages:[]};
- await clock.tick(3000);
+ await clock.tick(15000);
  assert.match(d.body.textContent!,/任务已取消或范围已变/);assert.equal(d.querySelector('textarea'),null);assert.equal(d.querySelector('form'),null);
 });
 test('an ambiguous transport failure reuses the same admission UUID; stale revisions refresh instead',async t=>{
@@ -118,14 +118,14 @@ test('empty question history retains final filters while polling without flashin
  assert.match(d.querySelector('[role="status"]')!.textContent!,/正在读取/);assert.equal(reads.length,1);
  await act(async()=>reads[0].resolve({items:[],nextCursor:null}));assert.match(d.querySelector('.owner-question-history')!.textContent!,/没有待回答的问题/);
  for(let index=1;index<=2;index++){
-  await act(async()=>t.mock.timers.tick(5000));assert.equal(reads.length,index+1);assert.match(d.querySelector('.owner-question-history')!.textContent!,/待回答/);assert.equal(d.querySelector('.owner-question-history a'),null,'a pending empty refresh does not resurrect a stale row');
+  await act(async()=>t.mock.timers.tick(30000));assert.equal(reads.length,index+1);assert.match(d.querySelector('.owner-question-history')!.textContent!,/待回答/);assert.equal(d.querySelector('.owner-question-history a'),null,'a pending empty refresh does not resurrect a stale row');
   await act(async()=>reads[index].resolve({items:[],nextCursor:null}));assert.match(d.querySelector('.owner-question-history')!.textContent!,/没有待回答的问题/);
  }
- await act(async()=>t.mock.timers.tick(5000));assert.match(d.querySelector('.owner-question-history')!.textContent!,/没有待回答的问题/);
+ await act(async()=>t.mock.timers.tick(30000));assert.match(d.querySelector('.owner-question-history')!.textContent!,/没有待回答的问题/);
  await act(async()=>reads[3].resolve({items:[generated],nextCursor:null}));const link=d.querySelector('.owner-question-history a')!;assert.equal(link.getAttribute('href'),ownerQuestionRoute(generated.id));
- await act(async()=>t.mock.timers.tick(5000));assert.equal(d.querySelector('.owner-question-history a'),link);assert.equal(d.querySelector('[role="status"]'),null,'refreshing a loaded page does not show initial loading');
+ await act(async()=>t.mock.timers.tick(15000));assert.equal(d.querySelector('.owner-question-history a'),link);assert.equal(d.querySelector('[role="status"]'),null,'refreshing a loaded page does not show initial loading');
  await act(async()=>reads[4].resolve({items:[{...generated,title:'更新后的合成问题'}],nextCursor:null}));assert.equal(d.querySelector('.owner-question-history a'),link);assert.match(link.textContent!,/更新后的合成问题/);
- await act(async()=>t.mock.timers.tick(5000));assert.equal(d.querySelector('.owner-question-history a'),link);
+ await act(async()=>t.mock.timers.tick(15000));assert.equal(d.querySelector('.owner-question-history a'),link);
  await act(async()=>reads[5].resolve({items:[],nextCursor:null}));assert.equal(d.querySelector('.owner-question-history a'),null,'answered questions leave the pending list after the read completes');assert.match(d.querySelector('.owner-question-history')!.textContent!,/没有待回答的问题/);
 });
 test('empty question links preserve initial failure retry and background refresh errors',async t=>{
@@ -135,7 +135,7 @@ test('empty question links preserve initial failure retry and background refresh
  assert.match(d.querySelector('[role="alert"]')!.textContent!,/Generated question read failure/);assert.equal(reads,1);
  pending=deferred();await act(async()=>button(d,'重试').click());assert.match(d.querySelector('[role="status"]')!.textContent!,/正在读取/);assert.equal(reads,2);
  await act(async()=>pending!.resolve({items:[],nextCursor:null}));pending=undefined;assert.match(d.querySelector('.owner-question-history')!.textContent!,/没有待回答的问题/);
- await act(async()=>t.mock.timers.tick(5000));assert.match(d.querySelector('[role="alert"]')!.textContent!,/Generated question read failure/);assert.equal(reads,3);
+ await act(async()=>t.mock.timers.tick(30000));assert.match(d.querySelector('[role="alert"]')!.textContent!,/Generated question read failure/);assert.equal(reads,3);
  fail=false;pending=deferred();await act(async()=>button(d,'重试').click());assert.equal(d.querySelector('.owner-question-history a'),null,'retrying a known empty page retains its filters without stale rows');assert.equal(reads,4);
  await act(async()=>pending!.resolve({items:[generated],nextCursor:null}));assert.ok(d.querySelector('.owner-question-history a'));assert.equal(d.querySelector('[role="alert"]'),null);
 });
@@ -309,24 +309,24 @@ test('question A then B returns consume their own scroll ticket once and later l
  await trip(generated,100);await trip(other,500);const count=scrolls.length;(w as any).scrollY=700;await act(async()=>resources(api).get(ownerQuestionListPath({},undefined,'open,deferred')).refresh());await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));assert.equal(scrolls.length,count,'a fresh poll cannot replay an already consumed return ticket');
 });
 
-test('foreground shared question lists discover a remote question once after hidden 60s and keep the 5s fallback',async t=>{
+test('foreground shared question lists discover a remote question once after hidden 60s and keep the backed-off 15s fallback',async t=>{
  const {root,d}=await fixture(t),clock=questionClock(t,d),reads:string[]=[];let items:OwnerQuestion[]=[];
  const api={request:async(path:string)=>{reads.push(path);return {items,nextCursor:null};}} as Api;
  await act(async()=>root.render(React.createElement(React.Fragment,null,...[1,2].map(key=>React.createElement(OwnerQuestionLinks,{key,api,history:true,materialId:'generated-material'})))));
  assert.equal(reads.length,1);assert.equal(d.querySelectorAll('.owner-question-history a').length,0);
  await clock.visibility(true);items=[generated];await clock.tick(60000);assert.equal(reads.length,1,'hidden timers do not read lists');
  await clock.visibility(false);await clock.visibility(false);await clock.tick();assert.equal(reads.length,2,'both observers share one foreground read');assert.equal(d.querySelectorAll('.owner-question-history a').length,2);
- await clock.tick(4999);assert.equal(reads.length,2);await clock.tick(1);assert.equal(reads.length,3,'visible empty/open lists retain 5s safety reads');
+ await clock.tick(14999);assert.equal(reads.length,2);await clock.tick(1);assert.equal(reads.length,3,'visible open lists retain 15s backed-off safety reads');
  assert.ok(reads.every(path=>path===ownerQuestionListPath({materialId:'generated-material'})));
 });
 
-test('foreground terminal question recheck observes remote obsolescence and retains 3s polling',async t=>{
+test('foreground terminal question recheck observes remote obsolescence and backs off to 30s polling',async t=>{
  const {root,d}=await fixture(t),clock=questionClock(t,d),reads:string[]=[];let current:OwnerQuestion={...generated,state:'closed',revision:2};
  const api={request:async(path:string)=>{reads.push(path);return current;}} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api,id:generated.id,onOpen:()=>{}})));assert.ok(button(d,'我有新信息了'));
  await clock.visibility(true);await clock.tick(60000);assert.equal(reads.length,1);current={...current,state:'superseded',revision:3};
  await clock.visibility(false);await clock.tick();assert.equal(reads.length,2);assert.match(d.body.textContent!,/这个问题已失效/);assert.equal(Boolean(button(d,'我有新信息了')),false);assert.equal(Boolean(d.querySelector('textarea')),false);
- await clock.tick(2999);assert.equal(reads.length,2);await clock.tick(1);assert.equal(reads.length,3,'terminal questions still discover remote state changes');
+ await clock.tick(29999);assert.equal(reads.length,2);await clock.tick(1);assert.equal(reads.length,3,'terminal questions still discover remote state changes');
 });
 
 for(const status of [401,403,404])test('foreground question '+status+' clears references and remembered draft before authorized recovery',async t=>{
@@ -342,7 +342,7 @@ test('foreground hints coalesce behind a shared held question read without abort
  const {root,d}=await fixture(t),clock=questionClock(t,d),pending=deferred(),reads:{path:string;signal?:AbortSignal|null}[]=[];let held=false;
  const api={request:async(path:string,init?:RequestInit)=>{reads.push({path,signal:init?.signal});return held?pending.promise:{items:[],nextCursor:null};}} as Api;
  await act(async()=>root.render(React.createElement(React.Fragment,null,...[1,2].map(key=>React.createElement(OwnerQuestionLinks,{key,api,history:true})))));
- held=true;await clock.tick(5000);assert.equal(reads.length,2);await clock.visibility(true);await clock.tick(60000);await clock.visibility(false);await clock.visibility(false);assert.equal(reads.length,2);assert.equal(reads[1].signal?.aborted,false);
+ held=true;await clock.tick(30000);assert.equal(reads.length,2);await clock.visibility(true);await clock.tick(60000);await clock.visibility(false);await clock.visibility(false);assert.equal(reads.length,2);assert.equal(reads[1].signal?.aborted,false);
  held=false;await act(async()=>pending.resolve({items:[generated],nextCursor:null}));await clock.tick();assert.equal(reads.length,3,'one fresh follow-up for the shared exact key');
 });
 
@@ -358,7 +358,7 @@ test('foreground old-Api question responses and queued refreshes cannot replace 
  const {root,d}=await fixture(t),clock=questionClock(t,d),pending=deferred();let held=false,oldReads=0,signal:AbortSignal|undefined;
  const first={request:async(_path:string,init?:RequestInit)=>{oldReads++;signal=init?.signal as AbortSignal;return held?pending.promise:generated;}} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api:first,id:generated.id,onOpen:()=>{}})));
- held=true;await clock.tick(3000);await clock.visibility(true);await clock.visibility(false);const oldSignal=signal;
+ held=true;await clock.tick(15000);await clock.visibility(true);await clock.visibility(false);const oldSignal=signal;
  const other={...generated,title:'Generated new owner question'},second={request:async()=>other} as Api;
  await act(async()=>root.render(React.createElement(OwnerQuestionConversation,{api:second,id:generated.id,onOpen:()=>{}})));assert.equal(oldSignal?.aborted,true);
  await act(async()=>pending.resolve({...generated,title:'LATE OLD QUESTION'}));await clock.tick(60000);assert.equal(oldReads,2);assert.match(d.body.textContent!,/Generated new owner question/);assert.doesNotMatch(d.body.textContent!,/LATE OLD QUESTION/);assert.equal(d.querySelector('textarea')!.value,'');

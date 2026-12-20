@@ -15,6 +15,7 @@ import {ConversationOrigin} from './NoteOrigin';
 import {readEvidenceRoute} from './plugins/reader/evidence-route';
 import {verifyCompleteNoteQuote} from './note-material-quote';
 import { useResource } from './useResource';
+import { useForegroundResources } from './useForegroundResources';
 import { useViewActive } from './view-activity';
 import { FEATURE_INVENTORY_POLL_MS } from './resource-cache';
 import type { LibraryCatalogDescriptor } from '@mote/shared';
@@ -90,24 +91,15 @@ const savedQuoteReturns=new WeakMap<Api,Map<string,{identity:string;token:string
 function NoteMaterialQuote({api,page,span,text,onOpen,onSettled}:{api:Api;page:ReadPage;span:NoteReadSpan;text:string;onOpen:(ref:string)=>void;onSettled?:(instance:object)=>void}){
  const viewActive=useViewActive();
  const id=noteQuoteCaptureId(page,span),ref=page.material.ref,instance=useRef({}),pending=useRef<AbortController|null>(null);
- const [state,setState]=useState<{owner:Api;ref:string;id:string;capture?:Capture;failed?:boolean}>(),[expandedKey,setExpandedKey]=useState(''),[busy,setBusy]=useState(false),[expandError,setExpandError]=useState(false);
- useEffect(()=>{
-  if(!id||!viewActive)return;
-  const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,reading=false,again=false,hidden=document.hidden;
-  setState(undefined);
-  function schedule(){clearTimeout(timer);if(!controller.signal.aborted&&!document.hidden)timer=setTimeout(()=>{if(!document.hidden)void read();},5000);}
-  async function read(){
-   if(controller.signal.aborted)return;
-   if(reading){again=true;return;}reading=true;
-   try{const capture=await api.request<Capture>('/api/capture-browser/'+encodeURIComponent(id!),{signal:controller.signal});if(!controller.signal.aborted)setState({owner:api,ref,id:id!,capture});}
-   catch{if(!controller.signal.aborted)setState({owner:api,ref,id:id!,failed:true});}
-   finally{reading=false;const fresh=again&&!document.hidden;again=false;if(!controller.signal.aborted){if(fresh)void read();else schedule();}}
-  }
-  function visibility(){if(hidden===document.hidden)return;hidden=document.hidden;clearTimeout(timer);if(hidden)again=false;else void read();}
-  document.addEventListener('visibilitychange',visibility);
-  void read();return()=>{controller.abort();clearTimeout(timer);document.removeEventListener('visibilitychange',visibility);};
- },[api,ref,id,viewActive]);
- const current=state?.owner===api&&state.ref===ref&&state.id===id?state:undefined,capture=current?.capture,origin=capture?.metadata?.noteOrigin,blockStart=span.materialRange.start-(span.evidenceOffset??0);
+ const [expandedKey,setExpandedKey]=useState(''),[busy,setBusy]=useState(false),[expandError,setExpandError]=useState(false),[matchedPoll,setMatchedPoll]=useState(false);
+ const capturePath=id&&viewActive?'/api/capture-browser/'+encodeURIComponent(id):null;
+ const quotePollMs=matchedPoll?30_000:15_000;
+ const captureResource=useResource<Capture>(api,capturePath,quotePollMs);
+ useForegroundResources(api,[capturePath]);
+ const failed=captureResource.error!==undefined;
+ const capture=captureResource.error===undefined?captureResource.data:undefined;
+ const current=capturePath&&(capture!==undefined||failed)?{owner:api,ref,id:id!,capture,failed}:undefined;
+ const origin=capture?.metadata?.noteOrigin,blockStart=span.materialRange.start-(span.evidenceOffset??0);
  const ownerOrigin=capture&&id&&capture.id===id&&capture.source==='note'&&origin?.kind==='conversation'&&origin.conversationId&&origin.messageIds?.length===1&&typeof origin.text==='string'?origin:undefined;
  const validSlice=Boolean(ownerOrigin&&span.evidenceOffset!==undefined&&text===(ownerOrigin.text+'\n').slice(span.evidenceOffset,span.evidenceOffset+text.length));
  const full=Boolean(ownerOrigin&&span.evidenceOffset===0&&(text===ownerOrigin.text||text===ownerOrigin.text+'\n'));
@@ -121,6 +113,7 @@ function NoteMaterialQuote({api,page,span,text,onOpen,onSettled}:{api:Api;page:R
   }
  },[api,returnKey,identity,validSlice,onSettled]);
  const matched=Boolean(ownerOrigin&&validSlice&&(full||expanded));
+ useEffect(()=>{setMatchedPoll(matched);},[matched]);
  const returning=savedQuoteReturns.get(api)?.get(returnKey),receipt=window.history.state?.moteSavedQuoteReturn;
  const awaitingReturn=Boolean(returning&&returning.identity===identity&&validSlice&&receipt?.token===returning.token&&receipt.parent===returning.parent&&receipt.child===returning.child);
  useEffect(()=>{if(!id||current&&!matched&&!awaitingReturn)onSettled?.(instance.current);},[id,current,matched,awaitingReturn,onSettled]);

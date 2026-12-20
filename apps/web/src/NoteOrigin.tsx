@@ -12,28 +12,112 @@ export function NoteOrigin({api,capture,onOpen,onSettled}:{api:Api;capture:Captu
  if(!origin||origin.kind==='manual')return null;
  return <section className="note-origin"><h3>{moteText(origin.kind==='conversation'?'引用原文':'分享内容')}</h3>{origin.kind==='conversation'&&origin.conversationId&&origin.messageIds?.length===1?<ConversationOrigin key={capture.id+origin.conversationId+origin.messageIds[0]} api={api} conversationId={origin.conversationId} turnId={origin.messageIds[0]} text={origin.text??''} onOpen={onOpen} onSettled={onSettled}/>:origin.text&&<pre>{origin.text}</pre>}{origin.app&&<small>{origin.app}</small>}{origin.url&&<p><code>{origin.url}</code></p>}</section>;
 }
+const ORIGIN_POLL_BASE_MS=15_000;
+const ORIGIN_POLL_BACKOFF_MS=30_000;
+type OriginSnapshot={owner:Api;turn?:OriginTurn;failed?:boolean};
+type SharedOriginEntry={
+ api:Api;
+ key:string;
+ snapshot?:OriginSnapshot;
+ listeners:Set<(value:OriginSnapshot)=>void>;
+ read:(resetBackoff?:boolean)=>void;
+ dispose:()=>void;
+};
+const sharedOrigins=new WeakMap<Api,Map<string,SharedOriginEntry>>();
+function subscribeOriginTurn(api:Api,conversationId:string,turnId:string,onValue:(value:OriginSnapshot)=>void):{entry:SharedOriginEntry;unsubscribe:()=>void}{
+ let map=sharedOrigins.get(api);
+ if(!map){map=new Map();sharedOrigins.set(api,map);}
+ const key=conversationId+'\u0000'+turnId;
+ let entry=map.get(key);
+ if(!entry){
+  const listeners=new Set<(value:OriginSnapshot)=>void>();
+  let controller:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined,reading=false,again=false,disposed=false,hidden=typeof document!=='undefined'&&document.hidden,unchanged=0,lastFingerprint:string|undefined;
+  const isHidden=()=>typeof document!=='undefined'&&document.hidden;
+  const schedule=()=>{
+   clearTimeout(timer);timer=undefined;
+   if(disposed||isHidden())return;
+   const delay=unchanged>0?ORIGIN_POLL_BACKOFF_MS:ORIGIN_POLL_BASE_MS;
+   timer=setTimeout(()=>{if(!disposed&&!isHidden())read(false);},delay);
+  };
+  const publish=(next:OriginSnapshot)=>{
+   if(disposed)return;
+   entry!.snapshot=next;
+   for(const listener of listeners)listener(next);
+  };
+  const read=(resetBackoff=false)=>{
+   if(disposed)return;
+   if(resetBackoff){unchanged=0;clearTimeout(timer);timer=undefined;}
+   if(reading){again=true;return;}
+   reading=true;
+   const currentController=new AbortController();controller=currentController;
+   void readOriginTurn(api,conversationId,turnId,currentController.signal)
+    .then(turn=>{
+     if(disposed||currentController.signal.aborted)return;
+     const fp=turn?JSON.stringify([turn.id,turn.question,turn.result?.answer,turn.result?.citations?.map(c=>c.id),turn.evidenceStale]):'missing';
+     if(fp===lastFingerprint)unchanged++;
+     else{unchanged=0;lastFingerprint=fp;}
+     publish({owner:api,turn,failed:!turn});
+    })
+    .catch(()=>{
+     if(disposed||currentController.signal.aborted)return;
+     unchanged=0;lastFingerprint=undefined;
+     publish({owner:api,failed:true});
+    })
+    .finally(()=>{
+     if(controller===currentController)controller=undefined;
+     reading=false;
+     const fresh=again&&!isHidden()&&!disposed;again=false;
+     if(!disposed){if(fresh)read(true);else schedule();}
+    });
+  };
+  const visibility=()=>{
+   const nowHidden=isHidden();
+   if(hidden===nowHidden)return;
+   hidden=nowHidden;
+   clearTimeout(timer);timer=undefined;
+   if(hidden)again=false;
+   else read(true);
+  };
+  const dispose=()=>{
+   if(disposed)return;
+   disposed=true;
+   clearTimeout(timer);timer=undefined;
+   controller?.abort();controller=undefined;
+   if(typeof document!=='undefined')document.removeEventListener('visibilitychange',visibility);
+   sharedOrigins.get(api)?.delete(key);
+  };
+  entry={api,key,listeners,read,dispose};
+  map.set(key,entry);
+  if(typeof document!=='undefined')document.addEventListener('visibilitychange',visibility);
+  read(true);
+ }
+ entry.listeners.add(onValue);
+ if(entry.snapshot)onValue(entry.snapshot);
+ return {
+  entry,
+  unsubscribe:()=>{
+   entry!.listeners.delete(onValue);
+   if(!entry!.listeners.size)entry!.dispose();
+  },
+ };
+}
 export function ConversationOrigin({api,conversationId,turnId,text,onOpen,onSettled,fallbackText=text}:{api:Api;conversationId:string;turnId:string;text:string;onOpen:(ref:string)=>void;onSettled?:(instance:object)=>void;fallbackText?:string}){
  const viewActive=useViewActive();
- const [state,setState]=useState<{owner:Api;turn?:OriginTurn;failed?:boolean}>(),[revision,retry]=useState(0);
+ const [state,setState]=useState<OriginSnapshot>(),[revision,retry]=useState(0);
  const [citationError,setCitationError]=useState(''),pendingCitation=useRef<AbortController|null>(null),instance=useRef({});
  const latest=useRef({api,conversationId,turnId,text,turn:undefined as OriginTurn|undefined,onOpen});
+ const entryRef=useRef<SharedOriginEntry|undefined>(undefined);
  useEffect(()=>{setCitationError('');return()=>{pendingCitation.current?.abort();pendingCitation.current=null;};},[api,conversationId,turnId,text]);
  useEffect(()=>{
   if(!viewActive)return;
-  const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,reading=false,again=false,hidden=document.hidden;
   setState(undefined);
-  function schedule(){clearTimeout(timer);if(!controller.signal.aborted&&!document.hidden)timer=setTimeout(()=>{if(!document.hidden)void read();},5000);}
-  async function read(){
-   if(controller.signal.aborted)return;
-   if(reading){again=true;return;}reading=true;
-   try{const turn=await readOriginTurn(api,conversationId,turnId,controller.signal);if(!controller.signal.aborted)setState({owner:api,turn,failed:!turn});}
-   catch{if(!controller.signal.aborted)setState({owner:api,failed:true});}
-   finally{reading=false;const fresh=again&&!document.hidden;again=false;if(!controller.signal.aborted){if(fresh)void read();else schedule();}}
-  }
-  function visibility(){if(hidden===document.hidden)return;hidden=document.hidden;clearTimeout(timer);if(hidden)again=false;else void read();}
-  document.addEventListener('visibilitychange',visibility);
-  void read();return()=>{controller.abort();clearTimeout(timer);document.removeEventListener('visibilitychange',visibility);};
- },[api,conversationId,turnId,revision,viewActive]);
+  const {entry,unsubscribe}=subscribeOriginTurn(api,conversationId,turnId,next=>setState(next));
+  entryRef.current=entry;
+  return()=>{entryRef.current=undefined;unsubscribe();};
+ },[api,conversationId,turnId,viewActive]);
+ useEffect(()=>{
+  if(revision>0&&viewActive)entryRef.current?.read(true);
+ },[revision,viewActive]);
  const current=state?.owner===api?state:undefined,turn=current?.turn;
  useEffect(()=>{if(current)onSettled?.(instance.current);},[current,onSettled]);
  // Only split the preserved snapshot when the exact stable-ID source still matches.

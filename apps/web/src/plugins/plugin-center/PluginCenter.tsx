@@ -21,6 +21,9 @@ import {TrustedGithubPluginInstall} from './TrustedGithubPluginInstall';
 import { Loading, LoadingText } from '../../Loading';
 
 const pluginsPath='/api/plugins',buildsPath='/api/plugin-builds',bindingPath='/api/memory-spaces/default/binding';
+const PLUGIN_POLL_ACTIVE_MS=5_000;
+const PLUGIN_POLL_ERROR_MS=10_000;
+const PLUGIN_POLL_IDLE_MS=30_000;
 const deniedBindingApis=new WeakSet<Api>();
 type Intent={path:string;method:string;body:Record<string,unknown>;after?:(value:unknown)=>void};
 type Dialog={kind:'install';preview:PluginReleasePreview}|{kind:'configure';package:PluginPackageView;instance?:PluginInstanceView}|{kind:'configure-build';build:PluginBuildView}|{kind:'stop'}|{kind:'uninstall';package:PluginPackageView};
@@ -73,13 +76,22 @@ function BuildStatus({builds}:{builds:PluginBuildView[]}){
 }
 
 export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPage:(page:Page)=>void;viewScope?:string;mode?:'plugins'|'memory'}){
- const pluginResource=useResource<PluginCenterView>(api,pluginsPath,3000),buildResource=useResource<PluginBuildView[]>(api,buildsPath,3000),bindingResource=useResource<MemoryBindingView>(api,bindingPath,3000);
- const authorization=useResource<{authorization:{revision:number;state:'off'|'on'}}>(api,'/api/model-authorization',3000);
+ const [pollMs,setPollMs]=useState(PLUGIN_POLL_IDLE_MS);
+ const pluginResource=useResource<PluginCenterView>(api,pluginsPath,pollMs),buildResource=useResource<PluginBuildView[]>(api,buildsPath,pollMs),bindingResource=useResource<MemoryBindingView>(api,bindingPath,pollMs);
+ const authorization=useResource<{authorization:{revision:number;state:'off'|'on'}}>(api,'/api/model-authorization',pollMs);
  useForegroundResources(api,[pluginsPath,buildsPath,bindingPath,'/api/model-authorization']);
  useEffect(()=>operationFeed(api).subscribe(()=>{}),[api]);
  const view=pluginResource.data,builds=buildResource.data??[],binding=bindingResource.data;
  const [bindingDenied,setBindingDenied]=useState<Api|undefined>(()=>deniedBindingApis.has(api)?api:undefined);
  const [selectedTab,setTab]=useHashChoice('tab',pluginTabFromHash),[selected,setSelected]=useState<string|undefined>(()=>new URLSearchParams(window.location.hash.split('?')[1]??'').get('package')??undefined),[dialog,setDialog]=useState<Dialog>(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[retry,setRetry]=useState<Intent>();
+ useEffect(()=>{
+  const transitioningBuilds=builds.some(build=>build.observed==='starting'||build.observed==='draining');
+  const admission=binding?.admission;
+  const activeAdmission=Boolean(admission&&(admission.queued>0||admission.running>0||admission.checkpointed>0||admission.resultUnknown>0||admission.state==='draining'||admission.state==='stopping'));
+  const hasError=[pluginResource.error,buildResource.error,bindingResource.error,authorization.error].some(cause=>cause!==undefined);
+  const next=busy||transitioningBuilds||activeAdmission?PLUGIN_POLL_ACTIVE_MS:hasError?PLUGIN_POLL_ERROR_MS:PLUGIN_POLL_IDLE_MS;
+  setPollMs(current=>current===next?current:next);
+ },[busy,builds,binding,pluginResource.error,buildResource.error,bindingResource.error,authorization.error]);
  const tab=mode==='memory'?'memory':selectedTab;
  const [showInventory,setShowInventory]=useState(false),[rhythmOpened,setRhythmOpened]=useState(false),[showGithubInstall,setShowGithubInstall]=useState(false);
  const catalogGroups:readonly {id:PluginCatalogGroup;label:string}[]=[
