@@ -34,12 +34,17 @@ test('structured mobile facts form a closed discriminated union and parser input
   const facts=[payment,
     {kind:'chat_session',app:'fixture.chat',chatTitle:'Generated chat',messages:[{isOwner:false,text:'Hello'}]},
     {kind:'order_record',app:'fixture.shop',merchant:'Generated Shop',items:['Generated item']},
-    {kind:'content_view',app:'fixture.reader',title:'Generated article',pageKind:'article'},
+    {kind:'content_view',app:'fixture.reader',title:'Generated article',pageKind:'article',tags:['generated-topic'],stats:{likes:'12'}},
+    {kind:'content_feed',app:'fixture.social',title:'Generated feed',pageKind:'recommendations',items:[{title:'Generated card',author:'Generated Author',interaction:'12'}]},
+    {kind:'media_view',app:'fixture.video',title:'Generated video',author:'Generated Creator',stats:{views:'1200',coins:'24'},tags:['generated-tag']},
+    {kind:'product_listing',app:'fixture.market',title:'Generated listing',price:42.5,currency:'CNY',seller:'Generated Seller',location:'Generated Region',condition:'Generated condition'},
     {kind:'notification_event',app:'fixture.chat',body:'Generated notification'},
   ];
   for(const fact of facts)assert.equal(structuredMobileFactSchema.parse(fact).kind,fact.kind);
   assert.equal(structuredMobileFactSchema.safeParse({...payment,kind:'unknown_fact'}).success,false);
   assert.equal(structuredMobileFactSchema.safeParse({...payment,amount:-1}).success,false);
+  assert.equal(structuredMobileFactSchema.safeParse({kind:'media_view',app:'fixture.video',title:'Generated video',stats:{unknown:'1'}}).success,false);
+  assert.equal(structuredMobileFactSchema.safeParse({kind:'product_listing',app:'fixture.market',title:'Generated listing',price:42.5,currency:'CNY',status:'paid'}).success,false);
   const input={packageName:'fixture.reader',screenWidth:1080,screenHeight:2400,ocrBoxes:[{text:'Generated',bbox:{x:0,y:0,w:1,h:0.1}}]};
   assert.deepEqual(appLayoutParseInputSchema.parse(input),input);
   assert.equal(appLayoutParseInputSchema.safeParse({...input,unknown:true}).success,false);

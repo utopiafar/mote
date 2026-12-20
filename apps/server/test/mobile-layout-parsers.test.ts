@@ -28,6 +28,8 @@ import {testScope} from './fixtures/plugin-scope.js';
 
 const box=(text:string,x:number,y:number,w:number,h=0.035):OcrBox=>({text,bbox:{x,y,w,h}});
 const input=(packageName:string,ocrBoxes:OcrBox[],extra:Partial<AppLayoutParseInput>={}):AppLayoutParseInput=>({packageName,screenWidth:1080,screenHeight:2400,ocrBoxes,...extra});
+const pixelInput=(packageName:string,activityName:string,children:AppLayoutParseInput['rawUiTree'][]):AppLayoutParseInput=>({packageName,activityName,appVersionName:'generated',screenWidth:1200,screenHeight:2608,rawUiTree:{className:'android.widget.FrameLayout',bounds:{x:0,y:0,w:1200,h:2608},children:children.filter(Boolean)}});
+const pixelNode=(text:string,x:number,y:number,w:number,h=54,extra:Record<string,unknown>={})=>({text,className:'android.widget.TextView',bounds:{x,y,w,h},...extra});
 
 test('geometry normalizes polygons, groups lines, detects timestamp pills and aligned key-values',()=>{
   const bbox=polygonToBBox([[100,200],[500,200],[500,280],[100,280]],1000,2000);
@@ -93,6 +95,92 @@ test('article parser accepts raw UI trees and positioned OCR with title, author,
   assert.equal(ocr.fact.author,'示例作者');
 });
 
+test('XHS note detail uses calibrated wide-text geometry and strips comments and input chrome',()=>{
+  const result=defaultAppLayoutParserRegistry.parse(pixelInput('com.xingin.xhs','com.xingin.matrix.notedetail.NoteDetailActivity',[
+    pixelNode('合成作者',270,202,180,54,{viewId:'com.xingin.xhs:id/nickNameTV'}),
+    pixelNode('合成笔记标题',45,1498,1110,59,{viewId:'com.xingin.xhs:id/0_resource_name_obfuscated'}),
+    pixelNode('用于回归验证的合成正文，包含足够的文本长度与 #合成话题 标签。',45,1587,1110,180),
+    pixelNode('合成评论内容',183,2100,900,73),pixelNode('输入评论',45,2410,555,108),{contentDesc:'点赞 128',bounds:{x:636,y:2380,w:180,h:168}},
+  ]));
+  assert.equal(result.parserId,'xhs-layout');assert.equal(result.channel,'ui_tree');
+  assert.deepEqual(result.fact,{kind:'content_view',app:'com.xingin.xhs',title:'合成笔记标题',author:'合成作者',bodyPreview:'用于回归验证的合成正文，包含足够的文本长度与 #合成话题 标签。',pageKind:'note',tags:['合成话题'],stats:{likes:'128'}});
+});
+
+test('XHS recommendation OCR returns separate two-column card summaries',()=>{
+  const result=defaultAppLayoutParserRegistry.parse(input('com.xingin.xhs',[
+    box('合成卡片标题甲',0.04,0.35,0.4,0.05),box('合成作者甲',0.04,0.43,0.2),box('12',0.4,0.43,0.06),
+    box('合成卡片标题乙',0.55,0.35,0.4,0.05),box('合成作者乙',0.55,0.43,0.2),box('24',0.9,0.43,0.06),box('首页',0.04,0.95,0.1),
+  ],{activityName:'com.xingin.xhs.index.v2.IndexActivityV2',screenWidth:1200,screenHeight:2608}));
+  assert.equal(result.channel,'ocr');
+  if(result.fact?.kind!=='content_feed')assert.fail('feed fact expected');
+  assert.deepEqual(result.fact.items.map(item=>item.title),['合成卡片标题甲','合成卡片标题乙']);
+  assert.deepEqual(result.fact.items.map(item=>item.interaction),['12','24']);
+});
+
+test('Zhihu answer detail keeps leading wide paragraphs and removes actions and recommendations',()=>{
+  const result=defaultAppLayoutParserRegistry.parse(pixelInput('com.zhihu.android','com.zhihu.android.mix.activity.ContentMixProfileActivity',[
+    pixelNode('合成问题标题',48,195,1104,100),pixelNode('合成答主',48,110,300,50,{viewId:'com.zhihu.android:id/author'}),
+    pixelNode('第一段合成回答正文，长度足以被确定性正文规则识别。',48,429,1104,150),pixelNode('第二段合成回答正文，继续保留版面顺序与段落边界。',48,744,1104,180),
+    pixelNode('赞同',648,1497,315,54),pixelNode('合成相关推荐',48,1884,540,114,{clickable:true}),
+  ]));
+  assert.equal(result.parserId,'zhihu-layout');
+  assert.deepEqual(result.fact,{kind:'content_view',app:'com.zhihu.android',title:'合成问题标题',author:'合成答主',bodyPreview:'第一段合成回答正文，长度足以被确定性正文规则识别。\n第二段合成回答正文，继续保留版面顺序与段落边界。',pageKind:'qa'});
+  const feed=defaultAppLayoutParserRegistry.parse(pixelInput('com.zhihu.android','com.zhihu.android.app.ui.activity.MainActivity',[
+    pixelNode('合成信息流问题标题甲',48,600,1000,80),pixelNode('合成信息流问题标题乙',48,1000,1000,80),pixelNode('搜索',800,150,250,60),
+  ]));
+  assert.equal(feed.fact?.kind,'content_feed');
+  if(feed.fact?.kind==='content_feed')assert.equal(feed.fact.items.length,2);
+});
+
+test('Bilibili video detail extracts UP author and bounded engagement without recommendation cards',()=>{
+  const result=defaultAppLayoutParserRegistry.parse(pixelInput('tv.danmaku.bili','com.bilibili.ship.theseus.detail.UnitedBizDetailsActivity',[
+    pixelNode('1.2万',36,950,150,50,{viewId:'tv.danmaku.bili:id/views'}),pixelNode('36',192,950,100,50,{viewId:'tv.danmaku.bili:id/danmakus'}),
+    {viewId:'tv.danmaku.bili:id/author_layout',bounds:{x:36,y:1040,w:600,h:70},children:[pixelNode('合成UP主',100,1050,250,50)]},
+    pixelNode('合成视频标题',36,1140,900,60,{viewId:'tv.danmaku.bili:id/title'}),pixelNode('合成视频简介与 #合成标签',36,1240,1100,100,{viewId:'tv.danmaku.bili:id/desc'}),
+    {viewId:'tv.danmaku.bili:id/frame_like',bounds:{x:36,y:1400,w:180,h:70},children:[pixelNode('128',60,1410,100,50)]},
+    {viewId:'tv.danmaku.bili:id/frame_coin',bounds:{x:240,y:1400,w:180,h:70},children:[pixelNode('24',260,1410,100,50)]},
+    pixelNode('合成推荐视频标题',36,1900,900,60,{viewId:'tv.danmaku.bili:id/title'}),
+  ]));
+  assert.deepEqual(result.fact,{kind:'media_view',app:'tv.danmaku.bili',title:'合成视频标题',author:'合成UP主',bodyPreview:'合成视频简介与 #合成标签',tags:['合成标签'],stats:{views:'1.2万',danmaku:'36',likes:'128',coins:'24'},pageKind:'video'});
+});
+
+test('Bilibili OCR refuses comment-only screens without video evidence',()=>{
+  const result=defaultAppLayoutParserRegistry.parse(input('tv.danmaku.bili',[box('合成评论与讨论内容',0.04,0.4,0.8),box('合成评论回复正文',0.14,0.5,0.7)],{activityName:'com.bilibili.ship.theseus.detail.UnitedBizDetailsActivity',screenWidth:1200,screenHeight:2608}));
+  assert.equal(result.matched,false);
+});
+
+test('Idlefish native and Flutter listings produce product facts rather than payments',()=>{
+  const native=defaultAppLayoutParserRegistry.parse(pixelInput('com.taobao.idlefish','com.taobao.idlefish.detail.DetailActivity',[
+    {viewId:'com.taobao.idlefish:id/desc_root_layout',bounds:{x:36,y:500,w:1128,h:800},children:[pixelNode('合成商品标题\n价格 42.50\n几乎全新',36,500,1128,300)]},
+    pixelNode('合成卖家',150,900,250,60,{viewId:'com.taobao.idlefish:id/user_info_nick'}),pixelNode('合成地区',800,900,250,60,{viewId:'com.taobao.idlefish:id/user_info_aoi_info'}),
+  ]));
+  assert.deepEqual(native.fact,{kind:'product_listing',app:'com.taobao.idlefish',title:'合成商品标题',price:42.5,currency:'CNY',seller:'合成卖家',location:'合成地区',condition:'几乎全新',description:'合成商品标题\n价格 42.50\n几乎全新'});
+  const flutter=defaultAppLayoutParserRegistry.parse(input('com.taobao.idlefish',[box('合成 Flutter 商品',0.04,0.28,0.7),box('¥88.00',0.04,0.38,0.3),box('卖家：合成卖家',0.04,0.48,0.35)],{activityName:'com.idlefish.flutterbridge.flutterboost.boost.FishFlutterBoostActivity',screenWidth:1200,screenHeight:2608}));
+  assert.equal(flutter.channel,'ocr');assert.equal(flutter.fact?.kind,'product_listing');
+  const home=defaultAppLayoutParserRegistry.parse(input('com.taobao.idlefish',[box('合成推荐商品',0.04,0.28,0.7),box('¥88.00',0.04,0.38,0.3)],{activityName:'com.taobao.idlefish.maincontainer.activity.MainActivity',screenWidth:1200,screenHeight:2608}));
+  assert.equal(home.matched,false);
+});
+
+test('Lark chat tree separates owner bubbles and MainActivity projects conversation rows',()=>{
+  const chat=defaultAppLayoutParserRegistry.parse(pixelInput('com.ss.android.lark','com.ss.android.lark.chatwindow.ChatWindowActivity',[
+    pixelNode('合成项目群(3)',366,154,288,64,{viewId:'com.ss.android.lark:id/group_name'}),
+    {viewId:'com.ss.android.lark:id/msg_swipe_view',bounds:{x:60,y:500,w:500,h:180},children:[pixelNode('合成成员',100,510,150,35),pixelNode('合成对方消息',100,560,350,55)]},
+    {viewId:'com.ss.android.lark:id/msg_swipe_view',bounds:{x:720,y:760,w:420,h:100},children:[pixelNode('合成本人消息',760,780,300,55)]},
+    pixelNode('输入消息',300,2440,400,60),
+  ]));
+  assert.equal(chat.channel,'ui_tree');
+  if(chat.fact?.kind!=='chat_session')assert.fail('chat fact expected');
+  assert.deepEqual(chat.fact.messages,[{isOwner:false,text:'合成对方消息',sender:'合成成员'},{isOwner:true,text:'合成本人消息'}]);
+  const list=defaultAppLayoutParserRegistry.parse(pixelInput('com.ss.android.lark','com.ss.android.lark.main.app.MainActivity',[
+    {viewId:'com.ss.android.lark:id/rv_inbox',bounds:{x:0,y:600,w:1200,h:1753},children:[
+      {bounds:{x:0,y:600,w:1200,h:180},children:[pixelNode('合成会话甲',180,620,300,55),pixelNode('合成消息预览甲',180,690,700,55),pixelNode('10:20',1000,620,120,55)]},
+      {bounds:{x:0,y:800,w:1200,h:180},children:[pixelNode('合成会话乙',180,820,300,55),pixelNode('合成消息预览乙',180,890,700,55)]},
+    ]},
+  ]));
+  if(list.fact?.kind!=='chat_session')assert.fail('chat list fact expected');
+  assert.equal(list.fact.chatTitle,'消息列表');assert.deepEqual(list.fact.messages.map(message=>message.sender),['合成会话甲','合成会话乙']);
+});
+
 test('Clean v2 context projection retains fields, page metadata, app version and structured fact',()=>{
   const fact={kind:'payment_receipt' as const,app:'com.tencent.mm',amount:42.5,currency:'CNY',merchant:'Generated Merchant',occurredAt:'2026-12-19T04:30:45.000Z'};
   const item={
@@ -107,6 +195,23 @@ test('Clean v2 context projection retains fields, page metadata, app version and
   assert.equal(normalized.structuredConfidence,0.96);
 });
 
+test('Clean v2 projects media, feed and product facts without legacy tables',()=>{
+  const facts:NormalizedFact['structuredFact'][]=[
+    {kind:'media_view',app:'fixture.video',title:'Generated video',author:'Generated Creator',stats:{views:'12',coins:'2'},pageKind:'video'},
+    {kind:'content_feed',app:'fixture.social',title:'Generated feed',items:[{title:'Generated card',interaction:'12'}],pageKind:'recommendations'},
+    {kind:'product_listing',app:'fixture.market',title:'Generated listing',price:42.5,currency:'CNY',seller:'Generated Seller'},
+  ];
+  for(const fact of facts){
+    const item={id:'item-generated',modality:'event',sourceKind:'screen',payload:{kind:'screen',appId:fact!.app},contentText:'Generated structured content',title:'',uri:null,outputs:[{id:'output-generated',itemId:'item-generated',kind:'structured_fact',revision:'1',contentText:'Generated structured content',current:true,createdAt:'2026-12-19T04:00:00Z',updatedAt:'2026-12-19T04:00:00Z',metadata:{fact,fields:structuredMobileFactFields(fact!),structuredKind:fact!.kind,pageKind:'pageKind' in fact!?fact!.pageKind:undefined,confidence:0.96}}]} as unknown as ContextItemView;
+    const normalized=contextItemToNormalizedFact(item);
+    assert.deepEqual(normalized.structuredFact,fact);assert.equal(normalized.structuredKind,fact!.kind);
+    assert.equal(normalized.fields?.title?.[0],fact!.title);
+    if(fact!.kind==='media_view'){assert.equal(normalized.pageKind,'video');assert.equal(normalized.fields?.views?.[0],'12');}
+    if(fact!.kind==='content_feed'){assert.equal(normalized.pageKind,'recommendations');assert.equal(normalized.fields?.itemTitle?.[0],'Generated card');}
+    if(fact!.kind==='product_listing')assert.equal(normalized.fields?.price?.[0],'42.5');
+  }
+});
+
 const factForAnalyzer=(structuredFact:NormalizedFact['structuredFact']):NormalizedFact=>({
   id:'fact-payment',deviceId:'device',deviceName:'Phone',platform:'android',source:'screen',capturedAt:'2026-12-19T04:30:45.000Z',occurredAt:'2026-12-19T04:30:45.000Z',eventEnd:'2026-12-19T04:30:45.000Z',eventTimeBasis:'observed',eventTimeSource:'capture',durationMs:0,appId:'com.tencent.mm',appName:'WeChat',windowTitle:'',text:'Generated payment evidence',structuredKind:structuredFact?.kind,structuredConfidence:structuredFact?0.98:undefined,structuredFact,fields:structuredFact?structuredMobileFactFields(structuredFact):undefined,
 });
@@ -114,7 +219,7 @@ const factForAnalyzer=(structuredFact:NormalizedFact['structuredFact']):Normaliz
 test('spending ledger uses zero-LLM deterministic entries and only falls back for unstructured facts',async()=>{
   let calls=0;
   const runner=createQueryAgentSpendingRunner(async()=>{calls++;throw new Error('LLM must not be called');});
-  const drafts=await runner({date:'2026-12-19',timeZone:'Asia/Shanghai',locale:'zh-CN',facts:[factForAnalyzer({kind:'payment_receipt',app:'com.tencent.mm',amount:48.5,currency:'CNY',merchant:'Generated Restaurant',occurredAt:'2026-12-19T04:30:45.000Z'})],signal:new AbortController().signal});
+  const drafts=await runner({date:'2026-12-19',timeZone:'Asia/Shanghai',locale:'zh-CN',facts:[factForAnalyzer({kind:'payment_receipt',app:'com.tencent.mm',amount:48.5,currency:'CNY',merchant:'Generated Restaurant',occurredAt:'2026-12-19T04:30:45.000Z'}),factForAnalyzer({kind:'product_listing',app:'com.taobao.idlefish',title:'Generated listing',price:88,currency:'CNY',seller:'Generated Seller'})],signal:new AbortController().signal});
   assert.equal(calls,0);
   assert.equal(drafts.length,1);
   assert.equal(drafts[0]?.merchant,'Generated Restaurant');

@@ -34,6 +34,9 @@ export interface RawUiTreeNode {
 
 const app=z.string().min(1).max(300);
 const occurredAt=z.string().max(64).datetime({offset:true}).optional();
+const metric=z.string().min(1).max(100);
+const contentStatsSchema=z.object({likes:metric.optional(),comments:metric.optional(),collects:metric.optional(),shares:metric.optional()}).strict();
+const mediaStatsSchema=z.object({views:metric.optional(),likes:metric.optional(),coins:metric.optional(),favorites:metric.optional(),shares:metric.optional(),comments:metric.optional(),danmaku:metric.optional()}).strict();
 export const structuredMobileFactSchema=z.discriminatedUnion('kind',[
   z.object({
     kind:z.literal('chat_session'),app,chatTitle:z.string().min(1).max(1000),isGroup:z.boolean().optional(),
@@ -49,7 +52,19 @@ export const structuredMobileFactSchema=z.discriminatedUnion('kind',[
   }).strict(),
   z.object({
     kind:z.literal('content_view'),app,title:z.string().min(1).max(4000),author:z.string().max(1000).optional(),url:z.string().max(4000).optional(),
-    bodyPreview:z.string().max(100000).optional(),pageKind:z.string().max(200).optional(),
+    bodyPreview:z.string().max(100000).optional(),pageKind:z.string().max(200).optional(),tags:z.array(z.string().min(1).max(200)).max(100).optional(),stats:contentStatsSchema.optional(),
+  }).strict(),
+  z.object({
+    kind:z.literal('content_feed'),app,title:z.string().min(1).max(1000),pageKind:z.string().max(200).optional(),
+    items:z.array(z.object({title:z.string().min(1).max(4000),author:z.string().max(1000).optional(),summary:z.string().max(10000).optional(),interaction:metric.optional()}).strict()).min(1).max(100),
+  }).strict(),
+  z.object({
+    kind:z.literal('media_view'),app,title:z.string().min(1).max(4000),author:z.string().max(1000).optional(),bodyPreview:z.string().max(100000).optional(),
+    tags:z.array(z.string().min(1).max(200)).max(100).optional(),stats:mediaStatsSchema.optional(),pageKind:z.string().max(200).optional(),
+  }).strict(),
+  z.object({
+    kind:z.literal('product_listing'),app,title:z.string().min(1).max(4000),price:z.number().finite().positive(),currency:z.string().min(1).max(10),
+    seller:z.string().max(1000).optional(),location:z.string().max(1000).optional(),condition:z.string().max(200).optional(),description:z.string().max(100000).optional(),
   }).strict(),
   z.object({
     kind:z.literal('notification_event'),app,title:z.string().max(4000).optional(),body:z.string().min(1).max(100000),sender:z.string().max(1000).optional(),occurredAt,
@@ -76,6 +91,7 @@ export interface AppLayoutParseResult {
   parserId:string;
   parserVersion:string;
   confidence:number;
+  channel?:'ui_tree'|'ocr'|'hybrid';
   fact?:StructuredMobileFact;
   diagnostics?:string[];
 }

@@ -337,7 +337,7 @@ export function contextItemToNormalizedFact(item: ContextItemView): NormalizedFa
   const fields = readFields(metadata.fields) ?? readFields(payload.fields);
   const stringValue = (...values:unknown[]) => values.find((value):value is string => typeof value === 'string' && value.length > 0);
   const structuredKind = stringValue(metadata.structuredKind,payload.structuredKind,structuredFact?.kind) as StructuredMobileFact['kind']|undefined;
-  const pageKind = stringValue(metadata.pageKind,payload.pageKind,structuredFact?.kind === 'content_view' ? structuredFact.pageKind : undefined);
+  const pageKind = stringValue(metadata.pageKind,payload.pageKind,structuredFact&&['content_view','content_feed','media_view'].includes(structuredFact.kind) ? (structuredFact as Extract<StructuredMobileFact,{kind:'content_view'|'content_feed'|'media_view'}>).pageKind : undefined);
   const url = stringValue(item.uri,metadata.url,payload.url,structuredFact?.kind === 'content_view' ? structuredFact.url : undefined);
   const appVersion = stringValue(metadata.appVersion,payload.appVersion,payload.appVersionName,payload.metadata?.appVersionName);
   const confidence = typeof metadata.confidence === 'number' && Number.isFinite(metadata.confidence) ? metadata.confidence : typeof payload.structuredConfidence === 'number' ? payload.structuredConfidence : undefined;
