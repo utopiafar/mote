@@ -57,7 +57,7 @@ class CaptureUploadBatchTest {
         val dir = folder.newFolder(); val cipher = CountingCipher(); val queue = DurableQueue(dir, cipher)
         // Deliberately reverse insertion and tie modification times.
         for (number in 4 downTo 1) enqueue(queue, dir, number, 1000)
-        val original = queue.peekBatch(3, 4 * 1024 * 1024, 10)
+        val original = queue.peekBatch(3, 2 * 1024 * 1024, 10)
         cipher.blobOpens.clear()
         val selected = queue.peekUploadBatch(3, true, 10, null)
         assertEquals(listOf(id(1), id(2), id(3)), selected.ids())
@@ -79,7 +79,7 @@ class CaptureUploadBatchTest {
         assertEquals(id(2), queue.peekUploadBatch(3, false, 10, null).single().getString("id"))
     }
 
-    @Test fun oversizedFirstRecordIsReturnedAloneForExistingTransportRejection() {
+    @Test fun oversizedFirstRecordIsReturnedAloneAndCanBeDurablyBlockedLocally() {
         val dir = folder.newFolder(); val cipher = CountingCipher(); val queue = DurableQueue(dir, cipher)
         val oversized = blob(1, 4 * 1024 * 1024)
         enqueue(queue, dir, 1, 1000, oversized); enqueue(queue, dir, 2, 2000)
@@ -91,7 +91,28 @@ class CaptureUploadBatchTest {
             assertArrayEquals(oversized, Base64.getDecoder().decode(selected.getString("imageBase64")))
             assertEquals(listOf(1), cipher.blobOpens)
             assertEquals(2, queue.depth())
+            assertThrows(CapturePayloadTooLarge::class.java) { CaptureBundle.fit(listOf(selected)) }
         }
+        queue.uploadConflict(id(1))
+        val restarted = DurableQueue(dir, cipher)
+        assertEquals(2, restarted.depth())
+        assertEquals(1, restarted.syncInventory().getInt("blocked"))
+        assertEquals("upload_conflict", restarted.capture(id(1))!!.getString("syncError"))
+        assertArrayEquals(oversized, restarted.image(id(1)))
+        assertEquals(id(2), restarted.peekUploadBatch(50, true, 10, null).single().getString("id"))
+    }
+
+    @Test fun actualCountIsCappedAtFiftyAndRawSelectionAtTwoMiB() {
+        val dir = folder.newFolder(); val queue = DurableQueue(dir, CountingCipher())
+        for (number in 1..70) enqueue(queue, dir, number, number * 1000L, null)
+        assertEquals(50, queue.peekUploadBatch(500, true, 10, null).size)
+        assertEquals(70, queue.depth())
+        val images = folder.newFolder(); val imageQueue = DurableQueue(images, CountingCipher())
+        for (number in 1..4) enqueue(imageQueue, images, number, number * 1000L, blob(number, 600 * 1024))
+        val selected = imageQueue.peekUploadBatch(50, true, 10, null)
+        assertEquals(2, selected.size)
+        assertTrue(selected.sumOf { it.toString().toByteArray(Charsets.UTF_8).size + 1L } <= 2 * 1024 * 1024)
+        assertEquals(4, imageQueue.depth())
     }
 
     @Test fun livePreferenceAndHistoricalTurnKeepTheirOriginalFirstRecord() {
@@ -100,7 +121,7 @@ class CaptureUploadBatchTest {
         for (packed in listOf(false, true)) {
             val live = queue.peekUploadBatch(3, packed, 10, 2000)
             assertEquals(id(2), live.first().getString("id"))
-            assertEquals(queue.peekBatch(if (packed) 3 else 1, 4 * 1024 * 1024, 10, 2000).ids(), live.ids())
+            assertEquals(queue.peekBatch(if (packed) 3 else 1, 2 * 1024 * 1024, 10, 2000).ids(), live.ids())
             assertEquals(id(1), queue.peekUploadBatch(3, packed, 10, null).first().getString("id"))
         }
         assertEquals(3, queue.depth())

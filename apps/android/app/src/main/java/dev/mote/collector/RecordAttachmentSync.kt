@@ -26,7 +26,7 @@ internal object RecordAttachmentSync {
                     spool.writeBytes(store.bytes(id))
                     var identity: ItemUploadIdentity? = null
                     var manifest: JSONObject? = null
-                    val client = CentralClient(config.server, config.connectionToken(), transport = { method, url, body, token, mime ->
+                    val client = CentralClient(config.server, config.connectionToken(), backgroundRequests = true, transport = { method, url, body, token, mime ->
                         SyncSchedule.requireConditions(context, Settings(context).read())
                         if (url.endsWith("/api/file-sync/v1/uploads") && body != null) {
                             manifest = JSONObject(String(body, Charsets.UTF_8))

@@ -31,6 +31,10 @@ object HttpJson {
     fun request(method: String, url: String, body: JSONObject?, token: String? = null, maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject?> =
         requestBytes(method, url, body?.toString()?.toByteArray(Charsets.UTF_8), token, "application/json", maxResponseBytes, headers)
     fun requestBytes(method: String, url: String, body: ByteArray?, token: String? = null, contentType: String = "application/json", maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap(), sendingContext: Context? = null): Pair<Int, JSONObject?> {
+        val request = { performRequest(method, url, body, token, contentType, maxResponseBytes, headers, sendingContext) }
+        return if (sendingContext != null) UploadBudget.background(request) else request()
+    }
+    private fun performRequest(method: String, url: String, body: ByteArray?, token: String?, contentType: String, maxResponseBytes: Int, headers: Map<String, String>, sendingContext: Context?): Pair<Int, JSONObject?> {
         val started = android.os.SystemClock.elapsedRealtime()
         runCatching { onRequest?.invoke() }
         TransferRequestGuard.check()
@@ -55,6 +59,7 @@ object HttpJson {
                 connection.outputStream.use { out ->
                     var offset = 0
                     while (offset < body.size) {
+                        TransferRequestGuard.check()
                         val count = minOf(64 * 1024, body.size - offset)
                         out.write(body, offset, count); offset += count
                         if (url.substringAfter("/api/", "").substringBefore('/') in setOf("captures", "capture-browser", "file-sync", "sources")) UploadMeter.add(count.toLong())
@@ -148,9 +153,8 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
             settings.syncStatus("uploading", MoteI18n.text("正在同步本机记录"))
             if (!inputData.getBoolean("continuation", false)) dev.mote.collector.plugins.SourceProviderPlugin.owner(applicationContext).enqueueUpload(config, explicit)
             Diagnostics(applicationContext).add("uploadSessions")
-            // The configured batch size is the number of records in one worker
-            // operation. Compressed JSONL transport supports up to 500.
-            var remaining = config.syncBatchSize.coerceIn(1, 500)
+            // Both configured and actual turns are capped, including legacy preferences.
+            var remaining = config.syncBatchSize.coerceIn(1, 50)
             val slice = UploadSlice()
             val turns = applicationContext.getSharedPreferences("capture-upload-turns", Context.MODE_PRIVATE)
             val stamp = SyncSchedule.stamp(config)
@@ -179,7 +183,14 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                 for (event in events) {
                     pendingRecordId = event.getString("id")
                     try {
-                        prepared.add(RecordAttachmentSync.prepare(applicationContext, config, event, itemHistory))
+                        val payload = CaptureMetadata.event(RecordAttachmentSync.prepare(applicationContext, config, event, itemHistory))
+                        if (payload.toString().toByteArray(Charsets.UTF_8).size + 1L > CaptureBundle.MAX_BYTES) {
+                            queue.uploadConflict(pendingRecordId!!)
+                            Operations.record(applicationContext, OperationKind.UPLOAD_RETRY, Operations.httpReason(413), httpStatus = 413, recordId = pendingRecordId)
+                            skippedAttachments++
+                            continue
+                        }
+                        prepared.add(payload)
                         if (!config.packedUpload) break
                     } catch (error: SyncConditionsUnavailable) { throw error
                     } catch (error: java.io.InterruptedIOException) { throw error
@@ -211,8 +222,10 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                         }
                     } else {
                         var last: dev.mote.collector.plugins.CaptureSendOutcome? = null
-                        val result = UploadNegotiation.sendShrinking(sent) { batch ->
-                            val bundle = CaptureBundle.encode(batch); wireBytes += bundle.size
+                        val fitted = CaptureBundle.fit(sent)
+                        val result = UploadNegotiation.sendShrinking(fitted.first) { batch ->
+                            val bundle = if (batch === fitted.first) fitted.second else CaptureBundle.encode(batch)
+                            wireBytes += bundle.size
                             SyncSchedule.requireConditions(applicationContext, config)
                             transport.send(batch, events, individual = false, bytes = bundle.size.toLong()) {
                                 CollectorHttp(applicationContext).postBytes("${config.server}/api/captures/bundle", bundle, config.connectionToken(), CaptureBundle.CONTENT_TYPE)
@@ -221,6 +234,11 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                         sent = result.first
                         requireNotNull(last)
                     }
+                } catch (error: CapturePayloadTooLarge) {
+                    queue.uploadConflict(error.recordId)
+                    Operations.record(applicationContext, OperationKind.UPLOAD_RETRY, Operations.httpReason(413), httpStatus = 413, recordId = error.recordId)
+                    remaining--
+                    continue
                 } catch (error: IllegalArgumentException) {
                     if (individual) return failed(MoteI18n.text("上传确认 ID 不匹配"))
                     throw error
@@ -231,6 +249,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                 retainTurn()
                 Diagnostics(applicationContext).add("uploadBytes", wireBytes)
                 val receipts = outcome.receipts
+                if (response.first == 413 && sent.size == 1) queue.uploadConflict(sent.single().getString("id"))
                 if (!individual && response.first != 200) return failed(MoteI18n.text("批量上传未确认（HTTP {0}）", response.first), response.first !in setOf(400, 401, 403, 413))
                 var retry = false
                 var permanent = false
@@ -244,6 +263,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                         }
                         409 -> queue.uploadConflict(id)
                         410 -> queue.archiveMissing(id)
+                        413 -> { queue.uploadConflict(id); retry = true; permanent = true }
                         else -> { retry = true; if (code in setOf(400, 401, 403, 413, 426)) permanent = true }
                     }
                 }

@@ -69,6 +69,8 @@ internal class CentralClient(
     },
     private val active: () -> Boolean = { true },
     private val unauthorized: () -> Unit = {},
+    // Attachments use this adapter too, but remain collector background traffic.
+    private val backgroundRequests: Boolean = false,
 ) : CentralUploadClient {
     fun get(path: String) = request("GET", path)
     override fun post(path: String, body: JSONObject) = request("POST", path, body)
@@ -77,12 +79,14 @@ internal class CentralClient(
     fun delete(path: String, body: JSONObject? = null) = request("DELETE", path, body ?: JSONObject())
     private fun request(method: String, path: String, body: JSONObject? = null): JSONObject =
         bytes(method, path, body?.toString()?.toByteArray(Charsets.UTF_8), "application/json")
-    override fun bytes(method: String, path: String, body: ByteArray?, mime: String): JSONObject {
+    private fun <T> requestBudget(request: () -> T): T =
+        if (backgroundRequests) UploadBudget.background(request) else UploadBudget.foreground(request)
+    override fun bytes(method: String, path: String, body: ByteArray?, mime: String): JSONObject = requestBudget {
         checkActive()
         val (status, value) = transport(method, destination(path), body, token, mime)
         checkActive()
         if (status !in 200..299) fail(status, value)
-        return value ?: if (status == 204) JSONObject() else throw IllegalStateException(MoteI18n.text("中央响应格式无效，刷新后重试"))
+        value ?: if (status == 204) JSONObject() else throw IllegalStateException(MoteI18n.text("中央响应格式无效，刷新后重试"))
     }
     internal fun destination(path: String): String {
         val uri = URI(path)
@@ -91,7 +95,7 @@ internal class CentralClient(
             !uri.path.contains("/./") && path.none { it.code < 32 })
         return server.trimEnd('/') + path
     }
-    fun download(path: String, output: java.io.OutputStream, maxBytes: Long = Long.MAX_VALUE) {
+    fun download(path: String, output: java.io.OutputStream, maxBytes: Long = Long.MAX_VALUE) = requestBudget {
         checkActive()
         val connection = URL(destination(path)).openConnection() as HttpURLConnection
         try {
@@ -111,7 +115,7 @@ internal class CentralClient(
             checkActive()
         } finally { connection.disconnect() }
     }
-    fun image(path: String, archivedFile: Boolean = false): ByteArray {
+    fun image(path: String, archivedFile: Boolean = false): ByteArray = requestBudget {
         checkActive()
         val connection = URL(destination(path)).openConnection() as HttpURLConnection
         try {
@@ -129,14 +133,14 @@ internal class CentralClient(
                 while (true) { checkActive(); val count = input.read(buffer); checkActive(); if (count < 0) break
                     require(output.size() + count <= 12 * 1024 * 1024) { MoteI18n.text("响应超过大小限制") }; output.write(buffer, 0, count)
                 }; output.toByteArray()
-            }; checkActive(); return bytes
+            }; checkActive(); bytes
         } finally { connection.disconnect() }
     }
     fun streamQueryRun(
         runId: String,
         cancelled: () -> Boolean = { false },
         onEvent: (QueryRunStreamEvent) -> Unit,
-    ) {
+    ) = requestBudget {
         checkActive()
         val encodedId = java.net.URLEncoder.encode(runId, "UTF-8")
         val connection = URL(destination("/api/query-runs/$encodedId/stream")).openConnection() as HttpURLConnection
@@ -147,12 +151,12 @@ internal class CentralClient(
             connection.setRequestProperty("Authorization", "Bearer $token")
             connection.setRequestProperty("Accept", "text/event-stream")
             checkActive()
-            if (cancelled()) return
+            if (cancelled()) return@requestBudget
             val status = connection.responseCode
             checkActive()
             if (status !in 200..299) fail(status)
             val mime = connection.contentType?.substringBefore(';')?.trim().orEmpty()
-            if (!mime.equals("text/event-stream", ignoreCase = true)) return
+            if (!mime.equals("text/event-stream", ignoreCase = true)) return@requestBudget
             connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 parseQueryRunSseStream(reader, cancelled = { cancelled() || !active() }) { event ->
                     if (!cancelled() && active()) onEvent(event)

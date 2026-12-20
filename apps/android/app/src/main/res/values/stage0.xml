@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="sync_batch_range">1–50 records (default 30)</string>
     <string name="stage0_calibration_title">Calibration Mode</string>
     <string name="stage0_calibration_enable">Enable calibration</string>
     <string name="stage0_calibration_disclosure">Uploads screenshots and redacted UI to your configured Central. Calibration ends automatically after 5 minutes. Stop ends calibration capture; queued uploads may continue retrying.</string>
     <string name="stage0_calibration_requirements">Requires Android 11 (API 30) or later, a connected accessibility capture service, and capture already started in Mote. This switch does not request permissions or start normal capture.</string>
     <string name="stage0_calibration_active">Captured %1$d frames · Auto-stop in %2$s</string>
     <string name="stage0_calibration_inactive">Inactive · %1$d frames</string>
+    <string name="stage0_calibration_counts">Captured %1$d frames · Uploaded %2$d · Pending %3$d (Skipped/blocked %4$d)</string>
+    <string name="stage0_calibration_manual">Capture one frame</string>
     <string name="stage0_calibration_stop">Stop calibration</string>
     <string name="stage0_calibration_start_failed">Calibration could not start. Check your Central configuration and try again.</string>
     <string name="stage0_restricted_settings">Android 13+ sideloaded APK: if accessibility or notification access is disabled, open Settings → Apps → Mote → the top-right menu → Allow restricted settings, then return to the relevant permission page to grant access. Menu names vary by system.</string>

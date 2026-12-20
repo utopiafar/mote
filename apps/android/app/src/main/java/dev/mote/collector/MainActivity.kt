@@ -23,7 +23,6 @@ import android.widget.*
 import dev.mote.collector.plugins.AssistantPlugin
 import dev.mote.collector.plugins.AdministrationConnectionStatus
 import dev.mote.collector.plugins.ConnectionServicesSection
-import dev.mote.collector.plugins.ManageBack
 import dev.mote.collector.plugins.ManageDestination
 import dev.mote.collector.plugins.NativeAdministrationPlugin
 import dev.mote.collector.plugins.NativeAskPlugin
@@ -50,7 +49,10 @@ class MainActivity : MoteActivity() {
     private lateinit var loadedConfig: CollectorConfig
     private var projectionRequestStamp: String? = null
     private var pageRuleImportTarget: Pair<String, String>? = null
-    private var permissionReturnPage = Page.SETTINGS
+    companion object {
+        const val EXTRA_RETURN_TO_CALLER = "returnToCaller"
+    }
+    private val pageNavigation = PageNavigation()
     private enum class ConnectionOrigin { LOCAL_ASK, LOCAL_ACTIVITY, CENTRAL_CALLER, MANAGE_MENU }
     private var connectionOrigin: ConnectionOrigin? = null
     private var applyingConnectionFields = false
@@ -64,6 +66,7 @@ class MainActivity : MoteActivity() {
     private var calibrationSwitch: Switch? = null
     private var calibrationStatus: TextView? = null
     private var calibrationStop: Button? = null
+    private var calibrationCounts: TextView? = null
     private var renderingCalibration = false
     private lateinit var captureAction: Button
     private lateinit var centralConnectionTitle: TextView
@@ -101,7 +104,6 @@ class MainActivity : MoteActivity() {
     private var pluginPagesOrigin = ""
     private var pluginPagesGeneration = -1L
     private var selectedTabId = MoteNavigation.initialTabId()
-    private var lastTabPage = Page.ASK
     private val badgeGate = TabReadGate(steadyMs = 30_000, maxBackoffMs = 120_000)
     private var badgeLoading = false
     private val tabCentrals = linkedMapOf<Page, CentralContent>()
@@ -132,23 +134,9 @@ class MainActivity : MoteActivity() {
     private var baseline = emptyMap<String, String>()
     private var initializing = true
     private var buildingPage = Page.OVERVIEW
-    private var currentPage = Page.OVERVIEW
+    private val currentPage get() = pageNavigation.current
     private var draftGeneration = 0
-    private enum class Page(private val titleKey: String, val parent: String? = null) {
-        OVERVIEW("首页"), MANAGE("我的 Mote", "OVERVIEW"), LIBRARY("资料库"), ASK("问一问"),
-        FEED("动态"), IDEAS("点子"), GOALS("目标"), MEMORY("记忆"),
-        SERVICES("连接"),
-        ACTIVITY("活动", "MANAGE"), NOTES("记录", "LIBRARY"), SOURCES("采集与同步", "MANAGE"), SETTINGS("设置"),
-        CONNECTION("连接与设备", "SETTINGS"), CAPTURE("采集与存储", "SETTINGS"),
-        PROCESSING("图像质量与去重", "CAPTURE"), STORAGE("本机存储", "CAPTURE"),
-        PRIVACY("采集范围", "SETTINGS"), PERMISSIONS("系统权限与后台运行", "SETTINGS"),
-        APPEARANCE("外观与语言", "SETTINGS"), NOTIFICATIONS("通知", "SETTINGS"),
-        ABOUT("关于、更新与反馈", "SETTINGS"), DEVELOPER("开发者选项", "SETTINGS"),
-        DIAGNOSTICS("诊断与支持", "SETTINGS")
-    ;
-        val title get() = MoteI18n.text(titleKey)
-        fun belongsToSettings(): Boolean = this == SETTINGS || parent?.let { valueOf(it).belongsToSettings() } == true
-    }
+    private val Page.title get() = MoteI18n.text(titleKey)
     private val centralTabPages = listOf(Page.FEED, Page.IDEAS, Page.GOALS, Page.MEMORY)
     private val dailyTabPages = setOf(Page.ASK, Page.FEED, Page.IDEAS, Page.GOALS, Page.LIBRARY)
     private val placeholderTabs = mutableSetOf<Page>()
@@ -241,11 +229,12 @@ class MainActivity : MoteActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { navigateBack() }
+        restoreNavigation(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { popPageOrFinish() }
         centralState = savedInstanceState?.getBundle("centralContent")
         activityState = savedInstanceState?.getBundle("activityContent")
         centralTabPages.forEach { page -> savedInstanceState?.getBundle("central:${page.name}")?.let { tabCentralStates[page] = it } }
-        permissionReturnPage = savedInstanceState?.getString("permissionReturnPage")?.let { value -> Page.entries.find { it.name == value } } ?: Page.SETTINGS
+        selectedTabId = savedInstanceState?.getString("selectedTabId") ?: MoteNavigation.initialTabId()
         connectionOrigin = savedInstanceState?.getString("connectionOrigin")?.let { value -> ConnectionOrigin.entries.find { it.name == value } }
             ?: if (savedInstanceState == null && intent.getStringExtra("page") == "CONNECTION" && intent.getBooleanExtra("returnToCentral", false)) ConnectionOrigin.CENTRAL_CALLER else null
         savedInstanceState?.getString("pageRuleImportApp")?.let { id -> pageRuleImportTarget = id to savedInstanceState.getString("pageRuleImportVersion", "") }
@@ -274,7 +263,7 @@ class MainActivity : MoteActivity() {
         headerHeading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         headerActions = LinearLayout(this).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         headerBackAction = MoteComponents.iconButton(this, MoteGlyph.BACK, "返回上一页") {
-            navigatePageBack(currentPage)
+            popPageOrFinish()
         }.apply { tag = "local-back" }
         headerHeading.addView(headerBackAction, LinearLayout.LayoutParams(dp(MoteTheme.controlHeight), -2))
         headerTitle = TextView(this).apply { text = "Mote"; tag = "local-page-title"; MoteUi.type(this, NativeFontRole.APPBAR, medium = true); MoteUi.textColor(this, NativeColorRole.INK) }
@@ -324,8 +313,7 @@ class MainActivity : MoteActivity() {
         firstUse = MoteNavigation.isFirstUse(loadedConfig.hasSyncConnection(), settings.enabled, settings.lastCapture(), homeHasRecords)
         buildManagement()
         buildSettings()
-        val restoredPage = savedInstanceState?.getString("page")?.let { value -> requestedPage(value) } ?: intent.getStringExtra("page")?.let { value -> requestedPage(value) } ?: Page.valueOf(MoteNavigation.initialLocalPage())
-        val initialPage = restoredPage
+        val initialPage = currentPage
         ensurePage(initialPage)
         renderTabs()
         baseline = controlValues()
@@ -336,9 +324,7 @@ class MainActivity : MoteActivity() {
             }
         }
         initializing = false
-        val restoredPermissionReturn = permissionReturnPage
-        showPage(initialPage, connectionEntryOrigin = connectionOrigin)
-        if (initialPage == Page.PERMISSIONS) permissionReturnPage = restoredPermissionReturn
+        showPage(initialPage, connectionEntryOrigin = connectionOrigin, change = PageChange.REFRESH)
         pendingCentralResult?.let { (request, result, data) ->
             pendingCentralResult = null
             ensurePage(Page.ASK)
@@ -377,7 +363,7 @@ class MainActivity : MoteActivity() {
             "library" -> Page.LIBRARY
             else -> return
         }
-        if (page != currentPage) showPage(page)
+        showPage(page, change = PageChange.TAB_ROOT)
     }
 
     /** A package that is neither registered in this build nor live contributes no entry. */
@@ -1411,6 +1397,8 @@ class MainActivity : MoteActivity() {
             R.string.stage0_calibration_active, state.frames,
             ((state.remainingMs + 999L) / 1000L).let { seconds -> java.lang.String.format(java.util.Locale.ROOT, "%02d:%02d", seconds / 60L, seconds % 60L) }
         ) else getString(R.string.stage0_calibration_inactive, state.frames)
+        calibrationCounts?.text = getString(R.string.stage0_calibration_counts, state.frames, state.uploaded,
+            state.pending, state.skipped)
         calibrationStop?.isEnabled = state.active
     }
 
@@ -1444,6 +1432,7 @@ class MainActivity : MoteActivity() {
                 renderCalibrationStatus()
             }
         }.also { content.addView(it, LinearLayout.LayoutParams(-1, -2)) }
+        calibrationCounts = text("", NativeFontRole.SUPPORT).apply { tag = "calibration-mode-counts" }
         calibrationStatus = text("", NativeFontRole.SUPPORT).apply { tag = "calibration-mode-status" }
         calibrationStop = button(getString(R.string.stage0_calibration_stop)) {
             CalibrationMode.stop()
@@ -1757,12 +1746,34 @@ class MainActivity : MoteActivity() {
         (startRange.parent as ViewGroup).removeView(startRange); content.addView(startRange)
     }
 
-    private fun requestedPage(value: String): Page? = when (value) {
-        "CAPTURE", "OBSERVATIONS" -> Page.PRIVACY
-        "CAPTURE_ENGINE" -> Page.CAPTURE
-        // The old home and "my Mote" are gone; either saved destination opens the chat tab.
-        "OVERVIEW", "MANAGE" -> Page.ASK
-        else -> Page.entries.find { it.name == value }
+    private fun requestedPage(value: String): Page? = Page.requested(value)
+
+    private fun navigationEntry(source: Intent) = PageEntry(
+        page = source.getStringExtra("page")?.let(::requestedPage) ?: Page.ASK,
+        returnToCaller = source.getBooleanExtra(EXTRA_RETURN_TO_CALLER, false),
+        returnToCentral = source.getBooleanExtra("returnToCentral", false),
+    )
+
+    private fun restoreNavigation(state: Bundle?) {
+        if (state?.containsKey("navigationPrevious") == true) {
+            pageNavigation.restore(PageNavigation.Snapshot(
+                state.getString("page", "ASK"),
+                state.getStringArrayList("navigationPrevious") ?: emptyList(),
+                state.getString("navigationExternalEntry"),
+                state.getBoolean(EXTRA_RETURN_TO_CALLER),
+                state.getBoolean("returnToCentral"),
+            ))
+        } else {
+            // Older versions saved only a page. Restore it as a root, never invent parents.
+            val entry = navigationEntry(intent).let { entry ->
+                entry.copy(page = state?.getString("page")?.let(::requestedPage) ?: entry.page)
+            }
+            pageNavigation.change(entry.page, PageChange.ENTRY, entry)
+        }
+        if (currentPage == Page.DEVELOPER && !RuntimeProfile.current.developerTools) {
+            pageNavigation.change(Page.SETTINGS, PageChange.ENTRY,
+                PageEntry(Page.SETTINGS, pageNavigation.returnToCaller, pageNavigation.returnToCentral))
+        }
     }
 
     private fun showObservations() {
@@ -1872,8 +1883,8 @@ class MainActivity : MoteActivity() {
             }
         }
         text(MoteI18n.text("授权后仍需明确开始。"),NativeFontRole.SUPPORT,NativeColorRole.MUTED)
-        projectionButton = button(MoteI18n.text("返回采集范围")) { showPage(Page.PRIVACY) }
-        if (permissionReturnPage != Page.PRIVACY) button(MoteI18n.text("返回原配置页面")) { showPage(permissionReturnPage) }
+        projectionButton = button(MoteI18n.text("返回采集范围")) { popPageOrFinish() }
+        button(MoteI18n.text("返回原配置页面")) { popPageOrFinish() }
     }
 
     private fun oemGuideBody(guide: OemKeepAliveGuide.GuideContent): String {
@@ -2574,7 +2585,7 @@ class MainActivity : MoteActivity() {
     private fun ensureCentralTab(page: Page, initial: String) {
         if (tabCentrals.containsKey(page)) return
         val central = CentralContent(this, tabCentralStates[page], initialPage = initial, openLocalPage = { next ->
-            if (next == "OVERVIEW") showLastTab()
+            if (next == "OVERVIEW") popPageOrFinish(handleEmbeddedBack = false)
             else runCatching { Page.valueOf(next) }.getOrNull()?.let { target ->
                 showPage(target, connectionEntryOrigin = if (target == Page.CONNECTION) ConnectionOrigin.LOCAL_ASK else null)
             }
@@ -2588,7 +2599,7 @@ class MainActivity : MoteActivity() {
             }
         }
         tabCentrals[page] = central
-        if (page == Page.MEMORY) central.rootBack = { showLastTab(); true }
+        if (page == Page.MEMORY) central.rootBack = { popPageOrFinish(handleEmbeddedBack = false); true }
         installManageAction(central)
         central.root.visibility = View.GONE
         central.root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -2609,28 +2620,19 @@ class MainActivity : MoteActivity() {
         })
     }
 
-    private fun showLastTab() = showPage(lastTabPage)
-
-    private fun showPage(page: Page, discardConfirmed: Boolean = false, connectionEntryOrigin: ConnectionOrigin? = null) {
-        if (page == Page.OVERVIEW) { showPage(Page.ASK, discardConfirmed, connectionEntryOrigin); return }
+    private fun showPage(page: Page, discardConfirmed: Boolean = false, connectionEntryOrigin: ConnectionOrigin? = null,
+                         change: PageChange = PageChange.PUSH, entry: PageEntry? = null) {
+        if (page == Page.OVERVIEW) { showPage(Page.ASK, discardConfirmed, connectionEntryOrigin, change, entry); return }
         if (page == Page.DEVELOPER && !RuntimeProfile.current.developerTools) {
-            showPage(Page.SETTINGS, discardConfirmed, connectionEntryOrigin)
+            showPage(Page.SETTINGS, discardConfirmed, connectionEntryOrigin, change, entry)
             return
         }
-        if (!initializing && page != currentPage && !discardConfirmed && pageControlValues().any { (key, value) -> baseline[key] != value && (!applyingSettings || pendingSubmission?.get(key) != value) }) {
-            MoteDialogBuilder(this).setTitle(MoteI18n.text("有未保存的更改"))
-                .setMessage(MoteI18n.text("离开并丢弃修改？"))
-                .setNegativeButton(MoteI18n.text("继续编辑"), null)
-                .setPositiveButton(MoteI18n.text("丢弃修改")) { _, _ -> showPage(page, true, connectionEntryOrigin) }.show()
-            return
-        }
+        if (!initializing && (page != currentPage || change == PageChange.ENTRY) && !discardConfirmed &&
+            confirmPageDeparture { showPage(page, true, connectionEntryOrigin, change, entry) }) return
         ensurePage(page)
         renderTabs()
-        if (page == Page.PERMISSIONS) {
-            if (currentPage != Page.PERMISSIONS) permissionReturnPage = currentPage
-            updatePermissionStatuses()
-        }
-        val pageChanged = currentPage != page
+        if (page == Page.PERMISSIONS) updatePermissionStatuses()
+        val pageChanged = currentPage != page || change == PageChange.ENTRY
         if (pageChanged) {
             if (pageControlValues().isNotEmpty()) discardPageDraft()
             else pages[currentPage]?.let { scrollPositions[currentPage] = it.scrollY }
@@ -2645,8 +2647,8 @@ class MainActivity : MoteActivity() {
         val enteringAsk = page == Page.ASK && pageChanged
         val enteringActivity = page == Page.ACTIVITY && pageChanged
         val enteringTabCentral = page in tabCentrals && pageChanged
-        currentPage = page
-        if (page in dailyTabPages) lastTabPage = page
+        pageNavigation.change(page, change, entry)
+        if (change == PageChange.ENTRY) connectionOrigin = if (page == Page.CONNECTION) connectionEntryOrigin else null
         MoteNavigation.tabId(page.name)?.let { selectedTabId = it }
         if (::tabBar.isInitialized) tabBar.select(selectedTabId)
         if (::statusStrip.isInitialized) statusStrip.setTab(if (page in dailyTabPages) MoteNavigation.tabId(page.name) else null)
@@ -2660,11 +2662,10 @@ class MainActivity : MoteActivity() {
         headerMarkAction.visibility = if (homeHeader.visibility == View.VISIBLE) View.VISIBLE else View.GONE
         homeHeader.setPadding(dp(if (page == Page.LIBRARY) 8 else if (designHeader) 6 else MoteTheme.spacePage), 0, dp(if (page == Page.LIBRARY) 8 else if (designHeader) 6 else MoteTheme.spacePage), 0)
         homeHeader.minimumHeight = dp(48)
-        val manageEntry = page == Page.SETTINGS || page == Page.SERVICES || (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.MANAGE_MENU)
         headerBackAction.tag = "local-back:${page.name}"
-        headerBackAction.visibility = if (page.parent != null || manageEntry) View.VISIBLE else View.GONE
-        headerBackAction.contentDescription = if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.CENTRAL_CALLER)
-            MoteI18n.text("返回上一页") else pageBackTarget(page)?.let { MoteI18n.text("返回{0}", it.title) } ?: MoteI18n.text("返回上一页")
+        headerBackAction.visibility = if (pageNavigation.canGoBack) View.VISIBLE else View.GONE
+        headerBackAction.contentDescription = pageNavigation.previous?.let { MoteI18n.text("返回{0}", it.title) }
+            ?: MoteI18n.text("返回上一页")
         headerDivider.visibility = if (homeHeader.visibility == View.VISIBLE && !designHeader) View.VISIBLE else View.GONE
         headerSyncPill.visibility = if (page == Page.LIBRARY) View.VISIBLE else View.GONE
         if (page == Page.LIBRARY) {
@@ -2707,66 +2708,74 @@ class MainActivity : MoteActivity() {
     }
 
     override fun onNewIntent(next: Intent) {
-        super.onNewIntent(next); intent = next;centralContent?.captureAskConversationIntent()
-        if (::pagesHost.isInitialized) next.getStringExtra("page")?.let { value -> requestedPage(value) }?.let {
-            showPage(it, connectionEntryOrigin = if (it == Page.CONNECTION && next.getBooleanExtra("returnToCentral", false)) ConnectionOrigin.CENTRAL_CALLER else null)
-            if (next.getStringExtra("page") == "OBSERVATIONS" && currentPage == Page.PRIVACY) pagesHost.post { showObservations() }
+        super.onNewIntent(next)
+        val entry = next.getStringExtra("page")?.let(::requestedPage)?.let { page -> navigationEntry(next).copy(page = page) }
+        fun acceptEntry(discardConfirmed: Boolean = false) {
+            if (entry != null && !initializing && !discardConfirmed && confirmPageDeparture { acceptEntry(true) }) return
+            intent = next
+            if (::pagesHost.isInitialized && !initializing) {
+                if (entry != null) showPage(entry.page, true,
+                    connectionEntryOrigin = if (entry.returnToCentral) ConnectionOrigin.CENTRAL_CALLER else null,
+                    change = PageChange.ENTRY, entry = entry)
+                centralContent?.captureAskConversationIntent()
+                if (next.getStringExtra("page") == "OBSERVATIONS" && currentPage == Page.PRIVACY) pagesHost.post { showObservations() }
+                takeCaptureAction(next)
+            } else {
+                if (entry != null) {
+                    pageNavigation.change(entry.page, PageChange.ENTRY, entry)
+                    connectionOrigin = if (entry.returnToCentral) ConnectionOrigin.CENTRAL_CALLER else null
+                }
+                if (::pagesHost.isInitialized) {
+                    centralContent?.captureAskConversationIntent()
+                    takeCaptureAction(next)
+                }
+            }
         }
-        if (::pagesHost.isInitialized) takeCaptureAction(next)
+        acceptEntry()
     }
 
-    // API 33+ uses the native OnBackInvokedDispatcher registered in onCreate; this is the API 29–32 fallback.
+    // API 33+ and the API 29–32 fallback share the header/editor/permission back path.
     @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("Native Activity back navigation")
-    override fun onBackPressed() = navigateBack()
+    override fun onBackPressed() = popPageOrFinish()
 
-    private fun navigateBack() {
+    private fun popPageOrFinish(discardConfirmed: Boolean = false, handleEmbeddedBack: Boolean = true) {
         if (initializing) { finish(); return }
-        val manageBack = ManageBack.target(currentPage.name, lastTabPage.name)
-        when {
-            currentPage == Page.ASK && centralContent?.back() == true -> Unit
-            currentPage == Page.ACTIVITY && activityContent?.back() == true -> Unit
-            tabCentrals[currentPage]?.back() == true -> Unit
-            currentPage == Page.CONNECTION && connectionOrigin == ConnectionOrigin.MANAGE_MENU -> showLastTab()
-            currentPage.parent != null -> navigatePageBack(currentPage)
-            manageBack != null -> showPage(Page.valueOf(manageBack))
-            currentPage in dailyTabPages -> finish()
-            currentPage != Page.OVERVIEW -> showLastTab()
-            else -> finish()        }
-    }
-
-    private fun pageBackTarget(page: Page): Page? = if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.LOCAL_ASK) Page.ASK
-        else if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.LOCAL_ACTIVITY) Page.ACTIVITY
-        else if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.MANAGE_MENU) null
-        else if (page == Page.SETTINGS) null
-        else page.parent?.let(Page::valueOf)
-
-    private fun navigatePageBack(page: Page) {
-        if (page == Page.PRIVACY && ::appCaptureEditor.isInitialized && appCaptureEditor.backToList()) return
-        if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.CENTRAL_CALLER) returnConnectionToCaller()
-        else if (page == Page.CONNECTION && connectionOrigin == ConnectionOrigin.MANAGE_MENU) showLastTab()
-        else if (page == Page.SETTINGS || page == Page.SERVICES) showLastTab()
-        else pageBackTarget(page)?.let { target -> if (target == Page.OVERVIEW) showLastTab() else showPage(target) }
-    }
-
-    /** A real caller return uses the same unsaved-settings confirmation as page navigation. */
-    private fun returnConnectionToCaller(discardConfirmed: Boolean = false) {
-        if (!discardConfirmed && pageControlValues().any { (key, value) -> baseline[key] != value && (!applyingSettings || pendingSubmission?.get(key) != value) }) {
-            MoteDialogBuilder(this).setTitle(MoteI18n.text("有未保存的更改"))
-                .setMessage(MoteI18n.text("离开并丢弃修改？"))
-                .setNegativeButton(MoteI18n.text("继续编辑"), null)
-                .setPositiveButton(MoteI18n.text("丢弃修改")) { _, _ -> returnConnectionToCaller(true) }.show()
-            return
+        if (!discardConfirmed && handleEmbeddedBack) {
+            if (currentPage == Page.PRIVACY && ::appCaptureEditor.isInitialized && appCaptureEditor.backToList()) return
+            if (currentPage == Page.ASK && centralContent?.back() == true) return
+            if (currentPage == Page.ACTIVITY && activityContent?.back() == true) return
+            if (tabCentrals[currentPage]?.back() == true) return
         }
-        if (pageControlValues().isNotEmpty()) discardPageDraft()
-        connectionOrigin = null
-        finish()
+        if (!discardConfirmed && confirmPageDeparture { popPageOrFinish(true, false) }) return
+        val previous = pageNavigation.previous
+        if (previous != null) showPage(previous, true, change = PageChange.POP)
+        else {
+            if (pageControlValues().isNotEmpty()) discardPageDraft()
+            connectionOrigin = null
+            // Both Sources and CENTRAL_CALLER remain underneath this external root.
+            finish()
+        }
+    }
+
+    private fun confirmPageDeparture(onDiscard: () -> Unit): Boolean {
+        if (!pageControlValues().any { (key, value) -> baseline[key] != value && (!applyingSettings || pendingSubmission?.get(key) != value) }) return false
+        MoteDialogBuilder(this).setTitle(MoteI18n.text("有未保存的更改"))
+            .setMessage(MoteI18n.text("离开并丢弃修改？"))
+            .setNegativeButton(MoteI18n.text("继续编辑"), null)
+            .setPositiveButton(MoteI18n.text("丢弃修改")) { _, _ -> onDiscard() }.show()
+        return true
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBundle("library", libraryView?.saveState() ?: libraryState);outState.putInt("logExportHours",logExportHours)
-        outState.putString("page", if (currentPage == Page.CAPTURE) "CAPTURE_ENGINE" else currentPage.name)
-        outState.putString("permissionReturnPage", permissionReturnPage.name)
+        val navigation = pageNavigation.snapshot()
+        outState.putString("page", navigation.current)
+        outState.putStringArrayList("navigationPrevious", ArrayList(navigation.previous))
+        outState.putString("navigationExternalEntry", navigation.externalEntry)
+        outState.putBoolean(EXTRA_RETURN_TO_CALLER, navigation.returnToCaller)
+        outState.putBoolean("returnToCentral", navigation.returnToCentral)
+        outState.putString("selectedTabId", selectedTabId)
         if (currentPage == Page.CONNECTION) connectionOrigin?.let { outState.putString("connectionOrigin", it.name) }
         pageRuleImportTarget?.let { (id, version) -> outState.putString("pageRuleImportApp", id); outState.putString("pageRuleImportVersion", version) }
         outState.putBundle("centralContent", Bundle().also { state ->
@@ -2820,7 +2829,7 @@ class MainActivity : MoteActivity() {
                 buildSettingsPage(currentPage, config)
                 baseline = baseline + pageControlValues()
             } finally { initializing = false; applyingConnectionFields = false }
-            showPage(currentPage)
+            showPage(currentPage, change = PageChange.REFRESH)
         }
         scrollPositions.remove(currentPage); pages[currentPage]?.scrollTo(0, 0)
     }
@@ -2845,7 +2854,7 @@ class MainActivity : MoteActivity() {
             baseline = controlValues()
         } finally { applyingConnectionFields = false; initializing = false }
         // The overview is already cached; revisiting it would reset its scroll and focus.
-        if (currentPage != Page.SETTINGS) showPage(currentPage)
+        if (currentPage != Page.SETTINGS) showPage(currentPage, change = PageChange.REFRESH)
     }
 
     private fun controlValues(views: List<View> = controls) = views.associate { view ->

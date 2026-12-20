@@ -12,7 +12,7 @@ data class CaptureObservation(val id:String=UUID.randomUUID().toString(), val at
     }
     fun enrich(metadata: JSONObject): JSONObject {
         rawMetadata?.let { details -> details.keys().forEach { key -> metadata.put(key, details.get(key)) } }
-        return metadata
+        return CaptureMetadata.clean(metadata)
     }
     fun ocrPage(text:String,appVersion:String,activity:String):JSONObject {
         val snapshot=JSONObject().put("appVersion",appVersion).put("activity",activity).put("truncated",false)

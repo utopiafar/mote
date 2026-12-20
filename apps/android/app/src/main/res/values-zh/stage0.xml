@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="sync_batch_range">1–50 条（默认 30）</string>
     <string name="stage0_calibration_title">采集校准采样模式（Calibration Mode）</string>
     <string name="stage0_calibration_enable">开启校准</string>
     <string name="stage0_calibration_disclosure">将截图和脱敏后的界面内容上传至已配置的 Central。校准在 5 分钟后自动结束。停止仅结束校准采集，已入队的上传仍可能继续重试。</string>
     <string name="stage0_calibration_requirements">需要 Android 11（API 30）及以上、无障碍采集服务已连接，且已在 Mote 中开始采集。此开关不会申请权限，也不会启动常规采集。</string>
     <string name="stage0_calibration_active">已采集 %1$d 帧 · 剩余 %2$s 自动关闭</string>
     <string name="stage0_calibration_inactive">未运行 · %1$d 帧</string>
+    <string name="stage0_calibration_counts">已采集 %1$d 帧 · 已上传 %2$d 帧 · 待上传 %3$d 帧（跳过/拦截 %4$d）</string>
+    <string name="stage0_calibration_manual">手动抓一帧</string>
     <string name="stage0_calibration_stop">立即停止</string>
     <string name="stage0_calibration_start_failed">无法启动校准。检查 Central 配置后重试。</string>
     <string name="stage0_restricted_settings">Android 13+ 侧载 APK：若无障碍或通知使用权无法开启，进入设置 → 应用 → Mote → 右上角菜单 → 允许受限制的设置，再返回对应权限页面授权。菜单名称随系统变化。</string>

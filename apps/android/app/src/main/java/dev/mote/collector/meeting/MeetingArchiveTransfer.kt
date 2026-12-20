@@ -5,6 +5,7 @@ import dev.mote.collector.FilePartReceipts
 import dev.mote.collector.FileTransfer
 import dev.mote.collector.FileUploadConfirmation
 import dev.mote.collector.TransferRequestGuard
+import dev.mote.collector.UploadBudget
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -54,8 +55,8 @@ internal class MeetingArchiveTransfer(private val store: MeetingRecordingStore, 
         }
         return !store.hasPendingConnectionWork()
     }
-    private fun post(path: String, body: JSONObject): JSONObject { requireCurrent(); return TransferRequestGuard.within(requireCurrent) { client.post(path, body) } }
-    private fun bytes(method: String, path: String, body: ByteArray?): JSONObject { requireCurrent(); return TransferRequestGuard.within(requireCurrent) { client.bytes(method, path, body, "application/octet-stream") } }
+    private fun post(path: String, body: JSONObject): JSONObject { requireCurrent(); return TransferRequestGuard.within(requireCurrent) { UploadBudget.background { client.post(path, body) } } }
+    private fun bytes(method: String, path: String, body: ByteArray?): JSONObject { requireCurrent(); return TransferRequestGuard.within(requireCurrent) { UploadBudget.background { client.bytes(method, path, body, "application/octet-stream") } } }
     private fun finish(session: MeetingSession, file: File, manifest: JSONObject, ack: JSONObject) {
         val captureId = FileUploadConfirmation.canonicalId(manifest.getString("sourceId"), manifest, ack)
         requireCurrent()

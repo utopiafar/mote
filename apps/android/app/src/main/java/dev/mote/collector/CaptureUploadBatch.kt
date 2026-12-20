@@ -7,8 +7,8 @@ internal fun DurableQueue.peekUploadBatch(
     metadataWindowMinutes: Int,
     preferSince: Long?,
 ) = peekBatch(
-    maxCount = if (packedUpload) remaining else 1,
-    maxBytes = 4 * 1024 * 1024,
+    maxCount = if (packedUpload) remaining.coerceIn(1, 50) else 1,
+    maxBytes = CaptureBundle.MAX_BYTES,
     metadataWindowMinutes = metadataWindowMinutes,
     preferSince = preferSince,
 )
