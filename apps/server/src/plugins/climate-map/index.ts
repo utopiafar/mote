@@ -305,6 +305,7 @@ export function createClimateMapCordisPlugin(overrides?: {
             ownerLocked: existing?.source === 'owner',
             analyzed: Boolean(existing && existing.weather !== 'blank'),
             evidenceIds,
+            dayContext: dayCtx,
             inputHash: hashInsightInputs([
               settings.sources,
               dataStore.getUndatedImportPolicy(),
@@ -313,12 +314,12 @@ export function createClimateMapCordisPlugin(overrides?: {
             ]),
           };
         },
-        runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, signal }) => {
+        runAutoDay: async ({ date, timeZone, modelProfileId, evidenceIds, dayContext, signal }) => {
           if (!active) return;
           const settings = await dataStore.getSettings(timeZone);
           const existing = await dataStore.getStoredDay(date);
           if (existing?.source === 'owner') return;
-          const dayCtx = await dataStore.gatherDayContext(date, timeZone, settings.sources);
+          const dayCtx = dayContext ?? await dataStore.gatherDayContext(date, timeZone, settings.sources);
           if (dayCtx.promptLines.length === 0) return;
           const result = await autoRunner({
             date,
@@ -332,7 +333,7 @@ export function createClimateMapCordisPlugin(overrides?: {
             signal,
           });
           if (!active || signal.aborted) return;
-          await dataStore.saveInferredDay(date, result, timeZone);
+          await dataStore.saveInferredDay(date, result, timeZone, dayCtx);
         },
       });
 
@@ -382,7 +383,7 @@ export function createClimateMapCordisPlugin(overrides?: {
                       highlight: null,
                       activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
                       activities: [],
-                    }, timeZone),
+                    }, timeZone, dayCtx),
                   );
                 } else {
                   skipped.push(date);
@@ -408,7 +409,7 @@ export function createClimateMapCordisPlugin(overrides?: {
                 signal: controller.signal,
               });
               if (!active || controller.signal.aborted) break;
-              analyzed.push(await dataStore.saveInferredDay(date, result, timeZone));
+              analyzed.push(await dataStore.saveInferredDay(date, result, timeZone, dayCtx));
               autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', dayCtx.promptLines]),

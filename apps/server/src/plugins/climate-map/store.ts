@@ -52,9 +52,31 @@ export interface DayContextSnapshot {
   promptLines: string[];
 }
 
+export interface ClimateMonthResult {
+  timeZone: string;
+  today: string;
+  days: ClimateDayRecord[];
+  counts: Record<ClimateWeather, number>;
+  recordedDays: number;
+  blankDays: number;
+  sunnyDays: number;
+  stormDays: number;
+  avgEnergy: number | null;
+  avgPressure: number | null;
+}
+
+interface ClimateCacheEntry<T> {
+  revision: string;
+  expiresAt: number;
+  value: T;
+}
+
 const NS_DAYS = 'days';
 const NS_META = 'meta';
 const META_TIMEZONE_KEY = 'timeZone';
+const DAY_CACHE_LIMIT = 256;
+const MONTH_CACHE_LIMIT = 64;
+const CACHE_TTL_MS = 10_000;
 
 function clampPercent(value: number | null | undefined): number | null {
   if (value === null || value === undefined || !Number.isFinite(value)) return null;
@@ -159,6 +181,38 @@ export class ClimateMapStore {
   private honestBlank: boolean = DEFAULT_CLIMATE_SETTINGS.honestBlank;
   private undatedPolicy: 'annotated' | 'include' | 'exclude' = 'annotated';
   private timeZoneOverride: string | null | undefined = undefined;
+  private readonly dayCache = new Map<string, ClimateCacheEntry<ClimateDayRecord>>();
+  private readonly monthCache = new Map<string, ClimateCacheEntry<ClimateMonthResult>>();
+  private localRevision = 0;
+
+  private invalidateReadCache(): void {
+    this.localRevision++;
+    this.dayCache.clear();
+    this.monthCache.clear();
+  }
+
+  private async cacheRevision(): Promise<string> {
+    const external = this.context.readRevision ? await this.context.readRevision() : 'untracked';
+    return `${this.localRevision}:${external}`;
+  }
+
+  private readCache<T>(cache: Map<string, ClimateCacheEntry<T>>, key: string, revision: string): T | null {
+    const entry = cache.get(key);
+    if (!entry) return null;
+    if (entry.revision !== revision || entry.expiresAt <= Date.now()) {
+      cache.delete(key);
+      return null;
+    }
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry.value;
+  }
+
+  private writeCache<T>(cache: Map<string, ClimateCacheEntry<T>>, key: string, revision: string, value: T, limit: number): void {
+    cache.delete(key);
+    cache.set(key, { revision, expiresAt: Date.now() + CACHE_TTL_MS, value });
+    while (cache.size > limit) cache.delete(cache.keys().next().value!);
+  }
 
   constructor(
     private readonly storage: PluginStorageScope,
@@ -183,6 +237,7 @@ export class ClimateMapStore {
       captures: typeof config.sourceCaptures === 'boolean' ? config.sourceCaptures : this.sources.captures,
       memories: typeof config.sourceMemories === 'boolean' ? config.sourceMemories : this.sources.memories,
     };
+    this.invalidateReadCache();
   }
 
   private async resolveTz(explicit?: string): Promise<string> {
@@ -226,11 +281,13 @@ export class ClimateMapStore {
       this.timeZoneOverride = normalized;
       await this.storage.set(META_TIMEZONE_KEY, normalized, NS_META);
     }
+    this.invalidateReadCache();
     return this.getSettings();
   }
 
   setUndatedImportPolicy(policy: 'annotated' | 'include' | 'exclude'): void {
     this.undatedPolicy = policy;
+    this.invalidateReadCache();
   }
 
   getUndatedImportPolicy(): 'annotated' | 'include' | 'exclude' {
@@ -257,8 +314,9 @@ export class ClimateMapStore {
     return result;
   }
 
-  private saveStored(day: StoredClimateDay): Promise<void> {
-    return this.storage.set(day.date, day, NS_DAYS);
+  private async saveStored(day: StoredClimateDay): Promise<void> {
+    await this.storage.set(day.date, day, NS_DAYS);
+    this.invalidateReadCache();
   }
 
   /** Count real Mote items per local day across a date window (exact DST-aware UTC bounds). */
@@ -327,6 +385,7 @@ export class ClimateMapStore {
     const datedItems: Entry[] = [];
     const undatedItems: Entry[] = [];
     const seenCaptureIds = new Set<string>();
+    let totalEvidenceCount = 0;
 
     const needsCaptures = sources.notes || sources.calendar || sources.recordings || sources.chat || sources.captures;
     if (needsCaptures) {
@@ -335,12 +394,11 @@ export class ClimateMapStore {
         before,
         excludeActivityAndDeviceEvents: true,
         includeText: true,
-        limit: 10_000,
+        limit: 100_000,
       });
       let acceptedDated = 0;
       let acceptedUndated = 0;
       for (const row of captures) {
-        if (acceptedDated >= MAX_ACCEPTED_CAPTURES && acceptedUndated >= MAX_ACCEPTED_UNDATED) break;
         if (localDateKey(row.timestamp, timeZone) !== date) continue;
         const bucket = captureBucket(row.source, row.mime, row.contentRole);
         if (!sources[bucket]) continue;
@@ -348,6 +406,8 @@ export class ClimateMapStore {
         const basis = row.eventTimeBasis;
         const isUndated = basis === 'unknown';
         if (isUndated && this.undatedPolicy === 'exclude') continue;
+        totalEvidenceCount++;
+        seenCaptureIds.add(row.id);
         const treatAsBoundedUndated = isUndated && this.undatedPolicy === 'annotated';
         if (treatAsBoundedUndated && acceptedUndated >= MAX_ACCEPTED_UNDATED) continue;
         if (!treatAsBoundedUndated && acceptedDated >= MAX_ACCEPTED_CAPTURES) continue;
@@ -362,7 +422,6 @@ export class ClimateMapStore {
         const moodTag = row.mood ? ` [owner mood: ${row.mood}]` : '';
         const undatedTag = treatAsBoundedUndated ? ' [added on this date, original event date unknown]' : '';
 
-        seenCaptureIds.add(row.id);
         const entry: Entry = {
           sortTs: Date.parse(row.timestamp) || 0,
           item: { ref, kind, label, time, excerpt: excerpt || label, timeBasis: basis },
@@ -380,11 +439,12 @@ export class ClimateMapStore {
     }
 
     if (sources.chat) {
-      const turns = await this.context.queryConversationTurns({ after, before, limit: 2_000 });
+      const turns = await this.context.queryConversationTurns({ after, before, limit: 50_000 });
       let acceptedTurns = 0;
       for (const turn of turns) {
-        if (acceptedTurns >= MAX_ACCEPTED_TURNS) break;
         if (seenCaptureIds.has(turn.id) || localDateKey(turn.createdAt, timeZone) !== date) continue;
+        totalEvidenceCount++;
+        if (acceptedTurns >= MAX_ACCEPTED_TURNS) continue;
         const question = excerptOf(turn.question, 220);
         if (!question) continue;
         const time = localTimeHm(turn.createdAt, timeZone);
@@ -399,11 +459,12 @@ export class ClimateMapStore {
     }
 
     if (sources.memories) {
-      const memories = await this.context.queryHistoricalMemories({ after, before, limit: 2_000 });
+      const memories = await this.context.queryHistoricalMemories({ after, before, limit: 50_000 });
       let acceptedMemories = 0;
       for (const memory of memories) {
-        if (acceptedMemories >= MAX_ACCEPTED_MEMORIES) break;
         if (localDateKey(memory.eventIso, timeZone) !== date) continue;
+        totalEvidenceCount++;
+        if (acceptedMemories >= MAX_ACCEPTED_MEMORIES) continue;
         const title = excerptOf(memory.title, 60) || 'Memory';
         const statement = excerptOf(memory.statement, 220);
         if (!statement) continue;
@@ -424,11 +485,10 @@ export class ClimateMapStore {
     const promptSelection = [...datedItems.slice(0, promptBudgetDated), ...undatedItems.slice(0, MAX_ACCEPTED_UNDATED)];
     const evidenceBudgetDated = Math.max(0, 40 - Math.min(undatedItems.length, MAX_ACCEPTED_UNDATED));
     const evidenceSelection = [...datedItems.slice(0, evidenceBudgetDated), ...undatedItems.slice(0, MAX_ACCEPTED_UNDATED)];
-    const totalEvidenceCount = (await this.countEvidenceByDate(date, date, timeZone, sources)).get(date) ?? (datedItems.length + undatedItems.length);
     return {
       date,
       evidence: evidenceSelection.map(entry => entry.item),
-      totalEvidenceCount: Math.max(totalEvidenceCount, datedItems.length + undatedItems.length),
+      totalEvidenceCount,
       promptLines: promptSelection.map(entry => entry.promptLine),
     };
   }
@@ -462,26 +522,26 @@ export class ClimateMapStore {
   async getDay(date: string, timeZone?: string): Promise<ClimateDayRecord> {
     const settings = await this.getSettings(timeZone);
     const tz = normalizeTimeZone(timeZone ?? settings.timeZone);
+    const revision = await this.cacheRevision();
+    const key = `${tz}:${date}`;
+    const cached = this.readCache(this.dayCache, key, revision);
+    if (cached) return cached;
     const stored = await this.getStoredDay(date);
     const ctx = await this.gatherDayContext(date, tz, settings.sources);
-    if (!stored) return this.emptyRecord(date, ctx.totalEvidenceCount, ctx.evidence);
-    return this.storedRecord(stored, ctx.totalEvidenceCount, ctx.evidence);
+    const record = stored
+      ? this.storedRecord(stored, ctx.totalEvidenceCount, ctx.evidence)
+      : this.emptyRecord(date, ctx.totalEvidenceCount, ctx.evidence);
+    this.writeCache(this.dayCache, key, revision, record, DAY_CACHE_LIMIT);
+    return record;
   }
 
-  async getMonth(year: number, month: number, timeZone?: string): Promise<{
-    timeZone: string;
-    today: string;
-    days: ClimateDayRecord[];
-    counts: Record<ClimateWeather, number>;
-    recordedDays: number;
-    blankDays: number;
-    sunnyDays: number;
-    stormDays: number;
-    avgEnergy: number | null;
-    avgPressure: number | null;
-  }> {
+  async getMonth(year: number, month: number, timeZone?: string): Promise<ClimateMonthResult> {
     const settings = await this.getSettings(timeZone);
     const tz = normalizeTimeZone(timeZone ?? settings.timeZone);
+    const revision = await this.cacheRevision();
+    const key = `${tz}:${year}-${month}`;
+    const cached = this.readCache(this.monthCache, key, revision);
+    if (cached) return cached;
     const keys = monthDateKeys(year, month);
     const startDate = keys[0]!;
     const endDate = keys[keys.length - 1]!;
@@ -525,7 +585,7 @@ export class ClimateMapStore {
       return record;
     });
 
-    return {
+    const result: ClimateMonthResult = {
       timeZone: tz,
       today,
       days,
@@ -537,6 +597,8 @@ export class ClimateMapStore {
       avgEnergy: energyCount ? Math.round(energySum / energyCount) : null,
       avgPressure: pressureCount ? Math.round(pressureSum / pressureCount) : null,
     };
+    this.writeCache(this.monthCache, key, revision, result, MONTH_CACHE_LIMIT);
+    return result;
   }
 
   async getYear(year: number, timeZone?: string): Promise<{
@@ -690,13 +752,16 @@ export class ClimateMapStore {
     if (!existing || existing.weather === 'blank') {
       return this.getDay(date, timeZone);
     }
+    const settings = await this.getSettings(timeZone);
+    const tz = normalizeTimeZone(timeZone ?? settings.timeZone);
+    const ctx = await this.gatherDayContext(date, tz, settings.sources);
     const updated: StoredClimateDay = {
       ...existing,
       source: 'owner',
       updatedAt: new Date().toISOString(),
     };
     await this.saveStored(updated);
-    return this.getDay(date, timeZone);
+    return this.storedRecord(updated, ctx.totalEvidenceCount, ctx.evidence);
   }
 
   async saveInferredDay(
@@ -712,8 +777,12 @@ export class ClimateMapStore {
       activities: ClimateActivityItem[];
     },
     timeZone?: string,
+    dayContext?: DayContextSnapshot,
   ): Promise<ClimateDayRecord> {
+    const settings = await this.getSettings(timeZone);
+    const tz = normalizeTimeZone(timeZone ?? settings.timeZone);
     const existing = await this.getStoredDay(date);
+    const ctx = dayContext ?? await this.gatherDayContext(date, tz, settings.sources);
     const now = new Date().toISOString();
     const preserveOwnerNote = existing?.ownerNote ?? '';
     const source: ClimateRecordSource = inferred.weather === 'blank'
@@ -736,6 +805,6 @@ export class ClimateMapStore {
       updatedAt: now,
     };
     await this.saveStored(saved);
-    return this.getDay(date, timeZone);
+    return this.storedRecord(saved, ctx.totalEvidenceCount, ctx.evidence);
   }
 }

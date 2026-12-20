@@ -14,6 +14,7 @@ import {
 } from '../fact-stream.js';
 import { availableFileAttachmentSql, readableFileSql } from '../file-access.js';
 import { hydrateDerivedCaptureText, listAllShadowedIds } from '../ingest-adapters.js';
+import { ASSISTANT_REVISION, LIBRARY_REVISION, readProjectionRevision } from '../projection-revisions.js';
 
 export interface VisibleCaptureSummary {
   readonly id: string;
@@ -93,6 +94,7 @@ function memoryTouchesExcluded(memoryJson: string, excluded: ReadonlySet<string>
 export interface MoteContextPort {
   defaultTimeZone(explicit?: string): Promise<string>;
   excludedSourceIds(): Promise<readonly string[]>;
+  readRevision?(): Promise<string>;
   queryFacts(query?: FactStreamQuery): Promise<NormalizedFact[]>;
   queryDayFacts(query: FactDayQuery): Promise<FactDayResult>;
   durationFacts(args: { after: string; before: string }): Promise<DurationFact[]>;
@@ -196,6 +198,20 @@ export class MoteContextService extends Service implements MoteContextPort {
     return this.readExcluded();
   }
 
+  async readRevision(): Promise<string> {
+    const row = this.db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    const hasRevisions = this.hasTable('projection_revisions');
+    const localChanges = hasRevisions
+      ? 0
+      : Number((this.db.prepare('SELECT total_changes() AS changes').get() as { changes?: number } | undefined)?.changes ?? 0);
+    return [
+      Number(row?.data_version ?? 0),
+      hasRevisions ? readProjectionRevision(this.db, LIBRARY_REVISION) : 0,
+      hasRevisions ? readProjectionRevision(this.db, ASSISTANT_REVISION) : 0,
+      localChanges,
+    ].join(':');
+  }
+
   async queryFacts(query: FactStreamQuery = {}): Promise<NormalizedFact[]> {
     return this.facts.query(query);
   }
@@ -232,7 +248,7 @@ export class MoteContextService extends Service implements MoteContextPort {
     const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
     const includeText = args.includeText !== false;
     const clauses = this.visibleCaptureClauses(excludeActivity);
-    const params: (string | number)[] = [args.after, args.before];
+    const params: (string | number)[] = [args.after, args.before, args.after, args.after];
     if (excluded.length) {
       clauses.push(`COALESCE(json_extract(items.payload_json, '$.provenance.sourceId'), 'device:' || items.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
       params.push(...excluded);
@@ -245,8 +261,10 @@ export class MoteContextService extends Service implements MoteContextPort {
           json_extract(payload_json, '$.source') AS src, mime,
           json_extract(payload_json, '$.provenance.document.contentRole') AS content_role
         FROM items
-        WHERE COALESCE(context_end, context_at, occurred_at) >= ?
-          AND COALESCE(context_at, occurred_at) < ?
+        WHERE (
+          (COALESCE(context_at, occurred_at) >= ? AND COALESCE(context_at, occurred_at) < ?)
+          OR (COALESCE(context_at, occurred_at) < ? AND context_end >= ?)
+        )
           AND ${clauses.join(' AND ')}
         ORDER BY COALESCE(context_at, occurred_at) ASC
         LIMIT ?
@@ -275,8 +293,10 @@ export class MoteContextService extends Service implements MoteContextPort {
     const stmt = this.db.prepare(`
       SELECT id, COALESCE(context_at, occurred_at) AS ts, event_time_basis AS basis, mime, summary, payload_json AS json
       FROM items
-      WHERE COALESCE(context_end, context_at, occurred_at) >= ?
-        AND COALESCE(context_at, occurred_at) < ?
+      WHERE (
+        (COALESCE(context_at, occurred_at) >= ? AND COALESCE(context_at, occurred_at) < ?)
+        OR (COALESCE(context_at, occurred_at) < ? AND context_end >= ?)
+      )
         AND ${clauses.join(' AND ')}
       ORDER BY COALESCE(context_at, occurred_at) ASC
       LIMIT ?

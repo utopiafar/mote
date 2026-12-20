@@ -8,6 +8,7 @@ import { EXECUTION_POLICIES } from '../execution-policy.js';
 import { readBackgroundModelAuthorized } from '../fact-stream.js';
 import { moteText } from '../i18n.js';
 import { localDateKey, normalizeTimeZone, shiftDateKey } from './insight-dates.js';
+import type { DayContextSnapshot } from './climate-map/store.js';
 
 export const DEFAULT_INSIGHT_BACKFILL_DAYS = 30;
 export const DEFAULT_INSIGHT_INTERVAL_HOURS = 24;
@@ -89,6 +90,7 @@ export interface InsightAutoDayPlan {
   readonly evidenceIds: readonly string[];
   readonly ownerLocked?: boolean;
   readonly analyzed?: boolean;
+  readonly dayContext?: DayContextSnapshot;
 }
 
 export interface InsightAutoTarget {
@@ -102,6 +104,7 @@ export interface InsightAutoTarget {
     timeZone: string;
     modelProfileId?: string;
     evidenceIds: readonly string[];
+    dayContext?: DayContextSnapshot;
     signal: AbortSignal;
   }) => Promise<void>;
 }
@@ -142,6 +145,10 @@ const MAX_AUTOMATIC_RETRIES = 3;
 const DEFAULT_DIRTY_DEBOUNCE_MS = 2 * 60_000;
 const DEFAULT_RETRY_BACKOFF_MS = 60_000;
 
+function yieldTurn(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
 /** Shared ExecutionEngine-backed background auto-analyzer for insight plugins.
  * Runs strictly on the background lane with input-fingerprint dedup so
  * unchanged days never re-run and manual/background authorization stay cleanly separated. */
@@ -173,6 +180,7 @@ export class InsightAutoAnalyzer {
     this.now = options.now ?? (() => Date.now());
     this.dirtyDebounceMs = Math.max(0, options.dirtyDebounceMs ?? DEFAULT_DIRTY_DEBOUNCE_MS);
     this.retryBackoffMs = Math.max(1, options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS);
+    this.ensureSchema();
 
     this.disposeHandler = this.executor.register({
       kind: INSIGHT_AUTO_JOB_KIND,
@@ -212,6 +220,7 @@ export class InsightAutoAnalyzer {
             timeZone,
             modelProfileId: cfg.modelProfileId,
             evidenceIds: plan.evidenceIds,
+            dayContext: plan.dayContext,
             signal,
           });
           return { skipped: false, inputHash: plan.inputHash };
@@ -282,6 +291,9 @@ export class InsightAutoAnalyzer {
         retry_count INTEGER NOT NULL DEFAULT 0,
         next_retry_at INTEGER NOT NULL DEFAULT 0
       );
+      CREATE INDEX IF NOT EXISTS jobs_insight_auto_lookup
+        ON jobs(kind, json_extract(input, '$.pluginId'), json_extract(input, '$.date'))
+        WHERE kind = 'plugin.insight.analyze';
     `);
     this.schemaReady = true;
   }
@@ -453,6 +465,7 @@ export class InsightAutoAnalyzer {
     const dateStates = onlyUnscanned ? this.getDateStates(pluginId, dates) : new Map<string, InsightAutoDateState>();
 
     for (const date of [...new Set(dates)].slice(0, MAX_ENQUEUE_PER_SCAN)) {
+      await yieldTurn();
       if (this.closed || !target.isActive()) break;
       if (restrictBackfill && (date < earliest || date > today)) continue;
       const dateState = dateStates.get(date);
@@ -551,23 +564,28 @@ export class InsightAutoAnalyzer {
     const sorted = [...dates].sort();
     const rows = this.db.prepare(`
       SELECT id, state, input FROM jobs
-      WHERE kind = ? AND json_extract(input, '$.pluginId') = ?
+      WHERE kind = 'plugin.insight.analyze' AND json_extract(input, '$.pluginId') = ?
         AND json_extract(input, '$.date') BETWEEN ? AND ?
       ORDER BY rowid ASC
-    `).all(INSIGHT_AUTO_JOB_KIND, pluginId, sorted[0], sorted[sorted.length - 1]) as Array<{ id: string; state: string; input: string }>;
+    `).all(pluginId, sorted[0], sorted[sorted.length - 1]) as Array<{ id: string; state: string; input: string }>;
     const wanted = new Set(dates);
     const latest = new Map<string, { id: string; state: string }>();
     for (const row of rows) {
       const date = String((JSON.parse(row.input) as { date?: unknown }).date ?? '');
       if (wanted.has(date)) latest.set(date, { id: row.id, state: row.state });
     }
-    const hasRetries = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_insight_auto_retries'").get());
+    const failedIds = [...latest.values()].filter(step => step.state === 'failed').map(step => step.id);
+    const exhausted = new Set<string>();
+    if (failedIds.length) {
+      const retries = this.db.prepare(`
+        SELECT step_id FROM plugin_insight_auto_retries
+        WHERE retry_count >= ? AND step_id IN (${failedIds.map(() => '?').join(',')})
+      `).all(MAX_AUTOMATIC_RETRIES, ...failedIds) as Array<{ step_id: string }>;
+      for (const retry of retries) exhausted.add(retry.step_id);
+    }
     for (const [date, step] of latest) {
       if (step.state === 'waiting' || step.state === 'running') states.set(date, 'pending');
-      if (step.state === 'failed' && hasRetries) {
-        const retry = this.db.prepare('SELECT retry_count FROM plugin_insight_auto_retries WHERE step_id = ?').get(step.id) as { retry_count?: number } | undefined;
-        if (Number(retry?.retry_count ?? 0) >= MAX_AUTOMATIC_RETRIES) states.set(date, 'failed');
-      }
+      if (step.state === 'failed' && exhausted.has(step.id)) states.set(date, 'failed');
     }
     return states;
   }
