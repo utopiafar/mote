@@ -1,4 +1,5 @@
-import {gunzipSync} from 'node:zlib';
+import {gunzip} from 'node:zlib';
+import {promisify} from 'node:util';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {captureSchema,rangeSchema,type CaptureInput} from '@mote/shared';
@@ -7,6 +8,7 @@ import {StoreError} from '../evidence-store.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import {safeError} from '../diagnostics.js';
 import {CAPTURE_BATCH_MAX_BYTES} from '../capture-limits.js';
+import {yieldTurn} from '../event-loop-yield.js';
 import type {CaptureIntake,CommitAuthority,RequestAuthority,SourceIntake,SourceRepository} from './central-contracts.js';
 import type {CaptureC04Port,CapturePort,CapturePageQuery} from '../capture-storage.js';
 
@@ -34,17 +36,25 @@ export interface CaptureIntakePorts {
   readonly sources:SourceRepository;
 }
 
+const gunzipAsync=promisify(gunzip);
+
 /** The existing receipt format: recoverable intake, never processing readiness. */
-export function parseCaptureBundle(body:unknown):CaptureInput[]{
+export async function parseCaptureBundle(body:unknown):Promise<CaptureInput[]>{
   if(!Buffer.isBuffer(body))throw new StoreError('Capture bundle body must be gzip bytes');
   let inflated:Buffer;
-  try{inflated=gunzipSync(body,{maxOutputLength:CAPTURE_BATCH_MAX_BYTES});}
+  try{inflated=await gunzipAsync(body,{maxOutputLength:CAPTURE_BATCH_MAX_BYTES});}
   catch{throw new StoreError('Invalid capture bundle compression');}
   const text=inflated.toString('utf8');
   const lines=text.endsWith('\n')?text.slice(0,-1).split('\n'):text.split('\n');
   if(lines.length<1||lines.some(line=>line.length===0))throw new StoreError('Capture bundle JSONL is empty or contains empty lines');
-  try{return lines.map(line=>captureSchema.parse(JSON.parse(line)));}
-  catch(error){if(error instanceof z.ZodError)throw error;throw new StoreError('Invalid capture bundle JSONL');}
+  try{
+    const captures:CaptureInput[]=[];
+    for(let i=0;i<lines.length;i++){
+      captures.push(captureSchema.parse(JSON.parse(lines[i]!)));
+      if((i+1)%25===0&&i+1<lines.length)await yieldTurn();
+    }
+    return captures;
+  }catch(error){if(error instanceof z.ZodError)throw error;throw new StoreError('Invalid capture bundle JSONL');}
 }
 
 const unavailable=()=>new StoreError('Capture intake is unavailable',503);
@@ -92,7 +102,7 @@ export function createCaptureIntake(options:CaptureIntakeOptions,dependencies:Ca
       return reply.code(result.duplicate?200:201).send(result);
     });
     app.post('/api/captures/bundle',{bodyLimit:12*1024*1024},async req=>{
-      const captures=parseCaptureBundle(req.body),request=pin(req);
+      const captures=await parseCaptureBundle(req.body),request=pin(req);
       if(new Set(captures.map(input=>input.id)).size!==captures.length)throw new StoreError('Duplicate IDs in bundle');
       const committed=await bound().withCapture(request,captures,()=>captureIntake.captureSettled(captures,bound().captureCommit()));
       return {results:committed.map(item=>{if(item.result)return {...item.result,status:item.result.duplicate?200:201};const failure=safeError(item.error);return {id:item.id,status:failure.status,error:failure.category};})};

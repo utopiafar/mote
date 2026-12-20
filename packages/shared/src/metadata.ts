@@ -72,6 +72,7 @@ export const recordMetadataSchema = z.object({
   activityName:z.string().max(1000).optional(),
   screenWidth:z.number().int().positive().max(32768).optional(),
   screenHeight:z.number().int().positive().max(32768).optional(),
+  densityDpi:z.number().int().positive().max(2000).optional(),
   rawUiTree:rawUiTreeNodeSchema.optional(),
   captureObservation:z.object({id:z.string().uuid(),objectIndex:z.number().int().min(0).max(63).optional(),selected:z.object({duration:z.boolean(),screenshots:z.boolean(),structured:z.boolean()}).strict()}).strict().optional(),
   attachments: z.array(z.string().uuid()).max(10).optional(),

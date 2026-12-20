@@ -235,8 +235,10 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
   await routes.install(plugin.route);
   await plugin.build.enable();
   await app.ready();
+  t.mock.method(executor, 'tick', async () => {});
+  const retries = t.mock.method(executor, 'retry');
 
-  for (const date of ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-05', '2026-11-06']) {
+  for (const date of ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08']) {
     await insertCapture(store, date, `Generated evidence for ${date}`);
   }
   await plugin.store.saveInferredDay('2026-11-01', {
@@ -247,9 +249,19 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
   await plugin.store.upsertOwnerDay('2026-11-06', { weather: 'calm', ownerNote: 'Generated owner lock' }, 'UTC');
 
   const inputFor = (date: string) => ({ pluginId: CLIMATE_MAP_PLUGIN_ID, date, timeZone: 'UTC', inputHash: `fixture-${date}` });
+  const terminalStepIds = new Map<string, string>();
   executor.enqueue('generated-pending', 'plugin.insight.analyze', inputFor('2026-11-02'), { id: 'generated-pending-02' });
   executor.enqueue('generated-failed', 'plugin.insight.analyze', inputFor('2026-11-05'), { id: 'generated-failed-05' });
   executor.fail('generated-failed-05', 'generated_failure');
+  const terminalDates = ['2026-11-07', '2026-11-08'];
+  assert.deepEqual((await analyzer.ensureDates(CLIMATE_MAP_PLUGIN_ID, terminalDates)).queuedDates, terminalDates);
+  const autoJobs = executor.list({ kind: 'plugin.insight.analyze', limit: 100 }).items;
+  for (const [date, state] of [['2026-11-07', 'superseded'], ['2026-11-08', 'cancelled']] as const) {
+    const stepId = autoJobs.find(step => step.input.date === date)!.id;
+    terminalStepIds.set(date, stepId);
+    if (state === 'cancelled') executor.cancel(stepId);
+    else store.db.prepare("UPDATE jobs SET state='superseded' WHERE id=?").run(stepId);
+  }
   await analyzer.ensureDates(CLIMATE_MAP_PLUGIN_ID, ['2026-11-04']);
   store.db.prepare('INSERT INTO plugin_insight_auto_retries(step_id, retry_count, next_retry_at) VALUES(?,?,0)').run('generated-failed-05', 3);
 
@@ -282,15 +294,19 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
 
   configured = true;
   const first = (await app.inject({ method: 'POST', url: '/api/climate-map/month/ensure', payload: { year: 2026, month: 11 } })).json() as ClimateMonthEnsureResponse;
-  assert.deepEqual(first.queuedDates, ['2026-11-03']);
+  assert.deepEqual(first.queuedDates, ['2026-11-03', '2026-11-07', '2026-11-08']);
   assert.deepEqual(first.pendingDates, ['2026-11-02']);
   assert.equal(first.alreadyAnalyzed, 2, 'analyzed and owner-locked days are not requeued');
   assert.equal(first.modelAuthorized, true);
+  for (const date of ['2026-11-07', '2026-11-08']) {
+    const stepId = terminalStepIds.get(date)!;
+    assert.ok(retries.mock.calls.some(call => call.arguments[0] === stepId && call.arguments[1] === false), `${date} retries ${stepId}`);
+    assert.equal(executor.get(stepId)?.state, 'waiting');
+  }
   const jobCount = store.db.prepare('SELECT COUNT(*) AS count FROM jobs').get()?.count;
   const second = (await app.inject({ method: 'POST', url: '/api/climate-map/month/ensure', payload: { year: 2026, month: 11 } })).json() as ClimateMonthEnsureResponse;
   assert.deepEqual(second.queuedDates, []);
-  assert.ok(second.pendingDates.includes('2026-11-02'));
-  assert.ok(second.pendingDates.includes('2026-11-03'));
+  for (const date of ['2026-11-02', '2026-11-03', '2026-11-07', '2026-11-08']) assert.ok(second.pendingDates.includes(date));
   assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM jobs').get()?.count, jobCount, 'repeated ensure never duplicates jobs');
 });
 

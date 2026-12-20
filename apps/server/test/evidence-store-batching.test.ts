@@ -108,3 +108,25 @@ test('EvidenceStore batches record hydration and preview blob sizes in O(1) SQL 
   assert.ok(item.sizeBytes>=png.length);
  }
 });
+
+test('large ingest uses 25-record transactions, yields and remains idempotent',async t=>{
+ const store=tempStore(t);
+ const inputs=Array.from({length:51},(_,index)=>({
+  id:randomUUID(),deviceId:'fixture-device',deviceName:'Fixture',platform:'import',source:'note',
+  capturedAt:new Date(Date.UTC(2026,8,21,1,0,index)).toISOString(),durationMs:0,ocrText:`Generated chunked note ${index}`,
+ }));
+ const exec=store.db.exec.bind(store.db);
+ let transactions=0;
+ store.db.exec=((sql:string)=>{if(sql==='BEGIN IMMEDIATE')transactions++;return exec(sql);}) as typeof store.db.exec;
+ let yielded=false;
+ const immediate=setImmediate(()=>{yielded=true;});
+ const first=await store.ingestBatch(inputs);
+ assert.equal(first.every(result=>!result.duplicate),true);
+ assert.equal(transactions,3);
+ assert.equal(yielded,true,'a scheduled callback runs during ingest');
+ assert.equal(store.stats().captures,51);
+ const replay=await store.ingestBatch(inputs);
+ assert.equal(replay.every(result=>result.duplicate),true);
+ assert.equal(store.stats().captures,51);
+ clearImmediate(immediate);
+});

@@ -20,10 +20,13 @@ test('capture metadata accepts bounded Android app, screen and recursive raw UI 
     id:'00000000-0000-4000-8000-000000000001',deviceId:'android-fixture',deviceName:'Generated Phone',platform:'android',source:'screen',
     capturedAt:'2026-12-19T04:00:00.000Z',durationMs:0,appId:'fixture.reader',appName:'Fixture Reader',ocrText:'Generated title',
     privacy:{excluded:false,redacted:false,mode:'local',collection:'content'},
-    metadata:{version:1,observedAt:'2026-12-19T04:00:00.000Z',collector:{method:'accessibility'},appVersionName:'1.2.3',appVersionCode:10203,activityName:'fixture.ReaderActivity',screenWidth:1080,screenHeight:2400,rawUiTree},
+    metadata:{version:1,observedAt:'2026-12-19T04:00:00.000Z',collector:{method:'accessibility'},appVersionName:'1.2.3',appVersionCode:10203,activityName:'fixture.ReaderActivity',screenWidth:1080,screenHeight:2400,densityDpi:440,rawUiTree},
   };
   const parsed=captureSchema.parse(input);
   assert.equal(parsed.metadata?.appVersionCode,10203);
+  assert.equal(parsed.metadata?.densityDpi,440);
+  assert.equal(captureSchema.safeParse({...input,metadata:{...input.metadata,densityDpi:0}}).success,false);
+  assert.equal(captureSchema.safeParse({...input,metadata:{...input.metadata,unknownStageZeroField:true}}).success,false);
   assert.equal(parsed.metadata?.rawUiTree?.children?.[0]?.viewId,'title');
 });
 
