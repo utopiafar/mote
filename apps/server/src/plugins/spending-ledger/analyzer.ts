@@ -2,9 +2,105 @@ import { z } from 'zod';
 import type { QueryInput } from '@mote/agent';
 import type { QueryResult } from '@mote/shared';
 import { SPENDING_CATEGORIES } from '@mote/shared/spending-ledger';
+import { isBackgroundWorkerEnabled, isDiskSqlitePath, type SpendingDayBatchPlanWire } from '../../background-worker-protocol.js';
+import type { BackgroundWorkerRunner } from '../../background-worker-runner.js';
 import type { NormalizedFact } from '../../fact-stream.js';
 import { extractJsonObject, localTimeHm } from '../insight-dates.js';
 import type { SpendingEntryDraft } from './store.js';
+
+export interface SpendingWorkerOptions {
+  readonly dbPath?: string;
+  readonly worker?: BackgroundWorkerRunner;
+  readonly getExcludedSourceIds?: () => readonly string[];
+}
+
+/** Execute `spending-ledger` single-day fact gathering in the isolated background
+ * worker SQLite WAL connection when enabled on a disk DB, falling back inline otherwise. */
+export async function gatherSpendingDayOffThread(input: {
+  readonly date: string;
+  readonly timeZone: string;
+  readonly undatedImportPolicy: 'annotated' | 'exclude';
+  readonly workerOptions?: SpendingWorkerOptions;
+  readonly signal?: AbortSignal;
+  readonly fallback: () => Promise<NormalizedFact[]>;
+}): Promise<{ readonly facts: NormalizedFact[]; readonly threadId: number }> {
+  const opts = input.workerOptions;
+  if (
+    opts?.worker &&
+    !opts.worker.isClosed &&
+    isBackgroundWorkerEnabled() &&
+    isDiskSqlitePath(opts.dbPath)
+  ) {
+    try {
+      const res = await opts.worker.run(
+        {
+          type: 'insight.gatherSpendingDay',
+          dbPath: opts.dbPath,
+          date: input.date,
+          timeZone: input.timeZone,
+          undatedImportPolicy: input.undatedImportPolicy,
+          excludedSourceIds: [...(opts.getExcludedSourceIds?.() ?? [])],
+          maxDated: 200,
+          maxUndated: input.undatedImportPolicy === 'exclude' ? 0 : 8,
+        },
+        { signal: input.signal },
+      );
+      return { facts: res.facts, threadId: res.threadId };
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      // Fall back smoothly to main-thread gathering if the worker is restarting or closing.
+    }
+  }
+  return { facts: await input.fallback(), threadId: 0 };
+}
+
+/** Batch-plan up to 31 spending-ledger dates inside one isolated worker transaction
+ * so background `scanDates` never blocks the HTTP main thread on SQLite scans. */
+export async function planSpendingBatchOffThread(input: {
+  readonly pluginId: string;
+  readonly dates: readonly string[];
+  readonly timeZone: string;
+  readonly undatedImportPolicy: 'annotated' | 'exclude';
+  readonly minAmount: number;
+  readonly onlyUnscanned: boolean;
+  readonly maxAutomaticRetries: number;
+  readonly workerOptions?: SpendingWorkerOptions;
+  readonly signal?: AbortSignal;
+}): Promise<{ readonly plans: SpendingDayBatchPlanWire[]; readonly threadId: number } | undefined> {
+  const opts = input.workerOptions;
+  if (
+    !opts?.worker ||
+    opts.worker.isClosed ||
+    !isBackgroundWorkerEnabled() ||
+    !isDiskSqlitePath(opts.dbPath)
+  ) {
+    return undefined;
+  }
+  try {
+    const res = await opts.worker.run(
+      {
+        type: 'insight.planSpendingBatch',
+        dbPath: opts.dbPath,
+        pluginId: input.pluginId,
+        dates: [...input.dates],
+        timeZone: input.timeZone,
+        undatedImportPolicy: input.undatedImportPolicy,
+        minAmount: input.minAmount,
+        excludedSourceIds: [...(opts.getExcludedSourceIds?.() ?? [])],
+        onlyUnscanned: input.onlyUnscanned,
+        maxAutomaticRetries: input.maxAutomaticRetries,
+        includeFacts: false,
+        maxDated: 200,
+        maxUndated: input.undatedImportPolicy === 'exclude' ? 0 : 8,
+      },
+      { signal: input.signal },
+    );
+    return { plans: res.plans, threadId: res.threadId };
+  } catch (error) {
+    if (input.signal?.aborted) throw error;
+    return undefined;
+  }
+}
 
 export type SpendingModelRunner = (input: {
   date: string;

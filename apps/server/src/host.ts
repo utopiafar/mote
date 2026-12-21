@@ -102,6 +102,9 @@ import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
+import {resolveDiskSqlitePath} from './background-worker-protocol.js';
+import {BackgroundWorkerRunner} from './background-worker-runner.js';
+import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
@@ -960,12 +963,23 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     }
     return query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
   };
+  const bgWorkerDbPath=dependencies?.backgroundWorker!==false?resolveDiskSqlitePath(store.db):undefined;
+  const backgroundWorker=bgWorkerDbPath
+    ?new BackgroundWorkerRunner({name:'mote-background-worker',maxWorkers:1,idleTimeoutMs:120_000})
+    :undefined;
+  if(backgroundWorker){
+    executor.attachBackgroundWorker(backgroundWorker);
+    resources.defer(async()=>{await backgroundWorker.close();});
+  }
+  resources.defer(()=>shutdownVectorWorkerPool());
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
     db:store.db,
     executor,
     isModelConfigured:()=>agent.configured,
     isBackgroundAuthorized:isBackgroundModelAuthorized,
     enabled:dependencies?.backgroundWorker!==false,
+    worker:backgroundWorker,
+    dbPath:bgWorkerDbPath,
   });
   resources.beforeClose(()=>insightAutoAnalyzer.close());
   const notifyInsightCaptures=(ids:readonly string[])=>{
@@ -1009,7 +1023,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   for(const insightPlugin of [
     createClimateMapHostPlugin(),
     createBrowsingFootprintHostPlugin(),
-    createSpendingLedgerHostPlugin(),
+    createSpendingLedgerHostPlugin(true,backgroundWorker?{dbPath:bgWorkerDbPath,worker:backgroundWorker,getExcludedSourceIds}:undefined),
     createTimeAllocationHostPlugin(),
   ]){
     pluginCenter.registerPlugin(insightPlugin.build);
@@ -1129,7 +1143,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
   startDispatch();
-  return {app,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

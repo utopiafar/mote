@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ProviderFailure, type PluginConfigurationField } from '@mote/shared';
 import { BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS } from '../background-model-authorization.js';
+import { resolveDiskSqlitePath } from '../background-worker-protocol.js';
+import { BackgroundWorkerRunner, type BackgroundWorkerStats } from '../background-worker-runner.js';
+import { yieldTurn } from '../event-loop-yield.js';
 import { ExecutionEngine, ExecutionFailure } from '../execution-engine.js';
 import { EXECUTION_POLICIES } from '../execution-policy.js';
 import { readBackgroundModelAuthorized } from '../fact-stream.js';
@@ -91,6 +94,13 @@ export interface InsightAutoDayPlan {
   readonly ownerLocked?: boolean;
   readonly analyzed?: boolean;
   readonly dayContext?: DayContextSnapshot;
+  readonly planData?: unknown;
+}
+
+export interface InsightAutoBatchPlan extends InsightAutoDayPlan {
+  readonly date: string;
+  readonly alreadyAnalyzed?: boolean;
+  readonly skippedState?: InsightAutoDateState;
 }
 
 export interface InsightAutoTarget {
@@ -99,12 +109,18 @@ export interface InsightAutoTarget {
   readonly getAutoConfig: () => CommonInsightAutoConfig;
   readonly resolveTimeZone: () => Promise<string> | string;
   readonly planDay: (date: string, timeZone: string) => Promise<InsightAutoDayPlan> | InsightAutoDayPlan;
+  readonly planBatch?: (
+    dates: readonly string[],
+    timeZone: string,
+    context: { readonly onlyUnscanned: boolean; readonly maxAutomaticRetries: number },
+  ) => Promise<readonly InsightAutoBatchPlan[] | undefined>;
   readonly runAutoDay: (input: {
     date: string;
     timeZone: string;
     modelProfileId?: string;
     evidenceIds: readonly string[];
     dayContext?: DayContextSnapshot;
+    planData?: unknown;
     signal: AbortSignal;
   }) => Promise<void>;
 }
@@ -128,6 +144,8 @@ export interface InsightAutoAnalyzerOptions {
   readonly startupDelayMs?: number;
   readonly dirtyDebounceMs?: number;
   readonly retryBackoffMs?: number;
+  readonly worker?: BackgroundWorkerRunner;
+  readonly dbPath?: string;
 }
 
 export type InsightAutoDateState = 'pending' | 'failed';
@@ -145,10 +163,6 @@ const MAX_AUTOMATIC_RETRIES = 3;
 const DEFAULT_DIRTY_DEBOUNCE_MS = 2 * 60_000;
 const DEFAULT_RETRY_BACKOFF_MS = 60_000;
 
-function yieldTurn(): Promise<void> {
-  return new Promise(resolve => setImmediate(resolve));
-}
-
 /** Shared ExecutionEngine-backed background auto-analyzer for insight plugins.
  * Runs strictly on the background lane with input-fingerprint dedup so
  * unchanged days never re-run and manual/background authorization stay cleanly separated. */
@@ -163,6 +177,9 @@ export class InsightAutoAnalyzer {
   private readonly disposeHandler: () => Promise<void>;
   private readonly dirtyDebounceMs: number;
   private readonly retryBackoffMs: number;
+  private readonly dbPath: string | undefined;
+  private readonly injectedWorker: BackgroundWorkerRunner | undefined;
+  private ownedWorker: BackgroundWorkerRunner | undefined;
   private readonly dirtyDates = new Map<string, Set<string>>();
   private readonly dirtyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -180,6 +197,8 @@ export class InsightAutoAnalyzer {
     this.now = options.now ?? (() => Date.now());
     this.dirtyDebounceMs = Math.max(0, options.dirtyDebounceMs ?? DEFAULT_DIRTY_DEBOUNCE_MS);
     this.retryBackoffMs = Math.max(1, options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS);
+    this.injectedWorker = options.worker;
+    this.dbPath = resolveDiskSqlitePath(options.db, options.dbPath);
     this.ensureSchema();
 
     this.disposeHandler = this.executor.register({
@@ -221,6 +240,7 @@ export class InsightAutoAnalyzer {
             modelProfileId: cfg.modelProfileId,
             evidenceIds: plan.evidenceIds,
             dayContext: plan.dayContext,
+            planData: plan.planData,
             signal,
           });
           return { skipped: false, inputHash: plan.inputHash };
@@ -449,6 +469,76 @@ export class InsightAutoAnalyzer {
     return this.scanDates(pluginId, dates, false, true);
   }
 
+  private getWorker(): BackgroundWorkerRunner | undefined {
+    if (this.closed || !this.dbPath) return undefined;
+    if (this.injectedWorker && !this.injectedWorker.isClosed) return this.injectedWorker;
+    if (this.injectedWorker) return undefined;
+    if (!this.ownedWorker || this.ownedWorker.isClosed) {
+      this.ownedWorker = new BackgroundWorkerRunner({
+        name: 'insight-auto-worker',
+        maxWorkers: 1,
+        idleTimeoutMs: 60_000,
+      });
+    }
+    return this.ownedWorker;
+  }
+
+  getWorkerDiagnostics(): { readonly dbPath: string | null; readonly stats: BackgroundWorkerStats | null } {
+    const worker = this.injectedWorker ?? this.ownedWorker;
+    return {
+      dbPath: this.dbPath ?? null,
+      stats: worker ? worker.stats() : null,
+    };
+  }
+
+  private async enqueuePlannedDay(
+    pluginId: string,
+    date: string,
+    timeZone: string,
+    today: string,
+    onlyUnscanned: boolean,
+    plan: InsightAutoDayPlan & { readonly alreadyAnalyzed?: boolean },
+    queuedDates: string[],
+    pendingDates: string[],
+  ): Promise<'analyzed' | 'queued' | 'pending' | 'skipped'> {
+    if (!plan.hasEvidence) return 'skipped';
+    if (plan.ownerLocked || (onlyUnscanned && plan.analyzed) || plan.alreadyAnalyzed) {
+      return 'analyzed';
+    }
+    if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) {
+      return 'analyzed';
+    }
+    const digest = createHash('sha256').update(`${pluginId}:${date}:${plan.inputHash}`).digest('hex').slice(0, 24);
+    const stepId = `insight-auto:${digest}`;
+    const existing = this.executor.get(stepId);
+    if (existing?.state === 'waiting' || existing?.state === 'running') {
+      pendingDates.push(date);
+      return 'pending';
+    }
+    if (existing?.state === 'superseded' || existing?.state === 'cancelled') {
+      this.executor.retry(stepId, false);
+      queuedDates.push(date);
+      return 'queued';
+    }
+    if (existing?.state === 'succeeded' || existing && existing.state !== 'failed') return 'skipped';
+    if (existing?.state === 'failed') {
+      const retry = await this.retryFailedStep(pluginId, date, stepId);
+      if (retry === 'queued') {
+        queuedDates.push(date);
+        return 'queued';
+      }
+      return 'skipped';
+    }
+    this.executor.enqueue(
+      `insight-auto:${pluginId}:${today}`,
+      INSIGHT_AUTO_JOB_KIND,
+      { pluginId, date, timeZone, inputHash: plan.inputHash },
+      { id: stepId },
+    );
+    queuedDates.push(date);
+    return 'queued';
+  }
+
   private async scanDates(pluginId: string, dates: readonly string[], restrictBackfill: boolean, onlyUnscanned = false): Promise<InsightAutoEnsureResult> {
     const target = this.targets.get(pluginId);
     const modelAuthorized = this.isModelConfigured() && this.isBackgroundAuthorized();
@@ -462,12 +552,41 @@ export class InsightAutoAnalyzer {
     const queuedDates: string[] = [];
     const pendingDates: string[] = [];
     let alreadyAnalyzed = 0;
-    const dateStates = onlyUnscanned ? this.getDateStates(pluginId, dates) : new Map<string, InsightAutoDateState>();
 
-    for (const date of [...new Set(dates)].slice(0, MAX_ENQUEUE_PER_SCAN)) {
+    const candidateDates = [...new Set(dates)]
+      .slice(0, MAX_ENQUEUE_PER_SCAN)
+      .filter(date => !restrictBackfill || (date >= earliest && date <= today));
+    if (!candidateDates.length) {
+      return { queuedDates, pendingDates, alreadyAnalyzed, modelAuthorized };
+    }
+
+    if (target.planBatch) {
+      const batchPlans = await target.planBatch(candidateDates, timeZone, {
+        onlyUnscanned,
+        maxAutomaticRetries: MAX_AUTOMATIC_RETRIES,
+      });
+      if (batchPlans) {
+        for (const plan of batchPlans) {
+          await yieldTurn();
+          if (this.closed || !target.isActive()) break;
+          if (plan.skippedState === 'pending') {
+            pendingDates.push(plan.date);
+            continue;
+          }
+          if (plan.skippedState === 'failed') continue;
+          const outcome = await this.enqueuePlannedDay(pluginId, plan.date, timeZone, today, onlyUnscanned, plan, queuedDates, pendingDates);
+          if (outcome === 'analyzed') alreadyAnalyzed++;
+        }
+        if (queuedDates.length) void this.executor.tick().catch(() => {});
+        return { queuedDates, pendingDates, alreadyAnalyzed, modelAuthorized };
+      }
+    }
+
+    const dateStates = onlyUnscanned ? await this.getDateStatesAsync(pluginId, candidateDates) : new Map<string, InsightAutoDateState>();
+
+    for (const date of candidateDates) {
       await yieldTurn();
       if (this.closed || !target.isActive()) break;
-      if (restrictBackfill && (date < earliest || date > today)) continue;
       const dateState = dateStates.get(date);
       if (dateState === 'pending') {
         pendingDates.push(date);
@@ -475,40 +594,8 @@ export class InsightAutoAnalyzer {
       }
       if (dateState === 'failed') continue;
       const plan = await target.planDay(date, timeZone);
-      if (!plan.hasEvidence) continue;
-      if (plan.ownerLocked || onlyUnscanned && plan.analyzed) {
-        alreadyAnalyzed++;
-        continue;
-      }
-      if (this.isHashAnalyzed(pluginId, date, plan.inputHash)) {
-        alreadyAnalyzed++;
-        continue;
-      }
-      const digest = createHash('sha256').update(`${pluginId}:${date}:${plan.inputHash}`).digest('hex').slice(0, 24);
-      const stepId = `insight-auto:${digest}`;
-      const existing = this.executor.get(stepId);
-      if (existing?.state === 'waiting' || existing?.state === 'running') {
-        pendingDates.push(date);
-        continue;
-      }
-      if (existing?.state === 'superseded' || existing?.state === 'cancelled') {
-        this.executor.retry(stepId, false);
-        queuedDates.push(date);
-        continue;
-      }
-      if (existing?.state === 'succeeded' || existing && existing.state !== 'failed') continue;
-      if (existing?.state === 'failed') {
-        const retry = await this.retryFailedStep(pluginId, date, stepId);
-        if (retry === 'queued') queuedDates.push(date);
-        continue;
-      }
-      this.executor.enqueue(
-        `insight-auto:${pluginId}:${today}`,
-        INSIGHT_AUTO_JOB_KIND,
-        { pluginId, date, timeZone, inputHash: plan.inputHash },
-        { id: stepId },
-      );
-      queuedDates.push(date);
+      const outcome = await this.enqueuePlannedDay(pluginId, date, timeZone, today, onlyUnscanned, plan, queuedDates, pendingDates);
+      if (outcome === 'analyzed') alreadyAnalyzed++;
     }
     if (queuedDates.length) void this.executor.tick().catch(() => {});
     return { queuedDates, pendingDates, alreadyAnalyzed, modelAuthorized };
@@ -556,6 +643,28 @@ export class InsightAutoAnalyzer {
     }, Math.max(0, at - this.now()));
     timer.unref();
     this.retryTimers.set(stepId, timer);
+  }
+
+  async getDateStatesAsync(pluginId: string, dates: readonly string[]): Promise<ReadonlyMap<string, InsightAutoDateState>> {
+    if (!dates.length) return new Map();
+    if (this.injectedWorker || dates.length > 2) {
+      const worker = this.getWorker();
+      if (worker && this.dbPath) {
+        try {
+          const res = await worker.run({
+            type: 'insight.getDateStates',
+            dbPath: this.dbPath,
+            pluginId,
+            dates: [...dates],
+            maxAutomaticRetries: MAX_AUTOMATIC_RETRIES,
+          });
+          return new Map(res.states);
+        } catch {
+          // Fall back smoothly to inline query if the worker is shutting down or unavailable.
+        }
+      }
+    }
+    return this.getDateStates(pluginId, dates);
   }
 
   getDateStates(pluginId: string, dates: readonly string[]): ReadonlyMap<string, InsightAutoDateState> {
@@ -608,5 +717,10 @@ export class InsightAutoAnalyzer {
     this.dirtyDates.clear();
     this.targets.clear();
     await this.disposeHandler();
+    if (this.ownedWorker) {
+      const worker = this.ownedWorker;
+      this.ownedWorker = undefined;
+      await worker.close();
+    }
   }
 }
