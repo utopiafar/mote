@@ -34,12 +34,14 @@ if(existsSync(pidPath)) {
 }
 writeFileSync(pidPath,String(process.pid),{mode:0o600,flag:'wx'});
 process.on('exit',()=>{try{if(existsSync(pidPath)&&readFileSync(pidPath,'utf8').trim()===String(process.pid))unlinkSync(pidPath);}catch{/* Never print a filesystem exception containing private paths. */}});
-const {app}=await buildApp({...selected,privateCredential:bootstrap.owner},{...options.dependencies,backgroundWorker:true,configService});
+const {app,startBackgroundWork}=await buildApp({...selected,privateCredential:bootstrap.owner},{...options.dependencies,backgroundWorker:true,deferBackgroundStart:options.dependencies?.deferBackgroundStart??true,configService});
 app.addHook('onSend',async(req,reply,payload)=>{if(req.routeOptions.url==='/api/health')reply.header('X-Mote-Runtime-Instance',instanceId);return payload;});
 let closing=false;
+let backgroundStartTimer:ReturnType<typeof setTimeout>|undefined;
 const signals=['SIGTERM','SIGINT'] as const;
 const shutdown=async()=>{
   if(closing)return;closing=true;
+  if(backgroundStartTimer){clearTimeout(backgroundStartTimer);backgroundStartTimer=undefined;}
   try{
     await app.close();
     // HTTP can already serve requests while the runtime locator is being
@@ -57,6 +59,13 @@ const starting=(async()=>{
   if(!address||typeof address==='string')throw Error('Invalid server listener');
   await writeRuntimeListener(configFile,{version:1,pid:process.pid,port:address.port,address:address.address,instanceId});
   console.info(JSON.stringify({event:'server.listening',port:address.port,tokenConfigured:true}));
+  if(!closing){
+    backgroundStartTimer=setTimeout(()=>{
+      backgroundStartTimer=undefined;
+      if(!closing)startBackgroundWork();
+    },1500);
+    backgroundStartTimer.unref?.();
+  }
 })();
 try{await starting;}catch(error){
   if(!closing)for(const signal of signals)process.off(signal,shutdown);
