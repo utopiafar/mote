@@ -270,6 +270,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
     ensureParser('application/pdf',SYNC_BLOB_MAX_BYTES);
     ensureParser(/^image\//i,SYNC_BLOB_MAX_BYTES);
     ensureParser(/^audio\//i,SYNC_BLOB_MAX_BYTES);
+    app.get('/api/sync/endpoints',async req=>{
+      current();pin(req);context.requireOwner(req);
+      return {serverVersion:options.serverVersion,lanUrls:lanUrls(app)};
+    });
     app.head('/api/sync/blobs/:sha256',async(req,reply)=>{
       const sha256=blobSha256Schema.parse((req.params as {sha256:string}).sha256);
       pin(req);context.requireOwner(req);

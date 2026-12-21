@@ -195,6 +195,18 @@ test('simulated internal failures log per-item diagnostics without blocking sibl
   }
 });
 
+test('GET /api/sync/endpoints requires owner auth and returns serverVersion and lanUrls',async t=>{
+  const node=await fixture(t);
+  const unauth=await node.app.inject({method:'GET',url:'/api/sync/endpoints'});
+  assert.equal(unauth.statusCode,401);
+  const ok=await node.app.inject({method:'GET',url:'/api/sync/endpoints',headers:auth()});
+  assert.equal(ok.statusCode,200,ok.body);
+  const body=ok.json() as {serverVersion:string;lanUrls:string[]};
+  assert.equal(typeof body.serverVersion,'string');
+  assert.ok(body.serverVersion.length>0);
+  assert.ok(Array.isArray(body.lanUrls));
+});
+
 test('sync batch ingest benchmark keeps 100-item p95 under 150ms',{timeout:120_000},async t=>{
   const node=await fixture(t);
   const percentile=(values:number[],p:number)=>{const sorted=[...values].sort((a,b)=>a-b);return sorted[Math.min(sorted.length-1,Math.ceil(p*sorted.length)-1)];};
