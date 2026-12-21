@@ -199,6 +199,26 @@ export function recordDailyCaptureInserted(db:DatabaseSync,id:string):void{
   changeCapture(db,undefined,readCapture(db,id));
 }
 
+/** Batch insert path: one finishIncremental per time zone instead of one per item,
+ * so projectionRevision (four full-table aggregates) runs once instead of N times. */
+export function recordDailyCapturesInserted(db:DatabaseSync,ids:Iterable<string>):void{
+  const zones=timeZones(db);
+  if(zones.length===0)return;
+  const rows:CaptureRow[]=[];
+  for(const id of new Set(ids)){
+    const row=readCapture(db,id);
+    if(row)rows.push(row);
+  }
+  if(rows.length===0)return;
+  for(const timeZone of zones){
+    for(const row of rows){
+      const projection=captureProjection(row,timeZone);
+      if(projection)applyDelta(db,timeZone,projection,1);
+    }
+    finishIncremental(db,timeZone);
+  }
+}
+
 export function recordDailyCaptureUpdated(db:DatabaseSync,id:string,before:CaptureRow|undefined):void{
   changeCapture(db,before,readCapture(db,id));
 }

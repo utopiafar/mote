@@ -452,7 +452,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const heads=hasTable('connector_sync_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS d FROM connector_sync_state WHERE kind='source_head'").get() as {c:number;d:number}:{c:0,d:0};
     const mats=hasTable('material_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(SUM(CASE WHEN current=0 THEN 1 ELSE 0 END),0) AS r,COALESCE(MAX(updated_at),'') AS u FROM material_state WHERE kind='material_head'").get() as {c:number;r:number;u:string}:{c:0,r:0,u:''};
     const ctx=hasTable('context_annotations')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(updated_at),'') AS u FROM context_annotations").get() as {c:number;u:string}:{c:0,u:''};
-    const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.privacy.excluded')=1").get() as {c:number;m:string};
+    const excl=db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(id),'') AS m FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND privacy_excluded=1").get() as {c:number;m:string};
     const files=hasTable('file_control_state')?db.prepare("SELECT COUNT(*) AS c,COALESCE(MAX(rowid),0) AS r FROM file_control_state WHERE kind='file_version'").get() as {c:number;r:number}:{c:0,r:0};
     const revocations=hasTable('memory_provider_evidence_revocations')?Number((db.prepare('SELECT COUNT(*) AS c FROM memory_provider_evidence_revocations').get() as {c:number}).c):0;
     const memberKey=members?[...members.personIds].sort().join(',')+'|'+[...members.matterEvidenceIds].sort().join(','):'';

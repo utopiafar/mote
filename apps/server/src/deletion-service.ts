@@ -421,7 +421,7 @@ export class DeletionService {
             }
           }
           if (hasPayloadCol) {
-            for (const r of this.db.prepare("SELECT id FROM items WHERE json_extract(payload_json,'$.provenance.sourceId') IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ id: string }>) {
+            for (const r of this.db.prepare("SELECT id FROM items WHERE source_id IN (SELECT value FROM json_each(?))").all(srcJson) as Array<{ id: string }>) {
               captureIdSet.add(r.id);
             }
           }

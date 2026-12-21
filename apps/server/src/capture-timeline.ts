@@ -40,10 +40,10 @@ export class CaptureTimeline {
   digest.update(String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled??''));
   // An excluded app can still be a real A → B → A session boundary.
   const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
-  for(const row of this.store.db.prepare(`SELECT id,occurred_at AS captured_at,COALESCE(json_extract(payload_json,'$.appId'),'') AS app_id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.source')='screen' AND occurred_at>=? AND occurred_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id`).iterate(...screenArgs))digest.update(JSON.stringify(row));
+  for(const row of this.store.db.prepare(`SELECT id,occurred_at AS captured_at,COALESCE(json_extract(payload_json,'$.appId'),'') AS app_id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND capture_source='screen' AND occurred_at>=? AND occurred_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id`).iterate(...screenArgs))digest.update(JSON.stringify(row));
   const revision=digest.digest('hex'),days=dayBuckets(range.after,range.before,timeZone),dayValues=days.flatMap(day=>[day.day,day.after,day.before]);
   const sql=captureSessionMembersSql(range.deviceId)+`, dates(day,first_at,last_at) AS (VALUES ${days.map(()=>'(?,?,?)').join(',')}), scope_records AS (
-   SELECT id,device_id,occurred_at,asset_hash,json_extract(payload_json,'$.source') source,
+   SELECT id,device_id,occurred_at,asset_hash,capture_source source,
     json_extract(payload_json,'$.stateSeries.samples') series FROM items${liveFilter}
   ), observations AS (
    SELECT scope_records.*,strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(observation.value,'$.at')) observation_at,1 has_series

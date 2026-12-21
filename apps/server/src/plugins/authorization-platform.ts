@@ -2,7 +2,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {timingSafeEqual,createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,type CaptureInput} from '@mote/shared';
+import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,fileRevisionSchema,type CaptureInput} from '@mote/shared';
 import type {StopReason} from '@mote/shared/plugin-contracts';
 import type {SourceStore} from '../sources.js';
 import type {FileStore} from '../files.js';
@@ -131,13 +131,14 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   } satisfies RequestAuthorization;
   function policy(request:RequestAuthority,target:Target){
     const value=assertRequest(request),bound=value.bound;if(!bound)throw denied();
+    const syncBatch=bound.route==='/api/sync/batch'&&bound.method==='POST';
     if(target.kind==='capture'||target.kind==='captures'){
       const routes=target.kind==='capture'?['/api/captures','/api/notes']:['/api/captures/batch','/api/captures/bundle'];
-      if(bound.method!=='POST'||!routes.includes(bound.route))throw denied();
+      if(bound.method!=='POST'||(!routes.includes(bound.route)&&!syncBatch))throw denied();
       for(const input of target.kind==='capture'?[target.input]:target.input)requestChecks.assertCapture(request,input);
     }else{
       const mcp=bound.route==='/mcp'&&target.kind==='source';
-      if(!mcp&&(bound.method!==(target.kind==='source'?'PUT':'POST')||bound.route!==(target.kind==='source'?'/api/sources/:id/items':'/api/sources/:id/items/batch')||bound.params?.id!==target.sourceId))throw denied();
+      if(!mcp&&!syncBatch&&(bound.method!==(target.kind==='source'?'PUT':'POST')||bound.route!==(target.kind==='source'?'/api/sources/:id/items':'/api/sources/:id/items/batch')||bound.params?.id!==target.sourceId))throw denied();
       requestChecks.assertOwnSource(request,target.sourceId);
       if(!repositories!.sources.getSource(target.sourceId).enabled)throw denied();
     }
@@ -173,7 +174,20 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       const actual=inputs.map(input=>captureSchema.parse(input));admission(authority,{kind:'captures',input:actual});
       return track(ingressRequired().captureSettled(actual,()=>{admission(authority,{kind:'captures',input:actual});}));
     },
+    async captureSettledBlobs(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority){
+      const actual=inputs.map(input=>captureSchema.parse(input));admission(authority,{kind:'captures',input:actual});
+      return track(ingressRequired().captureSettledBlobs(actual,blobHashes,()=>{admission(authority,{kind:'captures',input:actual});}));
+    },
   } satisfies CaptureIntake;
+  /** One-round-trip file revision admission. The sync transport admits the
+   * original bytes separately (inline or content-addressed blob); this facade
+   * fences the revision transaction exactly like a source item write. */
+  const fileRevisions={
+    async revision(input:unknown,authority:CommitAuthority,onCommit?:(id:string)=>unknown){
+      const actual=fileRevisionSchema.parse(input);admission(authority,{kind:'source',sourceId:actual.sourceId,input:actual});
+      return track(repositories!.files.revision(actual,()=>{admission(authority,{kind:'source',sourceId:actual.sourceId,input:actual});},onCommit));
+    },
+  };
   const sources={
     async sourceItem(sourceId:string,input:unknown,authority:CommitAuthority){
       const actual=sourceItemSchema.parse(input);admission(authority,{kind:'source',sourceId,input:actual});
@@ -375,10 +389,14 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
      * host plugin; they are not a plugin service, port or native capability. */
     trusted(){ready();return Object.freeze({connections,handoffs,modelAuthorization:control!,modelAuthorizationHost:host});},
     validOwnerBearer(header:string|undefined){return phase!=='stopped'&&phase!=='disposed'&&equalBearer(header,ownerToken);},
-    requests:Object.freeze(requestChecks),commits:Object.freeze(commits),captureIntake:Object.freeze(captures),sourceIntake:Object.freeze(sources),
+    requests:Object.freeze(requestChecks),commits:Object.freeze(commits),captureIntake:Object.freeze(captures),sourceIntake:Object.freeze(sources),fileRevisions:Object.freeze(fileRevisions),
     bindRequest,releaseRequest,requestSignal:(request:RequestAuthority)=>assertRequest(request).signal,
     withCapture:<T>(request:RequestAuthority,input:CaptureInput|CaptureInput[],work:()=>Promise<T>)=>withTarget(request,Array.isArray(input)?{kind:'captures',input:input.map(value=>captureSchema.parse(value))}:{kind:'capture',input:captureSchema.parse(input)},work),
     withSource:<T>(request:RequestAuthority,sourceId:string,input:unknown,work:()=>Promise<T>)=>withTarget(request,Array.isArray(input)?{kind:'sources',sourceId,input:input.map(value=>sourceItemSchema.parse(value))}:{kind:'source',sourceId,input:sourceItemSchema.parse(input)},work),
+    withFileRevision:<T>(request:RequestAuthority,input:unknown,work:()=>Promise<T>)=>{
+      const actual=fileRevisionSchema.parse(input);
+      return withTarget(request,{kind:'source',sourceId:actual.sourceId,input:actual},work);
+    },
     withMemoryGrant,refreshFences,modelAuthorizationRoutes,mcpOAuthRoutes,
   });
 }

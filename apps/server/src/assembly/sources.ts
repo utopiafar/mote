@@ -31,7 +31,7 @@ export interface SourcesAssemblyDependencies {
   readonly materialMemoryWork:MaterialMemoryWork;
   readonly executionPlatform:ExecutionPlatform;
   readonly authorizationPlatform:AuthorizationPlatform;
-  readonly diagnostics:Pick<ServerDiagnostics,'measure'>;
+  readonly diagnostics:Pick<ServerDiagnostics,'measure'|'record'>;
   readonly resources:ServerResources;
 }
 

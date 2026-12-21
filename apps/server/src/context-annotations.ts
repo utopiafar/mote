@@ -313,7 +313,7 @@ function resolveItemTarget(store:Store,itemId:string):{kind:'material'|'capture'
     return {kind:'material',sourceId:String(row.source_id)};
   }
   if(uuidPattern.test(itemId)){
-    const row=store.db.prepare("SELECT json_extract(payload_json,'$.provenance.sourceId') AS source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(itemId) as {source_id:string|null}|undefined;
+    const row=store.db.prepare("SELECT source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(itemId) as {source_id:string|null}|undefined;
     if(!row)throw new StoreError('Capture not found',404);
     return {kind:'capture',sourceId:row.source_id??undefined};
   }

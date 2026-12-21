@@ -4,7 +4,7 @@ import {captureSessionMembersSql} from './capture-session-members.js';
 import {installVaultSchema,vaultStorageLedgerInstallations} from './vault-schema-installation.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
 import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
-import {yieldTurn} from './event-loop-yield.js';
+import {scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {AssetStore} from './assets.js';
 import {archivedTodoSchema} from './todos.js';
 import {EvidenceArchive,observationKey} from './evidence-archive.js';
@@ -21,7 +21,7 @@ import {CAPTURE_ITEM_SQL,captureItemSql,CAPTURE_ROW_COLS,captureRowCols,deleteIt
 import {DeletionService} from './deletion-service.js';
 import {captureLayoutInput,defaultAppLayoutParserRegistry} from './mobile-layout-parsers/registry.js';
 import {publishMobileLayoutOutputs} from './mobile-layout-parsers/outputs.js';
-import {captureDailyProjectionSnapshot,prepareDailyEvidenceStatsForWrites,recordDailyCaptureInserted,recordDailyCaptureRemoved,recordDailyCaptureUpdated} from './daily-evidence-stats.js';
+import {captureDailyProjectionSnapshot,prepareDailyEvidenceStatsForWrites,recordDailyCaptureInserted,recordDailyCapturesInserted,recordDailyCaptureRemoved,recordDailyCaptureUpdated} from './daily-evidence-stats.js';
 
 /** Exact provider-field projection. Original transport JSON stays immutable;
  * all textual readers share this surface and its stable quotation offsets.
@@ -54,7 +54,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import sharp, { type Metadata } from 'sharp';
 import {z} from 'zod';
-import { sourceConnectionSchema, sourceItemSchema, captureSchema, captureOcrState, type CapturePreview, type OcrState, type CaptureInput, type CaptureRecord, type Heartbeat, type DeviceRecord, type Activity } from '@mote/shared';
+import { sourceConnectionSchema, sourceItemSchema, captureSchema, captureOcrState, type CapturePreview, type OcrState, type CaptureInput, type CaptureRecord, type Heartbeat, type DeviceRecord, type Activity, type AppLayoutParseInput, type AppLayoutParseResult } from '@mote/shared';
 import {LEGACY_ENCRYPTION_ERROR,privateDirectory,privateSqliteFile} from './private-storage.js';
 import {hasLegacyEncryptedSqliteState} from './legacy-encryption-check.mjs';
 import {mediaActivity,type MediaActivityRange} from './media-activity.js';
@@ -71,12 +71,21 @@ import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceL
 import {insertMemoryRow} from './memory-storage-schema.js';
 import {recordConversationLifecycleEvent,recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import {retireOwnerQuestionsForEvidence} from './owner-questions-schema.js';
-import {deleteMemoryDeletionsByIds,markDependentMemoriesStale,onCaptureInserted,onCaptureJsonUpdated,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
+import {deleteMemoryDeletionsByIds,markDependentMemoriesStale,onCaptureInserted,onCapturesInserted,onCaptureJsonUpdated,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
 
 export class StoreError extends Error { constructor(message:string, public statusCode=400, options?:ErrorOptions) {super(message,options);} }
 export const sha256 = (v:Buffer|string) => createHash('sha256').update(v).digest('hex');
 export type Range = {capturedOrder?:boolean;sources?:CaptureInput['source'][];sourceIds?:readonly string[];sourceId?:string;projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;includeTotal?:boolean;after?:string;before?:string;deviceId?:string;appId?:string;source?:CaptureInput['source'];collection?:'content'|'activity';limit?:number;cursor?:string;ocrStatus?:OcrState['status']};
 type Prepared = {input:CaptureInput;bytes?:Buffer;hash:string|null;fingerprint:string;receivedAt?:string};
+/** Per-chunk ingest accumulation: cross-item projections, hooks and device
+ * registration run once per transaction instead of once per item. */
+type InsertBatch = {
+  statsIds:Set<string>;
+  hookIds:string[];
+  devices:Map<string,Heartbeat>;
+  layoutJobs:{id:string;input:AppLayoutParseInput;result:AppLayoutParseResult;receivedAt:string;promote:boolean}[];
+  freshCount:number;
+};
 type Row = {id:string;json:string;received_at:string;blob_hash:string|null;mime:string|null;index_status:CaptureRecord['indexingStatus'];summary:string|null};
 // Media evidence is searchable without rewriting the original screenshot OCR.
 function searchText(record:Pick<CaptureInput,'appId'|'appName'|'windowTitle'|'ocrText'|'mood'|'metadata'>) {
@@ -93,6 +102,12 @@ export class EvidenceStore {
   readonly assets:AssetStore;
   readonly deletion:DeletionService;
   readonly invalidation=new InvalidationCoordinator();
+  /** Mobile layout outputs are derived after the ingest transaction commits, so
+   * parser work never blocks the receive path. `flushLayoutOutputs` drains
+   * deterministically for tests and shutdown. */
+  private layoutQueue:{id:string;input:AppLayoutParseInput;result:AppLayoutParseResult;receivedAt:string;promote:boolean}[]=[];
+  private layoutDrainScheduled=false;
+  private layoutDrainCancel?:()=>void;
   private ledger!:StorageLedger;
   private evidenceInvalidationListeners=new Set<(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void>();
   onEvidenceInvalidated(listener:(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void):()=>void{
@@ -293,6 +308,20 @@ export class EvidenceStore {
     }
     return this.preparedCapture(input,hash,bytes);
   }
+  /** Sync batch path: a capture references bytes already admitted through the
+   * content-addressed blob store instead of inline base64. The same image
+   * policy applies; the digest and pixel checks match the inline path. */
+  async prepareCaptureBlob(raw:unknown,blobSha256:string):Promise<Prepared> {
+    const input=this.captureInput(raw);
+    if(!/^[a-f0-9]{64}$/.test(blobSha256))throw new StoreError('Invalid blob reference');
+    const bytes=this.assets.read(blobSha256);
+    if(bytes.length>8*1024*1024)throw new StoreError('Image exceeds 8 MiB',413);
+    let meta:Metadata;
+    try {meta=await sharp(bytes,{limitInputPixels:24_000_000}).metadata();}catch {throw new StoreError('Unreadable or oversized image');}
+    const mime=({jpeg:'image/jpeg',png:'image/png',webp:'image/webp'} as Record<string,string>)[meta.format??''];
+    if(mime!==input.imageMime || !meta.width || !meta.height || (meta.pages??1)>1)throw new StoreError('Image content does not match supported single-frame MIME');
+    return this.preparedCapture(input,blobSha256,bytes);
+  }
   private preparedCapture(input:CaptureInput,hash:string|null,bytes?:Buffer):Prepared {
     const {imageBase64:_,...metadata}=input;
     return {input,bytes,hash,fingerprint:sha256(JSON.stringify({...metadata,blobHash:hash}))};
@@ -315,8 +344,53 @@ export class EvidenceStore {
     }
   }
   private writeBlob(hash:string,bytes:Buffer) {this.assets.putParts([bytes],bytes.length,hash).release();}
-  private insert(p:Prepared,automatic=true) {
+  /** The daily-stats self-heal check runs once per ingest request (per chunk for
+   * multi-chunk requests), never once per item. */
+  private beginInsertBatch():InsertBatch {
     prepareDailyEvidenceStatsForWrites(this.db);
+    return {statsIds:new Set(),hookIds:[],devices:new Map(),layoutJobs:[],freshCount:0};
+  }
+  /** Runs inside the chunk transaction: batched projections, retirement hooks,
+   * device registration and the projection bump for every fresh insert. */
+  private finishInsertBatch(batch:InsertBatch):void {
+    if(batch.statsIds.size)recordDailyCapturesInserted(this.db,batch.statsIds);
+    if(batch.hookIds.length)onCapturesInserted(this.db,batch.hookIds);
+    if(batch.devices.size){
+      const ids=[...batch.devices.keys()];
+      const placeholders=ids.map(()=>'?').join(',');
+      const known=new Set((this.db.prepare(`SELECT id FROM devices WHERE id IN (${placeholders})`).all(...ids) as {id:string}[]).map(row=>row.id));
+      for(const device of batch.devices.values())if(!known.has(device.deviceId))this.heartbeat(device);
+    }
+    if(batch.freshCount>0)bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
+    if(batch.layoutJobs.length)this.layoutQueue.push(...batch.layoutJobs);
+  }
+  private scheduleLayoutDrain():void {
+    if(this.layoutDrainScheduled||this.layoutQueue.length===0)return;
+    this.layoutDrainScheduled=true;
+    this.layoutDrainCancel=scheduleNextTick(()=>{void this.drainLayoutQueue();});
+  }
+  private async drainLayoutQueue():Promise<void> {
+    try{
+      while(this.layoutQueue.length){
+        const job=this.layoutQueue.shift()!;
+        if(this.db.isOpen&&this.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL').get(job.id))
+          publishMobileLayoutOutputs(this.db,job.id,job.input,job.result,job.receivedAt,job.promote);
+        if(this.layoutQueue.length)await yieldTurn();
+      }
+    }finally{this.layoutDrainScheduled=false;this.layoutDrainCancel=undefined;}
+  }
+  /** Deterministic drain for tests and server close; supersedes any scheduled
+   * background drain. */
+  flushLayoutOutputs():void {
+    this.layoutDrainCancel?.();this.layoutDrainCancel=undefined;this.layoutDrainScheduled=false;
+    while(this.layoutQueue.length){
+      const job=this.layoutQueue.shift()!;
+      if(this.db.isOpen&&this.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL').get(job.id))
+        publishMobileLayoutOutputs(this.db,job.id,job.input,job.result,job.receivedAt,job.promote);
+    }
+  }
+  private insert(p:Prepared,automatic=true,batch?:InsertBatch) {
+    if(!batch)prepareDailyEvidenceStatsForWrites(this.db);
     const prior=this.db.prepare('SELECT fingerprint,asset_hash AS blob_hash,index_status,payload_json AS json,mime,deleted_at FROM items WHERE id=? AND fingerprint IS NOT NULL').get(p.input.id) as {fingerprint:string;blob_hash:string|null;index_status:string;json:string;mime:string|null;deleted_at:string|null}|undefined;
     if(prior) {
       if(prior.deleted_at!==null)throw new StoreError('This event was deleted; queued retries cannot restore it. Import into a fresh vault or create a new explicitly authorized event.',410);
@@ -355,7 +429,7 @@ export class EvidenceStore {
     // instead of adding another copy.
     const notificationKey=p.input.platform==='ios'&&p.input.source==='notification'&&p.input.metadata?.notification?.action==='posted'?p.input.metadata.notification.notificationKey:undefined;
     if(notificationKey){
-      const stored=this.db.prepare("SELECT id,asset_hash AS blob_hash,index_status FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND json_extract(payload_json,'$.platform')='ios' AND json_extract(payload_json,'$.source')='notification' AND json_extract(payload_json,'$.metadata.notification.notificationKey')=? LIMIT 1").get(p.input.deviceId,notificationKey) as {id:string;blob_hash:string|null;index_status:CaptureRecord['indexingStatus']}|undefined;
+      const stored=this.db.prepare("SELECT id,asset_hash AS blob_hash,index_status FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND platform='ios' AND capture_source='notification' AND json_extract(payload_json,'$.metadata.notification.notificationKey')=? LIMIT 1").get(p.input.deviceId,notificationKey) as {id:string;blob_hash:string|null;index_status:CaptureRecord['indexingStatus']}|undefined;
       if(stored)return {id:stored.id,duplicate:true,blobHash:stored.blob_hash,indexingStatus:stored.index_status};
     }
     const {imageBase64:_,imageMime,...metadata}=p.input;
@@ -385,14 +459,24 @@ export class EvidenceStore {
       json,p.input.source,prov?.sourceId??null,prov?.document?.contentRole??null,p.input.privacy?.collection??null,status,p.input.privacy?.excluded?1:0,receivedAt,receivedAt,
     );
     const layoutInput=captureLayoutInput(p.input);
-    if(layoutInput)publishMobileLayoutOutputs(this.db,p.input.id,layoutInput,defaultAppLayoutParserRegistry.parse(layoutInput),receivedAt,['screen','ui_page'].includes(p.input.source));
-    onCaptureInserted(this.db,p.input.id);
-    bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
-    recordDailyCaptureInserted(this.db,p.input.id);
+    if(layoutInput){
+      const result=defaultAppLayoutParserRegistry.parse(layoutInput);
+      const promote=['screen','ui_page'].includes(p.input.source);
+      if(batch)batch.layoutJobs.push({id:p.input.id,input:layoutInput,result,receivedAt,promote});
+      else publishMobileLayoutOutputs(this.db,p.input.id,layoutInput,result,receivedAt,promote);
+    }
+    if(batch)batch.hookIds.push(p.input.id);else onCaptureInserted(this.db,p.input.id);
+    if(batch)batch.statsIds.add(p.input.id);
+    else{bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);recordDailyCaptureInserted(this.db,p.input.id);}
     if(automatic)this.captureInputReceived?.(p.input);
     this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(p.input.id,'upsert',new Date().toISOString());
-    const device=this.db.prepare('SELECT json FROM devices WHERE id=?').get(p.input.deviceId) as {json:string}|undefined;
-    if(!device)this.heartbeat({deviceId:p.input.deviceId,deviceName:p.input.deviceName,platform:p.input.platform,status:'offline',queueDepth:0,lastCaptureAt:p.input.capturedAt,...(p.input.metadata?{metadata:p.input.metadata}:{})});
+    if(batch){
+      batch.freshCount++;
+      batch.devices.set(p.input.deviceId,{deviceId:p.input.deviceId,deviceName:p.input.deviceName,platform:p.input.platform,status:'offline',queueDepth:0,lastCaptureAt:p.input.capturedAt,...(p.input.metadata?{metadata:p.input.metadata}:{})});
+    }else{
+      const device=this.db.prepare('SELECT json FROM devices WHERE id=?').get(p.input.deviceId) as {json:string}|undefined;
+      if(!device)this.heartbeat({deviceId:p.input.deviceId,deviceName:p.input.deviceName,platform:p.input.platform,status:'offline',queueDepth:0,lastCaptureAt:p.input.capturedAt,...(p.input.metadata?{metadata:p.input.metadata}:{})});
+    }
     return {id:p.input.id,duplicate:false,blobHash:p.hash,indexingStatus:status};
   }
   async ingest(raw:unknown,transaction?:(result:{id:string;duplicate:boolean})=>void) {
@@ -418,43 +502,53 @@ export class EvidenceStore {
       this.db.exec('BEGIN IMMEDIATE');
       try {
         if(offset===0)before?.();
+        const batch=this.beginInsertBatch();
         for(let i=offset;i<end;i++){
-          const result=this.insert(prepared[i]!);transaction?.(result,i);results.push(result);
+          const result=this.insert(prepared[i]!,true,batch);transaction?.(result,i);results.push(result);
         }
+        this.finishInsertBatch(batch);
         this.db.exec('COMMIT');
-      }catch(e){if(this.db.isTransaction)this.db.exec('ROLLBACK');this.sweep();throw e;}
+      }catch(e){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw e;}
+      this.scheduleLayoutDrain();
       const occurredAt=prepared.slice(offset,end).filter((_,index)=>!results[offset+index]?.duplicate).map(p=>resolveCaptureEventTime(p.input).effectiveAt);
       if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
       if(end<prepared.length)await yieldTurn();
     }
     return results;
   }
-  async ingestSettled(raw:CaptureInput[],authorize?:()=>void,transaction?:(result:{id:string;duplicate:boolean},index:number)=>void) {
+  async ingestSettled(raw:CaptureInput[],authorize?:()=>void,transaction?:(result:{id:string;duplicate:boolean},index:number)=>void,prepareItem:(item:CaptureInput)=>Promise<Prepared>=item=>this.prepare(item)) {
     if(!raw.length)throw new StoreError('Expected at least one observation',413);
     if(Buffer.byteLength(JSON.stringify(raw))>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
     const prepared:PromiseSettledResult<Prepared>[]=[];
     for(let i=0;i<raw.length;i+=4){
-      prepared.push(...await Promise.allSettled(raw.slice(i,i+4).map(item=>this.prepare(item))));
+      prepared.push(...await Promise.allSettled(raw.slice(i,i+4).map(item=>prepareItem(item))));
       if(i+4<raw.length)await yieldTurn();
     }
     type InsertResult={id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string};
     const results:Array<{id:string;result?:InsertResult;error?:unknown}>=[];
-    let failed=false;
     const chunkSize=25;
     for(let offset=0;offset<prepared.length;offset+=chunkSize){
       const end=Math.min(offset+chunkSize,prepared.length);
       this.db.exec('BEGIN IMMEDIATE');
       try {
         authorize?.();
+        const batch=this.beginInsertBatch();
+        const receivedDevices=new Set<string>();
         for(let i=offset;i<end;i++){
           const p=prepared[i]!;
           if(p.status==='rejected'){results.push({id:raw[i]!.id,error:p.reason as unknown});continue;}
           this.db.exec('SAVEPOINT capture_member');
-          try{const result=this.insert(p.value);transaction?.(result,i);this.captureReceived(p.value.input.deviceId);this.db.exec('RELEASE capture_member');results.push({id:raw[i]!.id,result});}
-          catch(error){failed=true;if(!this.db.isTransaction)throw error;this.db.exec('ROLLBACK TO capture_member; RELEASE capture_member');results.push({id:raw[i]!.id,error});}
+          try{
+            const result=this.insert(p.value,true,batch);transaction?.(result,i);receivedDevices.add(p.value.input.deviceId);
+            this.db.exec('RELEASE capture_member');results.push({id:raw[i]!.id,result});
+          }
+          catch(error){if(!this.db.isTransaction)throw error;this.db.exec('ROLLBACK TO capture_member; RELEASE capture_member');results.push({id:raw[i]!.id,error});}
         }
+        for(const deviceId of receivedDevices)this.captureReceived(deviceId);
+        this.finishInsertBatch(batch);
         this.db.exec('COMMIT');
-      }catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');this.sweep();throw error;}
+      }catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw error;}
+      this.scheduleLayoutDrain();
       const occurredAt=prepared.slice(offset,end).flatMap((p,index)=>{
         const result=results[offset+index]?.result;
         return p.status==='fulfilled'&&result&&!result.duplicate?[resolveCaptureEventTime(p.value.input).effectiveAt]:[];
@@ -462,7 +556,6 @@ export class EvidenceStore {
       if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
       if(end<prepared.length)await yieldTurn();
     }
-    if(failed)this.sweep();
     return results;
   }
   async importArchive(raw:unknown) {
@@ -494,7 +587,9 @@ export class EvidenceStore {
     try {
       let imported=0,duplicates=0;
       archivedFiles.restorePortable(portableFiles);
-      const restored:string[]=[];for(const p of prepared){if(this.insert(p,false).duplicate)duplicates++;else{imported++;restored.push(p.input.id);}}
+      const batch=this.beginInsertBatch();
+      const restored:string[]=[];for(const p of prepared){if(this.insert(p,false,batch).duplicate)duplicates++;else{imported++;restored.push(p.input.id);}}
+      this.finishInsertBatch(batch);
       for(const link of fileLinks)archivedFiles.attach(link.captureId,[link.fileId]);
       for(const id of restored){this.db.prepare("UPDATE pipeline_work_queue SET current=0,metadata_json=json_set(metadata_json,'$.auto_eligible',0) WHERE id=? AND kind='image_input'").run(`img_in:${id}`);this.db.prepare("UPDATE pipeline_work_queue SET content_text='cancelled' WHERE item_id=? AND kind='image_attachment_intent'").run(id);}
       for(const c of connections){const prior=this.db.prepare(`SELECT config_json AS json FROM sources WHERE id=? AND ${SOURCE_REGISTERED_SQL}`).get(c.id) as {json:string}|undefined;if(prior){const original=JSON.parse(prior.json);if(original.deviceId!==c.deviceId||original.kind!==c.kind)throw new StoreError('Source identity conflict',409);}else upsertRegisteredSource(this.db,{...c,enabled:false});}
@@ -541,7 +636,7 @@ export class EvidenceStore {
         if(prior){if(prior.request_hash!==requestHash||!Object.entries(task).every(([key,value])=>JSON.stringify(JSON.parse(String(prior.json))[key])===JSON.stringify(value)))throw new StoreError('Archived task conflicts with an existing task',409);continue;}
         const json=JSON.stringify(task);this.db.prepare('INSERT INTO todos VALUES(?,?,?,?,?,?)').run(task.id,task.createdAt,task.status,task.version,requestHash,json);
       }
-      this.db.exec('COMMIT');return {imported,duplicates};
+      this.db.exec('COMMIT');this.flushLayoutOutputs();return {imported,duplicates};
     }catch(e){if(this.db.isTransaction){this.db.exec('ROLLBACK');}this.sweep();archivedFiles.sweepOrphans();throw e;}
   }
   list(range:Range={}) {
@@ -689,7 +784,7 @@ export class EvidenceStore {
       ...(record.metadata?.media?{media:record.metadata.media}:{}),
       textPreview:(record.source==='media'?(record.metadata?.media?.sessions.map(s=>[s.title,s.artist,s.appName].filter(Boolean).join(' · ')).join(' / ')||({available:moteText("未观察到媒体会话"),disabled:moteText("媒体采集已关闭"),permission_required:moteText("媒体权限未授予"),unavailable:moteText("媒体信息暂不可用")}[record.metadata?.media?.status??'unavailable'])):record.source==='notification'||record.source==='device_event'?systemEventText(record.metadata):record.ocrText).slice(0,160)};}
   gallery(range:{after:string;before:string;deviceId?:string;appId?:string;cursor?:string;limit:number}, albums:boolean) {
-    const filters=[CAPTURE_ITEM_SQL,"json_extract(payload_json,'$.source')='screen'",'occurred_at>=?','occurred_at<?',`(${sourceCaptureCurrentSql('items.id')} OR id IN (SELECT item_id FROM file_control_state WHERE kind='file_head'))`];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
+    const filters=[CAPTURE_ITEM_SQL,"capture_source='screen'",'occurred_at>=?','occurred_at<?',`(${sourceCaptureCurrentSql('items.id')} OR id IN (SELECT item_id FROM file_control_state WHERE kind='file_head'))`];const args:(string|number)[]=[new Date(range.after).toISOString(),new Date(range.before).toISOString()];
     if(range.deviceId){filters.push('device_id=?');args.push(range.deviceId);}
     if(range.appId!==undefined){filters.push("COALESCE(json_extract(payload_json,'$.appId'),'')=?");args.push(range.appId);}
     let cursor: {at:string;id:string}|{after:string;deviceId:string;appId:string}|undefined;
@@ -840,7 +935,7 @@ export class EvidenceStore {
     // A filtered query must not reassign another app's already measured interval to its own samples.
     const extended:Range={deviceId:range.deviceId,sourceIds:range.sourceIds,after:range.after?new Date(Date.parse(range.after)-21600000).toISOString():undefined,before:range.before?new Date(Date.parse(range.before)+300000).toISOString():undefined};
     const {where,values}=this.clauses(extended);
-    const sourceWhere=where?`${where} AND json_extract(payload_json,'$.source') IN ('screen','activity')`:" WHERE json_extract(payload_json,'$.source') IN ('screen','activity')";
+    const sourceWhere=where?`${where} AND capture_source IN ('screen','activity')`:" WHERE capture_source IN ('screen','activity')";
     const rows=this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items${sourceWhere} ORDER BY occurred_at ASC,id ASC`).all(...values) as unknown as Row[];
     type Counts={durationMs:number;captures:number;activityEvents:number;contentCaptures:number};
     const apps=new Map<string,Counts&{appId:string;appName:string}>(),devices=new Map<string,Counts&{deviceId:string;deviceName:string}>(),ends=new Map<string,number>();
@@ -890,8 +985,8 @@ export class EvidenceStore {
     const counts={
       captures:Number((this.db.prepare(`SELECT COUNT(*) n FROM items WHERE ${CAPTURE_ITEM_SQL}`).get() as {n:number}).n),
       imageCaptures:Number((this.db.prepare(`SELECT COUNT(*) n FROM items WHERE ${CAPTURE_ITEM_SQL} AND asset_hash IS NOT NULL`).get() as {n:number}).n),
-      activityEvents:Number((this.db.prepare(`SELECT COUNT(*) n FROM items WHERE ${CAPTURE_ITEM_SQL} AND json_extract(payload_json,'$.source')='activity'`).get() as {n:number}).n),
-      mediaEvents:Number((this.db.prepare(`SELECT COUNT(*) n FROM items WHERE ${CAPTURE_ITEM_SQL} AND json_extract(payload_json,'$.source')='media'`).get() as {n:number}).n),
+      activityEvents:Number((this.db.prepare(`SELECT COUNT(*) n FROM items WHERE ${CAPTURE_ITEM_SQL} AND capture_source='activity'`).get() as {n:number}).n),
+      mediaEvents:Number((this.db.prepare(`SELECT COUNT(*) n FROM items WHERE ${CAPTURE_ITEM_SQL} AND capture_source='media'`).get() as {n:number}).n),
     };
     const times={firstCaptureAt:this.db.prepare(`SELECT occurred_at AS captured_at FROM items WHERE ${CAPTURE_ITEM_SQL} ORDER BY occurred_at LIMIT 1`).get()?.captured_at??null,lastCaptureAt:this.db.prepare(`SELECT occurred_at AS captured_at FROM items WHERE ${CAPTURE_ITEM_SQL} ORDER BY occurred_at DESC LIMIT 1`).get()?.captured_at??null};
     const blob=this.db.prepare(`SELECT COUNT(*) blobs,COALESCE(SUM(bytes),0) imageBytes FROM assets WHERE hash IN (SELECT DISTINCT asset_hash FROM items WHERE ${CAPTURE_ITEM_SQL} AND asset_hash IS NOT NULL)`).get() as {blobs:number;imageBytes:number};
@@ -1099,7 +1194,7 @@ export class EvidenceStore {
     const liveBlobs=new Set((this.db.prepare(`SELECT DISTINCT asset_hash AS hash FROM items WHERE ${CAPTURE_ITEM_SQL} AND asset_hash IS NOT NULL`).all() as {hash:string}[]).map(row=>row.hash));
     purgeThumbnailCache(join(this.directory,'cache','thumbnails'),'b',liveBlobs);
   }
-  pending(limit=10) {return this.records(this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items WHERE ${CAPTURE_ITEM_SQL} AND index_status='pending' AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version') AND json_extract(payload_json,'$.source')!='activity' ORDER BY created_at LIMIT ?`).all(limit) as unknown as Row[]);}
+  pending(limit=10) {return this.records(this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items WHERE ${CAPTURE_ITEM_SQL} AND index_status='pending' AND id NOT IN (SELECT item_id FROM file_control_state WHERE kind='file_version') AND capture_source!='activity' ORDER BY created_at LIMIT ?`).all(limit) as unknown as Row[]);}
   indexCounts() {
     const result={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of this.db.prepare(`SELECT index_status AS status,COUNT(*) AS count FROM items WHERE ${CAPTURE_ITEM_SQL} GROUP BY index_status`).all() as {status:string;count:number}[]) {
@@ -1114,6 +1209,9 @@ export class EvidenceStore {
     const rows=this.db.prepare('SELECT seq,id,operation,changed_at FROM changes WHERE seq>? ORDER BY seq LIMIT ?').all(cursor,limit) as {seq:number;id:string;operation:string;changed_at:string}[];
     return {items:rows.map(r=>({...r,record:r.operation==='upsert'?this.evidence([r.id])[0]??null:null})),nextCursor:rows.at(-1)?.seq??cursor};
   }
+  /** O(1) change journal position. Sync cursors (perception, notifications) share
+   * this one logical event stream today; clients keep two consumer positions. */
+  changeCursor(){return Number((this.db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM changes').get() as {n:number}).n);}
   deletionRevision() {return Number((this.db.prepare("SELECT COALESCE(MAX(seq),0) AS n FROM changes WHERE operation IN ('delete','supersede')").get() as {n:number}).n);}
   saveInsight(result:unknown,id:string) {this.db.prepare('INSERT INTO insights(id,created_at,json) VALUES(?,?,?)').run(id,new Date().toISOString(),JSON.stringify(result));}
   insights(raw:unknown={}) {
@@ -1133,5 +1231,5 @@ export class EvidenceStore {
     if(!row)throw new StoreError('Insight not found',404);
     return {...JSON.parse(row.json),id:row.id,createdAt:row.created_at};
   }
-  close() {if(this.db.isOpen)this.db.close();}
+  close() {this.flushLayoutOutputs();if(this.db.isOpen)this.db.close();}
 }

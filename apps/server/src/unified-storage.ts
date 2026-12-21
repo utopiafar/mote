@@ -593,6 +593,14 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     if(!hasColumn(db,'items',col))db.exec(`ALTER TABLE items ADD COLUMN ${col} ${def}`);
   }
   backfillItemMaterialColumns(db);
+  // One-time migration: expression indexes superseded by #1469 materialized
+  // columns must be dropped before the column-based replacements can be created
+  // under the same names. Runs once so large vaults never rebuild indexes on boot.
+  const supersededItemIndexes=['items_cap_device_source_time','items_cap_collection','items_cap_source_id','items_cap_source_external','items_cap_privacy_excluded','items_cap_source','items_cap_ios_notification_key','items_cap_ui_page_scope'];
+  if(!db.prepare("SELECT 1 FROM schema_meta WHERE key='items_indexes_v2'").get()){
+    db.exec(supersededItemIndexes.map(name=>`DROP INDEX IF EXISTS ${name};`).join('\n'));
+    db.prepare("INSERT INTO schema_meta(key,value,updated_at) VALUES('items_indexes_v2','1',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(new Date().toISOString());
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS items_occurred ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
     CREATE INDEX IF NOT EXISTS items_kind_occurred ON items(kind,occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
@@ -614,22 +622,19 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS items_cap_context_basis ON items(event_time_basis,context_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_observation_key ON items(observation_key,occurred_at,id) WHERE observation_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_state_series ON items(id) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.stateSeries.samples') IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_cap_privacy_excluded ON items(id) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.privacy.excluded')=1;
+    CREATE INDEX IF NOT EXISTS items_cap_privacy_excluded ON items(id) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND privacy_excluded=1;
     CREATE INDEX IF NOT EXISTS items_cap_device ON items(device_id,occurred_at DESC) WHERE fingerprint IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_cap_device_source_time ON items(device_id,json_extract(payload_json,'$.source'),occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_device_capture_source ON items(device_id,capture_source,occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_app ON items(json_extract(payload_json,'$.appId'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_cap_source ON items(json_extract(payload_json,'$.source'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_cap_ios_notification_key ON items(device_id,json_extract(payload_json,'$.metadata.notification.notificationKey')) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.platform')='ios' AND json_extract(payload_json,'$.source')='notification';
-    CREATE INDEX IF NOT EXISTS items_cap_collection ON items(COALESCE(json_extract(payload_json,'$.privacy.collection'),'content'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_cap_ui_page_scope ON items(device_id,json_extract(payload_json,'$.appId'),json_extract(payload_json,'$.metadata.uiPage.objects[0].kind'),occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.source')='ui_page' AND json_extract(payload_json,'$.metadata.uiPage.version')=3;
+    CREATE INDEX IF NOT EXISTS items_cap_source ON items(capture_source,occurred_at DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_ios_notification_key ON items(device_id,json_extract(payload_json,'$.metadata.notification.notificationKey')) WHERE fingerprint IS NOT NULL AND platform='ios' AND capture_source='notification';
+    CREATE INDEX IF NOT EXISTS items_cap_ui_page_scope ON items(device_id,json_extract(payload_json,'$.appId'),json_extract(payload_json,'$.metadata.uiPage.objects[0].kind'),occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND capture_source='ui_page' AND json_extract(payload_json,'$.metadata.uiPage.version')=3;
     CREATE INDEX IF NOT EXISTS items_cap_coding_repository ON items(json_extract(payload_json,'$.provenance.document.coding.repositoryKey'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_coding_project ON items(json_extract(payload_json,'$.provenance.document.coding.projectKey'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_coding_session ON items(json_extract(payload_json,'$.provenance.document.coding.sessionId'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_coding_provider ON items(json_extract(payload_json,'$.provenance.document.coding.provider'),occurred_at DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_pending_received ON items(created_at,id) WHERE index_status='pending' AND fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_index_status ON items(index_status);
-    CREATE INDEX IF NOT EXISTS items_cap_source_id ON items(json_extract(payload_json,'$.provenance.sourceId')) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.provenance.sourceId') IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS items_cap_source_external ON items(json_extract(payload_json,'$.provenance.sourceId'),json_extract(payload_json,'$.provenance.externalId')) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.provenance.sourceId') IS NOT NULL;
 
     ${ITEM_OUTPUTS_UNIFIED_DDL}
     ${CONTROL_AND_QUEUE_TABLES_DDL}

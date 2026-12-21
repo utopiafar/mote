@@ -165,7 +165,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     if(!group.groupKey||!group.deviceId)return {records:[]};
     const rows=store.db.prepare(`SELECT c.id FROM items c
       WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND c.observation_key=? AND c.device_id=?
-      AND (json_extract(c.payload_json,'$.source')='screen' OR (json_extract(c.payload_json,'$.source')='ui_page' AND json_extract(c.payload_json,'$.metadata.uiPage.version')=1))
+      AND (c.capture_source='screen' OR (c.capture_source='ui_page' AND json_extract(c.payload_json,'$.metadata.uiPage.version')=1))
       ORDER BY c.occurred_at,c.id`).all(group.groupKey,group.deviceId) as {id:string}[];
     return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};
   };
@@ -173,7 +173,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     if(group.captureId)return {records:[permit(capture(store,group.captureId))].filter((r):r is CaptureRecord=>Boolean(r))};
     if(!group.deviceId||!group.appId||!group.kind||!group.identityType||!group.identityValue)return {records:[]};
     const rows=store.db.prepare(`SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=?
-      AND json_extract(payload_json,'$.source')='ui_page' AND json_extract(payload_json,'$.metadata.uiPage.version')=3
+      AND capture_source='ui_page' AND json_extract(payload_json,'$.metadata.uiPage.version')=3
       AND json_extract(payload_json,'$.appId')=? AND json_extract(payload_json,'$.metadata.uiPage.objects[0].kind')=?
       AND EXISTS(SELECT 1 FROM json_each(items.payload_json,'$.metadata.uiPage.objects[0].fields') field
         WHERE json_extract(field.value,'$.name')=? AND json_array_length(field.value,'$.values')=1
@@ -247,7 +247,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
   };
   const mediaIntervals=()=>{
     if(!group.deviceId||group.appId===undefined||!group.mediaKey)return {records:[]};
-    const rows=store.db.prepare("SELECT id,payload_json AS json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND json_extract(payload_json,'$.source')='media' AND json_extract(payload_json,'$.appId')=? ORDER BY occurred_at DESC,id DESC").iterate(group.deviceId,group.appId);
+    const rows=store.db.prepare("SELECT id,payload_json AS json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND capture_source='media' AND json_extract(payload_json,'$.appId')=? ORDER BY occurred_at DESC,id DESC").iterate(group.deviceId,group.appId);
     const records:CaptureRecord[]=[];
     for(const row of rows){if(mediaIntervalIdentity(JSON.parse(String(row.json)) as CaptureRecord)!==group.mediaKey)continue;
       const record=permit(capture(store,String(row.id)));if(record)records.push(record);
@@ -258,7 +258,7 @@ function organizerReader(store:Store,selection:Record<string,string>,pinnedSourc
     if(!group.deviceId||!group.windowStart||!group.windowEnd)return {records:[]};
     const rows=store.db.prepare(`SELECT id FROM items
       WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND occurred_at>=? AND occurred_at<?
-      AND json_extract(payload_json,'$.source') IN ('notification','activity','media','device_event','ui_page','screen')
+      AND capture_source IN ('notification','activity','media','device_event','ui_page','screen')
       ORDER BY occurred_at ASC,id ASC LIMIT 256`).all(group.deviceId,group.windowStart,group.windowEnd) as {id:string}[];
     return {records:rows.map(row=>permit(capture(store,row.id))).filter((r):r is CaptureRecord=>Boolean(r))};
   };
