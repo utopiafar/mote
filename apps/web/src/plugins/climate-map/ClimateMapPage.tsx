@@ -18,6 +18,7 @@ import { errorMessage, isAbortError, type Api } from '../../api';
 import type { Page } from '../../navigation';
 import { Loading, LoadingText } from '../../Loading';
 import { resources } from '../../resource-cache';
+import { useEventsStream } from '../../lib/events-stream';
 import { useResource } from '../../useResource';
 import {
   activityCategoryLabel,
@@ -284,6 +285,7 @@ export function ClimateMapPage({
     return () => { active = false; };
   }, [api, tz, monthData]);
 
+  const eventsStatus = useEventsStream(api);
   const hasPending = Boolean(monthData?.days.some(day => day.analysisState === 'pending'));
   useEffect(() => {
     if (!hasPending) return;
@@ -292,6 +294,7 @@ export function ClimateMapPage({
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopWait: (() => void) | undefined;
+    const online = eventsStatus === 'online';
     const clearTimer = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -302,7 +305,7 @@ export function ClimateMapPage({
     const schedule = () => {
       clearTimer();
       if (!active || isHidden()) return;
-      const delay = PENDING_POLL_DELAYS_MS[Math.min(attempt, PENDING_POLL_DELAYS_MS.length - 1)]!;
+      const delay = online ? 60_000 : PENDING_POLL_DELAYS_MS[Math.min(attempt, PENDING_POLL_DELAYS_MS.length - 1)]!;
       attempt++;
       timer = setTimeout(() => {
         timer = undefined;
@@ -333,7 +336,8 @@ export function ClimateMapPage({
         return;
       }
       attempt = 0;
-      if (!inFlight) trigger();
+      if (online) schedule();
+      else if (!inFlight) trigger();
     };
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     schedule();
@@ -344,7 +348,7 @@ export function ClimateMapPage({
       stopWait = undefined;
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [api, hasPending, monthPath]);
+  }, [api, eventsStatus, hasPending, monthPath]);
 
   const cachedSelectedDay = selectedDate ? getDayCache(api).get(dayCacheKey(tz, selectedDate)) : undefined;
   const optimisticSelectedDay = useMemo(

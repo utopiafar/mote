@@ -16,6 +16,17 @@ const navResourceMatchers:Record<NavRevisionKey,(key:string)=>boolean>={
  sources:key=>/^\/api\/(sources|connections|connectors|source-connectors|discovery)(\/|\?|$)/.test(key),
  plugins:key=>/^\/api\/(plugins|plugin-instances|plugin-center|features|library\/descriptor)(\/|\?|$)/.test(key),
 };
+const eventResourceMatchers:Record<string,(key:string)=>boolean>={
+ ...navResourceMatchers,
+ 'ideas-base':key=>navResourceMatchers.library(key)||navResourceMatchers.memory(key)||key.startsWith('/api/owner-questions'),
+ 'ideas-content':navResourceMatchers.library,
+ 'ideas-started':navResourceMatchers.matters,
+ assistant:key=>navResourceMatchers.cards(key)||navResourceMatchers.commitments(key)||navResourceMatchers.matters(key)||key.startsWith('/api/owner-questions')||key.startsWith('/api/work-activity'),
+ 'climate-map':key=>key.startsWith('/api/climate-map/'),
+ 'plugin-builds':key=>key.startsWith('/api/plugin-builds'),
+ 'owner-questions':key=>key.startsWith('/api/owner-questions'),
+ 'memory-results':key=>key.startsWith('/api/memories')||/^\/api\/work-activity\/[^/]+\/memory-results(?:\?|$)/.test(key),
+};
 /** Collection endpoints whose every mutation is deterministically reflected in
  * NavStateReader's revisions. Collections whose backing tables can mutate
  * independently (e.g. material_heads publications in /api/library/browse,
@@ -115,6 +126,10 @@ export function invalidateNavigationResources(api:Api,previous:NavState|undefine
  const changed=changedNavigationRevisions(previous,next);
  if(changed.length)resources(api).invalidate(key=>changed.some(name=>navResourceMatchers[name](key)));
  return changed;
+}
+export function invalidateEventResources(api:Api,domains:readonly string[]):void{
+ const matchers=domains.map(domain=>eventResourceMatchers[domain]).filter((match):match is (key:string)=>boolean=>Boolean(match));
+ if(matchers.length)resources(api).invalidate(key=>matchers.some(matches=>matches(key)));
 }
 /** Imports and captures only replace material-facing reads. */
 export function invalidateLibraryResources(api:Api){resources(api).invalidate(navResourceMatchers.library);}

@@ -25,6 +25,34 @@ const ALL_SCOPES:readonly ProjectionScope[]=[
 const bumpStatements=new WeakMap<DatabaseSync,StatementSync>();
 const readStatements=new WeakMap<DatabaseSync,StatementSync>();
 
+export type ProjectionBumpListener=(domain:string,revision:number)=>void;
+
+const projectionDomains=new Map<string,number>();
+const projectionListeners=new Set<ProjectionBumpListener>();
+
+export function bumpProjection(domain:string):number{
+  if(!/^[a-z][a-z0-9-]{0,63}$/.test(domain))throw new TypeError('Invalid projection domain');
+  const revision=(projectionDomains.get(domain)??0)+1;
+  projectionDomains.set(domain,revision);
+  for(const listener of [...projectionListeners]){
+    try{listener(domain,revision);}catch{/* One stream cannot interrupt projection writes or other streams. */}
+  }
+  return revision;
+}
+
+export function subscribeProjectionRevisions(listener:ProjectionBumpListener):()=>void{
+  projectionListeners.add(listener);
+  return()=>{projectionListeners.delete(listener);};
+}
+
+export const onProjectionBump=subscribeProjectionRevisions;
+
+export function projectionRevisionSnapshot():Record<string,number>{
+  return Object.fromEntries(projectionDomains);
+}
+
+export function projectionRevisionSubscriberCount():number{return projectionListeners.size;}
+
 function hasProjectionRevisionsTable(db:DatabaseSync):boolean{
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projection_revisions'").get());
 }
@@ -73,6 +101,7 @@ export function bumpProjectionRevision(db:DatabaseSync,...scopes:readonly Projec
   }
   if(scopes.length===1){
     stmt.run(scopes[0]!);
+    bumpProjection(scopes[0]!);
     return;
   }
   const seen=new Set<ProjectionScope>();
@@ -80,6 +109,7 @@ export function bumpProjectionRevision(db:DatabaseSync,...scopes:readonly Projec
     if(seen.has(scope))continue;
     seen.add(scope);
     stmt.run(scope);
+    bumpProjection(scope);
   }
 }
 
