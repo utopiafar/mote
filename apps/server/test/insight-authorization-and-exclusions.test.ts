@@ -44,8 +44,8 @@ async function insertCapture(
   });
   if (provenance && typeof provenance === 'object') {
     const sourceId = String((provenance as { sourceId?: unknown }).sourceId ?? '');
-    store.db.prepare("UPDATE items SET source_id=?,payload_json=json_set(payload_json,'$.provenance',json(?)) WHERE id=?")
-      .run(sourceId, JSON.stringify(provenance), id);
+    store.db.prepare("UPDATE items SET source_id=?,provenance_source_id=?,content_role=json_extract(?,'$.document.contentRole'),payload_json=json_set(payload_json,'$.provenance',json(?)) WHERE id=?")
+      .run(sourceId, sourceId, JSON.stringify(provenance), JSON.stringify(provenance), id);
     const calendar = (provenance as { calendar?: { start?: string; end?: string } }).calendar;
     if (calendar?.start) {
       store.db.prepare('UPDATE items SET occurred_at=?,context_at=?,occurred_end=?,context_end=? WHERE id=?')

@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation,SchemaPrerequisite} from './schema-installation.js';
+import {DAILY_EVIDENCE_STATS_DDL} from './daily-evidence-stats.js';
 
 export const V2_SCHEMA_VERSION = 2;
 
@@ -469,6 +470,10 @@ const ITEMS_OVERLAY_COLUMNS:ReadonlyArray<readonly [string,string]>=[
   ['content_text',"TEXT NOT NULL DEFAULT ''"],
   ['payload_json',"TEXT NOT NULL DEFAULT '{}'"],
   ['provider_meta_json',"TEXT NOT NULL DEFAULT '{}'"],
+  ['capture_source','TEXT'],
+  ['provenance_source_id','TEXT'],
+  ['content_role','TEXT'],
+  ['privacy_collection','TEXT'],
   ['privacy_excluded','INTEGER NOT NULL DEFAULT 0'],
   ['fingerprint','TEXT'],
   ['original_fingerprint','TEXT'],
@@ -486,6 +491,30 @@ export const CAPTURE_ITEM_SQL='fingerprint IS NOT NULL AND deleted_at IS NULL';
 export const captureItemSql=(alias?:string)=>alias?`${alias}.fingerprint IS NOT NULL AND ${alias}.deleted_at IS NULL`:CAPTURE_ITEM_SQL;
 export const CAPTURE_ROW_COLS='id,device_id,occurred_at AS captured_at,created_at AS received_at,payload_json AS json,fingerprint,original_fingerprint,asset_hash AS blob_hash,mime,index_status,context_at,context_end,summary,embedding,embedding_model,index_error,attempts,observation_key,event_time_basis';
 export const captureRowCols=(alias:string)=>`${alias}.id,${alias}.device_id,${alias}.occurred_at AS captured_at,${alias}.created_at AS received_at,${alias}.payload_json AS json,${alias}.fingerprint,${alias}.original_fingerprint,${alias}.asset_hash AS blob_hash,${alias}.mime,${alias}.index_status,${alias}.context_at,${alias}.context_end,${alias}.summary,${alias}.embedding,${alias}.embedding_model,${alias}.index_error,${alias}.attempts,${alias}.observation_key,${alias}.event_time_basis`;
+
+export function backfillItemMaterialColumns(db:DatabaseSync,batchSize=500):number{
+ const done=db.prepare("SELECT value FROM schema_meta WHERE key='items_materialized_version'").get();
+ if(done?.value==='1')return 0;
+ let lastRowId=0,updated=0;
+ const update=db.prepare('UPDATE items SET capture_source=?,provenance_source_id=?,content_role=?,privacy_collection=?,privacy_excluded=? WHERE rowid=?');
+ while(true){
+  const rows=db.prepare('SELECT rowid AS row_id,payload_json FROM items WHERE rowid>? ORDER BY rowid LIMIT ?').all(lastRowId,batchSize) as Array<{row_id:number;payload_json:string}>;
+  if(!rows.length)break;
+  for(const row of rows){
+   let payload:Record<string,unknown>={};
+   try{const value=JSON.parse(String(row.payload_json));if(value&&typeof value==='object')payload=value as Record<string,unknown>;}catch{/* retain safe defaults for malformed legacy JSON */}
+   const provenance=payload.provenance&&typeof payload.provenance==='object'?payload.provenance as Record<string,unknown>:{};
+   const document=provenance.document&&typeof provenance.document==='object'?provenance.document as Record<string,unknown>:{};
+   const privacy=payload.privacy&&typeof payload.privacy==='object'?payload.privacy as Record<string,unknown>:{};
+   const text=(value:unknown)=>typeof value==='string'&&value?value:null;
+   update.run(text(payload.source),text(provenance.sourceId),text(document.contentRole),text(privacy.collection),privacy.excluded===true?1:0,row.row_id);
+   lastRowId=row.row_id;updated++;
+  }
+  if(rows.length<batchSize)break;
+ }
+ db.prepare("INSERT INTO schema_meta(key,value,updated_at) VALUES('items_materialized_version','1',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(new Date().toISOString());
+ return updated;
+}
 
 export function installUnifiedStorageSchema(db:DatabaseSync){
   db.exec(`
@@ -563,6 +592,7 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
   for(const [col,def] of ITEMS_OVERLAY_COLUMNS){
     if(!hasColumn(db,'items',col))db.exec(`ALTER TABLE items ADD COLUMN ${col} ${def}`);
   }
+  backfillItemMaterialColumns(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS items_occurred ON items(occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
     CREATE INDEX IF NOT EXISTS items_kind_occurred ON items(kind,occurred_at DESC,id DESC) WHERE deleted_at IS NULL;
@@ -578,6 +608,9 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS items_cap_vectors ON items(embedding_model,occurred_at DESC,id) WHERE embedding IS NOT NULL AND fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_time ON items(occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_effective_time ON items(COALESCE(context_at,occurred_at) DESC,id DESC) WHERE fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_materialized_source ON items(capture_source,provenance_source_id,occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_materialized_privacy ON items(privacy_collection,privacy_excluded,capture_source,occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS items_cap_materialized_role ON items(content_role,capture_source,mime,occurred_at DESC,id DESC) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL;
     CREATE INDEX IF NOT EXISTS items_cap_context_basis ON items(event_time_basis,context_at DESC,id DESC) WHERE fingerprint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_observation_key ON items(observation_key,occurred_at,id) WHERE observation_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS items_cap_state_series ON items(id) WHERE fingerprint IS NOT NULL AND json_extract(payload_json,'$.stateSeries.samples') IS NOT NULL;
@@ -632,6 +665,7 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
       PRIMARY KEY(kind, item_id, fts_rowid)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS items_fts_keys_item ON items_fts_keys(item_id, kind);
+    ${DAILY_EVIDENCE_STATS_DDL}
     ${CONTEXT_ANNOTATIONS_DDL}
     ${EVIDENCE_LINKS_DDL}
     DROP TRIGGER IF EXISTS capture_import_declaration_removed;
@@ -950,6 +984,10 @@ export function installV2StorageSchema(db:DatabaseSync){
       metadata_json TEXT NOT NULL DEFAULT '{}',
       embedding BLOB,
       index_status TEXT NOT NULL DEFAULT 'ready',
+      capture_source TEXT,
+      provenance_source_id TEXT,
+      content_role TEXT,
+      privacy_collection TEXT,
       privacy_excluded INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -1046,11 +1084,21 @@ export function installV2StorageSchema(db:DatabaseSync){
       event_time_end TEXT,
       event_time_basis TEXT NOT NULL DEFAULT 'occurred',
       sort_at INTEGER NOT NULL DEFAULT 0,
+      superseded_by TEXT,
+      superseded_at TEXT,
+      valid_from TEXT,
+      valid_until TEXT,
+      tier TEXT,
       json TEXT NOT NULL DEFAULT '{}',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS memories_status_sort ON memories(status,sort_at DESC);
+    CREATE INDEX IF NOT EXISTS memories_materialized_status_sort ON memories(status,superseded_by,sort_at DESC,created_at DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS memories_materialized_validity ON memories(valid_from,valid_until,status,superseded_by);
+    CREATE INDEX IF NOT EXISTS memories_materialized_tier_kind ON memories(tier,kind,status,sort_at DESC);
+    CREATE INDEX IF NOT EXISTS memories_materialized_pending ON memories(id) WHERE status IS NULL;
+    ${DAILY_EVIDENCE_STATS_DDL}
 
     CREATE TABLE IF NOT EXISTS conversations(
       id TEXT PRIMARY KEY,

@@ -226,7 +226,7 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
   const externallyRefreshedA = await readDay(DAY_A);
   assert.equal(externallyRefreshedA.day.evidenceCount, 37, 'the revision token invalidates a warm day after ingest');
 
-  const captureCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('FROM items') && String(call.arguments[0]).includes('OR (COALESCE'));
+  const captureCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('FROM items') && String(call.arguments[0]).includes('COALESCE(context_at, occurred_at) < ?'));
   assert.ok(captureCall, 'captured the real queryVisibleCaptures SQL');
   const capturePlan = planDetails(store, String(captureCall.arguments[0]));
   assert.ok(capturePlan.some(detail => detail.includes('items_cap_effective_time')), capturePlan.join('\n'));

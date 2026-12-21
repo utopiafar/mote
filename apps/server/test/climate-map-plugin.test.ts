@@ -290,7 +290,7 @@ test('climate-map store enforces privacy/currentness, recording transcripts, con
       ...json,
     });
     if (provenance || args.contextAt) {
-      store.db.prepare("UPDATE items SET context_at=coalesce(?,context_at),payload_json=json_set(payload_json,'$.provenance',json(coalesce(?,json_extract(payload_json,'$.provenance'),'{}'))) WHERE id=?")
+      store.db.prepare("UPDATE items SET context_at=coalesce(?,context_at),payload_json=json_set(payload_json,'$.provenance',json(coalesce(?,json_extract(payload_json,'$.provenance'),'{}'))),provenance_source_id=json_extract(payload_json,'$.provenance.sourceId'),content_role=json_extract(payload_json,'$.provenance.document.contentRole') WHERE id=?")
         .run(args.contextAt ?? null, provenance ? JSON.stringify(provenance) : null, id);
     }
     return id;
