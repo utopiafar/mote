@@ -279,10 +279,24 @@ export class ServerDiagnostics {
   private readFailures=0;
   private nextAttempt=0;
   private traceEvents=0;
+  private static eventRank(entry:DiagnosticEvent):number {
+    if(entry.event==='agent.trace')return 0;
+    switch(entry.level){case 'debug':return 1;case 'info':return 2;case 'warn':return 3;case 'error':return 4;default:return 1;}
+  }
   private retain(entry:DiagnosticEvent) {
     this.entries.push(entry);
     if(entry.event==='agent.trace')this.traceEvents++;
-    if(this.entries.length>this.maxEntries){const rank=(e:DiagnosticEvent)=>e.event==='agent.trace'?0:levels.indexOf(e.level)+1;let index=0;for(let i=1;i<this.entries.length;i++)if(rank(this.entries[i])<rank(this.entries[index]))index=i;const [removed]=this.entries.splice(index,1);if(removed){this.entryFiles.delete(removed.instanceId+':'+removed.seq);if(removed.event==='agent.trace')this.traceEvents--;}}
+    if(this.entries.length>this.maxEntries){
+      let index=0,minRank=ServerDiagnostics.eventRank(this.entries[0]!);
+      if(minRank>0){
+        for(let i=1;i<this.entries.length;i++){
+          const r=ServerDiagnostics.eventRank(this.entries[i]!);
+          if(r<minRank){minRank=r;index=i;if(minRank===0)break;}
+        }
+      }
+      const [removed]=this.entries.splice(index,1);
+      if(removed){this.entryFiles.delete(removed.instanceId+':'+removed.seq);if(removed.event==='agent.trace')this.traceEvents--;}
+    }
   }
   constructor(private readonly options:ServerDiagnosticsOptions) {
     this.enabled=options.enabled??true;this.level=options.level==='silent'?'silent':options.debug?'debug':levels.includes(options.level as LogLevel)?options.level!:'info';
@@ -317,12 +331,35 @@ export class ServerDiagnostics {
       await mkdir(this.options.directory,{recursive:true,mode:0o700});
       await this.acquireLock();this.writable=true;
       await this.disk.init();
+      const buckets:Array<Array<{event:DiagnosticEvent;file:string}>>=[[],[],[],[],[]];
+      const trimThreshold=this.maxEntries*2;
       for(const info of [...this.disk.files].reverse()){
         await this.disk.read(info.name,async(file,size)=>{for await(const range of logLineRanges(file,size)){
           if(!range.terminated){this.readFailures++;continue;}
           if(!range.length)continue;
-          try{const event=cleanEvent(JSON.parse(await readLogLine(file,range)));if(event){this.entryFiles.set(event.instanceId+':'+event.seq,info.name);this.retain(event);this.seq=Math.max(this.seq,event.seq);}}catch{this.readFailures++;}
+          try{
+            const event=cleanEvent(JSON.parse(await readLogLine(file,range)));
+            if(event){
+              this.seq=Math.max(this.seq,event.seq);
+              const bucket=buckets[ServerDiagnostics.eventRank(event)]!;
+              bucket.push({event,file:info.name});
+              if(bucket.length>trimThreshold)bucket.splice(0,bucket.length-this.maxEntries);
+            }
+          }catch{this.readFailures++;}
         }},()=>undefined);
+      }
+      const selected:Array<{event:DiagnosticEvent;file:string}>=[];
+      for(let rank=buckets.length-1;rank>=0&&selected.length<this.maxEntries;rank--){
+        const bucket=buckets[rank]!;
+        if(!bucket.length)continue;
+        const remaining=this.maxEntries-selected.length;
+        const take=bucket.length>remaining?bucket.slice(-remaining):bucket;
+        for(const item of take)selected.push(item);
+      }
+      for(const {event,file} of selected){
+        this.entries.push(event);
+        this.entryFiles.set(event.instanceId+':'+event.seq,file);
+        if(event.event==='agent.trace')this.traceEvents++;
       }
       this.entries.sort((a,b)=>a.at.localeCompare(b.at)||a.seq-b.seq);
       this.maintenance=setInterval(()=>void this.disk.refresh().then(()=>this.refreshRetainedMemory()).catch(()=>{this.writeFailures++;}),60000);this.maintenance.unref();

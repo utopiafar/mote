@@ -176,7 +176,7 @@ async function compressApiBuffer(raw:Buffer,encoding:ApiEncoding):Promise<Buffer
   if(encoding==='br')return brotliCompressAsync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4,[zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT}});
   return gzipCompressAsync(raw,{level:6});
 }
-export type HostDependencies={configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;memoryExecutionScope?:'extraction-review';defaultMemoryReviewMode?:'direct'|'independent';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
+export type HostDependencies={configService?:ConfigService;webRoot?:string;officialCatalog?:readonly OfficialPluginCatalogEntry[];connectorTesting?:import('./connectors/index.js').ConnectorTestDependencies;connectorManifests?:readonly ConnectorManifest[];processingPlugins?:readonly Plugin[];semanticContextTime?:()=>string;backgroundWorker?:boolean;deferBackgroundStart?:boolean;memoryExecutionScope?:'extraction-review';defaultMemoryReviewMode?:'direct'|'independent';memoryExtensions?:LifecycleExtension[];store?:Store;agent?:QueryAgent;connections?:Connections;createModelAgent?:ModelAgentFactory;transcriptionProvider?:TranscriptionProvider;prepareMediaRuntime?:MediaAssemblyDependencies['prepareMediaRuntime'];prepareImport?:(input:ImportPreparation)=>Promise<ImportPreparationResult>;observeImport?:(workspace:string,event:unknown)=>void};
 export async function buildHost(configuration:ConfigurationPlatformOptions,dependencies?:HostDependencies) {
   const resources=new ServerResources();
   let startupApp:FastifyInstance|undefined;
@@ -594,14 +594,24 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     }
     return [...new Set(ready)];
   };
+  const deferBackgroundStart=Boolean(dependencies?.deferBackgroundStart);
+  const deferredBackgroundTicks:Array<()=>void>=[];
+  const runOrDeferBackgroundTick=(fn:()=>void)=>{
+    if(deferBackgroundStart)deferredBackgroundTicks.push(fn);
+    else fn();
+  };
   app.addHook('onReady',async()=>{batchProcessing.start();});
   app.addHook('onReady',async()=>{
-    try{assistantChanges.tick();}
-    finally{assistantRoutines.tick();}
+    runOrDeferBackgroundTick(()=>{
+      try{assistantChanges.tick();}
+      finally{assistantRoutines.tick();}
+    });
   });
   app.addHook('onReady',async()=>{
-    void sourcePipelines.tick().catch(()=>{});
-    void materialOrganizer.tick(200).catch(()=>{});
+    runOrDeferBackgroundTick(()=>{
+      void sourcePipelines.tick().catch(()=>{});
+      void materialOrganizer.tick(200).catch(()=>{});
+    });
   });
   const sourceIntegration=createC10Integration({
     sources:sourceControl,
@@ -903,13 +913,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.assistantFollowup=assistantFollowup;
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
-  app.addHook('onReady',async()=>{late.tickAssistantFollowup();});
+  app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{late.tickAssistantFollowup();});});
   const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,availableModelConnections,ids=>{
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
   },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines,ownerQuestions,diagnostics);
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
-  app.addHook('onReady',async()=>{void assistantOnboarding.tick().catch(()=>{});});
+  app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{void assistantOnboarding.tick().catch(()=>{});});});
   workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:()=>assistantFollowup.retryBlocked(assistantChanges)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
@@ -1142,8 +1152,15 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Rebuilding built-in registrations before readers exist is not a change.
   // Shutdown disables notifications before any registration is disposed.
   late.catalogChangesEnabled=true;
-  startDispatch();
-  return {app,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  let backgroundStarted=false;
+  const startBackgroundWork=()=>{
+    if(backgroundStarted)return;
+    backgroundStarted=true;
+    startDispatch();
+    for(const tick of deferredBackgroundTicks.splice(0))tick();
+  };
+  if(!deferBackgroundStart)startDispatch();
+  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

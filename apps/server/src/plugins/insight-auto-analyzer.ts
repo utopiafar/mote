@@ -347,7 +347,10 @@ export class InsightAutoAnalyzer {
         }
       },
       notifyEnabled: () => {
-        if (this.enabled && !this.closed && target.getAutoConfig().autoAnalyze) {
+        // During initial server startup (while startupTimer has not yet fired),
+        // let the delayed startupTimer run scanAll(false) after HTTP is listening
+        // instead of launching a heavy backfill scan during pluginControl.startBuilds().
+        if (this.enabled && !this.closed && !this.startupTimer && target.getAutoConfig().autoAnalyze) {
           void this.scanPlugin(target.pluginId, false).catch(() => {});
         }
       },
