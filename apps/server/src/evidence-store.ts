@@ -370,14 +370,16 @@ export class EvidenceStore {
     this.layoutDrainCancel=scheduleNextTick(()=>{void this.drainLayoutQueue();});
   }
   private async drainLayoutQueue():Promise<void> {
-    try{
-      while(this.layoutQueue.length){
-        const job=this.layoutQueue.shift()!;
-        if(this.db.isOpen&&this.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL').get(job.id))
-          publishMobileLayoutOutputs(this.db,job.id,job.input,job.result,job.receivedAt,job.promote);
-        if(this.layoutQueue.length)await yieldTurn();
-      }
-    }finally{this.layoutDrainScheduled=false;this.layoutDrainCancel=undefined;}
+    try{await this.publishQueuedLayouts();}
+    finally{this.layoutDrainScheduled=false;this.layoutDrainCancel=undefined;}
+  }
+  private async publishQueuedLayouts():Promise<void> {
+    while(this.layoutQueue.length){
+      const job=this.layoutQueue.shift()!;
+      if(this.db.isOpen&&this.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL').get(job.id))
+        publishMobileLayoutOutputs(this.db,job.id,job.input,job.result,job.receivedAt,job.promote);
+      if(this.layoutQueue.length)await yieldTurn();
+    }
   }
   /** Deterministic drain for tests and server close; supersedes any scheduled
    * background drain. */
@@ -388,6 +390,13 @@ export class EvidenceStore {
       if(this.db.isOpen&&this.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL').get(job.id))
         publishMobileLayoutOutputs(this.db,job.id,job.input,job.result,job.receivedAt,job.promote);
     }
+  }
+  /** Ingest callers observe derived layout outputs synchronously after their
+   * await resolves; the drain yields between jobs so large batches stay
+   * responsive instead of blocking the event loop. */
+  async flushLayoutOutputsAsync():Promise<void> {
+    this.layoutDrainCancel?.();this.layoutDrainCancel=undefined;this.layoutDrainScheduled=false;
+    await this.publishQueuedLayouts();
   }
   private insert(p:Prepared,automatic=true,batch?:InsertBatch) {
     if(!batch)prepareDailyEvidenceStatsForWrites(this.db);
@@ -514,6 +523,7 @@ export class EvidenceStore {
       if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
       if(end<prepared.length)await yieldTurn();
     }
+    await this.flushLayoutOutputsAsync();
     return results;
   }
   async ingestSettled(raw:CaptureInput[],authorize?:()=>void,transaction?:(result:{id:string;duplicate:boolean},index:number)=>void,prepareItem:(item:CaptureInput)=>Promise<Prepared>=item=>this.prepare(item)) {
@@ -556,6 +566,7 @@ export class EvidenceStore {
       if(occurredAt.length)this.invalidation.onContentChanged({occurredAt});
       if(end<prepared.length)await yieldTurn();
     }
+    await this.flushLayoutOutputsAsync();
     return results;
   }
   async importArchive(raw:unknown) {
