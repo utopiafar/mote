@@ -639,9 +639,10 @@ class SourcesActivity : MoteActivity() {
         val state = SecondaryUi.column(list, card = true)
         SecondaryUi.text(state, row.presentationStatus).apply { tag = "source-primary-status"; accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val sourceActions = SecondaryUi.actions(state)
-        SecondaryUi.action(sourceActions, MoteI18n.text(if (source.enabled) "暂停这个来源" else "恢复这个来源")) {
+        val targetEnabled = !source.enabled
+        SecondaryUi.action(sourceActions, MoteI18n.text(if (targetEnabled) "恢复这个来源" else "暂停这个来源")) {
             work(MoteI18n.text("正在保存来源设置…")) {
-                check(owner.setEnabled(source.id)) { MoteI18n.text("所选文件不可用") }
+                check(owner.setEnabled(source.id, targetEnabled)) { MoteI18n.text("所选文件不可用") }
             }
         }.tag = "source-toggle"
         MoteUi.action(SecondaryUi.action(sourceActions, MoteI18n.text("编辑设置")) { edit(source) }, MoteUi.ButtonRole.TEXT).tag = "source-edit"
