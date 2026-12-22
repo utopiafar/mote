@@ -5,8 +5,10 @@ import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,attributionContextSchema,sourceContentTime,sourceContextPins,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
-import {ContextToolError,episodeMemberReadKind,type ContextReader} from '@mote/agent';
+import {ContextToolError,createFactAnchorScope,episodeMemberReadKind,type ContextReader} from '@mote/agent';
 import {ContextReadService} from './context-read-service.js';
+import {isSystemInterface} from './capture-memory-funnel.js';
+import {isSystemScreenshotSurface} from './screenshot-ocr-policy.js';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
 import {openEvidenceMemoryRecords} from './memory.js';
@@ -1670,13 +1672,16 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const episodeAllowed=(record:CaptureRecord)=>operation('discover')==='discover'&&!record.privacy.excluded&&
       this.captureExposure(record,'discover',policy,'segment',true)&&this.captureExposure(record,'expand',policy,'capture',true);
     const contextItems=new ContextReadService(store.db);
+    const factAnchors=createFactAnchorScope();
     const originalAllowed=(record:CaptureRecord,canonicalRecord?:CaptureRecord)=>{
       const member=episodeMemberReadKind(record.id);
-      if(member){
-        // Recheck the scoped directory's live visibility at expansion and
-        // before delivering pixels, including privacy changes and shadowing.
-        return (member==='screen')===(record.source==='screen')&&episodeAllowed(record)&&
-          store.isCurrentEvidence(record.id)&&contextItems.getById(record.id)?.canonicalItemId===null;
+      if(member||(record.source==='screen'&&factAnchors.allows(record.id))){
+        // A delivered locator still needs live discovery and expansion access,
+        // including when re-reading the original to deliver pixels.
+        if(member&&(member==='screen')!==(record.source==='screen'))return false;
+        if(isSystemInterface(record.appId,record.windowTitle??'',Boolean(record.ocrText?.trim()))||
+          isSystemScreenshotSurface({appId:record.appId,appName:record.appName,activityName:record.metadata?.activityName||record.metadata?.uiPage?.activity}))return false;
+        return episodeAllowed(record)&&store.isCurrentEvidence(record.id)&&contextItems.getById(record.id)?.canonicalItemId===null;
       }
       if(record.source!=='screen')return true;
       const pins=options.currentProcessingEvidence?.();
@@ -1872,7 +1877,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       facts:async args=>diagnostics.measure('source','facts',()=>{
         const result=readFactsModel(store,args as FactsReadArgs),ids=[...new Set(result.evidenceIds)];
         options.assertEvidence?.(ids);
-        return {...result,disclosureDependencies:{version:1 as const,complete:true,ids}};
+        return factAnchors.issue({...result,disclosureDependencies:{version:1 as const,complete:true,ids}});
       },result=>({count:result.scannedFacts})),
       devices:async(args:Range={})=>diagnostics.measure('source','devices',()=>{
         // A device's latest name/health can come from any of its sources. A

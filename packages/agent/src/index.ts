@@ -19,7 +19,7 @@ export {AgentYieldError, hostControlDefinitions, hostControlInstructions, type H
 export {createHostReportFiles, REPORT_FILE_SLOT_LIMITS, REPORT_FILE_TOOLS, REPORT_FILE_TOOL_NAMES, type HostReportFileChannel, type HostReportFileSlot, type HostReportFilesSnapshot, type HostReportFileWriteResult} from './host/report-files.js';
 export {ContextToolError} from './tool-errors.js';
 export {originalEvidenceReceipt} from './bridge.js';
-export {episodeMemberReadKind} from './context-tool-session.js';
+export {createFactAnchorScope,episodeMemberReadKind} from './context-tool-session.js';
 export {extractionSeedScopeValid} from './extraction-seed-scope.js';
 export {validateInlineCitations} from './citations.js';
 export {validateModelOptions} from './models/provider-registry.js';

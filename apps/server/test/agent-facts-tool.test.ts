@@ -5,10 +5,12 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Context} from '@deepseek-ai/cordis';
+import sharp from 'sharp';
 import type {AppLayoutParseInput, CaptureInput, StructuredMobileFact} from '@mote/shared';
 import {EvidenceStore} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {ServerDiagnostics} from '../src/diagnostics.js';
+import {EvidenceExposurePolicy} from '../src/evidence-exposure.js';
 import {createEvidenceReaderForAssembly} from '../src/evidence-reader.js';
 import {installAgentReadTools} from '../src/plugins/agent-read-tools.js';
 import {sourceScopedReader} from '../src/query-source-scope.js';
@@ -70,7 +72,7 @@ async function fixture(t: import('node:test').TestContext) {
   await owner;
   t.after(() => owner.dispose());
 
-  return {store, sources, diagnostics, factory, features, ids: {receiptId, listingId, otherListingId, chatId, noteId, outsideId, oldNoteId}};
+  return {store, sources, diagnostics, factory, features, structured, ids: {receiptId, listingId, otherListingId, chatId, noteId, outsideId, oldNoteId}};
 }
 
 test('the assembled agent reader exposes the three deterministic facts domains', async t => {
@@ -134,6 +136,74 @@ test('a live source-list grant is injected into facts and an out-of-scope eviden
   assert.deepEqual(empty.evidenceIds, []);
   assert.ok(sources.store, 'the assembled reader still owns the borrowed store');
   assert.ok(ids.receiptId);
+});
+
+test('only delivered facts anchors expand screenshots in their own reader and run, subject to live visibility', async t => {
+  const {store, diagnostics, factory, structured, ids} = await fixture(t);
+  const image = (await sharp({create: {width: 16, height: 16, channels: 3, background: '#334455'}}).png().toBuffer()).toString('base64');
+  const appId = 'generated.pay';
+  const receiptId = await structured('2026-12-19T10:30:00.000Z', {
+    source: 'screen', appId, appName: 'Generated Pay', imageMime: 'image/png', imageBase64: image, ocrText: 'Generated receipt OCR',
+  }, {kind: 'payment_receipt', app: appId, amount: 42, currency: 'CNY', merchant: 'Generated merchant'});
+  let denied: 'discover' | 'expand' | undefined;
+  let allowImages = true;
+  const reader = factory.agent({diagnostics, allowQueryImages: () => allowImages,
+    exposurePolicy: new EvidenceExposurePolicy([], context => context.operation !== denied)});
+  const input = {question: 'Generated screenshot receipt', hostContextToolMode: 'all-native' as const};
+  const bridge = await startBridge(reader, input, 30);
+  const independent = await startBridge(reader, {...input, anchorEvidenceIds: [receiptId]});
+  t.after(async () => { await independent.close(); await bridge.close(); });
+  const stage = (name: string, args: Record<string, unknown>) => bridge.prepareDelivery(name, args, new AbortController().signal);
+  const deliver = async (name: string, args: Record<string, unknown>) => {
+    const prepared = await stage(name, args);
+    prepared.confirm();
+    return prepared.value as {data: unknown; image?: {data: string}};
+  };
+  const args = {domain: 'spending', appId, ...RANGE};
+  const expansion = {ids: [receiptId]};
+  (await stage('facts', args)).discard();
+  await assert.rejects(stage('evidence', expansion), /Discover originals/);
+  const result = (await deliver('facts', args)).data as {transactions: {evidenceIds: string[]}[]; evidenceIds: string[]};
+  assert.deepEqual(result.evidenceIds, [receiptId]);
+  assert.deepEqual(result.transactions[0]!.evidenceIds, [receiptId]);
+  await assert.rejects(stage('evidence', {ids: [ids.receiptId]}), /Discover originals/);
+  await assert.rejects(stage('read_image', {id: receiptId}), /Expand derived evidence/);
+  const expand = async () => (await deliver('evidence', expansion)).data as {id: string; ocrText: string}[];
+  const expanded = await expand();
+  assert.deepEqual(expanded.map(record => record.id), [receiptId]);
+  assert.match(expanded[0]!.ocrText, /Generated receipt OCR/);
+  assert.equal((await deliver('read_image', {id: receiptId})).image?.data, image);
+  assert.deepEqual(await reader.evidence(expansion), [], 'no ambient screenshot access on the shared reader');
+  const other = await independent.prepareDelivery('evidence', expansion, new AbortController().signal);
+  other.confirm();
+  assert.deepEqual((other.value as {data: unknown}).data, [], 'a locator in a different run cannot reuse this facts grant');
+
+  const split = await startBridge({...reader, evidence: factory.agent({diagnostics}).evidence}, input);
+  t.after(() => split.close());
+  (await split.prepareDelivery('facts', args, new AbortController().signal)).confirm();
+  const wrongReader = await split.prepareDelivery('evidence', expansion, new AbortController().signal);
+  wrongReader.confirm();
+  assert.deepEqual((wrongReader.value as {data: unknown}).data, [], 'a second reader cannot redeem another reader’s grant');
+
+  const systemApp = 'com.android.systemui';
+  const systemId = await structured('2026-12-19T11:30:00.000Z', {source: 'screen', appId: systemApp, appName: 'System UI'},
+    {kind: 'payment_receipt', app: systemApp, amount: 13, currency: 'CNY', merchant: 'Generated system overlay'});
+  const systemFacts = (await deliver('facts', {...args, appId: systemApp})).data as {evidenceIds: string[]};
+  assert.deepEqual(systemFacts.evidenceIds, [systemId]);
+  assert.deepEqual((await deliver('evidence', {ids: [systemId]})).data, [], 'a fact cannot bypass system app exclusions');
+
+  allowImages = false;
+  await assert.rejects(stage('read_image', {id: receiptId, view: 'metadata'}), /image access for queries is off/i);
+  for (denied of ['discover', 'expand'] as const) assert.deepEqual(await expand(), [], denied);
+  denied = undefined;
+  store.db.prepare('UPDATE items SET privacy_excluded=1 WHERE id=?').run(receiptId);
+  assert.deepEqual(await expand(), []);
+  store.db.prepare('UPDATE items SET privacy_excluded=0,canonical_item_id=? WHERE id=?').run(ids.receiptId, receiptId);
+  assert.deepEqual(await expand(), []);
+  store.db.prepare('UPDATE items SET canonical_item_id=NULL WHERE id=?').run(receiptId);
+  assert.equal((await expand())[0]?.id, receiptId);
+  store.delete(receiptId);
+  assert.deepEqual(await expand(), []);
 });
 
 test('the agent facts tool expands its own evidenceIds and refuses an id it never returned', {timeout: 30000}, async t => {
