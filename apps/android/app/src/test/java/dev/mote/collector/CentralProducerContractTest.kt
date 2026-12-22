@@ -97,6 +97,22 @@ class CentralProducerContractTest : GeneratedSyncStores() {
         }
     }
 
+    @Test fun executionSettingsFormSendsTheReadRevisionAndOnlyWritableLimits() {
+        val api = client()
+        val path = "/api/execution-settings"
+        val current = api.get(path)
+        val payload = CentralAdmin.executionSettings(current)
+        assertEquals(setOf("revision", "interactiveConcurrency", "llmConcurrency", "memoryConcurrency"),
+            payload.keys().asSequence().toSet())
+        assertEquals(current.get("revision"), payload.get("revision"))
+        val limit = if (current.getInt("interactiveConcurrency") == 2) 3 else 2
+        val saved = api.put(path, payload.put("interactiveConcurrency", limit))
+        assertTrue(saved.getLong("revision") > current.getLong("revision"))
+        assertEquals(limit, api.get(path).getInt("interactiveConcurrency"))
+        assertEquals(current.getInt("llmConcurrency"), saved.getInt("llmConcurrency"))
+        assertEquals(current.getInt("memoryConcurrency"), saved.getInt("memoryConcurrency"))
+    }
+
     @Test fun syncDiscoveryRequiresOwnerAndDoesNotAdvertiseLoopback() {
         val discovery = checkNotNull(EndpointRouter.discoverEndpoints(origin, owner))
         assertTrue(discovery.serverVersion.isNotBlank())

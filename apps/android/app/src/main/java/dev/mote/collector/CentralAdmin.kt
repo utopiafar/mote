@@ -176,7 +176,9 @@ internal class CentralAdmin(
     }
     private fun settings() {
         ui.button(MoteI18n.text("模型配置")) { models() }
-        ui.button(MoteI18n.text("并发与执行设置")) { configuration(MoteI18n.text("并发与执行设置"), "/api/execution-settings") { pick(it, "interactiveConcurrency", "llmConcurrency", "memoryConcurrency") } }
+        ui.button(MoteI18n.text("并发与执行设置")) {
+            configuration(MoteI18n.text("并发与执行设置"), "/api/execution-settings", select = ::executionSettings)
+        }
         ui.button(MoteI18n.text("对话与上下文")) { conversationSettings() }
         ui.button(MoteI18n.text("处理设置")) { fileSettings() }
         ui.button(MoteI18n.text("记忆设置")) { memorySettings() }
@@ -933,6 +935,8 @@ internal class CentralAdmin(
             "serviceTier" to listOf("default", "fast"),
             "level" to listOf("debug", "info", "warn", "error", "silent"), "access" to listOf("read", "write"), "brand" to listOf("feishu", "lark"))
         fun pick(value: JSONObject, vararg keys: String) = JSONObject().apply { keys.forEach { key -> if (value.has(key)) put(key, value.get(key)) } }
+        fun executionSettings(value: JSONObject) =
+            pick(value, "revision", "interactiveConcurrency", "llmConcurrency", "memoryConcurrency")
         private val labels = mapOf(
             "title" to "标题", "name" to "名称", "description" to "描述", "enabled" to "启用", "status" to "状态", "state" to "状态",
             "provider" to "服务商", "protocol" to "协议", "baseUrl" to "服务地址", "model" to "模型", "reasoningEffort" to "推理强度",
