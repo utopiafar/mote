@@ -12,7 +12,8 @@ import {StorageLedger,type StorageMeterBreakdown,type StorageMeters} from './sto
 import {vaultStorageMeters} from './vault-storage-meters.js';
 import {isStateExtension,samples as stateSamples} from '@mote/shared/state-series';
 import { moteText } from './i18n.js';
-import {textSearch} from './text-search.js';
+import {textSearch,broadenedTextSearch} from './text-search.js';
+import {LEXICAL_SCORE_TEXT_LIMIT,literalTerms,broadenedTerms,rankDocuments,type LexicalDocument,type RankedDocument} from './lexical-bm25.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
 import {exportMemoryDeletions,restoreMemoryDeletions} from './plugins/memory-deletions.js';
@@ -94,6 +95,13 @@ function searchText(record:Pick<CaptureInput,'appId'|'appName'|'windowTitle'|'oc
     ...Object.values(record.metadata?.notification??{}).flat(), ...Object.values(record.metadata?.deviceEvent??{}),
     ...(record.metadata?.media?.sessions??[]).flatMap(s=>[s.appId,s.appName,s.title,s.artist,s.album,s.displaySubtitle,s.mediaId])].filter(Boolean).join('\n');
 }
+/** App identity leads the indexed text. It stays recallable, but relevance is
+ * scored on the remaining body so one app label cannot outrank real content. */
+function searchMetaText(record:Pick<CaptureInput,'appId'|'appName'>){
+  return [record.appId,record.appName].filter(Boolean).join('\n');
+}
+const CAPTURE_SEARCH_TEXT_SQL="(mote_search_text(items.payload_json) || ' ' || coalesce(items.summary,'') || ' ' || coalesce((SELECT group_concat(json_extract(metadata_json,'$.text'),' ') FROM item_outputs WHERE item_id=items.id AND kind='perception_result' AND revision='ocr' AND current=1),''))";
+const LEXICAL_POOL_LIMIT=4096;
 export class EvidenceStore {
   /** Trusted intake observers run in the receive transaction, never on replay. */
   captureInputReceived?: (input:CaptureInput)=>void;
@@ -109,6 +117,7 @@ export class EvidenceStore {
   private layoutDrainScheduled=false;
   private layoutDrainCancel?:()=>void;
   private ledger!:StorageLedger;
+  private corpusCounts=new Map<string,{watermark:string;count:number}>();
   private evidenceInvalidationListeners=new Set<(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void>();
   onEvidenceInvalidated(listener:(evidenceIds:readonly string[]|undefined,deleted:boolean|'retired'|undefined)=>void):()=>void{
     this.evidenceInvalidationListeners.add(listener);
@@ -898,25 +907,66 @@ export class EvidenceStore {
       this.db.exec('COMMIT');return {id,ocr,duplicate:false};
     } catch(error){if(this.db.isTransaction){this.db.exec('ROLLBACK');}throw error;}
   }
+  /** Bounded lexical recall, then BM25 relevance over the recalled pool. The
+   * literal AND plan is always tried first so an explicit query keeps its exact
+   * match set; only a phrase with no literal match broadens to CJK n-grams. */
+  private rankedSearchPool(where:string,values:(string|number)[],conjunction:string,query:string){
+    const index={id:'items.id',text:CAPTURE_SEARCH_TEXT_SQL,trigrams:'items_fts',kind:'capture'} as const;
+    const recall=(lexical:{sql:string;values:string[]})=>this.db.prepare(`WITH matches AS MATERIALIZED (
+      SELECT items.id,COALESCE(items.context_at,items.occurred_at) AS context_at FROM items${where}${conjunction}${lexical.sql}
+    ) SELECT id,context_at FROM matches ORDER BY context_at DESC,id DESC LIMIT ?`)
+      .all(...values,...lexical.values,LEXICAL_POOL_LIMIT) as Array<{id:string;context_at:string}>;
+    let lexical=textSearch(query,index),pool=recall(lexical),terms=literalTerms(query);
+    if(!pool.length){
+      const broadened=broadenedTextSearch(query,index);
+      if(broadened.sql!==lexical.sql){lexical=broadened;pool=recall(lexical);terms=broadenedTerms(query);}
+    }
+    if(!pool.length)return {ranked:[] as RankedDocument[],lexical};
+    const rows=this.db.prepare(`SELECT items.id,substr(${CAPTURE_SEARCH_TEXT_SQL},1,${LEXICAL_SCORE_TEXT_LIMIT}) AS search_text,
+      COALESCE(json_extract(items.payload_json,'$.appId'),'') AS app_id,COALESCE(json_extract(items.payload_json,'$.appName'),'') AS app_name
+      FROM items WHERE items.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(pool.map(row=>row.id))) as Array<{id:string;search_text:string;app_id:string;app_name:string}>;
+    const textById=new Map(rows.map(row=>[row.id,row]));
+    const documents:LexicalDocument[]=pool.flatMap(row=>{
+      const value=textById.get(row.id);if(!value)return [];
+      const meta=searchMetaText({appId:value.app_id,appName:value.app_name});
+      const body=meta&&value.search_text.startsWith(meta)?value.search_text.slice(meta.length).replace(/^\n/,''):value.search_text;
+      return [{id:row.id,at:row.context_at,body,meta}];
+    });
+    return {ranked:rankDocuments(documents,terms,this.corpusSize(where,values)),lexical};
+  }
+  /** BM25 measures IDF over the authorized collection, not the recalled pool.
+   * That count is a full visibility scan, so it is cached per scope until a
+   * write changes the collection. The bare item count is index-only and catches
+   * same-connection inserts and deletes, which `PRAGMA data_version` does not. */
+  private corpusSize(where:string,values:(string|number)[]){
+    const key=JSON.stringify([where,values]);
+    const watermark=[this.changeCursor(),this.db.prepare('PRAGMA data_version').get()?.data_version??0,
+      this.db.prepare('SELECT COUNT(*) AS count FROM items').get()!.count].join('|');
+    const hit=this.corpusCounts.get(key);
+    if(hit&&hit.watermark===watermark){this.corpusCounts.delete(key);this.corpusCounts.set(key,hit);return hit.count;}
+    const count=Number(this.db.prepare(`SELECT COUNT(*) AS count FROM items${where}`).get(...values)!.count);
+    this.corpusCounts.set(key,{watermark,count});
+    while(this.corpusCounts.size>16)this.corpusCounts.delete(this.corpusCounts.keys().next().value!);
+    return count;
+  }
   searchPage(range:Range&{query?:string;includeTotal?:boolean}) {
     if(!range.query?.trim()){const page=this.list(range);return {...page,retrieval:{mode:'lexical' as const,degraded:false}};}
     const {cursor:_cursor,...scope}=range;
     const {where,values}=this.clauses(scope); const conjunction=where?' AND ':' WHERE ';
-    const lexical=textSearch(range.query,{id:'items.id',text:"(mote_search_text(items.payload_json) || ' ' || coalesce(items.summary,'') || ' ' || coalesce((SELECT group_concat(json_extract(metadata_json,'$.text'),' ') FROM item_outputs WHERE item_id=items.id AND kind='perception_result' AND revision='ocr' AND current=1),''))",trigrams:'items_fts',kind:'capture'});
     let position:{t:string;id:string}|undefined;
     if(range.cursor){try{position=z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(range.cursor,'base64url').toString()));}catch{throw new StoreError('Invalid search cursor');}}
-    const seek=position?` AND (context_at<? OR (context_at=? AND items.id<?))`:'';
-    // Materialize only candidate keys before ordering. Otherwise SQLite may choose the
-    // chronological index and test FTS membership against the entire historical archive.
-    const rows=this.db.prepare(`WITH matches AS MATERIALIZED (
-      SELECT items.id,context_at FROM items${where}${conjunction}${lexical.sql}${seek}
-    ), page AS MATERIALIZED (SELECT id,context_at FROM matches ORDER BY context_at DESC,id DESC LIMIT ?)
-    SELECT ${captureRowCols('items')} FROM page JOIN items ON items.id=page.id ORDER BY page.context_at DESC,page.id DESC`)
-      .all(...values,...lexical.values,...(position?[position.t,position.t,position.id]:[]),Math.min((range.limit??50)+1,201)) as unknown as Row[];
-    const limit=Math.min(range.limit??50,200),items=this.records(rows.slice(0,limit)),last=items.at(-1);
+    const {ranked,lexical}=this.rankedSearchPool(where,values,conjunction,range.query);
+    const limit=Math.min(range.limit??50,200);
+    // The cursor names the last delivered record. Resuming by identity keeps
+    // relevance order stable across pages and across caller page sizes.
+    const start=position?ranked.findIndex(row=>row.id===position.id)+1:0;
+    const selected=position&&start===0?[]:ranked.slice(start,start+limit);
+    const rows=selected.length?this.db.prepare(`SELECT ${captureRowCols('items')} FROM items WHERE items.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(selected.map(row=>row.id))) as unknown as Row[]:[];
+    const byId=new Map(rows.map(row=>[row.id,row]));
+    const items=this.records(selected.map(row=>byId.get(row.id)).filter((row):row is Row=>Boolean(row))),last=items.at(-1);
     const totalScope=this.clauses(scope);
     const totalCount=range.includeTotal===false?undefined:Number(this.db.prepare(`SELECT COUNT(*) AS count FROM items${totalScope.where}${totalScope.where?' AND ':' WHERE '}${lexical.sql}`).get(...totalScope.values,...lexical.values)!.count);
-    return {items,totalCount,nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({t:new Date(sourceContentTime(last)).toISOString(),id:last.id})).toString('base64url'):null,retrieval:{mode:'lexical' as const,degraded:false}};
+    return {items,totalCount,nextCursor:ranked.length>start+limit&&last?Buffer.from(JSON.stringify({t:new Date(sourceContentTime(last)).toISOString(),id:last.id})).toString('base64url'):null,retrieval:{mode:'lexical' as const,degraded:false}};
   }
   search(range:Range&{query?:string}) {
     return this.searchPage({...range,includeTotal:false}).items;

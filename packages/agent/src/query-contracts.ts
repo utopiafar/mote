@@ -77,6 +77,9 @@ export interface QueryExecutionContext {
   contextTime?:string;
   /** Frozen owner context settings for this run; never part of model text. */
   modelBudget?:import('@mote/shared').ModelBudget;
+  /** Host-owned tool call budget for this run, overriding the adapter default.
+   * Never parsed from query HTTP input or model text. */
+  maxToolCalls?:number;
   executionLane?:'interactive'|'background';
   /** Host-selected saved connection; never interpreted as prompt content. */
   modelProfileId?: string;

@@ -14,7 +14,15 @@ type GroupRow={group_key:string;kind:'record'|'screen-session'|'source';source:C
 export class CaptureTimeline {
  private secret=randomBytes(32);
  private grouped=new Map<string,GroupRow[]>();
- constructor(private store:Store){}
+ private revisions=new Map<string,{watermark:string;revision:string}>();
+ constructor(private store:Store){
+  // One streamed hash per range instead of one JSON.stringify + SHA256 per row.
+  store.db.aggregate('mote_timeline_digest',{
+   start:()=>'',
+   step:(state:string,value:unknown)=>state+String(value??'')+'\u0000',
+   result:(state:string)=>createHash('sha256').update(state).digest('hex'),
+  });
+ }
  private seal(value:Position){const body=Buffer.from(JSON.stringify(value)).toString('base64url');return body+'.'+createHmac('sha256',this.secret).update(body).digest('base64url');}
  private open(raw:string,type:Position['type']){
   try{const [body,signature,extra]=raw.split('.');if(extra||!body||!signature)throw Error();const actual=Buffer.from(signature,'base64url'),expected=createHmac('sha256',this.secret).update(body).digest();if(actual.length!==expected.length||!timingSafeEqual(actual,expected))throw Error();const value=positionSchema.parse(JSON.parse(Buffer.from(body,'base64url').toString()));if(value.type!==type)throw Error();return value;}
@@ -24,24 +32,46 @@ export class CaptureTimeline {
   if(this.store.db.isTransaction)return read();
   this.store.db.exec('BEGIN');try{const value=read();this.store.db.exec('COMMIT');return value;}catch(error){this.store.db.exec('ROLLBACK');throw error;}
  }
+ private digest(sql:string,values:readonly (string|number)[]){
+  return String(this.store.db.prepare(sql).get(...values)?.d??'');
+ }
+ /** Aggregate range fingerprint. Membership, original inputs, screen session
+  * boundaries and the processing switch all participate; derived OCR only
+  * participates when its status filters members. A cheap write watermark lets
+  * an unchanged scope reuse its revision without rescanning the range. */
+ private rangeRevision(scope:string,range:Pick<TimelineRange,'after'|'before'|'deviceId'|'ocrStatus'>,filter:{where:string;values:(string|number)[]},liveFilter:string,enabled:string){
+  const inScope=`SELECT id FROM items${liveFilter}`;
+  const ocr=range.ocrStatus?[
+   this.digest(`SELECT mote_timeline_digest(item_id || char(31) || COALESCE(content_text,'') || char(31) || COALESCE(json_extract(metadata_json,'$.error'),'')) AS d
+    FROM (SELECT item_id,content_text,metadata_json FROM pipeline_work_queue WHERE kind='perception_job' AND revision='ocr' AND item_id IN (${inScope}) ORDER BY item_id)`,filter.values),
+   this.digest(`SELECT mote_timeline_digest(item_id || char(31) || COALESCE(content_text,'')) AS d
+    FROM (SELECT item_id,content_text FROM item_outputs WHERE kind='perception_result' AND revision='ocr' AND current=1 AND item_id IN (${inScope}) ORDER BY item_id)`,filter.values),
+  ].join('|'):'';
+  const watermark=[this.store.changeCursor(),this.store.db.prepare('PRAGMA data_version').get()?.data_version??0,enabled,ocr].join('|');
+  const hit=this.revisions.get(scope);
+  if(hit&&hit.watermark===watermark){this.revisions.delete(scope);this.revisions.set(scope,hit);return hit.revision;}
+  const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
+  // An excluded app can still be a real A → B → A session boundary.
+  const revision=createHash('sha256').update([scope,
+   this.digest(`SELECT mote_timeline_digest(id || char(31) || COALESCE(fingerprint,'') || char(31) || COALESCE(json_extract(payload_json,'$.stateSeries'),'')) AS d
+    FROM (SELECT id,fingerprint,payload_json FROM items${liveFilter} ORDER BY id)`,filter.values),
+   enabled,
+   this.digest(`SELECT mote_timeline_digest(id || char(31) || occurred_at || char(31) || COALESCE(json_extract(payload_json,'$.appId'),'')) AS d
+    FROM (SELECT id,occurred_at,payload_json FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND capture_source='screen' AND occurred_at>=? AND occurred_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id)`,screenArgs),
+   ocr].join('|')).digest('hex');
+  this.revisions.set(scope,{watermark,revision});
+  while(this.revisions.size>16)this.revisions.delete(this.revisions.keys().next().value!);
+  return revision;
+ }
  private prepare(input:TimelineRange,ownerIdentity:string){
   const {cursor,limit,timeZone,...raw}=input,range={...raw,after:new Date(raw.after).toISOString(),before:new Date(raw.before).toISOString()};
   const scope=createHash('sha256').update(JSON.stringify(['capture-timeline-v1',ownerIdentity,range,timeZone])).digest('hex');
-  const filter=this.store.captureBrowseScope(range),digest=createHash('sha256').update(scope);
-  // Complete membership and original inputs, including records after the
-  // current page. Derived OCR participates only when its status filters members.
-  const ocrInputs=range.ocrStatus?`,
-   (SELECT content_text FROM item_outputs p WHERE p.item_id=items.id AND p.kind='perception_result' AND p.revision='ocr' AND p.current=1) ocr_result,
-   (SELECT json_array(content_text,json_extract(metadata_json,'$.error')) FROM pipeline_work_queue p WHERE p.item_id=items.id AND p.kind='perception_job' AND p.revision='ocr') ocr_job`:'';
+  const filter=this.store.captureBrowseScope(range);
   const liveFilter=`${filter.where}${filter.where?' AND ':' WHERE '}items.fingerprint IS NOT NULL AND items.deleted_at IS NULL`;
-  const metadata=this.store.db.prepare(`SELECT id,fingerprint,json_extract(payload_json,'$.stateSeries') series${ocrInputs}
-   FROM items${liveFilter} ORDER BY id`);
-  for(const row of metadata.iterate(...filter.values))digest.update(JSON.stringify(row));
-  digest.update(String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled??''));
-  // An excluded app can still be a real A → B → A session boundary.
+  const enabled=String(this.store.db.prepare("SELECT json_extract(value,'$.enabled') enabled FROM runtime_state WHERE key='perception-effective'").get()?.enabled??'');
+  const revision=this.rangeRevision(scope,range,filter,liveFilter,enabled);
   const screenArgs=[range.after,range.before,...(range.deviceId?[range.deviceId]:[])];
-  for(const row of this.store.db.prepare(`SELECT id,occurred_at AS captured_at,COALESCE(json_extract(payload_json,'$.appId'),'') AS app_id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND capture_source='screen' AND occurred_at>=? AND occurred_at<? ${range.deviceId?'AND device_id=?':''} ORDER BY id`).iterate(...screenArgs))digest.update(JSON.stringify(row));
-  const revision=digest.digest('hex'),days=dayBuckets(range.after,range.before,timeZone),dayValues=days.flatMap(day=>[day.day,day.after,day.before]);
+  const days=dayBuckets(range.after,range.before,timeZone),dayValues=days.flatMap(day=>[day.day,day.after,day.before]);
   const sql=captureSessionMembersSql(range.deviceId)+`, dates(day,first_at,last_at) AS (VALUES ${days.map(()=>'(?,?,?)').join(',')}), scope_records AS (
    SELECT id,device_id,occurred_at,asset_hash,capture_source source,
     json_extract(payload_json,'$.stateSeries.samples') series FROM items${liveFilter}

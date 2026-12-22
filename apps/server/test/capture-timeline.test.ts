@@ -99,7 +99,7 @@ test('central OCR jobs and results preserve unfiltered page and member cursors w
   return members.items[0].record;
  };
  const pending={...range,ocrStatus:'pending' as const},queued=timeline.page(pending,owner),pendingGroup=queued.items[0] as CaptureTimelineGroup;assert.ok(queued.nextCursor);
- store.db.prepare("UPDATE perception_jobs SET state='running' WHERE capture_id=? AND kind='ocr'").run(id);
+ store.db.prepare("UPDATE pipeline_work_queue SET content_text='running' WHERE item_id=? AND kind='perception_job' AND revision='ocr'").run(id);
  assert.equal(stable().ocr?.status,'pending');
  assert.throws(()=>timeline.page({...pending,cursor:queued.nextCursor!},owner),{statusCode:409});assert.throws(()=>timeline.members(pending,owner,pendingGroup.id),{statusCode:409});
  const running=timeline.page(pending,owner),runningGroup=running.items[0] as CaptureTimelineGroup;assert.ok(running.nextCursor);
@@ -111,7 +111,7 @@ test('central OCR jobs and results preserve unfiltered page and member cursors w
  assert.equal(stable().textPreview,'Generated replacement OCR preview');
  assert.notEqual(timeline.page(completed,owner).revision,recognized.revision);assert.throws(()=>timeline.members(completed,owner,recognizedGroup.id),{statusCode:409});
  assert.deepEqual(store.db.prepare('SELECT id,payload_json AS json,fingerprint FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL ORDER BY id').all(),originals,'Central OCR preserves original content and membership');
- store.db.prepare("INSERT INTO settings(key,value) VALUES('perception-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({enabled:false}));
+ store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('perception-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({enabled:false}));
  assert.throws(()=>timeline.page({...range,cursor:first.nextCursor!},owner),{statusCode:409});assert.throws(()=>timeline.members(range,owner,group.id),{statusCode:409},'the existing processing-switch invalidation remains intact');
 });
 

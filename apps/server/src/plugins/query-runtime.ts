@@ -54,6 +54,11 @@ import type {QueryDomain} from './central-contracts.js';
  * evidence revisions and execution fences through this borrowed repository. */
 export type QueryRuntimeStore=Store;
 
+/** Interactive chat answers one question, so it converges on a bounded tool
+ * budget instead of spending the adapter's full turn allowance on idle rounds.
+ * Insight and memory batches keep the adapter default. */
+const INTERACTIVE_CHAT_TOOL_CALLS=20;
+
 export interface QueryRuntimeDependencies {
   readonly store:QueryRuntimeStore;
   readonly lifecycle:ServerLifecycle;
@@ -142,6 +147,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       }
     }
     const feature=input.responseMode==='memory-extraction'||input.skill==='memory-extraction'||input.skill==='coding-memory'||moduleId==='memories'?'memory':input.skill==='personal-insight'?'insight':'chat';
+    if(input.maxToolCalls===undefined&&feature==='chat'&&input.executionLane!=='background')input={...input,maxToolCalls:INTERACTIVE_CHAT_TOOL_CALLS};
     const profile=modelSettings.select(feature,input.modelProfileId);
     const resolvedModel=input.modelOverride??profile.settings.model;
     if(!input.modelBudget&&moduleId==='conversations')input={...input,modelBudget:queryModelBudget({maxTokens:profile.settings.maxTokens,contextWindow:profile.settings.contextWindow,protocol:profile.settings.protocol,model:resolvedModel,taskKind:feature==='insight'?'insight':'chat'},dependencies.conversationSettings().context)};
