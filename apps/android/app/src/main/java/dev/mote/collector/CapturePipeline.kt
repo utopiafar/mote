@@ -263,13 +263,17 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                     .put("durationMs", 0L).put("appId", windows.foreground).put("appName", windows.foreground?.let { CollectorMetadata.appName(context, it) })
                     .put("imageMime", if (sample.screenshotFallback) "image/webp" else "image/jpeg").put("ocrText", text).put("source", "screen")
                     .put("ocr", JSONObject().put("status", "disabled"))
-                    .apply { if (config.metadataEnabled) put("metadata", CollectorMetadata.snapshot(context, if (config.effectiveMode() == "projection") "media_projection" else "accessibility", config.intervalSeconds * 1000L).apply {
-                        put("captureObservation",sample.metadata(config,windows))
-                        getJSONObject("capture").put("width", output.width).put("height", output.height).put("ocrEnabled", false)
-                        if (appliedMaskCount <= 200) getJSONObject("capture").put("maskCount", appliedMaskCount)
-                    }) }
                     .put("privacy", JSONObject().put("excluded", false).put("redacted", appliedMasks.isNotEmpty()).put("mode", "local").put("collection", "content")
                         .put("reason", if (gate == "hold") "upload review pending" else "explicit app and mask rules; optional text review"))
+                if (config.metadataEnabled) {
+                    val method = if (config.effectiveMode() == "projection") "media_projection" else "accessibility"
+                    val metadata = CollectorMetadata.snapshot(context, method, config.intervalSeconds * 1000L)
+                        .put("captureObservation", sample.metadata(config, windows))
+                    val capture = metadata.getJSONObject("capture")
+                        .put("width", output.width).put("height", output.height).put("ocrEnabled", false)
+                    if (appliedMaskCount <= 200) capture.put("maskCount", appliedMaskCount)
+                    event.put("metadata", sample.enrich(metadata))
+                }
                 stage = EventStage.QUEUE
                 SupportEvents.record(context, EventStage.QUEUE, EventCode.STARTED)
                 val encodeStart = SystemClock.elapsedRealtime()
@@ -282,8 +286,6 @@ class CapturePipeline(private val context: Context, private val scheduleUpload: 
                 diagnostics.timing("encodeMs", SystemClock.elapsedRealtime() - encodeStart)
                 val queueStart = SystemClock.elapsedRealtime()
                 if (!isCurrent() || !allows(config,windows,AppCollectionChannel.SCREENSHOT)) return@execute
-                val correlation=event.optJSONObject("metadata")?:JSONObject().put("version",1).put("observedAt",capturedAt)
-                event.put("metadata",sample.enrich(correlation.put("captureObservation",sample.metadata(config,windows))))
                 context.queue().enqueue(event, encoded, gate == "hold")
                 diagnostics.timing("queueMs", SystemClock.elapsedRealtime() - queueStart)
                 runCatching {
