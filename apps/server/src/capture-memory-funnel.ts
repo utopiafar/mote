@@ -1,3 +1,5 @@
+import type { CaptureInput, CaptureRecord } from '@mote/shared';
+
 export type CaptureMemorySignalTier = 'high' | 'medium' | 'suppressed';
 
 export interface CaptureMemoryFunnelInput {
@@ -11,9 +13,30 @@ export interface CaptureMemoryFunnelInput {
   title?: string;
   ocrText?: string;
   imageBase64?: string;
+  hasStoredImage?: boolean;
   stateSeries?: readonly unknown[];
   hasUserInteraction?: boolean;
   objectType?: string;
+}
+
+/** Intake has inline images. Stored captures have a blob reference and may
+ * already have a rendered notification body in place of the original empty OCR. */
+export function captureMemoryFunnelInput(input: CaptureInput | CaptureRecord): CaptureMemoryFunnelInput {
+  const notification = input.metadata?.notification;
+  const media = input.metadata?.media?.sessions;
+  const page = input.metadata?.uiPage;
+  const ocrText = notification ? '' : input.ocrText;
+  const text = ocrText || [
+    notification?.title, notification?.text, notification?.bigText, notification?.subText, ...(notification?.textLines ?? []),
+    ...(media ?? []).flatMap(session => [session.title, session.artist, session.album]),
+  ].filter(Boolean).join('\n');
+  return {
+    source: input.source, deviceId: input.deviceId, appId: input.appId, observedAt: input.capturedAt,
+    durationMs: page ? Math.max(0, Date.parse(page.observations.lastAt) - Date.parse(page.observations.firstAt)) : input.durationMs,
+    text, title: input.windowTitle, ocrText,
+    ...('blobHash' in input ? { hasStoredImage: Boolean(input.blobHash) } : { imageBase64: input.imageBase64 }),
+    stateSeries: input.stateSeries?.samples, objectType: page?.objects[0]?.kind,
+  };
 }
 
 export interface CaptureMemoryFunnelDecision {
@@ -45,7 +68,7 @@ const ACTIVITY_THROTTLE_MS = 60_000;
 
 const SYSTEM_APP = /(?:^|[.\-_/])(?:launcher|systemui|inputmethod|keyguard|permissioncontroller|packageinstaller|lockscreen|loginwindow|systempreferences|windowmanager)(?:$|[.\-_/])|(?:^|\.)miui\.home$|(?:^|\.)android\.settings$|(?:^|\/)(?:finder|explorer)(?:\.exe)?$/i;
 const SYSTEM_WINDOW = /^(?:桌面|主屏幕|系统界面|锁屏|通知栏|控制中心|输入法|home screen|launcher|system ui|lock screen|notification shade|control center|keyboard)$/i;
-const CREDENTIAL_APP = /(?:^|[.\-_/])(?:passwords?|passkeys?|authenticator|2fa|otp)(?:$|[.\-_/])/i;
+const CREDENTIAL_APP = /(?:^|[.\-_/])(?:passwords?|onepassword|1password|passkeys?|authenticator|2fa|otp)(?:$|[.\-_/])/i;
 const VERIFICATION_CONTEXT = /验证码|校验码|动态口令|动态码|一次性密码|verification\s*code|one[-\s]*time\s*(?:code|password)|\botp\b|\b2fa\b/i;
 const VERIFICATION_ENTRY = /请输入.{0,12}(?:验证码|校验码|动态口令)|输入.{0,12}(?:验证码|校验码|动态口令)|enter.{0,24}(?:verification\s*code|one[-\s]*time\s*(?:code|password))|(?:验证码|校验码).{0,8}(?:登录|验证|确认)/i;
 const PASSWORD_ENTRY = /请输入.{0,12}(?:登录|支付|交易|取款)?密码|输入.{0,12}(?:登录|支付|交易|取款)?密码|enter\s+(?:your\s+)?(?:login\s+|payment\s+)?password|password\s+required|(?:指纹|面容).{0,10}(?:验证|支付|确认)|(?:fingerprint|face\s*id|biometric).{0,24}(?:authenticate|verify|pay|confirm)/i;
@@ -152,7 +175,7 @@ export class CaptureMemoryFunnel {
     const sensitive = isSensitiveText(text);
     if (sensitive) return this.suppress(sensitive);
 
-    if (source === 'screen' && !effectiveText(input.ocrText) && !input.imageBase64?.trim()) {
+    if (source === 'screen' && !effectiveText(input.ocrText) && !input.imageBase64?.trim() && !input.hasStoredImage) {
       return this.suppress('empty_screen');
     }
 
@@ -177,7 +200,8 @@ export class CaptureMemoryFunnel {
     if (!compact && !meaningfulSeries) {
       const state = this.stream(input);
       const now = timestamp(input);
-      if (state.lastActivityAt !== undefined && now >= state.lastActivityAt && now - state.lastActivityAt < ACTIVITY_THROTTLE_MS) {
+      // A manual range can visit the same burst newest first.
+      if (state.lastActivityAt !== undefined && Math.abs(now - state.lastActivityAt) < ACTIVITY_THROTTLE_MS) {
         return this.suppress('activity_burst');
       }
       state.lastActivityAt = now;

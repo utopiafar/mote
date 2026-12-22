@@ -4,7 +4,7 @@ import type {MaterialMemoryWork} from './material-memory-work.js';
 import {sha256,type EvidenceStore as Store} from './evidence-store.js';
 import {SOURCE_REGISTERED_SQL,upsertRegisteredSource} from './unified-storage.js';
 import {activityWindowCaptureSource,noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
-import {createCaptureMemoryFunnel,type CaptureMemoryFunnel,type CaptureMemoryFunnelInput} from './capture-memory-funnel.js';
+import {captureMemoryFunnelInput,createCaptureMemoryFunnel,type CaptureMemoryFunnel} from './capture-memory-funnel.js';
 
 export {ACTIVITY_WINDOW_MS,activityWindowBucket,activityWindowCaptureSource,noteCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
 
@@ -28,22 +28,6 @@ export function isActivityWindowEligible(input:Pick<CaptureInput,'source'|'durat
 
 /** Capture receipts share the source Memory queue. Only fresh durable intake
  * grants work; retries, portable restore and organizer rebuilds never do. */
-function funnelInput(input:CaptureInput):CaptureMemoryFunnelInput {
-  const notification=input.metadata?.notification;
-  const media=input.metadata?.media?.sessions;
-  const page=input.metadata?.uiPage;
-  const observedDuration=page ? Math.max(0,Date.parse(page.observations.lastAt)-Date.parse(page.observations.firstAt)) : input.durationMs;
-  const text=input.ocrText||[
-    notification?.title,notification?.text,notification?.bigText,notification?.subText,...(notification?.textLines??[]),
-    ...(media??[]).flatMap(session=>[session.title,session.artist,session.album]),
-  ].filter(Boolean).join('\n');
-  return {
-    source:input.source,deviceId:input.deviceId,appId:input.appId,observedAt:input.capturedAt,
-    durationMs:observedDuration,text,title:input.windowTitle,ocrText:input.ocrText,imageBase64:input.imageBase64,
-    stateSeries:input.stateSeries?.samples,objectType:page?.objects[0]?.kind,
-  };
-}
-
 export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,onOriginal?:(input:CaptureInput)=>void,funnel:CaptureMemoryFunnel=createCaptureMemoryFunnel()){
   const ensureSource=(sourceId:string,input:CaptureInput)=>{
     const db=store.db,now=new Date().toISOString();
@@ -54,7 +38,7 @@ export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,o
   };
   const receive=(input:CaptureInput)=>{
     onOriginal?.(input);
-    if(!funnel.evaluate(funnelInput(input)).admit)return;
+    if(!funnel.evaluate(captureMemoryFunnelInput(input)).admit)return;
     const directSourceId=(input.imageBase64||(input.source==='screen'&&Boolean(input.ocrText.trim())))?screenImageSource(input.deviceId,sha256):
       input.source==='ui_page'&&input.metadata?.uiPage?.version===3?uiPageCaptureSource(input.deviceId):
       input.source==='note'&&!input.provenance?noteCaptureSource(input.deviceId):undefined;

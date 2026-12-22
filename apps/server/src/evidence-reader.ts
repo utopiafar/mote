@@ -7,7 +7,7 @@ import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-rec
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,attributionContextSchema,sourceContentTime,sourceContextPins,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
 import {ContextToolError,createFactAnchorScope,episodeMemberReadKind,type ContextReader} from '@mote/agent';
 import {ContextReadService} from './context-read-service.js';
-import {isSystemInterface} from './capture-memory-funnel.js';
+import {captureMemoryFunnelInput,createCaptureMemoryFunnel,isSystemInterface} from './capture-memory-funnel.js';
 import {isSystemScreenshotSurface} from './screenshot-ocr-policy.js';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
@@ -94,6 +94,25 @@ function memoryEvidenceProofMatches(anchor:CaptureRecord&{fileEvidence?:unknown}
   if(!sameNonSourceAttribution(anchor.attributionContext,proof.attributionContext))return false;
   return memoryEvidenceFingerprint({...anchor,attributionContext:proof.attributionContext})===proof.contentHash;
 }
+
+/** One range can encounter the same original through several Materials and
+ * again in the raw stream. Only its first evaluation should affect deduplication. */
+function rangeCaptureAdmission(store:Store){
+  const funnel=createCaptureMemoryFunnel(),memberDecisions=new Map<string,boolean>();
+  const capture=(record:CaptureRecord)=>memberDecisions.get(record.id)??funnel.evaluate(captureMemoryFunnelInput(record)).admit;
+  const material=(members:readonly MaterialMember[])=>{
+    // An aggregate block can quote more than its named anchor. Check every
+    // capture before admitting any of the Material's blocks or recipe plans.
+    const ids=members.flatMap(member=>member.kind==='capture'?[evidenceRefId(member.ref,'capture')!]:[]);
+    const unread=ids.filter(id=>!memberDecisions.has(id));
+    for(let offset=0;offset<unread.length;offset+=200){
+      for(const record of store.evidence(unread.slice(offset,offset+200)))memberDecisions.set(record.id,capture(record));
+    }
+    return ids.every(id=>memberDecisions.get(id));
+  };
+  return {capture,material};
+}
+
 const ownerChatMemory=Symbol('owner chat Memory');
 export type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range&{category?:MemoryCategoryFilter};
 export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
@@ -295,9 +314,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   memoryPlanSelection(scope:Range,bindings:readonly MemoryRecipeBinding[],policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,evidenceIds?:readonly string[],maximum=20000){
     const manualPlans:ManualMemoryInputPlanRequest[]=[],raw=new Set<string>(),unavailable:string[]=[],materialOriginals=new Set<string>();
+    const admission=rangeCaptureAdmission(this.store);
     const addMaterial=(material:MaterialRecord,allowList?:string[])=>{
       const scoped=this.scopedMaterial(material.ref,scope);
       if(!scoped||!this.materialPlanAllowed(material.id,policy)){unavailable.push(material.ref);return;}
+      if(!evidenceIds&&!admission.material(scoped.members))return;
       const sourcePin=materialSourcePin(this.store,this.materials!,material,this.sourcePipelines);
       for(const strategy of bindings){
         const required=[...(strategy.requires??(allowList?this.materials!.requirementsForEvidence(material.ref,allowList):this.sourcePipelines?.memoryWork.sourceRequirements(material.ref))??['material'])];
@@ -326,7 +347,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         for(const record of page.items){
           if(this.hasMaterialSource(record,scope,materialOriginals))continue;
           if(bindings.every(binding=>binding.requires!==undefined)||record.ocr?.status==='pending'||record.ocr?.status==='failed')continue;
-          if(record.ocrText.length&&this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&this.captureExposure(record,'memory',policy,'capture'))raw.add(record.id);
+          if(record.ocrText.length&&this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&
+            this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))raw.add(record.id);
           if(manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
         }
         cursor=page.nextCursor??undefined;
@@ -336,6 +358,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   memorySelection(scope:Range={},maximum=20000,policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy,requirements:readonly (readonly string[]|undefined)[]=[undefined]){
     const ids=new Set<string>(),waiting:string[]=[],unavailable:string[]=[],materialOriginals=new Set<string>();
+    const admission=rangeCaptureAdmission(this.store);
     const add=(id:string)=>{const record=this.memories.readEvidence([id])[0];
       if(record&&withinEvidenceScope(record,scope)&&this.memories.isCurrentEvidence(id)&&record.ocrText.length&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight')ids.add(id);
       if(ids.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
@@ -348,11 +371,13 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           const pending=selections.some(({required,input})=>required?input?.dependencies.some(d=>d.state==='pending'):material.coverage.state!=='complete');
           (pending?waiting:unavailable).push(material.ref);continue;
         }
-        const scoped=this.scopedMaterial(material.ref,scope),original=this.authoredMaterialOriginal(material);
+        const scoped=this.scopedMaterial(material.ref,scope);
+        if(!scoped||!admission.material(scoped.members))continue;
+        const original=this.authoredMaterialOriginal(material);
         if(original)materialOriginals.add(original.id);
         const anchors=[...new Set(selections.flatMap(({input})=>input?.evidenceIds??this.materials!.evidenceIds(material.ref)))];
         if(anchors.length){anchors.forEach(add);continue;}
-        for(const member of scoped?.members??[]){const id=evidenceRefId(member.ref,'capture');if(id)add(id);}
+        for(const member of scoped.members){const id=evidenceRefId(member.ref,'capture');if(id)add(id);}
       }
       cursor=page.nextCursor??undefined;
     }while(cursor);
@@ -363,7 +388,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(requirements.some(required=>required!==undefined)){unavailable.push(record.id);continue;}
         if(record.ocr?.status==='pending'){waiting.push(record.id);continue;}
         if(record.ocr?.status==='failed'){unavailable.push(record.id);continue;}
-        if(this.captureExposure(record,'memory',policy,'capture'))add(record.id);
+        if(this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))add(record.id);
       }
       cursor=page.nextCursor??undefined;
     }while(cursor);
