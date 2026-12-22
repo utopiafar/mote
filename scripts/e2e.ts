@@ -12,15 +12,45 @@ import {formatEvidenceRef} from '@mote/shared';
 import type { ConfigurationPlatformOptions } from '../apps/server/src/config.js';
 import {writeMessagesResponse} from './fixtures/messages-provider.js';
 
+// Keep this allowlist independent of the registry so unexpected tools fail the fixture.
+const expectedQueryTools = [
+  'activity',
+  'attribution_context',
+  'browsing_footprint_summary',
+  'changes',
+  'climate_map_summary',
+  'context_index',
+  'devices',
+  'evidence',
+  'facts',
+  'file_chunks',
+  'material_catalog',
+  'material_read',
+  'media_activity',
+  'memories',
+  'progress_update',
+  'read_file_evidence',
+  'search_context',
+  'segments',
+  'skill',
+  'source_history',
+  'source_items',
+  'sources',
+  'spending_ledger_summary',
+  'time_allocation_summary',
+  'timeline',
+];
+
 const dir=await mkdtemp(join(tmpdir(),'mote-e2e-'));const id=randomUUID();const noteId=randomUUID();let rounds=0;
 const fixtureModel=createServer(async(req,res)=>{
   let raw='';for await(const c of req)raw+=c;
-  const body=JSON.parse(raw);assert.deepEqual(body.tools.map((t:any)=>t.name).sort(),['attribution_context','capability_discover','capability_execute','delegation_cancel','delegation_capabilities','delegation_read','delegation_results','delegation_retry','delegation_submit','delegation_workspace','delegation_yield','evidence','material_catalog','material_read','memories','progress_update','search_context','skill','timeline']);
+  const body=JSON.parse(raw);
+  assert.deepEqual(body.tools.map((tool:{name:string})=>tool.name).sort(),expectedQueryTools);
   assert.equal(req.url,'/v1/messages');assert.equal(req.headers['x-api-key'],'synthetic-fixture');
   assert.equal(body.dsh_session_log,undefined);
   assert.ok(JSON.stringify(body.messages).includes('\\"language\\":\\"en\\"'), 'The selected language must be explicit in every model request');
   const replies=(body.messages??[]).flatMap((message:any)=>Array.isArray(message.content)?message.content.filter((block:any)=>block.type==='tool_result').map((block:any)=>{
-    const text=block.content.find((value:any)=>value.type==='text')?.text;
+    const text=block.content;
     assert.equal(typeof text,'string','Fixture provider expected a text tool result');
     assert.ok(!block.is_error&&!text.startsWith('Error:'),`Fixture tool ${block.tool_use_id} failed: ${text.slice(0,500)}`);
     return JSON.parse(text);
@@ -41,7 +71,8 @@ const fixtureModel=createServer(async(req,res)=>{
     text:JSON.stringify({answer:`这是合成测试：阅读了 orbital observatory 的资料。[${id}] 也主动记录了复盘笔记。[${noteId}]`,citationIds:[id,noteId]})});
 });
 await new Promise<void>(r=>fixtureModel.listen(0,'127.0.0.1',r));
-const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:'synthetic-e2e-not-a-real-secret',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'synthetic-fixture',baseUrl:`http://127.0.0.1:${(fixtureModel.address() as AddressInfo).port}/v1`,apiKey:'synthetic-fixture',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
+// The fixture replies are short. Leave room for all four tool results to be replayed and checked.
+const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:'synthetic-e2e-not-a-real-secret',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'synthetic-fixture',baseUrl:`http://127.0.0.1:${(fixtureModel.address() as AddressInfo).port}/v1`,apiKey:'synthetic-fixture',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high',maxTokens:8192},embedding:{model:'',baseUrl:'',apiKey:''}}}};
 // This provider implements only the foreground query; continuous Memory timers
 // have their own real startup/automatic-processing journey.
 const {app,materialOrganizer}=await buildApp(config,{backgroundWorker:false});await app.listen({port:process.argv.includes('--serve')?47835:0,host:'127.0.0.1'});const base=`http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
