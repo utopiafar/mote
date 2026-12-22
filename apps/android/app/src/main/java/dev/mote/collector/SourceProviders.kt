@@ -16,8 +16,8 @@ import org.json.JSONObject
 fun Context.localSources(): LocalSourceStore {
 
     LocalDataFormat.requireCurrent(this)
-    return LocalSourceStore(File(noBackupFilesDir, "local-sources"), localContentCipher(), File(noBackupFilesDir, "file-archives")).apply {
-        onMutation = { LocalStateChanges.changed() }
+    return LocalSourceStore(File(noBackupFilesDir, "local-sources"), localContentCipher(), SyncQueueStore.get(this), Settings(this).deviceId).apply {
+        onMutation = { LocalStateChanges.changed(sources = true) }
     }
 }
 

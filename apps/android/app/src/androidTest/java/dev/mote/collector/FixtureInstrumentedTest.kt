@@ -22,16 +22,16 @@ import java.util.concurrent.TimeUnit
 /** Generated bitmaps only. Does not request capture, read a screen, or upload any user data. */
 @RunWith(AndroidJUnit4::class)
 class FixtureInstrumentedTest {
-    @Test fun keystoreQueueSurvivesRecreationAndAcknowledgement() {
+    @Test fun walQueueSurvivesRecreationAndAcknowledgement() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val dir = File(context.noBackupFilesDir, "fixture-${UUID.randomUUID()}")
         try {
             val event = JSONObject().put("id", UUID.randomUUID().toString()).put("privacy", JSONObject().put("excluded", false))
                 .put("ocrText", "GENERATED FIXTURE ONLY").put("capturedAt", "2026-09-21T00:00:00Z").put("source", "note")
-            DurableQueue(dir, context.secretBox()).enqueue(event, "synthetic pixels".toByteArray())
-            val reopened = DurableQueue(dir, context.secretBox())
+            generatedCaptures(dir).enqueue(event, null)
+            val reopened = generatedCaptures(dir)
             assertEquals("GENERATED FIXTURE ONLY", reopened.peek()!!.getString("ocrText"))
-            assertFalse(dir.listFiles()!!.any { String(it.readBytes()).contains("GENERATED FIXTURE ONLY") })
+            assertTrue(reopened.queue.db.isWriteAheadLoggingEnabled)
             reopened.acknowledge(event.getString("id"))
             assertEquals(1, reopened.depth()); assertNull(reopened.peek()); assertTrue(reopened.capture(event.getString("id"))!!.getBoolean("uploaded"))
             assertEquals("GENERATED FIXTURE ONLY", reopened.capture(event.getString("id"))!!.getString("ocrText"))

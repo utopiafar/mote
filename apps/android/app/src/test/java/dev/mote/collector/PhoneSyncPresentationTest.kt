@@ -72,7 +72,7 @@ class PhoneSyncPresentationTest {
         assertTrue(pause.connected)
         assertFalse(pause.canSyncNow)
         assertFalse(pause.needsConnect)
-        for (state in listOf(facts.copy(historyUnavailable = true), facts.copy(blocked = 2), facts.copy(syncState = "blocked"))) {
+        for (state in listOf(facts.copy(blocked = 2), facts.copy(syncState = "blocked"))) {
             val view = PhoneSyncPresentation.project(state)
             assertTrue(view.connected && view.canSyncNow)
             assertFalse(view.needsConnect)

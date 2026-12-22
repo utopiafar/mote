@@ -8,7 +8,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.util.UUID
 
-class RecordDraftStoreTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class RecordDraftStoreTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val cipher = object : ByteCipher {
         override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 91).toByte() }.toByteArray()
@@ -31,30 +33,13 @@ class RecordDraftStoreTest {
         assertFalse(prepared.getJSONObject("metadata").getJSONObject("noteOrigin").has("originPresentation"))
         assertEquals(presentation.toString(),RecordDraftStore(directory,cipher).record(prepared.getString("id"))!!.getJSONObject("originPresentation").toString())
     }
-    @Test fun historyCompletionRequiresOriginalAttachmentHashAndKeepsDraft() {
-        val store=RecordDraftStore(folder.newFolder(),cipher); val bytes=byteArrayOf(1,2,3)
-        val attachment=store.stage(bytes,"generated.bin","application/octet-stream")
-        store.edit("Generated draft",JSONArray().put(attachment),JSONObject().put("kind","manual"))
-        val record=store.prepare("https://generated.example",::event)
-        val hash=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        val identity=ItemUploadIdentity("attachment","scope","capture","https://generated.example","device","target","source","external","revision","fingerprint",hash,3,record.getString("id"),attachment.getString("id"))
-        val id=UUID.randomUUID().toString()
-        assertFalse(store.acknowledgeExact(identity.copy(sha256="wrong"),id))
-        assertFalse(store.acknowledgeExact(identity.copy(origin="https://other.example"),id))
-        assertEquals(0,store.record(record.getString("id"))!!.getJSONObject("acks").length())
-        assertTrue(store.acknowledgeExact(identity,id))
-        assertFalse(store.acknowledgeExact(identity,UUID.randomUUID().toString()))
-        assertEquals(id,store.record(record.getString("id"))!!.getJSONObject("acks").getString(attachment.getString("id")))
-        assertEquals("Generated draft",store.draft().getString("text")); assertArrayEquals(bytes,store.bytes(attachment.getString("id")))
-    }
-
     @Test fun `offline combined record survives restart and lost enqueue confirmation without duplication`() {
         val directory = folder.newFolder(); val store = RecordDraftStore(directory, cipher)
         val attachment = store.stage("generated original attachment".toByteArray(), "fixture.txt", "text/plain")
         store.edit("Generated comment", JSONArray().put(attachment), JSONObject().put("kind", "manual"))
         val prepared = store.prepare("https://fixture.example", ::event)
         assertTrue(store.hasPrepared())
-        val queue = DurableQueue(folder.newFolder(), cipher); queue.enqueue(prepared, null)
+        val queue = testCaptures(folder.newFolder()); queue.enqueue(prepared, null)
         val reopened = RecordDraftStore(directory, cipher)
         val retry = reopened.prepare("https://fixture.example") { error("No new ID after crash") }
         queue.enqueue(retry, null)
@@ -125,7 +110,7 @@ class RecordDraftStoreTest {
     @Test fun `ordinary capture writers retain existing record originals without a total quota`() {
         val store = RecordDraftStore(folder.newFolder(), cipher)
         val attachment = store.stage(ByteArray(32000) { 1 }, "fixture.bin", "application/octet-stream")
-        val queue = DurableQueue(folder.newFolder(), cipher).apply { externalStorageBytes = { store.diskBytes() } }
+        val queue = testCaptures(folder.newFolder())
         val capture = event(JSONObject().put("text", "Generated ordinary capture"))
         queue.enqueue(capture, null); assertEquals(1, queue.depth())
         assertArrayEquals(ByteArray(32000) { 1 }, store.bytes(attachment.getString("id")))

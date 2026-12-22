@@ -32,14 +32,8 @@ internal data class FileSyncEntry(
 
 internal data class FileSyncTransfer(val key: String, val phase: FileSyncPhase)
 
-/** A live attempt is deliberately process-local. Restarted/persisted pending work is queued. */
-internal object FileSyncTransfers {
-    private data class Attempt(val owner: Any, val transfer: FileSyncTransfer)
-    private val active = mutableMapOf<String, Attempt>()
-    @Synchronized fun get(source: String): FileSyncTransfer? = active[source]?.transfer
-    @Synchronized fun set(source: String, owner: Any, transfer: FileSyncTransfer) { active[source] = Attempt(owner, transfer) }
-    @Synchronized fun clear(source: String, owner: Any) { if (active[source]?.owner === owner) active.remove(source) }
-}
+internal fun FileSyncEntry.live(row: JSONObject) = row.optString("syncPhase")
+    .takeIf { it == "PREPARING" || it == "UPLOADING" }?.let { FileSyncTransfer(key, FileSyncPhase.valueOf(it)) }
 
 internal data class FileSyncProgress(val counts: Map<FileSyncPhase, Int>, val scanComplete: Boolean) {
     fun count(phase: FileSyncPhase) = counts[phase] ?: 0

@@ -223,7 +223,7 @@ class ConnectionInstrumentedTest {
                 RuntimeSettings.apply(context, settings.read(), bindLocal = true, nextServer = invitation.serverUrl, change = {
                     client.connect(invitation, "合成连接设备", true, bindLocal = true)
                     // New workers must not start behind the reconfiguration gate and enter backoff.
-                    for (name in listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload")) {
+                    for (name in listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", SyncSchedule.MEDIA_WORK)) {
                         assertTrue("No upload enqueued before reconfiguration resumes: $name", manager.getWorkInfosForUniqueWork(name).get(5, TimeUnit.SECONDS).all { it.state.isFinished })
                     }
                 }) { result = it; done.countDown() }

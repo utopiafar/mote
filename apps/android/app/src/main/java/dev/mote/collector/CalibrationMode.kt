@@ -82,7 +82,6 @@ internal data class CalibrationSample(
     val deviceId: String,
     val packageName: String,
     val details: JSONObject,
-    val screenshot: ByteArray?,
     val capturedAt: String = Instant.now().toString(),
     val sampleId: String = UUID.randomUUID().toString()
 ) {
@@ -105,12 +104,7 @@ internal data class CalibrationSample(
         }
         val code = details.opt("appVersionCode")
         if (code is Int && code >= 0 || code is Long && code in 0..9_007_199_254_740_991L) json.put("appVersionCode", code)
-        screenshot?.takeIf { it.isNotEmpty() }?.let {
-            json.put("screenshotMime", "image/webp")
-            json.put("screenshotBase64", java.util.Base64.getEncoder().encodeToString(it))
-        }
         return json
     }
-    fun post(client: CentralUploadClient) = client.post(PATH, json())
     companion object { const val PATH = "/api/dev/calibration-samples" }
 }

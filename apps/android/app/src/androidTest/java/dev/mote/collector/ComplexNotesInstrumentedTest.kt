@@ -100,7 +100,7 @@ class ComplexNotesInstrumentedTest {
                 }
             }
             val id = QuickNotes.save(context, fixture.text, fixture.mood)
-            val saved = JSONObject(File(context.noBackupFilesDir, "queue/$id.event").readText())
+            val saved = requireNotNull(context.queue().capture(id))
             records.put(JSONObject().put("id", id).put("name", fixture.name).put("text", fixture.text).put("mood", fixture.mood).put("capturedAt", saved.getString("capturedAt")))
             assertEquals("", drafts.read().text)
         }
@@ -130,7 +130,7 @@ class ComplexNotesInstrumentedTest {
         assertEquals(pending.prepared.getString("id"), id)
         assertEquals("Recovery must reuse the existing queue record", records.length(), context.queue().depth())
         assertEquals("", drafts.read().text)
-        val recreated = context.queue(); recreated.recoverOrphans()
+        val recreated = context.queue(); recreated.verifyIntegrity()
         assertEquals(records.length(), recreated.depth())
         before.put("phase", "recovered").put("recoveryPid", Process.myPid()); writeState(before)
         println("MOTE_COMPLEX round=${before.getInt("round")} phase=recovered records=${records.length()} samePreparedId=true")

@@ -36,7 +36,7 @@ try {
     ocrText: 'Generated home evidence'});
   const origin = await central.app.listen({host: '127.0.0.1', port: 0});
   if (interrupted) throw Error('Home read contract interrupted before Gradle started');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.plugins.DailyHomeReadContractTest'];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_HOME_READ_ORIGIN: origin, MOTE_HOME_READ_TOKEN: token,

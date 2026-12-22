@@ -79,7 +79,7 @@ class SettingsStorageInstrumentedTest {
     @Test fun startupRecoveryGateDoesNotBlockMainThreadOnQueueLock() {
         val locked = CountDownLatch(1); val release = CountDownLatch(1)
         QueueStorage.recovering = true
-        val background = Thread { DurableQueue.exclusive { locked.countDown(); release.await(5, TimeUnit.SECONDS) } }.apply { start() }
+        val background = Thread { withQueueWriter { locked.countDown(); release.await(5, TimeUnit.SECONDS) } }.apply { start() }
         try {
             assertTrue(locked.await(5, TimeUnit.SECONDS))
             val start = android.os.SystemClock.elapsedRealtime()
@@ -176,36 +176,5 @@ class SettingsStorageInstrumentedTest {
             assertThrows(SettingsWriteFailure::class.java) { Settings(wrapper).save(original.copy(intervalSeconds = 72, masks = "0,0,1,0.12", jpegQuality = 90)) }
             assertEquals(original, settings.read()); assertFalse(settings.enabled); assertEquals("generated stop during failed save", settings.message())
         } finally { settings.enabled = false; settings.save(original) }
-    }
-    @Test fun realAppStorageMigrationKeepsReadableFilesSettingsAndQueueBinding() {
-        val settings = Settings(context); val original = settings.read(); val storage = QueueStorage(context); val initial = storage.current()
-        require(initial.baseId == "internal")
-        val target = storage.choices().first { it.id != "internal" }
-        val id = UUID.randomUUID().toString()
-        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.CYAN) }
-        val image = ByteArrayOutputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it); it.toByteArray() }; bitmap.recycle()
-        val event = JSONObject().put("id", id).put("source", "screen").put("capturedAt", "2026-09-14T00:00:00Z")
-            .put("privacy", JSONObject().put("excluded", false)).put("imageMime", "image/png").put("ocrText", "generated fixture")
-            .put("ocr", JSONObject().put("status", "completed"))
-        try {
-            val config = original.copy(server = "", token = "", syncMode = "manual")
-            settings.save(config); val origin = settings.dataOrigin(); val stale = context.queue()
-            stale.enqueue(event, image)
-            val storedImage = File(initial.path).listFiles()!!.single { it.extension == "blob" }.readBytes()
-            assertArrayEquals(image, storedImage)
-            assertEquals(id, JSONObject(File(initial.path, "$id.event").readText()).getString("id"))
-            apply(config, change = { storage.migrate(target.id) })
-            assertEquals(target.id, storage.current().baseId); assertEquals(config, settings.read()); assertEquals(origin, settings.dataOrigin())
-            assertArrayEquals(image, context.queue().image(id)); assertFalse(File(initial.path).exists())
-            assertThrows(IllegalStateException::class.java) { stale.acknowledge(id) }
-            assertArrayEquals(storedImage, File(storage.current().path).listFiles()!!.single { it.extension == "blob" }.readBytes())
-            apply(config, change = { storage.migrate("internal") })
-            assertEquals("internal", storage.current().baseId); assertArrayEquals(image, context.queue().image(id))
-            context.queue().acknowledge(id); assertEquals(1, context.queue().depth()); assertNull(context.queue().peek()); assertArrayEquals(image, context.queue().image(id))
-        } finally {
-            if (storage.current().baseId != "internal") storage.migrate("internal")
-            context.queue().removeGeneratedRecord(id); settings.enabled = false; settings.save(original)
-            WorkManager.getInstance(context).cancelAllWork().result.get(20, TimeUnit.SECONDS)
-        }
     }
 }

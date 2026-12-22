@@ -182,11 +182,7 @@ class CentralPluginWebActivity : MoteActivity() {
                     if (boundServer.isBlank() || !CentralWebOriginGuard.isAllowedSameOrigin(uri.toString(), boundServer)) {
                         return null
                     }
-                    // Chromium owns API I/O. Hint only: retain origin checks, credentials and routing.
-                    if (uri.path == "/api" || uri.path?.startsWith("/api/") == true) {
-                        UploadBudget.foregroundHint()
-                        return null
-                    }
+                    if (uri.path == "/api" || uri.path?.startsWith("/api/") == true) return null
                     if (!request.method.equals("GET", ignoreCase = true)) return null
                     val assetPath = CentralNativeBridgeContract.bundledAssetPath(uri.path) ?: return null
                     return runCatching {

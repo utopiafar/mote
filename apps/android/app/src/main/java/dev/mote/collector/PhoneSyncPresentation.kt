@@ -46,7 +46,6 @@ internal data class PhoneSyncFacts(
     val activeUploads: Int,
     val uploadBytesPerSec: Double,
     val lastAcknowledgedAt: String?,
-    val historyUnavailable: Boolean = false,
     val manual: Boolean = false,
     val offline: Boolean = false,
     val sources: List<PhoneSyncSourceItem> = emptyList(),
@@ -78,10 +77,10 @@ internal object PhoneSyncPresentation {
         val host = CaptureSyncPresentation.host(facts.server)
         val pendingCount = facts.pending ?: 0
         val speed = if (facts.uploadBytesPerSec > 0.0) formatSpeed(facts.uploadBytesPerSec) else null
-        val uploading = facts.connected && !facts.sendPaused && !facts.historyUnavailable && facts.syncState != "error" &&
+        val uploading = facts.connected && !facts.sendPaused && facts.syncState != "error" &&
             (facts.syncState == "uploading" || facts.activeUploads > 0 || (facts.uploadBytesPerSec > 0.0 && pendingCount > 0))
         val reconnect = facts.server.isNotBlank() && !facts.connected
-        val attention = facts.historyUnavailable || facts.syncState == "blocked" || facts.blocked > 0 || facts.sourceIssues > 0
+        val attention = facts.syncState == "blocked" || facts.blocked > 0 || facts.sourceIssues > 0
 
         if (facts.server.isBlank()) {
             return PhoneSyncView(
@@ -141,7 +140,7 @@ internal object PhoneSyncPresentation {
         }
 
         val retrying = facts.syncState == "error" || facts.offline
-        if (retrying && !facts.historyUnavailable && facts.syncState != "blocked" && facts.blocked == 0) {
+        if (retrying && facts.syncState != "blocked" && facts.blocked == 0) {
             return PhoneSyncView(
                 host = host,
                 stage = PhoneSyncStage.QUEUED,
@@ -170,7 +169,7 @@ internal object PhoneSyncPresentation {
                 stage = PhoneSyncStage.SCAN,
                 tone = PhoneSyncTone.WARN,
                 pillLabel = MoteI18n.text("需要处理"),
-                headline = if (facts.historyUnavailable) UploadHistoryRecovery.title() else MoteI18n.text("需要处理"),
+                headline = MoteI18n.text("需要处理"),
                 detail = if (pendingCount > 0) MoteI18n.text("待同步 {0} 条", pendingCount) else facts.sendMethod,
                 speedLabel = null,
                 progressPercent = 20,
@@ -261,7 +260,6 @@ internal object PhoneSyncPresentation {
         }
         val sourceItems = buildSourceItems(app, settings, config, local, snapshots)
         val rawState = when {
-            UploadHistoryRecovery.unavailable -> "error"
             local.error != null || (local.active?.blocked ?: 0) > 0 -> "blocked"
             else -> settings.syncState()
         }
@@ -279,7 +277,6 @@ internal object PhoneSyncPresentation {
             activeUploads = activeUploads,
             uploadBytesPerSec = UploadMeter.rate(),
             lastAcknowledgedAt = settings.lastAcknowledgedAt(),
-            historyUnavailable = UploadHistoryRecovery.unavailable,
             manual = config.syncMode == "manual",
             sources = sourceItems,
         )

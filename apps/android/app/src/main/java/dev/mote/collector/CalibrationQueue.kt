@@ -11,37 +11,67 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-internal class CalibrationSampleStore(private val directory: File, private val discarded: (Long) -> Unit = {},
-                                      private val now: () -> Long = System::currentTimeMillis) {
-    private fun discard(file: File) {
-        val session = session(file)
-        if (file.delete()) discarded(session)
+/** Raw UI trees have a separate consent, expiry and Dev endpoint. They must never
+ * enter the evidence batch. Their originals have a separate GC domain too. */
+internal class CalibrationSampleStore(
+    private val queue: SyncQueueStore, private val blobs: SyncBlobStore,
+    private val discarded: (Long) -> Unit = {}, private val now: () -> Long = System::currentTimeMillis,
+) {
+    internal data class Sample(val id: String, val session: Long, val hash: String?, val created: Long)
+    private val db get() = queue.db
+    private fun discard(sample: Sample) {
+        remove(sample)
+        discarded(sample.session)
     }
-    @Synchronized fun pending(): List<File> {
-        val files = directory.listFiles().orEmpty().filter { it.isFile }
-        files.filter { now() - it.lastModified() >= TTL_MS }.forEach(::discard)
-        return files.filter { it.exists() && it.extension == "json" }.sortedBy { it.lastModified() }
+
+    fun pending(): List<Sample> = synchronized(queue.writer) {
+        val rows = db.rawQuery("SELECT id,session,hash,created FROM calibration_samples ORDER BY created,rowid",null).use { c ->
+            buildList { while (c.moveToNext()) add(Sample(c.getString(0),c.getLong(1),c.getString(2),c.getLong(3))) }
+        }
+        rows.filter { sample ->
+            val expired = now() - sample.created >= TTL_MS
+            if (expired) discard(sample)
+            !expired
+        }
     }
-    @Synchronized fun enqueue(owner: String, body: JSONObject, session: Long = 0): Boolean {
-        val bytes = JSONObject().put("owner", owner).put("session", session).put("body", body).toString().toByteArray(Charsets.UTF_8)
-        if (bytes.size > MAX_SAMPLE_BYTES) return false
-        val files = pending()
-        if (files.size >= MAX_SAMPLES || files.sumOf { it.length() } + bytes.size > MAX_TOTAL_BYTES) return false
-        check(directory.isDirectory || directory.mkdirs())
-        val file = android.util.AtomicFile(File(directory, UUID.randomUUID().toString() + ".json"))
-        val output = file.startWrite()
-        try { output.write(bytes); file.finishWrite(output) }
-        catch (error: Exception) { file.failWrite(output); throw error }
-        return true
+
+    fun enqueue(owner: String, body: JSONObject, session: Long = 0, screenshot: ByteArray? = null): Boolean {
+        require(!body.has("screenshotBase64"))
+        val json = body.toString()
+        val size = json.toByteArray().size + 4L * (((screenshot?.size ?: 0) + 2) / 3)
+        if (size > MAX_SAMPLE_BYTES) return false
+        fun insert(hash: String?, publish: () -> Unit) = synchronized(queue.writer) {
+            if (pending().size >= MAX_SAMPLES) return@synchronized false
+            val total = db.compileStatement("SELECT coalesce(sum(bytes),0) FROM calibration_samples").use { it.simpleQueryForLong() }
+            if (total + size > MAX_TOTAL_BYTES) return@synchronized false
+            publish()
+            db.execSQL("INSERT INTO calibration_samples VALUES(?,?,?,?,?,?,?)",
+                arrayOf<Any?>(UUID.randomUUID().toString(),owner,session,now(),json,hash,size))
+            true
+        }
+        return if (screenshot == null) insert(null) {}
+        else blobs.stage(screenshot.inputStream()) { meta,_,publish -> insert(meta.sha256,publish) }
     }
-    @Synchronized fun read(file: File, owner: String): JSONObject? {
-        if (!file.exists() || file.length() > MAX_SAMPLE_BYTES || now() - file.lastModified() >= TTL_MS) { discard(file); return null }
-        val stored = runCatching { JSONObject(file.readText()) }.getOrNull()
-        if (stored?.optString("owner") != owner) { discard(file); return null }
-        return stored.optJSONObject("body")
+
+    fun read(sample: Sample, owner: String): JSONObject? {
+        val body = db.rawQuery("SELECT body FROM calibration_samples WHERE id=? AND owner=?",arrayOf(sample.id,owner))
+            .use { if (it.moveToFirst()) JSONObject(it.getString(0)) else null }
+        if (body == null || now() - sample.created >= TTL_MS) { discard(sample); return null }
+        sample.hash?.let { hash ->
+            if (!blobs.exists(hash)) { discard(sample); return null }
+            body.put("screenshotMime", "image/webp").put("screenshotBase64", java.util.Base64.getEncoder().encodeToString(blobs.fileFor(hash).readBytes()))
+        }
+        return body
     }
-    @Synchronized fun session(file: File): Long = runCatching { JSONObject(file.readText()).optLong("session") }.getOrDefault(0L)
-    @Synchronized fun remove(file: File) { check(!file.exists() || file.delete()) }
+    fun remove(sample: Sample) = synchronized(queue.writer) {
+        db.delete("calibration_samples","id=?",arrayOf(sample.id))
+        sample.hash?.let { hash ->
+            db.compileStatement("SELECT count(*) FROM calibration_samples WHERE hash=?").use {
+                it.bindString(1,hash)
+                if (it.simpleQueryForLong() == 0L) blobs.delete(hash)
+            }
+        }
+    }
     companion object {
         const val MAX_SAMPLE_BYTES = 4 * 1024 * 1024
         const val MAX_TOTAL_BYTES = 32L * 1024 * 1024
@@ -60,7 +90,8 @@ internal object CalibrationQueue {
             drainExecutor.schedule({ retryScheduled.set(false); schedule(context) }, 10, TimeUnit.SECONDS)
         }
     }
-    internal fun store(context: Context) = CalibrationSampleStore(File(context.noBackupFilesDir, "calibration-samples"),
+    internal fun store(context: Context) = CalibrationSampleStore(SyncQueueStore.get(context),
+        SyncBlobStore(File(context.noBackupFilesDir, "calibration_blobs")),
         discarded = { session -> drainExecutor.execute { CalibrationMode.discarded(session) } })
     internal fun owner(context: Context, config: CollectorConfig): String =
         SourceRules.hash("${Settings(context).connectionGeneration()}:${config.server}:${config.connectionToken()}")
@@ -84,10 +115,10 @@ internal object CalibrationQueue {
                     check(copy.compress(Bitmap.CompressFormat.WEBP_LOSSY, 75, out)); out.toByteArray()
                 }
                 if ((!sample.calibrationCurrent() || !current()) || !CalibrationMode.current(session)) return@execute
-                val body = CalibrationSample(Settings(context).deviceId, windows.foreground ?: return@execute, details, bytes, sample.at).json()
+                val body = CalibrationSample(Settings(context).deviceId, windows.foreground ?: return@execute, details, sample.at).json()
                 accepted = CalibrationMode.record(session) {
                     if ((!sample.calibrationCurrent() || !current()) || !Settings(context).read().sameCaptureConfiguration(config)) false
-                    else store(context).enqueue(owner(context, config), body, session)
+                    else store(context).enqueue(owner(context, config), body, session, bytes)
                 }
                 if (accepted) schedule(context)
             } catch (_: Exception) { }
@@ -114,7 +145,7 @@ internal object CalibrationQueue {
             CalibrationDrainer.clear(store, owner, {
                 !stopped() && !ConnectionGuard.changing() && owner(context, settings.read()) == owner && !settings.read().syncPaused
             }, { body ->
-                UploadBudget.background {
+                run {
                     lease.requireCurrent()
                     check(!stopped() && !settings.read().syncPaused)
                     client.post(CalibrationSample.PATH, body)
@@ -135,7 +166,7 @@ internal object CalibrationDrainer {
             for (file in files) {
                 if (!current()) return false
                 val body = store.read(file, owner) ?: continue
-                val session = store.session(file)
+                val session = file.session
                 post(body)
                 store.remove(file)
                 uploaded(session)

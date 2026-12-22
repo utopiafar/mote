@@ -21,7 +21,7 @@ class UiPageLifecycleInstrumentedTest {
         while(pipeline.isBusy() && android.os.SystemClock.elapsedRealtime()<until)Thread.sleep(20)
         assertFalse("fixture pipeline completed",pipeline.isBusy())
     }
-    @Test fun lateWindowChangeRejectsGeneratedFrameBeforeDurableQueueAndActivity() {
+    @Test fun lateWindowChangeRejectsGeneratedFrameBeforeCaptureStoreAndActivity() {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         require(context.packageName=="dev.mote.collector.dev" && Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
         val settings=Settings(context);val original=settings.read()

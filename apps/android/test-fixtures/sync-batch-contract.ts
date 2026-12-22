@@ -59,10 +59,19 @@ try {
     return payload;
   });
   const origin = await central.app.listen({host:'127.0.0.1', port:0});
+  // Exercise the credential an Android phone actually receives through pairing.
+  const invitation = await central.app.inject({method:'POST', url:'/api/connections/invitations',
+    headers:{authorization:'Bearer ' + token}, payload:{serverUrl:origin, label:'Generated sync fixture', deviceId:'generated-sync-phone'}});
+  assert.equal(invitation.statusCode, 200);
+  const grant = await central.app.inject({method:'POST', url:'/api/connections/redeem',
+    payload:{code:invitation.json().invitation.code, deviceId:'generated-sync-phone', deviceName:'Generated phone', platform:'android'}});
+  assert.equal(grant.statusCode, 200);
+  assert.equal(grant.json().scope, 'owner');
+  assert.notEqual(grant.json().token, token);
   child = spawn(join(root, 'apps/android/gradlew'), ['-p','apps/android','--no-daemon','--offline',
     ':app:testDebugUnitTest','--rerun','--tests','dev.mote.collector.SyncCentralContractTest'], {
     cwd:root, stdio:'inherit', detached:process.platform !== 'win32',
-    env:{...process.env, MOTE_SYNC_CONTRACT_ORIGIN:origin, MOTE_SYNC_CONTRACT_TOKEN:token, MOTE_SYNC_CONTRACT_INPUT:directory},
+    env:{...process.env, MOTE_SYNC_CONTRACT_ORIGIN:origin, MOTE_SYNC_CONTRACT_TOKEN:grant.json().token, MOTE_SYNC_CONTRACT_INPUT:directory},
   });
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(stop, 15 * 60_000);

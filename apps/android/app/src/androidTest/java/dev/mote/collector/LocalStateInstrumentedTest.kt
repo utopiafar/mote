@@ -39,73 +39,6 @@ class LocalStateInstrumentedTest {
             check(root.deleteRecursively())
         }
     }
-    /**
-     * The real Home wiring: `QueueStorage.stageRecoveryPending` on the selected location
-     * bypasses `TabRevisionCache` even at an unchanged records revision, and each cycle reopens
-     * the queue through `openQueue` — which is also what retries the replay. A malformed
-     * accepted input keeps the truthful committed answer publishing; a repaired input commits.
-     */
-    @Test fun pendingStageRecoveryRetriesThroughTheSelectedQueueStorage() {
-        val app = InstrumentationRegistry.getInstrumentation().targetContext
-        require(app.packageName == "dev.mote.collector.dev" && android.os.Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
-        // Atomic fresh directory: neither the selected queue nor its location/pending files are
-        // opened, inspected or cleaned up, even when a preflight or assertion below fails.
-        val root = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "generated-stage-").toFile()
-        val context = GeneratedQueueContext(app, root)
-        try {
-            val storage = QueueStorage(context)
-            val dir = File(storage.current().path)
-            assertEquals(File(context.noBackupFilesDir, "queue").canonicalFile, dir.canonicalFile)
-            assertTrue("The real location pointer belongs to this generated profile", File(context.noBackupFilesDir,"queue-location.json").isFile)
-            assertFalse(storage.stageRecoveryPending())
-            assertFalse(storage.committedStored())
-            val revision = LocalStateChanges.revisions.value.records
-            val cache = TabRevisionCache()
-            val collect = {
-                TabLocalCaptures.collect(cache, revision, JSONObject(),
-                    pendingRecovery = { QueueStorage(context).stageRecoveryPending() }) {
-                    TabLocalCaptures.exists(
-                        queue = { QueueStorage(context).openQueue() },
-                        committedProbe = { QueueStorage(context).committedStored() })
-                }
-            }
-            val inbox = File(dir, ".capture-stages.inbox")
-            val event = JSONObject().put("id", UUID.randomUUID().toString())
-                .put("capturedAt", "2026-01-01T00:00:00Z").put("platform", "android").put("durationMs", 1000)
-                .put("privacy", JSONObject().put("excluded", false).put("redacted", false).put("mode", "none")).put("source", "note")
-            fun sealedInbox(input: JSONObject?) = context.localContentCipher().seal(JSONObject()
-                .put("operation", UUID.randomUUID().toString())
-                .put("input", input ?: JSONObject.NULL)
-                .put("maxBytes", 16L * 1024 * 1024).put("reviewHeld", false).put("flush", false)
-                .toString().toByteArray(Charsets.UTF_8))
-            assertFalse("the empty generated archive caches false at this revision", collect().getBoolean("hasAnyRecords"))
-            // An accepted input that fails validation on replay; the file survives for the next open.
-            inbox.writeBytes(sealedInbox(JSONObject().put("event", JSONObject().put("id", "not-a-uuid")).put("image", JSONObject.NULL)))
-            assertTrue("the selected location reports pending recovery", storage.stageRecoveryPending())
-            assertFalse("the failed replay still publishes the committed answer", collect().getBoolean("hasAnyRecords"))
-            assertTrue("the rejected input stays pending for the next cycle", storage.stageRecoveryPending())
-            // A repaired accepted input commits on the next cycle's real openQueue replay.
-            inbox.writeBytes(sealedInbox(JSONObject().put("event", event).put("image", JSONObject.NULL)))
-            assertTrue("the retried replay commits the accepted record", collect().getBoolean("hasAnyRecords"))
-            assertFalse("recovery cleared the pending stage input", storage.stageRecoveryPending())
-            assertNotNull("the replayed record landed in the real queue", storage.openQueue().capture(event.getString("id")))
-            assertTrue("The independent committed probe reads the replayed record", storage.committedStored())
-            assertTrue("Real QueueStorage replay reports the record revision", LocalStateChanges.revisions.value.records > revision)
-            // A later journal can fail before openQueue returns. The same production committed
-            // readers used by Home must still retain the saved receipt and truthful inventory.
-            val journal = JSONObject().put("outputs", org.json.JSONArray().put(JSONObject()
-                .put("event", JSONObject().put("id", "not-a-uuid")).put("image", JSONObject.NULL)))
-                .put("checkpoint", JSONObject().put("stages", org.json.JSONArray()))
-            File(dir, ".capture-stages.journal").writeBytes(context.localContentCipher().seal(journal.toString().toByteArray(Charsets.UTF_8)))
-            assertThrows(Exception::class.java) { storage.openQueue() }
-            assertTrue(storage.stageRecoveryPending())
-            assertTrue(storage.committedStored())
-            assertEquals("A failed reopen cannot withdraw the committed receipt", event.getString("id"), storage.committedCapture(event.getString("id"))?.getString("id"))
-            assertTrue("Home still publishes the committed inventory while retrying", collect().getBoolean("hasAnyRecords"))
-        } finally {
-            context.dispose()
-        }
-    }
     @Test fun localStateRefreshNeverHoldsQueueWhileWaitingForConfiguration() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         require(context.packageName == "dev.mote.collector.dev" && android.os.Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
@@ -121,7 +54,7 @@ class LocalStateInstrumentedTest {
             // Let the real repository enter its storage refresh while configuration is pinned.
             Thread.sleep(500)
             reader = Thread {
-                try { QueueStorage(context).openQueue().inventory() } catch (failure: Throwable) { error.set(failure) }
+                try { context.queue().inventory() } catch (failure: Throwable) { error.set(failure) }
                 finally { inspected.countDown() }
             }.apply { start() }
             assertTrue("A configuration read must not keep the queue lock held", inspected.await(2, TimeUnit.SECONDS))
@@ -136,6 +69,7 @@ class LocalStateInstrumentedTest {
         require(app.packageName == "dev.mote.collector.dev" && android.os.Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
         val root = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "generated-ack-page-").toFile()
         val context = GeneratedQueueContext(app, root)
+        val isolated = SyncQueueStore(context, root.resolve("queue.db").absolutePath)
         val versionEntered = CountDownLatch(1)
         val storeLocked = CountDownLatch(1)
         val acknowledged = CountDownLatch(1)
@@ -153,17 +87,17 @@ class LocalStateInstrumentedTest {
                 .put("privacy", JSONObject().put("excluded", false).put("redacted", false).put("mode", "none")) }
             val id = event.getString("id")
             val beforeVersion = context.captureLibraryVersion(event, null)
-            val queue = QueueStorage(context).openQueue().apply { archiveOrigin = origin }
+            val queue = CaptureStore(isolated,SyncBlobStore(context),origin)
             queue.enqueue(event, null)
             val ack = UUID.randomUUID().toString()
             val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-            val identity = ItemUploadIdentity("attachment", "scope", "capture", origin, "device", "target", "source", "external", "revision", "fingerprint", hash, bytes.size.toLong(), id, attachment.getString("id"))
+
             writer = Thread {
                 try {
                     synchronized(store) {
                         storeLocked.countDown()
                         check(versionEntered.await(5, TimeUnit.SECONDS))
-                        check(store.acknowledgeExact(identity, ack))
+                        store.acknowledge(id,attachment.getString("id"),ack)
                     }
                 } catch (error: Throwable) { failure.set(error) }
                 finally { acknowledged.countDown() }
@@ -189,47 +123,7 @@ class LocalStateInstrumentedTest {
         } finally {
             versionEntered.countDown(); writer?.join(5000)
             try { assertFalse("The generated ACK writer must terminate before cleanup", writer?.isAlive == true) }
-            finally { context.dispose() }
-        }
-    }
-    @Test fun delayedFileAnchorAndActualSignInCompleteWithoutLockInversion() {
-        val app = InstrumentationRegistry.getInstrumentation().targetContext
-        require(app.packageName == "dev.mote.collector.dev" && android.os.Build.FINGERPRINT.startsWith("google/sdk_gphone64_arm64/emu64a:"))
-        val root = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "generated-signin-").toFile()
-        val context = GeneratedQueueContext(app, root)
-        val source = LocalSource(id = "generated-signin-anchor", name = "Generated anchor", kind = "local-files", retention = "reference", uri = "content://fixture/tree/root", tree = true, extensions = "txt")
-        val anchorEntered = CountDownLatch(1); val loginEntered = CountDownLatch(1); val prepared = CountDownLatch(1); val signedIn = CountDownLatch(1)
-        val failures = AtomicReference<Throwable?>(); var preparer: Thread? = null; var login: Thread? = null
-        try {
-            val settings = Settings(context)
-            context.localSources().save(source)
-            val queue = context.fileArchives()
-            settings.save(settings.read().copy(server = "https://127.0.0.1:1", token = "generated-before-signin-token-1234567890"))
-            val item = org.json.JSONObject().put("externalId", "content://fixture/anchor").put("uri", "content://fixture/anchor").put("title", "anchor.txt").put("kind", "file").put("layer", "reference").put("text", "").put("mimeType", "text/plain").put("observedAt", "2026-10-05T00:00:00Z").put("metadata", org.json.JSONObject().put("version", 1).put("file", org.json.JSONObject().put("sizeBytes", 42)))
-            queue.observe(source, item, queue.configure(source).getString("generation"), 0)
-            preparer = Thread {
-                try { assertNotNull(queue.prepare(source, { error("Generated reference does not read content") }, { true }, anchor = {
-                    anchorEntered.countDown(); check(loginEntered.await(5, TimeUnit.SECONDS)); Settings(context).read(); "generated-prior-revision"
-                })) } catch (failure: Throwable) { failures.compareAndSet(null, failure) } finally { prepared.countDown() }
-            }.apply { isDaemon = true; start() }
-            assertTrue(anchorEntered.await(5, TimeUnit.SECONDS))
-            login = Thread {
-                try { synchronized(Settings::class.java) { loginEntered.countDown(); settings.signIn("https://127.0.0.1:1", "generated-after-signin-token-1234567890", 2592000000L) } }
-                catch (failure: Throwable) { failures.compareAndSet(null, failure) } finally { signedIn.countDown() }
-            }.apply { isDaemon = true; start() }
-            assertTrue("Actual sign-in must finish while the delayed anchor reads configuration", signedIn.await(5, TimeUnit.SECONDS))
-            assertTrue("The current generated anchor must publish after sign-in", prepared.await(5, TimeUnit.SECONDS))
-            failures.get()?.let { throw AssertionError("Generated sign-in/anchor failed", it) }
-            assertEquals("generated-after-signin-token-1234567890", settings.read().token)
-        } finally {
-            loginEntered.countDown()
-            preparer?.interrupt(); login?.interrupt()
-            preparer?.join(5000); login?.join(5000)
-            try {
-                assertFalse("The generated anchor and login must terminate before cleanup", preparer?.isAlive == true || login?.isAlive == true)
-            } finally {
-                context.dispose()
-            }
+            finally { isolated.close(); context.dispose() }
         }
     }
     @Test fun storageStatusReportsPendingAndHeldRecordsWithoutLegacyLocalOcr() {

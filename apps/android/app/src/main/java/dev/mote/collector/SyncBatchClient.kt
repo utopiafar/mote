@@ -52,6 +52,7 @@ class SyncBatchClient(private val deadlineNanos: Long? = null) {
             when (it.code) {
                 200 -> true
                 404 -> false
+                403 -> throw SyncHttpFailure(403, "forbidden")
                 else -> throw it.failure()
             }
         }

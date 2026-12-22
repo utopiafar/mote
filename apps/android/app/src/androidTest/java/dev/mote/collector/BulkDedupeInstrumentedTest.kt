@@ -60,7 +60,7 @@ class BulkDedupeInstrumentedTest {
             val bitmap = Bitmap.createBitmap(96, 160, Bitmap.Config.ARGB_8888)
             val start = Instant.parse("2026-09-01T00:00:00Z")
             try {
-                queue.withDeferredIndexWrites {
+                run {
                     repeat(100) { group ->
                         bitmap.eraseColor(Color.rgb(group * 2, group, 255 - group))
                         val png = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
@@ -126,7 +126,7 @@ class BulkDedupeInstrumentedTest {
                 .put("scanMs", scanMs).put("deleteMs", deleteMs).put("maxUiMs", maxUiMs).toString())
         } finally {
             manager.cancelUniqueWork(BulkDedupeWorker.NAME).result.get()
-            queue.withDeferredIndexWrites {
+            run {
                 ids.forEach { id -> queue.dedupeRow(id)?.let { queue.resolveDedupe(id, it.getString("blob"), null, null, null) } }
             }
             settings.save(original)

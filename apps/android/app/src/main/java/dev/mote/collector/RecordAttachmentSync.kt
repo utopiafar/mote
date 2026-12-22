@@ -1,57 +1,57 @@
 package dev.mote.collector
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 
-/** Attachment ACKs precede the note; all requests use the cancellable collector sending gate. */
+/** Notes reference canonical file capture UUIDs, which are known only after Central accepts the files. */
 internal object RecordAttachmentSync {
-    fun prepare(context: Context, config: CollectorConfig, original: JSONObject, history: ItemUploadSession): JSONObject {
-        if (original.optString("source") != "note") return original
-        val store = context.recordDraftStore()
-        val record = store.record(original.getString("id")) ?: return original
-        val attachments = record.getJSONArray("attachments")
-        if (attachments.length() == 0) return original
-        val bound = record.getString("server")
-        require(bound == Settings(context).dataOrigin() || bound.isBlank()) { MoteI18n.text("目标节点已变化，确认本机记录归属") }
-        val ids = JSONArray()
-        for (index in 0 until attachments.length()) {
-            val item = attachments.getJSONObject(index); val id = item.getString("id")
-            var capture = record.getJSONObject("acks").optString(id)
-            if (capture.isBlank()) {
-                SyncSchedule.requireConditions(context, Settings(context).read(), media = true)
-                val spool = File.createTempFile("mote-record-", ".tmp", context.cacheDir)
-                try {
-                    spool.writeBytes(store.bytes(id))
-                    var identity: ItemUploadIdentity? = null
-                    var manifest: JSONObject? = null
-                    val client = CentralClient(config.server, config.connectionToken(), backgroundRequests = true, transport = { method, url, body, token, mime ->
-                        SyncSchedule.requireConditions(context, Settings(context).read(), media = true)
-                        if (url.endsWith("/api/file-sync/v1/uploads") && body != null) {
-                            manifest = JSONObject(String(body, Charsets.UTF_8))
-                            identity = history.identity("attachment", manifest!!.getString("sourceId"), manifest!!.getJSONObject("item"), manifest!!, original.getString("id"), id)
-                        }
-                        val itemIdentity = identity
-                        if (itemIdentity == null) HttpJson.requestBytes(method, url, body, token, mime, sendingContext = context, media = true)
-                        else history.send(itemIdentity, if (url.contains("/parts/")) "part" else if (url.endsWith("/commit")) "commit" else "manifest", (body?.size ?: 0).toLong(), { status, ack ->
-                            if (status !in 200..299) "unknown" else {
-                                if (url.contains("/parts/")) FileUploadConfirmation.part(checkNotNull(ack), url.substringAfterLast('/').toInt(), checkNotNull(body))
-                                val final = ack?.optJSONObject("ack") ?: ack?.takeIf { it.has("receipt") }
-                                if (final != null) { FileUploadConfirmation.canonicalId(itemIdentity.sourceId, manifest!!, final); "received" } else "transferred"
-                            }
-                        }) { HttpJson.requestBytes(method, url, body, token, mime, sendingContext = context, media = true) }
-                    })
-                    capture = CentralAttachments.upload(client, spool, item.getString("name"), item.getString("mime"), Settings(context).deviceId,
-                        resolveTime = { java.time.Instant.parse(original.getString("capturedAt")).toEpochMilli() }, identityScope = original.getString("id"))
-                    history.received(checkNotNull(identity), capture)
-                } finally { spool.delete() }
+    fun enqueue(context: Context, event: JSONObject) {
+        val drafts = context.recordDraftStore()
+        val id = event.getString("id")
+        val record = drafts.record(id)
+        val queue = SyncQueueStore.get(context)
+        val files = mutableListOf<String>()
+        if (record != null) {
+            val bound = record.getString("server")
+            require(bound == Settings(context).dataOrigin() || bound.isBlank()) { MoteI18n.text("目标节点已变化，确认本机记录归属") }
+            val attachments = record.getJSONArray("attachments")
+            repeat(attachments.length()) { index ->
+                val info = attachments.getJSONObject(index)
+                drafts.bytes(info.getString("id")).inputStream().use { input ->
+                    queue.enqueueWithBlob(SyncBlobStore(context), input) { meta ->
+                        val name = info.getString("name")
+                        val identity = SourceRules.hash(JSONArray(listOf(meta.sha256, name, id)).toString())
+                        val item = JSONObject().put("externalId", "attachment:$identity").put("revision", meta.sha256)
+                            .put("title", name).put("mimeType", info.getString("mime")).put("observedAt", event.getString("capturedAt"))
+                        SyncEnvelopes.file("notes-" + event.getString("deviceId"),item,null,name,meta).also { files.add(it.id) }
+                    }
+                }
             }
-            ids.put(capture)
         }
-        return JSONObject(original.toString()).apply {
-            val metadata = optJSONObject("metadata") ?: JSONObject().also { put("metadata", it) }
-            metadata.put("attachments", ids)
+        context.queue().enqueue(event, null, dependencies = files)
+    }
+}
+
+/** Runs inside the file ACK transaction, or during note insertion if a file won the race. */
+internal fun resolveAttachments(db: SQLiteDatabase, delta: SyncQueueMetrics.Delta) {
+    db.rawQuery("SELECT id,local_json,payload_json,payload_bytes FROM sync_items WHERE hold='attachments'",null).use { notes ->
+        while (notes.moveToNext()) {
+            val keys = JSONObject(notes.getString(1)).getJSONArray("dependencies")
+            val ids = JSONArray()
+            for (index in 0 until keys.length()) {
+                db.rawQuery("SELECT ack_id FROM sync_items WHERE id=? AND status='acked'",arrayOf(keys.getString(index))).use {
+                    if (it.moveToFirst() && !it.isNull(0)) ids.put(it.getString(0))
+                }
+            }
+            if (ids.length() != keys.length()) continue
+            val event = JSONObject(notes.getString(2))
+            event.put("metadata",(event.optJSONObject("metadata") ?: JSONObject()).put("attachments",ids))
+            val payload = event.toString()
+            val size = payload.toByteArray().size.toLong()
+            db.execSQL("UPDATE sync_items SET payload_json=?,payload_bytes=?,hold=NULL WHERE id=?",arrayOf(payload,size,notes.getString(0)))
+            delta.resolveNote(size, notes.getLong(3))
         }
     }
 }

@@ -6,7 +6,9 @@ import org.junit.Test
 import java.nio.file.Files
 import java.util.UUID
 
-class MediaObservationTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35], qualifiers="zh-rCN")
+class MediaObservationTest : GeneratedSyncStores() {
     private fun session(id: String = "fixture-session", state: String = "playing", app: String = "com.example.player") = JSONObject()
         .put("sessionId", id).put("appId", app).put("appName", "Fixture Player").put("playbackState", state)
         .put("appVisibility", "background").put("playbackType", "local").put("title", "Generated chapter")
@@ -88,23 +90,17 @@ class MediaObservationTest {
         assertTrue(timeline.observe(50_000, 50_000, 1_050_000, emptyList()).single().sessions.isEmpty())
     }
 
-    @Test fun activityOnlyMediaCanCommitAndReplayCurrentCrashInbox() {
+    @Test fun activityOnlyMediaSurvivesWalReopen() {
         val dir = Files.createTempDirectory("mote-activity-media").toFile()
         val cipher = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
         try {
             val media = event(listOf(session().apply { MediaPrivacy.contentKeys.forEach(::remove) }), collection = "activity")
-            // A current-format operation interrupted before its atomic commit is replayable.
-            LocalDataFormat.requireCurrent(dir)
-            dir.resolve(".capture-stages.inbox").writeText(JSONObject().put("operation", UUID.randomUUID().toString())
-                .put("input", JSONObject().put("event", media).put("image", JSONObject.NULL))
-                .put("maxBytes", 1_000_000).put("reviewHeld", false).put("flush", false).toString())
-            val restored = DurableQueue(dir, cipher)
-            assertNull(restored.pendingStageFailure)
-            assertFalse(dir.resolve(".capture-stages.inbox").exists())
+            testCaptures(dir).also { it.enqueue(media, null); it.queue.close() }
+            val restored = testCaptures(dir)
             assertEquals("activity", restored.peek()!!.getJSONObject("privacy").getString("collection"))
             assertEquals("media", restored.peek()!!.getString("source"))
             restored.enqueue(event(listOf(session())), null)
-            assertEquals(2, DurableQueue(dir, cipher).depth())
+            assertEquals(2, testCaptures(dir).depth())
         } finally { dir.deleteRecursively() }
     }
 
@@ -127,7 +123,7 @@ class MediaObservationTest {
         val directory = Files.createTempDirectory("mote-media-browser").toFile()
         val cipher = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
         try {
-            val queue = DurableQueue(directory, cipher)
+            val queue = testCaptures(directory)
             val media = event(listOf(session()), 30_000).put("ocrText", "").put("windowTitle", "")
             queue.enqueue(media, null)
             val after = "2026-09-15T00:00:00Z"; val before = "2026-09-16T00:00:00Z"
@@ -151,16 +147,15 @@ class MediaObservationTest {
         val directory = Files.createTempDirectory("mote-media-fixtures").toFile()
         val cipher = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes.reversedArray(); override fun open(bytes: ByteArray) = bytes.reversedArray() }
         try {
-            val changes = mutableListOf<OperationKind>()
-            val queue = DurableQueue(directory, cipher) { kind, _, _ -> changes += kind }
+            val queue = testCaptures(directory)
             val first = event(listOf(session()), 30_000)
             queue.enqueue(first, null); queue.enqueue(first, null)
-            val restored = DurableQueue(directory, cipher)
+            val restored = testCaptures(directory)
             assertEquals(first.toString(), restored.peek()!!.toString())
             assertEquals(1, restored.summary().getInt("media"))
             assertEquals(0, directory.listFiles()!!.count { it.extension == "blob" })
-            restored.verifyIntegrity(); restored.recoverOrphans()
-            assertEquals(0L, restored.reservedOcrBytes())
+            restored.verifyIntegrity(); restored.verifyIntegrity()
+            assertEquals(0L, restored.inventory().reservedOcrBytes)
             assertThrows(IllegalArgumentException::class.java) { queue.enqueue(first, byteArrayOf(1)) }
             for (key in listOf("imageBase64", "imageMime", "ocrText", "windowTitle", "mood", "provenance", "ocr")) {
                 assertThrows(IllegalArgumentException::class.java) { queue.enqueue(event(listOf(session())).put(key, "fixture"), null) }
@@ -170,8 +165,8 @@ class MediaObservationTest {
                 event(listOf(session(state = "paused")), 30_000), event(listOf(session()), 60_001), event(listOf(session()), 30_000).put("appName", "Other"))) {
                 assertThrows(IllegalArgumentException::class.java) { queue.enqueue(invalid, null) }
             }
-            queue.acknowledge(first.getString("id"), 123); queue.acknowledge(first.getString("id"), 123)
-            assertEquals(listOf(OperationKind.MEDIA_QUEUED, OperationKind.MEDIA_ACK), changes)
+            queue.acknowledge(first.getString("id")); queue.acknowledge(first.getString("id"))
+            assertEquals(1, queue.queue.metrics.snapshot().ackedCount)
             assertEquals(1, queue.depth()); assertEquals(0, queue.pendingSync().count)
             queue.enqueue(event(emptyList(), status = "permission_required"), null)
             assertEquals(0, queue.peek()!!.getJSONObject("metadata").getJSONObject("media").getJSONArray("sessions").length())

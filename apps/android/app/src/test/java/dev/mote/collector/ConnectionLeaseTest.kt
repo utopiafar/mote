@@ -2,7 +2,7 @@ package dev.mote.collector
 
 import dev.mote.collector.meeting.MeetingWaveWriter
 import dev.mote.collector.meeting.meetingRecordings
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -24,13 +24,12 @@ import java.util.UUID
 @LooperMode(LooperMode.Mode.PAUSED)
 class ConnectionLeaseTest {
     private val app get() = RuntimeEnvironment.getApplication() as MoteApplication
-    private lateinit var transport: DurableTransportPlugin
+    private lateinit var transport: SyncPlugin
     @Before fun startStores() {
         LocalDataFormat.requireCurrent(app)
         // The production location writer's JDK directory-fsync boundary works
         // on this host; Robolectric's Linux.open cannot open directories.
-        QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
-        transport = DurableTransportPlugin.start(app, app.pluginHost)
+        transport = SyncPlugin.start(app, app.pluginHost)
     }
     @After fun closeStores() { if (::transport.isInitialized) transport.close(); app.pluginHost.quit() }
     private fun connection(settings: Settings, origin: String) = settings.read().copy(server = origin, token = "generated-${"x".repeat(40)}", networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
@@ -43,15 +42,14 @@ class ConnectionLeaseTest {
             .put("capturedAt", "2026-11-17T01:00:00Z").put("ocrText", "Generated retained note").put("privacy", JSONObject().put("excluded", false))
         val queue = app.queue(); queue.enqueue(event, null); queue.acknowledge(event.getString("id"))
         settings.save(connection(settings, b))
-        settings.syncStatus("idle", "Stale completion", uploaded = true, acknowledgedOrigin = a, ackGeneration = lease.generation)
+        assertNull(settings.lastAcknowledgedAt())
         val prefs = app.getSharedPreferences("mote", 0)
         assertFalse(prefs.contains("lastUploadAt")); assertFalse(prefs.contains("lastUploadOrigin"))
         assertEquals(a, queue.archiveRecord(event.getString("id"))!!.first.getJSONObject("_archiveAcknowledgment").getString("origin"))
         settings.save(connection(settings, a)); assertFalse(lease.current())
         assertThrows(IllegalStateException::class.java) { lease.commit { fail("A→B→A must not revive an old completion") } }
         val current = ConnectionLease(app, settings.read()); assertTrue(current.current())
-        settings.syncStatus("idle", "Current completion", uploaded = true, acknowledgedOrigin = a, ackGeneration = current.generation)
-        assertEquals(a, prefs.getString("lastUploadOrigin", ""))
+        assertNotNull(settings.lastAcknowledgedAt())
         settings.signOut(); assertFalse(current.current())
     }
 

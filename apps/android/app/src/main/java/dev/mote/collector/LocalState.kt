@@ -10,15 +10,15 @@ data class QueueInventory(
     val awaitingOcr: Int, val blocked: Int, val diskBytes: Long, val reservedOcrBytes: Long
 ) { val quotaBytes: Long get() = diskBytes + reservedOcrBytes }
 
-data class LocalRevision(val value: Long = 0, val records: Long = 0, val storage: Long = 0, val immediate: Boolean = false)
+data class LocalRevision(val value: Long = 0, val records: Long = 0, val storage: Long = 0, val immediate: Boolean = false, val sources: Long = 0)
 
 /** A replayed invalidation revision, never a counter delta or a durable source of truth. */
 object LocalStateChanges {
     private val mutable = MutableStateFlow(LocalRevision())
     val revisions: StateFlow<LocalRevision> = mutable.asStateFlow()
-    @Synchronized fun changed(records: Boolean = false, storage: Boolean = records, immediate: Boolean = false) {
+    @Synchronized fun changed(records: Boolean = false, storage: Boolean = records, immediate: Boolean = false, sources: Boolean = false) {
         val old = mutable.value
-        mutable.value = LocalRevision(old.value + 1, old.records + (if (records) 1 else 0), old.storage + (if (storage || immediate) 1 else 0), immediate)
+        mutable.value = LocalRevision(old.value + 1, old.records + (if (records) 1 else 0), old.storage + (if (storage || immediate) 1 else 0), immediate, old.sources + if (sources || immediate) 1 else 0)
     }
 }
 

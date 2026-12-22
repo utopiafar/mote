@@ -8,7 +8,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.mote.collector.plugins.ConnectionServicesProjection
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import dev.mote.collector.plugins.LibrarySourceBar
 import dev.mote.collector.plugins.LibrarySourceFilter
 import dev.mote.collector.ui.MoteComponents
@@ -35,14 +35,13 @@ import java.time.ZoneId
 @LooperMode(LooperMode.Mode.PAUSED)
 class LibraryUiFixesAndPhoneSyncTest {
     private lateinit var app: MoteApplication
-    private lateinit var transport: DurableTransportPlugin
+    private lateinit var transport: SyncPlugin
 
     @Before fun setUp() {
         app = RuntimeEnvironment.getApplication() as MoteApplication
         MoteI18n.initialize(app)
         if (runCatching { NativeUiPacks.registry.theme() }.isFailure) NativeUiPacks.initialize(app)
-        QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
-        transport = DurableTransportPlugin.start(app, app.pluginHost)
+        transport = SyncPlugin.start(app, app.pluginHost)
     }
 
     @After fun tearDown() {

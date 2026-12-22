@@ -70,25 +70,25 @@ class CalibrationSamplingTest {
     @Test fun optionalVersionFieldsCannotSerializeJsonNullOrInvalidTypes() {
         val details = JSONObject().put("rawUiTree", JSONObject()).put("screenWidth", 1).put("screenHeight", 2).put("densityDpi", 3)
             .put("activityName", JSONObject.NULL).put("appVersionName", 123).put("appVersionCode", JSONObject.NULL)
-        val json = CalibrationSample("device", "com.example.fixture", details, null).json()
+        val json = CalibrationSample("device", "com.example.fixture", details).json()
         assertFalse(json.has("activityName")); assertFalse(json.has("appVersionName")); assertFalse(json.has("appVersionCode"))
         for (value in listOf(2.5, Long.MAX_VALUE)) {
             details.put("appVersionCode", value)
-            assertFalse(CalibrationSample("device", "com.example.fixture", details, null).json().has("appVersionCode"))
+            assertFalse(CalibrationSample("device", "com.example.fixture", details).json().has("appVersionCode"))
         }
         details.put("activityName", "a".repeat(1001)).put("appVersionName", "v".repeat(201))
-        val bounded = CalibrationSample("device", "com.example.fixture", details, null).json()
+        val bounded = CalibrationSample("device", "com.example.fixture", details).json()
         assertFalse(bounded.has("activityName")); assertFalse(bounded.has("appVersionName"))
         details.put("screenWidth", 32769)
-        assertThrows(IllegalArgumentException::class.java) { CalibrationSample("device", "com.example.fixture", details, null).json() }
+        assertThrows(IllegalArgumentException::class.java) { CalibrationSample("device", "com.example.fixture", details).json() }
         details.put("screenWidth", 1).put("densityDpi", 2001)
-        assertThrows(IllegalArgumentException::class.java) { CalibrationSample("device", "com.example.fixture", details, null).json() }
+        assertThrows(IllegalArgumentException::class.java) { CalibrationSample("device", "com.example.fixture", details).json() }
     }
 }
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = android.app.Application::class)
-class CalibrationDrainTest {
+class CalibrationDrainTest : GeneratedSyncStores() {
     @Test fun manualNotificationActionIsVisibleAndOnlyOfferedDuringAnActiveSession() {
         val app = org.robolectric.RuntimeEnvironment.getApplication()
         val notifications = Notifications(app) { dev.mote.collector.plugins.SystemEntriesPlugin.Availability(true) }
@@ -109,7 +109,7 @@ class CalibrationDrainTest {
     @Test fun clearsContinuouslyIncludingFramesAddedDuringUploadAndCountsOnlyAcknowledgedFrames() {
         val directory = Files.createTempDirectory("calibration-drain").toFile()
         try {
-            val store = CalibrationSampleStore(directory)
+            val store = CalibrationSampleStore(testSync(directory), SyncBlobStore(directory.resolve("blobs")))
             store.enqueue("owner", JSONObject().put("sampleId", "first"), 9)
             val posted = mutableListOf<String>()
             val uploaded = mutableListOf<Long>()
@@ -125,7 +125,7 @@ class CalibrationDrainTest {
     @Test fun failedUploadRemainsDurableAndPausedDrainCannotSend() {
         val directory = Files.createTempDirectory("calibration-retry").toFile()
         try {
-            val store = CalibrationSampleStore(directory)
+            val store = CalibrationSampleStore(testSync(directory), SyncBlobStore(directory.resolve("blobs")))
             store.enqueue("owner", JSONObject().put("sampleId", "first"), 9)
             var count = 0
             try {

@@ -98,7 +98,6 @@ object SourceRules {
         is String -> JSONObject.quote(value)
         else -> value.toString()
     }
-    fun validAck(sourceId: String, body: JSONObject, ack: JSONObject?): Boolean = IngressV2Protocol.validSource(sourceId, body, ack)
     fun fileSignature(item: JSONObject) = hash(canonical(JSONObject(item.toString()).apply { remove("observedAt"); remove("revision") }))
     fun contentHash(body: JSONObject): String = hash(canonical(JSONObject(body.toString()).apply { remove("observedAt"); remove("revision") }))
     fun withinWindow(body: JSONObject, from: Long?, until: Long?): Boolean {
@@ -118,12 +117,12 @@ class SourceLease internal constructor(internal val hostKey: String, val source:
 internal object SourceRuntime {
     val lock = Any()
     val revisions = mutableMapOf<String, Long>()
-    val archiveDirectories = mutableMapOf<String, File>()
+    val generation = java.util.concurrent.atomic.AtomicLong()
 }
 internal class SourceLeaseRevoked : IllegalStateException("Source configuration changed or was disabled")
 
 /** Local snapshots plus immutable pending revisions. State changes are atomic and ACKs target-specific. */
-class LocalSourceStore(private val directory: File, private val cipher: ByteCipher, private val archiveDirectory: File? = null) {
+class LocalSourceStore(private val directory: File, private val cipher: ByteCipher, internal val sync: SyncQueueStore, internal val deviceId: String) {
     internal var onMutation: (() -> Unit)? = null
     init { directory.mkdirs() }
     fun sources(): List<LocalSource> = synchronized(lock) {
@@ -131,10 +130,9 @@ class LocalSourceStore(private val directory: File, private val cipher: ByteCiph
         (0 until array.length()).map { LocalSource.from(array.getJSONObject(it)) }
     }
     private fun runtimeKey(id: String) = directory.absolutePath + ":" + id
-    internal fun attachArchiveDirectory(value: File) { SourceRuntime.archiveDirectories[directory.absolutePath] = value }
-    private fun reconcileArchives(id: String, source: LocalSource?) {
-        val path = archiveDirectory ?: SourceRuntime.archiveDirectories[directory.absolutePath] ?: return
-        if (path.isDirectory) FileArchiveQueue(path, cipher).reconcileScope(id, source)
+    private fun reconcile(id: String, source: LocalSource?) {
+        SourceRuntime.generation.incrementAndGet()
+        sync.restrictSource(id, source)
     }
     internal fun lease(source: LocalSource): SourceLease? = synchronized(lock) {
         if (!source.enabled || sources().none { it == source }) null
@@ -150,14 +148,7 @@ class LocalSourceStore(private val directory: File, private val cipher: ByteCiph
     fun save(source: LocalSource) = synchronized(lock) {
         source.validate(); val all = sources().toMutableList(); val old = all.find { it.id == source.id }
         if (old != source) invalidate(source.id)
-        if (old != source) reconcileArchives(source.id, source)
-        val retained = state(source.id)
-        if (SourceAdmission.reconcile(retained, source)) write(file(source.id), retained)
-        if (old == null || old.name != source.name || old.initialSync != source.initialSync || old.retention != source.retention) {
-            val state = state(source.id); state.put("registered", false)
-            if (!state.has("pendingSince")) state.put("pendingSince", System.currentTimeMillis())
-            write(file(source.id), state)
-        }
+        if (old != source) reconcile(source.id, source)
         all.removeAll { it.id == source.id }; all.add(source)
         write(File(directory, "config.enc"), JSONObject().put("sources", JSONArray(all.map { it.json() })))
     }
@@ -172,91 +163,62 @@ class LocalSourceStore(private val directory: File, private val cipher: ByteCiph
         if (sources().find { it.id == expected.id } != expected) return@synchronized null
         val next = expected.copy(description = snapshot.description, contextVersion = snapshot.version, contextDirty = false, contextTarget = target)
         save(next)
-        val state = state(next.id); state.remove("contextConflict"); write(file(next.id), state)
+        val state = facts(next.id); state.remove("contextConflict"); write(file(next.id), state)
         next
     }
     fun contextConflict(id: String, snapshot: SourceContextSnapshot) = synchronized(lock) {
         if (sources().none { it.id == id && it.enabled }) return@synchronized
-        val state = state(id); state.put("contextConflict", snapshot.json()).put("status", "context-conflict"); write(file(id), state)
+        val state = facts(id); state.put("contextConflict", snapshot.json()).put("status", "context-conflict"); write(file(id), state)
     }
     fun remove(id: String) = synchronized(lock) {
         invalidate(id)
-        reconcileArchives(id, null)
+        reconcile(id, null)
         write(File(directory, "config.enc"), JSONObject().put("sources", JSONArray(sources().filterNot { it.id == id }.map { it.json() })))
-        val retained = state(id)
-        if (SourceAdmission.reconcile(retained, null)) write(file(id), retained)
     }
-    fun state(id: String): JSONObject = synchronized(lock) { read(file(id)) }
+
+    private fun facts(id: String) = read(file(id))
+    fun state(id: String): JSONObject = synchronized(lock) {
+        val value = facts(id)
+        val pending = JSONArray()
+        val revoked = JSONArray()
+        sync.db.rawQuery("""SELECT payload_json,hold FROM sync_items WHERE source_id=? AND kind='source_item'
+            AND status='pending' ORDER BY created_at_ms,rowid""",arrayOf(id)).use { c ->
+            while (c.moveToNext()) {
+                val item = JSONObject(c.getString(0)).getJSONObject("item")
+                if (c.getString(1) == "revoked") revoked.put(JSONObject().put("item", item))
+                else pending.put(item)
+            }
+        }
+        value.put("pending", pending).put("quarantine", revoked)
+        sync.lastReceiptAt(id)?.let { value.put("lastAcknowledgedAt", it) }
+        value
+    }
     fun status(id: String, code: String, at: String = Instant.now().toString(), lease: SourceLease? = null) = synchronized(lock) {
         if (sources().none { it.id == id } || lease != null && (lease.source.id != id || !current(lease))) return@synchronized
         require(code in setOf("ready", "scanned", "partial", "synced", "offline", "permission", "paused", "configuration", "storage", "provider", "http", "ack", "consent", "context-conflict", "context-http"))
-        val state = state(id); state.put("status", code).put("statusAt", at); write(file(id), state)
+        val state = facts(id); state.put("status", code).put("statusAt", at); write(file(id), state)
     }
-    fun pendingSync(): PendingSync = synchronized(lock) {
-        var count = 0; var updates = 0; var oldest: Long? = null
-        sources().forEach { source ->
-            val state = state(source.id)
-            val size = (state.optJSONArray("pending")?.length() ?: 0) + (state.optJSONArray("quarantine")?.length() ?: 0)
-            val metadata = source.enabled && (!state.optBoolean("registered") || source.contextDirty)
-            if (size > 0 || metadata) { count += size; if (metadata) updates++; val at = state.optLong("pendingSince", file(source.id).lastModified().takeIf { it > 0 } ?: File(directory, "config.enc").lastModified()); oldest = oldest?.let { minOf(it, at) } ?: at }
-        }
-        val known = sources().map { it.id }.toSet()
-        directory.listFiles()?.filter { it.name.startsWith("source-") && it.extension == "enc" && it.name.removePrefix("source-").removeSuffix(".enc") !in known }?.forEach {
-            val state = read(it); val size = (state.optJSONArray("pending")?.length() ?: 0) + (state.optJSONArray("quarantine")?.length() ?: 0)
-            count += size; if (size > 0) oldest = minOf(oldest ?: Long.MAX_VALUE, it.lastModified())
-        }
-        PendingSync(count, oldest, updates)
+    fun pendingSync(): PendingSync {
+        val counts = sync.metrics.snapshot()
+        val updates = sources().count { it.enabled && it.contextDirty }
+        return PendingSync(counts.sourcePending,counts.oldestAt,updates)
     }
-    /** Explicit full replay of retained versions; paused sources and their privacy choices stay untouched. */
+
     fun requeueRetained(origin: String): Int = synchronized(lock) {
         require(origin.isNotBlank())
-        var count = 0
-        for (source in sources().filter { it.enabled }) {
-            val state = state(source.id)
-            val pending = state.optJSONArray("pending") ?: JSONArray()
-            val keys = (0 until pending.length()).map { identity(pending.getJSONObject(it)) }.toMutableSet()
-            val proofs = state.optJSONObject("pendingScopes") ?: JSONObject()
-            val held = state.optJSONArray("quarantine") ?: JSONArray()
-            val heldKeys = (0 until held.length()).map { SourceAdmission.key(held.getJSONObject(it).getJSONObject("item")) }.toMutableSet()
-            val current = state.optJSONObject("current") ?: JSONObject()
-            for (key in current.keys()) {
-                val row = current.getJSONObject(key); val body = row.getJSONObject("body"); val identity = identity(body)
-                if (identity in keys || identity in heldKeys) continue
-                val acknowledgment = state.optJSONObject("archiveAcknowledgments")?.optJSONObject(identity)
-                if (acknowledgment?.optString("origin")?.let { it != origin.trim().trimEnd('/') } == true) continue
-                val proof = row.optJSONObject("sourceScope")
-                if (acknowledgment == null || !SourceAdmission.permits(source, body, proof)) {
-                    held.put(JSONObject().put("item", body).put("sourceScope", proof ?: JSONObject.NULL).put("policy", SourceAdmission.quarantine())); heldKeys.add(identity)
-                } else {
-                    pending.put(body); keys.add(identity); proofs.put(identity, proof)
+        sync.edit { db ->
+            sources().filter { it.enabled }.sumOf { source ->
+                db.compileStatement("""UPDATE sync_items SET status='pending',acked_at_ms=NULL,batch_id=NULL
+                    WHERE source_id=? AND status='acked' AND origin=? AND hold IS NULL""").use {
+                    it.bindString(1, source.id); it.bindString(2,origin.trimEnd('/')); it.executeUpdateDelete()
                 }
             }
-            state.put("pending", pending).put("pendingScopes", proofs).put("quarantine", held).put("registered", false)
-            if (!state.has("pendingSince")) state.put("pendingSince", System.currentTimeMillis())
-            val bytes = cipher.seal(state.toString().toByteArray(Charsets.UTF_8))
-            writeBytes(file(source.id), bytes); count += pending.length()
-        }; count
-    }
-    fun selectTarget(id: String, target: String) = synchronized(lock) {
-        if (sources().none { it.id == id && it.enabled }) return@synchronized
-        val state = state(id)
-        if (state.optString("target") != target) {
-            state.put("target", target).put("registered", false).remove("lastAcknowledgedAt")
-            val pending = state.optJSONArray("pending") ?: JSONArray()
-            if (pending.length() > 0 && !state.has("pendingSince")) state.put("pendingSince", System.currentTimeMillis())
-            state.put("pending", pending); write(file(id), state)
         }
-    }
-    fun registered(id: String, target: String) = synchronized(lock) {
-        if (sources().none { it.id == id && it.enabled }) return@synchronized
-        val state = state(id); check(state.optString("target") == target); state.put("registered", true)
-        if ((state.optJSONArray("pending")?.length() ?: 0) == 0) state.remove("pendingSince")
-        write(file(id), state)
     }
     fun scan(source: LocalSource, result: SourceScan, lease: SourceLease? = lease(source)) = synchronized(lock) {
         if (lease == null || lease.source != source || !current(lease)) return@synchronized
         result.items.forEach { SourcePrivacyGate.validate(source, it) }
-        val state = state(source.id); val current = state.optJSONObject("current") ?: JSONObject(); val pending = state.optJSONArray("pending") ?: JSONArray()
+        val state = facts(source.id); val current = state.optJSONObject("current") ?: JSONObject(); val pending = mutableListOf<SyncQueueItem>()
         val baseline = state.optJSONArray("baseline") ?: JSONArray()
         if (source.initialSync == "new_only" && !state.optBoolean("initialized") && current.length() == 0) {
             val ids = (0 until baseline.length()).map { baseline.getString(it) }.toMutableSet()
@@ -272,15 +234,15 @@ class LocalSourceStore(private val directory: File, private val cipher: ByteCiph
         fun accept(input: JSONObject) {
             val body = JSONObject(input.toString()); val external = body.getString("externalId"); require(external.length <= 1000)
             val hash = SourceRules.contentHash(body); val previous = current.optJSONObject(external)
-            val held = state.optJSONArray("quarantine") ?: JSONArray()
-            val quarantined = (0 until held.length()).any { held.getJSONObject(it).getJSONObject("item").optString("revision") == previous?.optJSONObject("body")?.optString("revision") }
-            if (previous?.optString("hash") == hash && !quarantined) return
+            if (previous?.optString("hash") == hash) {
+                val key = SyncEnvelopes.key("source_item",source.id,external,previous.getJSONObject("body").getString("revision"))
+                if (sync.receipt(key)?.hold != "revoked") return
+            }
             // The predecessor distinguishes deletion/restoration with identical original content.
             body.put("revision", SourceRules.hash(hash + ":" + (previous?.getJSONObject("body")?.optString("revision") ?: "")))
             val proof = SourceAdmission.capture(source, result.observedAt)
-            pending.put(body); current.put(external, JSONObject().put("hash", hash).put("body", body).put("sourceScope", proof))
-            val proofs = state.optJSONObject("pendingScopes") ?: JSONObject()
-            proofs.put(SourceAdmission.key(body), proof); state.put("pendingScopes", proofs)
+            pending += SyncEnvelopes.source(source,deviceId,body,proof)
+            current.put(external, JSONObject().put("hash", hash).put("body", body).put("sourceScope", proof))
         }
         result.items.forEach { body -> seen.add(body.getString("externalId")); if (body.getString("externalId") !in ignored) accept(body) }
         if (result.complete) for (external in current.keys().asSequence().toList()) {
@@ -297,53 +259,14 @@ class LocalSourceStore(private val directory: File, private val cipher: ByteCiph
                 accept(deleted)
             }
         }
-        if (pending.length() > 0 && !state.has("pendingSince")) state.put("pendingSince", System.currentTimeMillis())
-        state.put("current", current).put("pending", pending).put("lastScan", result.observedAt).put("status", if (result.complete) "scanned" else "partial").put("skipped", result.skipped).put("scanComplete", result.complete)
-        val bytes = cipher.seal(state.toString().toByteArray(Charsets.UTF_8))
-        writeBytes(file(source.id), bytes)
+        // Publish first. A process death before the scanner checkpoint can only repeat
+        // the same content/predecessor key, never skip a revision.
+        if (pending.isNotEmpty()) sync.enqueueBatch(pending)
+        state.put("current", current).put("lastScan", result.observedAt)
+            .put("status", if (result.complete) "scanned" else "partial")
+            .put("skipped", result.skipped).put("scanComplete", result.complete)
+        write(file(source.id), state)
     }
-    fun next(id: String, target: String): JSONObject? = synchronized(lock) {
-        val state = state(id); if (SourceAdmission.reconcile(state, sources().find { it.id == id })) write(file(id), state)
-        if (state.optString("target") != target) return@synchronized null
-        state.optJSONArray("pending")?.takeIf { it.length() > 0 }?.getJSONObject(0)
-    }
-    fun acknowledge(id: String, target: String, externalId: String, revision: String, origin: String? = null, captureId: String? = null) = synchronized(lock) {
-        val state = state(id); if (state.optString("target") != target) return@synchronized
-        val old = state.optJSONArray("pending") ?: JSONArray(); val next = JSONArray()
-        for (i in 0 until old.length()) { val value = old.getJSONObject(i); if (value.getString("externalId") != externalId || value.getString("revision") != revision) next.put(value) }
-        if (next.length() == 0) state.remove("pendingSince")
-        if (next.length() < old.length()) {
-            val at = Instant.now().toString()
-            state.put("lastAcknowledgedAt", at)
-            state.optJSONObject("pendingScopes")?.remove(externalId + "\u0000" + revision)
-            if (origin != null && captureId != null) {
-                val acknowledgments = state.optJSONObject("archiveAcknowledgments") ?: JSONObject()
-                acknowledgments.put(externalId + "\u0000" + revision, JSONObject().put("sourceId", id).put("externalId", externalId)
-                    .put("revision", revision).put("captureId", captureId).put("origin", origin).put("at", at))
-                state.put("archiveAcknowledgments", acknowledgments)
-            }
-        }
-        state.put("pending", next); write(file(id), state)
-    }
-    internal fun acknowledgeExact(identity: ItemUploadIdentity, captureId: String): Boolean = synchronized(lock) {
-        UUID.fromString(captureId)
-        if (sources().none { it.id==identity.sourceId && it.enabled }) return@synchronized false
-        val state = state(identity.sourceId)
-        if (SourceAdmission.reconcile(state, sources().find { it.id == identity.sourceId })) write(file(identity.sourceId), state)
-        if (state.optString("target") != identity.target) return@synchronized false
-        val held = state.optJSONArray("quarantine") ?: JSONArray()
-        if ((0 until held.length()).any { SourceAdmission.key(held.getJSONObject(it).getJSONObject("item")) == identity.externalId + "\u0000" + identity.revision }) return@synchronized false
-        val pending = state.optJSONArray("pending") ?: JSONArray()
-        val matching = (0 until pending.length()).map { pending.getJSONObject(it) }.filter { it.optString("externalId")==identity.externalId && it.optString("revision")==identity.revision }
-        if (matching.any { SourceRules.hash(SourceRules.canonical(it)) != identity.fingerprint }) return@synchronized false
-        if (matching.isEmpty()) {
-            val saved = state.optJSONObject("archiveAcknowledgments")?.optJSONObject(identity.externalId + "\u0000" + identity.revision)
-            return@synchronized saved?.optString("captureId") == captureId && saved.optString("origin") == identity.origin
-        }
-        acknowledge(identity.sourceId,identity.target,identity.externalId,identity.revision,identity.origin,captureId)
-        true
-    }
-    private fun identity(value: JSONObject) = value.getString("externalId") + "\u0000" + value.getString("revision")
     private fun file(id: String): File { require(id.matches(Regex("[A-Za-z0-9_.:-]{1,128}"))); return File(directory, "source-$id.enc") }
     private fun read(file: File) = if (file.exists()) JSONObject(String(cipher.open(file.readBytes()), Charsets.UTF_8)) else JSONObject()
     private fun write(file: File, body: JSONObject) = writeBytes(file, cipher.seal(body.toString().toByteArray(Charsets.UTF_8)))

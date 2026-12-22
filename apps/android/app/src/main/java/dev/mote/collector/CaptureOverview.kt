@@ -139,7 +139,7 @@ internal object CaptureOverview {
             c.notificationCollectionEnabled, c.deviceEventCollectionEnabled, c.mediaCollectionEnabled && c.metadataEnabled, c.observesSystem() && MediaCollectionService.connected,
             false, runCatching { context.localSources().sources().count { it.tree && it.enabled } }.getOrDefault(0),
             c.hasSyncConnection(), c.syncPaused,
-            when { UploadHistoryRecovery.unavailable -> "error"; local.error != null || (local.active?.blocked ?: 0) > 0 -> "blocked"; else -> settings.syncState() },
+            when { local.error != null || (local.active?.blocked ?: 0) > 0 -> "blocked"; else -> settings.syncState() },
             local.pending, settings.lastAcknowledgedAt() != null)
     }
 }

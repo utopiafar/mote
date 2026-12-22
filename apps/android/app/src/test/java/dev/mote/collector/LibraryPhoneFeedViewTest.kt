@@ -5,7 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import dev.mote.collector.plugins.LibrarySourceStatus
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -30,8 +30,7 @@ class LibraryPhoneFeedViewTest {
     @Test fun phoneSourceShowsCapturePauseAndRetainedRowsByLocalDay() {
         val app = RuntimeEnvironment.getApplication() as MoteApplication
         LocalDataFormat.requireCurrent(app)
-        QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
-        val transport = DurableTransportPlugin.start(app, app.pluginHost)
+        val transport = SyncPlugin.start(app, app.pluginHost)
         val controller = Robolectric.buildActivity(MoteActivity::class.java).setup()
         val activity = controller.get()
         val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }

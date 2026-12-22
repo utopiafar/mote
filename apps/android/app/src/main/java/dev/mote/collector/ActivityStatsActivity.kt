@@ -61,7 +61,7 @@ class ActivityStatsActivity : MoteActivity() {
             MoteDialogBuilder(this).setTitle(MoteI18n.text("重置本机统计")).setMessage(MoteI18n.text("只清空累计数字和最近事件，并记录新起算时间。不会删除队列、模型、配置或中央资料。"))
                 .setNegativeButton(MoteI18n.text("取消"), null).setPositiveButton(MoteI18n.text("重置")) { _, _ ->
                     task.start(MoteI18n.text("正在重置统计…"), MoteComponents.progress(operationStatus, read = false), {
-                        Operations.ledger(applicationContext).reset(); getSharedPreferences("operation-health", 0).edit().remove("incomplete").commit()
+                        Operations.reset(applicationContext); getSharedPreferences("operation-health", 0).edit().remove("incomplete").commit()
                         LocalStateChanges.changed(immediate = true)
                     }) { result -> operationStatus.text = if (result.isSuccess) MoteI18n.text("统计起点已重置") else MoteI18n.text("重置失败，重试"); refresh() }
                 }.show()
@@ -85,7 +85,7 @@ class ActivityStatsActivity : MoteActivity() {
                 // approximate diagnostics and need not walk every file on every record change.
                 fun directoryBytes(file: File): Long = directorySizes.getOrPut(file.absolutePath) { bytes(file) }
                 val incomplete = getSharedPreferences("operation-health", 0).getBoolean("incomplete", false)
-                val state = Operations.ledger(this).read(); val counts = state.getJSONObject("counts")
+                val state = Operations.snapshot(this); val counts = state.getJSONObject("counts")
                 val queue = queue().summary(); val config = Settings(this).read()
                 fun count(kind: OperationKind) = counts.getLong(kind.name)
                 val models = File(noBackupFilesDir, "models"); val sources = File(noBackupFilesDir, "local-sources")
@@ -204,7 +204,7 @@ class ActivityStatsActivity : MoteActivity() {
         if (requestCode != 1 || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         task.start(MoteI18n.text("正在导出统计…"), MoteComponents.progress(operationStatus, read = false), {
-            val output = JSONObject().put("format", "mote.activity-stats").put("version", 1).put("statistics", Operations.ledger(applicationContext).read())
+            val output = JSONObject().put("format", "mote.activity-stats").put("version", 1).put("statistics", Operations.snapshot(applicationContext))
                 .put("incomplete", getSharedPreferences("operation-health", 0).getBoolean("incomplete", false))
             contentResolver.openOutputStream(uri)!!.use { it.write(output.toString(2).toByteArray(Charsets.UTF_8)) }
         }) { result -> operationStatus.text = if (result.isSuccess) MoteI18n.text("统计已导出，不含本机目录或正文") else MoteI18n.text("统计导出失败") }

@@ -26,11 +26,9 @@ object ConfigurationArchive {
             .put("syncPaused", c.syncPaused).put("syncMode", c.syncMode)
             .put("syncIntervalMinutes", c.syncIntervalMinutes)
             .put("syncBatchSize", c.syncBatchSize)
-            .put("packedUpload", c.packedUpload)
             .put("uploadGateEnabled", c.uploadGate.enabled)
             .put("uploadGateText", c.uploadGate.blockedText)
             .put("uploadGateFailure", c.uploadGate.failureAction)
-            .put("jsonlWindowMinutes", c.jsonlWindowMinutes)
 
             .put("mediaCollectionEnabled", c.mediaCollectionEnabled)
             .put("screenCollectionEnabled", c.screenCollectionEnabled)
@@ -96,13 +94,11 @@ object ConfigurationArchive {
             syncPaused = boolean(values, "syncPaused", current.syncPaused), syncMode = string(values, "syncMode", current.syncMode),
             syncIntervalMinutes = int(values, "syncIntervalMinutes", current.syncIntervalMinutes),
             syncBatchSize = int(values, "syncBatchSize", current.syncBatchSize),
-            packedUpload = boolean(values, "packedUpload", current.packedUpload),
             uploadGate = UploadGateConfig(
                 enabled = boolean(values, "uploadGateEnabled", current.uploadGate.enabled),
                 blockedText = string(values, "uploadGateText", current.uploadGate.blockedText),
                 failureAction = string(values, "uploadGateFailure", current.uploadGate.failureAction),
             ),
-            jsonlWindowMinutes = int(values, "jsonlWindowMinutes", current.jsonlWindowMinutes),
 
             mediaCollectionEnabled = boolean(values, "mediaCollectionEnabled", current.mediaCollectionEnabled),
             screenCollectionEnabled = boolean(values, "screenCollectionEnabled", current.screenCollectionEnabled),
@@ -146,5 +142,5 @@ object ConfigurationArchive {
     private fun int(j: JSONObject, key: String, fallback: Int): Int {
         val n = long(j, key, fallback.toLong()); require(n in Int.MIN_VALUE..Int.MAX_VALUE); return n.toInt()
     }
-    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "networkPolicy", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel", "projectionAllowStandaloneFullDisplay")
+    private val keys = setOf("syncPaused", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "networkPolicy", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel", "projectionAllowStandaloneFullDisplay")
 }

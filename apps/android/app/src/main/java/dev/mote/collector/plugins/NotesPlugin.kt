@@ -162,7 +162,7 @@ internal class NotesOwner internal constructor(
             val event = draft.prepare(settings.dataOrigin()) { current ->
                 recordEvent(current.getString("text"), current.getJSONObject("origin"), current.optString("description"), settings, config)
             }
-            app.queue().enqueue(event, null)
+            dev.mote.collector.RecordAttachmentSync.enqueue(app, event)
             // The draft is retained with its prepared identity: only explicit Clear or an
             // edit ends it, and a repeated save reuses the same queued record.
             runCatching { UploadWorker.schedule(app, config) }
@@ -181,7 +181,7 @@ internal class NotesOwner internal constructor(
             validateConversation(origin, presentation, settings)
             val event = recordEvent(text, origin, description, settings, config)
             draft.prepareSubmission(settings.dataOrigin(), event, attachments, presentation)
-            app.queue().enqueue(event, null)
+            dev.mote.collector.RecordAttachmentSync.enqueue(app, event)
             runCatching { UploadWorker.schedule(app, config) }
             event.getString("id")
         } ?: error(MoteI18n.text("稍后重试"))

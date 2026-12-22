@@ -46,7 +46,7 @@ internal class RecordDraftStore(private val directory: File, private val cipher:
         directory.mkdirs()
         val id = stagedId?.let { UUID.fromString(it).toString() } ?: UUID.randomUUID().toString()
         val target = File(directory, "$id.enc")
-        DurableQueue.exclusive {
+        synchronized(RecordDraftStore::class.java) {
             val temp = File(directory, UUID.randomUUID().toString() + ".tmp")
             try {
                 FileOutputStream(temp).use { output ->
@@ -133,20 +133,6 @@ internal class RecordDraftStore(private val directory: File, private val cipher:
         UUID.fromString(captureId); val state = state(); val record = state.getJSONObject("records").getJSONObject(id)
         record.getJSONObject("acks").put(attachment, captureId); write(state)
     }
-    @Synchronized internal fun acknowledgeExact(identity: ItemUploadIdentity, captureId: String): Boolean {
-        UUID.fromString(captureId)
-        val state = state(); val record = state.getJSONObject("records").optJSONObject(identity.recordId) ?: return true
-        val bound = record.getString("server")
-        if (bound.isNotBlank() && bound != identity.origin) return false
-        val items = record.getJSONArray("attachments")
-        if ((0 until items.length()).none { items.getJSONObject(it).getString("id")==identity.attachmentId }) return false
-        val content = bytes(identity.attachmentId)
-        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(content).joinToString("") { "%02x".format(it) }
-        if (hash != identity.sha256 || content.size.toLong() != identity.sizeBytes) return false
-        val acks = record.getJSONObject("acks")
-        if (acks.has(identity.attachmentId)) return acks.getString(identity.attachmentId)==captureId
-        acks.put(identity.attachmentId,captureId); write(state); return true
-    }
     fun bytes(id: String): ByteArray { UUID.fromString(id); return cipher.open(File(directory, "$id.enc").readBytes()) }
     @Synchronized fun prune(retained: (String) -> Boolean) {
         val state = state(); val records = state.getJSONObject("records"); val draft = state.getJSONObject("draft")
@@ -160,7 +146,7 @@ internal class RecordDraftStore(private val directory: File, private val cipher:
     }
     private fun write(value: JSONObject) { directory.mkdirs(); atomic(stateFile, cipher.seal(value.toString().toByteArray(Charsets.UTF_8))) }
     private fun atomic(file: File, bytes: ByteArray) {
-        DurableQueue.exclusive {
+        synchronized(RecordDraftStore::class.java) {
         val temp = File(directory, UUID.randomUUID().toString() + ".tmp")
         try { FileOutputStream(temp).use { it.write(bytes); it.fd.sync() }; check(temp.renameTo(file)) } finally { temp.delete() }
         }

@@ -6,7 +6,9 @@ import org.junit.Test
 import java.nio.file.Files
 import java.util.UUID
 
-class SystemEventRulesTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class SystemEventRulesTest : GeneratedSyncStores() {
     private fun event() = JSONObject().put("id", UUID.randomUUID().toString()).put("deviceId", "fixture")
         .put("deviceName", "Generated phone").put("platform", "android").put("capturedAt", "2026-09-15T00:00:00Z")
         .put("durationMs", 0).put("source", "notification").put("appId", "fixture.app").put("appName", "Generated app")
@@ -33,8 +35,8 @@ class SystemEventRulesTest {
                 getJSONObject("privacy").put("collection", "activity")
                 getJSONObject("metadata").getJSONObject("notification").remove("title")
             }
-            DurableQueue(dir, cipher).enqueue(input, null)
-            val restored = DurableQueue(dir, cipher)
+            testCaptures(dir).enqueue(input, null)
+            val restored = testCaptures(dir)
             assertEquals(input.getString("id"), restored.peek()!!.getString("id"))
             assertEquals(1, restored.inventory().records)
             assertEquals(0, restored.inventory().images)
@@ -48,10 +50,10 @@ class SystemEventRulesTest {
             override fun open(bytes: ByteArray) = seal(bytes)
         }
         try {
-            val queue = DurableQueue(dir, cipher); val record = event(); val id = record.getString("id")
+            val queue = testCaptures(dir); val record = event(); val id = record.getString("id")
             queue.enqueue(record, null); queue.enqueue(record, null)
             assertEquals(1, queue.depth()); queue.verifyIntegrity()
-            assertFalse(dir.listFiles()!!.any { it.readText().contains("Generated 2048") })
+            assertTrue(queue.queue.peekBatch(true,true).single().payloadJson.contains("Generated 2048"))
             val page = queue.capturePage("2026-09-15T00:00:00Z", "2026-09-16T00:00:00Z", source = "notification")
             assertEquals(1, page.getInt("totalCount")); assertFalse(page.getJSONArray("items").getJSONObject(0).getBoolean("hasImage"))
             assertEquals(id, queue.peek()!!.getString("id")); queue.acknowledge(id); assertEquals(1, queue.depth()); assertEquals(0, queue.pendingSync().count)

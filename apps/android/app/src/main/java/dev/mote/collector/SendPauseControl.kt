@@ -15,7 +15,7 @@ internal object SendPauseControl {
         if (paused) {
             HttpJson.cancelSending()
             val manager = WorkManager.getInstance(context)
-            listOf("mote-upload", SyncSchedule.MEDIA_WORK, "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-heartbeat", "mote-heartbeat-now", "mote-sync-recovery")
+            listOf("mote-upload", SyncSchedule.MEDIA_WORK, "mote-upload-timer", "mote-upload-recovery", "mote-heartbeat", "mote-heartbeat-now", "mote-sync-recovery")
                 .map { manager.cancelUniqueWork(it).result }.forEach { it.get(10, TimeUnit.SECONDS) }
             settings.syncStatus("paused", MoteI18n.text("已暂停全部发送 · 本机继续保存"))
         }

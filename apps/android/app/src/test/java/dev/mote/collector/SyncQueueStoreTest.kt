@@ -41,17 +41,26 @@ class SyncQueueStoreTest {
         if (retry) 500 else 422, if (retry) "internal" else "invalid_data", retry)
 
     private fun assertMetrics() {
+        val inventory = store.db.rawQuery("""
+            SELECT count(*),count(blob_sha256),count(DISTINCT blob_sha256),
+                count(CASE WHEN status='pending' THEN 1 END),sum(length(cast(payload_json AS BLOB))),
+                (SELECT sum(n) FROM (SELECT max(blob_size) n FROM sync_items WHERE kind='capture' GROUP BY blob_sha256))
+            FROM sync_items WHERE kind='capture'
+        """.trimIndent(),null).use {
+            check(it.moveToFirst())
+            QueueInventory(it.getInt(0),it.getInt(1),it.getInt(2),it.getInt(3),0,0,it.getLong(4)+it.getLong(5),0)
+        }
         val expected = store.db.rawQuery("""
             SELECT count(CASE WHEN status='pending' AND has_media=0 THEN 1 END),
                    count(CASE WHEN status='pending' AND has_media=1 THEN 1 END),
                    sum(CASE WHEN status='pending' THEN length(CAST(payload_json AS BLOB))+blob_size ELSE 0 END),
                    count(CASE WHEN status='quarantined' THEN 1 END),
-                   count(CASE WHEN status='acked' THEN 1 END),max(acked_at_ms)
+                   count(CASE WHEN status='acked' THEN 1 END),max(acked_at_ms),min(CASE WHEN status='pending' THEN created_at_ms END)
             FROM sync_items
         """.trimIndent(), null).use {
             assertTrue(it.moveToFirst())
             SyncQueueSnapshot(it.getInt(0), it.getInt(1), it.getLong(2), it.getInt(3), it.getInt(4),
-                if (it.isNull(5)) null else it.getLong(5))
+                if (it.isNull(5)) null else it.getLong(5), if(it.isNull(6)) null else it.getLong(6), active=inventory)
         }
         assertEquals(expected, store.metrics.snapshot())
         assertEquals(expected, store.metrics.state.value)
@@ -135,6 +144,32 @@ class SyncQueueStoreTest {
         assertEquals(0, store.recordBatchFailures(listOf(failure(2, true)), "v2"))
         assertTrue(store.listQuarantined().isEmpty())
         assertMetrics()
+    }
+
+    @Test fun pruningOldHistoryPreservesLatestRevisionsDependenciesAndCumulativeStats() {
+        val blobs = SyncBlobStore(context)
+        val old = blobs.put("obsolete".toByteArray())
+        val current = blobs.put("current".toByteArray())
+        fun version(i: Int, source: String, blob: BlobMeta? = null) = item(i,blob).copy(
+            kind = if (blob == null) "source_item" else "file", local = SyncLocal(source, externalId = "opaque"))
+        val items = listOf(version(1,"files",old),version(2,"files",current),version(3,"notes-test",current),
+            version(4,"indexed"),version(5,"indexed"),item(6).copy(local=SyncLocal(channel="note")))
+        store.enqueueBatch(items)
+        store.db.execSQL("INSERT INTO file_catalog VALUES('files','opaque','{}',0,'id2',0,0,0,0)")
+        assertEquals(6,store.acknowledgeBatch(items.map { it.id }, 1))
+        assertEquals(0,store.acknowledgeBatch(items.map { it.id }, 1))
+        assertEquals(0,store.pruneAcked(2,blobs,obsoleteOnly=true))
+        store.db.execSQL("UPDATE sync_items SET batch_id=NULL")
+        assertEquals(2,store.pruneAcked(2,blobs,obsoleteOnly=true))
+        assertFalse(blobs.fileFor(old.sha256).exists())
+        assertTrue(blobs.fileFor(current.sha256).isFile)
+        store.close()
+        store = SyncQueueStore(context,name)
+        assertEquals(listOf("id2","id3","id5","id6"),items.map { it.id }.filter { store.receipt(it) != null })
+        assertEquals(5L,store.totals["SOURCE_ACK"])
+        assertEquals(1L,store.totals["NOTE_ACK"])
+        assertEquals(1L,store.totals["NOTE_QUEUED"])
+        assertEquals(4,store.metrics.snapshot().ackedCount)
     }
 
     @Test fun pruneRetainsPendingQuarantinedAndNewerAckReferences() {

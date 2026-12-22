@@ -58,7 +58,7 @@ class CaptureRecoveryInstrumentedTest {
             waitFor { context.queue().inventory().images > 0 }
             settings.enabled = false
             val queue = context.queue()
-            assertNull(queue.pendingStageFailure)
+            assertTrue(queue.queue.db.isDatabaseIntegrityOk)
             assertTrue(queue.inventory().images >= 1)
             assertNotNull(queue.capture(media.getString("id")))
             val counts = Operations.ledger(context).read().getJSONObject("counts")

@@ -83,10 +83,10 @@ class ActionFirstJourneysInstrumentedTest {
             context.localSources().save(source)
             val scanner = FileSources(context); assertTrue(scanner.scan(source)); val saved = scanner.prepare(source)!!
             val revision = saved.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision")
-            val original = context.fileArchives().part(source.id, 0)
+            val original = context.fileArchives().queuedOriginal(source.id)
             context.fileArchives().saveState(source.id, context.fileArchives().state(source.id).apply { remove("importCaptured") })
             file.writeText("Generated replacement that must not be observed after one-time capture.")
-            assertTrue(FileSources(context).scan(source)); assertArrayEquals(original, context.fileArchives().part(source.id, 0))
+            assertTrue(FileSources(context).scan(source)); assertArrayEquals(original, context.fileArchives().queuedOriginal(source.id))
             assertEquals(revision, context.fileArchives().next(source.id)!!.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision"))
             file.delete()
             assertTrue("Frozen import requires no subsequent provider access", FileSources(context).scan(source))
@@ -125,31 +125,6 @@ class ActionFirstJourneysInstrumentedTest {
         waitFor { manager.getWorkInfosForUniqueWork("mote-heartbeat").get().any { !it.state.isFinished } }
         assertTrue(startedPaused.sameCaptureConfiguration(settings.read()))
         SendPauseControl.set(context, true)
-    }
-    @Test fun pauseCancelsAStalledFilePartAndPreservesImmutableRetryBytes() = fixture { settings ->
-        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")); val blocked = CountDownLatch(1); val release = CountDownLatch(1); val service = Executors.newSingleThreadExecutor(); val client = Executors.newSingleThreadExecutor()
-        val source = LocalSource(name = "Generated stalled part", kind = "local-files", uri = "content://generated/note.txt", syncContinuously = false, extensions = "txt", centralProcessingConsent = true)
-        val queue = context.fileArchives(); val bytes = "Generated immutable file bytes\n".repeat(2000).toByteArray(); val uploadId = java.util.UUID.randomUUID().toString()
-        val response = service.submit { repeat(2) { index -> server.accept().use { socket ->
-            val request = readRequest(socket)
-            if (index == 0) { assertTrue(request.startsWith("POST /api/file-sync/v1/uploads ")); respond(socket, 200, JSONObject().put("uploadId", uploadId).put("partBytes", FileArchiveQueue.PART_BYTES).put("parts", org.json.JSONArray())) }
-            else { assertTrue(request.contains("/parts/0 ")); blocked.countDown(); release.await(10, TimeUnit.SECONDS) }
-        } } }
-        try {
-            context.localSources().save(source)
-            val item = JSONObject().put("externalId", source.uri).put("uri", source.uri).put("title", "note.txt").put("kind", "file").put("layer", "snapshot").put("text", "").put("mimeType", "text/plain").put("observedAt", java.time.Instant.now().toString())
-            queue.observe(source, item, queue.configure(source).getString("generation")); val saved = queue.prepare(source, { java.io.ByteArrayInputStream(bytes) }, { true }, captureImmediately = true)!!
-            val connected = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-file-cancellation-token-123456", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual"); settings.save(connected, confirmCentralEndpoint = true)
-            val sending = client.submit<Boolean> { runCatching { FileUpload.sync(context, source, connected) { true } }.isFailure }
-            assertTrue(blocked.await(5, TimeUnit.SECONDS)); SendPauseControl.set(context, true)
-            assertTrue("Stalled file write is cancelled promptly", sending.get(5, TimeUnit.SECONDS))
-            val retry = queue.next(source.id)!!
-            // Failure presentation may change; the pending manifest and spooled bytes must not.
-            assertEquals(saved.getJSONObject("pending").toString(), retry.getJSONObject("pending").toString())
-            assertEquals(saved.getJSONObject("candidate").toString(), retry.getJSONObject("candidate").toString())
-            assertArrayEquals(bytes, queue.part(source.id, 0))
-            release.countDown(); response.get(5, TimeUnit.SECONDS)
-        } finally { release.countDown(); server.close(); service.shutdownNow(); client.shutdownNow(); context.localSources().remove(source.id); queue.remove(source.id) }
     }
     @Test fun revokedMaterialReadClearsAlreadyLoadedPrivateCaptureAndProcessingFacts() = fixture { settings ->
         val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")); val service = Executors.newSingleThreadExecutor()

@@ -51,7 +51,9 @@ class LibrarySourceJourneyInstrumentedTest {
             return queue.prepare(source,{ByteArrayInputStream(bytes)},{true},captureImmediately=true)!!
         }
         val first=prepare("Generated B1 original bytes version one")
-        var attempts=0; while(!FileUpload.sync(context,source,config){true}) check(attempts++<10)
+        val connection = settings.read()
+        assertEquals(DrainOutcome.Drained, SyncDrainEngine(queue.sync,queue.blobs,{SyncNetwork.WIFI})
+            .drain(connection.server,connection.connectionToken()))
         val firstRow=queue.row(source.id,external); val firstId=firstRow.getString("captureId"); val firstRevision=firstRow.getString("revision")
         val bytes=ByteArrayOutputStream(); api.download("/api/files/$firstId/content",bytes); assertEquals("Generated B1 original bytes version one",bytes.toString("UTF-8"))
         val material=api.post("/api/fixture/library-material",JSONObject().put("sourceId",source.id).put("externalId",external).put("captureId",firstId).put("text","Generated B1 organized words differ from original"))
@@ -132,7 +134,9 @@ class LibrarySourceJourneyInstrumentedTest {
             } finally { instrumentation.removeMonitor(monitor) }
 
         }
-        var retry=0;while(!FileUpload.sync(context,source,settings.read()){true}) check(retry++<10)
+        val retryConnection = settings.read()
+        assertEquals(DrainOutcome.Drained, SyncDrainEngine(queue.sync,queue.blobs,{SyncNetwork.WIFI})
+            .drain(retryConnection.server,retryConnection.connectionToken()))
         val secondRow=queue.row(source.id,external);val secondId=secondRow.getString("captureId")
         assertNotEquals(firstId,secondId)
         val newBytes=ByteArrayOutputStream();api.download("/api/files/$secondId/content",newBytes);assertEquals("Generated B1 newer saved original bytes version two",newBytes.toString("UTF-8"))
@@ -151,7 +155,9 @@ class LibrarySourceJourneyInstrumentedTest {
         val item=JSONObject().put("externalId",external).put("uri",external).put("title","Generated range.txt").put("kind","file").put("layer","original").put("text","").put("mimeType","text/plain").put("observedAt",Instant.now().toString()).put("metadata",JSONObject().put("version",1).put("file",JSONObject().put("sizeBytes",original.toByteArray().size)))
         queue.observe(source,item,queue.configure(source).getString("generation"),0)
         queue.prepare(source,{ByteArrayInputStream(original.toByteArray())},{true},captureImmediately=true)
-        var tries=0;while(!FileUpload.sync(context,source,config){true})check(tries++<10)
+        val connection = settings.read()
+        assertEquals(DrainOutcome.Drained, SyncDrainEngine(queue.sync,queue.blobs,{SyncNetwork.WIFI})
+            .drain(connection.server,connection.connectionToken()))
         val row=queue.row(source.id,external)
         val material=api.post("/api/fixture/library-material",JSONObject().put("sourceId",source.id).put("externalId",external).put("captureId",row.getString("captureId")).put("text","Generated derived body differs from original. ".repeat(140)))
         return Triple(source,row,material)

@@ -7,7 +7,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.util.UUID
 
-class NoteDraftStoreTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class NoteDraftStoreTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val cipher = object : ByteCipher {
         override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 91).toByte() }.toByteArray()
@@ -26,7 +28,7 @@ class NoteDraftStoreTest {
         val store = NoteDraftStore(dir, cipher)
         val origin = "https://fixture.example"
         val queueDir = folder.newFolder()
-        fun openQueue() = DurableQueue(queueDir, cipher).apply { archiveOrigin = origin }
+        fun openQueue() = testCaptures(queueDir, origin)
         store.update("合成草稿", "平静")
         val prepared = store.prepare(origin, ::event).prepared!!
         val id = prepared.getString("id")

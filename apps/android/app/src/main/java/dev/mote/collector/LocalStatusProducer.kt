@@ -6,8 +6,8 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-/** The single producer of local queue/source status snapshots. The durable
- * transport plugin owns this instance; Activities only observe it and ask for a
+/** The single producer of local queue/source status snapshots. The sync
+ * plugin owns this instance; Activities only observe it and ask for a
  * refresh. Closing it unregisters the preference listener and cancels the
  * application coroutine. */
 class LocalStatusProducer internal constructor(context: Context) {
@@ -29,39 +29,22 @@ class LocalStatusProducer internal constructor(context: Context) {
             preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
         }
         scope.launch {
-            LocalStateChanges.revisions.collect { request ->
-                // StateFlow conflates bursts. A fixed delay (not debounce) guarantees progress
-                // during continuous writes and permits only one storage read at a time.
-                if (!request.immediate) delay(300)
+            val metrics = SyncQueueStore.get(app).metrics
+            combine(LocalStateChanges.revisions, metrics.state) { revision, counts -> revision to counts }
+                .collect { (revision, counts) ->
                 val previous = mutable.value
                 val next = try {
-                    check(!QueueStorage.recovering) { MoteI18n.text("正在恢复本机存储") }
-                    // Settings.save may hold Settings.class while checking queued work.
-                    // Resolve handles before taking the queue lock to keep that lock order.
-                    val activeQueue = app.queue()
-                    val quarantineQueue = BulkDedupeStore(app).quarantine()
-                    // Index upgrades inspect a few records per lock acquisition; starting capture
-                    // must not wait behind scanning the entire library.
-                    if (previous.active == null || previous.error != null || previous.revision.storage != LocalStateChanges.revisions.value.storage) {
-                        activeQueue.prepareIndex()
-                        quarantineQueue.prepareIndex()
-                    }
-                    val (revision, active, pending) = DurableQueue.exclusive {
-                        val version = LocalStateChanges.revisions.value
-                        if (previous.error == null && previous.active != null && previous.quarantine != null && previous.revision.storage == version.storage)
-                            Triple(version, previous.active, previous.quarantine)
-                        else Triple(version, activeQueue.inventory(), quarantineQueue.inventory())
-                    }
                     val settings = Settings(app)
-                    var folders = 0
-                    LocalStateSnapshot(revision, active, pending, captureState = settings.state(), captureMessage = settings.message(),
-                        syncMessage = settings.uploadStatus(), checkedAt = System.currentTimeMillis()).withSources {
-                        val sources = app.localSources().sources()
-                        folders = sources.count { it.tree && it.enabled }
-                        val issues = SyncHealth.sourceAttentionCount(app)
-                        val count = app.localSources().pendingSync().count + app.fileArchives().pendingSync().count
-                        count to issues
-                    }.copy(folders = folders)
+                    LocalStateSnapshot(revision, counts.active, counts.shelf, counts.sourcePending,
+                        settings.state(), settings.message(), settings.uploadStatus(), checkedAt = System.currentTimeMillis(),
+                        sourceIssues = previous.sourceIssues, sourceError = previous.sourceError, folders = previous.folders).let { state ->
+                        if (previous.active != null && previous.revision.sources == revision.sources) state
+                        else runCatching {
+                            val sources = app.localSources().sources()
+                            state.copy(folders = sources.count { it.tree && it.enabled },
+                                sourceIssues = SyncHealth.sourceAttentionCount(app), sourceError = false)
+                        }.getOrElse { state.copy(sourceError = true) }
+                    }
                 } catch (error: Exception) {
                     previous.copy(revision = LocalStateChanges.revisions.value, error = error.message ?: MoteI18n.text("本机状态暂不可读取"))
                 }
@@ -85,8 +68,8 @@ class LocalStatusProducer internal constructor(context: Context) {
     }
 
     companion object {
-        /** Resolve the producer installed by the durable transport plugin. */
-        fun get(context: Context): LocalStatusProducer = dev.mote.collector.plugins.DurableTransportPlugin.get(context).localStatus
+        /** Resolve the producer installed by the sync plugin. */
+        fun get(context: Context): LocalStatusProducer = dev.mote.collector.plugins.SyncPlugin.get(context).localStatus
     }
 }
 

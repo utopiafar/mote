@@ -6,7 +6,9 @@ import org.junit.Test
 import java.nio.file.Files
 import java.util.UUID
 
-class BulkDedupeQueueTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class BulkDedupeQueueTest : GeneratedSyncStores() {
     private val cipher = object : ByteCipher {
         override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 91).toByte() }.toByteArray()
         override fun open(bytes: ByteArray) = seal(bytes)
@@ -15,21 +17,18 @@ class BulkDedupeQueueTest {
     @Test fun actualBrokenStorageOrInterruptedDestinationNeverRemovesSource() {
         val dir = Files.createTempDirectory("bulk-failure").toFile()
         try {
-            val queue = DurableQueue(java.io.File(dir, "queue"), cipher)
-            val targetDir = java.io.File(dir, "pending")
-            val pending = DurableQueue(targetDir, cipher)
+            val queue = testCaptures(java.io.File(dir, "queue"))
+            val pending = queue.decisionShelf()
             val id = UUID.randomUUID().toString()
-            val event = JSONObject().put("id", id).put("source", "screen").put("capturedAt", "2026-01-01T00:00:00Z")
+            val event = JSONObject().put("id", id).put("source", "screen").put("imageMime","image/png").put("capturedAt", "2026-01-01T00:00:00Z")
                 .put("privacy", JSONObject().put("excluded", false))
             queue.enqueue(event, byteArrayOf(4, 5))
             val hash = queue.dedupeRow(id)!!.getString("blob")
-            val blocked = java.io.File(targetDir, "$hash.blob").apply { check(mkdir()) }
-            try { queue.resolveDedupe(id, hash, null, null, pending); fail("Broken destination must reject") } catch (_: java.io.IOException) { }
-            assertNotNull(queue.image(id)); assertEquals(0, pending.depth())
-            check(blocked.delete())
-            pending.enqueue(event, byteArrayOf(4, 5))
-            assertTrue(java.io.File(targetDir, "$hash.blob").delete())
-            try { queue.resolveDedupe(id, hash, null, null, pending); fail("missing destination image must reject") } catch (_: java.io.IOException) { }
+            queue.queue.db.execSQL("CREATE TRIGGER reject_move BEFORE UPDATE OF shelved ON sync_items BEGIN SELECT RAISE(ABORT, 'test'); END")
+            assertThrows(android.database.sqlite.SQLiteException::class.java) {
+                queue.resolveDedupe(id, hash, null, null, pending)
+            }
+            assertEquals(0,pending.depth())
             assertArrayEquals(byteArrayOf(4, 5), queue.image(id))
         } finally { dir.deleteRecursively() }
     }
@@ -38,16 +37,16 @@ class BulkDedupeQueueTest {
     @Test fun movesRestoreAndSharedBlobDeletionPreserveReferenceAndOriginalText() {
         val dir = Files.createTempDirectory("bulk-queue").toFile()
         try {
-            val queue = DurableQueue(java.io.File(dir, "queue"), cipher)
-            val pending = DurableQueue(java.io.File(dir, "pending"), cipher)
+            val queue = testCaptures(java.io.File(dir, "queue"))
+            val pending = queue.decisionShelf()
             fun add(): String {
                 val id = UUID.randomUUID().toString()
-                queue.enqueue(JSONObject().put("id", id).put("source", "screen").put("capturedAt", "2026-01-01T00:00:00Z")
+                queue.enqueue(JSONObject().put("id", id).put("source", "screen").put("imageMime","image/png").put("capturedAt", "2026-01-01T00:00:00Z")
                     .put("privacy", JSONObject().put("excluded", false)).put("ocrText", "generated OCR").put("ocr", JSONObject().put("status", "completed")), byteArrayOf(1, 2, 3))
                 return id
             }
             val reference = add(); val candidate = add()
-            queue.acknowledge(candidate, retentionDays = 7)
+            queue.acknowledge(candidate)
             val hash = queue.dedupeRow(candidate)!!.getString("blob")
             assertFalse(queue.resolveDedupe(candidate, "bad", reference, hash, pending))
             assertFalse(queue.resolveDedupe(candidate, hash, UUID.randomUUID().toString(), hash, pending))

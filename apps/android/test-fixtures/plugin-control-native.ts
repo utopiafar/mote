@@ -102,7 +102,7 @@ try {
   assert.equal(build.observed, 'stopped');
 
   if (interrupted) throw Error('Plugin control contract interrupted before Gradle started');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.plugins.PluginCenterNativeContractTest'];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_PLUGIN_CONTROL_ORIGIN: origin, MOTE_PLUGIN_CONTROL_TOKEN: token,

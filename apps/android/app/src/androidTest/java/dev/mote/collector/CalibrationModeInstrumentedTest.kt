@@ -111,12 +111,12 @@ class CalibrationModeInstrumentedTest {
             assertTrue(CalibrationMode.status().active)
             await("live countdown rendered") { var value = ""; instrumentation.runOnMainSync { value = (find(active.window.decorView, "calibration-mode-status") as TextView).text.toString() }; value.contains(":") }
             screenshot(active, "stage0-calibration-active.png")
-            val previousIds = CalibrationQueue.store(context).pending().map { it.name }.toSet()
+            val previousIds = CalibrationQueue.store(context).pending().map { it.id }.toSet()
             launchFixture(fixture, "article")
             await("generated calibration tree and WebP persisted") { CalibrationMode.status().frames > 0 }
             val config = settings.read()
             val store = CalibrationQueue.store(context)
-            val bodies = store.pending().filter { it.name !in previousIds }.mapNotNull { store.read(it, CalibrationQueue.owner(context, config)) }
+            val bodies = store.pending().filter { it.id !in previousIds }.mapNotNull { store.read(it, CalibrationQueue.owner(context, config)) }
             assertTrue(bodies.isNotEmpty())
             val body = bodies.first()
             assertEquals(fixture, body.getString("packageName"))

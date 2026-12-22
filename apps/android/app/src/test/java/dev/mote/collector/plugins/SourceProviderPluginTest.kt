@@ -1,5 +1,7 @@
 package dev.mote.collector.plugins
 
+import dev.mote.collector.*
+
 import dev.mote.collector.ByteCipher
 import dev.mote.collector.FileArchiveQueue
 import dev.mote.collector.LocalSource
@@ -16,7 +18,9 @@ import org.junit.rules.TemporaryFolder
 
 /** The source provider owns configuration, scheduling and SAF revocation
  * without Android Activities, WorkManager or a real user grant. */
-class SourceProviderPluginTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class SourceProviderPluginTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
 
     private val cipher = object : ByteCipher {
@@ -39,8 +43,8 @@ class SourceProviderPluginTest {
         LocalSource(id = id, name = "Generated source", kind = "local-files", retention = "archive", uri = uri, tree = true)
 
     private fun started(grants: MutableMap<String, Boolean>): Triple<NativeAppRuntime, SourceOwner, Scheduler> {
-        val store = LocalSourceStore(folder.newFolder(), cipher)
-        val queue = FileArchiveQueue(folder.newFolder(), cipher, store)
+        val store = testSources(folder.newFolder(), cipher)
+        val queue = testFiles(folder.newFolder(), store)
         val host = NativeAppRuntime(NativePluginRegistry())
         val identity = PluginInstanceIdentity(SourceProviderPlugin.INSTANCE_ID, "generated-installation", SourceProviderPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf("sources"))) as PluginResult.Ok).value
@@ -99,21 +103,21 @@ class SourceProviderPluginTest {
     }
 
     @Test fun privacyRepresentationEditKeepsQuarantineVisibleAndInvalidatesCentralRegistration() {
-        val store = LocalSourceStore(folder.newFolder(), cipher)
-        val queue = FileArchiveQueue(folder.newFolder(), cipher, store)
+        val store = testSources(folder.newFolder(), cipher)
+        val queue = testFiles(folder.newFolder(), store)
         val owner = SourceOwner(null, null, store, queue, Scheduler(), { true }, cipher)
         val calendar = LocalSource(id = "generated-calendar", name = "Generated calendar", kind = "local-calendar", calendarId = 1)
-        owner.save(calendar); store.selectTarget(calendar.id, "target"); store.registered(calendar.id, "target")
+        owner.save(calendar)
         val item = org.json.JSONObject().put("externalId", "generated-event").put("kind", "calendar").put("layer", "snapshot")
             .put("observedAt", "2026-11-17T01:00:00Z").put("title", "Generated").put("text", "Generated retained private body")
         store.scan(calendar, dev.mote.collector.SourceScan(listOf(item), true, "2026-11-17T01:00:00Z"))
         owner.save(calendar.copy(retention = "reference"))
         val snapshot = owner.snapshots(calendar.id, 0, 20).single()
         assertEquals(1, snapshot.pending); assertEquals(1, snapshot.state.getJSONArray("quarantine").length())
-        assertFalse(snapshot.state.getBoolean("registered")); assertNull(store.next(calendar.id, "target"))
+        assertFalse(snapshot.state.optBoolean("registered")); assertNull(store.next(calendar.id))
         assertEquals("Generated retained private body", snapshot.state.getJSONArray("quarantine").getJSONObject(0).getJSONObject("item").getString("text"))
         owner.save(calendar)
-        assertEquals(1, owner.snapshots(calendar.id, 0, 20).single().pending); assertNull(store.next(calendar.id, "target"))
+        assertEquals(1, owner.snapshots(calendar.id, 0, 20).single().pending); assertNull(store.next(calendar.id))
     }
 
     @Test fun stoppingTheScopeDisposesTheOwnerAndRejectsFurtherSourceWork() {

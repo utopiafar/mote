@@ -86,16 +86,7 @@ class LibraryRecordsRefreshInstrumentedTest {
         val root = context.noBackupFilesDir
         require(!java.nio.file.Files.isSymbolicLink(root.toPath()))
         require(root.listFiles()?.none { java.nio.file.Files.isSymbolicLink(it.toPath()) } == true)
-        require(root.listFiles()?.none { it.name.startsWith("mote-queue-") } == true) { "Generated fixture refuses orphaned private queues" }
-        require(!File(root, "queue-migration.json").exists())
-        val pointer = File(root, "queue-location.json")
-        require(!java.nio.file.Files.isSymbolicLink(pointer.toPath()))
-        val queue = if (pointer.exists()) QueueLocation.parse(JSONObject(pointer.readText())).let {
-            require(it.baseId == "internal" && File(it.path).canonicalFile == File(root, "queue").canonicalFile)
-            File(it.path)
-        } else File(root, "queue")
-        require(!java.nio.file.Files.isSymbolicLink(queue.toPath()))
-        require(!queue.exists() || queue.listFiles()?.all { it.isFile && !java.nio.file.Files.isSymbolicLink(it.toPath()) && it.name in setOf(".mote-storage-id", ".mote-local-format") } == true) { "Generated fixture refuses every retained event, stage, checkpoint and unknown queue entry" }
+        require(context.queue().depth() == 0 && context.queue().decisionShelf().depth() == 0)
         for (name in listOf("central-native", "file-archives", "note-draft", "local-sources", "capture-context")) {
             val dir = File(root, name)
             require(!java.nio.file.Files.isSymbolicLink(dir.toPath()) && (!dir.exists() || dir.isDirectory && dir.listFiles()?.isEmpty() == true)) { "Generated fixture refuses retained $name" }
@@ -117,49 +108,26 @@ class LibraryRecordsRefreshInstrumentedTest {
     }
     private inner class GeneratedProfile : AutoCloseable {
         private var armed = false
-        private var directory: File? = null
-        private var pointerBytes: ByteArray? = null
-        private var pointerChanged = false
         private var prefs: Map<String, Any?> = emptyMap()
         private var language = "system"
         private var appearance = AppearancePreference.AUTO
-        private val pointer get() = File(context.noBackupFilesDir, "queue-location.json")
-        private fun writePointer(bytes: ByteArray) {
-            val temp = File.createTempFile("generated-library-pointer-", ".tmp", context.noBackupFilesDir)
-            try {
-                java.io.FileOutputStream(temp).use { it.write(bytes); it.fd.sync() }
-                check(temp.renameTo(pointer))
-            } finally { check(!temp.exists() || temp.delete()) }
-        }
-        fun open(server: String, token: String): DurableQueue {
+        fun open(server: String, token: String): CaptureStore {
             awaitApplicationRecovery()
             requireEmptyGeneratedProfile()
             prefs = context.getSharedPreferences("mote", Context.MODE_PRIVATE).all.toMap()
-            pointerBytes = pointer.takeIf { it.exists() }?.readBytes()
             language = MoteI18n.preference()
             appearance = MoteAppearance.preference()
-            val id = UUID.randomUUID().toString()
-            val privateQueue = File(context.noBackupFilesDir, "mote-queue-$id")
-            check(privateQueue.mkdir()); directory = privateQueue; armed = true
-            LocalDataFormat.requireCurrent(privateQueue)
-            File(privateQueue, ".mote-storage-id").writeText(id)
-            DurableQueue.exclusive {
-                writePointer(QueueLocation(id, "internal", privateQueue.absolutePath).json().toString().toByteArray())
-                pointerChanged = true
-            }
+            armed = true
             MoteI18n.select(context, "zh-CN")
             MoteAppearance.select(context, AppearancePreference.LIGHT)
             val settings = Settings(context)
             settings.save(settings.read().copy(server = server, token = token, debugHttp = true, authSignedOut = false, authExpiresAt = 0, authProcess = "", syncMode = "manual", syncPaused = true), confirmCentralEndpoint = true)
-            return context.queue().also { assertEquals(privateQueue.canonicalFile, File(QueueStorage(context).selected().path).canonicalFile) }
+            return context.queue()
         }
         override fun close() {
             if (!armed) return
             armed = false
-            DurableQueue.exclusive {
-                if (pointerChanged) { pointerBytes?.let(::writePointer) ?: check(!pointer.exists() || pointer.delete()) }
-                check(requireNotNull(directory).deleteRecursively())
-            }
+            context.queue().dedupeIds().forEach { context.queue().removeGeneratedRecord(it) }
             val originalPrefs = context.getSharedPreferences("mote", Context.MODE_PRIVATE)
             val edit = originalPrefs.edit()
             originalPrefs.all.keys.filter { it !in prefs }.forEach(edit::remove)
@@ -174,112 +142,6 @@ class LibraryRecordsRefreshInstrumentedTest {
             File(context.noBackupFilesDir, "central-native/" + SourceRules.hash(server)).takeIf { it.exists() }?.let { check(it.deleteRecursively()) }
             LocalStateChanges.changed(records = true, immediate = true)
         }
-    }
-
-    private class PrivateQueueContext(base: Context, private val root: File) : ContextWrapper(base) {
-        private val names = mutableSetOf<String>()
-        private val prefix = "generated-library-${root.name}-"
-        private val backup = File(root, "no-backup").apply { check(mkdir()) }
-        private val files = File(root, "files").apply { check(mkdir()) }
-        override fun getApplicationContext(): Context = this
-        override fun getNoBackupFilesDir() = backup
-        override fun getFilesDir() = files
-        override fun getExternalFilesDirs(type: String?): Array<File> = emptyArray()
-        override fun getExternalFilesDir(type: String?): File? = null
-        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
-            val generated = prefix + name; names += generated
-            return baseContext.getSharedPreferences(generated, mode)
-        }
-        fun dispose() { names.forEach { check(baseContext.deleteSharedPreferences(it)) }; check(root.deleteRecursively()) }
-    }
-    @Test fun realQueueStorageBatchReplayRetentionAndConstructorWritesNeverHideDestructiveChanges() {
-        require(context.packageName == "dev.mote.collector.filefixture" && Build.FINGERPRINT.contains("emu64a"))
-        awaitApplicationRecovery()
-        val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "generated-library-signals-").toFile()
-        val generated = PrivateQueueContext(context, root)
-        try {
-            val storage = QueueStorage(generated); val queue = storage.openQueue()
-            val device = "generated-signal-device"; val at = Instant.parse("2026-01-01T00:00:00Z")
-            val seed = (0 until 3).map { UUID.randomUUID().toString().also { queue.enqueue(note(it, device, at, "Generated baseline"), null) } }
-            val policy = LibraryRefreshPolicy(LocalStateChanges.revisions.value.records, queue.inventory().records)
-            val before = LocalStateChanges.revisions.value.records
-            queue.withDeferredIndexWrites {
-                repeat(3) { queue.enqueue(note(UUID.randomUUID().toString(), device, at.plusSeconds(1), "Generated batch insert"), null) }
-                queue.acknowledge(seed[0]); queue.archiveMissing(seed[1])
-            }
-            val after = LocalStateChanges.revisions.value.records
-            assertEquals("deferred index writes still report 3 physical inserts and 2 rewrites", 5L, after - before)
-            assertEquals(6, queue.inventory().records)
-            assertEquals(LibraryRefreshPolicy.Action.FULL, policy.recordsChanged(after, queue.inventory().records))
-            val retained = LocalStateChanges.revisions.value.records
-            queue.acknowledge(seed[2], retentionDays = 1, now = 1)
-            queue.recoverOrphans()
-            assertTrue(queue.capture(seed[2])!!.getBoolean("uploaded")); assertEquals(6, queue.inventory().records)
-            assertEquals("only the ACK rewrite mutates the retained original", 1L, LocalStateChanges.revisions.value.records - retained)
-            assertEquals(LibraryRefreshPolicy.Action.FULL, policy.recordsChanged(LocalStateChanges.revisions.value.records, queue.inventory().records))
-            val dir = File(storage.selected().path)
-            val replayIds = (0 until 2).map { UUID.randomUUID().toString() }
-            val outputs = org.json.JSONArray()
-            replayIds.forEach { outputs.put(JSONObject().put("event", note(it, device, at.plusSeconds(2), "Generated constructor replay")).put("image", JSONObject.NULL)) }
-            outputs.put(JSONObject().put("event", JSONObject().put("id", "invalid-generated-id")).put("image", JSONObject.NULL))
-            val journal = JSONObject().put("outputs", outputs).put("checkpoint", JSONObject().put("stages", org.json.JSONArray()))
-            val journalFile = File(dir, ".capture-stages.journal")
-            journalFile.writeBytes(generated.localContentCipher().seal(journal.toString().toByteArray()))
-            val replayStart = LocalStateChanges.revisions.value.records
-            assertThrows(Exception::class.java) { storage.openQueue() }
-            assertEquals("successful physical commits report even when constructor later fails", 2L, LocalStateChanges.revisions.value.records - replayStart)
-            replayIds.forEach { assertNotNull(storage.committedCapture(it)) }
-            outputs.remove(outputs.length() - 1)
-            journalFile.writeBytes(generated.localContentCipher().seal(journal.toString().toByteArray()))
-            val recovered = storage.openQueue()
-            assertEquals("idempotent replay does not manufacture row mutations", 2L, LocalStateChanges.revisions.value.records - replayStart)
-            assertEquals(8, recovered.inventory().records)
-        } finally { generated.dispose() }
-    }
-    @Test fun retainedQueueSentinelRejectsBeforeReplayAndUnarmedCleanup() {
-        awaitApplicationRecovery()
-        requireEmptyGeneratedProfile()
-        val generated = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "generated-empty-record-guard-").toFile()
-        try {
-            val draft = File(generated, "draft").apply { check(mkdir()) }
-            val record = File(draft, "record.enc")
-            requireEmptyRecordDraft(draft)
-            record.writeBytes(emptyRecordState); requireEmptyRecordDraft(draft)
-            val retained = listOf(
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).apply { getJSONObject("draft").put("text", "Generated retained text") },
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).apply { getJSONObject("draft").put("description", "Generated retained description") },
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).apply { getJSONObject("draft").getJSONArray("attachments").put(JSONObject().put("id", "generated")) },
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).apply { getJSONObject("draft").put("prepared", JSONObject()) },
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).put("pendingMedia", org.json.JSONArray()),
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).apply { getJSONObject("records").put("generated", JSONObject()) },
-                JSONObject(String(emptyRecordState, Charsets.UTF_8)).put("unknown", true)
-            )
-            retained.forEach { value ->
-                val bytes = value.toString().toByteArray(); record.writeBytes(bytes)
-                assertThrows(IllegalArgumentException::class.java) { requireEmptyRecordDraft(draft) }
-                assertArrayEquals("rejection preserves every retained byte", bytes, record.readBytes())
-            }
-            record.writeBytes(emptyRecordState)
-            val unknown = File(draft, "unknown").apply { writeText("Generated retained entry") }
-            assertThrows(IllegalArgumentException::class.java) { requireEmptyRecordDraft(draft) }; check(unknown.delete())
-            check(record.delete())
-            val target = File(generated, "link-target").apply { writeBytes(emptyRecordState) }
-            java.nio.file.Files.createSymbolicLink(record.toPath(), target.toPath())
-            assertThrows(IllegalArgumentException::class.java) { requireEmptyRecordDraft(draft) }
-            assertArrayEquals(emptyRecordState, target.readBytes())
-        } finally { check(generated.deleteRecursively()) }
-        val dir = File(context.noBackupFilesDir, "queue"); check(dir.isDirectory)
-        val sentinel = File(dir, ".capture-stages.inbox"); check(!sentinel.exists())
-        val bytes = "Generated accepted input must survive rejection".toByteArray()
-        val prefs = context.getSharedPreferences("mote", Context.MODE_PRIVATE).all.toMap()
-        val pointer = File(context.noBackupFilesDir, "queue-location.json").readBytes()
-        sentinel.writeBytes(bytes)
-        try {
-            GeneratedProfile().use { profile -> assertThrows(IllegalArgumentException::class.java) { profile.open("http://127.0.0.1:1", "generated-only-token") } }
-            assertArrayEquals(bytes, sentinel.readBytes())
-            assertArrayEquals(pointer, File(context.noBackupFilesDir, "queue-location.json").readBytes())
-            assertEquals(prefs, context.getSharedPreferences("mote", Context.MODE_PRIVATE).all)
-        } finally { check(sentinel.delete()) }
     }
 
     @Test fun insertBurstMergesFirstPageWhileDeletesRewritesAndDenialStaySafe() {
@@ -508,7 +370,7 @@ class LibraryRecordsRefreshInstrumentedTest {
             queue.enqueue(note(offlineIds[1], device, Instant.now(), "Generated recovered append"), null)
             waitFor("a later successful incremental read restores the generated Central rows exactly once") { readIdle() && remotes.dropLast(1).all { rows(it) == 1 } && rows(offlineIds[0]) == 1 && rows(offlineIds[1]) == 1 }
             assertEquals("recovery keeps the same pagination continuations", beforeOffline, paginationState())
-            queue.withDeferredIndexWrites { offlineIds.forEach { queue.removeGeneratedRecord(it) } }
+            run { offlineIds.forEach { queue.removeGeneratedRecord(it) } }
             waitFor("only the two generated offline probes are removed before continuing") { readIdle() && offlineIds.all { rows(it) == 0 } && rows(locals[50]) == 1 && remotes.dropLast(1).all { rows(it) == 1 } }
             click("加载更多"); waitFor("pagination continues after the cursor") { rows(locals[64]) == 1 }
 
@@ -536,7 +398,7 @@ class LibraryRecordsRefreshInstrumentedTest {
             assertTrue("an empty retired tick cannot start another read", readIdle())
             assertEquals("no extra HTTP/full reload after consuming the busy burst", drainedHttp, api.get("/api/fixture/library-request-stats").getInt("centralRequests"))
             scenario.onActivity { activity -> assertSame("the deep card survives past the younger deadline", busyDeepCard, views(activity.window.decorView).single { it.tag == "library-record:${locals[50]}" }) }
-            queue.withDeferredIndexWrites { busyIds.forEach { queue.removeGeneratedRecord(it) } }
+            run { busyIds.forEach { queue.removeGeneratedRecord(it) } }
             waitFor("remove only the three generated timing records before the later bounded cases") { busyIds.all { rows(it) == 0 } && rows(locals[64]) == 1 && readIdle() }
 
             waitFor("all page reads finish before the stopped insert") { readIdle() }
@@ -553,7 +415,7 @@ class LibraryRecordsRefreshInstrumentedTest {
             // too so the existing mixed deletion still requires no remaining row.
             api.delete("/api/captures/${locals[50]}")
             val beforeMixedStop = api.get("/api/fixture/library-request-stats").getInt("centralRequests")
-            queue.withDeferredIndexWrites {
+            run {
                 repeat(3) { index ->
                     val id = UUID.randomUUID().toString(); mixedAdded += id
                     queue.enqueue(note(id, device, Instant.now(), "Generated mixed record $index"), null)

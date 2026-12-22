@@ -40,7 +40,7 @@ class ImageDedupeDiagnosticsInstrumentedTest {
         val pixels = IntArray(40 * 96) { privateColor }; setPixels(pixels, 0, 40, 0, 0, 40, 96)
     }
     private fun cancel(context: Context) {
-        listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-capture-ocr", "mote-capture-ocr-recovery", "mote-image-dedupe-diagnostics-cleanup").forEach {
+        listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", SyncSchedule.MEDIA_WORK, "mote-capture-ocr", "mote-capture-ocr-recovery", "mote-image-dedupe-diagnostics-cleanup").forEach {
             WorkManager.getInstance(context).cancelUniqueWork(it).result.get(5, TimeUnit.SECONDS)
         }
     }

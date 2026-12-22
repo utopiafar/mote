@@ -142,11 +142,9 @@ class UiPageServiceInstrumentedTest {
                 require(fixtureCentralToken!!.length>=32)
                 val id=articleRows.first {it.getString("source")=="ui_page"}.getString("id")
                 // Use the actual outbox wire payload; capture() above is a display projection.
-                val wire=context.queue().peekBatch(100).single {it.getString("id")==id}
-                assertEquals("Actual generated Android Java HTTP health",200,HttpJson.get(fixtureCentralUrl+"/api/health",fixtureCentralToken).first)
-                val (status,ack)=HttpJson.post(fixtureCentralUrl+"/api/captures",wire,fixtureCentralToken)
-                assertTrue("Actual generated Android HTTP intake status $status",status in 200..299)
-                assertTrue("Matching durable ingress receipt",IngressV2Protocol.validCapture(id,ack))
+                val wire=context.queue().queue.peekBatch(true,true,100).single { it.id==id }
+                val ack=SyncBatchClient().postBatch(fixtureCentralUrl,fixtureCentralToken,listOf(wire))
+                assertEquals(id,(ack.acked+ack.duplicates).single().id)
             }
             begin("product")
             waitFor("two independent product field records"){rows().count { it.optString("source")=="ui_page" }>=2}

@@ -16,6 +16,8 @@ import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
 class ConnectionAndOperationsTest {
     private val now = Instant.parse("2026-09-14T00:00:00Z")
     private fun invitation() = JSONObject().put("format", "mote.connection").put("version", 1).put("serverUrl", "https://mote.example")
@@ -71,25 +73,6 @@ class ConnectionAndOperationsTest {
             file.writeText("corrupt"); assertEquals("recovered", ledger.read().getString("epochReason"))
         } finally { directory.deleteRecursively() }
     }
-    @Test fun duplicateQueueWritesAndAcksCountOnceWithSameRecordId() {
-        val directory = Files.createTempDirectory("mote-queue-ledger").toFile()
-        val cipher = object : ByteCipher { override fun seal(value: ByteArray) = value; override fun open(value: ByteArray) = value }
-        try {
-            val ledger = OperationLedger(File(directory, "ledger.json"))
-            val queue = DurableQueue(File(directory, "queue"), cipher) { kind, bytes, id -> ledger.record(kind, bytes = bytes, recordId = id) }
-            val id = UUID.randomUUID().toString()
-            val note = JSONObject().put("id", id).put("source", "note").put("capturedAt", now.toString()).put("ocrText", "GENERATED_PRIVATE_BODY")
-                .put("privacy", JSONObject().put("excluded", false))
-            queue.enqueue(note, null); queue.enqueue(note, null)
-            val pending = queue.summary(); assertEquals(1, pending.getInt("notes")); assertFalse(pending.toString().contains("GENERATED_PRIVATE_BODY"))
-            ledger.record(OperationKind.UPLOAD_RETRY, OperationReason.NETWORK, recordId = id)
-            queue.acknowledge(id, 123); queue.acknowledge(id, 123)
-            val state = ledger.read(); assertEquals(1, state.getJSONObject("counts").getInt("NOTE_QUEUED")); assertEquals(1, state.getJSONObject("counts").getInt("NOTE_ACK"))
-            assertEquals(123, state.getLong("confirmedUploadBytes")); assertEquals(1, queue.depth()); assertEquals(0, queue.pendingSync().count)
-            assertEquals(id, state.getJSONArray("events").getJSONObject(2).getString("recordId")); assertFalse(state.toString().contains("GENERATED_PRIVATE_BODY"))
-        } finally { directory.deleteRecursively() }
-    }
-
     @Test fun scanningAnInvitationDoesNotWriteSettingsBeforeConfirmation() {
         var commits = 0
         var confirmedName = ""

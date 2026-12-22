@@ -17,27 +17,16 @@ class UploadBatchActivity : MoteActivity() {
             rows.removeAllViews()
             result.onSuccess { batch ->
                 if (batch == null) { status.text = MoteI18n.text("该批次不在当前节点保留的历史中。"); return@onSuccess }
-                status.text = MoteI18n.text("已确认 {0} · 未确认 {1}", batch.received, batch.unconfirmed)
+                status.text = MoteI18n.text("已确认 {0} 条", batch.received)
                 batch.items.forEach { item -> rows.addView(MoteUi.button(Button(this).apply {
-                    text = MoteI18n.text("查看原件") + " · " + if (item.received) MoteI18n.text("已确认") else MoteI18n.text("未确认")
+                    text = MoteI18n.text("查看原件") + " · " + MoteI18n.text("已确认")
                     tag = "history-original-${item.captureId}"
                     setOnClickListener {
-                        val destination = if (item.identity == null) Intent(this@UploadBatchActivity, CaptureRecordsActivity::class.java).putExtra("recordId", item.captureId).putExtra("historyOriginalVersion", item.originalVersion)
+                        val destination = if (item.kind == "capture") Intent(this@UploadBatchActivity, CaptureRecordsActivity::class.java).putExtra("recordId", item.captureId)
                         else Intent(this@UploadBatchActivity, UploadOriginalActivity::class.java).putExtra("batchId", batch.id).putExtra("itemKey", item.key)
                         startActivity(destination)
                     }
                 })) }
-                batch.attempts.forEach { attempt -> rows.addView(TextView(this).apply {
-                    text = java.time.Instant.ofEpochMilli(attempt.startedAt).toString() + "\n" +
-                        when (attempt.state) { "received" -> MoteI18n.text("已确认"); "partial" -> MoteI18n.text("部分确认"); "cancelled" -> MoteI18n.text("已取消"); "rejected" -> MoteI18n.text("请求被拒绝"); "sending" -> MoteI18n.text("发送中"); else -> MoteI18n.text("未确认") } +
-                        " · HTTP " + (attempt.status.takeIf { it > 0 }?.toString() ?: "—") + "\n" + MoteI18n.text("请求体字节：{0}", attempt.bodyBytes)
-                }) }
-                batch.itemAttempts.forEach { attempt -> rows.addView(TextView(this).apply {
-                    val kind = when(attempt.identity.kind) { "file" -> MoteI18n.text("文件"); "attachment" -> MoteI18n.text("附件"); else -> MoteI18n.text("来源记录") }
-                    val phase = when(attempt.phase) { "part" -> MoteI18n.text("文件块"); "commit" -> MoteI18n.text("完成确认"); "manifest" -> MoteI18n.text("文件清单"); else -> MoteI18n.text("来源记录") }
-                    val state = when(attempt.state) { "received" -> MoteI18n.text("已确认"); "transferred" -> MoteI18n.text("请求已完成，等待原件确认"); "cancelled" -> MoteI18n.text("已取消"); "sending" -> MoteI18n.text("发送中"); else -> MoteI18n.text("未确认") }
-                    text = java.time.Instant.ofEpochMilli(attempt.startedAt).toString() + "\n" + kind + " · " + phase + " · " + state + " · HTTP " + (attempt.status.takeIf { it > 0 }?.toString() ?: "—") + "\n" + MoteI18n.text("请求体字节：{0}", attempt.bodyBytes)
-                }) }
                 MoteUi.styleTree(rows)
             }.onFailure { status.text = MoteI18n.text("上传历史暂不可读取，刷新重试") }
         } }

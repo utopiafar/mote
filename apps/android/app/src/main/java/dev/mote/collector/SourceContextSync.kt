@@ -19,16 +19,16 @@ data class SourceContextSnapshot(val sourceId: String, val version: Int, val des
     }
 }
 
-/** Source registration precedes this ACK; file transport must wait for it. */
+/** Explicit edits to the source description use optimistic version checks. */
 internal object SourceContextSync {
-    fun sync(context: Context, store: LocalSourceStore, source: LocalSource, config: CollectorConfig, target: String, slice: UploadSlice, stillSelected: () -> Boolean): LocalSource? {
+    fun sync(context: Context, store: LocalSourceStore, source: LocalSource, config: CollectorConfig, target: String, stillSelected: () -> Boolean): LocalSource? {
         val client = CollectorHttp(context)
-        return sync(store, source, config.server, target, slice, stillSelected) { method, url, body ->
+        return sync(store, source, config.server, target, stillSelected) { method, url, body ->
             SyncSchedule.requireConditions(context, config)
             client.request(method, url, body, config.connectionToken())
         }
     }
-    internal fun sync(store: LocalSourceStore, source: LocalSource, server: String, target: String, slice: UploadSlice, stillSelected: () -> Boolean,
+    internal fun sync(store: LocalSourceStore, source: LocalSource, server: String, target: String, stillSelected: () -> Boolean,
                       request: (String, String, JSONObject?) -> Pair<Int, JSONObject?>): LocalSource? {
         // Old sources with no declaration never send an implicit clear or require a new API.
         if (!source.contextDirty && source.contextVersion == 0 && source.description.isEmpty()) return source
@@ -36,7 +36,7 @@ internal object SourceContextSync {
         val path = server.trimEnd('/') + "/api/sources/${source.id}/context"
         var expectedVersion = source.contextVersion
         if (source.contextTarget != target) {
-            check(stillSelected()); slice.record(0)
+            check(stillSelected())
             val (code, body) = request("GET", path, null)
             if (code !in 200..299 || body == null) { store.status(source.id, "context-http"); return null }
             val current = SourceContextSnapshot.from(body, source.id)
@@ -47,11 +47,9 @@ internal object SourceContextSync {
         }
         check(stillSelected())
         val patch = JSONObject().put("expectedVersion", expectedVersion).put("description", source.description)
-        slice.record(patch.toString().toByteArray(Charsets.UTF_8).size.toLong())
         val (code, body) = request("PATCH", path, patch)
         check(stillSelected())
         if (code == 409) {
-            slice.record(0)
             val (readCode, latest) = request("GET", path, null)
             if (readCode in 200..299 && latest != null) store.contextConflict(source.id, SourceContextSnapshot.from(latest, source.id))
             else store.status(source.id, "context-conflict")

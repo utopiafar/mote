@@ -16,6 +16,9 @@ class SyncDrainEngine(
     private val network: () -> SyncNetwork,
     private val onCursors: (SyncCursors) -> Unit = {},
 ) {
+    // A permission lost by one scanner must not block captures or unrelated sources.
+    internal var unavailableSources: (List<SyncQueueItem>) -> Set<String> = { emptySet() }
+
     fun drain(
         server: String, token: String,
         policy: SyncNetworkPolicy = SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI,
@@ -64,12 +67,13 @@ class SyncDrainEngine(
         }
 
         fun drain(): DrainOutcome {
+            val unavailable = mutableSetOf<String>()
             var first = true
             while (true) {
                 checkActive()
                 val current = network()
                 val text = policy.canUploadText(current)
-                val items = queueStore.peekBatch(text, policy.canUploadMediaOrFile(current))
+                val items = queueStore.peekBatch(text, policy.canUploadMediaOrFile(current), excludedSources = unavailable, origin = server.trimEnd('/'))
                 if (items.isEmpty()) {
                     // With only quarantined rows there is no batch reply to reveal an upgrade.
                     if (first && text && queueStore.metrics.snapshot().quarantinedCount > 0) {
@@ -79,10 +83,16 @@ class SyncDrainEngine(
                         observe(router, wifi, transfer(false) { client.endpoints(server, token) })
                         continue
                     }
-                    return DrainOutcome.Drained
+                    return if (unavailable.isEmpty()) DrainOutcome.Drained else DrainOutcome.RetryLater
                 }
                 first = false
-                send(items)
+                val blocked = unavailableSources(items)
+                if (blocked.isNotEmpty()) {
+                    if (!unavailable.addAll(blocked)) return DrainOutcome.RetryLater
+                    continue
+                }
+                queueStore.sendingFiles = items.filter { it.kind == "file" }.mapTo(mutableSetOf()) { it.id }
+                try { send(items) } finally { queueStore.sendingFiles = emptySet() }
             }
         }
 
@@ -138,7 +148,8 @@ class SyncDrainEngine(
             }
             val settled = reconcile(items, response)
             observe(router, wifi, EndpointRouter.Endpoints(response.serverVersion, response.lanUrls))
-            queueStore.acknowledgeBatch(settled.acked)
+            queueStore.acknowledgeBatch(settled.acked, origin = server.trimEnd('/'),
+                receipts = settled.acked.zip(response.acked).filter { it.second.kind != "capture" }.associate { it.first to it.second.id })
             val (auth, failures) = settled.failed.partition { credentialRejected(it.code, it.error) }
             queueStore.recordBatchFailures(failures, response.serverVersion)
             onCursors(response.cursors)

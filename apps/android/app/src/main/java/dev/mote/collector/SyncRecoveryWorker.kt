@@ -74,6 +74,6 @@ class SyncRecoveryWorker(context: Context, params: WorkerParameters) : Worker(co
     }
     companion object {
         fun start(context: Context, replay: Boolean) =
-            dev.mote.collector.plugins.DurableTransportPlugin.get(context).startRecovery(replay)
+            dev.mote.collector.plugins.SyncPlugin.get(context).startRecovery(replay)
     }
 }

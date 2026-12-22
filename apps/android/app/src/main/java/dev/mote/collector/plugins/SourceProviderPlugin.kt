@@ -321,10 +321,6 @@ internal class SourceOwner internal constructor(
         scheduler.upload(explicit)
     }
 
-    internal fun enqueueUpload(config: dev.mote.collector.CollectorConfig, explicit: Boolean, continuation: Boolean = false, delaySeconds: Long = 0) {
-        requireActive()
-        SourceWork.enqueueUpload(checkNotNull(context) { "source upload requires an application context" }, config, explicit, continuation, delaySeconds)
-    }
 
     /** Explicit pause/resume is the owner's decision; a stale UI action cannot
      * resurrect a source that was removed in the meantime. */
@@ -598,6 +594,5 @@ internal class SourceOwner internal constructor(
 internal object SourceWorkNames {
     const val SCAN = "mote-source-scan"
     const val PERIODIC = "mote-source-periodic"
-    const val UPLOAD = "mote-source-upload"
     fun scan(sourceId: String) = "$SCAN:$sourceId"
 }

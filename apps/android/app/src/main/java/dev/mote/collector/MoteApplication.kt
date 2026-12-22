@@ -2,7 +2,7 @@ package dev.mote.collector
 
 import android.app.Application
 import dev.mote.collector.plugins.CapturePlugin
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import dev.mote.collector.plugins.NativeAppRuntime
 import dev.mote.collector.plugins.NativePluginRegistry
 import dev.mote.collector.plugins.SourceProviderPlugin
@@ -33,7 +33,7 @@ class MoteApplication : Application() {
             QueueStorage.recoveryFailure = error.message
             return
         }
-        val transport = try { DurableTransportPlugin.start(this, pluginHost) } catch (error: Exception) {
+        try { SyncPlugin.start(this, pluginHost) } catch (error: Exception) {
             QueueStorage.recoveryFailure = error.message ?: MoteI18n.text("本机存储恢复失败")
             return
         }
@@ -77,9 +77,7 @@ class MoteApplication : Application() {
                 SupportEvents.record(this@MoteApplication, EventStage.APP, EventCode.STARTED)
                 val settings = Settings(this@MoteApplication)
                 try {
-                    // Only resolve the selected location (including an interrupted migration)
-                    // before accepting captures. Library maintenance is independent work.
-                    val local = queue()
+                    SyncQueueStore.get(this@MoteApplication)
                     val config = settings.read()
                     if (settings.enabled && config.screenCollectionEnabled && config.mode == "projection" && !config.observesSystem() && !config.durationCollectionEnabled) {
                         settings.enabled = false
@@ -91,28 +89,17 @@ class MoteApplication : Application() {
                     CaptureAccessibilityService.instance?.refreshSchedule()
                     MediaCollectionService.refresh()
                     if (settings.syncState() == "uploading") settings.syncStatus(if (config.syncMode == "manual") "manual" else "waiting", MoteI18n.text("上次同步已中断，记录保留在本机"))
-                    // This scan yields the queue lock between records; it never gates Start.
-                    runCatching { local.recoverOrphans() }.onFailure {
-                        SupportEvents.record(this@MoteApplication, EventStage.QUEUE, EventCode.STORAGE)
-                    }
-                    runCatching {
-                        BulkDedupeStore(this@MoteApplication).quarantine().recoverOrphans()
-                    }.onFailure {
-                        SupportEvents.record(this@MoteApplication, EventStage.QUEUE, EventCode.STORAGE)
-                    }
+                    runCatching { QueueStorage.cleanLegacy(this@MoteApplication) }
                     runCatching {
                         imageDedupeDiagnostics().prune()
                         ImageDedupeDiagnosticsMaintenance.configure(this@MoteApplication, config.imageDedupeDiagnosticsEnabled)
                     }
-                    // Launch noninteractive consumers after warming current metadata;
-                    // they must not race to rebuild the same library under a longer lock.
                     val current = settings.read()
-                    transport.restoreHistory(local, settings)
                     // Acknowledged originals remain local until the owner releases them.
                     RetentionWorker.schedule(this@MoteApplication)
                     UsageDurationCollector.schedule(this@MoteApplication, settings, current)
                     runCatching { UsageDurationCollector.sync(this@MoteApplication) }
-                    transport.scheduleUpload(current)
+                    SyncSchedule.schedule(this@MoteApplication, current)
                     sources.schedule()
                     MeetingRecordingUploadWorker.scheduleIfPending(this@MoteApplication)
                 } catch (error: Exception) {

@@ -56,11 +56,11 @@ class OnlineAssistantNotificationsTest {
             val reader = AssistantNotificationReader(client)
             val notice = executor.submit<JSONObject> { reader.snapshot() }
             assertTrue(started.await(2, TimeUnit.SECONDS))
-            val upload = executor.submit<Boolean> { UploadBudget.background { true } }
+            val upload = executor.submit<Boolean> { SyncQueueMetrics(SyncQueueSnapshot()).snapshot().pendingCount == 0 }
             assertTrue(upload.get(2, TimeUnit.SECONDS))
             finish.countDown()
             assertEquals(0, notice.get(2, TimeUnit.SECONDS).getJSONArray("items").length())
-            UploadBudget.background {
+            run {
                 assertEquals(0, executor.submit<JSONObject> { reader.snapshot() }.get(2, TimeUnit.SECONDS).getJSONArray("items").length())
             }
             assertEquals(2, calls.get())

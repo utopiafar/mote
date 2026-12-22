@@ -49,13 +49,9 @@ class LibraryOfflineEmptyInstrumentedTest {
 
     private inner class GeneratedProfile : AutoCloseable {
         private var armed = false
-        private val pointer get() = File(context.noBackupFilesDir, "queue-location.json")
-        private var pointerBytes: ByteArray? = null
-        private var pointerChanged = false
         private var prefs: Map<String, Any?> = emptyMap()
         private var language = "system"
         private var appearance = AppearancePreference.AUTO
-        private var directory: File? = null
         private var settings: Settings? = null
         private var config: CollectorConfig? = null
         private var state = ""
@@ -68,21 +64,9 @@ class LibraryOfflineEmptyInstrumentedTest {
                 Thread.sleep(40)
             }
             prefs = context.getSharedPreferences("mote", Context.MODE_PRIVATE).all.toMap()
-            pointerBytes = pointer.takeIf { it.exists() }?.readBytes()
             language = MoteI18n.preference(); appearance = MoteAppearance.preference()
-            val id = UUID.randomUUID().toString()
-            val privateQueue = File(context.noBackupFilesDir, "mote-queue-$id")
-            check(privateQueue.mkdir()); directory = privateQueue; armed = true
-            LocalDataFormat.requireCurrent(privateQueue)
-            File(privateQueue, ".mote-storage-id").writeText(id)
-            DurableQueue.exclusive {
-                val temp = File.createTempFile("generated-library-pointer-", ".tmp", context.noBackupFilesDir)
-                try {
-                    java.io.FileOutputStream(temp).use { it.write(QueueLocation(id, "internal", privateQueue.absolutePath).json().toString().toByteArray()); it.fd.sync() }
-                    check(temp.renameTo(pointer))
-                } finally { check(!temp.exists() || temp.delete()) }
-                pointerChanged = true
-            }
+            require(context.queue().depth() == 0)
+            armed = true
             MoteI18n.select(context, "zh-CN")
             MoteAppearance.select(context, AppearancePreference.LIGHT)
             val store = Settings(context)
@@ -100,20 +84,7 @@ class LibraryOfflineEmptyInstrumentedTest {
         override fun close() {
             if (!armed) return
             armed = false
-            DurableQueue.exclusive {
-                if (pointerChanged) {
-                    val bytes = pointerBytes
-                    if (bytes == null) check(!pointer.exists() || pointer.delete())
-                    else {
-                        val temp = File.createTempFile("generated-library-pointer-", ".tmp", context.noBackupFilesDir)
-                        try {
-                            java.io.FileOutputStream(temp).use { it.write(bytes); it.fd.sync() }
-                            check(temp.renameTo(pointer))
-                        } finally { check(!temp.exists() || temp.delete()) }
-                    }
-                }
-                directory?.let { check(it.deleteRecursively()) }
-            }
+            context.queue().dedupeIds().forEach { context.queue().removeGeneratedRecord(it) }
             val store = settings ?: return
             store.save(requireNotNull(config)); store.status(state, message)
             val original = context.getSharedPreferences("mote", Context.MODE_PRIVATE)

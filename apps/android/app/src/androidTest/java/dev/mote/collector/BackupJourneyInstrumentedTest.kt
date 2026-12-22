@@ -85,7 +85,6 @@ class BackupJourneyInstrumentedTest {
         val settings = Settings(context); val before = settings.read(); val language = MoteI18n.preference()
         require(!settings.enabled && !ProjectionService.running && !CaptureAccessibilityService.connected)
         if (InstrumentationRegistry.getArguments().getString("backupCleanupGenerated") == "true") {
-            finishGeneratedStage(null)
             context.queue().dedupeIds().forEach { id -> context.queue().capture(id)?.takeIf(::isGenerated)?.let { context.queue().removeGeneratedRecord(id) } }
         }
         require(!context.queue().hasPendingConnectionWork())
@@ -95,24 +94,16 @@ class BackupJourneyInstrumentedTest {
             settings.save(before.copy(server = "", token = "", syncPaused = true), confirmCentralEndpoint = true)
             block(root)
         } finally {
-            finishGeneratedStage(generatedIds.toSet())
             generatedIds.forEach { context.queue().removeGeneratedRecord(it) }; generatedIds.clear()
             root.deleteRecursively(); settings.save(before, confirmCentralEndpoint = true); MoteI18n.select(context, language)
         }
     }
     private fun isGenerated(event: JSONObject) = event.optString("ocrText") == "Generated backup UI fixture" && event.optString("capturedAt") == "2026-10-29T01:00:00Z"
-    private fun finishGeneratedStage(allowedIds: Set<String>?) {
-        val inbox = File(QueueStorage(context).current().path, ".capture-stages.inbox")
-        if (!inbox.exists()) return
-        val input = JSONObject(String(LocalContentCipher().open(inbox.readBytes()), Charsets.UTF_8)).getJSONObject("input").getJSONObject("event")
-        check(isGenerated(input) && (allowedIds == null || input.getString("id") in allowedIds)) { "Preserve an unrelated pending capture stage" }
-        context.queue().flushStages()
-    }
     private fun event(): JSONObject = JSONObject().put("id", UUID.randomUUID().toString()).put("source", "screen")
         .put("capturedAt", "2026-10-29T01:00:00Z").put("privacy", JSONObject().put("excluded", false))
         .put("imageMime", "image/png").put("ocrText", "Generated backup UI fixture")
     private fun archive(root: File, sizes: List<Int> = listOf(4)): Pair<File, List<String>> {
-        val source = DurableQueue(File(root, "queue-${UUID.randomUUID()}"), plain)
+        val source = generatedCaptures(File(root, "queue-${UUID.randomUUID()}"))
         val ids = sizes.mapIndexed { i, size ->
             val event = event(); source.enqueue(event, ByteArray(size).also { java.util.Random(i.toLong() + 101).nextBytes(it) })
             event.getString("id").also(generatedIds::add)
@@ -229,9 +220,9 @@ class BackupJourneyInstrumentedTest {
         context.queue().enqueue(existing, ByteArray(2_000_000).also { java.util.Random(99).nextBytes(it) })
         val (file, ids) = archive(root, listOf(1_500_000, 1_500_000))
         val prepared = QueueArchive.prepare(file.inputStream(), File(root, "partial-restore-check"))
-        val last = prepared.queue().archiveRecord(prepared.queue().dedupeIds().last())!!.first.getString("_blob")
+        val last = prepared.record(prepared.ids().last()).first.getString("_blob")
         prepared.close()
-        val obstruction = File(QueueStorage(context).current().path, "$last.blob").apply { check(mkdir()) }
+        val obstruction = SyncBlobStore(context).fileFor(last).apply { check(mkdirs()) }
         ActivityScenario.launch(BackupActivity::class.java).use { scenario ->
             chooseRestore(file); click("导入到此手机"); until("partial failure") { textVisible("导入尚未完成") }
             assertEquals(1, ids.count { context.queue().capture(it) != null }); screenshot(scenario, "backup-restore-partial")

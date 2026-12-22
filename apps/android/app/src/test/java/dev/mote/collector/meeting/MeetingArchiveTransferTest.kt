@@ -63,18 +63,18 @@ class MeetingArchiveTransferTest {
     private fun transfer(store: MeetingRecordingStore, root: File, central: Central, current: () -> Unit = {}) =
         MeetingArchiveTransfer(store, root, device, origin, central, current) { action -> current(); action() }
 
-    @Test fun audioRegistrationAndPartsCannotBypassAnExistingBackgroundRequest() {
+    @Test fun audioRegistrationAndPartsCanProceedIndependently() {
         val root = folder.newFolder(); val (store, _) = recorded(root); val central = Central()
         val entered = CountDownLatch(1); val release = CountDownLatch(1); val waiting = CountDownLatch(1)
         val checks = java.util.concurrent.atomic.AtomicInteger()
         val executor = Executors.newFixedThreadPool(2)
         try {
-            val current = executor.submit { UploadBudget.background { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) } }
+            val current = executor.submit { run { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) } }
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             val audio = executor.submit<Boolean> { transfer(store, root, central) { if (checks.incrementAndGet() >= 5) waiting.countDown() }.flush() }
             assertTrue(waiting.await(5, TimeUnit.SECONDS))
-            assertFalse(audio.isDone)
-            assertEquals(0, central.registrations); assertEquals(0, central.parts)
+            assertTrue(audio.get(5, TimeUnit.SECONDS))
+            assertEquals(1, central.registrations); assertEquals(1, central.parts)
             release.countDown(); current.get(5, TimeUnit.SECONDS)
             assertTrue(audio.get(5, TimeUnit.SECONDS))
             assertEquals(1, central.registrations); assertEquals(1, central.parts); assertEquals(1, central.commits)

@@ -9,7 +9,9 @@ import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
 
-class MediaAlbumSyncTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class MediaAlbumSyncTest : GeneratedSyncStores() {
     private val plainCipher = object : ByteCipher {
         override fun seal(bytes: ByteArray) = bytes
         override fun open(bytes: ByteArray) = bytes
@@ -372,7 +374,7 @@ class MediaAlbumSyncTest {
     @Test fun incrementalGenerationScanSkipsPendingTrashedAndNeverDeletes() {
         val dir = Files.createTempDirectory("mote-album-sync").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-dev1-1001",
                 name = "Screenshots",
@@ -429,7 +431,7 @@ class MediaAlbumSyncTest {
     @Test fun incrementalPaginationPreservesGenerationTiesAcrossSliceBoundary() {
         val dir = Files.createTempDirectory("mote-album-ties").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-ties",
                 name = "Screenshots",
@@ -465,7 +467,7 @@ class MediaAlbumSyncTest {
     @Test fun fullReconciliationUsesPreScanGenerationFenceToCatchConcurrentModification() {
         val dir = Files.createTempDirectory("mote-album-fence").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-fence",
                 name = "Screenshots",
@@ -512,7 +514,7 @@ class MediaAlbumSyncTest {
     @Test fun volumeVersionResetReconcilesForgottenIdReassignmentAndAllowsIdReuse() {
         val dir = Files.createTempDirectory("mote-album-reset-id").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-reset",
                 name = "Screenshots",
@@ -544,14 +546,14 @@ class MediaAlbumSyncTest {
                 ByteArrayInputStream(if (uri == itemA.contentUri) photoABytes else photoBBytes)
             })
             assertNotNull(prepared1)
-            queue.markForgotten(source, prepared1!!)
+            queue.sync.recordBatchFailures(listOf(SyncItemFailure(prepared1!!.getString("syncId"), "file", 410, "forgotten", false)), "v1")
 
             val prepared2 = MediaAlbumSources.prepareWith(queue, provider, source, now = 10_000L, open = { cand ->
                 val uri = cand.getString("uri")
                 ByteArrayInputStream(if (uri == itemA.contentUri) photoABytes else photoBBytes)
             })
             assertNotNull(prepared2)
-            queue.markForgotten(source, prepared2!!)
+            queue.sync.recordBatchFailures(listOf(SyncItemFailure(prepared2!!.getString("syncId"), "file", 410, "forgotten", false)), "v1")
             assertNull("Nothing pending after both forgotten", MediaAlbumSources.prepareWith(queue, provider, source, now = 20_000L, open = { ByteArrayInputStream(byteArrayOf()) }))
 
             // MediaStore DB rebuilds (vol-v1 -> vol-v2):
@@ -590,7 +592,7 @@ class MediaAlbumSyncTest {
     @Test fun concreteMultiVolumeTrackingIsolatesSecondaryVolumeReset() {
         val dir = Files.createTempDirectory("mote-album-multivol").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             // Legacy un-scoped bucket URI scans all active concrete volumes with independent per-volume cursors.
             val source = LocalSource(
                 id = "android-album-legacy-multi",
@@ -631,7 +633,7 @@ class MediaAlbumSyncTest {
     @Test fun prepareRevalidatesAlbumMembershipPathSizeMtimeGenerationAndVolumeVersion() {
         val dir = Files.createTempDirectory("mote-album-revalidate").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-revalidate",
                 name = "Screenshots",
@@ -750,7 +752,7 @@ class MediaAlbumSyncTest {
     @Test fun duplicateEncounteredBeforeOriginalDuringResetNeverResurrectsForgottenPhoto() {
         val dir = Files.createTempDirectory("mote-album-dup-forgotten").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-dup",
                 name = "Screenshots",
@@ -772,7 +774,7 @@ class MediaAlbumSyncTest {
             assertTrue(engine.scan(source, nowMs = 1_000L))
             val prepared = MediaAlbumSources.prepareWith(queue, provider, source, now = 10_000L, open = { ByteArrayInputStream(secretBytes) })
             assertNotNull(prepared)
-            queue.markForgotten(source, prepared!!)
+            queue.sync.recordBatchFailures(listOf(SyncItemFailure(prepared!!.getString("syncId"), "file", 410, "forgotten", false)), "v1")
 
             // Reset occurs: a duplicate copy gets LOWER mediaId (500) so it is encountered FIRST by _ID ASC,
             // while the original photo is reassigned to HIGHER mediaId (900) and encountered SECOND!
@@ -798,7 +800,7 @@ class MediaAlbumSyncTest {
     @Test fun hashReadFailureOnResetFailsClosedInsteadOfResurrectingForgottenPhoto() {
         val dir = Files.createTempDirectory("mote-album-hash-fail").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-hashfail",
                 name = "Screenshots",
@@ -820,7 +822,7 @@ class MediaAlbumSyncTest {
             assertTrue(engine.scan(source, nowMs = 1_000L))
             val prepared = MediaAlbumSources.prepareWith(queue, provider, source, now = 10_000L, open = { ByteArrayInputStream(secretBytes) })
             assertNotNull(prepared)
-            queue.markForgotten(source, prepared!!)
+            queue.sync.recordBatchFailures(listOf(SyncItemFailure(prepared!!.getString("syncId"), "file", 410, "forgotten", false)), "v1")
 
             // Reset + rename, AND transient contentSha256 read failure (returns null)!
             val renamed = sampleItem(id = 777, gen = 1, name = "RenamedAfterRebuild.png", size = secretBytes.size.toLong(), modifiedSec = 1_760_999_777L, takenMs = 0L)
@@ -852,7 +854,7 @@ class MediaAlbumSyncTest {
     @Test fun api29ResetAndSecondaryVolumeInvalidateStaleBindingsConservatively() {
         val dir = Files.createTempDirectory("mote-album-api29").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-api29",
                 name = "Screenshots",
@@ -878,7 +880,7 @@ class MediaAlbumSyncTest {
             assertTrue(engine.scan(source, nowMs = 1_000L))
             val prepared = MediaAlbumSources.prepareWith(queue, provider, source, now = 10_000L, open = { ByteArrayInputStream(bytesA) })
             assertNotNull(prepared)
-            queue.markForgotten(source, prepared!!)
+            queue.sync.recordBatchFailures(listOf(SyncItemFailure(prepared!!.getString("syncId"), "file", 410, "forgotten", false)), "v1")
 
             // Even if global API 29 version string didn't change, secondary volume rebuilds:
             // OldSd.png moves to id=88, unrelated NewSd.png reuses id=40!
@@ -901,7 +903,7 @@ class MediaAlbumSyncTest {
     @Test fun permissionExpansionMidPaginationAndMidReplayRestartsReconciliationForOlderPhotos() {
         val dir = Files.createTempDirectory("mote-album-midscan-grant").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-midscan",
                 name = "Screenshots",
@@ -966,7 +968,7 @@ class MediaAlbumSyncTest {
     @Test fun expandedPhotoGrantsAndPartialAccessReconcileOlderAccessiblePhotos() {
         val dir = Files.createTempDirectory("mote-album-grants").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-grants",
                 name = "Screenshots",
@@ -1013,7 +1015,7 @@ class MediaAlbumSyncTest {
     @Test fun uploadGateDropAndHoldAreEnforcedBeforeCommittingPendingManifest() {
         val dir = Files.createTempDirectory("mote-album-gate").toFile()
         try {
-            val queue = FileArchiveQueue(dir, plainCipher)
+            val queue = testFiles(dir)
             val source = LocalSource(
                 id = "android-album-gate",
                 name = "Screenshots",

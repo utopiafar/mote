@@ -25,7 +25,13 @@ object SupportEvents {
             .put("profile", BuildConfig.MOTE_PROFILE).put("applicationId", context.packageName).put("androidApi", Build.VERSION.SDK_INT)
         val state = JSONObject().put("captureEnabled", settings.enabled).put("accessibilityConnected", CaptureAccessibilityService.connected)
             .put("projectionRunning", ProjectionService.running)
-        runCatching { state.put("queueDepth", context.queue().depth()).put("queueBytes", context.queue().bytes()) }
+        runCatching { val queue = SyncQueueStore.get(context)
+            val counts = queue.metrics.snapshot()
+            state.put("queueDepth", counts.pendingCount).put("queueBytes", counts.pendingBytes)
+                .put("quarantinedCount", counts.quarantinedCount)
+                .put("quarantined", org.json.JSONArray(queue.listQuarantined().map {
+                    JSONObject().put("kind", it.kind).put("http", it.lastErrorCode).put("failures", it.failCount)
+                })) }
             .onFailure { state.put("queueReadable", false) }
         runCatching {
             val sources = context.localSources().sources()

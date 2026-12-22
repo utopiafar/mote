@@ -10,7 +10,9 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class CaptureJourneyTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class CaptureJourneyTest : GeneratedSyncStores() {
     private val plain = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
     private fun event(id: String = UUID.randomUUID().toString()) = JSONObject().put("id", id).put("source", "screen")
         .put("capturedAt", "2026-10-05T00:00:00Z").put("imageMime", "image/png")
@@ -20,27 +22,27 @@ class CaptureJourneyTest {
         return try { action(directory) } finally { directory.deleteRecursively() }
     }
     @Test fun backupRestoreAndRestartKeepReviewHoldUntilExplicitRelease() = fixture { directory ->
-        val source = DurableQueue(File(directory, "source"), plain); val capture = event(); val id = capture.getString("id")
+        val source = testCaptures(File(directory, "source")); val capture = event(); val id = capture.getString("id")
         source.enqueue(capture, byteArrayOf(1, 2, 3), reviewHeld = true)
         val bytes = ByteArrayOutputStream().also { QueueArchive.export(source, "https://fixture.example", it) }.toByteArray()
         val prepared = QueueArchive.prepare(bytes.inputStream(), File(directory, "staged"))
-        val target = DurableQueue(File(directory, "target"), plain)
+        val target = testCaptures(File(directory, "target"))
         assertEquals(1, QueueArchive.restore(prepared, target, "https://fixture.example"))
-        val restarted = DurableQueue(File(directory, "target"), plain)
+        val restarted = testCaptures(File(directory, "target"))
         assertTrue(restarted.peekBatch().isEmpty()); restarted.requeueRetained(); assertTrue(restarted.peekBatch().isEmpty())
         assertTrue(restarted.syncIssues().single().getBoolean("reviewHeld"))
         assertTrue(restarted.retryConflict(id))
         assertEquals(id, restarted.peekBatch().single().getString("id"))
     }
     @Test fun duplicateArchiveMergesAuthorizationConservatively() = fixture { directory ->
-        val source = DurableQueue(File(directory, "source"), plain); val target = DurableQueue(File(directory, "target"), plain); val capture = event()
+        val source = testCaptures(File(directory, "source")); val target = testCaptures(File(directory, "target")); val capture = event()
         source.enqueue(capture, byteArrayOf(1), reviewHeld = true)
         target.enqueue(capture, byteArrayOf(1))
         val bytes = ByteArrayOutputStream().also { QueueArchive.export(source, "https://fixture.example", it) }.toByteArray()
         val prepared = QueueArchive.prepare(bytes.inputStream(), File(directory, "staged"))
         assertEquals(0, QueueArchive.restore(prepared, target, "https://fixture.example"))
         assertTrue(target.peekBatch().isEmpty())
-        val unheld = DurableQueue(File(directory, "unheld"), plain); unheld.enqueue(capture, byteArrayOf(1))
+        val unheld = testCaptures(File(directory, "unheld")); unheld.enqueue(capture, byteArrayOf(1))
         val other = ByteArrayOutputStream().also { QueueArchive.export(unheld, "https://fixture.example", it) }.toByteArray()
         val allowed = QueueArchive.prepare(other.inputStream(), File(directory, "allowed"))
         QueueArchive.restore(allowed, target, "https://fixture.example")

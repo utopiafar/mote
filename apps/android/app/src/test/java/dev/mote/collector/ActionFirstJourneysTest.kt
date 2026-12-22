@@ -8,14 +8,16 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
-class ActionFirstJourneysTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class ActionFirstJourneysTest : GeneratedSyncStores() {
     @get:Rule val temporary = TemporaryFolder()
     private val cipher = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
     private fun source() = LocalSource(id = "generated-once", name = "Generated note", kind = "local-files", uri = "content://generated/document/note.txt", tree = false, syncContinuously = false, centralProcessingConsent = true, extensions = "txt")
     private fun item() = JSONObject().put("externalId", "content://generated/document/note.txt").put("uri", "content://generated/document/note.txt").put("title", "note.txt").put("kind", "file").put("layer", "snapshot").put("text", "").put("mimeType", "text/plain").put("observedAt", "2026-10-11T00:00:00Z")
 
     @Test fun oneTimeSelectionCapturesImmutableBytesImmediatelyAndSurvivesRestartOffline() {
-        val directory = temporary.newFolder(); val files = FileArchiveQueue(directory, cipher); val selected = source(); val now = 130000L
+        val directory = temporary.newFolder(); val files = testFiles(directory); val selected = source(); val now = 130000L
         val original = "Generated original 中文\n".repeat(300).toByteArray()
         val generation = files.configure(selected).getString("generation")
         files.observe(selected, item(), generation, now); files.finish(selected, generation) { false }
@@ -24,10 +26,10 @@ class ActionFirstJourneysTest {
         assertEquals(now, saved.getLong("stableSince"))
         val revision = saved.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision")
         val uri = requireNotNull(selected.uri)
-        val restored = FileArchiveQueue(directory, cipher)
+        val restored = testFiles(directory)
         assertTrue(restored.configure(selected).getBoolean("importCaptured"))
         assertEquals(saved.toString(), restored.next(selected.id).toString())
-        assertArrayEquals(original, restored.part(selected.id, 0))
+        assertArrayEquals(original, restored.queuedOriginal(selected.id))
         val preview = restored.pendingPreview(selected.id, uri, revision)!!
         assertEquals(String(original), preview.first); assertTrue(preview.second)
         val exported = ByteArrayOutputStream()
@@ -38,17 +40,17 @@ class ActionFirstJourneysTest {
         assertThrows(Exception::class.java) { restored.exportPending(selected.id, uri, "wrong-revision", rejected) }
         assertEquals(0, rejected.size())
         restored.saveState(selected.id, restored.state(selected.id).apply { remove("importCaptured") })
-        val crashRecovery = FileArchiveQueue(directory, cipher)
+        val crashRecovery = testFiles(directory)
         assertTrue("Pending durable bytes recover the completion marker before scanning", crashRecovery.configure(selected).getBoolean("importCaptured"))
         assertEquals(saved.toString(), crashRecovery.next(selected.id).toString())
     }
     @Test fun failedCopyCannotFreezeAnImportAndContinuousFoldersRetainStabilityWindow() {
-        val files = FileArchiveQueue(temporary.newFolder(), cipher); val selected = source(); val now = 123000L
+        val files = testFiles(temporary.newFolder()); val selected = source(); val now = 123000L
         files.observe(selected, item(), files.configure(selected).getString("generation"), now)
         assertThrows(Exception::class.java) { files.prepare(selected, { ByteArrayInputStream(byteArrayOf(1)) }, { false }, now = now, captureImmediately = true) }
         assertFalse(files.state(selected.id).optBoolean("importCaptured")); assertNull(files.next(selected.id))
         val continuous = selected.copy(syncContinuously = true, tree = true)
-        val folders = FileArchiveQueue(temporary.newFolder(), cipher)
+        val folders = testFiles(temporary.newFolder())
         folders.observe(continuous, item(), folders.configure(continuous).getString("generation"), now)
         assertNull(folders.prepare(continuous, { error("Folder stability wait cannot be bypassed") }, { true }, now = now, captureImmediately = true))
     }
