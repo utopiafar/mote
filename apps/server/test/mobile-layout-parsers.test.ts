@@ -170,7 +170,7 @@ test('Idlefish Flutter detail and inquiry pages without native view ids fall bac
   const semantic=(lines:string[],activityName?:string,extra:Partial<AppLayoutParseInput>={})=>pixelInput('com.taobao.idlefish',activityName??'',lines.map((text,index)=>({text,className:index%2?'android.view.View':'android.widget.TextView',bounds:{x:40,y:200+index*60,w:900,h:48},...(index%2?{contentDesc:text}:{})})),extra);
   const detail=defaultAppLayoutParserRegistry.parse(semantic(['返回','分享','合成九成新机械键盘 几乎全新','¥128.00','想要 12','浏览 345','我想要','立即购买','包邮','卖家 合成卖家','卖家回应及时','成色 九成新','发货地 浙江杭州','合成宝贝描述：办公室闲置，功能完好，包邮出。'],flutterActivity));
   assert.equal(detail.matched,true,JSON.stringify(detail));
-  assert.equal(detail.parserVersion,'1.1.0');
+  assert.equal(detail.parserVersion,'1.2.0');
   assert.equal(detail.channel,'ui_tree');
   assert.ok(detail.confidence>=MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD);
   assert.deepEqual(detail.fact,{kind:'product_listing',app:'com.taobao.idlefish',title:'合成九成新机械键盘 几乎全新',price:128,currency:'CNY',seller:'合成卖家',location:'浙江杭州',condition:'九成新',description:'合成九成新机械键盘 几乎全新\n¥128.00\n想要 12\n浏览 345\n我想要\n立即购买\n包邮\n卖家 合成卖家\n卖家回应及时\n成色 九成新\n发货地 浙江杭州\n合成宝贝描述：办公室闲置，功能完好，包邮出。'});
@@ -211,6 +211,168 @@ test('Lark chat tree separates owner bubbles and MainActivity projects conversat
   ]));
   if(list.fact?.kind!=='chat_session')assert.fail('chat list fact expected');
   assert.equal(list.fact.chatTitle,'消息列表');assert.deepEqual(list.fact.messages.map(message=>message.sender),['合成会话甲','合成会话乙']);
+});
+
+const lark='com.ss.android.lark';
+const webContainer='fixture.WebContainerFullScreenOptActivity';
+const webCard=(title:string,y:number)=>({children:[
+  pixelNode('fixture-icon',80,y,120,120,{className:'android.widget.ImageButton',clickable:true}),
+  pixelNode(title,310,y,540,60,{clickable:true}),pixelNode('右栏信息',950,y,140,56),
+  pixelNode('合成说明',310,y+80,450),pixelNode('合成副标题',310,y+150,450,56,{clickable:true}),
+  pixelNode('合成按钮',940,y+80,150,60,{clickable:true}),
+]});
+const webHeader=pixelNode('合成卡片页',450,100,300,72);
+const webBody=(children:AppLayoutParseInput['rawUiTree'][])=>
+  ({className:'android.webkit.WebView',bounds:{x:0,y:240,w:1200,h:2160},children:[{viewId:'root',children:children.filter(Boolean)}]});
+
+test('Lark WebView extracts only sibling DOM cards with aligned detail and a native heading',()=>{
+  const cards=[webCard('测试卡片一',540),webCard('测试卡片二',990)];
+  const web=webBody([...cards,webCard('屏幕外卡片',2800),pixelNode('占位',0,2300,200)]);
+  const page=pixelInput(lark,webContainer,[web,webHeader,pixelNode('浮动控件',100,2300,120,80,{viewId:'fab'})]);
+  const parsed=defaultAppLayoutParserRegistry.parse(page);
+  assert.equal(parsed.channel,'ui_tree');
+  assert.deepEqual(parsed.fact,{kind:'content_feed',app:lark,title:'合成卡片页',pageKind:'web_cards',items:[
+    {title:'测试卡片一',summary:'合成说明\n合成副标题'},{title:'测试卡片二',summary:'合成说明\n合成副标题'},
+  ]});
+  for(const invalid of [
+    {...page,activityName:'fixture.OtherActivity'},{...page,packageName:'fixture.unrelated'},
+    pixelInput(lark,webContainer,[web]),pixelInput(lark,webContainer,[webHeader,...cards]),
+    pixelInput(lark,webContainer,[webHeader,webBody([cards[0]])]),
+    pixelInput(lark,webContainer,[webHeader,webBody([pixelNode('入口导航',90,700,400),pixelNode('切换页面',760,700,400)])]),
+    pixelInput(lark,webContainer,[webHeader,webBody([pixelNode('加载中',510,1200,180)])]),
+  ])assert.equal(defaultAppLayoutParserRegistry.parse(invalid).matched,false);
+});
+
+const larkTitle=pixelNode('合成会话',480,160,240,64,{viewId:'group_name'});
+const chatList=(children:AppLayoutParseInput['rawUiTree'][])=>({viewId:'chat_message_list_view',bounds:{x:0,y:140,w:1200,h:1760},children:children.filter(Boolean)});
+const chatSlot=(y:number,text='',x=180)=>({viewId:'bubble_layout_content_slot',bounds:{x,y,w:420,h:180},children:[
+  pixelNode(text,x+30,y+50,350,100,{viewId:'message',clickable:true}),
+]});
+
+test('Lark compact chat uses per-bubble OCR with missing activity and preserves real text, sender and time',()=>{
+  const page=pixelInput(lark,'',[
+    larkTitle,pixelNode('合成群组',520,223,160,42,{viewId:'group_num'}),
+    {viewId:'id_tab_recyclerview',bounds:{x:0,y:280,w:1200,h:120}},
+    chatList([
+      {children:[chatSlot(220)]},
+      {children:[pixelNode('合成成员甲',180,480,175),pixelNode('合成状态',370,480,400,48,{viewId:'tv_desc'}),chatSlot(550,'树中消息')]},
+      {children:[
+        {viewId:'bubble_layout_content_slot',bounds:{x:180,y:920,w:830,h:330},children:[
+          {viewId:'reply_group',children:[pixelNode('引用的用户',200,940,200,50,{viewId:'reply_name'}),pixelNode('引用内容',420,940,500)]},
+          pixelNode('',210,1030,750,180,{viewId:'message'}),
+        ]},
+        {className:'android.view.View',clickable:true,bounds:{x:1020,y:1190,w:60,h:60}},
+      ]},
+      {children:[chatSlot(1420),{className:'android.view.View',clickable:true,bounds:{x:620,y:1400,w:60,h:60}}]},
+      {children:[chatSlot(1750)]},
+    ]),
+    {viewId:'input_shrink',bounds:{x:0,y:1760,w:1200,h:240},children:[pixelNode('合成输入建议',200,1810,640)]},
+  ]);
+  const tree=defaultAppLayoutParserRegistry.parse(page);
+  assert.equal(tree.channel,'ui_tree');
+  if(tree.fact?.kind!=='chat_session')assert.fail('chat expected');
+  assert.deepEqual(tree.fact.messages,[{text:'树中消息',sender:'合成成员甲',isOwner:false}]);
+  const full=defaultAppLayoutParserRegistry.parse({...page,ocrBoxes:[
+    box('导航标签',0.2,0.11,0.24),box('不要覆盖已有消息',0.18,0.23,0.24),
+    box('11:24',0.45,0.3,0.1,0.016),box('引用文字',0.21,0.36,0.5,0.018),
+    box('第一句',0.18,0.4,0.28,0.019),box('浮动按钮',0.88,0.4,0.1,0.019),
+    box('第二句',0.18,0.435,0.22,0.019),box('回复计数',0.16,0.49,0.23),
+    box('对方新消息',0.18,0.57,0.25,0.02),box('输入区域',0.2,0.7,0.18,0.02),
+  ]});
+  assert.equal(full.channel,'hybrid');
+  assert.deepEqual(full.fact,{kind:'chat_session',app:lark,chatTitle:'合成会话',isGroup:true,messages:[
+    {text:'树中消息',sender:'合成成员甲',isOwner:false},{text:'第一句\n第二句',timestamp:'11:24',isOwner:true},{text:'对方新消息',isOwner:false},
+  ]});
+});
+
+test('Lark post and bot cards skip clickable fragments, quoted previews and out-of-bounds OCR',()=>{
+  const page=pixelInput(lark,'fixture.NexusBotActivity',[larkTitle,chatList([
+    {viewId:'msg_swipe_view',children:[{viewId:'chat_msg_group',bounds:{x:120,y:370,w:880,h:540},children:[
+      {viewId:'content',bounds:{x:150,y:410,w:800,h:460},children:[pixelNode('合成操作',200,500,300,52,{clickable:true})]},
+    ]}]},
+    {viewId:'msg_swipe_view',children:[{viewId:'chat_msg_group',bounds:{x:140,y:1050,w:860,h:290},children:[
+      {viewId:'content',children:[pixelNode('',200,1100,680,140,{viewId:'message'}),{viewId:'preview_root_view',children:[pixelNode('合成链接标签',200,1290,220)]}]},
+    ]}]},
+    {children:[{viewId:'bubble_layout_content_slot',bounds:{x:650,y:1410,w:500,h:300},children:[
+      {viewId:'chat_post',children:[{viewId:'post_content',bounds:{x:670,y:1440,w:440,h:200},children:[pixelNode('合成详情按钮',680,1580,220,48,{clickable:true})]}]},
+    ]}]},
+  ])]);
+  assert.equal(defaultAppLayoutParserRegistry.parse(page).matched,false);
+  const outside=[box('顶部栏',0.2,0.12,0.5),box('链接预览',0.2,0.49,0.5,0.015),box('底部操作',0.2,0.83,0.5)];
+  assert.equal(defaultAppLayoutParserRegistry.parse({...page,ocrBoxes:outside}).matched,false);
+  const full=defaultAppLayoutParserRegistry.parse({...page,ocrBoxes:[...outside,box('合成卡片正文',0.2,0.22,0.5),box('合成消息',0.2,0.43,0.3),box('合成富文本',0.6,0.57,0.27)]});
+  assert.equal(full.channel,'hybrid');
+  if(full.fact?.kind!=='chat_session')assert.fail('chat expected');
+  assert.deepEqual(full.fact.messages,[{text:'合成卡片正文',isOwner:false},{text:'合成消息',isOwner:false},{text:'合成富文本',isOwner:true}]);
+});
+
+test('Lark scoped rows do not fall back to full-screen OCR for a missing title, quote, image or link preview',()=>{
+  const ocrBoxes=[box('Generated header',0.32,0.06,0.36),box('Generated overlay',0.12,0.26,0.38)];
+  const missingTitle=pixelInput(lark,'fixture.ChatWindowActivity',[chatList([{children:[chatSlot(600)]}])]);
+  assert.equal(defaultAppLayoutParserRegistry.parse({...missingTitle,ocrBoxes}).matched,false);
+  for(const viewId of ['preview_root_view','round_container','reply_group']){
+    const slot={viewId:viewId==='reply_group'?'bubble_layout_content_slot':'chat_msg_group',bounds:{x:120,y:450,w:860,h:500},
+      children:[{viewId,children:[pixelNode('Generated placeholder',160,530,640)]}]};
+    const page=pixelInput(lark,'fixture.ChatWindowActivity',[larkTitle,chatList([{viewId:'msg_swipe_view',children:[slot]}])]);
+    assert.equal(defaultAppLayoutParserRegistry.parse({...page,ocrBoxes}).matched,false);
+  }
+});
+
+test('Lark inbox finds an unlabelled recycler, separates calendar dates and skips a clipped last row',()=>{
+  const page=pixelInput(lark,'',[{viewId:'fixture:id/rv_inbox',children:[
+    {bounds:{x:0,y:440,w:1200,h:190},children:[
+      pixelNode('6',55,440,48,40,{viewId:'unread_badge'}),pixelNode('合成列表项',200,460,500),
+      pixelNode('5月18日',945,461,180),pixelNode('短句',200,546,120),
+    ]},
+    {bounds:{x:0,y:2200,w:1200,h:80},children:[pixelNode('合成末项',200,2210,440),pixelNode('昨天',960,2210,120)]},
+  ]}]);
+  const result=defaultAppLayoutParserRegistry.parse(page);
+  if(result.fact?.kind!=='chat_session')assert.fail('inbox expected');
+  assert.deepEqual(result.fact.messages,[{sender:'合成列表项',text:'短句',timestamp:'5月18日',isOwner:false}]);
+});
+
+test('XHS canvas feed ignores cover text, joins two-line captions and keeps the columns independent',()=>{
+  const shell=pixelInput('com.xingin.xhs','',[pixelNode('关注',240,180,90),pixelNode('首页',45,2460,96)]);
+  const tabs=[box('关注 发现 同城',0.18,0.07,0.5),box('首页 消息',0.04,0.93,0.8)];
+  assert.equal(defaultAppLayoutParserRegistry.parse({...shell,ocrBoxes:tabs}).matched,false);
+  const result=defaultAppLayoutParserRegistry.parse({...shell,ocrBoxes:[...tabs,
+    box('封面内部的一行小字',0.03,0.32,0.42,0.009),box('合成左列',0.04,0.37,0.4,0.02),
+    box('第二行',0.04,0.395,0.22,0.02),box('合成甲',0.1,0.43,0.18,0.015),box('22',0.42,0.43,0.04,0.015),
+    box('合成右列标题',0.54,0.39,0.35,0.02),box('合成乙',0.6,0.43,0.18,0.015),box('36',0.9,0.43,0.05,0.015),
+    box('缺少署名的插图',0.54,0.52,0.45,0.02),
+  ]});
+  assert.equal(result.channel,'ocr');
+  if(result.fact?.kind!=='content_feed')assert.fail('feed expected');
+  assert.deepEqual(result.fact.items,[{title:'合成左列第二行',author:'合成甲',interaction:'22'},{title:'合成右列标题',author:'合成乙',interaction:'36'}]);
+});
+
+test('XHS combined title, tags and body survive while a scrolled comment thread cannot masquerade as an article',()=>{
+  const note=(text:string)=>pixelInput('com.xingin.xhs','fixture.NoteDetailActivity',[
+    pixelNode('合成署名',230,200,250,48,{viewId:'nickNameTV'}),pixelNode(text,44,1650,1100,530),
+  ]);
+  const body='#示例标签\n这是一段用于验证合成笔记解析的正文。';
+  const result=defaultAppLayoutParserRegistry.parse(note('合成独立标题\n'+body));
+  assert.deepEqual(result.fact,{kind:'content_view',app:'com.xingin.xhs',title:'合成独立标题',bodyPreview:body,author:'合成署名',tags:['示例标签'],pageKind:'note'});
+  assert.equal(defaultAppLayoutParserRegistry.parse(note('合成首段内容\n这是无标题文本的第二段，不能推断为独立标题。')).matched,false);
+  const comments=pixelInput('com.xingin.xhs','fixture.NoteDetailActivity',[pixelNode('共 3 条评论',40,650,250,60,{clickable:true}),pixelNode('合成回复',190,1030,910)]);
+  assert.equal(defaultAppLayoutParserRegistry.parse({...comments,ocrBoxes:[box('合成评论区域',0.05,0.22,0.7),box('一段合成的评论内容足以触发通用规则。',0.09,0.45,0.77)]}).matched,false);
+});
+
+test('Idlefish fills only the missing native price from OCR and declines a pinned inquiry header without a listing title',()=>{
+  const page=pixelInput('com.taobao.idlefish','fixture.DetailActivity',[
+    {viewId:'detail_price_layout',bounds:{x:60,y:460,w:1080,h:180}},
+    {viewId:'desc_root_layout',children:[pixelNode('合成折叠桌\n几乎全新',40,780,1100,310)]},
+    pixelNode('合成卖家',100,315,220,48,{viewId:'user_info_nick'}),
+  ]);
+  const outside=[box('¥99',0.15,0.09,0.3),box('合成搜索提示',0.04,0.34,0.7)];
+  assert.equal(defaultAppLayoutParserRegistry.parse({...page,ocrBoxes:outside}).matched,false);
+  const hybrid=defaultAppLayoutParserRegistry.parse({...page,ocrBoxes:[...outside,box('¥45.50',0.1,0.19,0.25)]});
+  assert.equal(hybrid.channel,'hybrid');
+  assert.deepEqual(hybrid.fact,{kind:'product_listing',app:page.packageName,title:'合成折叠桌',price:45.5,currency:'CNY',seller:'合成卖家',condition:'几乎全新',description:'合成折叠桌\n几乎全新'});
+  const inquiry=pixelInput(page.packageName,'',['¥\u200b1\u200b2','运\u200b费 1 元','立即购买'].map((contentDesc,index)=>({contentDesc,bounds:{x:200,y:260+index*65,w:380,h:50}})));
+  const rejected=defaultAppLayoutParserRegistry.parse({...inquiry,ocrBoxes:[box('¥12',0.2,0.1,0.3),box('含运费 1 元',0.2,0.16,0.3),box('合成咨询文字',0.2,0.23,0.5)]});
+  assert.equal(rejected.matched,false);
+  assert.ok(rejected.diagnostics?.includes('inquiry_title_missing'));
 });
 
 test('Clean v2 context projection retains fields, page metadata, app version and structured fact',()=>{

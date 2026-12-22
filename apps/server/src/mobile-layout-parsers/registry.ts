@@ -22,12 +22,12 @@ function parser(id:string,version:string,parse:(input:AppLayoutParseInput)=>AppL
 export const defaultAppLayoutParsers:readonly AppLayoutParser[]=[
   parser('wechat-chat-ocr','1.0.0',parseWechatChatOcr),
   parser('payment-receipt-ocr','1.0.0',parsePaymentReceiptOcr),
-  parser('xhs-layout','1.0.0',parseXhsLayout),
+  parser('xhs-layout','1.1.0',parseXhsLayout),
   parser('zhihu-layout','1.0.0',parseZhihuLayout),
   parser('bilibili-layout','1.0.0',parseBilibiliLayout),
-  parser('idlefish-layout','1.0.0',parseIdlefishLayout),
-  parser('lark-layout','1.0.0',parseLarkLayout),
-  parser('article-content-parser','1.0.0',parseArticleContent),
+  parser('idlefish-layout','1.2.0',parseIdlefishLayout),
+  parser('lark-layout','1.1.0',parseLarkLayout),
+  parser('article-content-parser','1.0.1',parseArticleContent),
 ];
 
 export class AppLayoutParserRegistry {

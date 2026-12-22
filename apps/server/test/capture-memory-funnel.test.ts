@@ -392,3 +392,19 @@ test('1,200 stored mobile originals remain readable and searchable while only ad
   assert.equal(scrolling.filter(input => authorized.has(input.id)).length, 1);
   t.diagnostic(`stored journey: ${inputs.length} searchable originals, ${authorized.size} Memory authorizations, ${(100 * (1 - authorized.size / inputs.length)).toFixed(1)}% suppressed`);
 });
+
+test('market update screens and pages stay out of automatic Memory while browsing and authored notes remain eligible', () => {
+  const funnel = new CaptureMemoryFunnel();
+  const appId = 'com.xiaomi.market';
+  const text = 'Generated details for the synthetic application catalog entry.';
+  const metadata = { version: 1 as const, observedAt: at, activityName: 'fixture.UpdateListActivity' };
+  const screen = { ...capture(appId, text), metadata };
+  const prompt = { ...screen, metadata: { ...metadata, activityName: 'fixture.MarketTabActivity',
+    rawUiTree: { children: [{ viewId: 'auto_update_via_wifi_checkbox' }] } } };
+  const page = storedPage(text, 12);
+  for (const item of [screen, prompt, { ...page, appId, metadata: { ...page.metadata!, activityName: metadata.activityName } }]) {
+    assert.equal(funnel.evaluate(captureMemoryFunnelInput(item)).reason, 'system_interface');
+  }
+  assert.equal(funnel.evaluate(captureMemoryFunnelInput({ ...screen, metadata: { ...metadata, activityName: 'fixture.DetailActivity' } })).admit, true);
+  assert.equal(funnel.evaluate(captureMemoryFunnelInput({ ...screen, source: 'note' })).admit, true);
+});
