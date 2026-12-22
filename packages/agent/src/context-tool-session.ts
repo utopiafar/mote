@@ -38,6 +38,14 @@ import type {
 const hostError=(message:string)=>new ContextToolError('invalid_tool_arguments',message,'correct_arguments');
 const originalReadBatchSize=256;
 
+// Virtual sessions have no stored membership row. Only the Host can attest
+// to a delivered anchor, and only during a read of the requested originals.
+type EpisodeMemberKind='capture'|'screen';
+const episodeRead=new AsyncLocalStorage<ReadonlyMap<string,EpisodeMemberKind>>();
+export function episodeMemberReadKind(id:string):EpisodeMemberKind|undefined{
+  return episodeRead.getStore()?.get(id);
+}
+
 export const TOOL_NAMES = CONTEXT_TOOLS.map(([name])=>name);
 
 function dateValue(value: unknown, field: string): string | undefined {
@@ -138,6 +146,7 @@ export async function createContextToolSession(
     completeLineage:true,
     metadataImageIds:new Set<string>(),
     discovered:new Set<string>(),
+    episodeMembers:new Map<string,EpisodeMemberKind>(),
     pinnedMaterials:new Set<string>(),
     deliveredCharacters:0,
     deliveredRanges:[] as {id:string;offset:number;length:number}[],
@@ -295,6 +304,16 @@ export async function createContextToolSession(
   // Reference locators may be expanded through the normal current-authorized reader.
   // They contain no delivered text and cannot support citations before a read.
   canonical.discovered=new Set([...state().records.keys(),...(!restricted?bounds.anchorEvidenceIds??[]:[])]);
+  const readWithEpisodeMembers=async<T>(ids:string[],read:()=>Promise<T>):Promise<T>=>{
+    const members=new Map<string,EpisodeMemberKind>();
+    for(const id of ids){
+      const kind=state().episodeMembers.get(id);
+      if(kind)members.set(id,kind);
+    }
+    if(!members.size)return read();
+    try{return await episodeRead.run(members,read);}
+    finally{members.clear();}
+  };
   canonical.pinnedMaterials=new Set<string>(!restricted&&bounds.anchorMaterialRef&&pinnedMaterialRef.test(bounds.anchorMaterialRef)?[bounds.anchorMaterialRef]:[]);
   canonical.deliveredCharacters=JSON.stringify(seedEvidence).length;
   canonical.deliveredRanges=seedEvidence.flatMap(record=>{const span=record.textRange as {start:number;end:number};return span.end>span.start?[{id:record.id,offset:span.start,length:span.end-span.start}]:[];});
@@ -607,7 +626,8 @@ export async function createContextToolSession(
             const method=reader[operation] as ((...args:unknown[])=>Promise<unknown>)|undefined;
             if(!method)throw hostError('The requested read operation is unavailable');
             const scopedDirectory=timeBounded&&(operation==='sources'||operation==='catalog'&&(actual.path==='/context/sources'||(actual.path===undefined||actual.path==='/context')&&Boolean(actual.query)));
-            let value=scopedDirectory?await sourceDirectory(operation as 'sources'|'catalog',actual):await wait(Promise.resolve(method.apply(reader,operation==='devices'?[]:[actual]))),originals:ContextRecord[]|undefined,views:ContextRecord[]|undefined;
+            const read=()=>Promise.resolve(method.apply(reader,operation==='devices'?[]:[actual]));
+            let value=scopedDirectory?await sourceDirectory(operation as 'sources'|'catalog',actual):await wait(operation==='evidence'?readWithEpisodeMembers(actual.ids as string[],read):read()),originals:ContextRecord[]|undefined,views:ContextRecord[]|undefined;
             if(['search','sourceHistory','fileChunks'].includes(operation)&&Array.isArray(value)){
               const retrieval=(value as ContextRecord[]&{retrieval?:unknown}).retrieval,filtered=(value as ContextRecord[]).filter(inScope);
               value=operation==='search'&&retrieval!==undefined?Object.assign(filtered,{retrieval}):filtered;
@@ -741,6 +761,19 @@ export async function createContextToolSession(
           const raw=value as Record<string,unknown>;
           if(operation==='sources'&&Array.isArray(raw.items))for(const item of raw.items as {sourceContextRef?:unknown}[])if(typeof item.sourceContextRef==='string'&&visibleIds.has(item.sourceContextRef))rememberSourceContexts({sourceContextRef:item.sourceContextRef});
           if(operation==='catalog'&&Array.isArray(raw.entries))for(const item of raw.entries as {sourceContextRef?:unknown}[])if(typeof item.sourceContextRef==='string'&&visibleIds.has(item.sourceContextRef))rememberSourceContexts({sourceContextRef:item.sourceContextRef});
+          if(operation==='catalog'&&tool==='context_index'&&raw.path==='/context/episodes'&&Array.isArray(raw.captureEpisodes)){
+            const receipt=raw.disclosureDependencies as {version?:unknown;ids?:unknown}|undefined;
+            const dependencies=new Set(receipt?.version===1&&Array.isArray(receipt.ids)?receipt.ids:[]);
+            for(const episode of raw.captureEpisodes){
+              if(!Array.isArray(episode?.memberIds))continue;
+              const screens=new Set(Array.isArray(episode.screenCaptureIds)?episode.screenCaptureIds:[]);
+              for(const id of episode.memberIds){
+                if(typeof id!=='string'||!dependencies.has(id)||!state().disclosedIds.has(id)||!visibleIds.has(id))continue;
+                state().discovered.add(id);
+                state().episodeMembers.set(id,screens.has(id)?'screen':'capture');
+              }
+            }
+          }
           if(operation==='materialCatalog')for(const item of (raw.items as {ref?:string}[]|undefined)??[])if(item.ref&&visibleIds.has(item.ref))state().pinnedMaterials.add(item.ref);
           if(operation==='materialRead')for(const ref of (raw.originalRefs as string[]|undefined)??[]){const parsed=parseEvidenceRef(ref);if(parsed?.kind==='capture'&&visibleIds.has(ref)){state().discovered.add(parsed.id);disclose(parsed.id);}}
           if(operation==='memories'){
@@ -823,7 +856,7 @@ export async function createContextToolSession(
         for(;;){
           if(closing||invokeSignal.aborted)return undefined;
           const direct=directImages.some(image=>image.id===args.id);
-          const record=direct?directImageRecords.get(args.id):(await wait(reader.evidence({ids:[args.id]})))[0],scope=range({},bounds);
+          const record=direct?directImageRecords.get(args.id):(await wait(readWithEpisodeMembers([selection.id],()=>reader.evidence({ids:[selection.id]}))))[0],scope=range({},bounds);
           const document=documentSchema.safeParse((record?.provenance as {document?:unknown}|undefined)?.document),at=record&&sourceContentTime({capturedAt:record.capturedAt,...(document.success?{provenance:{document:document.data}}:{})});
           if(!record||!direct&&(scope.deviceId&&record.deviceId!==scope.deviceId||scope.after&&Date.parse(at!)<Date.parse(scope.after)||scope.before&&Date.parse(at!)>=Date.parse(scope.before)))throw hostError('Image is outside scope or deleted');
           if(args.attachmentId!==undefined&&(direct||typeof args.attachmentId!=='string'||!document.success||!document.data.attachments?.some(attachment=>attachment.id===args.attachmentId)))throw hostError('Select an image attachment declared by the expanded parent evidence');
@@ -831,7 +864,7 @@ export async function createContextToolSession(
           const imagePort:HostSessionPort={tool:pin,scope:Object.freeze(scope),signal,assertCurrent:assertLive,
             async read(operation,...parameters){
               assertLive();if(operation!=='readImage'||!isDeepStrictEqual(parameters[0],selection)||rawImage)throw hostError('Read exactly the admitted image selection');
-              rawImage=structuredClone(await wait(reader.readImage!(selection)));return structuredClone(rawImage) as never;
+              rawImage=structuredClone(await wait(readWithEpisodeMembers([selection.id],()=>reader.readImage!(selection))));return structuredClone(rawImage) as never;
             },
             contextEvidenceCatalog:()=>{throw hostError('Original range catalog is unavailable through this image read');},
             actionCatalog:async()=>{throw hostError('Action catalog is unavailable through this image read');},
@@ -933,6 +966,7 @@ export async function createContextToolSession(
       disclosedIds:new Set(canonical.disclosedIds),
       discoveredCapabilities:new Set(canonical.discoveredCapabilities),
       discovered:new Set(canonical.discovered),
+      episodeMembers:new Map(canonical.episodeMembers),
       expanded:new Set(canonical.expanded),
       discoveredSourceContexts:new Set(canonical.discoveredSourceContexts),
       metadataImageIds:new Set(canonical.metadataImageIds),
@@ -953,6 +987,7 @@ export async function createContextToolSession(
       for(const [key,value]of base)if(!working.has(key)&&target.get(key)===value)target.delete(key);
     };
     mergeMap(stage.base.sourceContextDependencies,stage.state.sourceContextDependencies,canonical.sourceContextDependencies);
+    mergeMap(stage.base.episodeMembers,stage.state.episodeMembers,canonical.episodeMembers);
     mergeMap(stage.base.imageReadReceipts,stage.state.imageReadReceipts,canonical.imageReadReceipts);
     for(const record of stage.evidence)rememberEvidence(canonical.records,record);
     canonical.trace.push(...stage.state.trace.slice(stage.base.trace.length));
