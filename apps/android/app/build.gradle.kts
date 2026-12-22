@@ -96,6 +96,18 @@ androidComponents {
         if (devRun != null) variant.outputs.forEach { it.versionCode.set((1_000_000_000L + devRun).toInt()) }
     }
 }
+// Compile the loopback HttpServer fixture against the test JVM. The Android
+// boot classpath used for app and unit-test Kotlin does not expose jdk.httpserver.
+val jvmTestFixtures by tasks.registering(JavaCompile::class) {
+    source("src/jvmTestFixtures/java")
+    classpath = files()
+    options.release.set(17)
+    destinationDirectory.set(layout.buildDirectory.dir("jvmTestFixtures"))
+}
+val jvmTestFixturesJar by tasks.registering(Jar::class) {
+    from(jvmTestFixtures)
+    archiveFileName.set("jvm-test-fixtures.jar")
+}
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
@@ -106,6 +118,7 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation(files(jvmTestFixturesJar))
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20250517")
     testImplementation("org.robolectric:robolectric:4.17")

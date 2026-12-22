@@ -27,6 +27,19 @@ node --import tsx apps/android/test-fixtures/central-kotlin-contract.ts --all-un
 
 The runner selects `CentralProducerContractTest`, forces only the Gradle test task to execute, and rejects skipped contract cases. It verifies partial upload recovery, lost final ACK recovery, exact revision/ID and original bytes, current ingress requirements, permission failures, forgotten originals and late responses after session invalidation. It also runs the production meeting archive transfer through a real local journal rename failure after Central's exact ACK: pending state and WAV bytes survive, restart consumes `begin.ack`, and part/commit requests each remain at one. A JDK HTTP adapter replaces the unavailable Android transport runtime; this establishes actual Kotlin use-case consumption, not `HttpJson`'s Android clock/meter, native permissions, background workers, physical-device behavior or model quality. Running other JVM unit selections without this runner skips the producer-dependent class.
 
+## Android sync queue and batch contract
+
+Run the queue benchmark and loopback tests with JDK 17. The benchmark prints the enqueue time, total peek time and ten 500-row ACK timings in the `SyncQueueStoreTest` XML report under `apps/android/app/build/test-results/testDebugUnitTest/`.
+
+```sh
+apps/android/gradlew -p apps/android --no-daemon --offline :app:testDebugUnitTest \
+  --tests '*SyncQueueStoreTest' --tests '*SyncBlobStoreTest' --tests '*SyncDrainEngineTest'
+npm run build:libs
+node --import tsx apps/android/test-fixtures/sync-batch-contract.ts
+```
+
+The script starts an isolated loopback Central and supplies a generated owner credential to `SyncCentralContractTest`. Two fresh Robolectric SQLite queues send identical text, screenshot, inline file, large file and source revisions through the production OkHttp drain. The runner checks the five original receipts, five duplicate receipts, stored content and two blob uploads. The standalone Gradle suite skips this case without the runner. Both checks use generated data and require no device or model.
+
 ## Android local content readback contract
 
 With the same built libraries, Node SQLite ABI, JDK and SDK prerequisites:
