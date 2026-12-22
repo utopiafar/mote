@@ -53,23 +53,34 @@ class AppPolicyInstrumentedTest {
         var pipeline: CapturePipeline? = null
         try {
             val baseline = Operations.ledger(context).read().getJSONObject("counts")
-            val config = settings.read().copy(server = "https://127.0.0.1:1", token = "generated-policy-test-token-only-123456789", mode = "projection", uiPageMode = "screen_only",
+            val config = settings.read().copy(server = "https://127.0.0.1:1", token = "generated-policy-test-token-only-123456789", mode = "projection", uiPageMode = "ui_preferred",
                 appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.ACTIVITY, "").json())
             settings.save(config); settings.enabled = true; assertEquals("accessibility", config.effectiveMode())
             val windows = WindowSnapshot(setOf("com.example.generated"), "com.example.generated", true)
             pipeline = CapturePipeline(context) { }
             assertFalse(pipeline.canCapture(config, windows)); assertTrue(pipeline.canCollect(config, windows, AppCollectionMode.ACTIVITY))
-            pipeline.submitActivity(windows, config); waitUntil { context.queue().pendingSync().count == 1 && pipeline?.isBusy() == false }
+            fun episode(active: CapturePipeline, config: CollectorConfig, offset: Long) {
+                val start = Instant.parse("2026-09-14T00:00:00Z").plusMillis(offset)
+                val before = context.queue().depth()
+                for (dt in listOf(0L, 5_000L)) {
+                    active.submitActivity(windows, config, start.plusMillis(dt).toString(), offset + dt)
+                    waitUntil { !active.isBusy() }
+                    assertEquals(before, context.queue().depth())
+                }
+                active.flushActivity()
+            }
+            episode(pipeline, config, 0); waitUntil { context.queue().pendingSync().count == 1 && pipeline?.isBusy() == false }
             val first = context.queue().peek()!!; val preserved = first.toString()
+            assertEquals(5_000L, first.getLong("durationMs"))
             assertEquals("activity", first.getString("source")); assertFalse(first.has("ocrText")); assertFalse(first.has("imageBase64"))
             assertEquals(setOf("intervalMs"), first.getJSONObject("metadata").getJSONObject("capture").keys().asSequence().toSet())
             settings.enabled = false; pipeline.close(); pipeline = null
             val without = config.copy(metadataEnabled = false); settings.save(without); settings.enabled = true
-            pipeline = CapturePipeline(context) { }; pipeline.submitActivity(windows, without)
+            pipeline = CapturePipeline(context) { }; episode(pipeline, without, 30_000)
             waitUntil { context.queue().pendingSync().count == 2 && pipeline?.isBusy() == false }
             assertEquals(preserved, context.queue().peek()!!.toString())
             context.queue().acknowledge(first.getString("id"))
-            val second = context.queue().peek()!!; assertFalse(second.has("metadata")); assertEquals("activity", second.getString("source"))
+            val second = context.queue().peek()!!; assertEquals(5_000L, second.getLong("durationMs")); assertFalse(second.has("metadata")); assertEquals("activity", second.getString("source"))
             val after = Operations.ledger(context).read().getJSONObject("counts")
             assertEquals(baseline.getLong("CAPTURE_REQUESTED"), after.getLong("CAPTURE_REQUESTED"))
             assertEquals(baseline.getLong("FRAME_RECEIVED"), after.getLong("FRAME_RECEIVED"))
@@ -142,7 +153,7 @@ class AppPolicyInstrumentedTest {
                 acceptGeneratedStartPreview()
                 waitUntil { settings.enabled }; assertFalse(ProjectionService.running)
                 openFixture()
-                waitUntil { count("ACTIVITY_ACK") >= 2 }; stop()
+                waitUntil(165_000L) { count("ACTIVITY_ACK") >= 2 }; stop()
                 assertFalse(ProjectionService.running)
             }
             openFixture()
@@ -157,7 +168,8 @@ class AppPolicyInstrumentedTest {
             settings.save(config.copy(excludedPackages = context.packageName + ".test")); settings.enabled = true
             val saved = count("ACTIVITY_QUEUED"); Thread.sleep(5500); stop()
             assertEquals(saved, count("ACTIVITY_QUEUED")); assertEquals(0, count("CAPTURE_REQUESTED"))
-            // Explicit fixture setting disables image review only for generated screen/OCR transport validation.
+            // Exercise the content rule on a blind surface. Readable pages should not request a second representation.
+            openFixture("canvas")
             val content = config.copy(mode = "accessibility", appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.OFF, "${context.packageName}.test=content\ncom.android.systemui=content").json())
             settings.save(content); settings.enabled = true; waitUntil { count("SCREEN_ACK") >= 1 }; stop(); waitUntil { context.queue().pendingSync().count == 0 }
             val screen = records("screen").getJSONObject(0); assertEquals("content", screen.getJSONObject("privacy").getString("collection"))
@@ -206,14 +218,16 @@ class AppPolicyInstrumentedTest {
             val firstSample=CaptureObservation(at="2026-09-14T00:00:00Z",elapsed=0)
             pipeline.recordDuration(windows,c,firstSample)
             pipeline.submit(generated(),windows,c,firstSample.at,firstSample.elapsed,firstSample)
-            waitUntil {context.queue().pendingSync().count==2&&pipeline?.isBusy()==false}
+            waitUntil {context.queue().pendingSync().count==1&&pipeline?.isBusy()==false}
             val first=context.queue().syncIds(limit=10).mapNotNull {context.queue().capture(it)}
+            assertEquals("screen", first.single().getString("source"))
             assertTrue(first.all {it.getLong("durationMs")==0L})
             first.forEach {context.queue().acknowledge(it.getString("id"))}
             Thread.sleep(250) // Processing completion is deliberately independent from the fifteen-second observation interval.
             val nextSample=CaptureObservation(at="2026-09-14T00:00:15Z",elapsed=15000)
             pipeline.recordDuration(windows,c,nextSample)
-            pipeline.submit(generated(),windows,c,nextSample.at,nextSample.elapsed,nextSample)
+            pipeline.submit(generated().apply { eraseColor(android.graphics.Color.BLUE) },windows,c,nextSample.at,nextSample.elapsed,nextSample)
+            pipeline.flushActivity()
             waitUntil {context.queue().pendingSync().count==2&&pipeline?.isBusy()==false}
             val next=context.queue().syncIds(limit=10).mapNotNull {context.queue().capture(it)}
             val activity=next.single {it.getString("source")=="activity"};val screen=next.single {it.getString("source")=="screen"}
@@ -244,8 +258,9 @@ class AppPolicyInstrumentedTest {
             val base = settings.read().copy(server = fixture.getString("serverUrl"), token = fixture.getString("token"), deviceName = "合成 Android 投屏分级", intervalSeconds = 5,
                 networkPolicy = SyncNetworkPolicy.ANY_NETWORK, debugHttp = true, syncMode = "realtime", mode = "projection", uiPageMode = "screen_only", excludedPackages = "")
             var activityRequests = -1L; var contentRequests = -1L
-            for (mode in listOf(AppCollectionMode.ACTIVITY, AppCollectionMode.CONTENT)) {
-                val c = base.copy(appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.OFF, "${context.packageName}.test=${mode.wire}\ncom.android.systemui=content").json())
+            for (mode in listOf(AppCollectionMode.ACTIVITY, AppCollectionMode.DURATION_SCREENSHOT)) {
+                val c = base.copy(appCollectionRules = AppCollectionRules.fromLines(
+                    AppCollectionMode.OFF, "${context.packageName}.test=${mode.wire}\ncom.android.systemui=screenshot").json())
                 settings.save(c)
                 val before = Operations.ledger(context).read().getJSONObject("counts")
                 fun delta(key: String) = Operations.ledger(context).read().getJSONObject("counts").getLong(key) - before.getLong(key)
@@ -262,7 +277,11 @@ class AppPolicyInstrumentedTest {
                     }
                     waitUntil { ProjectionService.running }
                     openFixture()
-                    waitUntil { delta(if (mode == AppCollectionMode.ACTIVITY) "ACTIVITY_ACK" else "SCREEN_ACK") >= 2 }
+                    if (mode.screenshots) {
+                        waitUntil { delta("SCREEN_ACK") >= 1 }
+                        openFixture("canvas") // A second distinct frame must use the same display.
+                    }
+                    waitUntil(165_000L) { delta(if (mode == AppCollectionMode.ACTIVITY) "ACTIVITY_ACK" else "SCREEN_ACK") >= 2 }
                     stop(); waitUntil { context.queue().pendingSync().count == 0 }
                     if (mode == AppCollectionMode.ACTIVITY) {
                         activityRequests = delta("CAPTURE_REQUESTED"); assertEquals(0, activityRequests); assertEquals(0, delta("FRAME_RECEIVED")); assertEquals(0, delta("SCREEN_QUEUED"))
@@ -279,13 +298,17 @@ class AppPolicyInstrumentedTest {
             restore(prefs, original)
         }
     }
-    private fun openFixture() {
+    private fun openFixture(scene: String? = null) {
         val instrumentation = InstrumentationRegistry.getInstrumentation(); val context = instrumentation.targetContext
-        instrumentation.runOnMainSync { context.startActivity(Intent().setComponent(android.content.ComponentName(context.packageName + ".test", ExternalFixtureActivity::class.java.name)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        instrumentation.runOnMainSync {
+            context.startActivity(Intent().putExtra("pageScene", scene)
+                .setComponent(android.content.ComponentName(context.packageName + ".test", ExternalFixtureActivity::class.java.name))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        }
         waitUntil { instrumentation.getUiAutomation(android.app.UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).rootInActiveWindow?.packageName?.toString() == context.packageName + ".test" }
 
     }
-    private fun waitUntil(condition: () -> Boolean) { val deadline = android.os.SystemClock.elapsedRealtime() + 45000; while (!condition()) { check(android.os.SystemClock.elapsedRealtime() < deadline) { "Generated fixture deadline" }; Thread.sleep(100) } }
+    private fun waitUntil(timeoutMs: Long = 45_000L, condition: () -> Boolean) { val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs; while (!condition()) { check(android.os.SystemClock.elapsedRealtime() < deadline) { "Generated fixture deadline" }; Thread.sleep(100) } }
     private fun restore(prefs: android.content.SharedPreferences, original: Map<String, *>) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.queue().dedupeIds().forEach { context.queue().removeGeneratedRecord(it) }

@@ -83,8 +83,10 @@ class UiPageServiceInstrumentedTest {
                 val occlusions=all.filter { it.layer>target.layer }.map { android.graphics.Rect().also(it::getBoundsInScreen) }
                 val fields=linkedMapOf<String,MutableList<String>>()
                 val visibleText=mutableListOf<String>();var count=0
+                var imageVisible = false
                 fun visit(node: android.view.accessibility.AccessibilityNodeInfo, depth: Int) {
                     if(depth>40 || count++>=128 || !node.isVisibleToUser)return
+                    if (node.className?.toString() == "android.widget.ImageView") imageVisible = true
                     val text=node.text?.toString().orEmpty()
                     val bounds=android.graphics.Rect();node.getBoundsInScreen(bounds)
                     if(!bounds.isEmpty && viewport.contains(bounds) && occlusions.none { android.graphics.Rect.intersects(it,bounds) }) {
@@ -103,22 +105,28 @@ class UiPageServiceInstrumentedTest {
                     "private" -> title && has("body","GENERATED_BLOCKED_LITERAL")
                     "missingBody" -> title && has("url","https://example.invalid/articles/generated") && !fields.containsKey("$fixture:id/mote_fixture_body")
                     "product" -> (0..1).all { index -> has("product_title","Generated product $index") && has("product_id","generated-item-$index") && has("product_url","https://example.invalid/items/$index") }
+                    "canvas" -> imageVisible && visibleText.all { it.isBlank() }
                     "empty" -> visibleText.contains("Generated page without structured article or product fields")
                     else -> false
                 }
             } finally { @Suppress("DEPRECATION") root.recycle() }
         }
-        fun begin(scene: String, config: CollectorConfig = base.copy(uiPageRules=JSONArray().put(article).put(product).toString())) {
-            stop();clear();settings.save(config)
-            instrumentation.runOnMainSync { context.startActivity(Intent().setComponent(ComponentName(fixture,ExternalFixtureActivity::class.java.name)).putExtra("pageScene",scene).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) }
+        fun show(scene: String, image: Boolean = false) {
+            instrumentation.runOnMainSync { context.startActivity(Intent().setComponent(ComponentName(fixture,ExternalFixtureActivity::class.java.name)).putExtra("pageScene",scene).putExtra("pageImage",image).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) }
             waitFor("generated fixture foreground and actual Activity event"){
                 val service=CaptureAccessibilityService.instance
                 val activity=service?.let { target -> val field=target.javaClass.getDeclaredField("pageActivity");field.isAccessible=true;field.get(target) }
                 service?.windowSnapshot()?.foreground==fixture && MoteApplication.visibleActivities==0 && activity==ExternalFixtureActivity::class.java.name && renderedScene(scene)
             }
+        }
+        fun begin(scene: String, config: CollectorConfig = base.copy(uiPageRules=JSONArray().put(article).put(product).toString()), image: Boolean = false) {
+            stop();clear();settings.save(config)
+            show(scene, image)
             settings.screenStatus(MoteI18n.text("锁屏或熄屏，暂停采集"))
             settings.enabled=true
         }
+        // Allow two scheduled observations before testing the stop/switch drain.
+        fun observeInterval() = Thread.sleep(base.intervalSeconds * 2_000L + 1_000L)
         var testFailure: Throwable? = null
         try {
             WorkManager.getInstance(context).cancelAllWork().result.get(20,TimeUnit.SECONDS)
@@ -127,8 +135,11 @@ class UiPageServiceInstrumentedTest {
             shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard")
             waitFor("real accessibility service connected"){CaptureAccessibilityService.connected}
             begin("article")
-            waitFor("article field record and independent duration record"){rows().any { it.optString("source")=="ui_page" } && rows().any { it.optString("source")=="activity" }}
+            waitFor("article field record"){rows().any { it.optString("source")=="ui_page" }}
+            observeInterval()
             stop()
+            assertEquals(1, rows().count { it.optString("source") == "ui_page" })
+            assertTrue(rows().any { it.optString("source") == "activity" && it.getLong("durationMs") > 0 })
             val articleRows=rows();assertTrue(articleRows.all { it.getString("source") in setOf("ui_page","activity") });assertEquals(0,context.queue().inventory().images)
             val observed=articleRows.first { it.getString("source")=="ui_page" }.getJSONObject("metadata").getJSONObject("uiPage")
             assertFalse(observed.has("nodes"));assertEquals("Generated article title",values(observed.getJSONArray("objects").getJSONObject(0),"title").single())
@@ -153,32 +164,50 @@ class UiPageServiceInstrumentedTest {
             assertEquals(setOf("generated-item-0","generated-item-1"),products.flatMap { values(it,"item_id") }.toSet());assertEquals(0,context.queue().inventory().images)
             val both=base.copy(appCollectionRules=AppCollectionRules.fromLines(AppCollectionMode.OFF,"$fixture=content").json(),uiPageRules=JSONArray().put(article).put(product).toString())
             begin("article",both)
+            waitFor("readable article"){rows().any { it.optString("source") == "ui_page" }}
+            observeInterval()
+            assertEquals(0, context.queue().inventory().images)
+            show("canvas")
             waitFor("selected screenshot and structured fields both persist"){rows().any {it.optString("source")=="ui_page"}&&context.queue().inventory().images>0};stop()
             assertTrue(rows().any {it.optString("source")=="screen"})
             for(scene in listOf("missingBody","empty")) {
-                begin(scene,both);waitFor("selected screenshot survives missing fields"){context.queue().inventory().images>0};stop()
+                begin(scene,both,image=true);waitFor("selected screenshot survives missing fields"){context.queue().inventory().images>0};stop()
                 assertTrue(rows().any { it.getString("source")=="screen" });assertFalse(rows().any { it.getString("source")=="ui_page" })
                 begin(scene)
-                waitFor("duration remains when structured fields are absent"){rows().any {it.optString("source")=="activity"}};stop()
-                assertEquals(0,context.queue().inventory().images);assertTrue(rows().all {it.getString("source")=="activity"})
+                waitFor("visible text survives via semantic fallback") { rows().any {
+                    it.optString("source") == "ui_page" && it.getJSONObject("metadata").getJSONObject("uiPage").getString("adapterId") == SemanticTreeBuilder.ADAPTER_ID
+                } }
+                stop()
+                assertEquals(0,context.queue().inventory().images)
             }
+            begin("canvas")
+            observeInterval()
+            stop()
+            assertEquals(0,context.queue().inventory().images)
+            assertTrue(rows().isNotEmpty())
+            assertTrue(rows().all { it.getString("source") == "activity" && it.getLong("durationMs") > 0 })
             val wrong=JSONObject(article.toString()).put("appVersion",version+"-wrong")
-            begin("article",both.copy(uiPageRules=JSONArray().put(wrong).toString()))
+            begin("article",both.copy(uiPageRules=JSONArray().put(wrong).toString()),image=true)
             waitFor("wrong version keeps independently selected screenshot"){context.queue().inventory().images>0};stop();assertFalse(rows().any { it.getString("source")=="ui_page" })
             for(choice in AppCollectionMode.entries) {
                 val selected=base.copy(appCollectionRules=AppCollectionRules.fromLines(AppCollectionMode.OFF,"$fixture=${choice.wire}").json(),uiPageRules=JSONArray().put(article).toString())
-                begin("article",selected)
-                if(choice==AppCollectionMode.OFF)Thread.sleep(5500)
-                else waitFor("independent channel selection ${choice.wire}") {
-                    val records=rows()
-                    (!choice.duration||records.any {it.optString("source")=="activity"})&&
-                        (!choice.screenshots||context.queue().inventory().images>0)&&
-                        (!choice.structured||records.any {it.optString("source")=="ui_page"})&&
-                        (choice!=AppCollectionMode.ACTIVITY||records.any {it.optString("source")=="activity"&&it.getLong("durationMs")>0L})
+                // Exercise independent channels across a blind and a readable window. The last
+                // observation before the stop drain is the newly committed article.
+                if (choice.structured && (choice.duration || choice.screenshots)) {
+                    begin("canvas", selected)
+                    if (choice.screenshots) waitFor("canvas fallback") { context.queue().inventory().images > 0 }
+                    if (choice.duration) observeInterval()
+                    show("article")
+                } else begin("article", selected)
+                if (choice.structured) waitFor("article ${choice.wire}") { rows().any { it.optString("source") == "ui_page" } }
+                else {
+                    if (choice.screenshots) waitFor("explicit screenshot") { context.queue().inventory().images > 0 }
+                    if (choice.duration || choice == AppCollectionMode.OFF) observeInterval()
                 }
                 stop()
                 val records=rows()
                 assertEquals(choice.wire,choice.duration,records.any {it.optString("source")=="activity"})
+                assertTrue(records.filter { it.optString("source") == "activity" }.all { it.getLong("durationMs") > 0L })
                 assertEquals(choice.wire,choice.screenshots,context.queue().inventory().images>0)
                 assertEquals(choice.wire,choice.structured,records.any {it.optString("source")=="ui_page"})
                 if(choice==AppCollectionMode.STRUCTURED)assertEquals("Structured-only success clears a previous screen pause",MoteI18n.text("页面内容已保存"),settings.screenStatus())
@@ -192,7 +221,9 @@ class UiPageServiceInstrumentedTest {
             }
             val privateConfig=base.copy(uiPageRules=JSONArray().put(article).toString(),uploadGate=UploadGateConfig(true,"GENERATED_BLOCKED_LITERAL","drop"))
             val beforeRequests=Operations.ledger(context).read().getJSONObject("counts").getLong("CAPTURE_REQUESTED")
-            begin("private",privateConfig)
+            begin("canvas",privateConfig)
+            observeInterval()
+            show("private")
             waitFor("structured privacy gate rejection"){settings.message().contains(MoteI18n.text("页面隐私审查未通过，已跳过"))}
             Thread.sleep(5500);stop()
             assertTrue(rows().isNotEmpty());assertTrue(rows().all {it.getString("source")=="activity"});assertEquals(0,context.queue().inventory().images);assertEquals(beforeRequests,Operations.ledger(context).read().getJSONObject("counts").getLong("CAPTURE_REQUESTED"))

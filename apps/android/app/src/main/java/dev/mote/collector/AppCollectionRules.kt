@@ -22,16 +22,27 @@ enum class AppCollectionMode(val wire: String, val duration: Boolean, val screen
     }
 }
 
-/** Explicit app identity rules only; unknown surfaces use the default unless a privacy rule needs identity. */
+/** Explicit app modes override soft defaults, never exclusions or whitelist requirements. */
 data class AppCollectionRules(val defaultMode: AppCollectionMode, val apps: Map<String, AppCollectionMode>) {
     fun mayCollectContent() = defaultMode.screenshots || defaultMode.structured || apps.values.any { it.screenshots || it.structured }
     fun mayCollectScreenshots() = defaultMode.screenshots || apps.values.any { it.screenshots }
     fun mayCollectStructured() = defaultMode.structured || apps.values.any { it.structured }
     fun requiresWindowIdentity(excludedPackages: Set<String>, scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()) =
         scopeMode == ScopeMode.WHITELIST || excludedPackages.isNotEmpty() || defaultMode != AppCollectionMode.CONTENT || apps.values.any { it != AppCollectionMode.CONTENT }
+    internal fun suppressesContent(windows: WindowSnapshot): Boolean {
+        fun suppressed(id: String) = id !in apps && SystemNoiseSurfaces.isDefaultSuppressed(id)
+        // Verified, masked IMEs are outside packages. Unmasked overlays still participate.
+        return windows.unmaskedImePackages.any { it !in apps } ||
+            windows.foreground?.let(::suppressed) == true || windows.packages.any(::suppressed)
+    }
     /** Independent channel admission. Empty whitelist always fails closed. */
     fun allows(windows: WindowSnapshot, excludedPackages: Set<String>, channel: AppCollectionChannel,
                scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()): Boolean {
+        if (channel != AppCollectionChannel.DURATION && suppressesContent(windows)) return false
+        return configuredAllows(windows, excludedPackages, channel, scopeMode, whitelistPackages)
+    }
+    private fun configuredAllows(windows: WindowSnapshot, excludedPackages: Set<String>, channel: AppCollectionChannel,
+                                 scopeMode: ScopeMode, whitelistPackages: Set<String>): Boolean {
         if (windows.packages.any { it in excludedPackages }) return false
         if (windows.imePackages.any { it in excludedPackages }) return false
         if (windows.imePackages.any { ime -> apps[ime]?.let { !it.allows(channel) } == true }) return false
@@ -53,6 +64,13 @@ data class AppCollectionRules(val defaultMode: AppCollectionMode, val apps: Map<
     /** Scheduling projection for existing metadata observers; never capture-channel authorization. */
     fun decide(windows: WindowSnapshot, excludedPackages: Set<String>,
                scopeMode: ScopeMode = ScopeMode.BLACKLIST, whitelistPackages: Set<String> = emptySet()): AppCollectionMode {
+        // Without foreground identity this projects only the configured schedule. CapturePipeline
+        // still enforces the visible-window defaults at admission, even for standalone projection.
+        if (windows.foreground == null) {
+            return if (configuredAllows(windows, excludedPackages, AppCollectionChannel.SCREENSHOT, scopeMode, whitelistPackages) ||
+                configuredAllows(windows, excludedPackages, AppCollectionChannel.STRUCTURED, scopeMode, whitelistPackages))
+                AppCollectionMode.CONTENT else AppCollectionMode.OFF
+        }
         val selected = selection(windows, excludedPackages, scopeMode, whitelistPackages)
         val requested = windows.foreground?.let { apps[it] } ?: defaultMode
         return if (selected.screenshots || selected.structured) AppCollectionMode.CONTENT
@@ -161,6 +179,8 @@ internal object CollectionWindows {
         val allVisibleValid = nonChrome.isNotEmpty() && nonChrome.all { it.type in 1..3 && !it.packageName.isNullOrBlank() }
         val trustworthy = allVisibleValid && contentWindows.isNotEmpty() &&
             (foreground.isNullOrBlank() || foreground in packages)
-        return WindowSnapshot(packages, foreground, trustworthy, imePackages, imeMasks)
+        val unmaskedImePackages = contentWindows.filter { it.type == 2 }.mapNotNull { it.packageName }.toSet()
+        return WindowSnapshot(packages, foreground, trustworthy, imePackages, imeMasks,
+            unmaskedImePackages = unmaskedImePackages)
     }
 }

@@ -174,7 +174,7 @@ class CaptureRecordsInstrumentedTest {
             syncMode = "manual", syncChargingOnly = false, syncBatteryNotLow = false,
             chargingOnly = false, masks = "")
         fun run(mode: String, metadata: Boolean, changes: List<Int>) {
-            val config = base.copy(imageDedupeMode = mode, metadataEnabled = metadata)
+            val config = base.copy(imageDedupeMode = mode, metadataEnabled = metadata, intervalSeconds = 30, mode = "accessibility")
             settings.save(config); assertEquals(mode, Settings(context).read().imageDedupeMode)
             val pipeline = CapturePipeline(context) { }
             try {
@@ -187,8 +187,10 @@ class CaptureRecordsInstrumentedTest {
                         }
                     }
                     val at = start.plusSeconds(sequence * 30L).toString()
-                    pipeline.submit(bitmap, WindowSnapshot(setOf("dev.mote.generated"), "dev.mote.generated", true), config,
-                        capturedAt = at, observedAtMs = 1000L + sequence * 30000L)
+                    val depth = context.queue().depth()
+                    val windows = WindowSnapshot(setOf("dev.mote.generated"), "dev.mote.generated", true)
+                    val sample = CaptureObservation(at = at, elapsed = 1000L + sequence * 30000L)
+                    pipeline.submit(bitmap, windows, config, at, sample.elapsed, sample)
                     waitUntil { !pipeline.isBusy() }
                     val page = context.queue().capturePage(start.minusSeconds(1).toString(), start.plusSeconds(900).toString(), limit = 60)
                     val rows = page.getJSONArray("items")
@@ -196,38 +198,66 @@ class CaptureRecordsInstrumentedTest {
                         val samples = record.optJSONObject("stateSeries")?.optJSONArray("samples")
                         record.getString("capturedAt") == at || samples != null && (0 until samples.length()).any { samples.getJSONObject(it).getString("at") == at }
                     }
-                    assertNotNull("Capture $mode/$index persisted: ${settings.message()}", row)
-                    val id = row!!.getString("id"); ids += id
                     val duplicate = mode != "off" && (index == 1 || (index == 2 && (mode != "exact" || !metadata)))
-                    val record = context.queue().capture(id)!!
-                    assertEquals("$mode/$index image", !duplicate, context.queue().image(id) != null)
-                    assertEquals(!duplicate, CapturePreview.hasImage(record))
+                    val pair = context.imageDedupeDiagnostics().list().singleOrNull { it.getString("capturedAt") == at }
                     if (duplicate) {
+                        assertNull("$mode/$index duplicate must not enter the queue", row)
+                        assertEquals(depth, context.queue().depth())
+                        assertEquals(mode, requireNotNull(pair).getString("mode"))
+                        assertNull(context.queue().image(pair.getString("captureId")))
+                        assertFalse(pair.has("ocrText"))
+                        assertFalse(pair.has("device"))
+                    } else {
+                        assertNull(pair)
+                        assertNotNull("Capture $mode/$index persisted: ${settings.message()}", row)
+                        val id = row!!.getString("id"); ids += id
+                        val record = context.queue().capture(id)!!
+                        assertNotNull("$mode/$index image", context.queue().image(id))
+                        assertTrue(CapturePreview.hasImage(record))
                         assertEquals("", record.getString("ocrText"))
                         assertEquals("disabled", record.getJSONObject("ocr").getString("status"))
-                        assertEquals(mode, record.getJSONObject("metadata").getJSONObject("capture").getJSONObject("deduplication").getString("mode"))
                         if (!metadata) assertFalse(record.getJSONObject("metadata").has("device"))
+                        assertEquals(0L, record.getLong("durationMs"))
+                        expected.put(JSONObject().put("id", id).put("duplicate", false).put("mode", mode))
                     }
-                    val samples = record.optJSONObject("stateSeries")?.optJSONArray("samples")
-                    val measured = samples?.let { rows -> (0 until rows.length()).map { rows.getJSONObject(it) }.first { it.getString("at") == at }.getLong("durationMs") } ?: record.getLong("durationMs")
-                    assertEquals(if (index == 0) 0L else 30000L, measured)
-                    expected.put(JSONObject().put("id", id).put("duplicate", duplicate).put("mode", mode))
+                    // Time is measured independently of the frame. Check the frame's WAL effects first.
+                    pipeline.recordDuration(windows, config, sample)
+                    waitUntil { ConnectionGuard.processing.get() == 0 }
                     sequence++
                 }
+                pipeline.flushActivity()
+                waitUntil { ConnectionGuard.processing.get() == 0 }
             } finally { settings.enabled = false; waitUntil { !pipeline.isBusy() }; pipeline.close() }
         }
         for (mode in listOf("off", "exact", "conservative", "balanced", "aggressive")) run(mode, true, listOf(240, 240, 239, 20))
         run("balanced", false, listOf(240, 240, 240))
         assertEquals(0L, context.queue().inventory().reservedOcrBytes)
-        assertEquals(0L, context.queue().inventory().reservedOcrBytes)
+        assertEquals(14, expected.length())
+        val sessions = context.queue().syncIds(limit = 100).map { context.queue().capture(it)!! }
+            .filter { it.getString("source") == "activity" }
+        assertEquals(List(5) { 30_000L } + List(6) { 60_000L }, sessions.map { it.getLong("durationMs") }.sorted())
+        assertEquals((sequence - 6) * 30_000L, sessions.sumOf { it.getLong("durationMs") })
+        for (session in sessions) {
+            ids += session.getString("id")
+            assertFalse(session.has("ocrText"))
+            assertNull(context.queue().image(session.getString("id")))
+        }
+        assertEquals(expected.length() + sessions.size, context.queue().depth())
         val upload = settings.read()
         UploadWorker.schedule(context, upload, true)
         waitUntil { context.queue().pendingSync().count == 0 }
+        assertEquals(0L, context.queue().inventory().reservedOcrBytes)
         val client = CaptureRecordClient(upload, settings.deviceId)
+        for (session in sessions) {
+            val remote = client.detail(session.getString("id"))
+            assertFalse(CapturePreview.hasImage(remote))
+            assertEquals("", remote.getString("ocrText"))
+            assertEquals(session.getLong("durationMs"), remote.getLong("durationMs"))
+        }
         for (index in 0 until expected.length()) {
             val item = expected.getJSONObject(index); val record = client.detail(item.getString("id"))
             assertEquals(!item.getBoolean("duplicate"), CapturePreview.hasImage(record))
-            if (item.getBoolean("duplicate")) assertEquals("", record.getString("ocrText"))
+            assertEquals(0L, record.getLong("durationMs"))
         }
         File(context.filesDir, "dedupe-cross-result.json").writeText(JSONObject().put("deviceId", settings.deviceId)
             .put("records", expected).put("generatedOnly", true).toString())

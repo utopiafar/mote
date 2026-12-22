@@ -38,6 +38,10 @@ class PowerOptimizationInstrumentedTest {
             drawText("合成测试 阅读记录", 24f, 170f, paint)
         }
     }
+    private fun awaitActivityDrain() {
+        val end = System.currentTimeMillis() + 30_000
+        while (ConnectionGuard.processing.get() != 0) { check(System.currentTimeMillis() < end); Thread.sleep(50) }
+    }
     private fun awaitPipeline(pipeline: CapturePipeline) {
         val end = System.currentTimeMillis() + 30_000
         while (pipeline.isBusy()) { check(System.currentTimeMillis() < end); Thread.sleep(50) }
@@ -59,12 +63,10 @@ class PowerOptimizationInstrumentedTest {
                 val page=context.queue().capturePage("2000-01-01T00:00:00Z","2100-01-01T00:00:00Z",limit=60,source=source).getJSONArray("items")
                 (0 until page.length()).map { context.queue().capture(page.getJSONObject(it).getString("id"))!! }
             }
-            assertEquals(settings.message(), 3, records.sumOf { it.optJSONObject("stateSeries")?.optJSONArray("samples")?.length() ?: 1 })
+            assertEquals(settings.message(), 1, records.sumOf { it.optJSONObject("stateSeries")?.optJSONArray("samples")?.length() ?: 1 })
             assertEquals(1, records.count { it.getString("source") == "screen" })
-            records.filter { it.getString("source") == "activity" }.forEach {
-                assertFalse(it.has("imageBase64")); assertFalse(it.has("ocrText"))
-                assertEquals("none", it.getJSONObject("privacy").getString("mode"))
-            }
+            assertTrue("No metadata or activity placeholders", records.none { it.getString("source") == "activity" })
+            assertEquals(1, context.queue().inventory().images)
             assertEquals(firstCalls, diagnostics.getLong("ocrCalls", 0))
             assertEquals(firstSkips + 2, diagnostics.getLong("earlySkippedFrames", 0))
             assertEquals("", records.single { it.getString("source") == "screen" }.getString("ocrText"))
@@ -74,6 +76,7 @@ class PowerOptimizationInstrumentedTest {
             // A different full window identity must not reuse even identical pixels.
             pipeline.submit(bitmap(), windows.copy(packages = setOf("fixture.reader", "fixture.overlay")), next); awaitPipeline(pipeline)
             assertEquals(firstCalls, diagnostics.getLong("ocrCalls", 0))
+            assertEquals(3, context.queue().inventory().images)
         } finally {
             settings.enabled = false; pipeline.close()
             // A transport batch deliberately excludes pixels after a metadata window.
@@ -140,7 +143,7 @@ class PowerOptimizationInstrumentedTest {
     @Test fun pageOnlyForegroundSamplesPreserveMeasuredTimeWithoutImagesOrOcr() {
         val settings = Settings(context); val original = settings.read()
         val config = original.copy(server = "", token = "", syncMode = "manual", intervalSeconds = 15,
-            metadataEnabled = false, masks = "", excludedPackages = "", uiPageMode = "page_only",
+            metadataEnabled = false, masks = "", excludedPackages = "", uiPageMode = "ui_preferred",
             appCollectionRules = AppCollectionRules.CONTENT_DEFAULT, chargingOnly = false, batteryPauseBelowPct = 0)
         val pipeline = CapturePipeline(context) { }
         val queued = mutableListOf<String>()
@@ -151,16 +154,23 @@ class PowerOptimizationInstrumentedTest {
                 pipeline.submitPageActivity(windows, config, java.time.Instant.parse("2026-10-05T00:00:00Z").plusSeconds(index * 15L).toString(), index * 15_000L)
                 awaitPipeline(pipeline)
             }
+            assertEquals(0, context.queue().depth())
+            pipeline.pause("generated pause")
+            awaitActivityDrain()
             val page = context.queue().capturePage("2026-10-05T00:00:00Z", "2026-10-05T01:00:00Z", limit = 60, source = "activity").getJSONArray("items")
             val records = (0 until page.length()).map { context.queue().capture(page.getJSONObject(it).getString("id"))!! }.filter { it.optString("appId") == "generated.page.fixture" }
             queued.addAll(records.map { it.getString("id") }); assertTrue(records.isNotEmpty())
             val samples = records.flatMap { record -> record.optJSONObject("stateSeries")?.getJSONArray("samples")?.let { series -> (0 until series.length()).map(series::getJSONObject) } ?: listOf(record) }
-            assertEquals(listOf(0L, 15_000L, 15_000L), samples.map { it.getLong("durationMs") }.sorted())
+            assertEquals(listOf(30_000L), samples.map { it.getLong("durationMs") })
+            assertEquals("2026-10-05T00:00:30Z", records.single().getString("capturedAt"))
             for (record in records) { assertEquals("activity", record.getString("source")); assertFalse(record.has("ocrText")); assertFalse(record.has("imageMime")); assertNull(context.queue().image(record.getString("id"))) }
-            pipeline.pause("generated pause")
-            pipeline.submitPageActivity(WindowSnapshot(setOf("generated.page.afterpause"), "generated.page.afterpause", true), config, "2026-10-05T00:01:00Z", 60_000); awaitPipeline(pipeline)
+            val resumed = WindowSnapshot(setOf("generated.page.afterpause"), "generated.page.afterpause", true)
+            pipeline.submitPageActivity(resumed, config, "2026-10-05T00:01:00Z", 60_000); awaitPipeline(pipeline)
+            assertEquals(1, context.queue().depth())
+            pipeline.submitPageActivity(resumed, config, "2026-10-05T00:01:05Z", 65_000); awaitPipeline(pipeline)
+            pipeline.flushActivity(); awaitActivityDrain()
             val after = context.queue().capturePage("2026-10-05T00:01:00Z", "2026-10-05T00:02:00Z", limit = 60, source = "activity").getJSONArray("items")
-            assertEquals(1, after.length()); queued.add(after.getJSONObject(0).getString("id")); assertEquals(0L, after.getJSONObject(0).getLong("durationMs"))
+            assertEquals(1, after.length()); queued.add(after.getJSONObject(0).getString("id")); assertEquals(5_000L, after.getJSONObject(0).getLong("durationMs"))
         } finally { settings.enabled = false; pipeline.close(); queued.distinct().forEach { context.queue().removeGeneratedRecord(it) }; settings.save(original) }
     }
     @Test fun retiredStoredModelControlsAreRemovedWithoutChangingPrivacyConsent() {

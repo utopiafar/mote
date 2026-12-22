@@ -41,7 +41,10 @@ class CaptureAccessibilityService : AccessibilityService() {
     private val systemOwnerCache = linkedMapOf<String, Boolean>()
     @Volatile private var fallbackIntervalMs = 30_000L
     private val screenReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: android.content.Context, intent: android.content.Intent) { refreshSchedule() }
+        override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+            if (intent.action == android.content.Intent.ACTION_SCREEN_OFF) pipeline?.flushActivity()
+            refreshSchedule()
+        }
     }
     private var lastScreenshotRequestMs: Long? = null
     private var inFlight = false
@@ -103,12 +106,16 @@ class CaptureAccessibilityService : AccessibilityService() {
             while(activityClasses.size>256)activityClasses.remove(activityClasses.keys.first())
             val activity = className.takeIf { declared }
             val changed = app != pagePackage || activity != null && activity != pageActivity
-            if (app != pagePackage) pageActivity = ""
+            if (app != pagePackage) {
+                pipeline?.foregroundChanged(app)
+                pageActivity = ""
+            }
             pagePackage = app
             if (activity != null) pageActivity = activity
             if (changed) {
                 configurationGeneration++; privacyGeneration.bump(); inFlight = false
-                pageMerge.reset(); semanticDedupe.reset()
+                // Never carry mergeable fragments across windows. Committed signatures survive.
+                pageMerge.reset()
                 val now = android.os.SystemClock.elapsedRealtime()
                 scheduler.onPageChanged(now)
                 handler.removeCallbacks(tick)
@@ -117,6 +124,7 @@ class CaptureAccessibilityService : AccessibilityService() {
         }
     }
     override fun onInterrupt() {
+        pipeline?.flushActivity()
         if (!destroyed) stateWorker.execute { runCatching { Settings(this).status("permission_required", MoteI18n.text("无障碍服务中断，检查系统设置")) } }
     }
     private fun isSystemOwned(packageName: String?): Boolean {
@@ -268,16 +276,17 @@ class CaptureAccessibilityService : AccessibilityService() {
             runCatching { SupportEvents.runtime(this).captureDecision(windowCounts.first, windowCounts.second, windowCounts.third, restricted, snapshot.trustworthy, snapshot.foreground != null, protected, mode) }
             lastDecision = decision; lastDecisionAt = now
         }
-        if (snapshot.packages.any { it in effectiveExcluded } || snapshot.imePackages.any { it in effectiveExcluded }) return
+        if (snapshot.packages.any { it in effectiveExcluded } || snapshot.imePackages.any { it in effectiveExcluded }) {
+            pipeline?.flushActivity()
+            return
+        }
         val privacyGen = privacyGeneration.current()
         val sample = CaptureObservation(contentCurrent = { privacyGeneration.isCurrent(privacyGen) })
         val generation = configurationGeneration
-        if(CapturePipeline.allows(config,snapshot,AppCollectionChannel.DURATION)) {
-            ConnectionGuard.processing.incrementAndGet()
-            try {pageWorker.execute {
-                try {runCatching {pipeline?.recordDuration(snapshot,config,sample){captureValid(snapshot,config,generation)}}}
-                finally {ConnectionGuard.processing.decrementAndGet()}
-            }} catch(_:java.util.concurrent.RejectedExecutionException){ConnectionGuard.processing.decrementAndGet()}
+        if (CapturePipeline.allows(config, snapshot, AppCollectionChannel.DURATION)) {
+            pipeline?.recordDuration(snapshot, config, sample) { captureValid(snapshot, config, generation) }
+        } else {
+            pipeline?.flushActivity()
         }
         if (mode == AppCollectionMode.ACTIVITY || mode == AppCollectionMode.OFF) return
         if (!pipeline!!.canCapture(config, snapshot)) return
@@ -420,7 +429,8 @@ class CaptureAccessibilityService : AccessibilityService() {
                 } finally { @Suppress("DEPRECATION") root.recycle() }
                 localSnapshot=read.snapshot
                 val excluded = CapturePolicySync.mergeExcludedPackages(PrivacyRules.exclusions(config.excludedPackages), centralPolicy)
-                RawUiTree.serialize(read.root, appId, excluded)?.let { details.put("rawUiTree", it) }
+                val structured = CapturePipeline.allows(config, snapshot, AppCollectionChannel.STRUCTURED)
+                if (structured) RawUiTree.serialize(read.root, appId, excluded)?.let { details.put("rawUiTree", it) }
                 emptyTree = read.root == null || read.snapshot.getJSONArray("nodes").length() == 0
                 largestMediaAreaRatio = AdaptiveScreenshotPolicy.largestMediaAreaRatio(read.root, read.viewport)
                 pageTruncated = read.truncated
@@ -430,7 +440,7 @@ class CaptureAccessibilityService : AccessibilityService() {
                 @Suppress("DEPRECATION") current?.recycle()
                 if(!sameWindow) { outcome = UiPageOutcome.STATE_CHANGED; return@execute }
                 val allText=read.snapshot.getJSONArray("nodes").let{nodes->(0 until nodes.length()).flatMap{i->val n=nodes.getJSONObject(i);listOf(n.optString("text"),n.optString("description"))}.filter { it.isNotBlank() }.joinToString("\n")}
-                if (!CapturePipeline.allows(config, snapshot, AppCollectionChannel.STRUCTURED)) return@execute
+                if (!structured) return@execute
                 val initialGate = UploadGate.review(config.uploadGate) { allText }
                 if (initialGate == "drop") {
                     outcome = UiPageOutcome.PRIVACY_REJECTED
@@ -461,11 +471,12 @@ class CaptureAccessibilityService : AccessibilityService() {
                 }
                 if (candidatePages.isEmpty()) return@execute
                 val context = "$generation:$appId"
-                val semanticContext = "$generation:$appId:$activity"
                 // Merge Layer-1 fragments BEFORE UploadGate review so cross-fragment text is reviewed
                 // and held fragments can never be merged into a later reviewHeld=false record.
                 val finalPages = if (isLayer2Fallback) candidatePages else candidatePages.map { pageMerge.merge(it, context) }
-                structuredTextChars = minOf(allText.length, finalPages.sumOf { UiPageRules.text(it).length })
+                // A prior merged body cannot make the current viewport readable.
+                structuredTextChars = minOf(AdaptiveScreenshotPolicy.effectiveTextChars(allText),
+                    candidatePages.sumOf { AdaptiveScreenshotPolicy.effectiveTextChars(UiPageRules.text(it)) })
                 pageTruncated = pageTruncated || finalPages.any { it.optBoolean("truncated") }
                 val pageGate = UploadGate.review(config.uploadGate) { finalPages.joinToString("\n") { UiPageRules.text(it) } }
                 val effectiveGate = when {
@@ -480,13 +491,13 @@ class CaptureAccessibilityService : AccessibilityService() {
                 }
                 val reviewHeld = effectiveGate == "hold"
                 if (read.snapshot.optBoolean("ocrSafe") && CapturePipeline.allows(config, snapshot, AppCollectionChannel.SCREENSHOT) &&
-                    !AdaptiveScreenshotPolicy.sufficient(structuredTextChars, pageTruncated, emptyTree, largestMediaAreaRatio, centralPolicy)) {
+                    (sample.screenshotFallback || !AdaptiveScreenshotPolicy.sufficient(structuredTextChars, pageTruncated, emptyTree, largestMediaAreaRatio, centralPolicy))) {
                     pageMerge.reset()
                     return@execute
                 }
                 outcome=UiPageOutcome.EXTRACTED
                 for (page in finalPages) {
-                    if (isLayer2Fallback && !reviewHeld && semanticDedupe.isDuplicate(semanticContext, appId, page)) continue
+                    if (!reviewHeld && semanticDedupe.isDuplicate(activity, appId, page)) continue
                     val privacy = org.json.JSONObject().put("excluded",false).put("redacted",true).put("mode","local").put("collection","content")
                         .apply { if (reviewHeld) put("reason", "upload review pending") }
                     val event=org.json.JSONObject().put("id",java.util.UUID.randomUUID().toString()).put("deviceId",settings.deviceId)
@@ -499,11 +510,8 @@ class CaptureAccessibilityService : AccessibilityService() {
                     queue().enqueue(event, null, reviewHeld)
                     queued++
                     if (valid() && !reviewHeld) {
-                        if (isLayer2Fallback) {
-                            semanticDedupe.accepted(semanticContext, appId, page)
-                        } else {
-                            pageMerge.accepted(page, context)
-                        }
+                        semanticDedupe.accepted(activity, appId, page)
+                        if (!isLayer2Fallback) pageMerge.accepted(page, context)
                     }
                 }
                 outcome=UiPageOutcome.CAPTURED
@@ -544,15 +552,14 @@ class CaptureAccessibilityService : AccessibilityService() {
                             truncated = pageTruncated,
                             emptyTree = emptyTree,
                             largestMediaAreaRatio = largestMediaAreaRatio,
-                            lastScreenshotAgeMs = lastAgeMs
+                            lastScreenshotAgeMs = lastAgeMs,
+                            screenshotFallback = sample.screenshotFallback
                         ),
                         centralPolicy
                     )
                     if (screenshotDecision.takeScreenshot) {
-                        if (screenshotDecision.takeScreenshot) {
-                            lastScreenshotByPage[pageKey] = nowMs
-                            while (lastScreenshotByPage.size > 32) lastScreenshotByPage.remove(lastScreenshotByPage.keys.first())
-                        }
+                        lastScreenshotByPage[pageKey] = nowMs
+                        while (lastScreenshotByPage.size > 32) lastScreenshotByPage.remove(lastScreenshotByPage.keys.first())
                         captureScreen(snapshot, config, sample.copy(nodes = localSnapshot, rawMetadata = rawMetadata,
                             screenshotFallback = true))
                     }

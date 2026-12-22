@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AccessibilityEventProjectionTest {
+    @Test fun androidDefaultsSurvivePartialAndLegacyCentralPolicies() {
+        val scheduler = AccessibilityCaptureScheduler()
+        scheduler.onPageChanged(0)
+        assertEquals(1_200L, scheduler.nextDelayMs(0, 30_000))
+        scheduler.onSampleStarted(1_200, 30_000)
+        scheduler.onScroll(1_300)
+        assertTrue(scheduler.isScrolling(2_799))
+        assertFalse(scheduler.isScrolling(2_800))
+        assertFalse(scheduler.canSampleNow(4_199))
+        assertTrue(scheduler.canSampleNow(4_200))
+
+        fun parsed(cadence: org.json.JSONObject) = CapturePolicySync.parsePolicyEnvelope(
+            org.json.JSONObject().put("policy", org.json.JSONObject().put("captureCadence", cadence))
+        ).captureCadence
+        val expected = CaptureCadenceConfig(1_200, 1_500, 3_000, screenshotMinIntervalMs = 23_000)
+        val value = org.json.JSONObject().put("screenshotMinIntervalMs", 23_000)
+        assertEquals(expected, parsed(value))
+        value.put("textSettleMs", 600).put("textScrollDebounceMs", 800).put("textCooldownMs", 1000)
+        assertEquals(expected, parsed(value))
+        assertEquals(CaptureCadenceConfig(600, 800, 4_000, 23_000), parsed(value.put("textCooldownMs", 4_000)))
+    }
+
     @Test fun eventDrivenSchedulerEnforcesSettleScrollDebounceCooldownAndFallback() {
         val scheduler = AccessibilityCaptureScheduler(
             settleDelayMs = 1_200L,

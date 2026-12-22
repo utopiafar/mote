@@ -61,12 +61,18 @@ public class ExternalFixtureActivity extends android.app.Activity {
         } else if ("empty".equals(scene)) {
             android.widget.TextView text = new android.widget.TextView(this);
             text.setText("Generated page without structured article or product fields");text.setTextSize(24f);text.setTextColor(android.graphics.Color.BLACK);content.addView(text);
-        } else {
+        } else if (!"canvas".equals(scene)) {
             for (int index=0;index<10;index++) {
                 android.widget.TextView text = new android.widget.TextView(this);
                 text.setText("MOTE GENERATED FIXTURE " + index + "\nOnly synthetic content. No personal data.");
                 text.setTextSize(20f);text.setTextColor(android.graphics.Color.BLACK);content.addView(text);
             }
+        }
+        if ("canvas".equals(scene) || getIntent().getBooleanExtra("pageImage", false)) {
+            android.widget.ImageView image = new android.widget.ImageView(this);
+            image.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            image.setBackgroundColor(android.graphics.Color.BLUE);
+            content.addView(image, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
         }
         setContentView(content);
     }

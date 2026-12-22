@@ -8,7 +8,8 @@ internal data class AdaptiveScreenshotInput(
     val truncated: Boolean,
     val emptyTree: Boolean,
     val largestMediaAreaRatio: Double,
-    val lastScreenshotAgeMs: Long? = null
+    val lastScreenshotAgeMs: Long? = null,
+    val screenshotFallback: Boolean = false
 )
 
 internal data class AdaptiveScreenshotDecision(
@@ -18,6 +19,12 @@ internal data class AdaptiveScreenshotDecision(
 
 // Normal collection commits one representation; only calibration may capture both.
 internal object AdaptiveScreenshotPolicy {
+    private const val DENSE_TEXT_CHARS = 120
+
+    /** Count visible signal, without whitespace, decoration or repeated accessibility labels. */
+    fun effectiveTextChars(text: String): Int = text.lineSequence().map { it.trim() }.distinct()
+        .sumOf { line -> line.count(Char::isLetterOrDigit) }
+
     private val MEDIA_SURFACE_SIMPLE_NAMES = setOf(
         "ImageView",
         "AppCompatImageView",
@@ -33,10 +40,13 @@ internal object AdaptiveScreenshotPolicy {
         val viewportArea = (viewport.right - viewport.left).toDouble() * (viewport.bottom - viewport.top).toDouble()
         if (viewportArea <= 0.0) return 0.0
         var maxRatio = 0.0
-        fun walk(node: AxNode, depth: Int) {
-            if (depth > 32 || !node.visibleToUser || node.bounds.isEmpty || !viewport.intersects(node.bounds)) return
+        fun walk(node: AxNode, depth: Int): Int {
+            if (depth > 32 || !node.visibleToUser || node.bounds.isEmpty || !viewport.intersects(node.bounds)) return 0
+            val chars = node.text.count(Char::isLetterOrDigit) + node.children.sumOf { walk(it, depth + 1) }
             val simple = node.className.substringAfterLast('.')
-            if (simple in MEDIA_SURFACE_SIMPLE_NAMES) {
+            // A readable article in a full-screen WebView is not a blind canvas. Nested images
+            // still contribute independently, as do WebViews exposing only sparse controls.
+            if (simple in MEDIA_SURFACE_SIMPLE_NAMES && !(simple == "WebView" && chars >= DENSE_TEXT_CHARS)) {
                 val left = maxOf(node.bounds.left, viewport.left)
                 val top = maxOf(node.bounds.top, viewport.top)
                 val right = minOf(node.bounds.right, viewport.right)
@@ -47,7 +57,7 @@ internal object AdaptiveScreenshotPolicy {
                     if (ratio > maxRatio) maxRatio = ratio
                 }
             }
-            for (child in node.children) walk(child, depth + 1)
+            return chars
         }
         walk(root, 0)
         return maxRatio
@@ -61,11 +71,17 @@ internal object AdaptiveScreenshotPolicy {
         if (input.outcome in setOf(UiPageOutcome.EXTRACTED, UiPageOutcome.CAPTURED, UiPageOutcome.SAVE_FAILED)) {
             return AdaptiveScreenshotDecision(false, "structured_sufficient")
         }
+        if (input.outcome == UiPageOutcome.EMPTY && !input.screenshotFallback &&
+            input.structuredTextChars >= DENSE_TEXT_CHARS && sufficient(input.structuredTextChars,
+                input.truncated, input.emptyTree, input.largestMediaAreaRatio, policy)) {
+            return AdaptiveScreenshotDecision(false, "structured_sufficient")
+        }
         val adaptive = policy.adaptiveScreenshot
         val ageMs = input.lastScreenshotAgeMs
         if (ageMs != null && ageMs < maxOf(1_000L, policy.captureCadence.screenshotMinIntervalMs)) {
             return AdaptiveScreenshotDecision(false, "screenshot_cooldown")
         }
+        if (input.screenshotFallback) return AdaptiveScreenshotDecision(true, "explicit_fallback")
         if (input.emptyTree) {
             return AdaptiveScreenshotDecision(true, "empty_tree")
         }

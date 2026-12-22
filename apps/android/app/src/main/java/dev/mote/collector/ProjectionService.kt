@@ -21,6 +21,7 @@ class ProjectionService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var settings: Settings
     private var pipeline: CapturePipeline? = null
+    private var lastForeground: String? = null
     private var captureOwner: CaptureControllers? = null
     private data class Prepared(val settings: Settings, val config: CollectorConfig, val owner: CaptureControllers, val pipeline: CapturePipeline)
     private var projection: MediaProjection? = null
@@ -82,6 +83,10 @@ class ProjectionService : Service() {
             }
             try {
                 val windows = ForegroundApps.snapshot(this@ProjectionService)
+                if (windows.foreground != lastForeground) {
+                    pipeline?.foregroundChanged(windows.foreground)
+                    lastForeground = windows.foreground
+                }
                 if (pending != null && (pending!!.windows != windows || CapturePipeline.policy(c, windows) != AppCollectionMode.CONTENT)) {
                     clearPending(); pausePipeline(MoteI18n.text("窗口已变化，丢弃未读取屏幕帧"))
                 }

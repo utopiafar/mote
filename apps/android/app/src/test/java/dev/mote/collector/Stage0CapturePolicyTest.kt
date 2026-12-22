@@ -34,6 +34,29 @@ class Stage0CapturePolicyTest {
             assertFalse(AdaptiveScreenshotPolicy.decide(value, policy.copy(adaptiveScreenshot = AdaptiveScreenshotConfig(enabled = false))).takeScreenshot)
         }
     }
+    @Test fun denseWebArticlesSuppressAutomaticShotsWithoutHidingNestedMediaOrExplicitFallback() {
+        val view = AxBounds(0, 0, 100, 100)
+        val text = AxNode("fixture", "android.widget.TextView", text = "阅读".repeat(60), bounds = view)
+        val web = AxNode("fixture", "android.webkit.WebView", bounds = view, children = listOf(text))
+        val media = text.copy(className = "android.widget.ImageView", text = "")
+        assertEquals(120, AdaptiveScreenshotPolicy.effectiveTextChars(text.text))
+        assertEquals(2, AdaptiveScreenshotPolicy.effectiveTextChars("  支 付\n  支 付\n" + " … ".repeat(200)))
+        assertEquals(0.0, AdaptiveScreenshotPolicy.largestMediaAreaRatio(web, view), 0.0)
+        assertEquals(1.0, AdaptiveScreenshotPolicy.largestMediaAreaRatio(web.copy(children = emptyList()), view), 0.0)
+        assertEquals(1.0, AdaptiveScreenshotPolicy.largestMediaAreaRatio(web.copy(children = listOf(text, media)), view), 0.0)
+        val dense = input(chars = 120)
+        fun take(value: AdaptiveScreenshotInput) = AdaptiveScreenshotPolicy.decide(value, policy).takeScreenshot
+        assertFalse(take(dense))
+        assertTrue(take(dense.copy(truncated = true)))
+        assertTrue(take(dense.copy(largestMediaAreaRatio = 0.8)))
+        val fallback = dense.copy(screenshotFallback = true)
+        assertTrue(take(fallback))
+        assertFalse(take(fallback.copy(outcome = UiPageOutcome.PRIVACY_REJECTED)))
+        assertFalse(take(fallback.copy(outcome = UiPageOutcome.CAPTURED)))
+        assertFalse(take(fallback.copy(lastScreenshotAgeMs = 10)))
+        assertFalse(take(fallback.copy(screenshotsSelected = false)))
+    }
+
     @Test fun lowInformationPagesFallBackOnlyBeforeStructuredCommit() {
         assertTrue(AdaptiveScreenshotPolicy.decide(input(), policy).takeScreenshot)
         assertTrue(AdaptiveScreenshotPolicy.decide(input(chars = 15), policy).takeScreenshot)

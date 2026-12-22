@@ -344,33 +344,106 @@ internal object SemanticTreeBuilder {
 }
 
 /**
- * Exact normalized outline hash deduplicator for Layer-2 fallback pages.
- * Never uses heuristic stripping of timestamps/numbers/battery text; system chrome is already
- * excluded upstream via OS window boundaries.
+ * Recently committed pages across window changes. Keep only bounded signatures, never page JSON.
+ * A hit updates recency but cannot extend the lifetime of the original durable observation.
  */
-internal class SemanticTreeDedupe {
-    private var lastContext: String? = null
-    private var lastHash: String? = null
+internal class SemanticTreeDedupe(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
+    private val apps = LinkedHashMap<String, MutableList<Signature>>(32, 0.75f, true)
+    private val whitespace = Regex("""\s+""")
 
-    fun hash(appId: String, page: JSONObject): String {
-        val activity = page.optString("activity")
-        val status = page.optString("status")
-        val truncated = page.optBoolean("truncated")
-        val text = UiPageRules.text(page)
-        return SourceRules.hash("$appId\u0000$activity\u0000$status\u0000$truncated\u0000$text")
+    private class Signature(
+        val context: String, val hash: String, val length: Int, val lines: Int,
+        val bigrams: IntArray, val acceptedAt: Long
+    ) {
+        fun covers(next: Signature): Boolean {
+            if (context != next.context) return false
+            if (hash == next.hash) return true
+            // Short values, appended messages and growing article bodies are new evidence.
+            if (bigrams.isEmpty() || next.bigrams.isEmpty() || next.lines > lines ||
+                next.length > length + 2 || next.length * 4 < length * 3) return false
+            var i = 0
+            var j = 0
+            var common = 0
+            while (i < bigrams.size && j < next.bigrams.size) {
+                when {
+                    bigrams[i] < next.bigrams[j] -> i++
+                    bigrams[i] > next.bigrams[j] -> j++
+                    else -> { common++; i++; j++ }
+                }
+            }
+            val added = next.bigrams.size - common
+            // Allow a clipped subset or a small badge change. A long page must not dilute a
+            // genuinely new sentence into an apparently excellent Jaccard score.
+            // Clipping the leading edge can create one new pair at the join with a role label.
+            val subset = next.length < length && added <= 1 && common * 100 >= next.bigrams.size * 98
+            return subset || added <= 4 && common * 10 >= (bigrams.size + added) * 9
+        }
     }
 
-    fun isDuplicate(context: String, appId: String, page: JSONObject): Boolean =
-        lastContext == context && lastHash == hash(appId, page)
-
-    fun accepted(context: String, appId: String, page: JSONObject) {
-        lastContext = context
-        lastHash = hash(appId, page)
+    private fun bigrams(text: String): IntArray {
+        if (text.length < 48) return IntArray(0)
+        val pairs = IntArray(text.length - 1) { (text[it].code shl 16) or text[it + 1].code }
+        pairs.sort()
+        var size = 0
+        for (pair in pairs) {
+            if (size == 0 || pair != pairs[size - 1]) {
+                if (size == MAX_BIGRAMS) return IntArray(0) // Very diverse pages use exact matches only.
+                pairs[size++] = pair
+            }
+        }
+        return pairs.copyOf(size)
     }
 
-    fun reset() {
-        lastContext = null
-        lastHash = null
+    private fun signature(context: String, page: JSONObject, now: Long): Signature {
+        val obj = page.getJSONArray("objects").getJSONObject(0)
+        val fields = obj.getJSONArray("fields")
+        val identity = JSONArray(listOf(context, page.getString("activity"), page.getString("appVersion"),
+            page.getString("adapterId"), page.getString("adapterVersion"), obj.getString("kind"),
+            page.getString("status"), page.getBoolean("truncated")))
+        for (i in 0 until fields.length()) {
+            val field = fields.getJSONObject(i)
+            val name = field.getString("name")
+            val values = field.getJSONArray("values")
+            val source = values.getJSONObject(0).getString("source")
+            identity.put(name).put(source)
+            // Small edits to a named identity, price or state are meaningful even on a long page.
+            if (name in EXACT_FIELDS || (0 until values.length()).any { values.getJSONObject(it).getString("source") == "state" }) {
+                identity.put(values)
+            }
+        }
+        val raw = UiPageRules.text(page)
+        val normalized = raw.replace(whitespace, " ").trim()
+        return Signature(SourceRules.hash(identity.toString()), SourceRules.hash(normalized),
+            normalized.length, raw.count { it == '\n' }, bigrams(normalized), now)
+    }
+
+    @Synchronized fun isDuplicate(context: String, appId: String, page: JSONObject): Boolean {
+        val recent = apps[appId] ?: return false
+        val now = nowMs()
+        recent.removeAll { now - it.acceptedAt !in 0 until TTL_MS }
+        if (recent.isEmpty()) { apps.remove(appId); return false }
+        val next = signature(context, page, now)
+        val index = recent.indexOfLast { it.covers(next) }
+        if (index < 0) return false
+        recent.add(recent.removeAt(index))
+        return true
+    }
+
+    @Synchronized fun accepted(context: String, appId: String, page: JSONObject) {
+        val recent = apps.getOrPut(appId) { mutableListOf() }
+        recent.add(signature(context, page, nowMs()))
+        if (recent.size > MAX_PAGES) recent.removeAt(0)
+        if (apps.size > MAX_APPS) apps.remove(apps.keys.first())
+    }
+
+    @Synchronized fun reset() = apps.clear()
+
+    private companion object {
+        val EXACT_FIELDS = setOf("item_id", "url", "title", "price", "amount")
+        const val MAX_APPS = 32
+        const val MAX_PAGES = 16
+        const val MAX_BIGRAMS = 2048
+        const val TTL_MS = 5 * 60_000L
     }
 }
 
