@@ -258,7 +258,7 @@ class MoteNavigationIcon(context: Context, kind: String, private val active: Boo
 }
 
 /** The phone home keeps Ask and the quick records in the thumb zone; management and detail pages have no persistent tabs. */
-class MotePrimaryNavigation(private val activity: Activity, private val onSelect: (MotePrimaryTab) -> Unit) : LinearLayout(activity) {
+class MotePrimaryNavigation(private val activity: Activity, private val onSelect: (MotePrimaryTab) -> Unit) : NativeDockedNavigation(activity) {
     private var selected = MotePrimaryTab.HOME
     private var hasDraft = false
     private var navigationBarInset = 0
@@ -266,14 +266,10 @@ class MotePrimaryNavigation(private val activity: Activity, private val onSelect
     private lateinit var recordLabel: TextView
     init { setWillNotDraw(false); refreshPresentation() }
     /** The dock surface owns its own bottom inset instead of leaving a background strip below it. */
-    fun navigationBarInset(value: Int) {
+    override fun navigationBarInset(value: Int) {
         if (navigationBarInset == value) return
         navigationBarInset = value
         applyDockPadding()
-    }
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        if (changedView === this) (parent as? NativeAppShell)?.navigationVisibilityChanged()
     }
     private fun applyDockPadding() {
         setPadding(activity.moteDp(16), activity.moteDp(12), activity.moteDp(16), activity.moteDp(24) + navigationBarInset)
@@ -283,7 +279,7 @@ class MotePrimaryNavigation(private val activity: Activity, private val onSelect
         val line = Paint().apply { color = NativeColorRole.HAIR.color(); strokeWidth = resources.displayMetrics.density }
         canvas.drawLine(0f, 0f, width.toFloat(), 0f, line)
     }
-    fun refreshPresentation() {
+    override fun refreshPresentation() {
         removeAllViews()
         orientation = VERTICAL; isBaselineAligned = false
         // H02: a full-width Ask capsule, then the ink record action and the two icon-only capture entries.

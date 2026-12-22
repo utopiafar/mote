@@ -16,13 +16,13 @@ fun View.moteInsets(topBar: Boolean = false) {
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
             val ime = insets.getInsets(WindowInsets.Type.ime())
             // Target 35+ draws edge-to-edge: adjustResize alone does not move content above the keyboard.
-            val keyboard = maxOf(0, ime.bottom - bars.bottom)
             val topInset = if (topBar) TabFrame.topBarTop(bars.top, resources.displayMetrics.density) else bars.top
             val shell = view as? NativeAppShell
             if (shell != null) {
                 shell.systemBars(bars.left, topInset, bars.right, bars.bottom)
-                shell.keyboard(keyboard)
+                shell.keyboard(ime.bottom)
             } else {
+                val keyboard = maxOf(0, ime.bottom - bars.bottom)
                 view.setPadding(left + bars.left, top + topInset, right + bars.right, bottom + bars.bottom + keyboard)
             }
         } else {

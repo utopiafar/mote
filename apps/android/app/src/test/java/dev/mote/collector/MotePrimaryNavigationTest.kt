@@ -1,6 +1,8 @@
 package dev.mote.collector
 
 import android.app.Activity
+import android.graphics.Insets
+import android.view.WindowInsets
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
@@ -44,6 +46,59 @@ class MotePrimaryNavigationTest {
     """.trimIndent()
 
     private fun catalog() = MoteNavCatalog.parse(authored)
+
+    @Config(sdk = [34, 35])
+    @Test fun tabDockAndSystemBarsReserveTheirHeightExactlyOnce() {
+        val shell = NativeAppShell(activity).apply { moteInsets() }
+        val page = View(activity)
+        val tabs = MoteTabBar(activity) {}
+        tabs.render(catalog().daily(), NavBadges(), "chat")
+        val chat = tabs.findViewWithTag<View>("local-tab:chat")
+        shell.content(page)
+        shell.navigation(tabs)
+        tabs.dockInsets(shell)
+        val height = 2000
+        fun layout() {
+            shell.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            shell.layout(0, 0, 1080, height)
+        }
+        fun inset(ime: Int, bar: Int = 54) {
+            shell.dispatchApplyWindowInsets(WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, 94, 0, bar))
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, ime)).build())
+            layout()
+        }
+        fun contentBottom() = (page.parent as View).top + page.bottom
+        inset(0)
+        val top = tabs.top
+        assertEquals(height, tabs.bottom)
+        assertEquals(top, contentBottom())
+        assertEquals(activity.moteDp(4) + 54, tabs.paddingBottom)
+        for (ime in listOf(800, 910, 0, 750)) {
+            inset(ime)
+            assertEquals(top, tabs.top)
+            assertEquals(height, tabs.bottom)
+            assertEquals(minOf(top, height - ime), contentBottom())
+        }
+        tabs.visibility = View.GONE
+        layout()
+        assertEquals(54, shell.paddingBottom)
+        assertEquals(height - 750, contentBottom())
+        inset(0)
+        assertEquals(height - 54, contentBottom())
+        inset(750)
+        tabs.visibility = View.VISIBLE
+        shell.refreshLayout()
+        layout()
+        assertEquals(0, shell.paddingBottom)
+        assertSame(chat, tabs.findViewWithTag<View>("local-tab:chat"))
+        assertEquals(top, tabs.top)
+        assertEquals(height - 750, contentBottom())
+        inset(750, 90)
+        assertEquals(height - 750, contentBottom())
+        assertEquals(height, tabs.bottom)
+    }
 
     @Test fun theShippedAssetIsTheSameAuthoredTable() {
         val shipped = MoteNavCatalog.fromAssets(RuntimeEnvironment.getApplication().assets)

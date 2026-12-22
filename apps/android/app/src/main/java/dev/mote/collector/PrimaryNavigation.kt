@@ -9,11 +9,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.ColorDrawable
-import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -163,7 +161,7 @@ internal val MoteNavItem.glyph: MoteGlyph
  * The phone bottom bar. Five or fewer entries come from the daily group of the
  * authored table; a stopped package removes its entries without leaving gaps.
  */
-internal class MoteTabBar(private val activity: Activity, private val onSelect: (MoteNavItem) -> Unit) : LinearLayout(activity) {
+internal class MoteTabBar(private val activity: Activity, private val onSelect: (MoteNavItem) -> Unit) : NativeDockedNavigation(activity) {
     private val row = LinearLayout(activity).apply { orientation = HORIZONTAL; isBaselineAligned = false; gravity = Gravity.CENTER }
     private val tabs = linkedMapOf<String, TabView>()
     private val divider = Paint()
@@ -216,19 +214,16 @@ internal class MoteTabBar(private val activity: Activity, private val onSelect: 
         tabs.forEach { (id, tab) -> tab.present(id == selectedId, badges) }
     }
 
-    /** The bar owns the navigation-bar inset; the shell must not add a second one. */
-    fun dockInsets(shell: NativeAppShell) {
-        val baseBottom = paddingBottom
-        setOnApplyWindowInsetsListener { view, insets ->
-            val bottom = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars()).bottom
-            else @Suppress("DEPRECATION") insets.systemWindowInsetBottom
-            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, baseBottom + bottom)
-            // Zero the shell's stored bottom inset too: a later presentation refresh
-            // re-applies the shell bars and must not add a second strip below the bar.
-            shell.systemBars(shell.paddingLeft, shell.paddingTop, shell.paddingRight, if (visibility == GONE) bottom else 0)
-            insets
-        }
+    override fun navigationBarInset(value: Int) {
+        setPadding(0, 0, 0, activity.moteDp(4) + value)
     }
+
+    override fun refreshPresentation() {
+        present()
+        invalidate()
+    }
+
+    fun dockInsets(shell: NativeAppShell) = shell.navigation(this)
 
     private inner class TabView(val item: MoteNavItem) : LinearLayout(activity) {
         private val icon = ImageView(activity).apply { setImageResource(item.glyph.drawable); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }

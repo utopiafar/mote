@@ -228,6 +228,8 @@ class MainActivity : MoteActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep the window full-height on Android 11–14. The shell consumes the raw IME inset.
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         restoreNavigation(savedInstanceState)
         registerGestureBack { popPageOrFinish() }
@@ -302,8 +304,7 @@ class MainActivity : MoteActivity() {
         }
         navigationCatalog = MoteNavCatalog.fromAssets(assets)
         tabBar = MoteTabBar(this) { item -> selectTab(item) }
-        root.footer(tabBar)
-        tabBar.dockInsets(root)
+        root.navigation(tabBar)
         localBadgeObserver = MoteLocalBadges.observe { handler.post { renderBadges() } }
         localLibraryBadge = MoteLocalBadges.register("library") { captureAttention }
         setContentView(root)
