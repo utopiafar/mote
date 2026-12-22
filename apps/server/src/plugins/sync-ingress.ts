@@ -64,7 +64,7 @@ function lanUrls(app:FastifyInstance):string[]{
   const address=app.server.address();
   if(!address||typeof address==='string')return [];
   const host=address.address;
-  if(host==='127.0.0.1'||host==='::1'||host==='::'||host==='localhost')return [];
+  if(host==='127.0.0.1'||host==='::1'||host==='localhost')return [];
   const urls:string[]=[];
   for(const entries of Object.values(networkInterfaces())){
     for(const entry of entries??[]){
