@@ -87,6 +87,19 @@ export const CONTEXT_TOOLS: [string,string,Record<string,Record<string,unknown>>
       contextFilters,
     ],
     [
+      "facts",
+      "Read one deterministic structured projection over an explicit window: spending (confirmed transactions and price-comparison groups), commitments (promises, todos and deadlines found in captured communication) or activity (measured per-app active duration and daily totals). This is a computed aggregate, never original text, and it cites nothing by itself. To quote an original, expand the returned evidenceIds with evidence; only IDs present in this result are valid discovery anchors, and an ID absent from the result must be discovered first. Omitting after/before reads the last 7 days. scannedFacts and truncated describe the bounded scan behind the numbers; a truncated scan is not proof of absence.",
+      {
+        domain: {type: 'string', required: true, enum: ['spending', 'commitments', 'activity'], description: 'Topic projection to compute'},
+        after: {type: 'string', description: 'Inclusive ISO timestamp lower bound; defaults to 7 days before before'},
+        before: {type: 'string', description: 'Exclusive ISO timestamp upper bound; defaults to now'},
+        deviceId: {type: 'string', description: 'Optional exact device identifier'},
+        appId: {type: 'string', description: 'Optional exact application identity discovered in evidence'},
+        limit: {type: 'integer', description: 'Maximum facts scanned, from 1 to 2000; default 500'},
+        topN: {type: 'integer', description: 'Maximum ranked groups returned, from 1 to 50; default 10'},
+      },
+    ],
+    [
       "devices",
       "List devices with their last stored healthReport and separately timestamped observed metadata. Reports may be stale or initialized from a first upload. lastCaptureAtAsReported is not the latest archived record, receivedAt is not a capture time, and reported status is not verified current status. This tool provides no evidence of archive completeness, absence of newer records, historical coverage gaps or user inactivity. Use timeline for archived records; metadata describes only its observedAt instant.",
       {},

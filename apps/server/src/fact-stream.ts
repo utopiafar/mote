@@ -107,6 +107,7 @@ export interface FactStreamQuery {
   readonly appIds?: readonly string[];
   readonly deviceId?: string;
   readonly platform?: string;
+  readonly sourceIds?: readonly string[];
   readonly timeMode?: FactTimeMode;
   readonly limit?: number;
 }
@@ -458,6 +459,10 @@ export class FactStreamReader {
       clauses.push(`json_extract(c.payload_json, '$.appId') IN (${placeholders})`);
       params.push(...args.appIds);
     }
+    if (args.sourceIds !== undefined) {
+      clauses.push(`COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(args.sourceIds));
+    }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const orderBy = mode === 'added'
       ? 'c.occurred_at ASC, c.id ASC'
@@ -472,6 +477,7 @@ export class FactStreamReader {
         after: args.after,
         before: args.before,
         excludedSourceIds: this.excludedSourceIds(),
+        ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}),
         limit,
       });
       return items
@@ -595,12 +601,12 @@ export class FactStreamReader {
   /** Lightweight single-pass duration facts clipped to exact `[after, before)`
    * bounds — splits multi-hour `stateSeries` and scalar `durationMs` cleanly
    * across midnight boundaries. */
-  *durationFacts(args: { after: string; before: string }): Generator<DurationFact> {
+  *durationFacts(args: { after: string; before: string; sourceIds?: readonly string[] }): Generator<DurationFact> {
     const afterMs = Date.parse(args.after);
     const beforeMs = Date.parse(args.before);
     if (!Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) return;
     if (!this.hasLegacyCaptures()) {
-      const items = this.contextReader.query({ after: args.after, before: args.before, excludedSourceIds: this.excludedSourceIds(), limit: 10_000 });
+      const items = this.contextReader.query({ after: args.after, before: args.before, excludedSourceIds: this.excludedSourceIds(), ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}), limit: 10_000 });
       for (const item of items) {
         const fact = contextItemToNormalizedFact(item);
         if (fact.source !== 'activity' && fact.source !== 'media') continue;
@@ -624,6 +630,10 @@ export class FactStreamReader {
     const excludeClause = excluded.length
       ? ` AND COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) NOT IN (${excluded.map(() => '?').join(',')})`
       : '';
+    const grantClause = args.sourceIds !== undefined
+      ? " AND COALESCE(json_extract(c.payload_json, '$.provenance.sourceId'), 'device:' || c.device_id) IN (SELECT value FROM json_each(?))"
+      : '';
+    const grantValues = args.sourceIds !== undefined ? [JSON.stringify(args.sourceIds)] : [];
     const stmt = this.store.db.prepare(`
       SELECT
         c.occurred_at AS captured_at,
@@ -638,12 +648,12 @@ export class FactStreamReader {
       WHERE c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
         AND c.occurred_at >= ? AND c.occurred_at < ?
         AND COALESCE(json_extract(c.payload_json, '$.privacy.excluded'), 0) = 0
-        AND json_extract(c.payload_json, '$.source') IN ('activity', 'media')${excludeClause}
+        AND json_extract(c.payload_json, '$.source') IN ('activity', 'media')${excludeClause}${grantClause}
         AND (NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind = 'source_version' AND v.content_text = c.id)
           OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind = 'source_head' AND h.content_text = c.id AND h.current = 1))
       ORDER BY c.occurred_at ASC, c.id ASC
     `);
-    for (const raw of stmt.iterate(scanAfter, scanBefore, ...excluded)) {
+    for (const raw of stmt.iterate(scanAfter, scanBefore, ...excluded, ...grantValues)) {
       const row = raw as {
         captured_at: string;
         device_id: string | null;
@@ -713,10 +723,10 @@ export class FactStreamReader {
   }
 
   /** Split duration facts by local civil day across `[from, to]` in `timeZone`. */
-  *durationFactsByDay(args: { from: string; to: string; timeZone: string }): Generator<DurationFact & { date: string }> {
+  *durationFactsByDay(args: { from: string; to: string; timeZone: string; sourceIds?: readonly string[] }): Generator<DurationFact & { date: string }> {
     const tz = normalizeTimeZone(args.timeZone);
     const { after, before } = localDayUtcBounds(args.from, args.to, tz);
-    for (const fact of this.durationFacts({ after, before })) {
+    for (const fact of this.durationFacts({ after, before, ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}) })) {
       const startMs = Date.parse(fact.startAt);
       const endMs = Date.parse(fact.capturedAt);
       if (fact.durationMs <= 0 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {

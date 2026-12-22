@@ -18,7 +18,7 @@ export const HOST_READ_OPERATIONS = [
   'materialCatalog', 'materialRead', 'segments', 'memories',
   'sources', 'sourceItems', 'sourceHistory', 'sourceContext',
   'readFileEvidence', 'fileChunks',
-  'activity', 'mediaActivity', 'devices', 'readImage',
+  'activity', 'mediaActivity', 'devices', 'readImage', 'facts',
 ] as const satisfies readonly HostReadOperation[];
 type MissingHostReadOperation = Exclude<HostReadOperation, (typeof HOST_READ_OPERATIONS)[number]>;
 // Fails to compile if the frozen port adds an operation this list does not cover.

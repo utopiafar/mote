@@ -7,12 +7,19 @@ export const factReadRangeSchema=z.object({
   after:z.string().datetime({offset:true}),
   before:z.string().datetime({offset:true}),
   timeZone:z.string().max(100).optional(),
+  deviceId:z.string().min(1).max(200).optional(),
+  appId:z.string().min(1).max(200).optional(),
   limit:z.number().int().min(1).max(2000).default(500),
   topN:z.number().int().min(1).max(50).default(10),
 }).strict().refine(range=>Date.parse(range.before)>Date.parse(range.after),{message:'before must be after after'});
 
 export type FactReadRange=z.input<typeof factReadRangeSchema>;
 export type FactReadStore=Pick<Store,'db'|'currentEvidenceIds'|'evidence'>;
+/** Host-owned scope. `sourceIds` is the live read grant, never a model argument. */
+export interface FactReadOptions{
+  readonly sourceIds?:readonly string[];
+  readonly getExcludedSourceIds?:()=>readonly string[];
+}
 
 interface FactWindow{
   readonly range:z.infer<typeof factReadRangeSchema>;
@@ -25,9 +32,14 @@ const SESSION_GAP_MS=5*60_000;
 
 /** Every model scans at most `limit` facts (never above 2000) inside the
  * explicit `[after, before)` window; `truncated` reports a full scan. */
-function readWindow(store:FactReadStore,raw:FactReadRange):FactWindow{
+function readWindow(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):FactWindow{
   const range=factReadRangeSchema.parse(raw);
-  const facts=new FactStreamReader(store).query({after:range.after,before:range.before,limit:range.limit});
+  const facts=new FactStreamReader(store,options).query({
+    after:range.after,before:range.before,limit:range.limit,
+    ...(range.deviceId?{deviceId:range.deviceId}:{}),
+    ...(range.appId?{appIds:[range.appId]}:{}),
+    ...(options.sourceIds!==undefined?{sourceIds:options.sourceIds}:{}),
+  });
   return {range,timeZone:normalizeTimeZone(range.timeZone),facts,truncated:facts.length>=range.limit};
 }
 
@@ -136,8 +148,8 @@ function listingOf(fact:NormalizedFact):{title:string;price:number;currency:stri
   return {title,price,currency:'CNY'};
 }
 
-export function querySpendingAndComparisonReadModel(store:FactReadStore,raw:FactReadRange):SpendingAndComparisonReadModel{
-  const window=readWindow(store,raw),{range}=window;
+export function querySpendingAndComparisonReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):SpendingAndComparisonReadModel{
+  const window=readWindow(store,raw,options),{range}=window;
   const transactions:SpendingRecord[]=[];
   const groups=new Map<string,ComparisonGroup&{key:string}>();
   for(const fact of window.facts){
@@ -219,8 +231,8 @@ function commitmentLines(fact:NormalizedFact):{text:string;owner:boolean}[]{
   return [...lines,...notification,...messages];
 }
 
-export function queryCommitmentReadModel(store:FactReadStore,raw:FactReadRange):CommitmentReadModel{
-  const window=readWindow(store,raw),{range}=window;
+export function queryCommitmentReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):CommitmentReadModel{
+  const window=readWindow(store,raw,options),{range}=window;
   const commitments:CommitmentRecord[]=[],seen=new Set<string>();
   for(const fact of window.facts){
     for(const line of commitmentLines(fact)){
@@ -278,16 +290,18 @@ export interface ActivitySummaryReadModel{
   evidenceIds:string[];
 }
 
-export function queryActivitySummaryReadModel(store:FactReadStore,raw:FactReadRange):ActivitySummaryReadModel{
-  const window=readWindow(store,raw),{range,timeZone,facts}=window,reader=new FactStreamReader(store);
+export function queryActivitySummaryReadModel(store:FactReadStore,raw:FactReadRange,options:FactReadOptions={}):ActivitySummaryReadModel{
+  const window=readWindow(store,raw,options),{range,timeZone,facts}=window,reader=new FactStreamReader(store,options);
   const from=localDateKey(range.after,timeZone),to=localDateKey(new Date(Date.parse(range.before)-1).toISOString(),timeZone);
   const days=expandDateRange(from,to,366);
   const appMap=new Map<string,{appId:string;appName:string;durationMs:number;samples:number;starts:{start:number;end:number}[]}>();
   const dailyMap=new Map<string,{activeDurationMs:number;mediaPlaybackMs:number;captures:number;apps:Map<string,{appId:string;appName:string;durationMs:number}>}>();
   for(const date of days)dailyMap.set(date,{activeDurationMs:0,mediaPlaybackMs:0,captures:0,apps:new Map()});
   let totalMediaPlaybackMs=0;
-  for(const fact of reader.durationFactsByDay({from,to,timeZone})){
+  for(const fact of reader.durationFactsByDay({from,to,timeZone,...(options.sourceIds!==undefined?{sourceIds:options.sourceIds}:{})})){
     if(fact.durationMs<=0)continue;
+    if(range.deviceId&&fact.deviceId!==range.deviceId)continue;
+    if(range.appId&&fact.appId!==range.appId)continue;
     const day=dailyMap.get(fact.date);
     if(fact.source==='media'){totalMediaPlaybackMs+=fact.durationMs;if(day)day.mediaPlaybackMs+=fact.durationMs;continue;}
     const key=fact.appId||fact.appName||'unknown';
