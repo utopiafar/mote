@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {projectionRevisionsSchemaInstallation} from './projection-revisions.js';
 import {vaultSchemaInstallation} from './vault-schema.js';
 import {unifiedStorageSchemaInstallation} from './unified-storage.js';
 import {perceptionSchemaInstallation} from './perception-schema.js';
@@ -18,6 +19,7 @@ import {storageLedgerSchemaInstallation} from './storage-ledger.js';
  * their existing constructors and must finish installing before app.ready(). */
 export const vaultSchemaInstallations:readonly SchemaInstallation[]=[
  vaultSchemaInstallation,
+ projectionRevisionsSchemaInstallation,
  unifiedStorageSchemaInstallation,
  perceptionSchemaInstallation,
  memoryStorageSchemaInstallation,

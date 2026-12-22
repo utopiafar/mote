@@ -5,9 +5,11 @@ import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
 import {configureLocale} from '@mote/shared/i18n';
 import type {ClimateDayRecord,ClimateMonthResponse} from '@mote/shared/climate-map';
-import {createApi,type Api} from '../src/api.js';
+import {ApiError,createApi,type Api} from '../src/api.js';
+import {ActivityMemoryResults} from '../src/ActivityMemoryResults.js';
 import {ClimateMapPage} from '../src/plugins/climate-map/ClimateMapPage.js';
 import {eventsStream} from '../src/lib/events-stream.js';
+import {resources} from '../src/resource-cache.js';
 
 configureLocale(()=> 'zh-CN');
 const flush=()=>new Promise<void>(resolve=>setImmediate(resolve));
@@ -165,4 +167,48 @@ test('shared SSE reader preserves Bearer auth for same-origin and explicit nativ
   {url:'/api/events',authorization:'Bearer generated-same-origin'},
   {url:'http://127.0.0.1:47832/central/api/events',authorization:'Bearer generated-native'},
  ]);
+});
+
+test('plugin-builds revisions refresh the build list and Plugin Center inventory together',async t=>{
+ setupDom(t);
+ const hub=new MockSseHub(),requests:string[]=[];
+ const api={raw:hub.raw,request:async(path:string)=>{requests.push(path);return {};}} as unknown as Api;
+ const inventory=['/api/plugin-builds','/api/plugin-builds/bundled%3Aclimate-map','/api/plugins','/api/plugin-instances','/api/plugin-center','/api/features','/api/library/descriptor'];
+ const paths=[...inventory,'/api/library/browse','/api/owner-questions','/api/memories'];
+ const stops=paths.map(path=>resources(api).get(path).subscribe(()=>{}));
+ stops.push(eventsStream(api).subscribe(()=>{}));
+ t.after(()=>{for(const stop of stops)stop();});
+ hub.send(0,'ready',{revisions:{'plugin-builds':17},ts:Date.now()});
+ await settle();
+ assert.deepEqual(requests.splice(0),paths,'ready establishes the initial baseline');
+ const update={domains:['plugin-builds'],revisions:{'plugin-builds':18},ts:Date.now()};
+ hub.send(0,'revision',update);
+ await settle();
+ assert.deepEqual(requests.splice(0),inventory,'all mounted plugin reads refresh and unrelated reads stay cached');
+ hub.send(0,'revision',update);
+ await settle();
+ assert.deepEqual(requests,[],'duplicate revisions do not issue another read');
+});
+
+test('memory-results rechecks access when the activity still lists the same memory ID',async t=>{
+ const {root,d}=setupDom(t);
+ const hub=new MockSseHub();
+ let withdrawn=false;
+ const api={raw:hub.raw,request:async(path:string)=>{
+  if(path.startsWith('/api/work-activity/memory%3Agenerated/memory-results?'))return {ids:['fixture'],total:1,nextCursor:null};
+  assert.equal(path,'/api/memories/fixture');
+  if(withdrawn)throw new ApiError('Generated withdrawal',410);
+  return {id:'fixture',title:'Generated private result',status:'published'};
+ }} as unknown as Api;
+ await act(async()=>{
+  root.render(React.createElement(ActivityMemoryResults,{api,workId:'memory:generated',cursors:[undefined],onCursors:()=>{},onOpen:()=>{},revision:0,onSettled:()=>{},live:false,version:'1'}));
+  await settle();
+ });
+ assert.match(d.body.textContent!,/Generated private result/);
+ await act(async()=>{hub.send(0,'ready',{revisions:{'memory-results':1},ts:Date.now()});await settle();});
+ withdrawn=true;
+ await act(async()=>{hub.send(0,'revision',{domains:['memory-results'],revisions:{'memory-results':2},ts:Date.now()});await settle();});
+ assert.doesNotMatch(d.body.textContent!,/Generated private result/);
+ assert.equal(d.querySelector('[data-activity-memory-id]'),null);
+ assert.match(d.body.textContent!,/暂不可用/);
 });

@@ -9,7 +9,7 @@ import {MemoryInputAdmission,type MemoryAdmitContext,type MemoryInputAdmissionOp
 import {automaticMemoryGrantSchema,type AutomaticMemoryGrant} from './memory-input-authorization.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionFailureReceipt,type ExecutionStep} from './execution-engine.js';
 import {publishStepOperationChanges} from './operation-projection.js';
-import {IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks} from './evidence-links.js';
 import {deleteMemoryBatchLinks,onExecutionJobsDeleted,onMemoryBatchChanged,onMemoryJobChanged} from './retirement-hooks.js';
 import {finalizeIdentityReprocessBatch} from './owner-identity-reprocess.js';
@@ -666,6 +666,10 @@ export class MemoryPipeline {
     }
     if(transitioned||Boolean(prior?.privateRetired)!==retire||JSON.stringify(prior?.coverage)!==JSON.stringify(batch.coverage)){
       bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION);
+    }
+    // A batch can link an existing memory without inserting a new memory row.
+    if(prior&&JSON.stringify(prior.memoryIds)!==JSON.stringify(batch.memoryIds)){
+      bumpProjectionRevision(this.store.db,MEMORY_RESULTS_REVISION);
     }
     if(priorRow)this.dirtyJobs.add(String(priorRow.job_id));
     if(transitioned){

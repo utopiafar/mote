@@ -17,6 +17,7 @@ import {
   type ClimateYearResponse,
 } from '@mote/shared/climate-map';
 import { StoreError, type EvidenceStore } from '../../evidence-store.js';
+import { CLIMATE_MAP_REVISION, bumpProjectionRevision } from '../../projection-revisions.js';
 import { FactStreamReader } from '../../fact-stream.js';
 import type { FeatureRoute } from '../../features/index.js';
 import { moteText, requestLocale } from '../../i18n.js';
@@ -251,6 +252,7 @@ export function createClimateMapRouteRegistration(routes: MotePluginRoutesServic
  * and in-flight analysis cancellation via Cordis `ctx.effect(...)` so `fiber.dispose()` cleans up atomically. */
 export function createClimateMapCordisPlugin(overrides?: {
   readonly dataStore?: ClimateMapStore;
+  readonly onChanged?: () => void;
   readonly analyzeDayModel?: ClimateModelRunner;
 }): Plugin<BundledCordisConfig> {
   return {
@@ -261,6 +263,7 @@ export function createClimateMapCordisPlugin(overrides?: {
         ctx.moteStorage.scope(CLIMATE_MAP_PLUGIN_ID),
         ctx.moteContext,
         config.patchConfiguration,
+        overrides?.onChanged,
       );
 
       const runner: ClimateModelRunner =
@@ -344,7 +347,10 @@ export function createClimateMapCordisPlugin(overrides?: {
       };
 
       applyConfiguration(config.configuration);
-      config.onReconfigure(applyConfiguration);
+      config.onReconfigure(next => {
+        applyConfiguration(next);
+        overrides?.onChanged?.();
+      });
 
       const analyzeDates = async (dates: string[], timeZone: string, force: boolean): Promise<ClimateAnalyzeResponse> => {
         if (!ctx.motePluginModel.isConfigured()) {
@@ -556,8 +562,8 @@ export function createClimateMapCordisPlugin(overrides?: {
 }
 
 /** Bundled Cordis host plugin registration for Central `host.ts`. */
-export function createClimateMapHostPlugin(defaultEnabled = true) {
-  const cordisPlugin = createClimateMapCordisPlugin();
+export function createClimateMapHostPlugin(defaultEnabled = true, onChanged?: () => void) {
+  const cordisPlugin = createClimateMapCordisPlugin({ onChanged });
   const build: MotePluginRegistration = {
     id: CLIMATE_MAP_BUILD_ID,
     packageId: CLIMATE_MAP_PLUGIN_ID,
@@ -595,13 +601,16 @@ export function createClimateMapPlugin(deps: ClimateMapPluginDeps) {
     autoAnalyzer: deps.autoAnalyzer,
     registerAgentTools: deps.registerAgentTools,
   });
+  const onChanged = () => bumpProjectionRevision(deps.store.db, CLIMATE_MAP_REVISION);
   const dataStore = new ClimateMapStore(
     harness.storage.scope(CLIMATE_MAP_PLUGIN_ID),
     harness.context,
     harness.patchConfiguration,
+    onChanged,
   );
   const cordisPlugin = createClimateMapCordisPlugin({
     dataStore,
+    onChanged,
     analyzeDayModel: deps.analyzeDayModel,
   });
   const routeRegistration = createClimateMapRouteRegistration(harness.routes);

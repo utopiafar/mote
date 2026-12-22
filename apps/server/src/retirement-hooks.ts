@@ -40,7 +40,7 @@ import {
   reconcileRetiredTaskRecords,
   retireTaskRecordsByIds,
 } from './task-evidence.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 
 function hasTable(db:DatabaseSync,name:string):boolean{
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
@@ -82,6 +82,7 @@ export function onMemoriesUpdated(
     recordMemoryLifecycleEvent(db,row.id,row.tier,now);
   }
   recordMemoryOperationChange(db,ids);
+  bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
   invalidateAssistantCardEvidenceDb(db,ids,false);
   invalidateAssistantCommitmentEvidenceDb(db,ids,false);
 }
@@ -103,6 +104,7 @@ export function onMemoriesDeleted(db:DatabaseSync,memoryIds:readonly string[]):v
     for(const id of unique)stmt.run(id,id);
   }
   recordMemoryOperationChange(db,unique);
+  bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
   invalidateTaskEvidenceDb(db,unique,true);
   invalidateAssistantCardEvidenceDb(db,unique,true);
   invalidateAssistantCommitmentEvidenceDb(db,unique,true);

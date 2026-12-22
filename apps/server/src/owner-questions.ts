@@ -12,7 +12,7 @@ import {parseStoredJson} from './private-storage.js';
 import {moteText} from './i18n.js';
 import {ownerQuestionAnswerSchema,ownerQuestionCreateSchema,ownerQuestionProviderInstallationSchema,type OwnerQuestionAnswer,type OwnerQuestionCreate,type OwnerQuestionProvider,type OwnerQuestionRecord,type ResolvedOwnerQuestionReply} from './owner-question-contract.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,OWNER_QUESTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 
 type PrivatePayload={title:string;prompt:string;reason?:string;evidence:OwnerQuestion['evidence'];choices:OwnerQuestion['choices'];messages:OwnerQuestion['messages'];outcome?:string;context?:unknown};
 type StoredQuestion=Omit<OwnerQuestion,'title'|'prompt'|'reason'|'evidence'|'choices'|'messages'|'outcome'>&{installationEpoch:string;private?:string};
@@ -51,7 +51,13 @@ export class OwnerQuestions {
   ownerQuestionProviderInstallationSchema.parse({id:provider.id,version:provider.version,installationEpoch:provider.installationEpoch});
   if(typeof provider.validate!=='function'||typeof provider.answer!=='function'||provider.commit!==undefined&&typeof provider.commit!=='function')throw new StoreError('Invalid owner question provider');
   const key=providerKey(provider);if(this.providers.has(key))throw new StoreError('Owner question provider already installed',409);
-  this.providers.set(key,provider);this.invalidation.bumpAuthority('owner-questions');return()=>{if(this.providers.get(key)===provider){this.providers.delete(key);this.invalidation.bumpAuthority('owner-questions');}};
+  this.providers.set(key,provider);
+  this.invalidation.bumpAuthority('owner-questions',OWNER_QUESTIONS_REVISION);
+  return()=>{
+   if(this.providers.get(key)!==provider)return;
+   this.providers.delete(key);
+   this.invalidation.bumpAuthority('owner-questions',OWNER_QUESTIONS_REVISION);
+  };
  }
  private transaction<T>(run:()=>T):T{const db=this.store.db,own=!db.isTransaction;if(own)db.exec('BEGIN IMMEDIATE');try{const result=run();if(own)db.exec('COMMIT');return result;}catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}}
  private row(id:string):Row{const row=this.store.db.prepare('SELECT id,identity,json FROM owner_questions WHERE id=?').get(id) as Row|undefined;if(!row)throw new StoreError('Owner question not found',404);return row;}
@@ -71,7 +77,7 @@ export class OwnerQuestions {
  private save(record:OwnerQuestionRecord,installationEpoch:string){
   const json=this.encode(record,installationEpoch);
   this.store.db.prepare('UPDATE owner_questions SET json=?,updated_at=? WHERE id=?').run(json,record.question.updatedAt,record.question.id);
-  bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+  bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
  }
  /** Strictly read-only inspection: never writes `superseded` to SQLite or fires
   * declaration-retirement triggers. Callers mutating state use `currentForWrite`. */
@@ -104,7 +110,7 @@ export class OwnerQuestions {
    const json=this.encode(record,provider.installationEpoch);
    this.store.db.prepare('INSERT INTO owner_questions VALUES(?,?,?,?,?)').run(question.id,identity,at,at,json);
    addEvidenceLinks(this.store.db,EVIDENCE_LINK_OWNER.ownerQuestion,question.id,EVIDENCE_LINK_TARGET.item,dependencies,EVIDENCE_LINK_ROLE.evidence,{ignore:false,createdAt:at});
-   bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+   bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
    return question;
   });
  }

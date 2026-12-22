@@ -1,7 +1,7 @@
 import type {StoreDatabase} from './sqlite-database.js';
 import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {publishStepOperationChanges} from './operation-projection.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE} from './evidence-links.js';
 import {onMemoriesDeleted,onMemoriesUpdated,onMemoryBatchChanged,onMemoryJobChanged} from './retirement-hooks.js';
 
@@ -91,6 +91,8 @@ export function revokeMemoryEvidence(db:StoreDatabase,ids:readonly string[],dele
   if(deleted){
     const removed=db.prepare(`DELETE FROM memories WHERE id IN (${memDepSub}) AND id NOT IN (SELECT value FROM json_each(?)) RETURNING id`).all(selected,JSON.stringify(keep)).map(r=>String(r.id));
     if(removed.length)onMemoriesDeleted(db,removed);
+    // Retained results lose their original evidence even when no memory row is deleted.
+    else if(keep.length)bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
   }else{
     const updated=db.prepare(`UPDATE memories SET json=json_set(json,'$.status','stale','$.staleReason','evidence_changed','$.updatedAt',?) WHERE id IN (${memDepSub}) AND (json_extract(json,'$.status')!='stale' OR coalesce(json_extract(json,'$.staleReason'),'')!='evidence_changed') RETURNING id,json_extract(json,'$.tier') AS tier`).all(new Date().toISOString(),selected) as Array<{id:string;tier:string|null}>;
     if(updated.length)onMemoriesUpdated(db,updated);

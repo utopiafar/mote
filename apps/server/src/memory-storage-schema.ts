@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {SchemaInstallation} from './schema-installation.js';
 import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
 import {installDailyEvidenceStats,memoryDailyProjectionSnapshot,prepareDailyEvidenceStatsForWrites,recordDailyMemoryInserted,recordDailyMemoryUpdated,rebuildAllDailyEvidenceStats} from './daily-evidence-stats.js';
@@ -168,6 +169,7 @@ export function insertMemoryRow(
  if(changes>0){
   if(options.replace)rebuildAllDailyEvidenceStats(db);
   else recordDailyMemoryInserted(db,id);
+  bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
  }
  return {changes,tier};
 }
