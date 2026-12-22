@@ -1,8 +1,9 @@
 import type {AppLayoutParseInput,AppLayoutParseResult,RawUiTreeNode} from '@mote/shared';
 import {groupOcrLines} from './geometry.js';
+import {isXhsFeedShell,xhsCommentCount} from './surfaces.js';
 
 const parserId='article-content-parser';
-const parserVersion='1.0.0';
+const parserVersion='1.0.1';
 const browserApps=new Set(['com.android.chrome','com.google.Chrome','com.microsoft.emmx','org.mozilla.firefox','com.huawei.browser','com.sec.android.app.sbrowser']);
 const supportedApps=new Set(['com.zhihu.android','com.xingin.xhs',...browserApps]);
 const urlPattern=/https?:\/\/[^\s<>"']+/i;
@@ -23,6 +24,10 @@ export function parseArticleContent(input:AppLayoutParseInput):AppLayoutParseRes
   const wechatArticle=input.packageName==='com.tencent.mm'&&(/article|reader|webview|official/i.test(input.activityName??'')||Boolean(input.rawUiTree)||(input.ocrBoxes??[]).some(box=>/公众号|阅读原文/.test(box.text)));
   if(!supportedApps.has(input.packageName)&&!wechatArticle)return {matched:false,parserId,parserVersion,confidence:0};
   const tree=flattenTree(input.rawUiTree),ocrLines=groupOcrLines(input.ocrBoxes??[]).filter(line=>line.bbox.y<0.94);
+  // Tab labels or a comment thread can resemble a title and body once OCR
+  // joins their columns. Let the app parser handle those layouts.
+  if(input.packageName==='com.xingin.xhs'&&(/IndexActivityV2$/.test(input.activityName??'')||isXhsFeedShell(input)||tree.some(entry=>xhsCommentCount.test(entry.text))))
+    return {matched:false,parserId,parserVersion,confidence:0};
   if(!tree.length&&!ocrLines.length)return {matched:false,parserId,parserVersion,confidence:0,diagnostics:['content_missing']};
   const titleNode=tree.find(entry=>/title|headline/i.test(entry.node.viewId??'')&&entry.text.length>=4);
   const title=(titleNode?.text??ocrLines.find(line=>line.bbox.y<0.36&&line.text.trim().length>=4&&!/^(?:微信|知乎|小红书|Chrome|浏览器|搜索|返回|分享|更多)$/.test(line.text))?.text)?.trim();

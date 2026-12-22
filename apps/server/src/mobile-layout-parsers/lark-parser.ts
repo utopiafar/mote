@@ -1,18 +1,19 @@
 import type {AppLayoutParseInput,AppLayoutParseResult,RawUiTreeNode,StructuredMobileFact} from '@mote/shared';
-import {isCenteredTimestampPill,timestampTextPattern,type TextLine} from './geometry.js';
-import {byOwnId,centerX,flattenLayoutTree,ocrLayoutLines,resourceId,result,type LayoutText} from './parser-utils.js';
+import {isCenteredTimestampPill,timestampTextPattern} from './geometry.js';
+import {byOwnId,centerX,findLayoutNode,flattenLayoutTree,ocrLayoutLines,resourceId,result,type LayoutText} from './parser-utils.js';
+import {larkChatRows} from './lark-chat-rows.js';
+import {larkWebView,parseLarkWebCards} from './lark-web.js';
 
 const parserId='lark-layout';
-const parserVersion='1.0.0';
+const parserVersion='1.1.0';
 const ignored=/^(?:飞书|返回|更多|发送|搜索|输入消息|说点什么|表情|语音|快捷操作|消息|日历|工作台|通讯录|我的)$/;
 type ChatFact=Extract<StructuredMobileFact,{kind:'chat_session'}>;
 type Message=ChatFact['messages'][number];
 
-function collectContainers(node:RawUiTreeNode|undefined,idPattern:RegExp,inScope=true):RawUiTreeNode[]{
+function collectContainers(node:RawUiTreeNode|undefined,idPattern:RegExp):RawUiTreeNode[]{
   if(!node)return [];
-  const scoped=inScope||resourceId(node)==='rv_inbox';
-  if(scoped&&idPattern.test(resourceId(node)))return [node];
-  return (node.children??[]).flatMap(child=>collectContainers(child,idPattern,scoped));
+  if(idPattern.test(resourceId(node)))return [node];
+  return (node.children??[]).flatMap(child=>collectContainers(child,idPattern));
 }
 
 function messageFromContainer(input:AppLayoutParseInput,node:RawUiTreeNode):Message|undefined{
@@ -59,16 +60,19 @@ function parseChatOcr(input:AppLayoutParseInput,tree:readonly LayoutText[]):Chat
   return {kind:'chat_session',app:input.packageName,chatTitle,isGroup:messages.some(message=>message.sender)||/\(\d+\)$/.test(chatTitle),messages};
 }
 
-function parseMainTree(input:AppLayoutParseInput):ChatFact|undefined{
-  const inbox=collectContainers(input.rawUiTree,/^rv_inbox$/)[0];
+function parseMainTree(input:AppLayoutParseInput,inbox:RawUiTreeNode|undefined):ChatFact|undefined{
   const rows=inbox?.children?.filter(row=>row.bounds&&row.bounds.y<input.screenHeight*0.9)??[];
   const messages:Message[]=[];
   for(const row of rows){
     const entries=flattenLayoutTree({...input,rawUiTree:row}).filter(entry=>entry.source==='text'&&entry.bbox&&entry.text.trim()&&!ignored.test(entry.text));
-    const timestamp=entries.find(entry=>timestampTextPattern.test(entry.text))?.text;
-    const sender=entries.filter(entry=>entry.text.length<=60&&centerX(entry)<0.6).sort((a,b)=>a.bbox!.y-b.bbox!.y||a.bbox!.x-b.bbox!.x)[0]?.text;
-    const body=entries.filter(entry=>entry.text!==sender&&entry.text!==timestamp).sort((a,b)=>b.text.length-a.text.length||a.bbox!.y-b.bbox!.y)[0]?.text;
-    if(sender&&body)messages.push({sender,isOwner:false,text:body,...(timestamp?{timestamp}:{})});
+    const sender=entries.filter(entry=>entry.text.length<=60&&centerX(entry)<0.6&&!/badge|unread/.test(entry.id)).sort((a,b)=>a.bbox!.y-b.bbox!.y||a.bbox!.x-b.bbox!.x)[0];
+    if(!sender)continue;
+    // A clipped last row may contain only the sender and a date. A short
+    // preview still takes precedence over a longer right-aligned date.
+    const timestamp=entries.find(entry=>entry.bbox!.x>=0.7&&(timestampTextPattern.test(entry.text)||/^(?:昨天|前天|星期[一二三四五六日天]|\d{1,2}月\d{1,2}日)$/.test(entry.text)))?.text;
+    const body=entries.filter(entry=>entry.bbox!.x<0.7&&entry.bbox!.y>=sender.bbox!.y+sender.bbox!.h/2&&!/badge|unread/.test(entry.id))
+      .sort((a,b)=>b.text.length-a.text.length||a.bbox!.y-b.bbox!.y)[0]?.text;
+    if(body)messages.push({sender:sender.text,isOwner:false,text:body,...(timestamp?{timestamp}:{})});
   }
   return messages.length?{kind:'chat_session',app:input.packageName,chatTitle:'消息列表',messages}:undefined;
 }
@@ -89,15 +93,29 @@ function parseMainOcr(input:AppLayoutParseInput):ChatFact|undefined{
 
 export function parseLarkLayout(input:AppLayoutParseInput):AppLayoutParseResult{
   if(input.packageName!=='com.ss.android.lark')return result(parserId,parserVersion,false,0);
-  const tree=flattenLayoutTree(input),isMain=/main\.app\.MainActivity/i.test(input.activityName??'')||tree.some(entry=>entry.id==='rv_inbox');
-  if(isMain){
-    const fact=parseMainTree(input);
+  const web=larkWebView(input);
+  if(web){
+    const fact=parseLarkWebCards(input,web);
+    return fact?result(parserId,parserVersion,true,0.9,'ui_tree',fact):result(parserId,parserVersion,false,0.2,'ui_tree',undefined,['web_cards_missing']);
+  }
+  const tree=flattenLayoutTree(input),inbox=findLayoutNode(input.rawUiTree,node=>resourceId(node)==='rv_inbox');
+  if(inbox||/main\.app\.MainActivity/i.test(input.activityName??'')){
+    const fact=parseMainTree(input,inbox);
     if(fact)return result(parserId,parserVersion,true,0.94,'ui_tree',fact);
-    const ocr=parseMainOcr(input);
+    const ocr=!tree.some(entry=>entry.ancestors.includes('rv_inbox'))&&parseMainOcr(input);
     if(ocr)return result(parserId,parserVersion,true,0.84,'ocr',ocr);
     return result(parserId,parserVersion,false,0.2,tree.length?'ui_tree':undefined,undefined,['conversation_rows_missing']);
   }
   if(!/(?:ChatWindowActivity|NexusBotActivity)/i.test(input.activityName??'')&&!tree.some(entry=>entry.id==='group_name'))return result(parserId,parserVersion,false,0);
+  const rows=larkChatRows(input);
+  if(rows){
+    const chatTitle=byOwnId(tree,/^(?:group_name|chat_title)$/)?.text??byOwnId(tree,'title')?.text;
+    if(!chatTitle)return result(parserId,parserVersion,false,0.2,'ui_tree',undefined,['chat_title_missing']);
+    if(!rows.messages.length)return result(parserId,parserVersion,false,0.2,'ui_tree',undefined,['chat_bodies_missing']);
+    const isGroup=Boolean(byOwnId(tree,'group_num'))||rows.messages.some(message=>message.sender)||/\(\d+\)$/.test(chatTitle);
+    return result(parserId,parserVersion,true,rows.usedOcr?0.9:0.96,rows.usedOcr?'hybrid':'ui_tree',
+      {kind:'chat_session',app:input.packageName,chatTitle,isGroup,messages:rows.messages});
+  }
   const fact=parseChatTree(input,tree);
   if(fact)return result(parserId,parserVersion,true,0.96,'ui_tree',fact);
   const ocr=parseChatOcr(input,tree);

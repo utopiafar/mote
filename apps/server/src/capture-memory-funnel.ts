@@ -1,4 +1,5 @@
 import type { CaptureInput, CaptureRecord } from '@mote/shared';
+import { isMarketUpdateSurface } from './mobile-layout-parsers/surfaces.js';
 
 export type CaptureMemorySignalTier = 'high' | 'medium' | 'suppressed';
 
@@ -14,6 +15,7 @@ export interface CaptureMemoryFunnelInput {
   ocrText?: string;
   imageBase64?: string;
   hasStoredImage?: boolean;
+  isSystemMaintenance?: boolean;
   stateSeries?: readonly unknown[];
   hasUserInteraction?: boolean;
   objectType?: string;
@@ -34,6 +36,7 @@ export function captureMemoryFunnelInput(input: CaptureInput | CaptureRecord): C
     source: input.source, deviceId: input.deviceId, appId: input.appId, observedAt: input.capturedAt,
     durationMs: page ? Math.max(0, Date.parse(page.observations.lastAt) - Date.parse(page.observations.firstAt)) : input.durationMs,
     text, title: input.windowTitle, ocrText,
+    isSystemMaintenance: isMarketUpdateSurface(input.appId, input.metadata?.activityName, input.metadata?.rawUiTree),
     ...('blobHash' in input ? { hasStoredImage: Boolean(input.blobHash) } : { imageBase64: input.imageBase64 }),
     stateSeries: input.stateSeries?.samples, objectType: page?.objects[0]?.kind,
   };
@@ -168,7 +171,8 @@ export class CaptureMemoryFunnel {
     const bodyCompact = effectiveText([input.text, input.ocrText].filter(Boolean).join('\n'));
     const appId = input.appId ?? '';
 
-    if (isSystemInterface(appId, input.title ?? '', Boolean(bodyCompact))) {
+    if (isSystemInterface(appId, input.title ?? '', Boolean(bodyCompact)) ||
+        ((source === 'ui_page' || source === 'screen') && input.isSystemMaintenance)) {
       return this.suppress('system_interface');
     }
     if (CREDENTIAL_APP.test(appId)) return this.suppress('sensitive_credential_app');

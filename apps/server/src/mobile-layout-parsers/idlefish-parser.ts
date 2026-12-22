@@ -1,8 +1,9 @@
 import type {AppLayoutParseInput,AppLayoutParseResult,StructuredMobileFact} from '@mote/shared';
-import {byOwnId,flattenLayoutTree,ocrLayoutLines,result,textInside,type LayoutText} from './parser-utils.js';
+import {byOwnId,flattenLayoutTree,ocrLayoutLines,ocrLinesInside,result,textInside,type LayoutText} from './parser-utils.js';
+import {idlefishEmptyPriceRegion} from './surfaces.js';
 
 const parserId='idlefish-layout';
-const parserVersion='1.1.0';
+const parserVersion='1.2.0';
 const ignored=/^(?:闲鱼|返回|分享|更多|关注|搜索|首页|消息|我的|我想要|立即购买|收藏|留言|出价|卖同款)$/;
 type ProductFact=Extract<StructuredMobileFact,{kind:'product_listing'}>;
 
@@ -34,11 +35,11 @@ function titleFromAggregate(text:string,seller?:string):string|undefined{
   return text.split(/\n+/).map(line=>line.trim()).find(line=>line.length>=4&&line.length<=200&&line!==seller&&!/^(?:价格|售价|到手价|成色|位置|所在地|发货地|卖家|运费|包邮|全新|几乎全新|轻微使用痕迹|明显使用痕迹)/.test(line)&&!priceFrom(line));
 }
 
-function parseTree(entries:readonly LayoutText[]):ProductFact|undefined{
+function parseTree(entries:readonly LayoutText[],regionPrice?:number):ProductFact|undefined{
   const aggregate=aggregateText(entries),seller=byOwnId(entries,/^(?:user_info_nick|seller_name|seller)$/)?.text;
   const explicitTitle=entries.find(entry=>entry.id==='title'&&!entry.ancestors.includes('search_shade')&&!ignored.test(entry.text))?.text;
   const title=titleFromAggregate(aggregate,seller)??explicitTitle;
-  const price=priceFrom(aggregate)??priceFrom(textInside(entries,'detail_price_layout').map(entry=>entry.text).join(' '));
+  const price=priceFrom(aggregate)??priceFrom(textInside(entries,'detail_price_layout').map(entry=>entry.text).join(' '))??regionPrice;
   if(!title||!price)return undefined;
   const location=byOwnId(entries,/^(?:user_info_aoi_info|location|location_text)$/)?.text.replace(/^(?:位置|所在地|发货地)[:：]?\s*/,'');
   const condition=conditionFrom(aggregate);
@@ -95,8 +96,19 @@ export function parseIdlefishLayout(input:AppLayoutParseInput):AppLayoutParseRes
   if(/(?:maincontainer\.activity\.MainActivity|home\.activity\.InitActivity)/i.test(activity)||!detailActivity&&!detailTree&&!input.ocrBoxes?.length&&!tree.length)return result(parserId,parserVersion,false,0);
   const fact=parseTree(tree);
   if(fact)return result(parserId,parserVersion,true,fact.seller?0.97:0.92,'ui_tree',fact);
+  const region=idlefishEmptyPriceRegion(input);
+  if(region){
+    const price=ocrLinesInside(input,region).map(line=>priceFrom(line.text)).find(Boolean);
+    const hybrid=price&&parseTree(tree,price);
+    return hybrid?result(parserId,parserVersion,true,0.9,'hybrid',hybrid):result(parserId,parserVersion,false,0.2,'ui_tree',undefined,['product_title_or_price_missing']);
+  }
   const semantic=parseSemantic(semanticLines(tree),input.packageName);
   if(semantic)return result(parserId,parserVersion,true,semantic.seller?0.88:0.84,'ui_tree',semantic);
+  // A pinned Flutter inquiry header can expose just a price, freight and
+  // purchase button. The adjacent OCR lines are shipping terms or chat.
+  const header=tree.filter(entry=>entry.source==='contentDesc'&&entry.bbox&&entry.bbox.y<0.2).map(entry=>entry.text.replace(/\u200b/g,''));
+  if(header.some(line=>priceFrom(line))&&header.some(line=>line.includes('运费'))&&header.some(line=>detailCta.test(line)))
+    return result(parserId,parserVersion,false,0.2,'ui_tree',undefined,['inquiry_title_missing']);
   const ocr=parseOcr(input);
   if(ocr)return result(parserId,parserVersion,true,0.87,'ocr',ocr);
   return result(parserId,parserVersion,false,0.2,tree.length?'ui_tree':undefined,undefined,[...(!detailActivity&&!detailTree?['detail_page_unconfirmed']:[]),'product_title_or_price_missing']);

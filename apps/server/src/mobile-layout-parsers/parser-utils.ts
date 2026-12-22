@@ -15,7 +15,16 @@ export function resourceId(node:RawUiTreeNode):string{
   return node.viewId?.match(/:id\/([^/]+)$/)?.[1]??node.viewId??'';
 }
 
-function normalizedBounds(node:RawUiTreeNode,input:AppLayoutParseInput):Bbox|undefined{
+export function findLayoutNode(node:RawUiTreeNode|undefined,matches:(node:RawUiTreeNode)=>boolean):RawUiTreeNode|undefined{
+  if(!node||matches(node))return node;
+  for(const child of node.children??[]){
+    const found=findLayoutNode(child,matches);
+    if(found)return found;
+  }
+  return undefined;
+}
+
+export function normalizedBounds(node:RawUiTreeNode,input:AppLayoutParseInput):Bbox|undefined{
   const bounds=node.bounds;
   if(!bounds||bounds.w<=0||bounds.h<=0)return undefined;
   const x=Math.max(0,bounds.x/input.screenWidth),y=Math.max(0,bounds.y/input.screenHeight);
@@ -44,6 +53,14 @@ export function flattenLayoutTree(input:AppLayoutParseInput):LayoutText[]{
 
 export function ocrLayoutLines(input:AppLayoutParseInput):TextLine[]{
   return groupOcrLines(input.ocrBoxes??[]);
+}
+
+/** Filter before line grouping so nearby controls cannot join a body line. */
+export function ocrLinesInside(input:AppLayoutParseInput,region:Bbox):TextLine[]{
+  return groupOcrLines((input.ocrBoxes??[]).filter(box=>{
+    const x=centerX(box),y=centerY(box);
+    return x>=region.x&&x<region.x+region.w&&y>=region.y&&y<region.y+region.h;
+  }));
 }
 
 export function ocrAsLayoutText(lines:readonly TextLine[]):LayoutText[]{

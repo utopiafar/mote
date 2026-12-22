@@ -1,4 +1,8 @@
 import type {DatabaseSync} from 'node:sqlite';
+import type {RawUiTreeNode} from '@mote/shared';
+import {larkChatRows} from './mobile-layout-parsers/lark-chat-rows.js';
+import {larkWebState,larkWebView} from './mobile-layout-parsers/lark-web.js';
+import {idlefishEmptyPriceRegion,isMarketUpdateSurface,isXhsFeedShell} from './mobile-layout-parsers/surfaces.js';
 
 export type ScreenshotOcrPriority='blindspot'|'normal'|'cold_store';
 
@@ -14,6 +18,9 @@ export interface ScreenshotOcrPolicyInput{
   appName?:string;
   windowTitle?:string;
   activityName?:string;
+  rawUiTree?:RawUiTreeNode;
+  screenWidth?:number;
+  screenHeight?:number;
   /** OCR text the device already produced for this screenshot. */
   clientOcrText?:string;
   /** Densest accessibility page text captured on the same device and app near this screenshot. */
@@ -58,7 +65,8 @@ function textOf(input:ScreenshotOcrPolicyInput,field:'appId'|'appName'|'windowTi
 
 export function isSystemScreenshotSurface(input:ScreenshotOcrPolicyInput):boolean{
   const appId=textOf(input,'appId');
-  return SYSTEM_APP_PATTERNS.some(pattern=>pattern.test(appId))||SYSTEM_APP_NAME_PATTERN.test(textOf(input,'appName'))||SYSTEM_ACTIVITY_PATTERN.test(textOf(input,'activityName'));
+  return isMarketUpdateSurface(appId,input.activityName,input.rawUiTree)||SYSTEM_APP_PATTERNS.some(pattern=>pattern.test(appId))||
+    SYSTEM_APP_NAME_PATTERN.test(textOf(input,'appName'))||SYSTEM_ACTIVITY_PATTERN.test(textOf(input,'activityName'));
 }
 
 /** Pure deterministic routing decision for automatic screenshot OCR. */
@@ -68,6 +76,22 @@ export function evaluateScreenshotOcrPolicy(input:ScreenshotOcrPolicyInput):Scre
   if(isSystemScreenshotSurface(input))return decision(false,'cold_store','system_surface');
   if(SENSITIVE_APP_PATTERNS.some(pattern=>pattern.test(appId))||SENSITIVE_TEXT_PATTERN.test([appName,textOf(input,'windowTitle'),textOf(input,'clientOcrText')].join('\n')))return decision(false,'cold_store','sensitive_surface');
   if(textOf(input,'clientOcrText').length>=CLIENT_OCR_MIN_TEXT_LENGTH)return decision(false,'cold_store','client_ocr_sufficient');
+  // A dense page in the same app can be the inbox or the previous article.
+  // Prefer direct evidence of an unreadable region on this screenshot.
+  const {rawUiTree,screenWidth,screenHeight}=input;
+  if(input.platform==='android'&&rawUiTree&&screenWidth&&screenHeight){
+    const layout={packageName:appId,activityName,rawUiTree,screenWidth,screenHeight};
+    if(appId==='com.ss.android.lark'){
+      const web=larkWebView(layout);
+      if(web){
+        const state=larkWebState(layout,web);
+        if(state==='loading')return decision(false,'cold_store','webview_loading');
+        if(state==='empty')return decision(true,'blindspot','webview_body_missing');
+      }else if(larkChatRows(layout)?.needsOcr)return decision(true,'blindspot','chat_body_missing');
+    }
+    if(isXhsFeedShell(layout))return decision(true,'blindspot','feed_body_missing');
+    if(idlefishEmptyPriceRegion(layout))return decision(true,'blindspot','listing_price_missing');
+  }
   const companion=input.companion;
   if(companion&&Math.abs(companion.deltaMs)<=COMPANION_WINDOW_MS){
     if(companion.textLength>=COMPANION_MIN_TEXT_LENGTH)return decision(false,'cold_store','accessibility_text_coverage');

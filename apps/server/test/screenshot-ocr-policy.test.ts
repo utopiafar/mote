@@ -131,3 +131,103 @@ test('automatic screenshot OCR skips system, sensitive and covered screens while
   assert.equal(retried.products.length,1);
   assert.equal(ocrCalls,3);
 });
+
+const coveredAndroid={
+  platform:'android',screenWidth:1000,screenHeight:2000,
+  companion:{textLength:500,deltaMs:-3000},
+};
+const larkScreen={...coveredAndroid,appId:'com.ss.android.lark'};
+const syntheticChat=(text='')=>({children:[
+  {viewId:'group_name',text:'Generated group'},
+  {viewId:'chat_message_list_view',children:[{children:[
+    {viewId:'bubble_layout_content_slot',bounds:{x:90,y:500,w:740,h:300},children:[
+      {viewId:'reply_group',text:'Generated quotation '.repeat(8)},
+      {viewId:'message',text,bounds:{x:110,y:620,w:690,h:140}},
+    ]},
+  ]}]},
+  {viewId:'input_shrink',text:'Generated suggestion '.repeat(8),bounds:{x:0,y:1600,w:1000,h:220}},
+]});
+
+test('current empty Lark bubbles override a nearby inbox even without activity, after privacy and client OCR checks',()=>{
+  const chat={...larkScreen,rawUiTree:syntheticChat()};
+  assert.deepEqual(evaluateScreenshotOcrPolicy(chat),{shouldRunOcr:true,priority:'blindspot',reason:'chat_body_missing'});
+  assert.equal(evaluateScreenshotOcrPolicy({...chat,windowTitle:'输入密码'}).reason,'sensitive_surface');
+  assert.equal(evaluateScreenshotOcrPolicy({...chat,clientOcrText:'Generated OCR covering this whole message'}).reason,'client_ocr_sufficient');
+  for(const change of [{rawUiTree:syntheticChat('Generated body')},{rawUiTree:undefined},{screenHeight:undefined},{appId:'fixture.other'},{platform:'ios'}])
+    assert.equal(evaluateScreenshotOcrPolicy({...chat,...change}).reason,'accessibility_text_coverage');
+});
+
+test('Lark loading screens stay cold, unresolved web bodies override dense companions and readable DOM keeps normal routing',()=>{
+  const web={...larkScreen,activityName:'fixture.WebContainerFullScreenOptActivity'};
+  const icon={className:'android.widget.Image',text:'synthetic_asset_'.repeat(12),bounds:{x:10,y:440,w:60,h:60}};
+  const tab={className:'android.widget.TextView',text:'我的',bounds:{x:60,y:1810,w:100,h:48}};
+  const body=(text:string)=>({className:'android.widget.TextView',text,bounds:{x:100,y:830,w:800,h:60}});
+  const tree=(text:string)=>({children:[{className:'android.webkit.WebView',bounds:{x:0,y:200,w:1000,h:1700},children:[
+    {className:'android.webkit.WebView'}, {viewId:'root',children:[icon,tab,body(text)]},
+  ]}]});
+  assert.deepEqual(evaluateScreenshotOcrPolicy({...web,rawUiTree:tree('')}),{shouldRunOcr:true,priority:'blindspot',reason:'webview_body_missing'});
+  for(const text of ['加载中...','登录中…','Loading']){
+    assert.deepEqual(evaluateScreenshotOcrPolicy({...web,companion:null,rawUiTree:tree(text)}),{shouldRunOcr:false,priority:'cold_store',reason:'webview_loading'});
+  }
+  const progress={viewId:'web_load_progressbar'};
+  assert.equal(evaluateScreenshotOcrPolicy({...web,rawUiTree:{children:[progress,tree('')]}}).reason,'webview_loading');
+  assert.equal(evaluateScreenshotOcrPolicy({...web,rawUiTree:{children:[progress,tree('Generated article body '.repeat(6))]}}).reason,'accessibility_text_coverage');
+  assert.equal(evaluateScreenshotOcrPolicy({...web,rawUiTree:tree('Generated page'),companion:null}).shouldRunOcr,true);
+  assert.equal(evaluateScreenshotOcrPolicy({...web,rawUiTree:tree(''),appId:'fixture.browser'}).reason,'accessibility_text_coverage');
+  assert.equal(evaluateScreenshotOcrPolicy({...web,activityName:'fixture.OtherActivity',rawUiTree:tree('')}).reason,'accessibility_text_coverage');
+});
+
+test('only confirmed empty XHS feeds and empty visible Idlefish price regions override adequate text coverage',()=>{
+  const tabs=[{text:'发现',bounds:{x:460,y:130,w:80,h:60}},{text:'首页',bounds:{x:60,y:1870,w:80,h:60}}];
+  const feed={...coveredAndroid,appId:'com.xingin.xhs',activityName:'fixture.IndexActivityV2',rawUiTree:{children:tabs}};
+  assert.equal(evaluateScreenshotOcrPolicy(feed).reason,'feed_body_missing');
+  assert.equal(evaluateScreenshotOcrPolicy({...feed,activityName:undefined}).reason,'feed_body_missing');
+  assert.equal(evaluateScreenshotOcrPolicy({...feed,activityName:'fixture.NoteDetailActivity'}).reason,'accessibility_text_coverage');
+  assert.equal(evaluateScreenshotOcrPolicy({...feed,rawUiTree:{children:[...tabs,{text:'Generated card',bounds:{x:100,y:690,w:400,h:80}}]}}).reason,'accessibility_text_coverage');
+  const price={viewId:'fixture:id/detail_price_layout',bounds:{x:0,y:320,w:1000,h:160}};
+  const listing={...coveredAndroid,appId:'com.taobao.idlefish',activityName:'fixture.DetailActivity',rawUiTree:{children:[price]}};
+  assert.equal(evaluateScreenshotOcrPolicy(listing).reason,'listing_price_missing');
+  for(const change of [{activityName:'fixture.MainActivity'},{rawUiTree:{children:[{...price,children:[{text:'¥21'}]}]}},
+    {rawUiTree:{children:[{...price,bounds:{...price.bounds,y:2500}}]}}])
+    assert.equal(evaluateScreenshotOcrPolicy({...listing,...change}).reason,'accessibility_text_coverage');
+});
+
+test('only Xiaomi update lists and the auto-update prompt are maintenance surfaces, maps remain OCR eligible',()=>{
+  const market={platform:'android',appId:'com.xiaomi.market',activityName:'fixture.MarketTabActivity'};
+  const prompt={children:[{viewId:'fixture:id/auto_update_via_wifi_checkbox'}]};
+  assert.equal(evaluateScreenshotOcrPolicy({...market,rawUiTree:prompt}).reason,'system_surface');
+  assert.equal(evaluateScreenshotOcrPolicy({...market,activityName:'fixture.UpdateListActivity'}).reason,'system_surface');
+  for(const other of [market,{...market,activityName:'fixture.DetailActivity',rawUiTree:prompt},{...market,appId:'fixture.store',activityName:'fixture.UpdateListActivity'}])
+    assert.equal(evaluateScreenshotOcrPolicy(other).priority,'blindspot');
+  assert.equal(evaluateScreenshotOcrPolicy({...coveredAndroid,appId:'com.autonavi.minimap',activityName:'fixture.NewMapActivity',
+    rawUiTree:{className:'android.view.SurfaceView'},companion:{textLength:12,deltaMs:0}}).priority,'blindspot');
+});
+
+test('automatic image processing forwards the current tree, runs OCR over a stale inbox and publishes only the message body',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-chat-routing-'));
+  const node=await buildApp(config(directory),{agent,backgroundWorker:false});
+  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+  await node.app.ready();
+  await node.processing.saveImageDefault({endpoint:'http://127.0.0.1:9012/ocr'});
+  await authorizeFixtureModels(node);
+  let calls=0;
+  const segment=(text:string,y:number)=>({startMs:0,endMs:0,text,imageLocation:{width:500,height:1000,polygon:[[90,y],[330,y],[330,y+36],[90,y+36]] as [number,number][]}});
+  node.processing.runtime.registry.get('image.http').process=async()=>{
+    calls++;
+    return {durationMs:0,segments:[segment('Generated body',320),segment('Generated input',850)]};
+  };
+  const capturedAt='2026-10-11T07:35:00.000Z',id=randomUUID();
+  const common={deviceId:'fixture-chat',deviceName:'Generated device',appId:larkScreen.appId,appName:'Generated app',platform:'android' as const,durationMs:0,
+    privacy:{excluded:false,redacted:true,mode:'local' as const,collection:'content' as const}};
+  const at='2026-10-11T07:34:57.000Z',uiPage=page(['Generated inbox content '.repeat(10)],at);
+  await node.store.ingest({...common,id:randomUUID(),source:'ui_page',capturedAt:at,ocrText:uiPageText(uiPage),metadata:{version:1,observedAt:at,collector:{method:'accessibility'},uiPage}});
+  const imageBase64=(await sharp({create:{width:20,height:40,channels:3,background:'#234567'}}).png().toBuffer()).toString('base64');
+  await node.store.ingest({...common,id,source:'screen',capturedAt,ocrText:'',ocr:{status:'disabled'},imageBase64,imageMime:'image/png',
+    metadata:{version:1,observedAt:capturedAt,screenWidth:1000,screenHeight:2000,rawUiTree:syntheticChat()}});
+  assert.ok(findScreenshotTextCompanion(node.store.db,{...common,capturedAt})!.textLength>=COMPANION_MIN_TEXT_LENGTH);
+  await node.perception.tick();
+  assert.equal(calls,1);
+  const row=node.store.db.prepare("SELECT metadata_json FROM item_outputs WHERE item_id=? AND kind='structured_fact' AND current=1").get(id);
+  assert.ok(row);
+  assert.deepEqual(JSON.parse(String(row.metadata_json)).fact.messages,[{text:'Generated body',isOwner:false}]);
+});

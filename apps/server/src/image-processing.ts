@@ -292,10 +292,12 @@ export class ImageProcessing {
  * dense accessibility text already covering the page keep the image cold. */
  private screenshotOcrPolicy(row:ImageInputRow):ScreenshotOcrPolicyDecision{
   const capture=this.store.db.prepare('SELECT device_id,occurred_at,payload_json FROM items WHERE id=?').get(row.capture_id) as {device_id:string|null;occurred_at:string;payload_json:string}|undefined;
-  let payload:{platform?:string;appId?:string;appName?:string;windowTitle?:string;ocrText?:string;metadata?:{activityName?:string}}={};
+  let payload:Partial<CaptureRecord>={};
   try{payload=capture?JSON.parse(capture.payload_json):{};}catch{/* An unreadable payload keeps the default OCR path. */}
   const companion=capture?.device_id?findScreenshotTextCompanion(this.store.db,{deviceId:capture.device_id,appId:row.app_id||payload.appId||'',capturedAt:capture.occurred_at,excludeId:row.capture_id}):null;
-  return evaluateScreenshotOcrPolicy({platform:row.platform||payload.platform,appId:row.app_id||payload.appId,appName:payload.appName,windowTitle:payload.windowTitle,activityName:payload.metadata?.activityName,clientOcrText:payload.ocrText,companion});
+  const {activityName,rawUiTree,screenWidth,screenHeight}=payload.metadata??{};
+  return evaluateScreenshotOcrPolicy({platform:row.platform||payload.platform,appId:row.app_id||payload.appId,appName:payload.appName,windowTitle:payload.windowTitle,
+   activityName,rawUiTree,screenWidth,screenHeight,clientOcrText:payload.ocrText,companion});
  }
  private valid(step:ExecutionStep){
   if(this.closed||this.exclusion(String(step.input.captureId)))return false;if(step.kind!=='images.ocr'&&this.semanticWithdrawn(String(step.input.captureId)))return false;const row=this.row(String(step.input.captureId));if(!row||row.hash!==step.input.hash||row.generation!==step.input.generation||step.input.ownerIntentId!==this.processing.modelIntent(row.capture_id,'image')||!this.store.isCurrentEvidence(row.capture_id))return false;
