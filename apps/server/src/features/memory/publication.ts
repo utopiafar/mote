@@ -5,6 +5,7 @@ import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {scopeFields,validRange} from '../../query-scope.js';
 import {modelProfileIdSchema,type ModelSettingsStore} from '../../model-settings.js';
+import {MEMORY_CONTEXT_PRIORITY_CONTRACT} from '../../memory-strategy-contract.js';
 import {MemoryOutputValidationError,MEMORY_EXTRACTION_PROMPT,memoryEvidenceFingerprint,type MemoryStore} from '../../memory.js';
 import type {Memory} from '../../memory-schema.js';
 import {memoryReviewReceipt,type MemoryDraftOrigin} from '../../memory-review.js';
@@ -86,7 +87,7 @@ export function registerMemoryExtractRoute(app:FastifyInstance,dependencies:Memo
         if(!selected.evidenceIds.length)throw new StoreError('No processed evidence in this range',409);
         const records=dependencies.memories.readEvidence(selected.evidenceIds),expectedFingerprints=Object.fromEntries(records.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
         const evidenceRanges=records.map(record=>({id:record.id,offset:0,length:record.ocrText.length}));
-        const question=MEMORY_EXTRACTION_PROMPT+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
+        const question=MEMORY_EXTRACTION_PROMPT+'\n'+MEMORY_CONTEXT_PRIORITY_CONTRACT+(review?'':'\nThis direct extraction publishes host-validated memories without an additional independent semantic review. Assess admission, attribution, and uncertainty in this call.');
         const input:QueryInput={...scope,evidenceRanges,evidenceIds:selected.evidenceIds,modelProfileId:profile.id,modelOverride:profile.settings.model,skill:'memory-extraction',responseMode:'memory-extraction',question};
         const validatedAnswers=new Set<string>();
         input.validateOutput=result=>{

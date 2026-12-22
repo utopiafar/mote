@@ -11,7 +11,7 @@ const chatOriginPrefix='mote-chat:';
 
 export function conversationMemoryInstruction(originKey?:string){
   if(!originKey?.startsWith(chatOriginPrefix))return '';
-  return `\nThe original is the owner's message from a Mote chat. Select clear, enduring facts the owner states about themself and standing preferences useful in a future chat. Direct self-described names and nicknames qualify without a request to remember them. Preserve what the owner said a name represents. Treat quotations, questions, fictional examples, one-off task instructions and sensitive secrets as inappropriate for this automatic chat memory. Return no candidates when there is no supported fact or preference.`;
+  return `\nThe original is the owner's message from a Mote chat. Select clear, enduring facts the owner states about themself and stable global preferences that matter across most unrelated chats. Direct self-described names and nicknames qualify without a request to remember them. Preserve what the owner said a name represents. Treat quotations, questions, fictional examples, one-off task instructions and sensitive secrets as inappropriate for this automatic chat memory. Return no candidates when there is no supported fact or preference.`;
 }
 
 function ordinaryChat(message:ConversationMessage){
