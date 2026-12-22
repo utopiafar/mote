@@ -30,7 +30,7 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  let providerFailure:unknown;
  const result=(input:QueryInput,answer:string,extra:Partial<QueryResult>={}):QueryResult=>({answer,citations:[],trace:[],runId:hostRun(input),
   evidenceDependencies:{version:1,complete:true,ids:[...(input.contextEvidenceDependencies?.ids??[])]},...extra});
- node=await buildApp({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',maxTokens:512,baseUrl:'https://generated.invalid',apiKey:'generated-only',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}},
+ node=await buildApp({path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',maxTokens:512,contextWindow:32000,baseUrl:'https://generated.invalid',apiKey:'generated-only',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}},
  {backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
   try{
    if(input.skill==='working-memory')return result(input,'Generated summary: reverify the release owner in the original file.');
@@ -66,8 +66,6 @@ test('file deletion retires frozen work and privacy forget erases answers reache
  const call=async(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:unknown)=>{
   const response=await node.app.inject({method,url,headers,payload});assert.ok(response.statusCode<300,method+' '+url+': '+response.body);return response.json();
  };
- const configuration=await call('GET','/api/configuration');
- await call('PUT','/api/configuration/conversations',{revision:configuration.revision,value:{context:{contextWindow:32000,contextWindowSource:'configured'}}});
  const nextConfiguration=await call('GET','/api/configuration');
  await call('PUT','/api/configuration/notifications',{revision:nextConfiguration.revision,value:{enabled:true,timeZone:'UTC',quietHours:null,minIntervalMinutes:60}});
  await call('POST','/api/sources',{id:scope.sourceIds[0],name:'Generated review files',kind:'local-files',deviceId:'generated-q2',platform:'macos',retention:'archive'});

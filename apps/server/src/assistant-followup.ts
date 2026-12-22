@@ -373,10 +373,7 @@ export class AssistantFollowup {
   const prior=this.store.db.prepare('SELECT id FROM task_records WHERE request_id=?').get('assistant-followup:'+input.requestId);
   if(!prior)return;
   const task=this.tasks.get(String(prior.id));
-  const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
-   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
-  });
-  const saved=this.isSettledSnapshot(raw)?raw:(()=>{this.assertDependencies(raw,raw.dependencies);return raw;})();
+  const saved=this.readSnapshot(task);
   if(task.kind!=='assistant.followup'||canonicalRecipeJson(saved.input)!==canonicalRecipeJson(input)||canonicalRecipeJson(saved.admission)!==canonicalRecipeJson(admission))throw new StoreError('Assistant request ID was reused with different input',409);
   return task;
  }
@@ -777,13 +774,19 @@ export class AssistantFollowup {
   });
   return canonicalRecipeJson(snapshot.input.ownerQuestions??[])!==canonicalRecipeJson(pins);
  }
- private snapshot(task:TaskRecord){
-  // Decode only under the current source/privacy policy, then validate the
-  // saved file successor pins before the private input can be used or disclosed.
-  const snapshot=this.tasks.input<Snapshot>(task.id,task.revision,ids=>{
+ private readSnapshot(task:TaskRecord){
+  // Settled automatic work retains only scope, admission and batch identity.
+  // Live snapshots still require current source and file successor pins.
+  const saved=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
    if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
   });
-  this.assertDependencies(snapshot,snapshot.dependencies);return snapshot;
+  if(!this.isSettledSnapshot(saved))this.assertDependencies(saved,saved.dependencies);
+  return saved;
+ }
+ private snapshot(task:TaskRecord){
+  const saved=this.readSnapshot(task);
+  if(this.isSettledSnapshot(saved))throw new StoreError('Assistant analysis is already settled',409);
+  return saved;
  }
  assertBatchDependencies(taskId:string,ids:readonly string[]){
   const row=this.store.db.prepare(`SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id
@@ -1620,11 +1623,8 @@ export class AssistantFollowup {
   assertActive();
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(task.state==='succeeded'){
-   const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
-    if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
-   });
+   const raw=this.readSnapshot(task);
    if(this.isSettledSnapshot(raw))return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{})!;
-   this.assertDependencies(raw,raw.dependencies);
    return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(raw,ids))!;
   }
   const snapshot=this.snapshot(task),check=(ids:readonly string[])=>this.assertDependencies(snapshot,ids);
@@ -1872,10 +1872,7 @@ export class AssistantFollowup {
  progress(taskId:string){
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup')throw new StoreError('Assistant analysis not found',404);
   if(task.state==='cancelled'||task.state==='stale')return {task};
-  const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
-   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
-  });
-  const batchId=this.isSettledSnapshot(raw)?raw.batchId:(()=>{this.assertDependencies(raw,raw.dependencies);return raw.batchId;})();
+  const {batchId}=this.readSnapshot(task);
   return {task,batch:this.batch.progress(batchId)};
  }
  private assertRetryable(task:TaskRecord,snapshot:Snapshot){
@@ -1896,10 +1893,12 @@ export class AssistantFollowup {
  }
  retryView(taskId:string,scope:QueryScope){
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup'||['stale','cancelled'].includes(task.state))throw new StoreError('Assistant analysis not found',404);
-  const snapshot=this.snapshot(task);
+  const snapshot=this.readSnapshot(task);
   if(!scopeContains(queryScopeSchema.parse(scope),snapshot.input.scope))throw new StoreError('Assistant analysis not found',404);
   const allowedActions:('retry')[]=[];
-  try{this.assertRetryable(task,snapshot);allowedActions.push('retry');}catch(error){if(!(error instanceof StoreError&&error.statusCode===409))throw error;}
+  if(!this.isSettledSnapshot(snapshot)){
+   try{this.assertRetryable(task,snapshot);allowedActions.push('retry');}catch(error){if(!(error instanceof StoreError&&error.statusCode===409))throw error;}
+  }
   return {task,batch:this.batch.progress(snapshot.batchId),scope:snapshot.input.scope,allowedActions};
  }
  /** Owner command only. The existing batch executor and automatic work keep
@@ -1917,14 +1916,11 @@ export class AssistantFollowup {
  }
  result(taskId:string,scope:QueryScope){
   const task=this.tasks.get(taskId);if(task.kind!=='assistant.followup'||task.state!=='succeeded')return;
-  const raw=this.tasks.input<Snapshot|{settled:true;input:Input;admission:Snapshot['admission'];batchId:string}>(task.id,task.revision,ids=>{
-   if(!this.reader.contextDependenciesAllowed(ids,undefined,true))throw new StoreError('Assistant evidence is no longer permitted',409);
-  });
+  const raw=this.readSnapshot(task);
   if(this.isSettledSnapshot(raw)){
    if(!scopeContains(queryScopeSchema.parse(scope),raw.input.scope))return;
    return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,()=>{});
   }
-  this.assertDependencies(raw,raw.dependencies);
   if(!scopeContains(queryScopeSchema.parse(scope),raw.input.scope))return;
   return this.tasks.result<{reason:string;cardIds:string[];commitmentIds:string[]}>(task.id,task.revision,ids=>this.assertDependencies(raw,ids));
  }
