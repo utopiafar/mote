@@ -22,7 +22,7 @@ class StartUsingActivity : MoteActivity() {
             text = value; MoteUi.type(this,role); MoteUi.textColor(this,NativeColorRole.INK); setPadding(0,moteDp(12),0,moteDp(12))
         }.also(body::addView)
         fun button(value: String, primary: Boolean = false, run: () -> Unit) = MoteUi.button(Button(this).apply { text = value; setOnClickListener { run() } },primary).also { body.addView(it,android.widget.LinearLayout.LayoutParams(-2,-2).apply { bottomMargin=moteDp(16) }) }
-        fun action(value: String, link: Boolean=false, run: () -> Unit) = object:TextView(this) { override fun getAccessibilityClassName(): CharSequence = Button::class.java.name }.apply {
+        fun action(value: String, link: Boolean=false, run: () -> Unit) = textAction().apply {
             text=value; contentDescription=value; isFocusable=true; minimumHeight=moteDp(48); gravity=android.view.Gravity.CENTER_VERTICAL
             MoteUi.type(this,NativeFontRole.SUPPORT); MoteUi.textColor(this,if(link) NativeColorRole.ACCENT else NativeColorRole.MUTED)
             if(link) { paintFlags=paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG; moteGlyph(MoteGlyph.EXTERNAL, NativeColorRole.MUTED, 18) }

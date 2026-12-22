@@ -4,13 +4,25 @@ import android.app.Activity
 import android.view.View
 import android.widget.LinearLayout
 
+/** The shell owns the inset, the navigation owns its surface and internal spacing. */
+abstract class NativeDockedNavigation(activity: Activity) : LinearLayout(activity) {
+    abstract fun navigationBarInset(value: Int)
+    abstract fun refreshPresentation()
+
+    override fun setVisibility(visibility: Int) {
+        if (this.visibility == visibility) return
+        super.setVisibility(visibility)
+        (parent as? NativeAppShell)?.navigationVisibilityChanged()
+    }
+}
+
 /** Stable presentation slots: the host still owns routes, drafts, permissions and lifecycle. */
 internal class NativeAppShell(activity: Activity) : LinearLayout(activity) {
     private val layout get() = NativeUiPacks.registry.layout()
-    private val rail get() = layout.navigation == "adaptive" && resources.configuration.screenWidthDp >= 600
+    private var navigationView: NativeDockedNavigation? = null
+    private val rail get() = navigationView !is MoteTabBar && layout.navigation == "adaptive" && resources.configuration.screenWidthDp >= 600
     private var renderedRail = rail
     private val column = LinearLayout(activity).apply { orientation = VERTICAL }
-    private var navigationView: MotePrimaryNavigation? = null
     private var keyboardInset = 0
     private var barLeft = 0
     private var barTop = 0
@@ -31,31 +43,45 @@ internal class NativeAppShell(activity: Activity) : LinearLayout(activity) {
     fun header(view: View) { column.addView(view) }
     fun content(view: View) { column.addView(view, LayoutParams(-1, 0, 1f)) }
     fun footer(view: View) { column.addView(view) }
-    fun navigation(view: MotePrimaryNavigation) {
-        if (navigationView !== view) view.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom -> if (bottom - top != oldBottom - oldTop) applyKeyboard() }
+    fun navigation(view: NativeDockedNavigation) {
+        if (navigationView === view && view.parent === this) return
+        navigationView?.let(::removeView)
+        if (view.parent === column) column.removeView(view)
         navigationView = view
-        if (rail) addView(view, 0, LayoutParams(-2, -1)) else addView(view)
-        applySystemBars()
-        applyKeyboard()
+        if (renderedRail != rail) refreshLayout() else attachNavigation(view)
+    }
+    private fun attachNavigation(view: NativeDockedNavigation) {
+        if (renderedRail) addView(view, 0, LayoutParams(-2, -1)) else addView(view, LayoutParams(-1, -2))
+        navigationVisibilityChanged()
     }
     /** Bars are applied by the shell so the dock, not the window behind it, owns the bottom inset. */
     fun systemBars(left: Int, top: Int, right: Int, bottom: Int) {
         barLeft = left; barTop = top; barRight = right; barBottom = bottom
-        applySystemBars()
+        navigationVisibilityChanged()
     }
-    internal fun navigationVisibilityChanged() = applySystemBars()
+    internal fun navigationVisibilityChanged() {
+        applySystemBars()
+        applyKeyboard()
+    }
     private fun docked() = navigationView?.takeIf { !renderedRail && it.parent === this && it.visibility != GONE }
     private fun applySystemBars() {
         val dock = docked()
         setPadding(barLeft, barTop, barRight, if (dock == null) barBottom else 0)
-        if (!renderedRail) navigationView?.navigationBarInset(barBottom)
+        navigationView?.navigationBarInset(if (renderedRail) 0 else barBottom)
     }
     fun keyboard(inset: Int) { keyboardInset = inset; applyKeyboard() }
     private fun applyKeyboard() {
         // The bottom navigation stays docked under the keyboard; only the page column yields space.
-        val docked = navigationView?.takeIf { !renderedRail && it.parent === this && it.visibility != GONE }?.height ?: 0
-        val bottom = maxOf(0, keyboardInset - docked)
+        val reserved = docked()?.measuredHeight ?: paddingBottom
+        val bottom = (keyboardInset - reserved).coerceAtLeast(0)
         if (column.paddingBottom != bottom) column.setPadding(0, 0, 0, bottom)
+    }
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // The first measure establishes the dock height, including a changed system inset.
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val previous = column.paddingBottom
+        applyKeyboard()
+        if (previous != column.paddingBottom) super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
     fun refreshLayout() {
         // Reparent only stable shell slots. Existing page Views, editors and listeners stay alive.
@@ -65,8 +91,8 @@ internal class NativeAppShell(activity: Activity) : LinearLayout(activity) {
         if (renderedRail != rail) {
             removeAllViews(); orientation = if (rail) HORIZONTAL else VERTICAL
             addView(column, if (rail) LayoutParams(0, -1, 1f) else LayoutParams(-1, 0, 1f))
-            navigationView?.let(::navigation)
             renderedRail = rail
+            navigationView?.let(::attachNavigation)
             applySystemBars()
             applyKeyboard()
             focused?.requestFocus()

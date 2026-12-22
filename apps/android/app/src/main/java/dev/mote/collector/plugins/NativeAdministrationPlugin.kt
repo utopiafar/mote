@@ -12,6 +12,7 @@ import com.journeyapps.barcodescanner.DefaultDecoderFactory
 import dev.mote.collector.BuildConfig
 import dev.mote.collector.CentralAdmin
 import dev.mote.collector.CentralClient
+import dev.mote.collector.CentralFailure
 import dev.mote.collector.CentralProcessingPresentation
 import dev.mote.collector.CentralScreens
 import dev.mote.collector.CollectorConfig
@@ -425,16 +426,41 @@ internal class ConnectionServicesSection(
 ) {
     private var generation = 0
 
-    fun load() {
+    private var completion: (() -> Unit)? = null
+    private var loaded = false
+    private var warning: View? = null
+
+    fun close() { generation++; completion?.invoke(); completion = null }
+
+    fun load(onDone: (() -> Unit)? = null) {
         val stamp = ++generation
-        parent.removeAllViews()
-        parent.addView(text(MoteI18n.text("正在读取…"), NativeFontRole.SUPPORT, NativeColorRole.MUTED))
+        if (onDone != null) completion = onDone
+        if (!loaded) {
+            parent.removeAllViews()
+            parent.addView(text(MoteI18n.text("正在读取…"), NativeFontRole.SUPPORT, NativeColorRole.MUTED))
+        }
         Thread {
             val result = runCatching { ConnectionServicesProjection.read(client) }
             activity.runOnUiThread {
                 if (stamp != generation || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                parent.removeAllViews()
-                result.onSuccess { render(it) }.onFailure { failure(it) }
+                warning?.let(parent::removeView)
+                warning = null
+                result.onSuccess {
+                    loaded = true
+                    parent.removeAllViews()
+                    render(it)
+                }.onFailure { error ->
+                    if (!loaded || (error as? CentralFailure)?.status in setOf(401, 403, 404, 409, 410)) {
+                        loaded = false
+                        parent.removeAllViews()
+                        failure(error)
+                    } else {
+                        warning = MoteComponents.banner(activity, null, MoteI18n.text("读取失败"), actionLabel = MoteI18n.text("重试")) { load() }
+                        parent.addView(warning, 0)
+                    }
+                }
+                completion?.invoke()
+                completion = null
             }
         }.start()
     }

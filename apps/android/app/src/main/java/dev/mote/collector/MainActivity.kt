@@ -86,6 +86,8 @@ class MainActivity : MoteActivity() {
     private lateinit var headerTitle: TextView
     private lateinit var headerHeading: LinearLayout
     private lateinit var headerActions: LinearLayout
+    private var servicesSection: ConnectionServicesSection? = null
+    private var servicesIdentity: Pair<String, Long>? = null
     private var connectionsPhoneSlot: LinearLayout? = null
     private var latestPhoneSync: PhoneSyncView? = null
     private var phoneSyncBusy = false
@@ -228,9 +230,11 @@ class MainActivity : MoteActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep the window full-height on Android 11–14. The shell consumes the raw IME inset.
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         restoreNavigation(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { popPageOrFinish() }
+        registerGestureBack { popPageOrFinish() }
         centralState = savedInstanceState?.getBundle("centralContent")
         activityState = savedInstanceState?.getBundle("activityContent")
         centralTabPages.forEach { page -> savedInstanceState?.getBundle("central:${page.name}")?.let { tabCentralStates[page] = it } }
@@ -302,8 +306,7 @@ class MainActivity : MoteActivity() {
         }
         navigationCatalog = MoteNavCatalog.fromAssets(assets)
         tabBar = MoteTabBar(this) { item -> selectTab(item) }
-        root.footer(tabBar)
-        tabBar.dockInsets(root)
+        root.navigation(tabBar)
         localBadgeObserver = MoteLocalBadges.observe { handler.post { renderBadges() } }
         localLibraryBadge = MoteLocalBadges.register("library") { captureAttention }
         setContentView(root)
@@ -486,6 +489,10 @@ class MainActivity : MoteActivity() {
         val now = SystemClock.elapsedRealtime()
         if (!force && !badgeGate.due(now)) return
         val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
+        AssistantPlugin.observeAccess(this, selection)
+        centralContent?.discardStaleAccess(selection)
+        activityContent?.discardStaleAccess(selection)
+        tabCentrals.values.forEach { it.discardStaleAccess(selection) }
         val client = selection?.client
         if (client == null) {
             if (pluginPagesSnapshot != null) {
@@ -498,6 +505,7 @@ class MainActivity : MoteActivity() {
             return
         }
         badgeGate.adopt(selection.generation, selection.server)
+        if (force) badgeGate.wake()
         val at = SystemClock.elapsedRealtime()
         if (badgeLoading || !badgeGate.due(at)) return
         badgeLoading = true
@@ -521,14 +529,12 @@ class MainActivity : MoteActivity() {
                         navBadges = NavBadgeRules.read(state, navBadges)
                         renderBadges()
                         if (resumed) state.optJSONObject("revisions")?.let { revisions ->
-                            if (currentPage == Page.GOALS) {
-                                tabCentrals[Page.GOALS]?.goalsRevisionChanged?.invoke(revisions.optString("matters") to revisions.optString("commitments"))
-                            } else if (currentPage == Page.LIBRARY) {
-                                libraryView?.centralRevisions(revisions.optString("library"), revisions.optString("sources"))
-                            } else if (currentPage == Page.FEED || currentPage == Page.IDEAS) {
-                                val ideas = navBadges.ideas.takeIf { currentPage == Page.IDEAS }
-                                tabCentrals[currentPage]?.assistantRevisionChanged?.invoke(revisions.optString("cards") to ideas)
-                            }
+                            // Hidden tabs remember changed revisions without starting network work.
+                            tabCentrals[Page.GOALS]?.goalsRevisionChanged?.invoke(revisions.optString("matters") to revisions.optString("commitments"))
+                            val cards = revisions.optString("cards")
+                            tabCentrals[Page.FEED]?.assistantRevisionChanged?.invoke(cards to null)
+                            tabCentrals[Page.IDEAS]?.assistantRevisionChanged?.invoke(cards to navBadges.ideas)
+                            libraryView?.centralRevisions(revisions.optString("library"), revisions.optString("sources"))
                         }
                     }
                 }.onFailure { error ->
@@ -560,7 +566,7 @@ class MainActivity : MoteActivity() {
             onClick = { openCentral(MoteNavigation.CHAT) }).apply { tag = "menu:中央工作台" })
         // Operational inventory remains available under capture and sync, outside the light home/menu.
         ensurePage(Page.SOURCES)
-        content = (pages.getValue(Page.SOURCES) as ScrollView).getChildAt(0) as LinearLayout
+        content = requireNotNull(pageScroll(pages.getValue(Page.SOURCES))).getChildAt(0) as LinearLayout
         val pageContent = content
         val summary = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         content.addView(summary, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
@@ -785,8 +791,6 @@ class MainActivity : MoteActivity() {
         }
     }
     private fun openCentral(page: String) { startActivity(Intent(this, CentralActivity::class.java).putExtra("page", page)) }
-
-    private fun loadLocalLibrary() { libraryView?.refresh() }
 
     private fun buildSettings() {
         page(Page.SETTINGS, null)
@@ -1048,6 +1052,8 @@ class MainActivity : MoteActivity() {
         connectionDisconnectAction?.visibility = if (connected) View.VISIBLE else View.GONE
     }
 
+    private var resumeServices: (() -> Unit)? = null
+
     private fun buildConnectionServices() {
         page(Page.SERVICES, null)
         content.setPadding(dp(16), 0, dp(16), dp(28))
@@ -1067,17 +1073,38 @@ class MainActivity : MoteActivity() {
 
         val remoteHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(remoteHost, LinearLayout.LayoutParams(-1, -2))
-        val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
-        val client = selection?.client
-        if (client == null) {
-            text(MoteI18n.text("尚未连接中央"), NativeFontRole.SUPPORT, NativeColorRole.MUTED, parent = remoteHost)
-            button(MoteI18n.text("连接"), true, parent = remoteHost) { showPage(Page.CONNECTION, connectionEntryOrigin = ConnectionOrigin.MANAGE_MENU) }
-            return
-        }
-        ConnectionServicesSection(this, remoteHost, client, localDeviceId = settings.deviceId) {
-            CentralPluginWebActivity.launch(this, "#/" + CentralPageRoutes.connections, MoteI18n.text("连接"))
-        }.load()
         val actionsGroup = menuGroup(16)
+        actionsGroup.visibility = View.GONE
+        val pull = pages.getValue(Page.SERVICES) as MotePullToRefreshLayout
+        fun bind(force: Boolean) {
+            val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
+            val client = selection?.client
+            val identity = selection?.let { it.server to it.generation }
+            if (servicesIdentity != identity || (servicesSection == null) != (client == null) || remoteHost.childCount == 0) {
+                servicesSection?.close()
+                servicesIdentity = identity
+                servicesSection = null
+                remoteHost.removeAllViews()
+                actionsGroup.visibility = if (client == null) View.GONE else View.VISIBLE
+                if (client == null) {
+                    text(MoteI18n.text("尚未连接中央"), NativeFontRole.SUPPORT, NativeColorRole.MUTED, parent = remoteHost)
+                    button(MoteI18n.text("连接"), true, parent = remoteHost) { showPage(Page.CONNECTION, connectionEntryOrigin = ConnectionOrigin.MANAGE_MENU) }
+                } else {
+                    servicesSection = ConnectionServicesSection(this, remoteHost, client, localDeviceId = settings.deviceId) {
+                        CentralPluginWebActivity.launch(this, "#/" + CentralPageRoutes.connections, MoteI18n.text("连接"))
+                    }
+                    if (!force) servicesSection?.load()
+                }
+            }
+            if (force) {
+                refreshStatus()
+                renderConnectionsPhoneCard()
+                refreshBadges(force = true)
+                servicesSection?.load { pull.setRefreshing(false) } ?: pull.setRefreshing(false)
+            }
+        }
+        resumeServices = { bind(false) }
+        pull.setOnRefreshListener { bind(true) }
         addGroupRow(actionsGroup, settingsOption(MoteI18n.text("管理连接器与授权")) {
             CentralPluginWebActivity.launch(this, "#/" + CentralPageRoutes.connections, MoteI18n.text("连接"))
         })
@@ -2460,6 +2487,7 @@ class MainActivity : MoteActivity() {
     private fun resumeUi() {
         renderTabs()
         if (currentPage == Page.LIBRARY) libraryView?.resume()
+        if (currentPage == Page.SERVICES) resumeServices?.invoke()
         if (currentPage == Page.ASK) centralContent?.resume()
         if (currentPage == Page.ACTIVITY) activityContent?.resume()
         tabCentrals[currentPage]?.resume()
@@ -2498,6 +2526,7 @@ class MainActivity : MoteActivity() {
         activityContent?.pause()
         tabCentrals.values.forEach { it.pause() }
         libraryView?.pause()
+        (pages[currentPage] as? MotePullToRefreshLayout)?.reset()
         localStateJob?.cancel(); localStateJob = null
         RuntimeSettings.observeProjectionConsent(null); RuntimeSettings.observeConfiguration(null)
         handler.removeCallbacks(refresh); notePoll?.let(handler::removeCallbacks)
@@ -2505,7 +2534,7 @@ class MainActivity : MoteActivity() {
         super.onPause()
     }
     override fun onStop() { super.onStop() }
-    override fun onDestroy() { localBadgeObserver?.invoke(); localBadgeObserver = null; localLibraryBadge?.invoke(); localLibraryBadge = null; homeTask.close(); libraryView?.close(); centralContent?.close(); activityContent?.close(); tabCentrals.values.forEach { it.close() }; statusExecutor.shutdownNow(); handler.removeCallbacksAndMessages(null); super.onDestroy() }
+    override fun onDestroy() { localBadgeObserver?.invoke(); localBadgeObserver = null; localLibraryBadge?.invoke(); localLibraryBadge = null; homeTask.close(); servicesSection?.close(); libraryView?.close(); centralContent?.close(); activityContent?.close(); tabCentrals.values.forEach { it.close() }; statusExecutor.shutdownNow(); handler.removeCallbacksAndMessages(null); super.onDestroy() }
     private fun dp(value: Int) = moteDp(value)
 
     private fun help(title: String, message: String) {
@@ -2515,14 +2544,34 @@ class MainActivity : MoteActivity() {
             setOnClickListener { MoteDialogBuilder(this@MainActivity).setTitle(title).setMessage(message).setPositiveButton(MoteI18n.text("知道了"), null).show() }
         }
     }
+    private fun pageScroll(view: View?) = when (view) {
+        is ScrollView -> view
+        is MotePullToRefreshLayout -> view.scrollView
+        else -> null
+    }
+
     private fun page(page: Page, subtitle: String?) {
         buildingPage = page
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(MoteTheme.spacePage), dp(if (page == Page.OVERVIEW) 4 else MoteTheme.spacePage), dp(MoteTheme.spacePage), dp(28)) }
         val scroll = ScrollView(this).apply {
-            isFillViewport = true; clipToPadding = false; visibility = View.GONE
-            addView(content); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            isFillViewport = true
+            clipToPadding = false
+            addView(content)
         }
-        pages[page] = scroll; pagesHost.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        val view = when (page) {
+            Page.LIBRARY -> MotePullToRefreshLayout(this, scroll).apply {
+                setOnRefreshListener {
+                    refreshBadges(force = true)
+                    libraryView?.manualRefresh { setRefreshing(false) } ?: setRefreshing(false)
+                }
+            }
+            Page.SERVICES -> MotePullToRefreshLayout(this, scroll)
+            else -> scroll
+        }
+        view.visibility = View.GONE
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        pages[page] = view
+        pagesHost.addView(view, FrameLayout.LayoutParams(-1, -1))
         subtitle?.let { text(it, NativeFontRole.SUPPORT, NativeColorRole.MUTED).apply {
             isSingleLine = false; maxLines = Int.MAX_VALUE; ellipsize = null
             if (page == Page.OVERVIEW) (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(MoteTheme.spaceInline)
@@ -2544,6 +2593,7 @@ class MainActivity : MoteActivity() {
                         showPage(next, connectionEntryOrigin = if (next == Page.CONNECTION) ConnectionOrigin.LOCAL_ASK else null)
                     })
                     centralContent = central
+                    central.onManualRefresh = { refreshBadges(force = true) }
                     installManageAction(central)
                     central.root.visibility = View.GONE
                     central.root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -2558,6 +2608,7 @@ class MainActivity : MoteActivity() {
                 Page.ACTIVITY -> {
                     val central = CentralContent(this, activityState, initialPage = "activity", openLocalPage = { next -> showPage(Page.valueOf(next), connectionEntryOrigin = if (next == "CONNECTION") ConnectionOrigin.LOCAL_ACTIVITY else null) })
                     activityContent = central
+                    central.onManualRefresh = { refreshBadges(force = true) }
                     central.root.visibility = View.GONE
                     central.root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     pages[Page.ACTIVITY] = central.root
@@ -2599,6 +2650,7 @@ class MainActivity : MoteActivity() {
             }
         }
         tabCentrals[page] = central
+        central.onManualRefresh = { refreshBadges(force = true) }
         if (page == Page.MEMORY) central.rootBack = { popPageOrFinish(handleEmbeddedBack = false); true }
         installManageAction(central)
         central.root.visibility = View.GONE
@@ -2635,7 +2687,8 @@ class MainActivity : MoteActivity() {
         val pageChanged = currentPage != page || change == PageChange.ENTRY
         if (pageChanged) {
             if (pageControlValues().isNotEmpty()) discardPageDraft()
-            else pages[currentPage]?.let { scrollPositions[currentPage] = it.scrollY }
+            else pageScroll(pages[currentPage])?.let { scrollPositions[currentPage] = it.scrollY }
+            (pages[currentPage] as? MotePullToRefreshLayout)?.reset()
             connectionOrigin = if (page == Page.CONNECTION) connectionEntryOrigin else null
             if (currentPage == Page.ASK) centralContent?.pause()
             if (currentPage == Page.ACTIVITY) activityContent?.pause()
@@ -2644,6 +2697,7 @@ class MainActivity : MoteActivity() {
             currentFocus?.clearFocus()
             getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(pagesHost.windowToken, 0)
         }
+        val enteringLibrary = page == Page.LIBRARY && pageChanged
         val enteringAsk = page == Page.ASK && pageChanged
         val enteringActivity = page == Page.ACTIVITY && pageChanged
         val enteringTabCentral = page in tabCentrals && pageChanged
@@ -2694,7 +2748,7 @@ class MainActivity : MoteActivity() {
             view.visibility = if (key == page) View.VISIBLE else View.GONE
             view.importantForAccessibility = if (key == page) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-        if (pageChanged) (pages[page] as? ScrollView)?.let { scroll ->
+        if (pageChanged) pageScroll(pages[page])?.let { scroll ->
             scroll.post { if (currentPage == page) scroll.scrollTo(0, scrollPositions[page] ?: 0) }
         }
         updateCalibrationPolling()
@@ -2702,7 +2756,8 @@ class MainActivity : MoteActivity() {
         if (enteringActivity && resumed) activityContent?.resume()
         if (enteringTabCentral && resumed) tabCentrals[page]?.resume()
         updateSaveBar()
-        if (page == Page.LIBRARY) loadLocalLibrary()
+        if (enteringLibrary && resumed) libraryView?.resume()
+        if (page == Page.SERVICES && resumed) resumeServices?.invoke()
         if (page in setOf(Page.MANAGE, Page.SOURCES)) loadSourceRows()
         refreshBadges()
     }
@@ -2831,7 +2886,7 @@ class MainActivity : MoteActivity() {
             } finally { initializing = false; applyingConnectionFields = false }
             showPage(currentPage, change = PageChange.REFRESH)
         }
-        scrollPositions.remove(currentPage); pages[currentPage]?.scrollTo(0, 0)
+        scrollPositions.remove(currentPage); pageScroll(pages[currentPage])?.scrollTo(0, 0)
     }
 
     private fun buildSettingsPage(page: Page, config: CollectorConfig) = when (page) {
@@ -2899,7 +2954,7 @@ class MainActivity : MoteActivity() {
             (layoutParams as LinearLayout.LayoutParams).apply { topMargin = dp(MoteTheme.spaceItem); bottomMargin = dp(4) }
         }
     }
-    private fun lightTextAction(label: String, parent: LinearLayout=content, action: () -> Unit): TextView = object:TextView(this) { override fun getAccessibilityClassName(): CharSequence = Button::class.java.name }.apply {
+    private fun lightTextAction(label: String, parent: LinearLayout=content, action: () -> Unit): TextView = textAction().apply {
         text=label; contentDescription=label; isFocusable=true; minimumHeight=dp(44); gravity=Gravity.START or Gravity.CENTER_VERTICAL
         MoteUi.type(this,NativeFontRole.SUPPORT); MoteUi.textColor(this,NativeColorRole.MUTED); background=MoteUi.clickable(this@MainActivity,android.graphics.Color.TRANSPARENT,0,false)
         setOnClickListener { action() }

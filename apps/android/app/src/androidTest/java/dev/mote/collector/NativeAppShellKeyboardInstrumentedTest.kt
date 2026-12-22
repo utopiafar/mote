@@ -1,21 +1,79 @@
 package dev.mote.collector
 
+import android.content.Intent
 import android.graphics.Insets
+import android.os.SystemClock
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.filters.SdkSuppress
 import android.view.View
 import android.view.WindowInsets
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Generated detached shell; never reads the device display or settings. */
+/** Dispatch the same raw insets to the production shell as an edge-to-edge window. */
+@android.annotation.TargetApi(30)
+internal fun ActivityScenario<MainActivity>.assertDockedComposer() {
+    val deadline = SystemClock.elapsedRealtime() + 10_000
+    var ready = false
+    while (!ready && SystemClock.elapsedRealtime() < deadline) {
+        onActivity { activity ->
+            ready = activity.window.decorView.findViewWithTag<View>("ask-composer")?.let { it.isShown && it.height > 0 } == true
+        }
+        if (!ready) Thread.sleep(25)
+    }
+    assertTrue("Chat composer mounted", ready)
+    onActivity { activity ->
+        val decor = activity.window.decorView
+        val tabs = requireNotNull(decor.findViewWithTag<View>("local-tab-bar"))
+        val shell = tabs.parent as NativeAppShell
+        val composer = requireNotNull(decor.findViewWithTag<View>("ask-composer"))
+        val width = shell.width
+        val height = shell.height
+        fun bottom(view: View): Int {
+            val xy = IntArray(2)
+            view.getLocationInWindow(xy)
+            return xy[1] + view.height
+        }
+        val actual = requireNotNull(shell.rootWindowInsets)
+        fun layout(ime: Int) {
+            shell.dispatchApplyWindowInsets(WindowInsets.Builder(actual)
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, ime)).build())
+            shell.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            shell.layout(shell.left, shell.top, shell.right, shell.bottom)
+        }
+        layout(0)
+        val top = tabs.top
+        assertEquals(height, tabs.bottom)
+        assertEquals(bottom(shell) - tabs.height, bottom(composer))
+        val keyboard = height / 3
+        layout(keyboard)
+        assertEquals(top, tabs.top)
+        assertEquals(height, tabs.bottom)
+        assertEquals("Composer ends exactly at the IME top", bottom(shell) - keyboard, bottom(composer))
+        layout(0)
+        assertEquals(top, tabs.top)
+        assertEquals(height, tabs.bottom)
+        assertEquals(bottom(shell) - tabs.height, bottom(composer))
+        shell.requestApplyInsets()
+    }
+}
+
+
 @RunWith(AndroidJUnit4::class)
 class NativeAppShellKeyboardInstrumentedTest {
+    @SdkSuppress(minSdkVersion = 30)
+    @Test fun localTabsStayAtTheWindowBottomWhenChatReceivesImeInsets() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java).putExtra("page", "ASK"))
+            .use { it.awaitMainUi().assertDockedComposer() }
+    }
+
     @Test fun badgesAndSelectionUpdateExistingTabControls() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -36,6 +94,7 @@ class NativeAppShellKeyboardInstrumentedTest {
         }
     }
 
+    @SdkSuppress(minSdkVersion = 30)
     @Test fun bottomNavigationStaysDockedWhileContentYieldsToKeyboard() {
         ActivityScenario.launch(FixtureActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -46,7 +105,6 @@ class NativeAppShellKeyboardInstrumentedTest {
                 shell.header(TextView(activity).apply { text = "Generated header" })
                 shell.content(content)
                 shell.navigation(navigation)
-                assumeTrue("Compact bottom navigation is required", navigation.orientation == LinearLayout.HORIZONTAL)
                 fun layout(ime: Int) {
                     shell.dispatchApplyWindowInsets(WindowInsets.Builder()
                         .setInsets(WindowInsets.Type.systemBars(), Insets.of(0, statusBar, 0, navigationBar))

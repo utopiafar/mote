@@ -370,6 +370,7 @@ internal fun CentralScreens.mountWorkbench(container: ViewGroup): PluginViewCont
     workbench.mount(body)
     return object : PluginViewContribution {
         override val routeId = "assistant.workbench"
+        override fun onRefresh(onDone: () -> Unit) = ui.refreshWork(onDone, workbench::resume)
         override fun dispose() {
             workbench.dispose()
             (body.parent as? ViewGroup)?.removeView(body)

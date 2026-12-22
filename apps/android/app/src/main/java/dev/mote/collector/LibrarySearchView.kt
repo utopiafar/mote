@@ -33,7 +33,9 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
     private var localFailed = false
     private var remoteNotice: String? = null
 
-    fun reset(query: String, category: String, day: String, location: String, source: LibrarySourceFilter) {
+    private var replaceLocal = false
+    private var replaceRemote = false
+    fun reset(query: String, category: String, day: String, location: String, source: LibrarySourceFilter, preserveVisible: Boolean = false) {
         generation++
         val selection = CentralAccess.resolve(activity)
         val after = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
@@ -46,7 +48,10 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
         materialCursors.clear()
         val materialTypes = when (category) { "all" -> listOf(""); "records" -> listOf("note"); "images" -> listOf("image"); "files" -> listOf("document", "reference"); else -> emptyList() }
         if (selection.client != null && readRemote) materialTypes.forEach { materialCursors[it] = Cursor() }
-        localCaptures.clear(); localOriginals.clear(); remoteCaptures.clear(); remoteOriginals.clear()
+        replaceLocal = preserveVisible && readLocal
+        replaceRemote = preserveVisible && readRemote && selection.client != null
+        if (!replaceLocal) { localCaptures.clear(); localOriginals.clear() }
+        if (!replaceRemote) { remoteCaptures.clear(); remoteOriginals.clear() }
         localFailed = false
         remoteNotice = if (readRemote && selection.client == null && location == "central") MoteI18n.text("已离线") else null
         localPending = false; remotePending = false
@@ -100,12 +105,17 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
             LocalPage(matches, originals, nextCapture, nextSource)
         }) { result ->
             if (stamp == generation && criteria == current) result.onSuccess { page ->
+                if (replaceLocal) { localCaptures.clear(); localOriginals.clear(); replaceLocal = false }
                 localCaptures.addAll(page.captures); localOriginals.addAll(page.originals)
                 if (readCaptures) { captureCursor.value = page.captureNext; captureCursor.more = page.captureNext != null }
                 if (readSources) { sourceCursor = page.sourceNext; sourceMore = page.sourceNext != null }
                 changed()
             }.onFailure { localFailed = true; captureCursor.more = false; sourceMore = false; changed() }
-            if (stamp != generation || localPending) { localPending = false; loadLocal() }
+            if (stamp != generation || localPending) {
+                localPending = false
+                loadLocal()
+                if (criteria != null && !loading) changed()
+            }
         }
     }
     private fun loadRemote() {
@@ -152,12 +162,16 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
         }) { result ->
             val selected = CentralAccess.resolve(activity)
             if (stamp == generation && criteria == current && current.identity == (selected.server to selected.generation)) result.onSuccess { page ->
+                if (replaceRemote) { remoteCaptures.clear(); remoteOriginals.clear(); replaceRemote = false }
                 remoteCaptures.addAll(page.captures); remoteOriginals.addAll(page.originals)
                 if (readCaptures) { remoteCursor.value = page.captureNext; remoteCursor.more = page.captureNext != null }
                 page.materialNext.forEach { (type, next) -> materialCursors[type]?.let { it.value = next; it.more = next != null } }
                 changed()
             }.onFailure { error ->
-                remoteCaptures.clear(); remoteOriginals.clear(); remoteCursor.more = false; materialCursors.values.forEach { it.more = false }
+                if (error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410)) {
+                    remoteCaptures.clear(); remoteOriginals.clear()
+                }
+                remoteCursor.more = false; materialCursors.values.forEach { it.more = false }
                 remoteNotice = when {
                     error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410) -> MoteI18n.text("已失效")
                     error is java.io.IOException -> MoteI18n.text("已离线")
@@ -165,7 +179,12 @@ internal class LibrarySearchView(private val activity: MoteActivity, private val
                 }
                 changed()
             }
-            if (stamp != generation || remotePending) { remotePending = false; loadRemote() }
+            if (stamp == generation && current.identity != (selected.server to selected.generation)) { clear(); changed() }
+            if (stamp != generation || remotePending) {
+                remotePending = false
+                loadRemote()
+                if (criteria != null && !loading) changed()
+            }
         }
     }
     fun close() { clear(); localTask.close(); remoteTask.close() }

@@ -134,7 +134,29 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     fun clearBack() { detailBack = null }
     /** Encrypted screen state owned by the same profile as Central drafts. */
     fun stateFile(name: String) = CentralStateFile(directory, name, cipher)
-    fun resume() { if (currentPage in setOf("plugins", "extensions")) admin.resume(); if (currentPage == "activity") ui.scheduleActivityPoll(); if (currentPage == "memories") ui.scheduleMemoryTopicsPoll(); if (currentPage == "insights") insights.resume(); if (currentPage == AssistantPlugin.WORKBENCH_ROUTE) workbench.resume() }
+    fun manualRefresh() {
+        when (currentPage) {
+            "ask" -> if (detailBack == null && question != null) {
+                val id = askState.optString("conversationId")
+                if (id.isBlank()) recoverMain() else loadConversation(id)
+            }
+            "memories" -> library.refreshTopics()
+            "activity" -> activity.poll()
+            "insights" -> insights.refresh()
+            "archive", "files", "sources", "timeline", "materials", "coding", MoteNavigation.SEARCH -> library.refreshPage(currentPage)
+        }
+    }
+
+    fun resume() {
+        when (currentPage) {
+            "ask" -> ui.scheduleAskPoll()
+            "plugins", "extensions" -> admin.resume()
+            "activity" -> ui.scheduleActivityPoll()
+            "memories" -> library.resumeTopics()
+            "insights" -> insights.resume()
+            AssistantPlugin.WORKBENCH_ROUTE -> workbench.resume()
+        }
+    }
     fun pollMemoryTopics() { if (currentPage == "memories") library.pollTopics() }
     fun saveMemoryTopics(out: android.os.Bundle) = library.saveTopics(out)
     fun restoreMemoryTopics(value: android.os.Bundle) = library.restoreTopics(value)
@@ -160,6 +182,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
     fun clearPrivateState() {
         detailBack=null
         assistant.clear()
+        workbench.clear()
         WorkMemoryDrafts.clear()
         askFailureDialog?.dismiss(); askFailureDialog = null; askFailureAction = null
         ask.clearImageReferences()
@@ -777,7 +800,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             // A conversation opened on another device can already contain accepted
             // turns. Refresh the page while any turn is still pending.
             val turns = lastConversation?.takeIf { it.optString("id") == conversationId }?.optJSONArray("turns")
-            if (turns != null && ((0 until turns.length()).any { turns.getJSONObject(it).optString("status") in NativeAskRunState.active } || hasRunningChatTask())) {
+            if (turns == null || (0 until turns.length()).any { turns.getJSONObject(it).optString("status") in NativeAskRunState.active } || hasRunningChatTask()) {
                 loadConversation(conversationId, lastConversationCursor) { submitLocalMessage() }
             } else if (mainConversationId == null) recoverMain()
             else submitLocalMessage()

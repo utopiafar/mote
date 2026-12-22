@@ -48,7 +48,7 @@ internal class CentralInsights(private val screens: CentralScreens) {
         when (mode) {
             "detail" -> readReport()
             "run" -> readRun()
-            "history" -> { historyScroll = ui.contentScroll(); screens.refresh() }
+            "history" -> refresh()
             "evidence" -> { body.removeAllViews(); show() }
         }
     } }
@@ -76,9 +76,15 @@ internal class CentralInsights(private val screens: CentralScreens) {
         else -> history()
     } }
     private fun backToHistory() { selected = null; report = null; mode = "history"; screens.refresh() }
+    fun refresh() {
+        if (mode == "history") {
+            historyScroll = ui.contentScroll()
+            body.findViewWithTag<LinearLayout>("insight-history")?.let(::loadHistory) ?: history()
+        } else poll()
+    }
     private fun history() {
         ui.insightChrome("发现历史") { historyMore() }
-        val target = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }.also(body::addView)
+        val target = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL; tag = "insight-history" }.also(body::addView)
         loadHistory(target)
     }
     private fun historyMore() {

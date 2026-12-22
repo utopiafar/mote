@@ -77,7 +77,7 @@ internal class CalibrationCapture(private val service: CaptureAccessibilityServi
         Settings(service).enabled && config.screenCollectionEnabled && config.effectiveMode() == "accessibility" &&
         CapturePipeline.unlocked(service) && service.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
     private fun read(config: CollectorConfig, session: Long): Frame? {
-        if (!allowed(config)) return null
+        if (Build.VERSION.SDK_INT < 30 || !allowed(config)) return null
         val snapshot = service.windowSnapshot()
         val app = snapshot.foreground ?: return null
         val excluded = CapturePolicySync.mergeExcludedPackages(PrivacyRules.exclusions(config.excludedPackages), CapturePolicySync.current(service))
@@ -132,7 +132,7 @@ internal class CalibrationCapture(private val service: CaptureAccessibilityServi
         worker.execute {
             val frame = runCatching { read(Settings(service).read(), session) }.getOrNull()
             handler.post {
-                if (frame == null || closed || boundary != generation || !CalibrationMode.current(session) ||
+                if (Build.VERSION.SDK_INT < 30 || frame == null || closed || boundary != generation || !CalibrationMode.current(session) ||
                     !reserveScreenshot(SystemClock.elapsedRealtime())) {
                     CalibrationMode.skip(session); busy = false; schedule(); return@post
                 }

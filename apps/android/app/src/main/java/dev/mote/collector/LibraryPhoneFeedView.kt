@@ -30,15 +30,29 @@ internal class LibraryPhoneFeedView(
     private var generation = 0
     private var refreshPending = false
     private var rendered = ""
+    private var warning: View? = null
+    private var onDone: (() -> Unit)? = null
     @Volatile private var thumbGeneration = 0
 
     init { orientation = VERTICAL; tag = "library-phone-feed" }
 
-    fun pause() { active = false; generation++; refreshPending = false }
+    fun pause() {
+        active = false
+        generation++
+        refreshPending = false
+        finish()
+    }
+
+    private fun finish() {
+        val done = onDone
+        onDone = null
+        done?.invoke()
+    }
     fun close() { closed = true; pause(); task.close(); thumbs.shutdown(); thumbnails.evictAll() }
 
-    fun refresh() {
-        if (closed) return
+    fun refresh(done: (() -> Unit)? = null) {
+        if (closed) { done?.invoke(); return }
+        if (done != null) onDone = done
         active = true
         refreshPending = true
         load()
@@ -52,12 +66,16 @@ internal class LibraryPhoneFeedView(
         if (childCount == 0) addView(MoteComponents.skeleton(activity, MoteI18n.text("正在读取…")))
         task.start("", {}, { LibraryPhoneFeed.localPage { app.withNativeNotePreviews(app.queue().recentPage()) } }) { result ->
             if (closed || !active) return@start
-            if (generation == stamp) result.onSuccess(::show).onFailure {
-                clear()
-                label(MoteI18n.text("读取失败"))
-                addView(MoteComponents.smallButton(activity, "重试") { refresh() })
+            if (generation == stamp) {
+                warning?.let(::removeView)
+                warning = null
+                result.onSuccess(::show).onFailure {
+                    if (rendered.isEmpty()) clear()
+                    warning = MoteComponents.banner(activity, null, MoteI18n.text("读取失败"), actionLabel = MoteI18n.text("重试")) { refresh() }
+                    addView(warning, 0)
+                }
             }
-            load()
+            if (refreshPending) load() else finish()
         }
     }
 
@@ -84,7 +102,7 @@ internal class LibraryPhoneFeedView(
         requestThumbs(images)
     }
 
-    private fun clear() { thumbGeneration++; removeAllViews(); rendered = "" }
+    fun clear() { thumbGeneration++; removeAllViews(); rendered = "" }
 
     private fun dayLabel(value: String) = TextView(activity).apply {
         text = value; MoteUi.type(this, NativeFontRole.META, medium = true); MoteUi.textColor(this, NativeColorRole.MUTED)

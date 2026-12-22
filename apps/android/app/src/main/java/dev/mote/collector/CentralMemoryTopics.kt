@@ -176,6 +176,8 @@ internal class CentralMemoryTopics(
     private var pageOffset = 0
     private var history = false
     private var loadVersion = 0L
+    private var refreshPage: (() -> Unit)? = null
+    private var pagePending = false
     private var searchTask: Runnable? = null
     private var peopleMode = false
     private var peopleCursor: String? = null
@@ -183,6 +185,8 @@ internal class CentralMemoryTopics(
     private var rememberNotice: String? = null
     private fun scrollView() = body.parent as? ScrollView
     fun clear() {
+        refreshPage = null
+        pagePending = false
         invalidated = false; detail.clear(); generation++; loadVersion++; searchTask?.let(body::removeCallbacks)
         navigation = MemoryTopicNavigation(); catalog = null; query = ""; kind = "all"; category = MemoryCategory.ALL
         pageOffset = 0; history = false; peopleMode = false; peopleCursor = null; peopleSignature = null; rememberNotice = null
@@ -209,6 +213,8 @@ internal class CentralMemoryTopics(
         }.onFailure { clear() }
     }
     fun show() {
+        pagePending = false
+        refreshPage = null
         invalidated = false; peopleCursor = null; peopleSignature = null
         if (peopleMode) { showPeople(); return }
         val stamp = ++generation; val api = screens.client
@@ -225,6 +231,18 @@ internal class CentralMemoryTopics(
                 } ?: list(directory)
             }.onFailure(::failure)
             ui.scheduleMemoryTopicsPoll()
+        }
+    }
+    fun resume() {
+        if (pagePending && !peopleMode && navigation.selectedMemory == null && !invalidated) refreshPage?.invoke()
+        ui.scheduleMemoryTopicsPoll()
+    }
+    fun refresh() {
+        when {
+            invalidated -> show()
+            peopleMode -> showPeople(peopleCursor)
+            navigation.selectedMemory != null -> poll()
+            else -> refreshPage?.invoke() ?: show()
         }
     }
     fun poll() {
@@ -441,6 +459,7 @@ internal class CentralMemoryTopics(
         }
         var moreTrigger: View? = null
         fun readPage() {
+            pagePending = true
             val api = screens.client; val stamp = generation; val version = ++loadVersion
             val needsDetail = navigation.nodeId != null
             val path = if (needsDetail) MemoryBrowseCriteria.path(navigation, query, history)
@@ -463,6 +482,7 @@ internal class CentralMemoryTopics(
                 page to chatHits
             } }) { result ->
                 if (stamp != generation || version != loadVersion) return@work
+                pagePending = false
                 result.onSuccess { (page, chatHits) ->
                     target.removeAllViews(); val rows = page.getJSONArray("items")
                     if (activeQuery.isNotEmpty()) ui.text(MoteI18n.text("记忆"), NativeFontRole.SECTION, target)
@@ -559,6 +579,10 @@ internal class CentralMemoryTopics(
             override fun afterTextChanged(s: Editable?) = Unit
         })
         search.setOnEditorActionListener { _, _, _ -> searchTask?.let(body::removeCallbacks); readPage(); true }
+        refreshPage = {
+            navigation.scroll = scrollView()?.scrollY ?: 0
+            readPage()
+        }
         readPage()
         more = ui.disclosure(MoteI18n.text("更多")) { management ->
             controls(management, false)
@@ -610,7 +634,7 @@ internal class CentralMemoryTopics(
     }
     private fun failure(error: Throwable) {
         // A transport outage must not destroy an in-progress owner correction.
-        if (navigation.selectedMemory != null && !(error is CentralFailure && error.status in setOf(401, 403, 404, 410))) { ui.notice(error.message ?: MoteI18n.text("操作失败")); return }
+        if ((navigation.selectedMemory != null || catalog != null && body.childCount > 0) && !(error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410))) { ui.notice(error.message ?: MoteI18n.text("操作失败")); return }
         val drafts = edits(); invalidated = true; generation++; detail.clear(); ui.enterDetail(); screens.clearBack()
         body.removeAllViews(); ui.notice(error.message ?: MoteI18n.text("操作失败"))
         if (error is CentralFailure && error.status in setOf(401, 403, 404, 410)) { catalog = null; navigation.returnToList() }

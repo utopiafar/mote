@@ -53,10 +53,10 @@ internal class LibraryCaptureView(
     private var selectedSource = if (state?.getBoolean("thisPhone") == true) LibrarySourceFilter.Phone else LibrarySourceFilter.All
     private val sourceBar = NativeLibraryPlugin.owner(activity).sourceBar(activity, selectedSource, ::selectSource)
     private var deniedOrigin: String? = null
-    private val sourceView by lazy { LibrarySourceView(activity, { render() }, { origin ->
+    private val sourceView by lazy { LibrarySourceView(activity, { render(); checkCompletion() }, { origin ->
         deniedOrigin = origin; projection.clearCentral(origin); remoteCursor = null; remoteMore = false; render()
     }, { origin -> deniedOrigin != origin }, readState) }
-    private val searchView by lazy { LibrarySearchView(activity) { render() } }
+    private val searchView by lazy { LibrarySearchView(activity) { render(); checkCompletion() } }
     private var searchTick: Runnable? = null
     private var category = state?.getString("category")?.takeIf { it in setOf("all", "records", "images", "notifications", "files") } ?: "all"
     private var source = when (category) { "records" -> "note"; "notifications" -> "notification"; else -> "" }
@@ -71,9 +71,14 @@ internal class LibraryCaptureView(
     private var remoteMore = true
     @Volatile private var stamp = 0
     private var refreshPending = false
-    private var activeFilter = ""
-    private var activeDay = ""
     private var session: Pair<String, Long>? = null
+    private data class Filter(val source: LibrarySourceFilter, val query: String, val category: String, val day: String, val location: String)
+    private fun filter() = Filter(selectedSource, query, category, day, location)
+    private var displayedFilter: Filter? = null
+    private var active = false
+    private var revisionPending = false
+    private var replaceOnSuccess = false
+    private var completion: (() -> Unit)? = null
     private var libraryRevision: String? = null
     private var files = emptyList<JSONObject>()
     @Volatile private var verifiedConnection: Pair<String, Long>? = null
@@ -166,22 +171,50 @@ internal class LibraryCaptureView(
     private fun descendants(view: View): List<View> = listOf(view) + if (view is android.view.ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
     private fun resetFilter() { pages = 0; restorePages = 1; anchor = null; refresh() }
     fun resume() {
+        active = true
         sourceBar.resume()
         val current = CentralAccess.resolve(activity)
-        if (!browse() || session != (current.server to current.generation)) refreshContent()
-        else if (!incrementalScheduled && hasPendingRecords()) waitForRecordsVisibility()
+        when {
+            session != (current.server to current.generation) || displayedFilter != filter() -> refreshContent()
+            revisionPending || phoneRecent() -> refreshContent(preserveVisible = true)
+            !incrementalScheduled && hasPendingRecords() -> waitForRecordsVisibility()
+        }
     }
     fun pause() {
+        active = false
         sourceBar.pause(); phoneFeed.pause()
         searchTick?.let(uiHandler::removeCallbacks); searchTick = null
-        if (scopedList()) { searchView.clear(); rows.removeAllViews() }
+        finishRefresh()
+    }
+
+    fun manualRefresh(onDone: () -> Unit) {
+        completion = onDone
+        sourceBar.refresh(force = true)
+        refreshContent(preserveVisible = true)
+    }
+
+    private fun finishRefresh() {
+        val done = completion
+        completion = null
+        done?.invoke()
+    }
+
+    // Source reads can schedule another page while publishing the current one.
+    private fun checkCompletion() {
+        if (completion == null) return
+        uiHandler.post {
+            if (scopedList() && !searchView.loading ||
+                browse() && !refreshPending && !task.busy && !sourceView.isLoading) finishRefresh()
+        }
     }
     fun updateSourceStatus() { sourceBar.updatePhone() }
     fun centralRevisions(library: String, sources: String) {
         sourceBar.sourcesRevision(sources)
         val previous = libraryRevision
         libraryRevision = library
-        if (previous != null && previous != library && selectedSource != LibrarySourceFilter.Phone) refreshContent()
+        if (previous != null && previous != library && selectedSource != LibrarySourceFilter.Phone) {
+            if (active) refreshContent(preserveVisible = true) else revisionPending = true
+        }
     }
     private fun hasPendingRecords() = pendingFullRefresh || pendingInsertions > 0
     private fun waitForRecordsVisibility() {
@@ -214,7 +247,7 @@ internal class LibraryCaptureView(
             if (hasPendingRecords()) waitForRecordsVisibility()
             return
         }
-        if (!browse()) { refreshContent(); return }
+        if (!browse()) { refreshContent(preserveVisible = true); return }
         val current = CentralAccess.resolve(activity)
         if (session != (current.server to current.generation)) { refresh(); return }
         if (task.busy) { incrementalPending = true; return }
@@ -233,14 +266,32 @@ internal class LibraryCaptureView(
         sourceBar.resume()
         refreshContent()
     }
-    private fun refreshContent() {
+    private fun refreshContent(preserveVisible: Boolean = false) {
+        val current = CentralAccess.resolve(activity)
+        val identity = current.server to current.generation
+        val keep = preserveVisible && session == identity && displayedFilter == filter()
+        if (!keep) {
+            if (session != identity) {
+                renderedRows.clear()
+                projection.clear()
+                sourceView.invalidate()
+                searchView.clear()
+                phoneFeed.clear()
+                rows.removeAllViews()
+            }
+            if (!preserveVisible) finishRefresh()
+        }
+        session = identity
+        displayedFilter = filter()
+        revisionPending = false
         cancelIncremental()
         searchTick?.let(uiHandler::removeCallbacks); searchTick = null
         if (phoneRecent()) {
             searchView.clear()
             status.visibility = View.GONE; retrySearch.visibility = View.GONE; rows.visibility = View.GONE; more.visibility = View.GONE
             phoneFeed.visibility = View.VISIBLE
-            phoneFeed.refresh()
+            if (!keep) phoneFeed.clear()
+            phoneFeed.refresh(::finishRefresh)
             return
         }
         phoneFeed.pause()
@@ -252,23 +303,26 @@ internal class LibraryCaptureView(
                 LibrarySourceFilter.Phone -> "local"
                 else -> "central"
             }
-            searchView.reset(query, category, day, selectedLocation, selectedSource)
+            searchView.reset(query, category, day, selectedLocation, selectedSource, preserveVisible = keep)
             return
         }
         searchView.clear()
         retrySearch.visibility = View.GONE
         LocalStatusProducer.get(activity).state.value.let { refreshPolicy.baseline(it.revision.records, it.active?.records?.takeIf { _ -> it.error == null }) }
-        val current = CentralAccess.resolve(activity)
-        if (task.busy && session == current.server to current.generation && activeFilter == source && activeDay == day) {
-            refreshPending = true; sourceView.refresh(source, day); return
+        if (task.busy && keep) {
+            refreshPending = true
+            return
         }
         if (pages > 0) {
             val saved = saveState(); anchor = saved.getString("anchor"); anchorTop = saved.getInt("anchorTop"); restorePages = pages
         }
         deniedOrigin = null
-        stamp++; readState.begin(); projection.clear(); files = emptyList(); localCursor = null; remoteCursor = null; remoteBoundary = null
+        stamp++; readState.begin()
+        replaceOnSuccess = keep && (pages > 0 || rows.childCount > 0)
+        if (!replaceOnSuccess) { projection.clear(); files = emptyList() }
+        localCursor = null; remoteCursor = null; remoteBoundary = null
         localMore = true; remoteMore = true; pages = 0; before = Instant.now().plusSeconds(1).toString()
-        sourceView.refresh(source, day); render()
+        sourceView.refresh(source, day, preserveVisible = keep); render()
         if (task.busy) refreshPending = true else load()
     }
     private data class Loaded(val local: JSONObject?, val central: Result<JSONObject>?, val files: List<JSONObject>, val needsFullRefresh: Boolean = false)
@@ -280,14 +334,14 @@ internal class LibraryCaptureView(
         val identity = selection.server to selection.generation
         if (session != identity) { session = identity; projection.clear(); localCursor = null; remoteCursor = null; remoteBoundary = null; localMore = true; remoteMore = true; pages = 0 }
         val generation = stamp; val readEpoch = readState.epoch
-        val filter = source; val selectedDay = day; activeFilter = filter; activeDay = selectedDay; val bound = before
+        val filter = source; val selectedDay = day; val bound = before
         val after = selectedDay.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
         val until = selectedDay.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: bound
         val nextLocal = localCursor; val nextRemote = remoteCursor
         val readLocal = localMore; val readRemote = remoteMore
         val previousFiles = files
         val firstPage = pages == 0
-        val priorCandidates = projection.candidates(selection.server)
+        val priorCandidates = if (replaceOnSuccess) emptyList() else projection.candidates(selection.server)
         // An empty first page waits as a skeleton; render() replaces it on every outcome.
         val placeholder = if (firstPage && query.isBlank() && rows.childCount == 0) MoteComponents.skeleton(activity, MoteI18n.text("正在读取…")).also(rows::addView) else null
         more.isEnabled = false
@@ -298,9 +352,13 @@ internal class LibraryCaptureView(
             val current = CentralAccess.resolve(activity)
             if (generation == stamp && identity == (current.server to current.generation)) {
                 result.onSuccess { loaded ->
+                    val central = loaded.central
+                    // Commit a replacement only after the new first page is available.
+                    if (replaceOnSuccess && (central?.isFailure != true || selection.client == null)) projection.clear()
+                    replaceOnSuccess = false
                     files = loaded.files
                     applyLocal(loaded.local)
-                    val central = loaded.central
+                    readState.localSettled(readEpoch, LibraryReadState.Stream.CAPTURES)
                     if (central == null) readState.centralSkipped(readEpoch, LibraryReadState.Stream.CAPTURES)
                     central?.onSuccess { page ->
                         if (deniedOrigin == selection.server) return@onSuccess
@@ -314,11 +372,11 @@ internal class LibraryCaptureView(
                     }?.onFailure {
                         readState.centralFailed(readEpoch, LibraryReadState.Stream.CAPTURES,
                             LibraryReadState.centralFailure(it, CentralAccess.resolve(activity).client == null))
-                        if (it is CentralFailure && (it.status in setOf(401, 403) || it.code == "connection_revoked")) {
+                        if (it is CentralFailure && (it.status in setOf(401, 403, 404, 409, 410) || it.code == "connection_revoked")) {
                             deniedOrigin = selection.server; sourceView.clearRemote()
                             projection.clearCentral(selection.server); remoteCursor = null
                         }
-                        if (it is CentralFailure && it.status == 409) { refreshPending = true; pages = 0; restorePages = 1 }
+                        if (it is CentralFailure && it.status == 409 && nextRemote != null) { refreshPending = true; pages = 0; restorePages = 1 }
                         remoteMore = false
                     }
                     if (filter in setOf("file", "source", "material")) remoteMore = false
@@ -328,9 +386,12 @@ internal class LibraryCaptureView(
                     readState.localFailed(readEpoch, LibraryReadState.Stream.CAPTURES, MoteI18n.text("资料暂不可读取，稍后重试"))
                     status.text = MoteI18n.text("资料暂不可读取，稍后重试"); more.isEnabled = true; render()
                 }
-            } else { projection.clear(); files = emptyList(); render(); refreshPending = true }
-            if (refreshPending) { refreshPending = false; incrementalPending = false; refresh() }
+            } else if (identity != (current.server to current.generation)) {
+                projection.clear(); files = emptyList(); refreshPending = true
+            }
+            if (refreshPending) { refreshPending = false; incrementalPending = false; refreshContent(preserveVisible = true) }
             else if (incrementalPending) { incrementalPending = false; incrementalRefresh() }
+            checkCompletion()
         }
     }
     /** A proven insert burst merges a fresh local page and a Central prefix that covers the retained range. */
@@ -388,7 +449,7 @@ internal class LibraryCaptureView(
                         readState.centralFailed(readEpoch, LibraryReadState.Stream.CAPTURES,
                             LibraryReadState.centralFailure(it, CentralAccess.resolve(activity).client == null))
                         projection.clearCentral(selection.server)
-                        if (it is CentralFailure && (it.status in setOf(401, 403) || it.code == "connection_revoked")) {
+                        if (it is CentralFailure && (it.status in setOf(401, 403, 404, 409, 410) || it.code == "connection_revoked")) {
                             deniedOrigin = selection.server; sourceView.clearRemote()
                             remoteCursor = null; remoteMore = false
                         }
@@ -399,9 +460,12 @@ internal class LibraryCaptureView(
                     readState.localFailed(readEpoch, LibraryReadState.Stream.CAPTURES, MoteI18n.text("资料暂不可读取，稍后重试"))
                     status.text = MoteI18n.text("资料暂不可读取，稍后重试"); more.isEnabled = localMore || remoteMore; render()
                 }
-            } else { projection.clear(); files = emptyList(); render(); refreshPending = true }
-            if (refreshPending) { refreshPending = false; incrementalPending = false; refresh() }
+            } else if (identity != (current.server to current.generation)) {
+                projection.clear(); files = emptyList(); refreshPending = true
+            }
+            if (refreshPending) { refreshPending = false; incrementalPending = false; refreshContent(preserveVisible = true) }
             else if (incrementalPending) { incrementalPending = false; incrementalRefresh() }
+            checkCompletion()
         }
     }
     private fun requestPage(selection: CentralAccess.Selection, identity: Pair<String, Long>, generation: Int, readEpoch: Int, filter: String, after: String, until: String, nextLocal: String?, nextRemote: String?, readLocal: Boolean, readRemote: Boolean, priorCandidates: List<LibraryCaptureProjection.Identity>, append: AppendRead? = null): Loaded {
@@ -420,6 +484,7 @@ internal class LibraryCaptureView(
             val current = CentralAccess.resolve(activity)
             if (generation == stamp && identity == (current.server to current.generation)) {
                 if (append == null) {
+                    if (replaceOnSuccess) return@runOnUiThread
                     files = localFiles
                     applyLocal(local); readState.localSettled(readEpoch, LibraryReadState.Stream.CAPTURES); render()
                     MoteComponents.reading(status, MoteI18n.text("正在读取…"), prefix = status.text.toString() + "\n")
