@@ -35,7 +35,7 @@ import {
   onSourceHeadMarkedDeleted,
   prepareCaptureDeletion,
 } from './retirement-hooks.js';
-import { ASSISTANT_REVISION, IDEAS_BASE_REVISION, LIBRARY_REVISION, bumpProjectionRevision } from './projection-revisions.js';
+import { ASSISTANT_REVISION, IDEAS_BASE_REVISION, LIBRARY_REVISION, MEMORY_RESULTS_REVISION, bumpProjectionRevision } from './projection-revisions.js';
 import { recordConversationLifecycleEvent } from './memory-lifecycle-events.js';
 
 export interface DeletionResult {
@@ -366,6 +366,7 @@ export class DeletionService {
 
       if (hiddenItemIds.length || hiddenCaptureIds.length || materialIdSet.size) {
         bumpProjectionRevision(this.db, IDEAS_BASE_REVISION, LIBRARY_REVISION, ASSISTANT_REVISION);
+        if (preservedMemoryIds.length) bumpProjectionRevision(this.db, MEMORY_RESULTS_REVISION);
       }
 
       return {
@@ -824,6 +825,7 @@ export class DeletionService {
           }
         }
         if (deletedMemIds.length) onMemoriesDeleted(this.db, deletedMemIds);
+        else if (retiredMemoryIds.length) bumpProjectionRevision(this.db, MEMORY_RESULTS_REVISION);
       }
 
       // 5. Optionally GC unreferenced assets.

@@ -23,7 +23,7 @@ const eventResourceMatchers:Record<string,(key:string)=>boolean>={
  'ideas-started':navResourceMatchers.matters,
  assistant:key=>navResourceMatchers.cards(key)||navResourceMatchers.commitments(key)||navResourceMatchers.matters(key)||key.startsWith('/api/owner-questions')||key.startsWith('/api/work-activity'),
  'climate-map':key=>key.startsWith('/api/climate-map/'),
- 'plugin-builds':key=>key.startsWith('/api/plugin-builds'),
+ 'plugin-builds':key=>key.startsWith('/api/plugin-builds')||navResourceMatchers.plugins(key),
  'owner-questions':key=>key.startsWith('/api/owner-questions'),
  'memory-results':key=>key.startsWith('/api/memories')||/^\/api\/work-activity\/[^/]+\/memory-results(?:\?|$)/.test(key),
 };

@@ -1,12 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import Fastify from 'fastify';
+import {CLIMATE_MAP_BUILD_ID} from '@mote/shared/climate-map';
+import {buildApp} from '../src/app.js';
 import {registerNavStateRoutes} from '../src/nav-state.js';
-import {bumpProjection,projectionRevisionSubscriberCount} from '../src/projection-revisions.js';
+import {ALL_SCOPES,projectionRevisionSubscriberCount} from '../src/projection-revisions.js';
+import {fixtureMemoryResult} from './fixtures/memory-result.js';
 
 const owner='generated-sse-owner';
-
-type StreamEvent={event:string;data:Record<string,unknown>};
+const headers={authorization:'Bearer '+owner};
+const dayPath='/api/climate-map/day/2026-12-19';
+type Revisions=Record<string,number>;
+type StreamEvent={event:string;data:{revisions:Revisions;domains:string[];ts:number}};
 
 function eventReader(body:ReadableStream<Uint8Array>){
  const reader=body.getReader(),decoder=new TextDecoder();
@@ -24,7 +33,7 @@ function eventReader(body:ReadableStream<Uint8Array>){
      if(line.startsWith('event:'))event=line.slice(6).trimStart();
      else if(line.startsWith('data:'))data.push(line.slice(5).trimStart());
     }
-    return {event,data:JSON.parse(data.join('\n')) as Record<string,unknown>};
+    return {event,data:JSON.parse(data.join('\n')) as StreamEvent['data']};
    }
    const {done,value}=await reader.read();
    if(done)throw new Error('SSE stream ended before the next event');
@@ -41,47 +50,187 @@ async function waitFor(check:()=>boolean):Promise<void>{
  }
 }
 
-test('owner SSE journey coalesces projection bursts and releases every listener on disconnect',async t=>{
- const app=Fastify();
- app.addHook('onRequest',async(request,reply)=>{
-  if(request.url.startsWith('/api/')&&request.headers.authorization!==`Bearer ${owner}`)return reply.code(401).send({error:'unauthorized'});
- });
- const events=registerNavStateRoutes(app,{read:()=>({body:'{"revisions":{},"badges":{}}',etag:'"generated"'})});
- const origin=await app.listen({host:'127.0.0.1',port:0});
+function profile(t:test.TestContext){
+ const directory=mkdtempSync(join(tmpdir(),'mote-sse-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ return directory;
+}
+
+async function start(directory:string){
+ const node=await buildApp({
+  path:join(directory,'mote.yaml'),privateCredential:{token:owner,tokenPath:'fixture'},
+  initialDocument:{
+   version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},
+   server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},
+   models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},
+   diagnostics:{level:'silent'},
+  },
+ },{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{}}});
+ const origin=await node.app.listen({host:'127.0.0.1',port:0});
  const controller=new AbortController();
+ const persisted=():Revisions=>Object.fromEntries(node.store.db.prepare('SELECT name,value FROM projection_revisions').all().map(row=>[String(row.name),Number(row.value)]));
+ async function request(method:string,path:string,body?:unknown,status=200){
+  const response=await fetch(origin+path,{method,headers:{...headers,...(body?{'content-type':'application/json'}:{})},body:JSON.stringify(body)});
+  const text=await response.text();
+  assert.equal(response.status,status,method+' '+path+' '+text);
+  return JSON.parse(text);
+ }
+ async function connect(){
+  const before=projectionRevisionSubscriberCount();
+  const response=await fetch(origin+'/api/events',{headers,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15_000)])});
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('content-type')??'',/^text\/event-stream/);
+  assert.equal(response.headers.get('cache-control'),'no-cache');
+  assert.equal(response.headers.get('x-accel-buffering'),'no');
+  assert.ok(response.body);
+  const next=eventReader(response.body);
+  const ready=await next();
+  assert.equal(ready.event,'ready');
+  assert.deepEqual(Object.keys(ready.data.revisions).sort(),[...ALL_SCOPES].sort());
+  assert.deepEqual(ready.data.revisions,persisted());
+  assert.equal(projectionRevisionSubscriberCount(),before+1);
+  const last={...ready.data.revisions};
+  async function revision(...expected:string[]){
+   const {event,data}=await next();
+   assert.equal(event,'revision');
+   assert.equal(typeof data.ts,'number');
+   assert.deepEqual(data.domains,Object.keys(data.revisions).sort());
+   const current=persisted();
+   for(const domain of expected)assert.ok(data.domains.includes(domain),domain+' missing from '+data.domains);
+   for(const domain of data.domains){
+    assert.ok(data.revisions[domain]>last[domain],domain+' must advance');
+    assert.equal(data.revisions[domain],current[domain],domain+' must match SQLite');
+   }
+   Object.assign(last,data.revisions);
+   return data.revisions;
+  }
+  return {ready:ready.data.revisions,revision,disconnect:()=>controller.abort()};
+ }
+ async function close(){controller.abort();await node.app.close();}
+ return {node,origin,connect,request,persisted,close};
+}
+
+test('owner SSE coalesces real HTTP writes and releases its listener on disconnect',async t=>{
+ const before=projectionRevisionSubscriberCount();
+ const server=await start(profile(t));
+ const {node,request}=server;
+ try{
+  assert.equal((await fetch(server.origin+'/api/events')).status,401);
+  const questions=node.featureServices.ownerQuestions,provider={id:'generated.sse',version:'1'};
+  const beforeProvider=server.persisted()['owner-questions'];
+  questions.register({...provider,installationEpoch:'fixture',validate:()=>true,answer:()=>({kind:'closed',outcome:'Generated'})});
+  const question=questions.create(provider,{key:'fixture',operationId:'generated-operation',workId:'generated-work',
+   title:'Generated question',prompt:'Confirm this fixture?',choices:[],evidence:[],dependencyIds:[],context:{}});
+  const {ready,revision,disconnect}=await server.connect();
+  assert.equal(ready['climate-map'],0);
+  assert.equal(ready['owner-questions'],beforeProvider+2,'provider registration and question creation both advance the ledger');
+
+  // A rolled-back write must not advance the stream's baseline or leak into the next burst.
+  node.store.db.exec('BEGIN');
+  try{questions.supersede(question.id);}finally{node.store.db.exec('ROLLBACK');}
+  assert.equal(questions.get(question.id).state,'open');
+  const started=Date.now();
+  await request('PUT',dayPath,{weather:'bright',ownerNote:'Generated first note'});
+  await request('PUT',dayPath,{weather:'blank',ownerNote:'Generated reset'});
+  const burst=await revision('climate-map');
+  const elapsed=Date.now()-started;
+  assert.deepEqual(burst,{'climate-map':2});
+  assert.ok(elapsed>=200&&elapsed<1_500,`burst should arrive after one 250ms debounce, got ${elapsed}ms`);
+
+  await request('PUT','/api/climate-map/settings',{honestBlank:false,timeZone:'UTC'});
+  await revision('climate-map','plugin-builds');
+  const path='/api/plugin-builds/'+encodeURIComponent(CLIMATE_MAP_BUILD_ID);
+  const build=await request('GET',path);
+  const command={expectedRevision:build.revision,operationId:randomUUID(),selection:null};
+  assert.equal((await request('PATCH',path,command)).observed,'stopped');
+  const disabled=await revision('plugin-builds');
+  await request('PATCH',path,command);
+  assert.equal(server.persisted()['plugin-builds'],disabled['plugin-builds'],'replaying a command is a no-op');
+
+  const ignored=await request('POST','/api/owner-questions/'+question.id+'/ignore',{expectedRevision:question.revision});
+  assert.equal(ignored.state,'ignored');
+  await revision('owner-questions','ideas-base','assistant');
+
+  const id=randomUUID(),capturedAt='2026-12-19T12:00:00Z',text='Generated afternoon meetings only';
+  await request('POST','/api/notes',{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt,text},201);
+  await revision('ideas-content','library','assistant');
+  const card=node.featureServices.assistantCards.publish({
+   id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated suggestion',body:'Check the generated schedule',
+   evidence:[{id,quote:text,offset:0}],evidenceDependencies:{version:1,complete:true,ids:[id]},
+  },undefined,{kind:'all'},()=>{});
+  await revision('assistant');
+  const task=await request('POST','/api/assistant/tasks',{requestId:randomUUID(),goal:card.title,scope:card.taskScope,cardId:card.id,expectedRevision:card.revision});
+  assert.ok(task.taskId);
+  await revision('ideas-started','assistant');
+
+  const proposed=node.memories.extract(fixtureMemoryResult(node.memories,{
+   answer:JSON.stringify({memories:[{title:'Generated schedule',statement:text+' ['+id+']',uncertainty:'Fixture only',evidenceIds:[id]}]}),
+   citations:[{id,capturedAt,appName:'Generated',excerpt:text}],trace:[],runId:randomUUID(),
+  }),'generated').items[0];
+  await revision('memory-results');
+  const published=await request('POST','/api/memories/'+proposed.id+'/publish',{version:proposed.version});
+  assert.equal(published.status,'published');
+  await revision('memory-results','assistant');
+  const linked=questions.create(provider,{key:'linked',operationId:'generated-operation',workId:'generated-work',
+   title:'Generated follow-up',prompt:'Confirm this note?',choices:[],evidence:[],dependencyIds:[id],context:{}});
+  await revision('owner-questions');
+  await request('DELETE','/api/notes/'+id);
+  await revision('library','memory-results','owner-questions');
+  assert.equal(questions.get(linked.id).state,'superseded');
+  const withdrawn=await request('GET','/api/memories/'+proposed.id,undefined,410);
+  assert.equal(withdrawn.error,'deleted');
+  assert.equal((await request('DELETE','/api/memories/'+proposed.id)).deleted,1);
+  await revision('memory-results');
+  disconnect();
+  await waitFor(()=>projectionRevisionSubscriberCount()===before);
+ }finally{await server.close();}
+});
+
+test('SSE resumes persisted revisions after restart and isolates separate live vaults',async t=>{
+ const directory=profile(t);
+ const first=await start(directory);
+ let saved:Revisions;
+ try{
+  const stream=await first.connect();
+  await first.request('PUT',dayPath,{weather:'tense',ownerNote:'Generated persisted note'});
+  await stream.revision('climate-map');
+  await first.request('POST','/api/notes',{id:randomUUID(),deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:'2026-12-19T12:00:00Z',text:'Generated before restart'},201);
+  await stream.revision('library','assistant');
+  saved=first.persisted();
+ }finally{await first.close();}
+
+ const restarted=await start(directory);
+ try{
+  const stream=await restarted.connect();
+  assert.equal(stream.ready['climate-map'],saved['climate-map']);
+  for(const domain of ['climate-map','assistant','library']){
+   assert.ok(saved[domain]>0&&stream.ready[domain]>=saved[domain],domain+' must survive restart');
+  }
+  const other=await start(profile(t));
+  try{
+   const isolated=await other.connect();
+   assert.equal(isolated.ready['climate-map'],0);
+   await restarted.request('PUT',dayPath,{weather:'calm',ownerNote:'Generated after restart'});
+   assert.deepEqual(await stream.revision('climate-map'),{'climate-map':saved['climate-map']+1});
+   await other.request('PUT',dayPath,{weather:'flow'});
+   assert.deepEqual(await isolated.revision('climate-map'),{'climate-map':1});
+  }finally{await other.close();}
+ }finally{await restarted.close();}
+});
+
+test('standalone nav routes without a vault release the connection and listener',async t=>{
+ const app=Fastify(),controller=new AbortController();
+ const before=projectionRevisionSubscriberCount();
+ const events=registerNavStateRoutes(app,{read:()=>({body:'{"revisions":{},"badges":{}}',etag:'"generated"'})});
  t.after(async()=>{controller.abort();events.close();await app.close();});
-
- const denied=await fetch(origin+'/api/events');
- assert.equal(denied.status,401);
- const response=await fetch(origin+'/api/events',{headers:{authorization:`Bearer ${owner}`},signal:controller.signal});
- assert.equal(response.status,200);
- assert.match(response.headers.get('content-type')??'',/^text\/event-stream/);
- assert.equal(response.headers.get('cache-control'),'no-cache');
- assert.equal(response.headers.get('x-accel-buffering'),'no');
+ const origin=await app.listen({host:'127.0.0.1',port:0});
+ const response=await fetch(origin+'/api/events',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(5_000)])});
  assert.ok(response.body);
- const next=eventReader(response.body);
- const ready=await next();
+ const ready=await eventReader(response.body)();
  assert.equal(ready.event,'ready');
- assert.equal((ready.data.revisions as Record<string,number>)['climate-map'],0);
+ assert.equal(ready.data.revisions['climate-map'],0);
  assert.equal(events.activeConnections,1);
- const listenersBeforeDisconnect=projectionRevisionSubscriberCount();
-
- const started=Date.now();
- const revisions={
-  'climate-map':bumpProjection('climate-map'),
-  assistant:bumpProjection('assistant'),
-  'plugin-builds':bumpProjection('plugin-builds'),
- };
- const pushed=await next();
- const elapsed=Date.now()-started;
- assert.equal(pushed.event,'revision');
- assert.deepEqual(pushed.data.domains,['assistant','climate-map','plugin-builds']);
- assert.deepEqual(pushed.data.revisions,revisions);
- assert.equal(typeof pushed.data.ts,'number');
- assert.ok(elapsed>=200&&elapsed<1_500,`burst should arrive after one 250ms debounce, got ${elapsed}ms`);
-
+ assert.equal(projectionRevisionSubscriberCount(),before+1);
  controller.abort();
- await waitFor(()=>events.activeConnections===0&&projectionRevisionSubscriberCount()===listenersBeforeDisconnect-1);
- assert.equal(events.activeConnections,0);
- assert.equal(projectionRevisionSubscriberCount(),listenersBeforeDisconnect-1);
+ await waitFor(()=>events.activeConnections===0&&projectionRevisionSubscriberCount()===before);
 });

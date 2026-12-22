@@ -108,6 +108,7 @@ import {BackgroundWorkerRunner} from './background-worker-runner.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
+import {CLIMATE_MAP_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
@@ -1037,7 +1038,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     circuitBreaker:pluginCenter.circuitBreaker,
   });
   for(const insightPlugin of [
-    createClimateMapHostPlugin(),
+    createClimateMapHostPlugin(true,()=>invalidation.bumpProjection(CLIMATE_MAP_REVISION)),
     createBrowsingFootprintHostPlugin(),
     createSpendingLedgerHostPlugin(true,backgroundWorker?{dbPath:bgWorkerDbPath,worker:backgroundWorker,getExcludedSourceIds}:undefined),
     createTimeAllocationHostPlugin(),

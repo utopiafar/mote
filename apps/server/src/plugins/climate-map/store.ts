@@ -218,6 +218,7 @@ export class ClimateMapStore {
     private readonly storage: PluginStorageScope,
     private readonly context: MoteContextPort,
     private readonly onPersistConfig?: (patch: Readonly<Record<string, string | number | boolean>>) => Promise<void>,
+    private readonly onChanged?: () => void,
   ) {}
 
   ensureSchema(): void {
@@ -282,6 +283,7 @@ export class ClimateMapStore {
       await this.storage.set(META_TIMEZONE_KEY, normalized, NS_META);
     }
     this.invalidateReadCache();
+    if (Object.keys(configPatch).length || patch.timeZone !== undefined) this.onChanged?.();
     return this.getSettings();
   }
 
@@ -317,6 +319,7 @@ export class ClimateMapStore {
   private async saveStored(day: StoredClimateDay): Promise<void> {
     await this.storage.set(day.date, day, NS_DAYS);
     this.invalidateReadCache();
+    this.onChanged?.();
   }
 
   /** Count real Mote items per local day across a date window (exact DST-aware UTC bounds). */

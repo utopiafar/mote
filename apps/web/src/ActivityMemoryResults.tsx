@@ -58,7 +58,9 @@ export function ActivityMemoryResults({api,workId,cursors,onCursors,onOpen,revis
  const visible=snapshot?.api===api&&snapshot.workId===workId&&snapshot.cursor===cursor&&snapshot.revision===revision?snapshot:undefined;
  const eventsStatus=useEventsStream(api,domains=>{
   if(active&&!opening&&domains.some(domain=>domain==='memory'||domain==='memory-results'||domain==='assistant')){
-   nextModeRef.current='poll';setRetry(value=>value+1);
+   // Result IDs can stay the same when the owner edits a memory or loses access to it.
+   nextModeRef.current=domains.includes('memory-results')?'full':'poll';
+   setRetry(value=>value+1);
   }
  });
  useEffect(()=>{

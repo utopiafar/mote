@@ -4,6 +4,7 @@ import type {FastifyInstance} from 'fastify';
 import type {StatementSync} from 'node:sqlite';
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import {projectionRevisionSource} from './projection-revisions.js';
 import {registerEventsSseRoute} from './events-sse.js';
 
 type NavBadgeRead=()=>number|boolean;
@@ -38,10 +39,12 @@ export interface NavStateDependencies {
 /** All revision reads are constant-cost aggregates. They never enumerate or
  * validate individual resource rows; the SQLite planner owns that cost. */
 export class NavStateReader {
+  readonly projections;
   private readonly revisions:readonly (readonly [NavRevisionKey,RevisionReader])[];
   private readonly connections:StatementSync;
   constructor(private readonly dependencies:NavStateDependencies){
     const db=dependencies.store.db;
+    this.projections=projectionRevisionSource(db);
     this.revisions=Object.freeze([
       ['library',scalar(db.prepare('SELECT COALESCE(MAX(seq),0) AS value FROM changes'))],
       ['cards',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_cards'))],
@@ -114,12 +117,12 @@ function ifNoneMatch(header:string|string[]|undefined,etag:string){
 
 /** Owner-only by construction: the Central owner hook authenticates every
  * `/api` route and rejects scoped Agent credentials before this handler. */
-export function registerNavStateRoutes(app:FastifyInstance,navState:Pick<NavStateReader,'read'>){
+export function registerNavStateRoutes(app:FastifyInstance,navState:Pick<NavStateReader,'read'>&Partial<Pick<NavStateReader,'projections'>>){
   app.get('/api/nav-state',async(request,reply)=>{
     const value=navState.read();
     reply.header('Cache-Control','no-store').header('ETag',value.etag);
     if(ifNoneMatch(request.headers['if-none-match'],value.etag))return reply.code(304).send();
     return reply.type('application/json; charset=utf-8').send(value.body);
   });
-  return registerEventsSseRoute(app);
+  return registerEventsSseRoute(app,{projections:navState.projections});
 }

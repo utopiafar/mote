@@ -1,9 +1,10 @@
 import type {FastifyInstance,FastifyReply} from 'fastify';
-import {projectionRevisionSnapshot,subscribeProjectionRevisions} from './projection-revisions.js';
+import {ALL_SCOPES as DEFAULT_DOMAINS,projectionRevisionSource} from './projection-revisions.js';
 
-const DEFAULT_DOMAINS=['assistant','climate-map','memory-results','owner-questions','plugin-builds'] as const;
+const initialRevisions=Object.fromEntries(DEFAULT_DOMAINS.map(domain=>[domain,0]));
 
 export interface EventsSseOptions {
+  readonly projections?:ReturnType<typeof projectionRevisionSource>;
   readonly debounceMs?:number;
   readonly heartbeatMs?:number;
   readonly maxConnections?:number;
@@ -19,6 +20,7 @@ function writeEvent(reply:FastifyReply,event:string,data:unknown):void{
 }
 
 export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOptions={}):EventsSseController{
+  const projections=options.projections??projectionRevisionSource();
   const debounceMs=options.debounceMs??250;
   const heartbeatMs=options.heartbeatMs??25_000;
   const maxConnections=options.maxConnections??32;
@@ -26,6 +28,7 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
 
   app.get('/api/events',async(_request,reply)=>{
     if(connections.size>=maxConnections)return reply.code(429).header('Retry-After','30').send({error:'events_limit'});
+    const sent={...initialRevisions,...projections.snapshot()};
     reply.hijack();
     const response=reply.raw;
     response.writeHead(200,{
@@ -38,7 +41,7 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
 
     let active=true;
     let debounce:NodeJS.Timeout|undefined;
-    const pending=new Map<string,number>();
+    const pending=new Set<string>();
     const clearDebounce=()=>{if(debounce)clearTimeout(debounce);debounce=undefined;};
     const cleanup=()=>{
       if(!active)return;
@@ -51,14 +54,21 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
     const flush=()=>{
       debounce=undefined;
       if(!active||!pending.size)return;
-      const domains=[...pending.keys()].sort();
-      const revisions=Object.fromEntries(domains.map(domain=>[domain,pending.get(domain)!]));
+      // A write can still roll back after its notification. Coalesce the burst
+      // against the durable counters before advancing the client's baseline.
+      let snapshot:Record<string,number>;
+      try{snapshot=projections.snapshot();}
+      catch{cleanup();response.destroy();return;}
+      const domains=[...pending].filter(domain=>snapshot[domain]>(sent[domain]??0)).sort();
       pending.clear();
+      if(!domains.length)return;
+      const revisions=Object.fromEntries(domains.map(domain=>[domain,snapshot[domain]]));
+      Object.assign(sent,revisions);
       writeEvent(reply,'revision',{domains,revisions,ts:Date.now()});
     };
-    const unsubscribe=subscribeProjectionRevisions((domain,revision)=>{
-      if(!active)return;
-      pending.set(domain,revision);
+    const unsubscribe=projections.subscribe((domain,revision)=>{
+      if(!active||revision<=(sent[domain]??0))return;
+      pending.add(domain);
       if(!debounce)debounce=setTimeout(flush,debounceMs);
     });
     const heartbeat=setInterval(()=>{if(active)response.write(': ping\n\n');},heartbeatMs);
@@ -66,7 +76,7 @@ export function registerEventsSseRoute(app:FastifyInstance,options:EventsSseOpti
     connections.add(cleanup);
     response.on('close',cleanup);
     response.on('error',cleanup);
-    writeEvent(reply,'ready',{revisions:{...Object.fromEntries(DEFAULT_DOMAINS.map(domain=>[domain,0])),...projectionRevisionSnapshot()},ts:Date.now()});
+    writeEvent(reply,'ready',{revisions:sent,ts:Date.now()});
     return reply;
   });
 

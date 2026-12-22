@@ -1,7 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,OWNER_QUESTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,deleteEvidenceLinksByOwner,hasEvidenceLinksTable} from './evidence-links.js';
 
 /** The owner-question-services plugin owns the durable question ledger.
@@ -57,7 +57,7 @@ export function retireOwnerQuestionsForEvidence(
   ).all(EVIDENCE_LINK_OWNER.ownerQuestion,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence,encoded).map(row=>String(row.owner_id));
   if(linked.length)deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.ownerQuestion,linked);
  }
- if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+ if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
  return retired;
 }
 
@@ -81,7 +81,7 @@ export function retireOwnerQuestionsForMaterials(
   ).all(encoded).map(row=>String(row.id));
   if(allIds.length)deleteEvidenceLinksByOwner(db,EVIDENCE_LINK_OWNER.ownerQuestion,allIds);
  }
- if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+ if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
  return retired;
 }
 
@@ -99,6 +99,6 @@ export function retireOwnerQuestionsForAssistantTaskOperations(
      AND json_extract(json,'$.state')!='superseded'
    RETURNING id`,
  ).all(JSON.stringify([...new Set(operationIds)])).map(row=>String(row.id));
- if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
+ if(retired.length)bumpProjectionRevision(db,IDEAS_BASE_REVISION,ASSISTANT_REVISION,OWNER_QUESTIONS_REVISION);
  return retired;
 }

@@ -6,21 +6,23 @@ export const IDEAS_CONTENT_REVISION='ideas-content';
 export const IDEAS_STARTED_REVISION='ideas-started';
 export const LIBRARY_REVISION='library';
 export const ASSISTANT_REVISION='assistant';
+export const CLIMATE_MAP_REVISION='climate-map';
+export const MEMORY_RESULTS_REVISION='memory-results';
+export const OWNER_QUESTIONS_REVISION='owner-questions';
+export const PLUGIN_BUILDS_REVISION='plugin-builds';
 
-export type ProjectionScope=
-  |typeof IDEAS_BASE_REVISION
-  |typeof IDEAS_CONTENT_REVISION
-  |typeof IDEAS_STARTED_REVISION
-  |typeof LIBRARY_REVISION
-  |typeof ASSISTANT_REVISION;
-
-const ALL_SCOPES:readonly ProjectionScope[]=[
+export const ALL_SCOPES=[
   IDEAS_BASE_REVISION,
   IDEAS_CONTENT_REVISION,
   IDEAS_STARTED_REVISION,
   LIBRARY_REVISION,
   ASSISTANT_REVISION,
-];
+  CLIMATE_MAP_REVISION,
+  MEMORY_RESULTS_REVISION,
+  OWNER_QUESTIONS_REVISION,
+  PLUGIN_BUILDS_REVISION,
+] as const;
+export type ProjectionScope=typeof ALL_SCOPES[number];
 
 const bumpStatements=new WeakMap<DatabaseSync,StatementSync>();
 const readStatements=new WeakMap<DatabaseSync,StatementSync>();
@@ -28,27 +30,48 @@ const readStatements=new WeakMap<DatabaseSync,StatementSync>();
 export type ProjectionBumpListener=(domain:string,revision:number)=>void;
 
 const projectionDomains=new Map<string,number>();
-const projectionListeners=new Set<ProjectionBumpListener>();
+const projectionListeners=new Set<{db?:DatabaseSync;listener:ProjectionBumpListener}>();
+
+function notifyProjection(domain:string,revision:number,db?:DatabaseSync):void{
+  for(const subscription of [...projectionListeners]){
+    if(subscription.db!==db)continue;
+    try{subscription.listener(domain,revision);}catch{/* One stream cannot interrupt projection writes or other streams. */}
+  }
+}
 
 export function bumpProjection(domain:string):number{
   if(!/^[a-z][a-z0-9-]{0,63}$/.test(domain))throw new TypeError('Invalid projection domain');
   const revision=(projectionDomains.get(domain)??0)+1;
   projectionDomains.set(domain,revision);
-  for(const listener of [...projectionListeners]){
-    try{listener(domain,revision);}catch{/* One stream cannot interrupt projection writes or other streams. */}
-  }
+  notifyProjection(domain,revision);
   return revision;
 }
 
-export function subscribeProjectionRevisions(listener:ProjectionBumpListener):()=>void{
-  projectionListeners.add(listener);
-  return()=>{projectionListeners.delete(listener);};
+export function subscribeProjectionRevisions(listener:ProjectionBumpListener,db?:DatabaseSync):()=>void{
+  const subscription={db,listener};
+  projectionListeners.add(subscription);
+  return()=>{projectionListeners.delete(subscription);};
 }
 
 export const onProjectionBump=subscribeProjectionRevisions;
 
 export function projectionRevisionSnapshot():Record<string,number>{
   return Object.fromEntries(projectionDomains);
+}
+
+export function readAllProjectionRevisions(db:DatabaseSync):Record<string,number>{
+  if(!hasProjectionRevisionsTable(db))return {};
+  const rows=db.prepare(`SELECT name,value FROM projection_revisions WHERE name IN (${ALL_SCOPES.map(()=>'?').join(',')})`).all(...ALL_SCOPES);
+  return Object.fromEntries(rows.map(row=>[String(row.name),Number(row.value)]));
+}
+
+/** A stream reads and subscribes to the same vault. Standalone routes without
+ * storage retain their independent in-memory event source. */
+export function projectionRevisionSource(db?:DatabaseSync){
+  return {
+    snapshot:()=>db?readAllProjectionRevisions(db):projectionRevisionSnapshot(),
+    subscribe:(listener:ProjectionBumpListener)=>subscribeProjectionRevisions(listener,db),
+  };
 }
 
 export function projectionRevisionSubscriberCount():number{return projectionListeners.size;}
@@ -79,11 +102,7 @@ export const projectionRevisionsSchemaInstallation={
       value INTEGER NOT NULL DEFAULT 0
     );
     INSERT OR IGNORE INTO projection_revisions(name,value) VALUES
-      ('${IDEAS_BASE_REVISION}',0),
-      ('${IDEAS_CONTENT_REVISION}',0),
-      ('${IDEAS_STARTED_REVISION}',0),
-      ('${LIBRARY_REVISION}',0),
-      ('${ASSISTANT_REVISION}',0);`);
+      ${ALL_SCOPES.map(scope=>`('${scope}',0)`).join(',')};`);
     dropLegacyProjectionTriggers(db);
   },
 } as const satisfies SchemaInstallation;
@@ -96,20 +115,12 @@ export function bumpProjectionRevision(db:DatabaseSync,...scopes:readonly Projec
   let stmt=bumpStatements.get(db);
   if(!stmt){
     if(!hasProjectionRevisionsTable(db))return;
-    stmt=db.prepare('INSERT INTO projection_revisions(name,value) VALUES(?,1) ON CONFLICT(name) DO UPDATE SET value=value+1');
+    stmt=db.prepare('INSERT INTO projection_revisions(name,value) VALUES(?,1) ON CONFLICT(name) DO UPDATE SET value=value+1 RETURNING value');
     bumpStatements.set(db,stmt);
   }
-  if(scopes.length===1){
-    stmt.run(scopes[0]!);
-    bumpProjection(scopes[0]!);
-    return;
-  }
-  const seen=new Set<ProjectionScope>();
-  for(const scope of scopes){
-    if(seen.has(scope))continue;
-    seen.add(scope);
-    stmt.run(scope);
-    bumpProjection(scope);
+  for(const scope of scopes.length===1?scopes:new Set(scopes)){
+    const row=stmt.get(scope)!;
+    notifyProjection(scope,Number(row.value),db);
   }
 }
 

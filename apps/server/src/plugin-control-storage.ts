@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {PLUGIN_BUILDS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import type {PluginControlStore as PluginControlAccess,PluginCommand,PluginCommandReceipt,BuildInstance} from './plugins/plugin-control-store.js';
@@ -20,7 +21,10 @@ function pluginControlSchema(db:DatabaseSync){db.exec(`
 class PluginControlStore {
   constructor(private readonly store:Store){installSchemaPlan(store.db,[pluginControlSchemaInstallation]);}
   revision(){return Number(this.store.db.prepare("SELECT value FROM runtime_state WHERE key='plugin-center-revision'").get()!.value);}
-  bump(){this.store.db.prepare("UPDATE runtime_state SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='plugin-center-revision'").run();}
+  bump(){
+    this.store.db.prepare("UPDATE runtime_state SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='plugin-center-revision'").run();
+    bumpProjectionRevision(this.store.db,PLUGIN_BUILDS_REVISION);
+  }
   command(kind:string,input:PluginCommand,revision:()=>number,apply:()=>void){
     const fingerprint=sha256(JSON.stringify({kind,...input})),db=this.store.db;db.exec('BEGIN IMMEDIATE');
     try{
@@ -46,6 +50,7 @@ class PluginControlStore {
     if(prior?.json===json)return;
     const now=new Date().toISOString();
     this.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(`pbi:${value.id}`,value.id,json,now,now);
+    bumpProjectionRevision(this.store.db,PLUGIN_BUILDS_REVISION);
   }
 }
 
