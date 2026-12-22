@@ -56,11 +56,16 @@ function textOf(input:ScreenshotOcrPolicyInput,field:'appId'|'appName'|'windowTi
   return (input[field]??'').trim();
 }
 
+export function isSystemScreenshotSurface(input:ScreenshotOcrPolicyInput):boolean{
+  const appId=textOf(input,'appId');
+  return SYSTEM_APP_PATTERNS.some(pattern=>pattern.test(appId))||SYSTEM_APP_NAME_PATTERN.test(textOf(input,'appName'))||SYSTEM_ACTIVITY_PATTERN.test(textOf(input,'activityName'));
+}
+
 /** Pure deterministic routing decision for automatic screenshot OCR. */
 export function evaluateScreenshotOcrPolicy(input:ScreenshotOcrPolicyInput):ScreenshotOcrPolicyDecision{
   const decision=(shouldRunOcr:boolean,priority:ScreenshotOcrPriority,reason:string):ScreenshotOcrPolicyDecision=>({shouldRunOcr,priority,reason});
   const appId=textOf(input,'appId'),appName=textOf(input,'appName'),activityName=textOf(input,'activityName');
-  if(SYSTEM_APP_PATTERNS.some(pattern=>pattern.test(appId))||SYSTEM_APP_NAME_PATTERN.test(appName)||SYSTEM_ACTIVITY_PATTERN.test(activityName))return decision(false,'cold_store','system_surface');
+  if(isSystemScreenshotSurface(input))return decision(false,'cold_store','system_surface');
   if(SENSITIVE_APP_PATTERNS.some(pattern=>pattern.test(appId))||SENSITIVE_TEXT_PATTERN.test([appName,textOf(input,'windowTitle'),textOf(input,'clientOcrText')].join('\n')))return decision(false,'cold_store','sensitive_surface');
   if(textOf(input,'clientOcrText').length>=CLIENT_OCR_MIN_TEXT_LENGTH)return decision(false,'cold_store','client_ocr_sufficient');
   const companion=input.companion;

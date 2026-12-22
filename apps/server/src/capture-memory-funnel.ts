@@ -90,7 +90,15 @@ function timestamp(input: CaptureMemoryFunnelInput): number {
   return Date.now();
 }
 
-function hasMeaningfulStateSeries(series: readonly unknown[] | undefined): boolean {
+export function isSystemInterface(appId: string, title: string, hasBody: boolean): boolean {
+  return SYSTEM_APP.test(appId) || (!hasBody && SYSTEM_WINDOW.test(title.trim()));
+}
+
+export function isNavigationOnly(line: string): boolean {
+  return NAVIGATION_ONLY.test(line.trim());
+}
+
+export function hasMeaningfulStateSeries(series: readonly unknown[] | undefined): boolean {
   if (!series || series.length < 2) return false;
   return new Set(series.map((entry) => JSON.stringify(entry)).filter(Boolean)).size > 1;
 }
@@ -137,7 +145,7 @@ export class CaptureMemoryFunnel {
     const bodyCompact = effectiveText([input.text, input.ocrText].filter(Boolean).join('\n'));
     const appId = input.appId ?? '';
 
-    if (SYSTEM_APP.test(appId) || (!bodyCompact && SYSTEM_WINDOW.test((input.title ?? '').trim()))) {
+    if (isSystemInterface(appId, input.title ?? '', Boolean(bodyCompact))) {
       return this.suppress('system_interface');
     }
     if (CREDENTIAL_APP.test(appId)) return this.suppress('sensitive_credential_app');
@@ -182,7 +190,7 @@ export class CaptureMemoryFunnel {
   }
 
   private uiPage(input: CaptureMemoryFunnelInput, text: string, compact: string): CaptureMemoryFunnelDecision {
-    const meaningfulTitle = effectiveText(input.title).length >= 4 && !NAVIGATION_ONLY.test((input.title ?? '').trim());
+    const meaningfulTitle = effectiveText(input.title).length >= 4 && !isNavigationOnly(input.title ?? '');
     const meaningfulObject = effectiveText(input.objectType).length >= 4;
     if (input.hasUserInteraction) return { admit: true, reason: 'ui_page_user_interaction', signalTier: 'high' };
     if (compact.length < 20 && !meaningfulTitle && !meaningfulObject) return this.suppress('ui_page_low_information');

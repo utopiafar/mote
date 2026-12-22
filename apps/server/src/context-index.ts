@@ -4,17 +4,19 @@ import type {MemoryStore} from './memory.js';
 import type {SourceStore} from './sources.js';
 import {StoreError} from './evidence-store.js';
 import {browseSourceContexts} from './source-context-catalog.js';
+import {searchSessionEpisodePage,type SessionEpisodeAccess} from './session-episode-folder.js';
 
 export const CONTEXT_DIRECTORIES=[
  {path:'/context/overview',layer:'L1–L4',description:'Source-stratified overview across active sources and memory/observation layers ordered by event time',expand:'memories'},
  {path:'/context/memory',layer:'L3/L4',description:'Selected candidate and long-term memories',expand:'memories'},
- {path:'/context/episodes',layer:'L2',description:'Bounded segments and semantic interpretations',expand:'segments'},
+ {path:'/context/episodes',layer:'L2',description:'Bounded segments and semantic interpretations. Supply after and before for capture sessions and screenshot IDs.',expand:'segments'},
  {path:'/context/sources',layer:'L0/L1',description:'Original source catalog; exact or fresh evidence remains directly searchable',expand:'sources'},
 ] as const;
 
 export type SourceCodingActivity={totalSessions:number;interactiveSessions:number;singleTurnSessions:number;emptySessions?:number;truncated?:boolean};
 export type OverviewProviders={
  codingActivity?:(sourceId:string,scope:Range)=>SourceCodingActivity|undefined;
+ captureAccess?:SessionEpisodeAccess;
 };
 
 type MemoryOverviewItem={id:string;title?:string;layer?:string;domain?:string;eventAt?:string;createdAt?:string;admission?:{layer?:string}};
@@ -104,6 +106,15 @@ export function contextIndex(store:Store,memories:Pick<MemoryStore,'page'>,sourc
   for(const source of page.items)entries.push({layer:'source',...source,title:source.name,expand:'source_items'});
  }
 
+ // The existing cursor belongs to the archive. Never reinterpret it as a
+ // capture cursor or repeat the same session summaries on subsequent pages.
+ if(path==='/context/episodes'&&args.after&&args.before&&!args.cursor){
+  const page=searchSessionEpisodePage(store,{...args,after:args.after,before:args.before,limit},overview?.captureAccess);
+  const captureEpisodes=page.episodes.map(({dedupedText:_,...summary})=>({...summary,expand:'evidence' as const}));
+  return {path,entries,nextCursor,captureEpisodes,coverage:{scope:'bounded_candidates',
+   captureScanTruncated:page.scanTruncated,moreCaptureEpisodes:page.hasMore,
+   originals:'Capture previews are discovery only. Narrow the time range for omitted members. Expand memberIds with evidence before quoting. For image details, expand screenCaptureIds with evidence, then use read_image if authorized.'},sourceContextDependencies};
+ }
  return {path,entries,nextCursor,coverage:{scope:'bounded_candidates',originals:'Not searched by this overview. Use search_context for exact or fresh facts; missing candidates do not establish absence.'},sourceContextDependencies};
 }
 

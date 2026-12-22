@@ -800,6 +800,23 @@ export class EvidenceStore {
     const items=page.items.map(record=>this.preview(record,blobBytes));
     return {...page,items};
   }
+  /** The most recent bounded set of visible device observations, oldest first. */
+  sessionCaptureWindow(range:Range&{after:string;before:string},excludedSourceIds:readonly string[]){
+    if(!range.after||!range.before)throw new StoreError('Capture sessions require a bounded range');
+    const limit=10_000;
+    const sources=(['activity','ui_page','screen'] as const).filter(source=>!range.sources||range.sources.includes(source));
+    const {where,values}=this.clauses({...range,cursor:undefined,capturedOrder:true,sources});
+    const excluded=excludedSourceIds.length?` AND NOT EXISTS (
+      SELECT 1 FROM json_each(?) x WHERE x.value=items.source_id OR x.value='device:'||items.device_id)`:'';
+    // Only live device captures have these three modalities. Keep the scan on
+    // the capture clock and fetch bodies (including current OCR) in batches.
+    const ids=this.db.prepare(`SELECT id FROM items${where} AND canonical_item_id IS NULL AND privacy_excluded=0${excluded}
+      ORDER BY occurred_at DESC,id DESC LIMIT ?`)
+      .all(...values,...(excluded?[JSON.stringify(excludedSourceIds)]:[]),limit+1).map(row=>String(row.id));
+    const scanTruncated=ids.length>limit;
+    if(scanTruncated)ids.pop();
+    return {ids:ids.reverse(),scanTruncated};
+  }
   /** Shared existing raw-browse visibility and filters for a read-only projection. */
   captureBrowseScope(range:Range){
     const {cursor:_,after,before,...scope}=range,base=this.clauses({...scope,capturedOrder:true});

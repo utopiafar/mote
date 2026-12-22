@@ -5,7 +5,8 @@ import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,attributionContextSchema,sourceContentTime,sourceContextPins,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
-import {ContextToolError,type ContextReader} from '@mote/agent';
+import {ContextToolError,episodeMemberReadKind,type ContextReader} from '@mote/agent';
+import {ContextReadService} from './context-read-service.js';
 import {StoreError,type EvidenceStore as Store,type Range} from './evidence-store.js';
 import {memoryEvidenceFingerprint,type MemoryStore} from './memory.js';
 import {openEvidenceMemoryRecords} from './memory.js';
@@ -1666,7 +1667,17 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       const canonical=canonicalRecord??this.memories.readEvidence([id])[0];
       return Boolean(canonical&&memoryEvidenceFingerprint(canonical)===pins[id]);
     };
-    const screenOriginalAllowed=(record:CaptureRecord,canonicalRecord?:CaptureRecord)=>{
+    const episodeAllowed=(record:CaptureRecord)=>operation('discover')==='discover'&&!record.privacy.excluded&&
+      this.captureExposure(record,'discover',policy,'segment',true)&&this.captureExposure(record,'expand',policy,'capture',true);
+    const contextItems=new ContextReadService(store.db);
+    const originalAllowed=(record:CaptureRecord,canonicalRecord?:CaptureRecord)=>{
+      const member=episodeMemberReadKind(record.id);
+      if(member){
+        // Recheck the scoped directory's live visibility at expansion and
+        // before delivering pixels, including privacy changes and shadowing.
+        return (member==='screen')===(record.source==='screen')&&episodeAllowed(record)&&
+          store.isCurrentEvidence(record.id)&&contextItems.getById(record.id)?.canonicalItemId===null;
+      }
       if(record.source!=='screen')return true;
       const pins=options.currentProcessingEvidence?.();
       if(pins&&Object.hasOwn(pins,record.id))return processingPinAllowed(record.id,canonicalRecord);
@@ -1688,20 +1699,25 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           batch?.selections.set(pin,allowed);return allowed;
         });
       }
-      if(!processingPinAllowed(record.id,batch?.canonical.get(record.id))||!screenOriginalAllowed(record,batch?.canonical.get(record.id)))return false;
+      if(!processingPinAllowed(record.id,batch?.canonical.get(record.id))||!originalAllowed(record,batch?.canonical.get(record.id)))return false;
       return this.captureExposure(record,operation('expand'),policy,'capture',false,batch?.materialAccess);
     };
     const view:ContextReader={
       catalog:async args=>{
         const exposure:MemoryExposure={policy,operation:operation('discover')};
         if(exposure.operation!=='memory'&&options.currentOwnerChat?.())exposure[ownerChatMemory]=true;
-        const overviewMaterialRefs:string[]=[];
-        const page=await contextIndexAsync(this.store,{page:scope=>this.memoryPageAsync({...scope,asOf:scope?.asOf??options.currentContextTime?.()},false,exposure)},this.sources,args,scope=>this.agentSegments(scope,policy,operation('discover')),{codingActivity:(sourceId,scope)=>{
-          const stats=this.codingActivitySummary(sourceId,scope,policy,operation('discover'));
-          if(!stats)return;
-          overviewMaterialRefs.push(...stats.refs);
-          return stats.summary;
-        }}),ids=new Set<string>();let complete=true;
+        const overviewMaterialRefs:string[]=[],ids=new Set<string>();
+        const page=await contextIndexAsync(this.store,{page:scope=>this.memoryPageAsync({...scope,asOf:scope?.asOf??options.currentContextTime?.()},false,exposure)},this.sources,args,scope=>this.agentSegments(scope,policy,operation('discover')),{
+          captureAccess:{allows:episodeAllowed,onMembers:members=>{for(const id of members)ids.add(id);}},
+          codingActivity:(sourceId,scope)=>{
+            const stats=this.codingActivitySummary(sourceId,scope,policy,operation('discover'));
+            if(!stats)return;
+            overviewMaterialRefs.push(...stats.refs);
+            return stats.summary;
+          },
+        });
+        if(ids.size)options.assertEvidence?.([...ids]);
+        let complete=true;
         const recordMemoryDeps=(memoryId:string)=>{
           const dependencies=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(memoryId);
           if(!dependencies.length){complete=false;return;}
@@ -1784,7 +1800,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         const selected=parent();if(!selected)throw new StoreError('Image not found in authorized evidence',404);
         return readEvidenceImage(store,this.files,this.archivedFiles,{...input,id:selected.id,attachmentId},()=>{
           const record=parent();return Boolean(options.allowQueryImages?.()&&record&&record.id===selected.id&&
-            processingPinAllowed(record.id)&&screenOriginalAllowed(record)&&this.captureExposure(record,operation('expand'),policy,'image'));
+            processingPinAllowed(record.id)&&originalAllowed(record)&&this.captureExposure(record,operation('expand'),policy,'image'));
         });
       },
       readFileEvidence:async args=>{const requested=z.string().uuid().parse(args.id),id=this.files?.readableFile(requested);if(!id)return {status:'unavailable'};const original=this.evidenceById([id],args)[0];if(!original||!this.captureExposure(original,operation('expand'),policy))return {status:'unavailable'};const result=await this.readFileEvidence({...args,id:formatEvidenceRef('capture',id)});return this.files?.readableFile(requested)===id?result:{status:'unavailable'};},

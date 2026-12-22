@@ -24,7 +24,8 @@ for(const restriction of ['device','time','withdrawal','source','source-device',
  const cfg:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  node=await buildApp(cfg,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
   if(sourceScoped){assert.equal(input.evidenceIds,undefined);assert.equal(input.processingEvidence,undefined);assert.doesNotMatch(JSON.stringify(input),/GENERATED_HIDDEN|GENERATED_VISIBLE_BODY/);}
-  const bridge=await startBridge(node.featureServices.archiveReader,input);
+  // This fixture exercises capability_discover/execute, which require the catalog tool surface.
+  const bridge=await startBridge(node.featureServices.archiveReader,{...input,hostContextToolMode:'catalog'});
   try{
    const call=async(tool:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});const value=await response.json() as any;assert.equal(response.status,200,JSON.stringify(value));return value;};
    const capability=async(name:string,args:unknown={})=>{const found=await call('capability_discover',{name});return call('capability_execute',{name,version:found.data.version,argumentsJson:JSON.stringify(args)});};
@@ -101,7 +102,7 @@ test('time-scoped source pagination skips hidden rows without leaking their iden
  let node!:Awaited<ReturnType<typeof buildApp>>,fixtureFailure:unknown;
  const cfg:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  node=await buildApp(cfg,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
-  const bridge=await startBridge(node.featureServices.archiveReader,input);
+  const bridge=await startBridge(node.featureServices.archiveReader,{...input,hostContextToolMode:'catalog'});
   try{
    const send=(tool:string,args:unknown)=>fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});
    const discovery=await send('capability_discover',{name:'sources'}),version=(await discovery.json() as any).data.version;
