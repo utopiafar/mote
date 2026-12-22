@@ -24,6 +24,7 @@ class EmbeddingError extends ProviderFailure {
 
 export class Indexer {
   private current?:Promise<void>;
+  private draining?:{requestId:string;stepIds:Set<string>};
   private closing=false;
   private abort=new AbortController();
   private readonly fileEmbeddingConfiguration=()=>({configured:this.configured,model:this.embedding.model});
@@ -33,7 +34,16 @@ export class Indexer {
     if(files)files.embeddingConfiguration=this.fileEmbeddingConfiguration;
     for(const kind of ['capture','file'] as const)this.unregister.push(this.engine.register({kind:'embedding.'+kind,pool:'embedding',concurrency:()=>2,policy:EXECUTION_POLICIES.modelCall,timeoutMs:300000,
       validate:step=>this.valid(step),admit:()=>this.closing?new ExecutionFailure('blocked','indexer_closed'):!this.configured?new ExecutionFailure('blocked','embedding_not_configured'):undefined,
-      execute:async(step,signal)=>{const combined=AbortSignal.any([signal,this.abort.signal]),task=(authorizedSignal:AbortSignal)=>withExecutionCancellation(authorizedSignal,async()=>{const text=this.inputText(step);return this.performEmbedding(text,45000,authorizedSignal,step.operationId);});return this.options.authorize?this.options.authorize(String(step.input.evidenceId),combined,task):task(combined);},
+      execute:async(step,signal)=>{
+        const combined=AbortSignal.any([signal,this.abort.signal]);
+        const task=(authorizedSignal:AbortSignal)=>withExecutionCancellation(authorizedSignal,async()=>{
+          const text=this.inputText(step);
+          return this.performEmbedding(text,45000,authorizedSignal,step.operationId);
+        });
+        const run=()=>this.options.authorize?this.options.authorize(String(step.input.evidenceId),combined,task):task(combined);
+        const batch=this.draining;
+        return this.diagnostics&&batch?.stepIds.has(step.id)?this.diagnostics.run(batch.requestId,run):run();
+      },
       commit:(step,result)=>{const id=String(step.input.evidenceId);if(kind==='capture')this.store.indexed(id,result as number[],this.embedding.model);else this.files!.indexed(id,result as number[],this.embedding.model);},
       project:step=>this.project(step),classify:error=>this.closing?new ExecutionFailure('waiting','interrupted'):new ExecutionFailure('permanent','embedding_invalid'),
     }));
@@ -137,7 +147,15 @@ export class Indexer {
       const current=this.fileInput(item.id);if(current)this.enqueue('file',item.id,current.captureId,current.fingerprint);
     }
     const ids=this.store.db.prepare("SELECT id FROM jobs WHERE kind IN ('embedding.capture','embedding.file') AND (state='running' OR (state='waiting' AND available_at<=?)) ORDER BY rowid LIMIT 200").all(this.engine.clock()).map(row=>String(row.id));
-    if(ids.length){await this.engine.drain(ids);for(const id of ids)this.engine.project(id);}
+    if(ids.length){
+      // A queue scan already waiting for the worker can claim this batch.
+      // Carry only its diagnostics ID, never the submitting authorization scope.
+      const requestId=this.diagnostics?.requestId();
+      if(requestId)this.draining={requestId,stepIds:new Set(ids)};
+      try{await this.engine.drain(ids);}
+      finally{this.draining=undefined;}
+      for(const id of ids)this.engine.project(id);
+    }
     const counts=this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
     if(ids.length||snapshotKey!==this.lastSnapshotKey){this.lastSnapshotKey=snapshotKey;this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});}
   }

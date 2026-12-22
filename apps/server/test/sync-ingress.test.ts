@@ -1,7 +1,8 @@
 import test,{type TestContext,mock} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import os,{tmpdir} from 'node:os';
+import {syncBuiltinESMExports} from 'node:module';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {gzip} from 'node:zlib';
@@ -205,6 +206,26 @@ test('GET /api/sync/endpoints requires owner auth and returns serverVersion and 
   assert.equal(typeof body.serverVersion,'string');
   assert.ok(body.serverVersion.length>0);
   assert.ok(Array.isArray(body.lanUrls));
+});
+
+test('sync discovery advertises private IPv4 addresses for both wildcard binds and none for loopback',async t=>{
+  const {app}=await fixture(t);
+  await app.ready();
+  const ipv4=(address:string,internal=false):os.NetworkInterfaceInfo=>({
+    address,internal,family:'IPv4',netmask:'255.255.255.0',cidr:address+'/24',mac:'02:00:00:00:00:01',
+  });
+  t.mock.method(os,'networkInterfaces',()=>({
+    lan:[ipv4('192.168.3.7')],other:[ipv4('10.1.2.3',true),ipv4('172.17.0.1'),ipv4('169.254.3.2'),ipv4('203.0.113.1')],
+  }));
+  syncBuiltinESMExports();
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+  let host='0.0.0.0';
+  t.mock.method(app.server,'address',()=>({address:host,family:host.includes(':')?'IPv6':'IPv4',port:4827}));
+  for(host of ['0.0.0.0','::','::1','127.0.0.1','localhost']){
+    const response=await app.inject({method:'GET',url:'/api/sync/endpoints',headers:auth()});
+    assert.equal(response.statusCode,200,response.body);
+    assert.deepEqual(response.json().lanUrls,host==='0.0.0.0'||host==='::'?['http://192.168.3.7:4827/']:[],host);
+  }
 });
 
 test('sync batch ingest benchmark keeps 100-item p95 under 150ms',{timeout:120_000},async t=>{

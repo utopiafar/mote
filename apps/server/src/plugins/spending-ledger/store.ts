@@ -109,7 +109,7 @@ export class SpendingLedgerStore {
     date: string,
     timeZone: string,
     drafts: readonly SpendingEntryDraft[],
-    options?: { minAmount?: number },
+    options?: { minAmount?: number; partial?: boolean },
   ): Promise<number> {
     const now = new Date().toISOString();
     const minAmount = options?.minAmount && Number.isFinite(options.minAmount) && options.minAmount > 0 ? options.minAmount : 0;
@@ -120,11 +120,11 @@ export class SpendingLedgerStore {
     });
     const ops: PluginStorageOp[] = [];
     const preservedIds = new Set<string>();
+    const refreshed = options?.partial ? new Set(drafts.map(draft => draft.evidenceId)) : undefined;
     for (const entry of existing) {
       const value = normalizeEntry(entry.value);
-      // Remove unconfirmed auto-detected entries for this date before inserting fresh detections,
-      // while strictly preserving owner-created, confirmed, or ignored entries.
-      if (value.source === 'inferred' && value.status === 'detected') {
+      // A receipt-only pass must not erase detections from unprocessed evidence.
+      if (value.source === 'inferred' && value.status === 'detected' && (!refreshed || refreshed.has(value.evidenceId))) {
         ops.push({ type: 'delete', namespace: NS_ENTRIES, key: entry.key });
         ops.push({ type: 'delete', namespace: NS_ENTRY_INDEX, key: value.id });
       } else {
@@ -169,7 +169,7 @@ export class SpendingLedgerStore {
       analyzedAt: now,
       updatedAt: now,
     };
-    ops.push({ type: 'set', namespace: NS_DAYS, key: date, value: dayRecord });
+    if (!options?.partial) ops.push({ type: 'set', namespace: NS_DAYS, key: date, value: dayRecord });
     await this.storage.batch(ops);
     return added;
   }

@@ -200,12 +200,19 @@ export class ContextReadService {
   }
 
   private attachStructuredFacts(items: ContextItemView[]): ContextItemView[] {
-    if (!items.length || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_outputs'").get()) return items;
+    const byItem = this.getStructuredFactOutputs(items.map(item => item.id));
+    return items.map(item => byItem.has(item.id) ? {...item, outputs:byItem.get(item.id)} : item);
+  }
+
+  /** Batch the current outputs for already scoped items, including capture
+   * queries that have read the item payload in their own indexed scan. */
+  getStructuredFactOutputs(itemIds: readonly string[]): Map<string, ContextItemOutputView[]> {
     const byItem = new Map<string, ContextItemOutputView[]>();
-    for (let offset = 0; offset < items.length; offset += 400) {
-      const ids = items.slice(offset, offset + 400).map(item => item.id);
+    if (!itemIds.length || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_outputs'").get()) return byItem;
+    for (let offset = 0; offset < itemIds.length; offset += 400) {
+      const ids = itemIds.slice(offset, offset + 400);
       const rows = this.db.prepare(
-        "SELECT id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='structured_fact' AND current=1 ORDER BY created_at ASC",
+        "SELECT id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='structured_fact' AND current=1 ORDER BY item_id,created_at ASC",
       ).all(JSON.stringify(ids)) as Array<{id:string;item_id:string;kind:string;revision:string;content_text:string;metadata_json:string;current:number;created_at:string;updated_at:string}>;
       for (const row of rows) {
         const output: ContextItemOutputView = {id:row.id,itemId:row.item_id,kind:row.kind,revision:row.revision,contentText:row.content_text,metadata:parseJson<Record<string,unknown>>(row.metadata_json,{}),current:Boolean(row.current),createdAt:row.created_at,updatedAt:row.updated_at};
@@ -214,7 +221,7 @@ export class ContextReadService {
         byItem.set(row.item_id, list);
       }
     }
-    return items.map(item => byItem.has(item.id) ? {...item, outputs:byItem.get(item.id)} : item);
+    return byItem;
   }
 
   isBackgroundAuthorized(): boolean {
@@ -243,7 +250,7 @@ export class ContextReadService {
     return out;
   }
 
-  private isExcluded(sourceId: string, deviceId: string | null, excluded: ReadonlySet<string>): boolean {
+  isExcluded(sourceId: string, deviceId: string | null, excluded: ReadonlySet<string>): boolean {
     if (!excluded.size) return false;
     if (excluded.has(sourceId)) return true;
     if (deviceId && excluded.has(`device:${deviceId}`)) return true;

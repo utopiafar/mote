@@ -1,7 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { Context, Service } from '@deepseek-ai/cordis';
 import { moteConversationSourceId, resolveCaptureEventTime, type CaptureRecord, type EventTimeBasis } from '@mote/shared';
+import { ContextReadService } from '../context-read-service.js';
 import {
+  createDayFactCollector,
+  mergeStructuredProjection,
   normalizeCaptureFact,
   readExcludedSourceIds,
   type DurationFact,
@@ -19,24 +22,6 @@ import { ASSISTANT_REVISION, LIBRARY_REVISION, readProjectionRevision } from '..
 import { readDailyEvidenceStats, type DailyEvidenceCountRow } from '../daily-evidence-stats.js';
 import { hasUnmaterializedMemoryRows } from '../memory-storage-schema.js';
 import { localDayUtcBounds } from './insight-dates.js';
-
-function spreadFacts(facts: readonly NormalizedFact[], cap: number): NormalizedFact[] {
-  if (facts.length <= cap) return [...facts];
-  if (cap <= 0) return [];
-  const high = facts.filter(fact => fact.source === 'notification' || fact.source === 'note');
-  const regular = facts.filter(fact => fact.source !== 'notification' && fact.source !== 'note');
-  const selected = high.slice(0, cap);
-  const remaining = cap - selected.length;
-  if (high.length > cap) {
-    const step = high.length / cap;
-    return Array.from({ length: cap }, (_, index) => high[Math.min(high.length - 1, Math.floor(index * step))]!);
-  }
-  if (regular.length && remaining > 0) {
-    const step = regular.length / remaining;
-    for (let index = 0; index < remaining; index++) selected.push(regular[Math.min(regular.length - 1, Math.floor(index * step))]!);
-  }
-  return selected;
-}
 
 export interface VisibleCaptureSummary {
   readonly id: string;
@@ -257,24 +242,34 @@ export class MoteContextService extends Service implements MoteContextPort {
       clauses.push(`items.capture_source IN (${query.sources.map(() => '?').join(',')})`);
       params.push(...query.sources);
     }
-    const excluded = this.readExcluded();
-    if (excluded.length) {
-      clauses.push(`COALESCE(items.provenance_source_id, 'device:' || items.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
-      params.push(...excluded);
+    const context = new ContextReadService(this.db, { getExcludedSourceIds: this.getExcluded });
+    const excludedIds = context.excludedSourceIds();
+    if (excludedIds.size) {
+      clauses.push("COALESCE(items.provenance_source_id, 'device:' || items.device_id) NOT IN (SELECT value FROM json_each(?))");
+      params.push(JSON.stringify([...excludedIds]));
     }
+    const orderBy = mode === 'added' ? 'items.occurred_at' : 'COALESCE(items.context_at,items.occurred_at)';
     const rows = this.db.prepare(`SELECT items.id,items.device_id,items.device_name,items.platform,items.occurred_at,items.created_at,
-      items.asset_hash,items.mime,items.index_status,items.summary,items.capture_source,items.payload_json
-      FROM items items WHERE ${clauses.join(' AND ')} ORDER BY COALESCE(items.context_at,items.occurred_at),items.id`).iterate(...params) as Iterable<Record<string, unknown>>;
+      items.asset_hash,items.mime,items.index_status,items.summary,items.capture_source,items.payload_json,items.uri,items.source_id
+      FROM items items WHERE ${clauses.join(' AND ')} ORDER BY ${orderBy},items.id`).iterate(...params) as Iterable<Record<string, unknown>>;
     const shadowed = listAllShadowedIds(this.db);
-    const datedAll: NormalizedFact[] = [];
-    const undatedAll: NormalizedFact[] = [];
-    const emptyTextIds: string[] = [];
-    const lastSeenKey = new Map<string, number>();
-    const dedupeWindowMs = query.dedupeWindowMs ?? 5 * 60_000;
-    let totalMatched = 0;
+    const day = createDayFactCollector(query);
+    const batch: Array<{ base: NormalizedFact; payload: Record<string, unknown>; uri: string | null }> = [];
+    const flush = () => {
+      if (!batch.length) return;
+      const outputs = context.getStructuredFactOutputs(batch.map(({ base }) => base.id));
+      const emptyIds = batch.filter(({ base }) => !base.text).map(({ base }) => base.id);
+      const hydrated = hydrateDerivedCaptureText(this.db, emptyIds);
+      for (const { base, payload, uri } of batch) {
+        const fact = mergeStructuredProjection(base, { payload, uri, outputs: outputs.get(base.id) });
+        const extra = !fact.text ? hydrated.get(fact.id) : undefined;
+        day.add(extra ? { ...fact, text: extra } : fact);
+      }
+      batch.length = 0;
+    };
     for (const row of rows) {
       const id = String(row.id);
-      if (shadowed.has(id)) continue;
+      if (shadowed.has(id) || context.isExcluded(String(row.source_id), String(row.device_id), excludedIds)) continue;
       let parsed: Record<string, unknown>;
       try { parsed = JSON.parse(String(row.payload_json)) as Record<string, unknown>; } catch { continue; }
       const record = {
@@ -291,26 +286,11 @@ export class MoteContextService extends Service implements MoteContextPort {
         indexingStatus: String(row.index_status),
         summary: row.summary === null ? null : String(row.summary),
       } as CaptureRecord;
-      const fact = normalizeCaptureFact(record);
-      if (!fact.text.trim()) emptyTextIds.push(id);
-      totalMatched++;
-      if (dedupeWindowMs > 0 && fact.source !== 'notification' && fact.source !== 'note') {
-        const ts = Date.parse(fact.occurredAt);
-        const key = `${fact.source}|${fact.appId}|${fact.url ?? ''}|${fact.windowTitle.slice(0, 80)}|${fact.text.replace(/\s+/g, ' ').slice(0, 120)}`;
-        const previous = lastSeenKey.get(key);
-        if (previous !== undefined && Number.isFinite(ts) && ts - previous < dedupeWindowMs) continue;
-        if (Number.isFinite(ts)) lastSeenKey.set(key, ts);
-      }
-      if (fact.eventTimeBasis === 'unknown') undatedAll.push(fact);
-      else datedAll.push(fact);
+      batch.push({ base: normalizeCaptureFact(record), payload: parsed, uri: row.uri == null ? null : String(row.uri) });
+      if (batch.length >= 400) flush();
     }
-    if (emptyTextIds.length) {
-      const hydrated = hydrateDerivedCaptureText(this.db, emptyTextIds);
-      const fill = (fact: NormalizedFact) => !fact.text.trim() && hydrated.has(fact.id) ? { ...fact, text: hydrated.get(fact.id)! } : fact;
-      for (let index = 0; index < datedAll.length; index++) datedAll[index] = fill(datedAll[index]!);
-      for (let index = 0; index < undatedAll.length; index++) undatedAll[index] = fill(undatedAll[index]!);
-    }
-    return { dated: spreadFacts(datedAll, query.maxDated ?? 400), undated: spreadFacts(undatedAll, query.maxUndated ?? 8), totalMatched };
+    flush();
+    return day.result();
   }
 
   async durationFacts(args: { after: string; before: string }): Promise<DurationFact[]> {
