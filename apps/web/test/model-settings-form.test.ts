@@ -21,6 +21,22 @@ test('model defaults carry no existing secrets and omitted operations preserve c
   assert.equal(Object.hasOwn(request, 'allowCredentialReuse'), false);
 });
 
+test('HTTP context windows are optional, validated against the output cap, editable and clearable', () => {
+  const draft = createModelDraft(snapshot.settings);
+  assert.equal(draft.contextWindow, '');
+  const update = (contextWindow: string) => modelSettingsRequest(snapshot, {...draft, contextWindow}).settings;
+  assert.equal(update('200000').contextWindow, 200000);
+  assert.equal(update('10000000').contextWindow, 10000000);
+  for (const value of ['4095', '5000.5', '10000001', 'not-a-number']) assert.throws(() => update(value), /4096/);
+  assert.throws(() => update('4096'), /上下文窗口须大于输出 token 上限/);
+  const saved = {...snapshot, settings: {...snapshot.settings, contextWindow: 200000}};
+  const edited = createModelDraft(saved.settings);
+  assert.equal(edited.contextWindow, '200000');
+  assert.equal(modelDraftChanged({...edited, contextWindow: ''}, saved.settings), true);
+  assert.equal(modelSettingsRequest(saved, {...edited, contextWindow: '128000'}).settings.contextWindow, 128000);
+  assert.equal(modelSettingsRequest(saved, {...edited, contextWindow: ''}).settings.contextWindow, null);
+});
+
 test('each credential field distinguishes replacing, preserving and clearing', () => {
   const draft = createModelDraft(snapshot.settings);
   const replaced = modelSettingsRequest(snapshot, {...draft, apiKeyAction: 'replace', apiKey: 'generated-key', headersAction: 'replace', headers: '{"X-Fixture":"generated-value"}', extraBodyAction: 'replace', extraBody: '{"temperature":0.7,"nested":{"value":"one\'s \\"quoted\\" text"}}'});

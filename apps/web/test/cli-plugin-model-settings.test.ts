@@ -114,6 +114,7 @@ test('ModelSettingsEditor lists enabled CLI plugins and renders friendly quick m
     providerSelect.dispatchEvent(new w.Event('change', {bubbles: true}));
   });
 
+  assert.equal(d.querySelector('input[aria-label="上下文窗口（tokens）"]'), null);
   // HTTP API key section must be hidden for local CLI plugin.
   assert.equal(d.querySelector('select[aria-label="API key 操作"]'), null);
   assert.equal(d.querySelector<HTMLInputElement>('input[aria-label="模型名称"]')!.value, 'efficient');

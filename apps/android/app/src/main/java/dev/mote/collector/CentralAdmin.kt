@@ -179,7 +179,6 @@ internal class CentralAdmin(
         ui.button(MoteI18n.text("并发与执行设置")) {
             configuration(MoteI18n.text("并发与执行设置"), "/api/execution-settings", select = ::executionSettings)
         }
-        ui.button(MoteI18n.text("对话与上下文")) { conversationSettings() }
         ui.button(MoteI18n.text("处理设置")) { fileSettings() }
         ui.button(MoteI18n.text("记忆设置")) { memorySettings() }
         ui.button(MoteI18n.text("来源与外部应用")) { connectors() }
@@ -211,43 +210,6 @@ internal class CentralAdmin(
                         }
                     }
                 }
-            }
-        }
-    }
-    private fun conversationSettings() {
-        val api = client
-        ui.work(MoteI18n.text("正在读取…"), {
-            CentralConversationSettings.read(api.get("/api/configuration"))
-        }) { preferences ->
-            body.removeAllViews(); screens.setBack { screens.refresh() }
-            ui.text(MoteI18n.text("对话与上下文"), NativeFontRole.TITLE_MOBILE)
-            val history = ui.field(MoteI18n.text("历史比例"), preferences.context.historyRatio.toString(), parent = body)
-            val low = ui.field(MoteI18n.text("低水位"), preferences.context.lowWatermarkRatio.toString(), parent = body)
-            ui.text(MoteI18n.text("上下文窗口"), NativeFontRole.SUPPORT, body)
-            val sources = listOf("conservative", "configured")
-            val source = Spinner(ui).apply {
-                adapter = MoteUi.choiceAdapter(ui, listOf(MoteI18n.text("保守配置"), MoteI18n.text("配置窗口")))
-                setSelection(sources.indexOf(preferences.context.contextWindowSource).coerceAtLeast(0))
-            }
-            body.addView(source)
-            val window = ui.field(MoteI18n.text("上下文窗口"), preferences.context.contextWindow?.toString().orEmpty(), parent = body)
-            window.inputType = InputType.TYPE_CLASS_NUMBER
-            ui.button(MoteI18n.text("保存设置"), true) {
-                val historyValue = history.text.toString().trim().toDoubleOrNull()
-                val lowValue = low.text.toString().trim().toDoubleOrNull()
-                val windowText = window.text.toString().trim()
-                val windowValue = if (windowText.isBlank()) null else windowText.toLongOrNull()
-                if (historyValue == null || lowValue == null || windowText.isNotBlank() && windowValue == null) {
-                    ui.notice(MoteI18n.text("配置内容无效，检查必填项和取值范围")); return@button
-                }
-                try {
-                    CentralConversationSettings.validate(historyValue, lowValue, sources[source.selectedItemPosition], windowValue)
-                } catch (error: IllegalArgumentException) {
-                    ui.notice(error.message ?: MoteI18n.text("配置内容无效，检查必填项和取值范围")); return@button
-                }
-                val payload = CentralConversationSettings.payload(preferences, preferences.multipleConversations, historyValue, lowValue,
-                    sources[source.selectedItemPosition], windowValue)
-                ui.work(MoteI18n.text("正在保存…"), { api.put("/api/configuration/conversations", payload) }) { screens.refresh() }
             }
         }
     }

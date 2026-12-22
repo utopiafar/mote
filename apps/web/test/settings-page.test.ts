@@ -49,6 +49,18 @@ test('ST1-01 the settings landing groups destinations without sending a model pr
  await act(async()=>button(d,'后台处理').click());assert.equal(w.location.hash,'#/system/models?category=processing');
 });
 
+test('the optional HTTP context window appears only in advanced settings and the configured value summary',async t=>{
+ const {root,d}=await fixture(t,'#/system/models');
+ const view=modelView();view.settings.contextWindow=200000;
+ const api={request:async(path:string)=>path==='/api/model-settings'?view:{items:[]}} as Api;
+ await act(async()=>root.render(React.createElement(ModelSettingsEditor,{api,revision:1,onApplied:()=>{}})));
+ const inputs=d.querySelectorAll<HTMLInputElement>('input[aria-label="上下文窗口（tokens）"]');
+ assert.equal(inputs.length,1);const input=inputs[0];
+ assert.ok(input.closest('details.model-advanced'));
+ assert.deepEqual([input.type,input.required,input.min,input.max,input.step,input.placeholder,input.value],['number',false,'4096','10000000','1','留空自动检测','200000']);
+ assert.match(d.querySelector('.model-effective-settings')!.textContent!,/上下文窗口（tokens）200,000/);
+});
+
 test('ST1-02 opening the model subpage probes with loading, a bounded failure and retry',async t=>{
  const {root,d}=await fixture(t,'#/system/models'),probes:{signal:AbortSignal|undefined}[]=[];let rejectFirst!:(error:unknown)=>void,resolveRetry!:(value:unknown)=>void;
  const first=new Promise((_,reject)=>{rejectFirst=reject;}),retry=new Promise(resolve=>{resolveRetry=resolve;});

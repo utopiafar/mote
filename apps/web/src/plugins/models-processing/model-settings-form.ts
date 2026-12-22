@@ -1,5 +1,5 @@
 import { moteText } from '@mote/shared/i18n';
-import {isLocalCliProtocol, MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, type ModelSettingsPublic, type ModelSettingsView, type ModelSettingsUpdate} from '@mote/shared/models';
+import {isLocalCliProtocol, MODEL_CONTEXT_WINDOW_LIMITS, MAX_AGENT_TIMEOUT_MS, MAX_MODEL_REQUEST_TIMEOUT_MS, type ModelSettingsPublic, type ModelSettingsView, type ModelSettingsUpdate} from '@mote/shared/models';
 /** Only a status is returned for existing credentials; new values stay in page memory. */
 export type CredentialAction = 'keep' | 'replace' | 'clear';
 export interface ModelSettingsDraft {
@@ -11,6 +11,7 @@ export interface ModelSettingsDraft {
   reasoningEffort: ModelSettingsPublic['reasoningEffort'];
   serviceTier: NonNullable<ModelSettingsPublic['serviceTier']>;
   maxTokens: string;
+  contextWindow: string;
   modelRequestTimeoutSeconds: string;
   agentTimeoutSeconds: string;
   allowUnauthenticatedLocal: boolean;
@@ -33,6 +34,7 @@ export function createModelDraft(settings: ModelSettingsPublic): ModelSettingsDr
     reasoningEffort: settings.reasoningEffort,
     serviceTier: settings.protocol==='codex-app-server'?settings.serviceTier!:'default',
     maxTokens: String(settings.maxTokens),
+    contextWindow: isLocalCliProtocol(settings.protocol) ? '' : String(settings.contextWindow ?? ''),
     modelRequestTimeoutSeconds: settings.modelRequestTimeoutMs === null ? '' : String(settings.modelRequestTimeoutMs / 1000),
     agentTimeoutSeconds: settings.agentTimeoutMs === null ? '' : String(settings.agentTimeoutMs / 1000),
     allowUnauthenticatedLocal: settings.allowUnauthenticatedLocal,
@@ -72,10 +74,16 @@ export function modelSettingsRequest(snapshot: ModelSettingsView, draft: ModelSe
   if (draft.allowUnauthenticatedLocal && !local) throw new Error(moteText("免密访问仅适用于本机回环地址。"));
   }
   const maxTokens = localCli?snapshot.settings.maxTokens:Number(draft.maxTokens);
+  const contextWindow = !localCli && draft.contextWindow.trim() ? Number(draft.contextWindow) : null;
   const modelRequestTimeoutMs = localCli ? null : Number(draft.modelRequestTimeoutSeconds) * 1000;
   const agentTimeoutMs = draft.agentTimeoutSeconds.trim() ? Number(draft.agentTimeoutSeconds) * 1000 : null;
   const modelRequestTimeoutValid = typeof modelRequestTimeoutMs === 'number' && Number.isSafeInteger(modelRequestTimeoutMs) && modelRequestTimeoutMs >= 5000 && modelRequestTimeoutMs <= MAX_MODEL_REQUEST_TIMEOUT_MS;
   if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 128000) throw new Error(moteText("输出 token 上限须为 1–128000 之间的整数。"));
+  if (contextWindow !== null) {
+    if (!Number.isSafeInteger(contextWindow) || contextWindow < MODEL_CONTEXT_WINDOW_LIMITS.min || contextWindow > MODEL_CONTEXT_WINDOW_LIMITS.max)
+      throw new Error(moteText("上下文窗口须为空，或为 4096–10000000 之间的整数。"));
+    if (contextWindow <= maxTokens) throw new Error(moteText("上下文窗口须大于输出 token 上限。"));
+  }
   if (!localCli && (!draft.modelRequestTimeoutSeconds || !modelRequestTimeoutValid)) throw new Error(moteText("单次模型请求超时须为 5–600 秒。"));
   if (agentTimeoutMs !== null && (!Number.isSafeInteger(agentTimeoutMs) || agentTimeoutMs < 5000 || agentTimeoutMs > MAX_AGENT_TIMEOUT_MS)) throw new Error(moteText("Agent 总运行超时须为空，或为 5–3600 秒。"));
   if (retainedCredentialsNeedConfirmation(draft, snapshot.settings) && !draft.allowCredentialReuse) throw new Error(moteText("连接地址已变。填入、清除或明确复用凭据。"));
@@ -91,6 +99,7 @@ export function modelSettingsRequest(snapshot: ModelSettingsView, draft: ModelSe
     allowUnauthenticatedLocal: draft.allowUnauthenticatedLocal,
   };
   if(localCli)return {revision:snapshot.revision,settings:{...settings,baseUrl:'',apiKey:null,headers:null,extraBody:null,allowUnauthenticatedLocal:false}};
+  settings.contextWindow = contextWindow;
   if (draft.apiKeyAction === 'replace') {
     if (!draft.apiKey.trim()) throw new Error(moteText("填写新 API key，或清除已有密钥。"));
     if (/[\u0000-\u001f\u007f]/.test(draft.apiKey)) throw new Error(moteText("API key 不能包含换行或控制字符。"));
