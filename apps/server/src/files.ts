@@ -18,7 +18,6 @@ import {privateDirectory,writeContentFile} from './private-storage.js';
 import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
 import {fileAttachmentAvailable,fileAttachmentParent} from './file-attachments.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
-import {scopeRecords} from './evidence-scope-record.js';
 import {onFileVersionInserted,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
 import {fileHeadId,fileJobId,fileVersionId,insertFileJob,insertFileVersion,sourceRegisteredSql,sourceVersionId} from './unified-storage.js';
 import {IngestPipeline} from './ingest-pipeline.js';
@@ -610,7 +609,9 @@ export class FileStore {
       const ordered=ids.flatMap(id=>{const row=byId.get(id);return row?[row]:[];});
       if(!ordered.length)return [];
       const parentIds=[...new Set(ordered.map(c=>c.capture_id))];
-      const parents=new Map(scopeRecords(this.store,parentIds).map(record=>[record.id,record]));
+      // Scope checks on chunks also need the parent's complete document dates,
+      // filename and provenance. Leave the parent body out of the projection.
+      const parents=new Map(this.store.evidenceMetadata(parentIds).map(record=>[record.id,record]));
       const versions=new Map<string,Version>();
       return ordered.flatMap(c=>{
         const record=parents.get(c.capture_id);

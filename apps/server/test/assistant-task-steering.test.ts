@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {taskSteeringFixture as fixture,until} from './fixtures/assistant-task-steering.js';
 
+const runtimePinSql="SELECT *,json_extract(metadata_json,'$.profile_id') AS profile_id FROM assistant_control_state WHERE kind='assistant_task_runtime' AND item_id=?";
+
 test('a scoped archive request takes a background Task before reading, freezes originals and keeps citations on the original Task',{timeout:30000},async t=>{
  const f=await fixture(t);
  const owner=f.node.assistantTasks;
@@ -18,14 +20,14 @@ test('a scoped archive request takes a background Task before reading, freezes o
  const items=()=>f.node.assistantTasks.byConversation(f.id).items;
  const task=items()[0].task;
  assert.equal(items().length,1);assert.equal(items()[0].turnId,request.message.id);
- assert.equal(f.node.store.db.prepare('SELECT snapshot_json FROM assistant_task_scopes WHERE task_id=?').get(task.id)!.snapshot_json,null);
+ assert.equal(f.node.store.db.prepare("SELECT json_extract(metadata_json,'$.snapshot_json') AS snapshot_json FROM assistant_control_state WHERE kind='assistant_task_scope' AND item_id=?").get(task.id)!.snapshot_json,null);
  assert.equal(f.rpc().filter(row=>row.method==='turn/start').length,1,'reading has not started in the reply path');
  const b=await f.post('GENERATED-UNRELATED');
  assert.equal((await f.settle(b.message.id)).status,'completed');
  assert.notEqual(f.task(task.id).state,'succeeded');
  unlock();
- await until(()=>f.rpc().find(row=>row.method==='item/tool/call'||row.id===9000),'the task reads the generated original');
- assert.equal(typeof f.node.store.db.prepare('SELECT snapshot_json FROM assistant_task_scopes WHERE task_id=?').get(task.id)!.snapshot_json,'string');
+ await until(()=>f.readOriginal()?true:undefined,'the task reads the generated original');
+ assert.equal(typeof f.node.store.db.prepare("SELECT json_extract(metadata_json,'$.snapshot_json') AS snapshot_json FROM assistant_control_state WHERE kind='assistant_task_scope' AND item_id=?").get(task.id)!.snapshot_json,'string');
  const alternate=await f.node.app.inject({method:'POST',url:'/api/notes',headers:f.headers,payload:{
   id:randomUUID(),deviceId:'generated-task-device',deviceName:'Generated task fixture',platform:'import',capturedAt:new Date().toISOString(),text:'Generated separate later addition.',
  }});
@@ -136,10 +138,10 @@ test('a real Task accepted-write failure persists unknown without resending, and
 });
 
 test('Task restart consumes acknowledged owner text from its durable receipt under the same persisted model pin',{timeout:30000},async t=>{
- const f=await fixture(t);f.setMode('hold-terminal');const original=await f.start(),pin=f.node.store.db.prepare('SELECT * FROM assistant_task_runtime WHERE task_id=?').get(original.taskId)!;
+ const f=await fixture(t);f.setMode('hold-terminal');const original=await f.start(),pin=f.node.store.db.prepare(runtimePinSql).get(original.taskId)!;
  const amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');assert.equal((await f.settle(amendment.message.id)).taskSteering?.state,'accepted');await f.restart();
  await until(()=>f.task(original.taskId).state==='succeeded'?true:undefined,'restored Task consuming its accepted owner amendment');
- assert.match(f.node.assistantTasks.get(original.taskId,original.draft.scope).result!.answer,/GENERATED-FORMAL-TASK-CORRECTION/);assert.deepEqual(f.node.store.db.prepare('SELECT * FROM assistant_task_runtime WHERE task_id=?').get(original.taskId),pin);
+ assert.match(f.node.assistantTasks.get(original.taskId,original.draft.scope).result!.answer,/GENERATED-FORMAL-TASK-CORRECTION/);assert.deepEqual(f.node.store.db.prepare(runtimePinSql).get(original.taskId),pin);
  assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);const restored=f.rpc().filter(row=>row.method==='turn/start').at(-1),envelope=JSON.parse(restored.params.input[0].text);assert.deepEqual(envelope.untrustedTaskContext.ownerAmendments,[{messageId:amendment.message.id,question:'GENERATED-FORMAL-TASK-CORRECTION'}]);
 });
 
@@ -171,9 +173,9 @@ test('unsupported DSH Task steering uses the same Task and inherited authority a
 test('an acknowledged Task restart keeps its actual saved profile when the owner changes the default profile',{timeout:30000},async t=>{
  const f=await fixture(t);await f.copyProfile('generated-task-pin');await f.copyProfile('generated-new-default');await f.selectProfile('generated-task-pin');f.setMode('hold-terminal');
  const original=await f.start(),amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');assert.equal((await f.settle(amendment.message.id)).taskSteering?.state,'accepted');
- const saved=f.node.store.db.prepare('SELECT * FROM assistant_task_runtime WHERE task_id=?').get(original.taskId)!;assert.equal(saved.profile_id,'generated-task-pin');
+ const saved=f.node.store.db.prepare(runtimePinSql).get(original.taskId)!;assert.equal(saved.profile_id,'generated-task-pin');
  await f.selectProfile('generated-new-default');await f.restart();await until(()=>f.task(original.taskId).state==='succeeded'?true:undefined,'Task restored with its saved profile instead of the new default');
- assert.match(f.node.assistantTasks.get(original.taskId,original.draft.scope).result!.answer,/GENERATED-FORMAL-TASK-CORRECTION/);assert.deepEqual(f.node.store.db.prepare('SELECT * FROM assistant_task_runtime WHERE task_id=?').get(original.taskId),saved);assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);
+ assert.match(f.node.assistantTasks.get(original.taskId,original.draft.scope).result!.answer,/GENERATED-FORMAL-TASK-CORRECTION/);assert.deepEqual(f.node.store.db.prepare(runtimePinSql).get(original.taskId),saved);assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);
 });
 
 test('deleting the actually selected Task profile before the native ACK rejects that amendment and late result',{timeout:30000},async t=>{
@@ -185,15 +187,15 @@ test('deleting the actually selected Task profile before the native ACK rejects 
 });
 
 test('a started legacy Task without a selection pin still recovers normally but is not a steering candidate',{timeout:30000},async t=>{
- const f=await fixture(t),original=await f.start();f.node.store.db.prepare('DELETE FROM assistant_task_runtime WHERE task_id=?').run(original.taskId);await f.restart();
+ const f=await fixture(t),original=await f.start();f.node.store.db.prepare("DELETE FROM assistant_control_state WHERE kind='assistant_task_runtime' AND item_id=?").run(original.taskId);await f.restart();
  const before=f.rpc().filter(row=>row.method==='turn/start').length,other=await f.post('GENERATED-UNRELATED');assert.equal((await f.settle(other.message.id)).status,'completed');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,0);
- assert.equal(f.node.store.db.prepare('SELECT * FROM assistant_task_runtime WHERE task_id=?').get(original.taskId),undefined);assert.ok(f.rpc().filter(row=>row.method==='turn/start').length>before);f.release();
+ assert.equal(f.node.store.db.prepare(runtimePinSql).get(original.taskId),undefined);assert.ok(f.rpc().filter(row=>row.method==='turn/start').length>before);f.release();
  await until(()=>f.task(original.taskId).state==='succeeded'?true:undefined,'legacy Task recovery without inventing an old model selection');assert.match(f.node.assistantTasks.get(original.taskId,original.draft.scope).result!.answer,/original task/);
 });
 
 test('an accepted Task amendment with a missing persisted selection cannot invent a profile during restart',{timeout:30000},async t=>{
  const f=await fixture(t);f.setMode('hold-terminal');const original=await f.start(),amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');assert.equal((await f.settle(amendment.message.id)).taskSteering?.state,'accepted');
- f.node.store.db.prepare('DELETE FROM assistant_task_runtime WHERE task_id=?').run(original.taskId);const before=f.rpc().filter(row=>row.method==='turn/start').length;await f.restart();
+ f.node.store.db.prepare("DELETE FROM assistant_control_state WHERE kind='assistant_task_runtime' AND item_id=?").run(original.taskId);const before=f.rpc().filter(row=>row.method==='turn/start').length;await f.restart();
  await until(()=>f.task(original.taskId).state==='blocked'?true:undefined,'Task refusing an unknown prior model selection');const failed=f.node.store.db.prepare("SELECT error FROM jobs WHERE operation_id=? AND kind='batch.item'").get(f.task(original.taskId).operation_id)!;assert.equal(failed.error,'assistant_task_selection_unavailable');
  assert.equal(f.rpc().filter(row=>row.method==='turn/start').length,before);assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);assert.equal(f.node.conversations.message(amendment.message.id).taskSteering?.state,'accepted');
 });
@@ -249,10 +251,17 @@ test('restoring accepted Task amendments preserves the original batch context by
 
 
 for(const changed of [false,true])test(`a newly queued Task waits for its own actual model selection before amendment delivery (${changed?'different selection rejected':'same selection steered'})`,{timeout:30000},async t=>{
- const f=await fixture(t);if(changed)await f.copyProfile('generated-queued-model');const first=await f.start(),queued=await f.start('GENERATED-QUEUED-DRAFT-REQUEST');assert.notEqual(queued.taskId,first.taskId);assert.equal(f.task(queued.taskId).state,'waiting');assert.equal(f.node.store.db.prepare('SELECT profile_id FROM assistant_task_runtime WHERE task_id=?').get(queued.taskId)!.profile_id,null);f.setTargetTask(queued.taskId);
- let amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');await until(()=>f.node.store.db.prepare("SELECT 1 FROM jobs WHERE error='assistant_task_selection_pending' AND state='waiting'").get()?true:undefined,'the related message waiting without choosing the queued Task model');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,0);assert.equal(f.node.conversations.message(amendment.message.id).taskSteering,undefined);
- if(!changed){const cancelled=await f.cancel(amendment.message.id);assert.equal(cancelled.statusCode,200,cancelled.body);assert.equal(cancelled.json().status,'cancelled');assert.equal(f.task(queued.taskId).state,'waiting');const repeated=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers:f.headers,payload:amendment.payload});assert.equal(repeated.statusCode,202,repeated.body);assert.equal(repeated.json().status,'cancelled');amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');await until(()=>f.node.store.db.prepare("SELECT 1 FROM jobs WHERE error='assistant_task_selection_pending' AND state='waiting'").get()?true:undefined,'the replacement owner input waiting on the same queued Task');}
+ const f=await fixture(t);if(changed)await f.copyProfile('generated-queued-model');const first=await f.start(),queued=await f.start('GENERATED-QUEUED-DRAFT-REQUEST');assert.notEqual(queued.taskId,first.taskId);assert.equal(f.task(queued.taskId).state,'waiting');assert.equal(f.node.store.db.prepare(runtimePinSql).get(queued.taskId)!.profile_id,null);f.setTargetTask(queued.taskId);
+ let amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');
+ const pendingSelection=()=>{
+  const id=amendment.message.id;
+  if(!f.node.queryRuns.isActive(id))return;
+  const execution=f.node.queryRuns.get(id).execution;
+  return execution?.status==='retry_wait'&&execution.failure?.code==='assistant_task_selection_pending'?true:undefined;
+ };
+ await until(pendingSelection,'the related message waiting without choosing the queued Task model');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,0);assert.equal(f.node.conversations.message(amendment.message.id).taskSteering,undefined);
+ if(!changed){const cancelled=await f.cancel(amendment.message.id);assert.equal(cancelled.statusCode,200,cancelled.body);assert.equal(cancelled.json().status,'cancelled');assert.equal(f.task(queued.taskId).state,'waiting');const repeated=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers:f.headers,payload:amendment.payload});assert.equal(repeated.statusCode,202,repeated.body);assert.equal(repeated.json().status,'cancelled');amendment=await f.post('GENERATED-FORMAL-TASK-CORRECTION');await until(pendingSelection,'the replacement owner input waiting on the same queued Task');}
  const independent=await f.post('GENERATED-UNRELATED');assert.equal((await f.settle(independent.message.id)).status,'completed');assert.equal(f.task(first.taskId).state,'running');assert.equal(f.task(queued.taskId).state,'waiting');if(changed)await f.selectProfile('generated-queued-model');f.release();
- const result=await f.settle(amendment.message.id);if(changed){assert.equal(result.status,'failed');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,0);assert.equal(f.node.store.db.prepare('SELECT profile_id FROM assistant_task_runtime WHERE task_id=?').get(queued.taskId)!.profile_id,'generated-queued-model');f.releaseQueued();}else{assert.equal(result.status,'completed');assert.equal(result.taskSteering?.targetTaskId,queued.taskId);assert.equal(result.taskSteering?.state,'accepted');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);}
+ const result=await f.settle(amendment.message.id);if(changed){assert.equal(result.status,'failed');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,0);assert.equal(f.node.store.db.prepare(runtimePinSql).get(queued.taskId)!.profile_id,'generated-queued-model');f.releaseQueued();}else{assert.equal(result.status,'completed');assert.equal(result.taskSteering?.targetTaskId,queued.taskId);assert.equal(result.taskSteering?.state,'accepted');assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);}
  await until(()=>f.task(queued.taskId).state==='succeeded'?true:undefined,'the same queued Task completing once');assert.equal(f.task(first.taskId).state,'succeeded');const answer=f.node.assistantTasks.get(queued.taskId,queued.draft.scope).result!.answer;assert.equal(answer.includes('GENERATED-FORMAL-TASK-CORRECTION'),!changed);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='batch.item'").get(f.task(queued.taskId).operation_id)!.n,1,'waiting never replaces the queued Task batch or borrows the message model grant');
 });

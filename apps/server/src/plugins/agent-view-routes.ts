@@ -6,7 +6,7 @@ import {navigationScopeSchema} from '../context-navigation.js';
 import type {ServerDiagnostics} from '../diagnostics.js';
 import type {EvidenceReader} from '../evidence-reader.js';
 import {buildContextEnvelope,taskTools,systemInstructions,contextToolDefinitions} from '@mote/agent';
-import {openingMemories} from '../opening-memory.js';
+import {openingMemories,openingMemoryFilters} from '../opening-memory.js';
 import {requestLocale} from '../i18n.js';
 const scope={...navigationScopeSchema.shape,limit:z.coerce.number().int().min(1).max(20).default(12),cursor:z.string().max(4096).optional()};
 
@@ -47,7 +47,9 @@ export function registerAgentViewRoutes(app:FastifyInstance,{archiveReader,diagn
     const input=z.object({question:z.string().max(4000).default(''),after:navigationScopeSchema.shape.after,before:navigationScopeSchema.shape.before,deviceId:navigationScopeSchema.shape.deviceId,timeZone:z.string().max(100).default('UTC')}).strict().parse(req.body);
     // Preview a NEW conversation through the same reader and envelope builder.
     // Never compact dialogue, invoke a provider, or reconstruct a previous run.
-    const contextTime=new Date().toISOString(),leads=await openingMemories(archiveReader,input.question,{...input,contextTime});
+    const contextTime=new Date().toISOString(),leads=await openingMemories({
+      memories:archiveReader.memories?args=>archiveReader.memories!({...args,...openingMemoryFilters(args,false)}):undefined,
+    },input.question,{...input,contextTime});
     const query={...input,language:requestLocale.getStore()??'zh-CN',contextTime,openingMemories:leads,toolContributions:archiveReader.contextTools?.()};
     const tools=taskTools(query);
     return {kind:'new_conversation_preview',context:buildContextEnvelope(query,[]),system:systemInstructions(query,[]),tools,toolDefinitions:contextToolDefinitions(query).filter(([name])=>tools.includes(name)),modelCalls:0};

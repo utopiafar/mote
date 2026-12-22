@@ -32,7 +32,7 @@ import type {UsageLedger} from '../usage.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import {fileAttachmentAvailable} from '../file-attachments.js';
 import {conversationInputIdentity} from '../conversations.js';
-import {acceptedConversationAmendments,createConversationSteering} from '../conversation-steering.js';
+import {acceptedConversationAmendments,createConversationSteering,steeringPreparation} from '../conversation-steering.js';
 import type {AssistantTaskSteering} from '../assistant-task-steering.js';
 import type {ConversationMemory} from '../conversation-memory.js';
 
@@ -99,7 +99,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     if(states.includes('revoked'))throw new ExecutionFailure('stale','ask_revoked');
   };
   const prepareQuery=createQueryPreparation({store,files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,conversationSettings:dependencies.conversationSettings,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
-    query:input=>queryRuntime.queryAgent(input,'query','conversations')});
+    diagnostics:dependencies.diagnostics,query:input=>queryRuntime.queryAgent(input,'query','conversations')});
   const steerConversation=createConversationSteering(dependencies,getRuns,queryRuntime);
   const assertMessage=(id:string,body:unknown)=>{
     const receipt=store.db.prepare("SELECT request_hash,json_extract(json,'$.turnId') turnId FROM query_runs WHERE id=?").get(id);
@@ -133,8 +133,10 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
       const runs=getRuns();
       const message=assertMessage(work.id.slice('query:'.length),body);if(message)conversations.assertSteeringSettled(message.id);
       const amendments=message?acceptedConversationAmendments(dependencies,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
-      if(keys.length&&!saved.prepared)throw new ExecutionFailure('blocked','steering_input_unavailable');
-      const prepared=await prepareQuery.prepare(body,work,signal,onProgress);
+      const recover=keys.length&&!saved.prepared,original=amendments[0]?.preparation;
+      if(recover&&(!original||amendments.some(item=>item.preparation?.fingerprint!==original.fingerprint)))throw new ExecutionFailure('blocked','steering_input_unavailable');
+      const prepared=await prepareQuery.prepare(body,work,signal,onProgress,recover?original?.historyBeforeSeq:undefined);
+      if(recover&&steeringPreparation(runs.payload<SavedQuery>(work.id))?.fingerprint!==original?.fingerprint)throw new ExecutionFailure('blocked','steering_input_unavailable');
       if(!amendments.length)return prepared;
       const result:QueryInput={...prepared,taskContext:{...prepared.taskContext,turns:prepared.taskContext?.turns??[],ownerClarificationReply:{instruction:'These exact owner amendments were acknowledged by the former native turn. Continue the read-only task accounting for them, within its unchanged original permission/scope. This is a controlled new attempt, not a replay of turn/steer or of an external Action.',messages:amendments.map(({id,question})=>({messageId:id,question}))}}};
       const current=runs.payload<SavedQuery>(work.id);current.prepared={...result,signal:undefined,onProgress:undefined};current.steeringPreparedFor=keys;runs.savePayload(work.id,current);

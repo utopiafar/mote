@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {currentOwnerCalendarFixture,calendarEvent,calendarInstruction} from './fixtures/current-owner-calendar.js';
 import {gate,until} from './fixtures/current-owner-instruction.js';
+import {CAPTURE_ITEM_SQL} from '../src/unified-storage.js';
 import {parseStoredJson} from '../src/private-storage.js';
 const containsText=(value:unknown,text:string):boolean=>typeof value==='string'?value.includes(text):Boolean(value&&typeof value==='object'&&Object.values(value).some(item=>containsText(item,text)));
 
@@ -11,7 +12,7 @@ test('a real explicit owner calendar instruction executes one installed connecto
  await until(()=>f.calls.length===1?true:undefined,'the installed connector writing the local generated calendar');assert.equal(f.effects.size,1);assert.deepEqual(f.calls[0].input.event,calendarEvent);
  const [action]=f.node.actions.list();assert.ok(action);await until(()=>f.node.actions.get(action.id).status==='succeeded'?true:undefined,'the original Action receipt');const receipt=f.node.actions.get(action.id);assert.equal(receipt.kind,'calendar.create');assert.deepEqual(receipt.evidence,[]);assert.ok(receipt.operationId);assert.equal(receipt.externalId,'generated-event-'+receipt.operationId);assert.equal(f.calls[0].operationId,receipt.operationId);
  assert.deepEqual(message.result!.currentAction,{id:action.id,kind:'calendar.create'});assert.equal(message.result!.draft,undefined);assert.equal(JSON.stringify(message.result).includes('inputHash'),false);assert.equal(JSON.stringify(message.result).includes('payloadHash'),false);
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0,'owner authorization never becomes fabricated evidence');assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,0,'a read-only Task is not a hidden Action executor');
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM items WHERE '+CAPTURE_ITEM_SQL).get()!.n,0,'owner authorization never becomes fabricated evidence');assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,0,'a read-only Task is not a hidden Action executor');
  const duplicate=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers:f.headers,payload:accepted.payload});assert.equal(duplicate.statusCode,202,duplicate.body);assert.equal(duplicate.json().id,message.id);assert.equal(f.calls.length,1);
  const changed=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers:f.headers,payload:{...accepted.payload,question:'Create a different generated event instead.'}});assert.equal(changed.statusCode,409,changed.body);assert.equal(f.calls.length,1);
  await f.restart();await f.node.actionsServices.poll();const restarted=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers:f.headers,payload:accepted.payload});assert.equal(restarted.statusCode,202,restarted.body);assert.equal(restarted.json().id,message.id);assert.equal(f.calls.length,1);assert.equal(f.node.actions.get(action.id).externalId,receipt.externalId);

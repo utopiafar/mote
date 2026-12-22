@@ -2,7 +2,7 @@ import type {CaptureRecord, SourceContextDeclaration} from '@mote/shared';
 import type {Range, EvidenceStore as Store} from './evidence-store.js';
 import type {MaterialPage, MaterialReadPage} from './materials.js';
 import type {Memory} from './memory-schema.js';
-import type {MemoryStore} from './memory.js';
+import type {MemoryStore,MemoryPageOptions} from './memory.js';
 import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
 import type {MaterialSourcePin} from './material-source-pin.js';
@@ -44,7 +44,7 @@ export type MemoryReadExposure={
   reportWithdrawn?:boolean;
 };
 export type MemoryCategoryFilter='standing'|'people'|'matters'|'preference'|'proposed';
-export type MemoryReadQuery=Parameters<MemoryStore['page']>[0] & Range & {category?:MemoryCategoryFilter};
+export type MemoryReadQuery=MemoryPageOptions & Range & {category?:MemoryCategoryFilter};
 /** Host-only metadata receipt; it grants neither body disclosure nor extraction. */
 export type MemoryCatalogMetadataReceipt={complete:boolean;members:{id:string;materialId?:string;sourceId?:string;attribution?:string}[];sourceContextDependencies:SourceContextDeclaration[];liveSourceContextDependencies?:SourceContextDeclaration[]};
 

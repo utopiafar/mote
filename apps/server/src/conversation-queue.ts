@@ -51,7 +51,8 @@ export class ConversationQueue {
   wake(){
     if(this.closed||this.scheduled)return;
     this.scheduled=true;
-    queueMicrotask(()=>{
+    // Let admission send its receipt before starting synchronous preparation.
+    setImmediate(()=>{
       this.scheduled=false;if(this.closed)return;
       for(const message of this.dependencies.conversations.pendingHeads({parallel:true})){
         if(this.active.has(message.id)||this.suspended.has(message.id))continue;

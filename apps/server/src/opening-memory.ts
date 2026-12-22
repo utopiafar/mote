@@ -19,6 +19,13 @@ function hasCodingScope(scope:Scope):boolean {
   return scope.includeCodingStanding===true||Boolean(scope.projectKey||scope.repositoryKey||scope.provider||scope.sessionId);
 }
 
+/** Standing has its own complete pass. Keep search and recency from scanning
+ * the same cards again, including coding rules hidden from general chat. */
+export function openingMemoryFilters(args:{id?:string;contextPriority?:'standing'},includeCodingStanding:boolean){
+  if(args.id)return {};
+  return args.contextPriority==='standing'?{excludeCodingScoped:!includeCodingStanding}:{excludeStanding:true};
+}
+
 /** One projection for preparation and transport revalidation. Preserve complete
  * derived claims and limits; the real model budget owns request capacity. */
 export function openingMemoryLead(memory:Record<string,unknown>):Lead|undefined {
@@ -51,7 +58,8 @@ export async function openingMemoryContext(reader:Pick<ContextReader,'memories'>
     // Project- and coding-scoped standing rules stay available via on-demand
     // retrieval and coding-scoped sessions instead of crowding general chat.
     if((standing||overview.contextPriority==='standing')&&!includeCodingStanding&&isCodingScopedMemory(overview)){seen.add(id);return false;}
-    const detail=(await reader.memories!({...bounds,id,limit:1})).items[0];
+    const detail=typeof overview.statement==='string'&&Array.isArray(overview.evidenceIds)
+      ?overview:(await reader.memories!({...bounds,id,limit:1})).items[0];
     if(!detail||typeof detail!=='object')return false;
     const memory=detail as Record<string,unknown>;
     if((standing||memory.contextPriority==='standing')&&!includeCodingStanding&&isCodingScopedMemory(memory)){seen.add(id);return false;}
@@ -68,7 +76,11 @@ export async function openingMemoryContext(reader:Pick<ContextReader,'memories'>
     const page=await reader.memories({...bounds,contextPriority:'standing',limit:100,...(cursor?{cursor}:{})});
     for(const candidate of page.items)await add(candidate,true);
     cursor=page.nextCursor??undefined;
-    if(cursor){if(cursors.has(cursor))throw new StoreError('Memory context pagination changed; retry preparation',409);cursors.add(cursor);}
+    if(cursor){
+      if(cursors.has(cursor))throw new StoreError('Memory context pagination changed; retry preparation',409);
+      cursors.add(cursor);
+      await new Promise<void>(resolve=>setImmediate(resolve));
+    }
   }while(cursor);
   const search=question.trim().length<=160?question.trim():'';
   const [consolidated,searched]=await Promise.all([

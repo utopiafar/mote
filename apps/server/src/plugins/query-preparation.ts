@@ -12,9 +12,10 @@ import type {ModelSettingsStore} from '../model-settings.js';
 import {modelConfiguration} from '../model-configuration.js';
 import {queryModelBudget} from '../query-model-budget.js';
 import {memoryEvidenceFingerprint} from '../memory.js';
-import {openingMemoryContext} from '../opening-memory.js';
+import {openingMemoryContext,openingMemoryFilters} from '../opening-memory.js';
 import {readCurrentMemoryPage} from '../current-memory.js';
 import type {EvidenceReader} from '../evidence-reader.js';
+import type {ServerDiagnostics} from '../diagnostics.js';
 import {parseQueuedQuery,insightSchema} from '../query-request.js';
 import {hasTimeOrDeviceScope,scopedHistoryTurns,type QueryScope} from '../query-scope.js';
 import type {createModelEvidenceAuthority} from '../model-evidence-authority.js';
@@ -23,6 +24,7 @@ type QueryPreparationStore=Store;
 
 export type SavedQuery={hostRequest:unknown;language?:QueryInput['language'];prepared?:QueryInput;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
 export interface QueryPreparationDependencies {
+  diagnostics?:Pick<ServerDiagnostics,'record'>;
   store:QueryPreparationStore;
   files:Pick<FileStore,'detail'|'version'>;
   conversations:Pick<Conversations,'get'|'context'|'historyContext'|'retiredSelection'>;
@@ -47,7 +49,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     if(!store.evidence([id]).length||!fileAttachmentAvailable(store,id)||store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current===0)throw new StoreError('Query attachment is no longer available',409);
     return {id,name:detail.item.title||'Attached image',mimeType:mimeType!,hash:version.object_hash,sizeBytes:detail.sizeBytes};
   });
-  async function prepare(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress']):Promise<QueryInput>{
+  async function prepare(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'],restoreBeforeSeq?:number):Promise<QueryInput>{
     signal.throwIfAborted();if(!configured())throw new AgentNotConfiguredError();
     const runStore=runs();
     const saved=runStore.payload<SavedQuery>(work.id);
@@ -60,7 +62,8 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     }
     const {conversationId,question,modelProfileId,modelOverride,sourceIds:requestedSources,evidenceIds:selectedIds,anchorEvidenceIds:anchorIds,anchorMaterialRef,attachmentIds=[],...selected}=parseQueuedQuery(body);
     const sourceIds=requestedSources===undefined?undefined:authority.selectedQuerySources(requestedSources);
-    const previous=conversationId?conversations.get(conversationId):undefined;
+    const current=conversationId?conversations.get(conversationId):undefined;
+    const previous=current&&restoreBeforeSeq!==undefined?{...current,turns:current.turns.filter(turn=>turn.seq<restoreBeforeSeq)}:current;
     const historyBeforeSeq=previous?.turns.reduce((before,turn)=>Math.max(before,turn.seq+1),0);
     const scope:QueryScope={};for(const key of ['after','before','deviceId','timeZone'] as const){const value=key==='timeZone'&&selected.timeZone===undefined?previous?.scope.timeZone:selected[key];if(value!==undefined&&value!==null)scope[key]=value;}
     insightSchema.parse(scope);
@@ -105,10 +108,12 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
       return row?.kind==='coding-agent';
     }));
     const opening=materialOnly?{leads:[],evidenceDependencies:{version:1 as const,complete:true,ids:[]}}:await openingMemoryContext({memories:async args=>{
+        signal.throwIfAborted();
         const page=await readCurrentMemoryPage(openingReader,{
           kind:scope.evidenceIds!==undefined||sourceIds!==undefined?'selection':'all',...(sourceIds!==undefined?{sourceIds}:{}),...(scope.evidenceIds!==undefined?{evidenceIds:scope.evidenceIds}:{}),
           ...(scope.after?{after:scope.after}:{}),...(scope.before?{before:scope.before}:{}),...(scope.deviceId?{deviceId:scope.deviceId}:{}),
-        },{id:args.id,query:args.query,contextPriority:args.contextPriority,tier:args.tier,kind:args.kind,layer:args.layer,order:args.order,asOf:args.asOf,cursor:args.cursor,limit:args.limit,level:args.id?'detail':'overview'});
+        },{id:args.id,query:args.query,contextPriority:args.contextPriority,tier:args.tier,kind:args.kind,layer:args.layer,order:args.order,asOf:args.asOf,cursor:args.cursor,limit:args.limit,
+          ...openingMemoryFilters(args,includeCodingStanding),level:args.id||ownerChat&&args.contextPriority==='standing'?'detail':'overview'});
         if(ownerChat)return page;
         if(!archiveReader.memories)return {...page,items:[]};
         // Retain the existing per-run disclosure policy as well as the new
@@ -126,11 +131,21 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     const preliminary:QueryInput={question,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),contextTime,language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,directImages,openingMemories:opening.leads};
     const seeds=scope.evidenceIds!==undefined?selectedRecords.map(record=>originalEvidenceReceipt(record,0,12000,scope.timeZone)):[];
     const assembled=assembleHostContext(preliminary,seeds,modelBudget.maxTokens);
-    const budget=calculateContextBudget({contextWindow:modelBudget.contextWindow,outputLimit:modelBudget.maxTokens,configuration:{historyRatio:modelBudget.historyRatio,lowWatermarkRatio:modelBudget.lowWatermarkRatio},usage:{
+    const budget=calculateContextBudget({contextWindow:modelBudget.contextWindow,outputLimit:modelBudget.maxTokens,outputReserveTokens:modelBudget.outputReserve,
+      configuration:{historyRatio:modelBudget.historyRatio,lowWatermarkRatio:modelBudget.lowWatermarkRatio},usage:{
       systemTokens:estimateSerializedTokens(assembled.system).tokens,toolSchemaTokens:estimateSerializedTokens(assembled.tools).tokens*2+512,
       currentInputTokens:estimateSerializedTokens(assembled.prompt).tokens,toolReserveTokens:Math.min(1024,Math.floor(modelBudget.contextWindow*0.05)),historyTokens:0,
     }});
-    if(budget.request.currentInputExceedsBudget||budget.reserves.total>budget.contextWindow)throw Object.assign(new StoreError('Current input or required reserves exceed the context budget',413),{diagnostic:{source:'runtime',stage:'validation',code:'contextWindowExceeded'}});
+    if(budget.request.currentInputExceedsBudget||budget.reserves.total>budget.contextWindow){
+      const standingLeadCount=opening.leads.filter(lead=>lead.contextPriority==='standing').length;
+      dependencies.diagnostics?.record('agent.query_budget',{operation:'query',statusCode:413,category:'too_large',sizes:{
+        contextWindow:budget.contextWindow,maxTokens:budget.outputLimit,outputReserve:budget.outputReserve,
+        systemTokens:budget.reserves.system,toolSchemaTokens:budget.reserves.tools,currentInputTokens:budget.reserves.currentInput,
+        toolReserveTokens:budget.reserves.toolReserve,totalTokens:budget.request.total,inputBudget:budget.request.inputBudget,overflow:budget.request.overflow,
+        standingLeadCount,ordinaryLeadCount:opening.leads.length-standingLeadCount,leadsTokens:estimateSerializedTokens(opening.leads).tokens,
+      }},'warn');
+      throw Object.assign(new StoreError('Current input or required reserves exceed the context budget',413),{diagnostic:{source:'runtime',stage:'validation',code:'contextWindowExceeded'}});
+    }
     const scopedConversation=()=>{
       if(!scopedPrevious)return undefined;
       const characters=Math.max(0,Math.min(lifecycleSettings().contextCharacters-question.length,budget.history.target));
@@ -139,7 +154,9 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
         result=conversations.context(scopedPrevious,result.turns.length-1,characters);
       return result;
     };
-    const conversation=!previous?.turns.length?undefined:scopedPrevious?scopedConversation():await working.prepare(previous,lifecycleSettings(),question,input=>query({...input,modelBudget,contextTime,traceContext:{...input.traceContext,operationId:work.operationId},executionLane:'interactive',modelProfileId:profile.id,modelOverride:model,signal}),{signal,commit},budget);
+    const conversation=!previous?.turns.length?undefined:scopedPrevious?scopedConversation():await working.prepare(previous,lifecycleSettings(),question,input=>{
+      return query({...input,modelBudget,contextTime,traceContext:{...input.traceContext,operationId:work.operationId},executionLane:'interactive',modelProfileId:profile.id,modelOverride:model,signal});
+    },{signal,commit,restoreOnly:restoreBeforeSeq!==undefined},budget);
     // Empty product selections must still answer the owner's text, but cannot
     // expose archive tools or seed the agent's nonempty extraction session.
     const prepared:QueryInput={traceContext:{operationId:work.operationId},language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,question,modelBudget,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?{historicalSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),...(selectedRecords.length?{processingEvidence:Object.fromEntries(selectedRecords.map(record=>[record.id,memoryEvidenceFingerprint(record)]))}:{}),contextTime,modelProfileId:profile.id,modelOverride:model,directImages,openingMemories:opening.leads,contextEvidenceDependencies:{...opening.evidenceDependencies,ids:[...new Set([...opening.evidenceDependencies.ids,...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[])])]},...(conversation?{conversation}:{})};

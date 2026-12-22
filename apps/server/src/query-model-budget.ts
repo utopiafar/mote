@@ -27,6 +27,7 @@ export function queryModelBudget(settingsInput:QueryBudgetSettings,preferences:C
  return {
   contextWindow:resolved.contextWindow,
   maxTokens:resolved.maxOutputTokens,
+  outputReserve:resolved.outputReserve,
   historyRatio:preferences.historyRatio,
   lowWatermarkRatio:preferences.lowWatermarkRatio,
   tokenCounting:'estimated',
