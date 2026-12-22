@@ -678,7 +678,7 @@ export class MoteAgentService extends Service {
         const modelPort = createDirectLease(modelAdapter, modelBinding, agentAbort.signal);
         scope.defer(() => modelPort.release());
 
-        const openedSession = await createContextToolSession(options.reader, {...input, signal, onTrace: trace}, options.maxToolCalls);
+        const openedSession = await createContextToolSession(options.reader, {...input, signal, onTrace: trace}, input.maxToolCalls ?? options.maxToolCalls);
         bridge = Object.assign(openedSession.session, {async close() { openedSession.close(); }});
         await yieldPreparation();
         assertCurrent();
@@ -717,7 +717,7 @@ export class MoteAgentService extends Service {
           definitions.push(skillTool);
         }
 
-        const {system, prompt, metrics, outputSchema} = assembleHostContext(input, bridge.seedEvidence, options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS, options.maxToolCalls, definitions);
+        const {system, prompt, metrics, outputSchema} = assembleHostContext(input, bridge.seedEvidence, options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS, input.maxToolCalls ?? options.maxToolCalls, definitions);
         trace({type: 'instructions.assembled', stage: 'starting', payload: {system, tools: definitions}});
         trace({type: 'context.assembled', stage: 'starting', payload: {prompt, metrics, seedEvidence: bridge.seedEvidence}});
 

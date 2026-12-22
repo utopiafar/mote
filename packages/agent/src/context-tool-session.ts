@@ -5,7 +5,7 @@ import type {ImagePayload} from './tools/image-result.js';
 import {attributionMetadata,attributionMetadataResponse} from './tools/result-metadata.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {imageReadSchema,imageViewSchema,IMAGE_MAX_BYTES,IMAGE_REGION_MAX_SIDE,type ImageView,type ImageViewTrace} from '@mote/shared';
-import {CONTEXT_TOOLS} from './context-tools.js';
+import {CONTEXT_TOOLS,CONTEXT_RANGE_DEFAULT_LIMIT,CONTEXT_RANGE_INSIGHT_DEFAULT_LIMIT,CONTEXT_RANGE_MAX_LIMIT} from './context-tools.js';
 import {pinContextTools,contextToolSnapshot,releaseContextTools,hasPinnedContextTools,CAPABILITY_TOOLS} from './tool-contributions.js';
 import type {HostSessionPort,HostReadOperation} from './tools/host-session.js';
 import {validateCapabilityArguments} from './capability-schema.js';
@@ -78,7 +78,7 @@ function range(
     after: effectiveAfter,
     before: effectiveBefore,
     deviceId: bounds.deviceId ?? args.deviceId as string | undefined,
-    limit: Math.min(Number(args.limit ?? (bounds.skill==='personal-insight'?30:8)), bounds.skill==='personal-insight'?30:12),
+    limit: Math.min(Number(args.limit ?? (bounds.skill==='personal-insight'?CONTEXT_RANGE_INSIGHT_DEFAULT_LIMIT:CONTEXT_RANGE_DEFAULT_LIMIT)), CONTEXT_RANGE_MAX_LIMIT),
     ...(args.cursor === undefined ? {} : { cursor: args.cursor as string }),
     ...(args.source === undefined ? {} : {source: sourceSchema.parse(args.source)}),
     ...(args.appId === undefined ? {} : {appId: args.appId as string}),
@@ -566,7 +566,7 @@ export async function createContextToolSession(
             if(restricted&&operation!=='evidence'&&!historyRead)throw hostError('This extraction session uses only the supplied evidence ranges');
             if(!ordinaryReads.has(operation))throw hostError('This read operation is unavailable through this tool');
             const normalized=range(requested,{...bounds,after:scope.after,before:scope.before,deviceId:scope.deviceId});
-            const actual:Record<string,unknown>={...requested,...normalized,limit:Math.min(normalized.limit??scope.limit??8,scope.limit??normalized.limit??8),
+            const actual:Record<string,unknown>={...requested,...normalized,limit:Math.min(normalized.limit??CONTEXT_RANGE_DEFAULT_LIMIT,scope.limit??normalized.limit??CONTEXT_RANGE_DEFAULT_LIMIT),
               ...(scope.source?{source:scope.source}:{}),...(scope.appId?{appId:scope.appId}:{}),...(scope.collection?{collection:scope.collection}:{})};
             if(['sourceHistory','readFileEvidence','fileChunks'].includes(operation)&&
               (typeof requested.id!=='string'||!state().records.has(requested.id)))throw hostError('Discover the original before requesting this read');

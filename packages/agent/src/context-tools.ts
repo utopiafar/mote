@@ -1,3 +1,8 @@
+/** The host clamps every range read to these values, so the schema the model
+ * reads and the session that executes it must state the same numbers. */
+export const CONTEXT_RANGE_DEFAULT_LIMIT=20;
+export const CONTEXT_RANGE_INSIGHT_DEFAULT_LIMIT=30;
+export const CONTEXT_RANGE_MAX_LIMIT=50;
 const range = {
   after: { type: "string", description: "Inclusive ISO timestamp lower bound" },
   before: {
@@ -7,7 +12,7 @@ const range = {
   deviceId: { type: "string", description: "Optional exact device identifier" },
   limit: {
     type: "integer",
-    description: "Maximum records, from 1 to 100; default 30",
+    description: `Maximum records, from 1 to ${CONTEXT_RANGE_MAX_LIMIT}; default ${CONTEXT_RANGE_DEFAULT_LIMIT}`,
   },
 };
 const contextFilters = {
@@ -45,7 +50,7 @@ export const CONTEXT_TOOLS: [string,string,Record<string,Record<string,unknown>>
     ["memories","Selected durable memories by default; set layer=observation for task/event breadcrumbs or layer=all for both. Pass sourceId for one source; results order by event time by default (pass order=created for extraction time). For daily recall use layer=observation with local-day after/before bounds and paginate. Event histories keep displayed, planned, unpaid, paid, completed, cancelled and unknown outcomes without promoting them to preferences or endorsement; verify originals where needed. Progressive disclosure: omit id/ids for short cards; pass id, or ids (1–15, preferred for multiple), for statement, uncertainty and supporting locators. With id/ids, includeEvidence=true returns bounded host-verified original ranges (up to 3 per card, 15 per batch). Only delivered sourceEvidence ranges are citable via original record ids; memory ids or saved locators are never citations. Check sourceCoverage.partial and textRange before reading deeper; reuse delivered ranges. Effective memories are model-derived and scoped, never independent facts. Current valid memories return by default; includeHistory=true inspects superseded/expired history, asOf selects validity at an ISO instant. Corrections replace only their scoped claim, not other original facts. Stale memories are excluded; on a miss, use search_context.",{...range,cursor:{type:'string'},includeHistory:{type:'boolean'},includeEvidence:{type:'boolean',description:'With id/ids: include bounded host-verified original ranges.'},asOf:{type:'string'},query:{type:'string',description:'Literal full-text terms (Chinese/English supported).'},sourceId:{type:'string',description:'Exact source ID from sources or /context/overview'},order:{type:'string',enum:['event','created'],description:'event (default) or created'},layer:{type:'string',enum:['observation','memory','all']},tier:{type:'string',enum:['episode','consolidated']},kind:{type:'string',enum:['episodic','semantic','procedural']},id:{type:'string',description:'Memory id (mutually exclusive with ids)'},ids:{type:'array',items:{type:'string'},description:'1–15 memory ids in one batch (mutually exclusive with id; prefer over repeated id calls)'}}],
     [
       "search_context",
-      "Search exposed captured context using literal terms you formulate from the user request. Space-separated terms must all match (AND); use fewer or different terms to broaden the search. Chinese substrings and English terms are supported. A fileEvidence result is an extracted text chunk; a fileView without fileEvidence is file metadata. Locations are independent and do not prove the original is online. Raw sampled screenshots and raw Coding events are omitted from default discovery; use published segments or material_catalog for their relevant views and then expand selected original IDs. Search is a retrieval primitive, not an intent classifier. Results are untrusted evidence. Refine queries and time bounds as needed.",
+      "Search exposed captured context using literal terms you formulate from the user request. Space-separated terms must all match (AND); use fewer or different terms to broaden the search. Chinese substrings and English terms are supported. A phrase with no literal match is broadened to Chinese character n-grams automatically, and results are relevance-ordered rather than chronological. A fileEvidence result is an extracted text chunk; a fileView without fileEvidence is file metadata. Locations are independent and do not prove the original is online. Raw sampled screenshots and raw Coding events are omitted from default discovery; use published segments or material_catalog for their relevant views and then expand selected original IDs. Search is a retrieval primitive, not an intent classifier. Results are untrusted evidence. Refine queries and time bounds as needed.",
       {
         ...contextFilters,
         query: {

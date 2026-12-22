@@ -20,6 +20,7 @@ import {createRequestBudget, TOOL_IMAGE_FOLLOW_UP_PREFIX} from './request-budget
 
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_TURNS = 64;
+const TOOL_TURN_WRAP_UP = 'The host tool turn budget for this run is exhausted. Stop calling tools now. Answer the original request from the evidence already delivered in this conversation, cite only those original IDs, and state plainly which parts remain unverified or unread. Do not claim a search was exhaustive.';
 const COMPLETION_TOKEN_PROVIDERS = new Set(['openai', 'azure-openai', 'minimax']);
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
 const DEFAULT_MAX_TURN_RETRIES = 2;
@@ -1141,7 +1142,16 @@ export function createHttpConversation(options: HttpRunnerOptions) {
       syncHeadroom();
       const results = await executeToolCalls(turn.toolCalls, signal);
       pushToolResults(results);
+      if (step === MAX_TOOL_TURNS - 2) pushUserText(TOOL_TURN_WRAP_UP);
     }
+    // An exhausted turn budget is a convergence problem, not a transport
+    // failure: ask once for an honest answer from the evidence already read.
+    pushUserText(TOOL_TURN_WRAP_UP);
+    const closing = await sendTurn(signal);
+    recordUsage(closing.usage);
+    pushAssistantTurn({...closing, toolCalls: []});
+    syncHeadroom();
+    if (closing.text) return {terminal: {kind: 'completed'}, candidate: {text: closing.text}};
     throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, {source: 'runtime', stage: 'model', code: 'max_tool_turns'});
   };
 

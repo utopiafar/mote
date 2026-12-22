@@ -1,4 +1,5 @@
 import {originalEvidenceReceipt} from '../../evidence-receipt.js';
+import {CONTEXT_RANGE_DEFAULT_LIMIT,CONTEXT_RANGE_MAX_LIMIT} from '../../context-tools.js';
 import {ContextToolError} from '../../tool-errors.js';
 import {defineToolDescriptor, type ToolDescriptor} from '../descriptor.js';
 import type {ContextRange} from '../../context-contracts.js';
@@ -68,7 +69,7 @@ const rangeFields = {
   after: {type: 'string', description: 'Inclusive ISO timestamp lower bound'},
   before: {type: 'string', description: 'Exclusive ISO timestamp upper bound (records at this instant are excluded)'},
   deviceId: {type: 'string', description: 'Optional exact device identifier'},
-  limit: {type: 'integer', description: 'Maximum records, from 1 to 100; default 30'},
+  limit: {type: 'integer', description: `Maximum records, from 1 to ${CONTEXT_RANGE_MAX_LIMIT}; default ${CONTEXT_RANGE_DEFAULT_LIMIT}`},
 } as const;
 
 /** Source discovery, item browsing and immutable revision history. Every source
