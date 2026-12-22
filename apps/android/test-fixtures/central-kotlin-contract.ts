@@ -12,8 +12,7 @@ import {AssistantNoticePresenter,AssistantNotificationReader,type AssistantNotic
 import {pageRoutes} from '../../../packages/shared/src/page-routes.js';
 import {assistantProducer} from './assistant-producer.js';
 
-// Real Central routes feed the production Kotlin upload use case. Only the
-// unavailable Android transport runtime is replaced by JDK HTTP in the JVM test.
+// Real Central routes feed the production Android OkHttp transport and Kotlin upload use case.
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const all = process.argv.slice(2);
 assert.ok(all.length === 0 || all.length === 1 && all[0] === '--all-unit-tests', 'Expected only --all-unit-tests or no arguments');

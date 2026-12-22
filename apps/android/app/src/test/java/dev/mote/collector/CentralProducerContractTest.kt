@@ -15,7 +15,6 @@ import dev.mote.collector.meeting.MeetingRecordingStore
 import dev.mote.collector.meeting.MeetingWaveWriter
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
@@ -39,30 +38,31 @@ class CentralProducerContractTest {
         assertTrue(owner.isNotEmpty() && collector.isNotEmpty())
     }
 
-    /** JDK adapter replaces only Android's clock/meter/OS transport boundary;
-     * response bytes are decoded unchanged and consumed by production classes. */
-    private fun http(method: String, url: String, body: ByteArray?, credential: String, mime: String, ingress: Boolean = true): Pair<Int, JSONObject?> {
-        val connection = URL(url).openConnection() as HttpURLConnection
+    @Test fun syncDiscoveryRequiresOwnerAndDoesNotAdvertiseLoopback() {
+        val discovery = checkNotNull(EndpointRouter.discoverEndpoints(origin, owner))
+        assertTrue(discovery.serverVersion.isNotBlank())
+        assertTrue(discovery.lanUrls.isEmpty())
+        val previous = HttpJson.onUnauthorized
+        var rejected = false
         try {
-            connection.requestMethod = method
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15000; connection.readTimeout = 30000
-            connection.setRequestProperty("Authorization", "Bearer $credential")
-            if (ingress && IngressV2Protocol.uploadWrite(method, url)) connection.setRequestProperty(IngressV2Protocol.HEADER, IngressV2Protocol.VERSION)
-            if (body != null) {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", mime)
-                // JDK fixed-length streaming hides 401 bodies behind its HTTP
-                // authentication retry handling. Buffer these generated bodies.
-                connection.outputStream.use { it.write(body) }
+            HttpJson.onUnauthorized = { _, _ -> rejected = true }
+            assertNull(EndpointRouter.discoverEndpoints(origin, collector))
+            assertFalse("Discovery scope denial must preserve an active collector", rejected)
+        } finally { HttpJson.onUnauthorized = previous }
+    }
+
+    /** Record exchanges through the app transport, omitting the ingress header only in the negative case. */
+    private fun http(method: String, url: String, body: ByteArray?, credential: String, mime: String, ingress: Boolean = true): Pair<Int, JSONObject?> {
+        val (status, response) = if (ingress) {
+            HttpJson.requestBytes(method, url, body, credential, mime, maxResponseBytes = 8 * 1024 * 1024)
+        } else {
+            SyncHttpClient.newCall(method, url, mapOf("Authorization" to "Bearer $credential"), body, mime).execute().use { result ->
+                result.code to result.body?.string()?.takeIf { it.isNotBlank() }?.let(::JSONObject)
             }
-            val status = connection.responseCode
-            val text = (if (status in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            val response = text?.takeIf { it.isNotBlank() }?.let(::JSONObject)
-            val request = if (mime == "application/json" && body != null) JSONObject(String(body, Charsets.UTF_8)) else null
-            exchanges += Exchange(method, URL(url).path, request, status, response)
-            return status to response
-        } finally { connection.disconnect() }
+        }
+        val request = if (mime == "application/json" && body != null) JSONObject(String(body, Charsets.UTF_8)) else null
+        exchanges += Exchange(method, URL(url).path, request, status, response)
+        return status to response
     }
     private fun client(token: String = owner, unauthorized: () -> Unit = {}) = CentralClient(origin, token,
         transport = { method, url, body, credential, mime -> http(method, url, body, credential, mime) }, unauthorized = unauthorized)

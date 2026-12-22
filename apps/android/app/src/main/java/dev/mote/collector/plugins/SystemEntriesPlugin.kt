@@ -75,6 +75,16 @@ internal object SystemEntriesPlugin {
     /** Rebuild every system surface after startup or a language change. */
     fun refresh(context: Context) = MoteSystemEntries.refresh(context)
 
+    /** App foreground transitions drive the assistant notification's on-demand pulls. */
+    internal fun onForegroundChanged(visible: Boolean) {
+        owner?.takeIf { it.active }?.notifications?.onForegroundChanged(visible)
+    }
+
+    /** Forward existing heartbeat events to the visible notification reader. */
+    internal fun onHeartbeat() {
+        owner?.takeIf { it.active }?.notifications?.onHeartbeat()
+    }
+
     internal fun availability(context: Context): Availability {
         val host = (context.applicationContext as? MoteApplication)?.let { app -> runCatching { app.pluginHost }.getOrNull() }
         return availability(host)

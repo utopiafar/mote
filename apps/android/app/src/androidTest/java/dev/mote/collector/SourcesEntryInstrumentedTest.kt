@@ -304,7 +304,7 @@ class SourcesEntryInstrumentedTest {
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
         val requested = java.util.concurrent.CountDownLatch(1)
         val respond = java.util.concurrent.CountDownLatch(1)
-        val config = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-refresh-owner-token-1234567890", debugHttp = true, syncMode = "manual", wifiOnly = false)
+        val config = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-refresh-owner-token-1234567890", debugHttp = true, syncMode = "manual", networkPolicy = SyncNetworkPolicy.ANY_NETWORK)
         val response = executor.submit {
             server.accept().use { socket ->
                 socket.soTimeout = 10000

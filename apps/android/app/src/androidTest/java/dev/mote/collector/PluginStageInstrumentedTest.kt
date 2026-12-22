@@ -238,7 +238,7 @@ class PluginStageInstrumentedTest {
                 debugHttp = true,
                 syncMode = "manual",
                 syncPaused = true,
-                wifiOnly = false,
+                networkPolicy = SyncNetworkPolicy.ANY_NETWORK,
                 authSignedOut = false,
                 authExpiresAt = 0,
                 authProcess = "",

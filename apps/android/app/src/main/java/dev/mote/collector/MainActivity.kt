@@ -1093,9 +1093,10 @@ class MainActivity : MoteActivity() {
         server = if (::loadedConfig.isInitialized) loadedConfig.server else "",
         connected = if (::loadedConfig.isInitialized) loadedConfig.hasSyncConnection() else false,
         sendPaused = if (::loadedConfig.isInitialized) loadedConfig.syncPaused else false,
+        manual = ::loadedConfig.isInitialized && loadedConfig.syncMode == "manual",
         syncState = if (::settings.isInitialized) settings.syncState() else "idle",
         waitingReason = null,
-        sendMethod = if (::loadedConfig.isInitialized) CaptureSyncPresentation.sendMethodLabel(loadedConfig.syncMode, loadedConfig.wifiOnly) else "",
+        sendMethod = if (::loadedConfig.isInitialized) CaptureSyncPresentation.sendMethodLabel(loadedConfig.syncMode, loadedConfig.networkPolicy) else "",
         pending = LocalStatusProducer.get(this).state.value.pending,
         blocked = LocalStatusProducer.get(this).state.value.active?.blocked ?: 0,
         sourceIssues = LocalStatusProducer.get(this).state.value.sourceIssues ?: 0,
@@ -2389,7 +2390,8 @@ class MainActivity : MoteActivity() {
             UploadHistoryRecovery.unavailable -> UploadHistoryRecovery.title()
             c == null || !c.hasSyncConnection() -> MoteI18n.text("未连接中央")
             settings.syncState() == "uploading" -> MoteI18n.text("正在同步中央")
-            settings.syncState() == "error" || connectionState !in setOf("connected", "unchecked") -> MoteI18n.text("连接需要处理")
+            settings.syncState() == "error" || connectionState == "network" -> MoteI18n.text("等待网络或服务恢复")
+            connectionState !in setOf("connected", "unchecked") -> MoteI18n.text("连接需要处理")
             connectionState == "unchecked" -> MoteI18n.text("已保存节点 · 待验证")
             else -> MoteI18n.text("已连接中央")
         }
@@ -2397,6 +2399,7 @@ class MainActivity : MoteActivity() {
             UploadHistoryRecovery.unavailable -> UploadHistoryRecovery.message()
             c == null || !c.hasSyncConnection() -> MoteI18n.text("记录只保存在本机；连接后按你的策略上传。")
             settings.syncState() == "error" -> settings.uploadStatus()
+            connectionState == "network" -> MoteI18n.text("稍后重试")
             pending != null && pending > 0 -> MoteI18n.text("待同步 {0} 条 · 节点：{1}", pending, c.server)
             connectionState == "unchecked" -> MoteI18n.text("节点已保存，但尚未完成最近一次连接验证：{0}", c.server)
             connectionState != "connected" -> MoteI18n.text("连接验证未通过，检查地址与凭据")

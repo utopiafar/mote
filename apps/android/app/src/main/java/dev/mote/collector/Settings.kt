@@ -3,6 +3,7 @@ package dev.mote.collector
 import android.content.Context
 import android.os.Build
 import java.util.UUID
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mote.collector.meeting.meetingRecordings
 
 data class CollectorConfig(
@@ -10,7 +11,7 @@ data class CollectorConfig(
     val uploadGate: UploadGateConfig = UploadGateConfig(),
     val authSignedOut: Boolean = false, val authExpiresAt: Long = 0, val authProcess: String = "",
     val server: String = "", val token: String = "", val deviceName: String = Build.MODEL,
-    val intervalSeconds: Int = 30, val wifiOnly: Boolean = true,
+    val intervalSeconds: Int = 30, val networkPolicy: SyncNetworkPolicy = SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI,
     val excludedPackages: String = "", val masks: String = "",
     val debugHttp: Boolean = false, val mode: String = "accessibility",
     val jpegQuality: Int = 75, val captureMaxSide: Int = 1280, val chargingOnly: Boolean = false, val batteryPauseBelowPct: Int = 0,
@@ -108,6 +109,11 @@ class Settings(private val context: Context) {
         val storedFormat = prefs.getInt("configurationFormat", 0)
         if (prefs.contains("configurationFormat")) {
             val supportedFormat = storedFormat == CONFIGURATION_FORMAT_VERSION || storedFormat == LEGACY_CONFIGURATION_FORMAT_VERSION
+            // Upgrade pre-tier profiles atomically. Missing both keys still indicates a partial profile.
+            if (supportedFormat && !prefs.contains("networkPolicy") && prefs.contains("wifiOnly")) {
+                val previous = SyncNetworkPolicy.fromLegacy(prefs.getBoolean("wifiOnly", true))
+                if (!prefs.edit().putString("networkPolicy", previous.wire).remove("wifiOnly").commit()) throw SettingsWriteFailure()
+            }
             check(supportedFormat && configurationKeys.all(prefs::contains)) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
         }
         // SharedPreferences already keeps values in memory. Compare only configuration keys,
@@ -123,7 +129,7 @@ class Settings(private val context: Context) {
         token = credentials(prefs.getString("token", null)),
         deviceName = prefs.getString("deviceName", Build.MODEL)!!,
         intervalSeconds = prefs.getInt("interval", 30),
-        wifiOnly = prefs.getBoolean("wifiOnly", true), excludedPackages = prefs.getString("excluded", "")!!,
+        networkPolicy = SyncNetworkPolicy.from(prefs.getString("networkPolicy", SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI.wire)!!), excludedPackages = prefs.getString("excluded", "")!!,
         masks = prefs.getString("masks", "")!!,
         debugHttp = prefs.getBoolean("debugHttp", RuntimeProfile.current.developerTools), mode = prefs.getString("mode", ScreenshotEnginePolicy.engine(Build.VERSION.SDK_INT))!!,
         jpegQuality = prefs.getInt("jpegQuality", 75), captureMaxSide = prefs.getInt("captureMaxSide", 1280),
@@ -226,7 +232,7 @@ class Settings(private val context: Context) {
             "token" to (prefs.getString("token", null)?.takeIf { credentials(it) == c.token }
                 ?: credentialValue.encode(c.token)),
             "deviceName" to c.deviceName, "interval" to c.intervalSeconds,
-            "wifiOnly" to c.wifiOnly, "excluded" to c.excludedPackages, "masks" to c.masks,
+            "networkPolicy" to c.networkPolicy.wire, "excluded" to c.excludedPackages, "masks" to c.masks,
             "debugHttp" to c.debugHttp, "mode" to c.mode, "appCollectionRules" to c.appCollectionRules, "metadataEnabled" to c.metadataEnabled,
             "jpegQuality" to c.jpegQuality, "captureMaxSide" to c.captureMaxSide, "chargingOnly" to c.chargingOnly,
             "notificationCollectionEnabled" to c.notificationCollectionEnabled, "deviceEventCollectionEnabled" to c.deviceEventCollectionEnabled,
@@ -260,7 +266,9 @@ class Settings(private val context: Context) {
     }
     fun rejectCredential(url: String, token: String) = synchronized(Settings::class.java) {
         val current = read()
-        if (token == current.connectionToken() && url.startsWith(current.server.trimEnd('/') + "/api/")) signOut()
+        if (token.isBlank() || token != current.connectionToken()) return@synchronized
+        val origin = current.server.toHttpUrlOrNull() ?: return@synchronized
+        if (url.startsWith("${origin}api/")) signOut()
     }
     fun signOut() = synchronized(Settings::class.java) {
         if (!prefs.edit().putBoolean("authSignedOut", true).putString("connectionGeneration", UUID.randomUUID().toString()).commit()) throw SettingsWriteFailure()
@@ -324,7 +332,7 @@ class Settings(private val context: Context) {
         private var cachedConfig: CollectorConfig? = null
         private var cachedCiphertext: String? = null
         private var cachedToken = ""
-        private val configurationKeys = setOf("configurationFormat", "dataOrigin", "authSignedOut", "authExpiresAt", "authProcess", "uiPageMode", "uiPageRules", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "appCollectionRules", "batteryPauseBelowPct", "captureMaxSide", "chargingOnly", "debugHttp", "deviceEventCollectionEnabled", "deviceName", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "enabled", "excluded", "imageDedupeDiagnosticsEnabled", "imageDedupeMode", "interval", "jpegQuality", "jsonlWindowMinutes", "masks", "mediaCollectionEnabled", "metadataEnabled", "mode", "notificationCollectionEnabled", "ocrAppModes", "ocrMode", "screenCollectionEnabled", "server", "syncBatchSize", "syncBatteryNotLow", "syncChargingOnly", "syncIntervalMinutes", "syncMode", "token", "wifiOnly")
+        private val configurationKeys = setOf("configurationFormat", "dataOrigin", "authSignedOut", "authExpiresAt", "authProcess", "uiPageMode", "uiPageRules", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "appCollectionRules", "batteryPauseBelowPct", "captureMaxSide", "chargingOnly", "debugHttp", "deviceEventCollectionEnabled", "deviceName", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "enabled", "excluded", "imageDedupeDiagnosticsEnabled", "imageDedupeMode", "interval", "jpegQuality", "jsonlWindowMinutes", "masks", "mediaCollectionEnabled", "metadataEnabled", "mode", "notificationCollectionEnabled", "ocrAppModes", "ocrMode", "screenCollectionEnabled", "server", "syncBatchSize", "syncBatteryNotLow", "syncChargingOnly", "syncIntervalMinutes", "syncMode", "token", "networkPolicy")
         private val optionalConfigurationKeys = setOf(
             "syncPaused", "localContentOcr", "policyMigrationVersion",
             "screenScopeMode", "screenWhitelistPackages",

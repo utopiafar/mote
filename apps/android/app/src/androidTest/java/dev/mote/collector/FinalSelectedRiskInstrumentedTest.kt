@@ -193,7 +193,7 @@ class FinalSelectedRiskInstrumentedTest {
         HttpFixture().use{http->
             val settings=Settings(context)
             until("Generated recovery connection waits for any existing background read to finish"){
-                try { ConnectionGuard.change(context,http.origin,bindLocal=true){settings.saveConnection(http.origin,http.token,"Generated isolated missing-local recovery",true);settings.save(settings.read().copy(syncMode="manual",syncPaused=false,wifiOnly=false,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true)}; true }
+                try { ConnectionGuard.change(context,http.origin,bindLocal=true){settings.saveConnection(http.origin,http.token,"Generated isolated missing-local recovery",true);settings.save(settings.read().copy(syncMode="manual",syncPaused=false,networkPolicy = SyncNetworkPolicy.ANY_NETWORK,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true)}; true }
                 catch (error: ConnectionFailure) { if(error.category=="busy") false else throw error }
             }
             queue=context.queue()

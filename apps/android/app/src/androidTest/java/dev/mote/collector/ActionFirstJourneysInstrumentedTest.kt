@@ -115,7 +115,7 @@ class ActionFirstJourneysInstrumentedTest {
         } finally { listOf(excluded, continuous).forEach { context.localSources().remove(it.id); context.fileArchives().remove(it.id) }; root.deleteRecursively() }
     }
     @Test fun projectionHeartbeatUsesCurrentSendingPolicyAfterPauseStartAndResume() = fixture { settings ->
-        val running = settings.read().copy(server = "http://127.0.0.1:47842", token = "generated-stale-heartbeat-token-123456", debugHttp = true, wifiOnly = false, syncMode = "batch", syncChargingOnly = true)
+        val running = settings.read().copy(server = "http://127.0.0.1:47842", token = "generated-stale-heartbeat-token-123456", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "batch", syncChargingOnly = true)
         settings.save(running, confirmCentralEndpoint = true); val manager = WorkManager.getInstance(context)
         SendPauseControl.set(context, true); val startedPaused = settings.read()
         assertEquals(running.captureStamp(), startedPaused.captureStamp())
@@ -139,7 +139,7 @@ class ActionFirstJourneysInstrumentedTest {
             context.localSources().save(source)
             val item = JSONObject().put("externalId", source.uri).put("uri", source.uri).put("title", "note.txt").put("kind", "file").put("layer", "snapshot").put("text", "").put("mimeType", "text/plain").put("observedAt", java.time.Instant.now().toString())
             queue.observe(source, item, queue.configure(source).getString("generation")); val saved = queue.prepare(source, { java.io.ByteArrayInputStream(bytes) }, { true }, captureImmediately = true)!!
-            val connected = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-file-cancellation-token-123456", debugHttp = true, wifiOnly = false, syncMode = "manual"); settings.save(connected, confirmCentralEndpoint = true)
+            val connected = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-file-cancellation-token-123456", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual"); settings.save(connected, confirmCentralEndpoint = true)
             val sending = client.submit<Boolean> { runCatching { FileUpload.sync(context, source, connected) { true } }.isFailure }
             assertTrue(blocked.await(5, TimeUnit.SECONDS)); SendPauseControl.set(context, true)
             assertTrue("Stalled file write is cancelled promptly", sending.get(5, TimeUnit.SECONDS))
@@ -159,7 +159,7 @@ class ActionFirstJourneysInstrumentedTest {
             context.localSources().save(source)
             val item = JSONObject().put("externalId", source.uri).put("uri", source.uri).put("title", "revoked.txt").put("kind", "file").put("layer", "reference").put("text", "").put("observedAt", java.time.Instant.now().toString())
             queue.observe(source, item, queue.configure(source).getString("generation")); val saved = queue.prepare(source, { error("Reference does not read bytes") }, { true }, captureImmediately = true)!!; val receipt = ack(saved); queue.acknowledge(source.id, saved, receipt)
-            val connected = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-revoked-central-owner-token-123456", debugHttp = true, wifiOnly = false, syncMode = "manual"); settings.save(connected, confirmCentralEndpoint = true)
+            val connected = settings.read().copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-revoked-central-owner-token-123456", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual"); settings.save(connected, confirmCentralEndpoint = true)
             val capture = JSONObject().put("id", receipt.getString("id")).put("deviceId", settings.deviceId).put("ocrText", "Generated private central original must disappear").put("memoryMaterialRef", "material:mat_${"a".repeat(64)}@${"b".repeat(64)}")
                 .put("provenance", JSONObject().put("sourceId", source.id).put("externalId", source.uri).put("revision", receipt.getString("revision")))
             val responses = service.submit { repeat(3) { index -> server.accept().use { socket -> readRequest(socket); when (index) {
@@ -175,7 +175,7 @@ class ActionFirstJourneysInstrumentedTest {
         } finally { server.close(); service.shutdownNow(); context.localSources().remove(source.id); queue.remove(source.id) }
     }
     @Test fun pauseKeepsLocalIntentAndBlocksDispatchAfterTheNetworkRegistrationRace() = fixture { settings ->
-        val connected = settings.read().copy(server = "http://127.0.0.1:47842", token = "generated-send-pause-token-0123456789", debugHttp = true, wifiOnly = false, syncMode = "manual")
+        val connected = settings.read().copy(server = "http://127.0.0.1:47842", token = "generated-send-pause-token-0123456789", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
         settings.save(connected, confirmCentralEndpoint = true)
         val executor = Executors.newSingleThreadExecutor(); val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val oldRequest = HttpJson.onRequest

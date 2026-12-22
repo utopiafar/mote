@@ -34,7 +34,7 @@ class SyncScheduleStaleInstrumentedTest {
         fun cancel() = names.forEach { manager.cancelUniqueWork(it).result.get(10, TimeUnit.SECONDS) }
         try {
             cancel()
-            val old = settings.read().copy(server = "", token = "", syncPaused = false, syncMode = "batch", wifiOnly = false)
+            val old = settings.read().copy(server = "", token = "", syncPaused = false, syncMode = "batch", networkPolicy = SyncNetworkPolicy.ANY_NETWORK)
             settings.save(old, confirmCentralEndpoint = true)
             val current = old.copy(server = "http://127.0.0.1:47843", token = "generated-android-node-token-1234567890", debugHttp = true,
                 authSignedOut = false, authExpiresAt = 0, authProcess = "")

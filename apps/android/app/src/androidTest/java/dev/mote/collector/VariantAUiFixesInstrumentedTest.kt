@@ -124,7 +124,7 @@ class VariantAUiFixesInstrumentedTest {
                     token = token,
                     debugHttp = true,
                     syncPaused = false,
-                    wifiOnly = false,
+                    networkPolicy = SyncNetworkPolicy.ANY_NETWORK,
                     syncMode = "realtime",
                     screenCollectionEnabled = true,
                 ),

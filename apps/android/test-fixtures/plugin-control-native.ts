@@ -8,12 +8,12 @@ import {fileURLToPath} from 'node:url';
 import {zipSync, strToU8} from 'fflate';
 import {buildApp} from '../../server/src/app.js';
 import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
+import {officialPluginCatalog} from '../../server/src/official-plugin-catalog.js';
 import {GitHubPluginReleases} from '../../server/src/plugin-release.js';
 import {sha256} from '../../server/src/evidence-store.js';
+import {fixtureCalendarCapability} from '../../server/test/fixtures/managed-calendar.js';
 
-// Real Central plugin-control routes feed the production Kotlin client. Only
-// the unavailable Android transport runtime is replaced by JDK HTTP in the JVM
-// test; the generated GitHub/HTTP release boundary is the resolver stand-in.
+// Production OkHttp calls real Central routes. The release resolver reads generated files only.
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 assert.deepEqual(process.argv.slice(2), [], 'This case accepts no arguments');
 const directory = await mkdtemp(join(tmpdir(), 'mote-plugin-control-native-'));
@@ -49,7 +49,7 @@ try {
   const manifest = {
     schemaVersion: 1, id: 'generated.plugin-control', name: 'Generated control package', version: 'fixture-1',
     runtime: 'worker', entry: 'provider.mjs', archive: {asset: 'adapter.zip', sha256: sha256(archive)},
-    capabilities: ['memory.repository'],
+    capabilities: ['calendar.manage'], actionCapabilities: [fixtureCalendarCapability],
     configuration: [{id: 'endpoint', label: 'Generated endpoint', type: 'text', required: true}],
     dependencies: [], access: ['Generated fixture access'],
   };
@@ -91,7 +91,8 @@ try {
   assert.ok(instanceView, 'real control response contains the configured instance');
   assert.equal(instanceView.configuration.endpoint, 'generated-reference');
   assert.equal(instanceView.observed, 'configured');
-  assert.equal(inventory.catalog.length, 4);
+  assert.deepEqual(inventory.catalog.map((entry: {repository: string}) => entry.repository),
+    officialPluginCatalog().map(entry => entry.repository));
   assert.ok(inventory.catalog.every((entry: {group: string}) => entry.group !== 'memory'));
   const builds = await request('/api/plugin-builds');
   const build = builds.find((value: {id: string}) => value.id === instance.id);

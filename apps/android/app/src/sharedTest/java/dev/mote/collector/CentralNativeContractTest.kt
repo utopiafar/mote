@@ -71,12 +71,14 @@ class CentralNativeContractTest {
         HttpJson.onUnauthorized = { url, credential -> assertEquals("$origin/api/status", url); assertEquals(token, credential); invalidations++ }
         try {
             HttpJson.rejectUnauthorized(401, "$origin/api/status", token, "google_not_connected")
-            HttpJson.rejectUnauthorized(403, "$origin/api/status", token, "unauthorized")
+            HttpJson.rejectUnauthorized(403, "$origin/api/status", token, "connection_scope_denied")
+            HttpJson.rejectUnauthorized(403, "$origin/api/status", token, "origin_denied")
             assertEquals(0, invalidations)
-            for (error in listOf("unauthorized", "connection_revoked", "")) HttpJson.rejectUnauthorized(401, "$origin/api/status", token, error)
-            assertEquals(3, invalidations)
+            for (status in listOf(401, 403)) for (error in listOf("unauthorized", "connection_revoked", ""))
+                HttpJson.rejectUnauthorized(status, "$origin/api/status", token, error)
+            assertEquals(6, invalidations)
             HttpJson.rejectUnauthorized(401, "$origin/api/status", "", "unauthorized")
-            assertEquals(3, invalidations)
+            assertEquals(6, invalidations)
         } finally { HttpJson.onUnauthorized = previous }
     }
     @Test fun noteOutboxSurvivesAmbiguousAckAndOnlyRemovesTheExactReceipt() = temporary { root ->

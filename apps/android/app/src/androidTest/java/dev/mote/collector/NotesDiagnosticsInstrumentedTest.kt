@@ -70,7 +70,7 @@ class NotesDiagnosticsInstrumentedTest {
         val token = requireNotNull(fixtureToken) { "fixtureToken is required when fixtureServer is set" }
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val settings = Settings(context); val original = settings.read()
-        val config = original.copy(server = url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime", metadataEnabled = false, deviceName = "Android generated-note fixture")
+        val config = original.copy(server = url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime", metadataEnabled = false, deviceName = "Android generated-note fixture")
         try {
             val queue = context.queue()
             assertEquals(0, queue.pendingSync().count)

@@ -2,9 +2,7 @@ package dev.mote.collector.meeting
 
 import android.content.Context
 import androidx.work.BackoffPolicy
-import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -28,7 +26,7 @@ internal object MeetingRecordingUploader {
         try {
             val settings = Settings(context); val config = settings.read()
             if (!config.hasSyncConnection() || config.syncPaused || MeetingRecordingService.runningSession != null) return false
-            val lease = dev.mote.collector.ConnectionLease(context, config)
+            val lease = dev.mote.collector.ConnectionLease(context, config, media = true)
             lease.requireCurrent()
             val client = UnifiedCentralSession(context).client(config.server.trim().trimEnd('/')) ?: return false
             val directory = File(context.filesDir, "meeting-recordings")
@@ -52,7 +50,7 @@ class MeetingRecordingUploadWorker(context: Context, params: WorkerParameters) :
         private const val WORK = "mote-meeting-recording-upload"
         fun schedule(context: Context) {
             val request = OneTimeWorkRequestBuilder<MeetingRecordingUploadWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setConstraints(SyncSchedule.constraints(Settings(context).read(), media = true))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, request)

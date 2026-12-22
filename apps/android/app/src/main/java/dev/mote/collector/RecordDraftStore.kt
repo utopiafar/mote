@@ -117,6 +117,10 @@ internal class RecordDraftStore(private val directory: File, private val cipher:
     /** A journaled submission whose event never reached the durable queue still pins the data origin. */
     fun pendingSubmission(reachedQueue: (String) -> Boolean): Boolean =
         state().getJSONObject("draft").optJSONObject("prepared")?.optString("id")?.takeIf { it.isNotBlank() }?.let { !reachedQueue(it) } == true
+    @Synchronized fun recordsWithAttachments(): Set<String> {
+        val records = state().getJSONObject("records")
+        return records.keys().asSequence().filter { records.getJSONObject(it).getJSONArray("attachments").length() > 0 }.toSet()
+    }
     @Synchronized fun record(id: String): JSONObject? = state().getJSONObject("records").optJSONObject(id)?.let { JSONObject(it.toString()) }
     /** Prepared drafts, attachments and quote presentations remain held by their existing journal. */
     @Synchronized fun requireReleasable(id: String) {

@@ -170,7 +170,7 @@ class SourcesOverviewInstrumentedTest {
 
             fun configure(connected: Boolean) {
                 settings.save(previousConfig.copy(server = server, token = token, authExpiresAt = if (connected) 0L else 1L, syncPaused = false,
-                    syncMode = "manual", wifiOnly = true, screenCollectionEnabled = true, notificationCollectionEnabled = true,
+                    syncMode = "manual", networkPolicy = SyncNetworkPolicy.WIFI_ONLY, screenCollectionEnabled = true, notificationCollectionEnabled = true,
                     deviceEventCollectionEnabled = true, mediaCollectionEnabled = true, metadataEnabled = true),
                     confirmCentralEndpoint = true)
                 prefs.edit().putBoolean("enabled", true).putString("lastUploadAt", at(LocalTime.of(21, 42)).toString())

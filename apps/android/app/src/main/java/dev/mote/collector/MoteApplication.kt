@@ -44,16 +44,24 @@ class MoteApplication : Application() {
         runCatching { CapturePlugin.start(pluginHost) }
         HttpJson.onUnauthorized = { url, token -> Settings(this).rejectCredential(url, token) }
         HttpJson.onRequest = { Diagnostics(this).add("httpRequests") }
-        HttpJson.onComplete = { Diagnostics(this).timing("httpMs", it) }
+        HttpJson.onComplete = { elapsed -> Diagnostics(this).timing("httpMs", elapsed) }
+        runCatching { EndpointRouter.observeNetwork(this) }
         val usageSyncExecutor = Executors.newSingleThreadExecutor()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: android.app.Activity) {
                 val returning = visibleActivities == 0
                 visibleActivities++
                 ProjectionService.instance?.onWindowChanged()
-                if (returning) usageSyncExecutor.execute { runCatching { UsageDurationCollector.sync(this@MoteApplication) } }
+                if (returning) {
+                    usageSyncExecutor.execute { runCatching { UsageDurationCollector.sync(this@MoteApplication) } }
+                    SystemEntriesPlugin.onForegroundChanged(true)
+                    EndpointRouter.refreshAsync(this@MoteApplication)
+                }
             }
-            override fun onActivityStopped(activity: android.app.Activity) { visibleActivities = (visibleActivities - 1).coerceAtLeast(0) }
+            override fun onActivityStopped(activity: android.app.Activity) {
+                visibleActivities = (visibleActivities - 1).coerceAtLeast(0)
+                if (visibleActivities == 0) SystemEntriesPlugin.onForegroundChanged(false)
+            }
             override fun onActivityCreated(activity: android.app.Activity, state: android.os.Bundle?) = Unit
             override fun onActivityResumed(activity: android.app.Activity) = Unit
             override fun onActivityPaused(activity: android.app.Activity) = Unit

@@ -122,7 +122,7 @@ class FileSyncStatusInstrumentedTest {
                         socket.getOutputStream().write("HTTP/1.1 ${if (index == 0) 503 else 200} Fixture\r\nContent-Length: ${body.size}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".toByteArray()); socket.getOutputStream().write(body)
                     } }
                 }
-                val config = CollectorConfig(server = "http://127.0.0.1:${server.localPort}", token = "generated-file-status-fixture-token-123456", debugHttp = true, wifiOnly = false)
+                val config = CollectorConfig(server = "http://127.0.0.1:${server.localPort}", token = "generated-file-status-fixture-token-123456", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK)
                 val attempt = client.submit<Boolean> { FileUpload.sync(context, source, config) { true } }
                 assertTrue(requestArrived.await(10, TimeUnit.SECONDS))
                 waitFor("A real HTTP attempt must be shown as uploading") { labels(scenario).any { it == "正在上传 · 等待中央确认" } }

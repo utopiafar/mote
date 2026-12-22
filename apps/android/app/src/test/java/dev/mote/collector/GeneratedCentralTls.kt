@@ -1,37 +1,43 @@
 package dev.mote.collector
 
+import okhttp3.OkHttpClient
 import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
 import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.X509TrustManager
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 
 /** Real loopback TLS for host tests that also run against the release APK profile. */
 internal class GeneratedCentralTls(backlog: Int) : AutoCloseable {
-    private val previousFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
+    private val previousClient = SyncHttpClient.client
     val server = contexts.first.serverSocketFactory.createServerSocket(0, backlog, InetAddress.getByName(host))
     val origin = "https://$host:${server.localPort}"
 
     init {
-        HttpsURLConnection.setDefaultSSLSocketFactory(contexts.second.socketFactory)
+        SyncHttpClient.client = trustingLoopback(previousClient)
     }
 
     override fun close() {
         try {
             server.close()
         } finally {
-            HttpsURLConnection.setDefaultSSLSocketFactory(previousFactory)
+            SyncHttpClient.client = previousClient
         }
     }
 
-    private companion object {
-        const val host = "127.0.0.1"
-        val contexts by lazy {
+    companion object {
+        private const val host = "127.0.0.1"
+        val serverTls get() = contexts.first.socketFactory
+        fun trustingLoopback(base: OkHttpClient) = base.newBuilder()
+            .sslSocketFactory(contexts.second.socketFactory, contexts.third)
+            .build()
+
+        private val contexts by lazy {
             val directory = Files.createTempDirectory("mote-generated-tls-").toFile()
             try {
                 val file = directory.resolve("server.p12")
@@ -61,8 +67,11 @@ internal class GeneratedCentralTls(backlog: Int) : AutoCloseable {
                 val trustManagers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
                     init(trust)
                 }
-                SSLContext.getInstance("TLS").apply { init(keyManagers.keyManagers, null, null) } to
-                    SSLContext.getInstance("TLS").apply { init(null, trustManagers.trustManagers, null) }
+                Triple(
+                    SSLContext.getInstance("TLS").apply { init(keyManagers.keyManagers, null, null) },
+                    SSLContext.getInstance("TLS").apply { init(null, trustManagers.trustManagers, null) },
+                    trustManagers.trustManagers.filterIsInstance<X509TrustManager>().single(),
+                )
             } finally {
                 directory.deleteRecursively()
             }

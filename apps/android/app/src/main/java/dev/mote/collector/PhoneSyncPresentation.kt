@@ -47,6 +47,8 @@ internal data class PhoneSyncFacts(
     val uploadBytesPerSec: Double,
     val lastAcknowledgedAt: String?,
     val historyUnavailable: Boolean = false,
+    val manual: Boolean = false,
+    val offline: Boolean = false,
     val sources: List<PhoneSyncSourceItem> = emptyList(),
 )
 
@@ -76,10 +78,10 @@ internal object PhoneSyncPresentation {
         val host = CaptureSyncPresentation.host(facts.server)
         val pendingCount = facts.pending ?: 0
         val speed = if (facts.uploadBytesPerSec > 0.0) formatSpeed(facts.uploadBytesPerSec) else null
-        val uploading = facts.connected && !facts.sendPaused && !facts.historyUnavailable &&
+        val uploading = facts.connected && !facts.sendPaused && !facts.historyUnavailable && facts.syncState != "error" &&
             (facts.syncState == "uploading" || facts.activeUploads > 0 || (facts.uploadBytesPerSec > 0.0 && pendingCount > 0))
-        val reconnect = facts.server.isNotBlank() && (!facts.connected || facts.historyUnavailable || facts.syncState == "error")
-        val attention = facts.blocked > 0 || facts.sourceIssues > 0
+        val reconnect = facts.server.isNotBlank() && !facts.connected
+        val attention = facts.historyUnavailable || facts.syncState == "blocked" || facts.blocked > 0 || facts.sourceIssues > 0
 
         if (facts.server.isBlank()) {
             return PhoneSyncView(
@@ -138,13 +140,37 @@ internal object PhoneSyncPresentation {
             )
         }
 
+        val retrying = facts.syncState == "error" || facts.offline
+        if (retrying && !facts.historyUnavailable && facts.syncState != "blocked" && facts.blocked == 0) {
+            return PhoneSyncView(
+                host = host,
+                stage = PhoneSyncStage.QUEUED,
+                tone = PhoneSyncTone.NEUTRAL,
+                pillLabel = if (facts.manual) MoteI18n.text("稍后重试") else MoteI18n.text("自动重试"),
+                headline = MoteI18n.text("等待网络或服务恢复"),
+                detail = when {
+                    facts.manual -> MoteI18n.text("再次点击立即同步")
+                    pendingCount > 0 -> MoteI18n.text("待同步 {0} 条 · 稍后自动继续", pendingCount)
+                    else -> MoteI18n.text("稍后自动重试")
+                },
+                speedLabel = null,
+                progressPercent = 20,
+                connected = true,
+                sendPaused = false,
+                needsConnect = false,
+                canSyncNow = true,
+                pending = facts.pending,
+                sources = facts.sources,
+            )
+        }
+
         if (attention && !uploading) {
             return PhoneSyncView(
                 host = host,
                 stage = PhoneSyncStage.SCAN,
                 tone = PhoneSyncTone.WARN,
                 pillLabel = MoteI18n.text("需要处理"),
-                headline = MoteI18n.text("需要处理"),
+                headline = if (facts.historyUnavailable) UploadHistoryRecovery.title() else MoteI18n.text("需要处理"),
                 detail = if (pendingCount > 0) MoteI18n.text("待同步 {0} 条", pendingCount) else facts.sendMethod,
                 speedLabel = null,
                 progressPercent = 20,
@@ -227,7 +253,8 @@ internal object PhoneSyncPresentation {
         val settings = Settings(app)
         val config = runCatching { settings.read() }.getOrElse { CollectorConfig() }
         val connected = config.hasSyncConnection()
-        val waitingReason = if (connected) runCatching { SyncSchedule.waitingReason(app, config) }.getOrNull() else null
+        val network = if (connected) runCatching { SyncSchedule.network(app, config) }.getOrNull() else null
+        val waitingReason = network?.let { runCatching { SyncSchedule.waitingReason(app, config, network = it) }.getOrNull() }
         val snapshots = runCatching { dev.mote.collector.plugins.SourceProviderPlugin.owner(app).snapshots(null, 0, 1) }.getOrDefault(emptyList())
         val activeUploads = snapshots.sumOf { snap ->
             snap.progress?.let { it.count(FileSyncPhase.PREPARING) + it.count(FileSyncPhase.UPLOADING) } ?: 0
@@ -244,7 +271,8 @@ internal object PhoneSyncPresentation {
             sendPaused = config.syncPaused,
             syncState = rawState,
             waitingReason = waitingReason,
-            sendMethod = CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.wifiOnly),
+            offline = network == SyncNetwork.NONE,
+            sendMethod = CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.networkPolicy),
             pending = local.pending,
             blocked = local.active?.blocked ?: 0,
             sourceIssues = local.sourceIssues ?: 0,
@@ -252,6 +280,7 @@ internal object PhoneSyncPresentation {
             uploadBytesPerSec = UploadMeter.rate(),
             lastAcknowledgedAt = settings.lastAcknowledgedAt(),
             historyUnavailable = UploadHistoryRecovery.unavailable,
+            manual = config.syncMode == "manual",
             sources = sourceItems,
         )
     }

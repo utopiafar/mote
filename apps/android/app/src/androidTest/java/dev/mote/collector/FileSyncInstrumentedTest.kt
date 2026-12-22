@@ -28,7 +28,7 @@ class FileSyncInstrumentedTest {
         val base = connection.getString("server"); val token = connection.getString("token")
         require(base == "http://127.0.0.1:57569" && token.length >= 32 && BuildConfig.MOTE_PROFILE == "dev")
         val owner = connection.optString("ownerToken", token)
-        val config = CollectorConfig(server = base, token = token, wifiOnly = false, debugHttp = true)
+        val config = CollectorConfig(server = base, token = token, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, debugHttp = true)
         val run = "run-${System.currentTimeMillis()}"
         val root = File(context.filesDir, "generated-file-sync/$run").apply { mkdirs() }
         val queue = context.fileArchives(); val scanner = FileSources(context)

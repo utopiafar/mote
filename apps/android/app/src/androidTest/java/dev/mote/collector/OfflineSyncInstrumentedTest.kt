@@ -112,7 +112,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun manualDoesNotSendHeartbeatOrNotesUntilExplicitSync() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config)
             QuickNotes.save(context, "Generated manual note", "")
             UploadWorker.heartbeat(context, config); SourceWork.upload(context); UploadWorker.schedule(context, config)
@@ -127,7 +127,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun batchFlushesAtThresholdAndOldestAgeWithoutStrandingSmallQueues() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "batch", syncBatchSize = 2)
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "batch", syncBatchSize = 2)
             settings.save(config)
             QuickNotes.save(context, "Generated batch one", "")
             Thread.sleep(500); assertEquals(0, archive.notes.get())
@@ -141,7 +141,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun intervalHoldsNewRecordsUntilDueAndThenFlushes() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "interval", syncIntervalMinutes = 15)
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "interval", syncIntervalMinutes = 15)
             settings.save(config); settings.syncDispatched(System.currentTimeMillis())
             QuickNotes.save(context, "Generated timed note", "")
             Thread.sleep(500); assertEquals(0, archive.notes.get())
@@ -152,7 +152,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun manualWrongAckAndDisconnectKeepRecordWithoutAutomaticRetry() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config); val id = QuickNotes.save(context, "Generated manual failure", "")
             for (fault in listOf("wrongNoteAck", "dropNote")) {
                 archive.fault = fault; val attempts = archive.notes.get(); UploadWorker.schedule(context, config, true)
@@ -171,7 +171,7 @@ class OfflineSyncInstrumentedTest {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         automation.grantRuntimePermission(context.packageName, android.Manifest.permission.READ_CALENDAR)
         try { LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config)
             val source = LocalSource(name = "Generated source ACK failure", kind = "local-calendar", calendarId = 77)
             val store = context.localSources(); store.save(source)
@@ -189,7 +189,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun exactTwentyFiveRecordChunkReportsIdleBeforeFinalHeartbeat() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config)
             repeat(25) { QuickNotes.save(context, "Generated chunk $it", "") }
             UploadWorker.schedule(context, config, true)
@@ -200,7 +200,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun unsupportedV2EndpointKeepsPendingWithoutLegacyFallback() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config); archive.fault = "legacy"
             repeat(2) { QuickNotes.save(context, "Generated legacy $it", "") }
             UploadWorker.schedule(context, config, true)
@@ -217,7 +217,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun partialBatchAcknowledgementKeepsOnlyUnconfirmedRecords() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config); archive.fault = "partial"
             repeat(2) { QuickNotes.save(context, "Generated partial $it", "") }
             UploadWorker.schedule(context, config, true)
@@ -232,7 +232,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun emptyRealtimeQueueNeverStartsDataUploadSession() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime", diagnosticsEnabled = true)
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime", diagnosticsEnabled = true)
             settings.save(config)
             val counters = context.getSharedPreferences("numeric_diagnostics", 0)
             val before = counters.getLong("uploadSessions", 0)
@@ -245,7 +245,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun realtimeSendsNewNotesWithoutAnExplicitSyncRequest() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime")
             settings.save(config)
             repeat(3) { index ->
                 QuickNotes.save(context, "Generated realtime note $index", "")
@@ -257,7 +257,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun realtimeEnqueuesOneSuccessorWhilePreviousUploadIsFinishing() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime")
             settings.save(config)
             UploadWorker.schedule(context, config)
             val manager = WorkManager.getInstance(context)
@@ -285,7 +285,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun failedOrCancelledPredecessorDoesNotSilentlyRunItsDependentUpload() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime")
             settings.save(config); UploadWorker.schedule(context, config)
             val manager = WorkManager.getInstance(context)
             for (name in listOf("mote-upload-recovery", "mote-heartbeat")) manager.cancelUniqueWork(name).result.get(5, TimeUnit.SECONDS)
@@ -313,7 +313,7 @@ class OfflineSyncInstrumentedTest {
         LoopbackArchive().use { archive ->
             val manager = WorkManager.getInstance(context)
             for (manual in listOf(true, false)) {
-                val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime")
+                val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime")
                 settings.save(config); UploadWorker.schedule(context, config)
                 for (name in listOf("mote-upload-recovery", "mote-heartbeat")) manager.cancelUniqueWork(name).result.get(5, TimeUnit.SECONDS)
                 HeldUploadCompletionWorker.reset()
@@ -334,7 +334,7 @@ class OfflineSyncInstrumentedTest {
     }
     @Test fun repeatedRealtimeSchedulingKeepsAnExistingRetryBackoff() = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "realtime")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "realtime")
             settings.save(config); UploadWorker.schedule(context, config)
             val manager = WorkManager.getInstance(context)
             for (name in listOf("mote-upload-recovery", "mote-heartbeat")) manager.cancelUniqueWork(name).result.get(5, TimeUnit.SECONDS)
@@ -360,7 +360,7 @@ class OfflineSyncInstrumentedTest {
     @Test fun cancellingACompetingCaptureWorkerDoesNotWaitForTheActiveUpload() = competingCaptureWorkers(cancelWaiting = true)
     private fun competingCaptureWorkers(cancelWaiting: Boolean) = fixture { context, settings ->
         LoopbackArchive().use { archive ->
-            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, wifiOnly = false, syncMode = "manual")
+            val config = settings.read().copy(server = archive.url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
             settings.save(config)
             QuickNotes.save(context, "Generated competing upload record", "")
             val manager = WorkManager.getInstance(context)

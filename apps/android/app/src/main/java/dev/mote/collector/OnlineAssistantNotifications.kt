@@ -6,23 +6,38 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Handler
-import android.os.Looper
+import java.time.Instant
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.RejectedExecutionException
 
-/** Lives with the existing system-entries notification publisher. Polls only
- * while this process is alive; no push, Worker or timely background promise. */
+/** On-demand gate for the assistant notification: one pull per app foreground
+ * entry, at most one more per [minRefreshMillis] while visible, none in
+ * background. Deterministic clock for JVM tests. */
+internal class AssistantNotificationPoller(
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val minRefreshMillis: Long = 60_000L,
+) {
+    private var lastPullAt: Long? = null
+    private var pending = false
+    @Synchronized fun pullIfDue(visible: Boolean): Boolean {
+        if (!visible || pending) return false
+        lastPullAt?.let { if (now() - it < minRefreshMillis) return false }
+        pending = true
+        return true
+    }
+    @Synchronized fun finished() { lastPullAt = now(); pending = false }
+}
+
+/** Lives with the existing system-entries notification publisher. Pulls only
+ * while the app is visible; no loop, Worker or timely background promise. */
 internal class OnlineAssistantNotifications(context: Context, private val enabled: () -> Boolean) {
     private val app = context.applicationContext
     private val manager = app.getSystemService(NotificationManager::class.java)
     private val preferences = app.getSharedPreferences("assistant-notification-cursor", Context.MODE_PRIVATE)
-    private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
-    private val busy = AtomicBoolean(false)
+    private val poller = AssistantNotificationPoller()
     @Volatile private var closed = false
-    private var started = false
-    private var next = 0L
+    @Volatile private var visible = false
     private var connection: Pair<String, Long>? = null
     private val presenter = AssistantNoticePresenter(
         cursor = {
@@ -33,7 +48,7 @@ internal class OnlineAssistantNotifications(context: Context, private val enable
         save = { cursor -> check(preferences.edit().putString("origin", cursor.origin).putString("id", cursor.id)
             .putString("eligibleAt", cursor.eligibleAt).putLong("shownAt", cursor.shownAt).commit()) },
         post = { event ->
-            check(!closed && enabled())
+            check(!closed && visible && enabled())
             val selected = CentralAccess.resolve(app)
             check(selected.client != null && connection == (selected.server to selected.generation))
             val open = PendingIntent.getActivity(app, ID, Intent(app, AssistantInboxActivity::class.java)
@@ -45,47 +60,63 @@ internal class OnlineAssistantNotifications(context: Context, private val enable
             // title/reason there; the click reads the current authorized card.
             manager.notify(ID, Notification.Builder(app, CHANNEL).setSmallIcon(R.drawable.ic_mote).setContentTitle(MoteI18n.text("通知"))
                 .setContentText(MoteI18n.text("打开 Mote")).setContentIntent(open)
+                .setTimeoutAfter((Instant.parse(event.expiresAt).toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(1))
                 .setAutoCancel(true).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PRIVATE).build())
         },
         cancel = { manager.cancel(ID) },
     )
-    private val tick = object : Runnable {
-        override fun run() {
-            if (closed) return
-            presenter.expire()
-            if (!enabled()) presenter.clear()
-            if (System.currentTimeMillis() >= next && busy.compareAndSet(false, true)) {
-                next = System.currentTimeMillis() + 15000
-                executor.execute {
-                    try {
-                        val selected = CentralAccess.resolve(app)
-                        val key = selected.server to selected.generation
-                        if (connection != key) { presenter.clear(); connection = key }
-                        val client = selected.client
-                        if (client == null || !enabled()) presenter.clear()
-                        else {
-                            val snapshot = AssistantNotificationReader(client).snapshot()
-                            val current = CentralAccess.resolve(app)
-                            if (!closed && enabled() && current.server == selected.server && current.generation == selected.generation && current.client != null) {
-                                val allowed = manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
-                                presenter.update(selected.server, snapshot, allowed)
-                            } else presenter.clear()
-                        }
-                    } catch (_: Exception) { presenter.clear() }
-                    finally { busy.set(false) }
-                }
-            }
-            handler.postDelayed(this, 1000)
-        }
-    }
+
     fun start() {
-        if (started || closed) return
-        started = true
+        if (closed) return
         manager.createNotificationChannel(NotificationChannel(CHANNEL, MoteI18n.text("通知"), NotificationManager.IMPORTANCE_DEFAULT))
         // Never retain an OS summary from a previous process before validating
         // its current card, permission and session again.
-        presenter.clear(); handler.post(tick)
+        presenter.clear()
     }
-    fun close() { closed = true; handler.removeCallbacks(tick); presenter.clear(); executor.shutdownNow() }
+    fun onForeground() {
+        if (closed) return
+        visible = true
+        pull()
+    }
+    fun onBackground() {
+        visible = false
+        SyncHttpClient.cancelNotificationReads()
+    }
+    /** Reuse successful heartbeat events only while visible. */
+    fun onHeartbeat() { if (!closed && visible) pull() }
+    fun close() {
+        closed = true
+        onBackground()
+        presenter.clear()
+        executor.shutdownNow()
+    }
+
+    private fun pull() {
+        if (closed || !enabled() || !poller.pullIfDue(visible)) return
+        try {
+            executor.execute {
+                try { readSnapshot() }
+                catch (_: Exception) { presenter.clear() }
+                finally { poller.finished() }
+            }
+        } catch (_: RejectedExecutionException) { poller.finished() }
+    }
+
+    private fun allowed() = !closed && visible && enabled() && manager.areNotificationsEnabled() &&
+        manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+
+    private fun readSnapshot() {
+        if (!allowed()) return presenter.clear()
+        val selected = CentralAccess.resolve(app)
+        val key = selected.server to selected.generation
+        if (connection != key) { presenter.clear(); connection = key }
+        val client = selected.client ?: return presenter.clear()
+        val snapshot = TransferRequestGuard.within({ check(visible && !closed && enabled()) }) {
+            AssistantNotificationReader(client).snapshot()
+        }
+        val current = CentralAccess.resolve(app)
+        if (current.client == null || key != (current.server to current.generation)) return presenter.clear()
+        presenter.update(selected.server, snapshot, allowed())
+    }
     companion object { private const val ID = 4110; private const val CHANNEL = "mote_assistant" }
 }

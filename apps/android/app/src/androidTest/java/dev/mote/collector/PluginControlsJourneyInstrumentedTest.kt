@@ -73,7 +73,7 @@ class PluginControlsJourneyInstrumentedTest {
         val language = MoteI18n.preference()
         MoteI18n.select(context, "zh-CN")
         settings.save(before.copy(server = origin, token = token, debugHttp = true,
-            syncMode = "manual", syncPaused = true, wifiOnly = false,
+            syncMode = "manual", syncPaused = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK,
             authSignedOut = false, authExpiresAt = 0, authProcess = ""), confirmCentralEndpoint = true)
         try {
             ActivityScenario.launch<CentralActivity>(Intent(context, CentralActivity::class.java).putExtra("page", "plugins")).use { scenario ->

@@ -65,7 +65,7 @@ class ImageDedupeDiagnosticsInstrumentedTest {
         try {
             cancel(context); shell("dumpsys battery unplug"); shell("dumpsys battery set status 3")
             waitUntil("unplug fixture battery") { !Diagnostics.battery(context).second }
-            val base = settings.read().copy(server = "", token = "", syncMode = "manual", wifiOnly = false,
+            val base = settings.read().copy(server = "", token = "", syncMode = "manual", networkPolicy = SyncNetworkPolicy.ANY_NETWORK,
                 screenCollectionEnabled = true, notificationCollectionEnabled = false, deviceEventCollectionEnabled = false, mediaCollectionEnabled = false,
                 chargingOnly = false, batteryPauseBelowPct = 0, metadataEnabled = false,
                 masks = "0,0,0.25,1", excludedPackages = "", appCollectionRules = AppCollectionRules.CONTENT_DEFAULT,

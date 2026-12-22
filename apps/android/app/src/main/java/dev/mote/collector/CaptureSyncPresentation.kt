@@ -46,7 +46,7 @@ internal object CaptureSyncPresentation {
         val actionLabel: String?, val attentionSourceId: String?,
     )
 
-    enum class SendState { LOCAL, RECONNECT, PAUSED, PENDING, SYNCED }
+    enum class SendState { LOCAL, RECONNECT, PAUSED, PENDING, SYNCED, RETRYING, ATTENTION }
     data class SendView(val state: SendState, val host: String, val text: String, val warn: Boolean, val actionLabel: String?)
 
     /** Level-1 compact summaries for the consolidated 2-level capture configuration rows. */
@@ -149,17 +149,20 @@ internal object CaptureSyncPresentation {
         return SourceRow(kind, MoteI18n.text(kind.titleKey), detail, warn = false, actionLabel = null, attentionSourceId = null)
     }
 
-    /** The four owner-visible send states plus the never-connected local state. */
+    /** Only a missing or rejected pairing promotes a sync failure to reconnect. */
     fun send(
         server: String, connected: Boolean, sendPaused: Boolean, sendState: String, pending: Int?, acknowledgedAt: String?,
-        now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(),
+        now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(), manual: Boolean = false, offline: Boolean = false,
     ): SendView {
         val host = host(server)
         return when {
             server.isBlank() -> SendView(SendState.LOCAL, host, MoteI18n.text("仅保存在本机"), warn = false, actionLabel = null)
             !connected -> SendView(SendState.RECONNECT, host, MoteI18n.text("需要重新连接"), warn = true, actionLabel = MoteI18n.text("连接"))
             sendPaused -> SendView(SendState.PAUSED, host, MoteI18n.text("发送已暂停"), warn = false, actionLabel = null)
-            sendState in setOf("error", "blocked") -> SendView(SendState.RECONNECT, host, MoteI18n.text("需要重新连接"), warn = true, actionLabel = MoteI18n.text("连接"))
+            sendState == "error" || (offline && sendState != "blocked") -> SendView(SendState.RETRYING, host,
+                if (manual) MoteI18n.text("等待网络或服务恢复") else MoteI18n.text("等待网络或服务恢复，稍后自动重试"),
+                warn = false, actionLabel = MoteI18n.text("立即发送"))
+            sendState == "blocked" -> SendView(SendState.ATTENTION, host, MoteI18n.text("发送需要处理"), warn = true, actionLabel = MoteI18n.text("处理"))
             (pending ?: 0) > 0 -> SendView(SendState.PENDING, host, MoteI18n.text("待同步 {0} 条", pending), warn = false, actionLabel = MoteI18n.text("立即发送"))
             else -> SendView(SendState.SYNCED, host,
                 if (acknowledgedAt != null) MoteI18n.text("已同步 · {0}", timeLabel(acknowledgedAt, now, zone)) else MoteI18n.text("已同步"),
@@ -182,9 +185,19 @@ internal object CaptureSyncPresentation {
         else -> MoteI18n.text("凑够一批后发送")
     }
 
-    /** Send-method row value: the Wi-Fi-only summary when it is on, otherwise the sync mode. */
-    fun sendMethodLabel(mode: String, wifiOnly: Boolean): String =
-        if (wifiOnly) MoteI18n.text("仅 Wi-Fi") else syncModeLabel(mode)
+    /** Send-method row value: Wi-Fi-only summary, mode with a media hold, or the bare sync mode. */
+    fun sendMethodLabel(mode: String, policy: SyncNetworkPolicy): String = when (policy) {
+        SyncNetworkPolicy.WIFI_ONLY -> MoteI18n.text("仅 Wi-Fi")
+        SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI -> syncModeLabel(mode) + " · " + MoteI18n.text("媒体和文件仅 Wi-Fi")
+        SyncNetworkPolicy.ANY_NETWORK -> syncModeLabel(mode)
+    }
+
+    /** The three-tier selector caption on the send-method screen. */
+    fun networkPolicyLabel(policy: SyncNetworkPolicy): String = when (policy) {
+        SyncNetworkPolicy.WIFI_ONLY -> MoteI18n.text("仅 Wi-Fi")
+        SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI -> MoteI18n.text("文字随时传 · 媒体和文件仅 Wi-Fi")
+        SyncNetworkPolicy.ANY_NETWORK -> MoteI18n.text("任意网络")
+    }
 
     fun storageLabel(bytes: Long?): String = when {
         bytes == null -> ""

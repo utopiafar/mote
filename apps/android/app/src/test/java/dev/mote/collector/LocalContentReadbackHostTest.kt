@@ -56,7 +56,7 @@ class LocalContentReadbackHostTest {
         app = RuntimeEnvironment.getApplication() as MoteApplication; settings = Settings(app)
         val credential = CredentialValue(RuntimeProfile.current, app.secretBox()).encode(token)
         check(app.getSharedPreferences("mote", 0).edit().putString("server", origin).putString("centralEndpoint", origin).putString("dataOrigin", origin)
-            .putString("token", credential).putString("deviceName", "Generated readback phone").putBoolean("debugHttp", true).putString("syncMode", "manual").putBoolean("wifiOnly", false).commit())
+            .putString("token", credential).putString("deviceName", "Generated readback phone").putBoolean("debugHttp", true).putString("syncMode", "manual").putString("networkPolicy", SyncNetworkPolicy.ANY_NETWORK.wire).commit())
         QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
         transport = DurableTransportPlugin.start(app, app.pluginHost)
         control(JSONObject().put("reset", true))
@@ -68,6 +68,7 @@ class LocalContentReadbackHostTest {
         if (::transport.isInitialized) transport.close()
         assertTrue(app.pluginHost.quit().isEmpty())
         HttpJson.onRequest = null
+        HttpJson.onComplete = null
         GeneratedOriginalDestination.target?.delete(); GeneratedOriginalDestination.target = null
     }
     private fun views(view: View): List<View> = listOf(view) + if (view is ViewGroup) (0 until view.childCount).flatMap { views(view.getChildAt(it)) } else emptyList()
@@ -217,15 +218,14 @@ class LocalContentReadbackHostTest {
         val delivered = java.util.concurrent.CountDownLatch(1)
         val activity = openCapture(event)
         assertFalse(text(activity).contains("GENERATED_EXACT_OWNER_BODY"))
+        // Wait for the read before releasing it. The controller can otherwise
+        // arrive before the fixture has installed the response latch.
+        await("Central is holding the response before withdrawal") { control().getBoolean("started") }
         HttpJson.onComplete = { delivered.countDown() }
-        // Release the fixture through JDK HTTP so only the production reader's
-        // HttpJson completion releases this latch; the paused UI stays queued.
-        val connection = java.net.URL(origin + "/api/generated-readback/control").openConnection() as java.net.HttpURLConnection
-        try {
-            connection.requestMethod = "POST"; connection.doOutput = true; connection.connectTimeout = 15000; connection.readTimeout = 30000
-            connection.setRequestProperty("Authorization", "Bearer $token"); connection.setRequestProperty("Content-Type", "application/json")
-            connection.outputStream.use { it.write("{\"release\":true}".toByteArray()) }; assertEquals(200, connection.responseCode); connection.inputStream.close()
-        } finally { connection.disconnect() }
+        // Bypass the HttpJson hooks only for this control call. Keep the UI paused.
+        SyncHttpClient.newCall("POST", "$origin/api/generated-readback/control",
+            mapOf("Authorization" to "Bearer $token"), JSONObject().put("release", true).toString().toByteArray(),
+            "application/json").execute().use { assertEquals(200, it.code) }
         assertTrue("The actual HTTP body has completed", delivered.await(15, java.util.concurrent.TimeUnit.SECONDS))
         // The paused main looper holds the posted render; only the reader's
         // background continuation runs before the owner withdraws permission.

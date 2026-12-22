@@ -520,7 +520,8 @@ class DurableQueue(private val dir: File, private val cipher: ByteCipher, create
     }
     fun peek(): JSONObject? = peekBatch(1).firstOrNull()
     /** Bound both count and UTF-8 transport size; never acknowledges while selecting. */
-    fun peekBatch(maxCount: Int = 25, maxBytes: Int = 8 * 1024 * 1024, metadataWindowMinutes: Int = 10, preferSince: Long? = null): List<JSONObject> {
+    fun peekBatch(maxCount: Int = 25, maxBytes: Int = 8 * 1024 * 1024, metadataWindowMinutes: Int = 10, preferSince: Long? = null,
+                  include: (JSONObject) -> Boolean = { true }): List<JSONObject> {
         prepareIndex()
         return guarded {
             require(maxCount in 1..500 && maxBytes > 0 && metadataWindowMinutes in 1..1440)
@@ -528,7 +529,7 @@ class DurableQueue(private val dir: File, private val cipher: ByteCipher, create
             var bytes = 32L
             var metadataWindow: Long? = null
             for (row in metadata().sortedWith(compareBy<JSONObject> { if (preferSince != null && it.getLong("modified") >= preferSince) 0 else 1 }.thenBy { it.getLong("modified") }.thenBy { it.getString("id") })) {
-                if (row.optBoolean("uploaded") || row.optBoolean("blocked")) continue
+                if (row.optBoolean("uploaded") || row.optBoolean("blocked") || !include(row)) continue
                 val event = read(File(dir, "${row.getString("id")}.event"))
                 if (!matchesOrigin(event)) continue
                 localFields.forEach(event::remove)
