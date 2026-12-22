@@ -9,6 +9,7 @@ import {
   AgentTimeoutError,
   createAgent,
   createImportAgent,
+  resolveCliPluginContextWindow,
   validateCliRuntimeDriver,
 } from '../dist/index.js';
 import {generatedImageRead} from './image-region-fixture.mjs';
@@ -690,14 +691,24 @@ test('cli-plugin detects output_limit finish reason and accumulates TokenUsage a
   assert.equal(usages[1].requests, 2);
 });
 
-test('cli-plugin enforces pre-spawn context window without inflating unknown capacity above conservative default', async t => {
+test('CLI context resolution accepts bounded integers and defaults to the declared window',()=>{
+  const driver=makeFakeDriver('unused',{contextWindow:200_000});
+  for(const contextWindow of [undefined,'',-1,4095,10000.5,10_000_001]){
+    assert.equal(resolveCliPluginContextWindow({driver,configuration:{contextWindow}}),200_000);
+  }
+  for(const contextWindow of [4096,100_000,10_000_000]){
+    assert.equal(resolveCliPluginContextWindow({driver,configuration:{contextWindow}}),contextWindow);
+  }
+});
+
+test('cli-plugin passes the instance window to chat despite oversized estimates and retains the batch startup check', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mote-cli-window-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const spawnMarker = join(dir, 'spawned.txt');
   const script = createFakeCliScript(dir, `
     import {writeFileSync} from 'node:fs';
     writeFileSync(${JSON.stringify(spawnMarker)}, 'spawned');
-    console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Should not spawn.', citationIds: []})}));
+    console.log(JSON.stringify({type: 'text', text: JSON.stringify({answer: 'Generated CLI reply.', citationIds: []})}));
   `);
 
   const agent = createAgent({
@@ -706,16 +717,23 @@ test('cli-plugin enforces pre-spawn context window without inflating unknown cap
     protocol: 'cli-plugin',
     pluginInstanceId: 'inst-window',
     model: 'efficient',
-    contextWindow: 2000,
     maxTokens: 1000,
-    cliRuntime: {instanceId: 'inst-window', packageId: 'test.fake.cli', driver: makeFakeDriver(script), configuration: {}},
+    cliRuntime: {instanceId: 'inst-window', packageId: 'test.fake.cli', configuration: {contextWindow: 4096},
+      driver: {...makeFakeDriver(script, {contextWindow: 200_000}), buildInvocation(request) {
+        assert.equal(request.contextWindow, 4096);
+        return makeFakeDriver(script).buildInvocation(request);
+      }}},
+
     agentTimeoutMs: 10_000,
   });
   t.after(() => agent.close());
 
   await assert.rejects(
-    () => agent.query({question: 'Oversized prompt '.repeat(800)}),
+    () => agent.query({question: 'Oversized prompt '.repeat(800),skill:'personal-insight'}),
     error => error instanceof AgentProviderError && error.details.code === 'processing_limit' && error.diagnostic?.code === 'contextWindowExceeded',
   );
-  assert.throws(() => readFileSync(spawnMarker, 'utf8'), 'oversized CLI prompt must fail before spawning child process');
+  assert.throws(() => readFileSync(spawnMarker, 'utf8'), 'oversized batch must fail before spawning child process');
+  const answer = await agent.query({question: 'Oversized prompt '.repeat(800)});
+  assert.equal(answer.answer, 'Generated CLI reply.');
+  assert.equal(readFileSync(spawnMarker, 'utf8'), 'spawned');
 });

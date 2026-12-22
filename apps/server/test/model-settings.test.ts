@@ -60,6 +60,20 @@ test('YAML deployment view hides secrets and returns detached snapshots', async 
   assert.deepEqual(await fs.readdir(f.directory), ['mote.yaml']);
 });
 
+test('HTTP window overrides round-trip across profile updates, null clearing and YAML reload',async t=>{
+  const f=await fixture(t);
+  await f.store.initialize();
+  const update=(contextWindow?:number|null)=>f.store.update({revision:f.store.view().revision,settings:{...input(),contextWindow}});
+  assert.equal((await update(200000)).settings.contextWindow,200000);
+  assert.equal((await update(128000)).settings.contextWindow,128000);
+  assert.equal((await update()).settings.contextWindow,128000,'an older client omitting the field preserves it');
+  assert.equal((await f.restart()).current().contextWindow,128000);
+  for(const invalid of [0,8192,8191,12345.6])await assert.rejects(update(invalid),errorCode('model_settings_invalid'));
+  assert.equal((await update(null)).settings.contextWindow,undefined);
+  assert.equal((await f.restart()).current().contextWindow,undefined);
+  assert.equal(parse(await fs.readFile(f.path,'utf8')).models.profiles[0].settings.contextWindow,undefined);
+});
+
 test('copying model credentials preserves their raw references without expanding literal expressions twice', async t => {
   const names=['MOTE_FIXTURE_COPY_KEY','MOTE_FIXTURE_COPY_LITERAL'], before=Object.fromEntries(names.map(name=>[name,process.env[name]]));
   t.after(()=>{for(const name of names){if(before[name]===undefined)delete process.env[name];else process.env[name]=before[name];}});

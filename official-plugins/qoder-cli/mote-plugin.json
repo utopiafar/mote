@@ -45,6 +45,13 @@
       "description": "可选，自定义 --config-dir 路径；留空时使用当前系统用户已登录的默认配置，运行期始终关闭自动记忆写入，并在单次任务结束后清理本次同会话修复产生的临时会话文件。"
     },
     {
+      "id": "contextWindow",
+      "label": "上下文窗口（tokens）",
+      "type": "number",
+      "required": false,
+      "description": "可选，填写 4096–10000000 之间的整数。留空使用默认值 200000。"
+    },
+    {
       "id": "maxConcurrency",
       "label": "最大并发数",
       "type": "number",

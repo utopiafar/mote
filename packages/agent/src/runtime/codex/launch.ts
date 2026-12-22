@@ -12,7 +12,7 @@ export const CODEX_CONSERVATIVE_CONTEXT_WINDOW = 272_000;
  * Codex App Server has no request output cap: Host maxTokens cannot replace this ceiling. */
 export function codexContextCapacity(model:string,contextWindow=CODEX_CONSERVATIVE_CONTEXT_WINDOW){
   if(!['gpt-5.4','gpt-5.4-2026-03-05','gpt-6.1-terra'].includes(model))return undefined;
-  return {contextWindow:Math.min(contextWindow,CODEX_CONSERVATIVE_CONTEXT_WINDOW),maxOutputTokens:128_000};
+  return {contextWindow,maxOutputTokens:128_000};
 }
 
 export const CODEX_APP_SERVER_ARGS = Object.freeze(['app-server', '--listen', 'stdio://']);

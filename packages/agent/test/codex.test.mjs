@@ -70,6 +70,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   send({id:m.id,result:{turn:{id:'turn-fixture'}}});
   if(['usage-timeout','usage-exit','usage-late-exit'].includes(mode)){usage(100);if(mode==='usage-exit')setTimeout(()=>process.exit(23),20);return;}
   if(mode.startsWith('import')){const count=turns;send({method:'item/completed',params:{threadId:'thread-fixture',item:{id:'import-fixture',type:'agentMessage',text:mode==='import-invalid'||mode==='import-repairs'&&count<4?'Generated invalid preview':JSON.stringify({summary:'Generated import preview',recordsPath:null,warnings:[]})}}});send({method:'turn/completed',params:{threadId:'thread-fixture',turn:{status:'completed'}}});return;}
+  if(mode==='plain-answer'){send({method:'item/completed',params:{threadId:'thread-fixture',item:{id:'message-fixture',type:'agentMessage',text:JSON.stringify({answer:'Generated reply',citationIds:[]})}}});send({method:'turn/completed',params:{threadId:'thread-fixture',turn:{status:'completed'}}});return;}
   if(mode==='structured-error'){send({method:'error',params:{threadId:'thread-fixture',willRetry:false,error:{codexErrorInfo:'usageLimitExceeded',message:'synthetic-private-secret'}}});send({method:'turn/completed',params:{threadId:'thread-fixture',turn:{status:'failed'}}});return;}
   if(mode==='timeout')return;
   if(mode==='oversize-frame'){send({method:'fixture/opaque',params:{data:'x'.repeat(14*1024*1024)}});return;}
@@ -544,12 +545,19 @@ test('Codex import preview corrections keep the staging thread and are bounded a
  }
 });
 
-test('Codex rejects an irreducible oversized Host request before starting the App Server',async t=>{
- const root=await fake(t),agent=createAgent({reader,protocol:'codex-app-server',model:'fixture',agentTimeoutMs:5000,maxTokens:512,contextWindow:20000});t.after(()=>agent.close());
- await assert.rejects(agent.query({question:'Generated oversized input '+('x'.repeat(30000))}),error=>{
+test('Codex preflights oversized background insight but dispatches the same interactive input',async t=>{
+ const root=await fake(t,'plain-answer'),agent=createAgent({reader,protocol:'codex-app-server',model:'fixture',agentTimeoutMs:5000,maxTokens:512,contextWindow:20000});t.after(()=>agent.close());
+ const question='Generated oversized input '+('x'.repeat(30000));
+ await assert.rejects(agent.query({question,skill:'personal-insight'}),error=>{
   assert.ok(error instanceof AgentProviderError);assert.equal(error.details.code,'processing_limit');assert.equal(error.details.executionStarted,false);
   assert.deepEqual(error.diagnostic,{source:'runtime',stage:'startup',code:'contextWindowExceeded',modelId:'fixture'});
   return /context limit/i.test(error.message);
  });
  await assert.rejects(access(join(root,'rpc.ndjson')),'no App Server turn was started');
+ const answer=await agent.query({question});
+ assert.equal(answer.answer,'Generated reply');
+ const rpc=(await readFile(join(root,'rpc.ndjson'),'utf8')).trim().split('\n').map(JSON.parse);
+ const turns=rpc.filter(m=>m.method==='turn/start');
+ assert.equal(turns.length,1);
+ assert.ok(JSON.stringify(turns[0]).includes(question));
 });

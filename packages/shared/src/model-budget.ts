@@ -15,15 +15,14 @@ export const modelBudgetSchema=z.object({
 }).strict();
 export type ModelBudget=z.infer<typeof modelBudgetSchema>;
 
-/** Product preferences for Ask. A null window explicitly selects the labeled
- * conservative fallback; an override is an owner-supplied chat window, not an
- * output-token limit. Request-time budgeting remains the consumer's job. */
+/** Read and round-trip legacy Ask settings. The active budget comes from
+ * the selected model and runtime, including for older configuration files. */
 export const conversationContextSettingsSchema=z.object({
   historyRatio:modelBudgetSchema.shape.historyRatio,
   lowWatermarkRatio:modelBudgetSchema.shape.lowWatermarkRatio.default(0.5),
   contextWindow:modelBudgetSchema.shape.contextWindow.nullable().default(null),
-  contextWindowSource:z.enum(['configured','conservative']).default('conservative'),
-}).strict().refine(value=>value.contextWindowSource==='configured'?value.contextWindow!==null:value.contextWindow===null,
+  contextWindowSource:z.enum(['configured','conservative']).optional(),
+}).strict().transform(value=>({...value,contextWindowSource:value.contextWindowSource??(value.contextWindow===null?'conservative' as const:'configured' as const)})).refine(value=>value.contextWindowSource==='configured'?value.contextWindow!==null:value.contextWindow===null,
   {message:'Configured windows require an explicit size; conservative windows do not accept an override.'});
 export const conversationSettingsSchema=z.object({
   multipleConversations:z.boolean().default(false),

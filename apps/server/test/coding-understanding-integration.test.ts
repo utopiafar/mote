@@ -514,10 +514,8 @@ test('a failed Coding tail resumes without repeating completed pages and supplie
  const headers={authorization:'Bearer '+token};
  const model=(await node.app.inject({url:'/api/model-settings',headers})).json();
  const {apiKeyConfigured,headersConfigured,extraBodyConfigured,...settings}=model.settings;
- const modelConfigured=await node.app.inject({method:'PUT',url:'/api/model-settings',headers,payload:{revision:model.revision,settings:{...settings,maxTokens:512}}});
+ const modelConfigured=await node.app.inject({method:'PUT',url:'/api/model-settings',headers,payload:{revision:model.revision,settings:{...settings,maxTokens:512,contextWindow:32000}}});
  assert.equal(modelConfigured.statusCode,200,modelConfigured.body);
- const configuration=(await node.app.inject({url:'/api/configuration',headers})).json();
- const configured=await node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:configuration.revision,value:{context:{contextWindow:32000,contextWindowSource:'configured'}}}});assert.equal(configured.statusCode,200,configured.body);
  const followup=node.featureServices.assistantFollowup;
  (followup as unknown as {now:()=>string}).now=()=>contextTime;
  const task=await followup.start({operationId:'generated-coding-followup',requestId:randomUUID(),scope:{kind:'selection',sourceIds:['coding']},materialRefs:[material.ref],mode:{kind:'change'}},{identities:[],connections:node.featureServices.availableModelConnections()});

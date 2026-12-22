@@ -1,4 +1,5 @@
 import {actionPluginCapabilitySchema,pluginNavIcon,type PluginNavIcon,type ActionPluginProvider,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt,type PluginSourceContribution} from '@mote/shared';
+import {MODEL_CONTEXT_WINDOW_LIMITS} from '@mote/shared/models';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -266,6 +267,7 @@ export class PluginCenter {
   private normalizedConfigurationSchema(pkg:StoredPackage):PluginConfigurationField[]{
     const isCli=this.isCliRuntimeManifest(pkg.manifest);
     return pkg.manifest.configuration.map(field=>{
+      if(isCli&&field.id==='contextWindow'&&field.type==='number')return {...field,...MODEL_CONTEXT_WINDOW_LIMITS};
       if(!isCli||field.id!=='maxConcurrency'||field.type!=='number')return {...field};
       const description=field.description?field.description.replace(/1[–-]4/g,`1–${MAX_CLI_CONCURRENCY}`):undefined;
       return {...field,...(description!==undefined?{description}:{}),min:1,max:MAX_CLI_CONCURRENCY,step:1};

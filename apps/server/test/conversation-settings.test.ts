@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {buildApp} from '../src/app.js';
@@ -55,6 +55,24 @@ test('conversation settings preserve context values and multipleConversations no
   assert.equal((await get('/api/conversations')).statusCode,404);
   assert.equal((await get(`/api/conversations/${original}`)).statusCode,200);
   assert.equal((await get(`/api/conversations/${sideIds[0]}`)).json().turns[0].question,'Generated side one');
+});
+
+test('a legacy YAML conversation window without a source loads but cannot override the chat model',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'mote-legacy-context-'));
+  const options=config(dir),context={historyRatio:0.01,lowWatermarkRatio:0.25,contextWindow:8000};
+  const {stringify}=await import('yaml');
+  writeFileSync(options.path,stringify({...options.initialDocument,conversations:{context}}));
+  const seen:number[]=[];
+  const node=await buildApp(options,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
+    seen.push(input.modelBudget!.contextWindow);
+    return {answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};
+  }}});
+  t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
+  const configuration=(await node.app.inject({url:'/api/configuration',headers})).json();
+  assert.deepEqual(configuration.domains.find((domain:any)=>domain.id==='conversations').effective.context,{...context,contextWindowSource:'configured'});
+  const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated question'}});
+  assert.equal(response.statusCode,200,response.body);
+  assert.deepEqual(seen,[98304]);
 });
 
 test('default Ask selects the main conversation while unnamed legacy and run queries stay independent',async t=>{

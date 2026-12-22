@@ -128,7 +128,7 @@ test('the HTTP budget guard forwards the selected protocol and charges extraBody
     if (expectedFit) assert.equal(fingerprint(merged), before, 'all original image bytes stay intact when admitted');
   });
 
-  // Also verify createHttpConversation rejects irreducible extraBody overflow before any outbound fetch.
+  // The background preflight still accounts for irreducible extraBody overflow.
   let sent = 0;
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => { sent++; return new Response('{}'); };
@@ -138,6 +138,7 @@ test('the HTTP budget guard forwards the selected protocol and charges extraBody
     apiKey: 'generated',
     protocol: 'openai-completions',
     baseUrl: 'http://127.0.0.1:9/v1',
+    taskKind: 'memory',
     contextWindow: 12_000,
     maxTokens: output,
     extraBody: {metadata: {payload: 'x'.repeat(20_000)}},

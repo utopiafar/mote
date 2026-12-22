@@ -256,6 +256,7 @@ function createHttpImportAgent(options: Omit<AgentOptions, 'reader'>, _prepareLa
     const observeRequest = options.provider === OPENCODE_GO_PROVIDER.id && input.onOpenCodeUsage;
     const conversation = createHttpConversation({
       ...options,
+      taskKind: 'import',
       systemPrompt: importSkillDescriptor.content,
       tools: IMPORT_WORKSPACE_TOOLS,
       sessionId: input.modelSessionId ?? runId,

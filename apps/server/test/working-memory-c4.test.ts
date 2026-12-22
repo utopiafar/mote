@@ -60,20 +60,39 @@ test('small batches commit durable progress, retain the latest tail, and resume 
  assert.deepEqual(working.context(conversations.get(id),settings).turns.map(turn=>turn.question),['Generated question 6']);
 });
 
-test('C1 history target and low watermark drive bounded compaction, while zero history budget never starts a model call',async t=>{
+test('the whole request triggers compaction above 80% and reduces history toward 55%',async t=>{
  const {conversations,working}=fixture(t),id=conversations.main().id;
  for(let i=0;i<8;i++)conversations.append(conversations.get(id),{question:'Generated '+i},result('generated '.repeat(70)));
- const budget=calculateContextBudget({contextWindow:1800,outputLimit:200,configuration:{historyRatio:.5,lowWatermarkRatio:.5},usage:{systemTokens:150,toolSchemaTokens:100,currentInputTokens:30,toolReserveTokens:50,historyTokens:0}});
- let calls=0;const context=await working.prepare(conversations.get(id),{...settings,contextCharacters:20000},'Continue',async()=>{calls++;return result('Generated compact summary');},undefined,budget);
+ const limits={...settings,contextCharacters:20000};
+ const history=working.context(conversations.get(id),limits);
+ const used=estimateSerializedTokens({turns:history.turns}).tokens;
+ const window=6000;
+ const budget=(currentInputTokens:number)=>calculateContextBudget({contextWindow:window,outputLimit:200,usage:{systemTokens:150,toolSchemaTokens:100,currentInputTokens,toolReserveTokens:50,historyTokens:0}});
+ const atThreshold=window*0.8-500-used;
+ const unchanged=await working.prepare(conversations.get(id),limits,'Continue',async()=>assert.fail('80% still fits'),undefined,budget(atThreshold));
+ assert.equal(unchanged.turns.length,8);
+ let calls=0;const over=budget(atThreshold+1);
+ const context=await working.prepare(conversations.get(id),limits,'Continue',async()=>{calls++;return result('Generated compact summary');},undefined,over);
  assert.ok(calls>0);assert.ok(context.turns.length>0,'the newest tail is retained when it fits');
- assert.ok(estimateSerializedTokens({turns:context.turns,workingMemory:context.workingMemory}).tokens<=budget.history.lowWatermark);
- const zero=calculateContextBudget({contextWindow:1000,outputLimit:200,configuration:{historyRatio:0},usage:{systemTokens:100,toolSchemaTokens:0,currentInputTokens:10,toolReserveTokens:0,historyTokens:0}});
- await assert.rejects(working.prepare(conversations.get(id),settings,'Continue',async()=>{assert.fail('zero history budget cannot compact');},undefined,zero),/budget/i);
- const empty=conversations.receive({question:'Generated empty conversation'}).conversationId;
- const noHistory=await working.prepare(conversations.get(empty),settings,'Continue',async()=>{assert.fail('zero history budget cannot compact');},undefined,zero);
- assert.deepEqual(noHistory.turns,[]);
- const overflow=calculateContextBudget({contextWindow:100,outputLimit:90,usage:{systemTokens:20,toolSchemaTokens:0,currentInputTokens:0,toolReserveTokens:0,historyTokens:0}});
- await assert.rejects(working.prepare(conversations.get(empty),settings,'Continue',async()=>{assert.fail('reserves cannot fit');},undefined,overflow),/budget/i);
+ assert.equal(context.turns.at(-1)?.question,'Generated 7');
+ const after=estimateSerializedTokens({turns:context.turns,workingMemory:context.workingMemory}).tokens;
+ assert.ok(after+over.reserves.total<=0.55*window);
+ assert.ok(after+over.reserves.total>0.45*window,'compaction keeps as much recent history as fits');
+ assert.equal(conversations.get(id).turns.length,8);
+});
+
+test('zero history allowance and oversized current input return minimal context without a preflight rejection',async t=>{
+ const {conversations,working}=fixture(t),id=conversations.main().id;
+ const budget=calculateContextBudget({contextWindow:1000,outputLimit:200,usage:{systemTokens:100,toolSchemaTokens:0,currentInputTokens:1200,toolReserveTokens:0,historyTokens:0}});
+ assert.equal(budget.history.target,0);assert.equal(budget.request.currentInputExceedsBudget,true);
+ let calls=0;
+ const prepare=()=>working.prepare(conversations.get(id),settings,'Continue',async()=>{calls++;return result('Generated summary');},undefined,budget);
+ assert.deepEqual((await prepare()).turns,[]);assert.equal(calls,0);
+ conversations.append(conversations.get(id),{question:'Earlier'},result('Generated history'));
+ const minimal=await prepare();
+ assert.deepEqual(minimal.turns,[]);assert.equal(minimal.workingMemory?.text,'Generated summary');
+ assert.deepEqual(await prepare(),minimal,'a summary with no remaining turns is stable even above the estimate');
+ assert.equal(calls,1);
 });
 
 test('explicit working-context reset survives restart, does not erase history, and rejects a late summary',async t=>{
@@ -176,6 +195,19 @@ test('an escaped summary that leaves no room for another span fails before anoth
    return result('\u0001'.repeat(900));
  }),/budget/i);
  assert.equal(calls,1);assert.equal(working.get(conversations.get(id)),undefined);assert.equal(conversations.page(id,{limit:10}).turns[0].result!.answer.length,8000);
+});
+
+test('chat keeps a bounded tail when an escaped summary cannot fit the next compaction span',async t=>{
+ const {conversations,working}=fixture(t),id=conversations.main().id;
+ conversations.append(conversations.get(id),{question:'Generated long turn'},result('x'.repeat(8000)));
+ let calls=0;
+ const context=await working.prepare(conversations.get(id),settings,'Continue',async()=>{
+   calls++;return result('\u0001'.repeat(900));
+ });
+ assert.equal(calls,1);
+ assert.equal(context.omittedTurns,1);
+ assert.equal(context.workingMemory,undefined);
+ assert.equal(conversations.get(id).turns[0].result!.answer.length,8000);
 });
 
 test('an older caller snapshot cannot delete a newer valid summary',async t=>{

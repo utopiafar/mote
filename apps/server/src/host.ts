@@ -18,8 +18,7 @@ import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
 import {createSyncIngress} from './plugins/sync-ingress.js';
 import {registerCalibrationSampleRoutes} from './calibration-samples.js';
 import {queryModelBudget} from './query-model-budget.js';
-import {codexContextCapacity,moteAgentPlugin,resolveTaskBudget} from '@mote/agent';
-import type {ConversationSettings} from '@mote/shared';
+import {moteAgentPlugin} from '@mote/agent';
 import {AmbientContextResolver,withAmbientContextReader} from './ambient-context.js';
 import {AssistantOnboarding} from './assistant-onboarding.js';
 import {AssistantCommitments} from './assistant-commitments.js';
@@ -51,7 +50,7 @@ import {createC10Integration} from './plugins/c10-integration.js';
 import type {ProcessingConfiguration} from './processing-configuration.js';
 import {BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS,modelConnection,type ModelConnection} from './background-model-authorization.js';
 import {agentModelConnection,captureModelIdentity} from './model-authorization-host.js';
-import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,OPENCODE_GO_PROVIDER,modelProvider} from '@mote/shared/models';
+import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,modelProvider} from '@mote/shared/models';
 import {CODING_DIALOGUE_SCHEMA_VERSION,formatEvidenceRef} from '@mote/shared';
 import {imageOutput} from './evidence-image.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
@@ -70,7 +69,7 @@ import { existsSync,readFileSync } from 'node:fs';
 import { join,relative,sep } from 'node:path';
 import { z } from 'zod';
 import {installAgentReadTools} from './plugins/agent-read-tools.js';
-import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,conversationsConfigDomain,uiConfigDomain,assistantConfigDomain } from './config.js';
+import { repositoryRoot,serverConfigDomain,modelsConfigDomain,pluginsConfigDomain,connectorsConfigDomain,processingConfigDomain,executionConfigDomain,diagnosticsConfigDomain,actionsConfigDomain,notificationsConfigDomain,uiConfigDomain,assistantConfigDomain } from './config.js';
 import type {ConfigurationPlatformOptions} from './config.js';
 import { ConfigService,ConfigServiceError } from './config-service.js';
 import { ConnectionError,Connections,type ConnectionCredential } from './connections.js';
@@ -443,7 +442,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const queryLifecycleSettings=()=>memoryLifecycleHost!.settings();
   const serverLifecycle=createServerLifecycle();
   const {queryServices:queryRuntimeServices,query}=prepareQueryRuntime({
-    configService,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
+    cliRuntimeHost,resources,store,lifecycle:serverLifecycle,diagnostics,modelAuthorization,modelAuthorizationHost,
     executor,modelSettings,agent,observabilityAssembly,modelEvidenceAuthority,assertModelEvidence,sourceContexts,assistantDrafts,conversations,
     conversationAction:()=>workDomains.actionsServices.conversationAction,
   });
@@ -757,7 +756,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const {imports,importServices}=assembleImports({agentContext:backendContext,store,resources,routes,diagnostics,lifecycle:serverLifecycle,archivedFiles,sources,executor,processing,files,agent,modelSettings,modelAuthorization,authorizeModelRequest,runModelFor,codex,cliRuntimeHost,admittedUsage,modelOperation,providerAdmission,availableModelConnections:()=>late.availableModelConnections(),evidenceReader,prepareImport:dependencies?.prepareImport,observeImport:dependencies?.observeImport});
   const jobId=(params:unknown)=>z.object({id:z.string().uuid()}).parse(params).id;
 
-  const {queryRuns,queryRunServices}=await prepareQueryRuns({configService,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
+  const {queryRuns,queryRunServices}=await prepareQueryRuns({configService,cliRuntimeHost,routes,resources,store,executor,diagnostics,runtimeSettings,evidenceReader,sourceContexts,assertModelEvidence,files,conversations,working:queryWorking,
     lifecycleSettings:queryLifecycleSettings,archiveReader,agent,modelEvidenceAuthority,modelSettings,conversationMemory,queryRuntime:()=>queryRuntimeServices.runtime,
     semanticContextTime:dependencies?.semanticContextTime,usageLedger,
     modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),assistantDrafts,assistantTasks,
@@ -868,27 +867,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
-    if(settings.protocol!=='codex-app-server'&&settings.protocol!=='cli-plugin'&&settings.provider!==OPENCODE_GO_PROVIDER.id&&settings.contextWindow===undefined)return;
-    const model=input?.modelOverride??settings.model;
-    const declaredContextWindow=settings.protocol==='cli-plugin'&&settings.pluginInstanceId
-      ?cliRuntimeHost.resolve(settings.pluginInstanceId)?.binding.driver.capabilities.contextWindow
-      :undefined;
-    const budget=input?.modelBudget??queryModelBudget({maxTokens:settings.maxTokens,contextWindow:settings.contextWindow,protocol:settings.protocol,model,declaredContextWindow,taskKind:'followup'},configService.current(conversationsConfigDomain).context);
-    const configuredWindow=budget.contextWindowSource==='configured'?budget.contextWindow:undefined;
-    const codexCapacity=settings.protocol==='codex-app-server'?codexContextCapacity(model,configuredWindow):undefined;
-    if(settings.protocol==='codex-app-server'&&!codexCapacity)return;
-    const resolved=resolveTaskBudget({
-      protocol:settings.protocol,
-      contextWindow:configuredWindow,
-      maxTokens:budget.maxTokens,
-      declaredContextWindow,
-      codexCapacity,
-      taskKind:'followup',
-    });
+    const budget=input?.modelBudget??queryModelBudget({...settings,model:input?.modelOverride??settings.model},cliRuntimeHost,'followup');
     return {
-      contextWindow:resolved.contextWindow,
-      maxOutputTokens:resolved.maxOutputTokens,
-      outputReserve:resolved.outputReserve,
+      contextWindow:budget.contextWindow,
+      maxOutputTokens:budget.maxTokens,
+      outputReserve:budget.outputReserve,
       draftTokens:settings.maxTokens,
       language:requestLocale.getStore()??'zh-CN',
     };

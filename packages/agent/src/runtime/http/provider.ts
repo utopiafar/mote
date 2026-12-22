@@ -3,7 +3,7 @@ import type {Cancellation} from '@mote/shared/plugin-contracts';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {ProviderFailure, errorDiagnostics} from '@mote/shared';
 import {AgentNotConfiguredError, AgentProviderError, AgentResponseError, AgentTimeoutError, type AgentOptions} from '../../types.js';
-import {createHttpConversation} from '../../models/http-runner.js';
+import {createHttpConversation, type HttpRunnerOptions} from '../../models/http-runner.js';
 import {validateModelOptions} from '../../models/provider-registry.js';
 import type {RuntimeProvider, RuntimeHandle, RuntimeRunRequest, RuntimeOutcome, RuntimeAttempt, RuntimeToolPayload} from '../contracts.js';
 import type {ResolvedRunSelection, RuntimeProfileConfiguration} from '../profile.js';
@@ -26,7 +26,7 @@ export class HttpProfileError extends Error {
   }
 }
 
-export type HttpModelAdapter = Omit<AgentOptions, 'reader' | 'codex' | 'runModel' | 'contextToolMode'>;
+export type HttpModelAdapter = Omit<AgentOptions, 'reader' | 'codex' | 'runModel' | 'contextToolMode'> & Pick<HttpRunnerOptions, 'taskKind' | 'outputReserve'>;
 
 export function httpModelConfigured(options: HttpModelAdapter): boolean {
   const local = options.allowUnauthenticatedLocal && options.baseUrl && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(options.baseUrl).hostname);

@@ -443,3 +443,90 @@ test('CLI MCP bridge supports direct HTTP transport config without stdio relay a
     /mcpTransport/,
   );
 });
+
+const overflowPrompt = JSON.stringify({
+  taskId: 'generated', request: 'Retain the current question',
+  conversation: {turns: [{question: 'prior', answer: 'older content '.repeat(1200)}]},
+});
+const anthropicStop = 'model_context_window_exceeded';
+const overflowResponses = [
+  ['anthropic-messages', '400 prompt too long', () => Response.json({error: {type: 'invalid_request_error', message: 'prompt is too long: 12345 tokens'}}, {status: 400})],
+  ['anthropic-messages', 'stop reason', () => Response.json({content: [{type: 'text', text: 'incomplete'}], stop_reason: anthropicStop})],
+  ['anthropic-messages', 'streamed stop reason', () => new Response([
+    {type: 'content_block_start', index: 0, content_block: {type: 'text', text: ''}},
+    {type: 'content_block_delta', index: 0, delta: {type: 'text_delta', text: 'incomplete'}},
+    {type: 'message_delta', delta: {stop_reason: anthropicStop}},
+  ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {headers: {'content-type': 'text/event-stream'}})],
+  ['openai-completions', '400 message only', () => Response.json({error: {message: 'This model’s maximum context length is 8192 tokens'}}, {status: 400})],
+  ['openai-completions', '422 plain text', () => new Response('context window exceeded', {status: 422})],
+];
+for (const [protocol, name, overflow] of overflowResponses) {
+  test(protocol + ' reduces history and reauthorizes once on ' + name, async () => {
+    const bodies = [], deltas = [];
+    let authorizations = 0;
+    const conv = createHttpConversation({
+      protocol, model: 'fixture', apiKey: 'generated', systemPrompt: 'System', tools: [],
+      authorizeRequest: async () => { authorizations++; },
+      onTextDelta: delta => deltas.push(delta), onTextReset: () => deltas.push('reset'),
+      fetchImpl: async (_url, init) => {
+        bodies.push(init.body);
+        if (bodies.length === 1) return overflow();
+        return protocol === 'anthropic-messages'
+          ? Response.json({content: [{type: 'text', text: 'complete'}], stop_reason: 'end_turn'})
+          : openAiTextTurn('complete');
+      },
+    });
+    const result = await conv.run(overflowPrompt, new AbortController().signal);
+    assert.equal(result.candidate.text, 'complete');
+    assert.equal(bodies.length, 2);
+    assert.equal(authorizations, 2);
+    assert.ok(bodies[1].length < bodies[0].length);
+    assert.match(bodies[1], /Retain the current question/);
+    assert.doesNotMatch(bodies[1], /older content/);
+    if (name === 'streamed stop reason') assert.deepEqual(deltas.slice(0, 2), ['incomplete', 'reset']);
+  });
+}
+
+test('HTTP preserves only typed overflow details after one failed recovery and leaves ordinary 400 errors alone', async () => {
+  for (const overflow of [true, false]) {
+    let attempts = 0;
+    const conv = createHttpConversation({
+      protocol: 'openai-completions', model: 'fixture', apiKey: 'generated', systemPrompt: 'System', tools: [], taskKind: 'memory',
+      fetchImpl: async () => {
+        attempts++;
+        const message = (overflow ? 'Too many tokens' : 'Invalid tool name') + ' private generated content';
+        return Response.json({error: {message}}, {status: 400, headers: {'x-request-id': 'generated-trace'}});
+      },
+    });
+    await assert.rejects(conv.run(overflowPrompt, new AbortController().signal), error => {
+      assert.ok(error instanceof AgentProviderError);
+      assert.equal(error.diagnostic.code, overflow ? 'context_length_exceeded' : undefined);
+      assert.equal(error.diagnostic.httpStatus, 400);
+      assert.equal(error.diagnostic.upstreamRequestId, 'generated-trace');
+      assert.doesNotMatch(error.message + JSON.stringify(error.diagnostic), /private generated/);
+      return true;
+    });
+    assert.equal(attempts, overflow ? 2 : 1);
+  }
+});
+
+test('a 65,536 token output ceiling uses the chat reserve for 80% and 55% compaction', async () => {
+  const bodies = [];
+  const conv = createHttpConversation({
+    protocol: 'openai-completions', model: 'fixture', apiKey: 'generated', contextWindow: 100000, maxTokens: 65536,
+    systemPrompt: 'System', tools: [{name: 'search_context', description: 'search', inputSchema: {type: 'object'}}],
+    fetchImpl: async (_url, init) => {
+      bodies.push(init.body);
+      const step = bodies.length;
+      return step <= 3 ? openAiToolTurn([{id: 'read-' + step, name: 'search_context', args: {step}}]) : openAiTextTurn('done');
+    },
+    executeTool: async call => ({text: 'result-' + call.arguments.step + '-' + 'x'.repeat(55000)}),
+  });
+  await conv.run('Run tools', new AbortController().signal);
+  assert.equal(bodies.length, 4);
+  assert.match(bodies[2], /result-1-/);
+  assert.match(bodies[2], /result-2-/);
+  assert.doesNotMatch(bodies[3], /result-[12]-/);
+  assert.match(bodies[3], /result-3-/);
+  assert.match(bodies[3], /Previously delivered tool result omitted/);
+});

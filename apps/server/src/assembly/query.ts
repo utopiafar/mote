@@ -13,7 +13,7 @@ import type {AssistantRoutines} from '../assistant-routines.js';
 import type {ModelConnection} from '../background-model-authorization.js';
 import type {ModelAuthorizationHost} from '../model-authorization-host.js';
 import type {ServerResources} from '../server-resources.js';
-import {conversationsConfigDomain,serverConfigDomain} from '../config.js';
+import {serverConfigDomain} from '../config.js';
 
 export interface ConversationInputDependencies {
   readonly store:ConstructorParameters<typeof Conversations>[0];
@@ -28,20 +28,19 @@ export async function prepareConversations(dependencies:ConversationInputDepende
   return Object.freeze({conversations});
 }
 
-export interface QueryRuntimeAssemblyDependencies extends Omit<QueryRuntimeDependencies,'conversationSettings'> {
-  readonly configService:ConfigService;
+export interface QueryRuntimeAssemblyDependencies extends QueryRuntimeDependencies {
   readonly resources:ServerResources;
 }
 
 export function prepareQueryRuntime(dependencies:QueryRuntimeAssemblyDependencies){
-  const platform=createQueryRuntimePlatform({...dependencies,conversationSettings:()=>dependencies.configService.current(conversationsConfigDomain)});
+  const platform=createQueryRuntimePlatform(dependencies);
   dependencies.resources.defer(()=>platform.close());
   platform.prepare();
   platform.start();
   return Object.freeze({queryServices:platform satisfies QueryRuntimeServices,query:platform.query});
 }
 
-export interface QueryRunsAssemblyDependencies extends Omit<QueryRunDependencies,'conversationSettings'> {
+export interface QueryRunsAssemblyDependencies extends QueryRunDependencies {
   readonly configService:ConfigService;
   readonly routes:ServerRouteRegistry;
   readonly resources:ServerResources;
@@ -53,7 +52,7 @@ export interface QueryRunsAssemblyDependencies extends Omit<QueryRunDependencies
 }
 
 export async function prepareQueryRuns(dependencies:QueryRunsAssemblyDependencies){
-  const platform=createQueryRunsPlatform({...dependencies,taskSteering:dependencies.assistantTasks.steering,acceptCurrentInstruction:(id,model)=>dependencies.assistantTasks.acceptCurrentInstruction(id,model),conversationSettings:()=>dependencies.configService.current(conversationsConfigDomain)});
+  const platform=createQueryRunsPlatform({...dependencies,taskSteering:dependencies.assistantTasks.steering,acceptCurrentInstruction:(id,model)=>dependencies.assistantTasks.acceptCurrentInstruction(id,model)});
   dependencies.resources.defer(()=>platform.close());
   await platform.prepare();
   await platform.start();

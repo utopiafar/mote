@@ -362,8 +362,14 @@ test('the frozen per-query model window reaches the real HTTP adapter', {timeout
  await withProvider('openai-completions',async(agent,requests)=>{
   const question='Generated long owner request '+('x'.repeat(7000));
   const modelBudget={contextWindow:20000,maxTokens:512,historyRatio:0.5,lowWatermarkRatio:0.5,tokenCounting:'estimated',contextWindowSource:'configured'};
-  await assert.rejects(agent.query({question,modelBudget}),error=>error instanceof AgentProviderError&&error.details.code==='processing_limit');
-  assert.equal(requests.length,0,'the smaller saved window is enforced before provider I/O');
-  const answer=await agent.query({question});assert.equal(answer.answer,'Generated answer');assert.equal(requests.length,1,'the same input fits the separately configured larger model window');
+  const conversation={turns:[{question:'Earlier',answer:'old '.repeat(3000),scope:{},createdAt:'2026-01-01T00:00:00Z'}],omittedTurns:0};
+  const small=await agent.query({question,modelBudget,conversation});
+  const large=await agent.query({question,conversation});
+  assert.equal(small.answer,'Generated answer');assert.equal(large.answer,'Generated answer');
+  assert.equal(requests.length,2);
+  const [first,second]=requests.map(({body})=>JSON.parse(body.messages.find(message=>message.role==='user').content));
+  assert.equal(first.request,question,'the owner input is never clipped');
+  assert.equal(first.conversation.omittedTurns,1,'the smaller pinned window compacts the history before dispatch');
+  assert.deepEqual(second.conversation.turns,conversation.turns,'the full history fits the larger profile window');
  },{contextWindow:60000,maxTokens:512},[],JSON.stringify({answer:'Generated answer',citationIds:[]}));
 });

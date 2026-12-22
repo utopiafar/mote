@@ -1,5 +1,5 @@
 import type {TokenUsage} from '@mote/shared';
-import type {ModelReasoningEffort} from '@mote/shared/models';
+import {MODEL_CONTEXT_WINDOW_LIMITS, type ModelReasoningEffort} from '@mote/shared/models';
 
 export const CLI_RUNTIME_DRIVER_API_VERSION = 1 as const;
 
@@ -129,6 +129,15 @@ export interface CliRuntimeBinding {
   readonly configuration: Readonly<Record<string, string | number | boolean>>;
   readonly assertCurrent?: () => void;
   readonly signal?: AbortSignal;
+}
+
+/** The instance can override its driver's declared window without changing
+ * other instances of the same plugin. Blank or invalid values use the driver. */
+export function resolveCliPluginContextWindow(binding?: CliRuntimeBinding): number | undefined {
+  const configured = binding?.configuration.contextWindow;
+  return typeof configured === 'number' && Number.isSafeInteger(configured) && configured >= MODEL_CONTEXT_WINDOW_LIMITS.min && configured <= MODEL_CONTEXT_WINDOW_LIMITS.max
+    ? configured
+    : binding?.driver.capabilities.contextWindow;
 }
 
 const idPattern = /^[a-z][a-z0-9.-]{2,127}$/;

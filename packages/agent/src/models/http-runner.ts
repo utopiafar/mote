@@ -13,9 +13,9 @@ import type {RuntimeOutcome, RuntimeToolDefinition, RuntimeToolPayload} from '..
 import {AgentProviderError, AgentResponseError, AgentTimeoutError, type AgentOptions, type AgentProgress} from '../types.js';
 import {AgentYieldError} from '../host-controls.js';
 import {ContextToolError} from '../tool-errors.js';
-import {estimateSerializedTokens} from './context-budget.js';
+import {contextWatermarks, estimateSerializedTokens} from './context-budget.js';
 import {openCodeRequestMeasurement, type ObserveOpenCodeUsage} from './opencode-usage.js';
-import {modelConnection, resolveModelCapabilities, validateModelOptions} from './provider-registry.js';
+import {modelConnection, resolveTaskBudget, type ModelTaskKind} from './provider-registry.js';
 import {createRequestBudget, TOOL_IMAGE_FOLLOW_UP_PREFIX} from './request-budget.js';
 
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -26,8 +26,6 @@ const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
 const DEFAULT_MAX_TURN_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 400;
 const MAX_INLINE_RETRY_AFTER_MS = 5_000;
-const PROACTIVE_COMPACTION_HIGH_RATIO = 0.78;
-const PROACTIVE_COMPACTION_LOW_RATIO = 0.62;
 const DEFAULT_PROACTIVE_COMPACTION_MIN_CHARS = 4_000;
 const SERIAL_ONLY_TOOLS = new Set([
   'read_image',
@@ -51,6 +49,8 @@ export interface HttpRunnerOptions extends Pick<
   AgentOptions,
   'protocol' | 'provider' | 'model' | 'baseUrl' | 'apiKey' | 'headers' | 'extraBody' | 'reasoningEffort' | 'maxTokens' | 'contextWindow' | 'requestTimeoutMs'
 > {
+  readonly taskKind?: ModelTaskKind | 'import';
+  readonly outputReserve?: number;
   readonly systemPrompt: string;
   readonly tools: readonly RuntimeToolDefinition[];
   readonly sessionId?: string;
@@ -113,17 +113,33 @@ function upstreamFailure(response: Response): FailureDiagnostics {
   return {source: 'http', stage: 'model', httpStatus: response.status, ...(upstreamRequestId ? {upstreamRequestId} : {})};
 }
 
+function contextOverflowFailure(response: Response): AgentProviderError {
+  return new AgentProviderError({category: 'permanent', code: 'processing_limit'}, {
+    ...upstreamFailure(response), code: 'context_length_exceeded',
+  });
+}
+
+// Inspect only provider error fields. Never persist the message or match
+// arbitrary response content (which can contain quoted owner input).
+function contextOverflowError(value: unknown): boolean {
+  const matches = (text: unknown) => typeof text === 'string' &&
+    /prompt (?:is )?too long|exceeds? (?:the )?maximum context|maximum context length|too many tokens|context (?:length|window) (?:limit )?exceeded/i.test(text);
+  if (!value || typeof value !== 'object') return matches(value);
+  const row = value as Record<string, unknown>;
+  const nested = row.error && typeof row.error === 'object' ? row.error as Record<string, unknown> : undefined;
+  return [row.code, row.type, row.stop_reason, nested?.code, nested?.type].some(code =>
+    code === 'context_length_exceeded' || code === 'context_window_exceeded' || code === 'input_too_large' ||
+    code === 'contextWindowExceeded' || code === 'model_context_window_exceeded'
+  ) || matches(nested?.message) || matches(row.message) || matches(row.error);
+}
+
 async function isContextOverflow(response: Response): Promise<boolean> {
-  if (response.status === 413) {
-    await response.body?.cancel();
-    return true;
-  }
+  if (response.status === 413) return true;
   if (response.status !== 400 && response.status !== 422) return false;
   try {
-    const text = await response.clone().text();
-    const value = JSON.parse(text.slice(0, 16384)) as {code?: unknown; error?: {code?: unknown; type?: unknown}};
-    const codes = [value.code, value.error?.code, value.error?.type];
-    return codes.some(code => code === 'context_length_exceeded' || code === 'context_window_exceeded' || code === 'input_too_large');
+    const text = await readBoundedResponse(response);
+    try { return contextOverflowError(JSON.parse(text)); }
+    catch { return contextOverflowError(text.slice(0, 16384)); }
   } catch {
     return false;
   }
@@ -212,6 +228,7 @@ async function parseAnthropicResponse(
       stop_reason?: string;
       usage?: Record<string, unknown>;
     };
+    if (data.stop_reason === 'model_context_window_exceeded' || ('error' in data && contextOverflowError(data))) throw contextOverflowFailure(response);
     let text = '';
     const reasoningParts: string[] = [];
     const reasoningBlocks: Array<Record<string, unknown>> = [];
@@ -294,9 +311,11 @@ async function parseAnthropicResponse(
       if (nonNegInt(u.cache_read_input_tokens) !== undefined) usage.cacheReadTokens = nonNegInt(u.cache_read_input_tokens);
       if (nonNegInt(u.cache_creation_input_tokens) !== undefined) usage.cacheWriteTokens = nonNegInt(u.cache_creation_input_tokens);
     } else if (type === 'error') {
+      if (contextOverflowError(msg)) throw contextOverflowFailure(response);
       throw new AgentProviderError(undefined, {source: 'http', stage: 'model', code: String((msg.error as Record<string, unknown> | undefined)?.type ?? 'stream_error')});
     }
   }, onLimitExceeded);
+  if (stopReason === 'model_context_window_exceeded') throw contextOverflowFailure(response);
   if (rawInputTokens !== undefined || usage.cacheReadTokens !== undefined || usage.cacheWriteTokens !== undefined) {
     usage.inputTokens = (rawInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
   }
@@ -345,6 +364,7 @@ async function parseOpenAiCompletionsResponse(
   if (!isSse) {
     const raw = await readBoundedResponse(response, measurement, undefined, onLimitExceeded);
     const data = JSON.parse(raw) as {choices?: Array<{message?: Record<string, unknown>; finish_reason?: string}>; usage?: Record<string, unknown>};
+    if ('error' in data && contextOverflowError(data)) throw contextOverflowFailure(response);
     const choice = data.choices?.[0];
     const message = choice?.message ?? {};
     const text = typeof message.content === 'string' ? message.content : '';
@@ -372,6 +392,7 @@ async function parseOpenAiCompletionsResponse(
     if (!payload || payload === '[DONE]') return;
     let chunk: Record<string, unknown>;
     try { chunk = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
+    if (chunk.error && contextOverflowError(chunk)) throw contextOverflowFailure(response);
     if (chunk.usage && typeof chunk.usage === 'object') usage = extractUsage(chunk.usage as Record<string, unknown>) ?? usage;
     const choice = Array.isArray(chunk.choices) ? chunk.choices[0] as Record<string, unknown> | undefined : undefined;
     if (!choice) return;
@@ -426,6 +447,7 @@ async function parseOpenAiResponsesResponse(
 ): Promise<ParsedTurn> {
   const isSse = (response.headers.get('content-type') ?? '').includes('text/event-stream');
   const parsePayload = (data: Record<string, unknown>): ParsedTurn => {
+    if (data.error && contextOverflowError(data)) throw contextOverflowFailure(response);
     let text = '';
     const reasoningBlocks: Array<Record<string, unknown>> = [];
     const toolCalls: ParsedTurn['toolCalls'] = [];
@@ -471,6 +493,7 @@ async function parseOpenAiResponsesResponse(
     let msg: Record<string, unknown>;
     try { msg = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
     const type = String(msg.type ?? eventName);
+    if ((type === 'error' && contextOverflowError(msg)) || (type === 'response.failed' && contextOverflowError(msg.response))) throw contextOverflowFailure(response);
     if (type === 'response.completed' || type === 'response.incomplete') {
       if (msg.response && typeof msg.response === 'object') completedResponse = msg.response as Record<string, unknown>;
     } else if (type === 'response.output_text.delta' && typeof msg.delta === 'string') {
@@ -510,6 +533,7 @@ async function parseGoogleResponse(
   let seq = 0;
 
   const consumeChunk = (data: Record<string, unknown>) => {
+    if (data.error && contextOverflowError(data)) throw contextOverflowFailure(response);
     const candidate = Array.isArray(data.candidates) ? data.candidates[0] as Record<string, unknown> | undefined : undefined;
     if (typeof candidate?.finishReason === 'string' && candidate.finishReason) finish = candidate.finishReason;
     const parts = (candidate?.content as Record<string, unknown> | undefined)?.parts;
@@ -554,7 +578,9 @@ async function parseGoogleResponse(
   } else {
     await readBoundedResponse(response, measurement, (_event, payload) => {
       if (!payload || payload === '[DONE]') return;
-      try { consumeChunk(JSON.parse(payload) as Record<string, unknown>); } catch { /* ignore keepalive */ }
+      let data: Record<string, unknown>;
+      try { data = JSON.parse(payload); } catch { return; /* ignore keepalive */ }
+      if (data) consumeChunk(data);
     });
   }
   const finishReason = finish === 'MAX_TOKENS' ? 'max_tokens' : toolCalls.length ? 'tool_calls' : 'stop';
@@ -635,17 +661,19 @@ function markAnthropicMessageCache(message: Record<string, unknown>): void {
 /** Direct in-process HTTP multi-turn conversation runner for all 5 HTTP LLM protocols.
  * Zero child processes, zero loopback servers, zero global fetch monkey-patching. */
 export function createHttpConversation(options: HttpRunnerOptions) {
-  validateModelOptions(options);
   const connection = modelConnection(options);
   const protocol = connection.protocol;
-  const capacity = resolveModelCapabilities(options);
-  const maxTokens = capacity.maxOutputTokens ?? DEFAULT_MODEL_MAX_TOKENS;
+  const taskKind = options.taskKind ?? 'chat';
+  const maxTokens = options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS;
+  const capacity = options.contextWindow !== undefined && options.outputReserve !== undefined
+    ? {contextWindow: options.contextWindow, outputReserve: options.outputReserve}
+    : resolveTaskBudget({...options, taskKind: taskKind === 'import' ? undefined : taskKind});
   const requestTimeoutMs = options.requestTimeoutMs === undefined ? DEFAULT_MODEL_REQUEST_TIMEOUT_MS : options.requestTimeoutMs;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const maxTurnRetries = Math.max(0, Math.trunc(options.maxTurnRetries ?? DEFAULT_MAX_TURN_RETRIES));
   const retryBaseDelayMs = Math.max(0, Math.trunc(options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS));
   const proactiveCompactionMinChars = Math.max(0, Math.trunc(options.proactiveCompactionMinChars ?? DEFAULT_PROACTIVE_COMPACTION_MIN_CHARS));
-  const budget = createRequestBudget(capacity.contextWindow, maxTokens, protocol);
+  const budget = createRequestBudget(capacity.contextWindow, capacity.outputReserve, protocol);
   const openCodeGo = options.provider === OPENCODE_GO_PROVIDER.id && protocol === OPENCODE_GO_PROVIDER.protocol;
   const {url, headers} = buildEndpointAndHeaders(protocol, connection.baseUrl, options.model!, options, openCodeGo);
 
@@ -872,10 +900,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
 
   const maybeCompactProactively = () => {
     if (messages.length < 4) return;
-    const inputLimit = Math.max(0, capacity.contextWindow - maxTokens);
-    if (inputLimit <= 0) return;
-    const highWatermark = Math.floor(inputLimit * PROACTIVE_COMPACTION_HIGH_RATIO);
-    const lowWatermark = Math.floor(inputLimit * PROACTIVE_COMPACTION_LOW_RATIO);
+    const {target: highWatermark, lowWatermark} = contextWatermarks(capacity.contextWindow, capacity.outputReserve);
     const bodyInputTokens = budget.measureInput(buildRequestBody());
     const messagesInputTokens = budget.measureInput(messages);
     const baseOverhead = Math.max(0, bodyInputTokens - messagesInputTokens);
@@ -888,7 +913,7 @@ export function createHttpConversation(options: HttpRunnerOptions) {
   const sendTurn = async (signal: AbortSignal): Promise<ParsedTurn> => {
     maybeCompactProactively();
     const body = buildRequestBody();
-    if (!budget.fit(body)) {
+    if (!budget.fit(body) && taskKind !== 'chat') {
       throw new AgentProviderError({category: 'permanent', code: 'processing_limit', executionStarted: false}, {source: 'runtime', stage: 'model', code: 'input_too_large'});
     }
 
@@ -927,7 +952,16 @@ export function createHttpConversation(options: HttpRunnerOptions) {
       retryAfterMs !== undefined ? retryAfterMs : Math.min(MAX_INLINE_RETRY_AFTER_MS, retryBaseDelayMs * (2 ** attempt));
 
     let overflowRecovered = false;
-    for (let attempt = 0; ; attempt++) {
+    const shrinkForRetry = () => {
+      if (overflowRecovered) return false;
+      const before = Buffer.byteLength(JSON.stringify(body));
+      // The provider's effective limit may be below the declared window.
+      // Retry once if the request actually shrank, regardless of the estimate.
+      budget.fit(body, Math.floor(budget.measure(body) * 0.75));
+      overflowRecovered = Buffer.byteLength(JSON.stringify(body)) < before;
+      return overflowRecovered;
+    };
+    for (let attempt = 0; ;) {
       let response: Response;
       let measurement: ReturnType<typeof openCodeRequestMeasurement> | undefined;
       let abortRequest: () => void;
@@ -936,28 +970,16 @@ export function createHttpConversation(options: HttpRunnerOptions) {
       } catch (error) {
         const transientNetwork = error instanceof AgentProviderError && error.details.category === 'transient' && error.details.code === 'provider_network';
         if (transientNetwork && attempt < maxTurnRetries && !signal.aborted) {
-          await waitAbortable(retryDelay(attempt), signal);
+          await waitAbortable(retryDelay(attempt++), signal);
           continue;
         }
         throw error;
       }
 
-      if (!response.ok && !overflowRecovered && await isContextOverflow(response)) {
-        overflowRecovered = true;
+      if (!response.ok && await isContextOverflow(response)) {
         await response.body?.cancel().catch(() => undefined);
-        const before = JSON.stringify(body);
-        const target = Math.max(0, Math.floor(budget.measure(body) * 0.75));
-        budget.fit(body, target);
-        if (JSON.stringify(body) !== before && budget.measure(body) <= capacity.contextWindow) {
-          ({response, measurement, abortRequest} = await dispatch(body));
-          if (!response.ok && await isContextOverflow(response)) {
-            const diag = upstreamFailure(response);
-            await response.body?.cancel().catch(() => undefined);
-            throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, diag);
-          }
-        } else {
-          throw new AgentProviderError({category: 'permanent', code: 'processing_limit'}, upstreamFailure(response));
-        }
+        if (shrinkForRetry()) continue;
+        throw contextOverflowFailure(response);
       }
 
       if (response.status >= 300 && response.status < 400) {
@@ -975,14 +997,13 @@ export function createHttpConversation(options: HttpRunnerOptions) {
           (details.retryAfterMs === undefined || details.retryAfterMs <= MAX_INLINE_RETRY_AFTER_MS) &&
           !signal.aborted;
         if (canRetry) {
-          await waitAbortable(retryDelay(attempt, details.retryAfterMs), signal);
+          await waitAbortable(retryDelay(attempt++, details.retryAfterMs), signal);
           continue;
         }
         throw new AgentProviderError(details, diag);
       }
 
       const estimatedInputTokens = budget.measureInput(body);
-      budget.remember(body);
       let emittedDelta = false;
       const emitDelta = options.onTextDelta
         ? (delta: string) => {
@@ -996,16 +1017,23 @@ export function createHttpConversation(options: HttpRunnerOptions) {
         else if (protocol === 'openai-completions') parsed = await parseOpenAiCompletionsResponse(response, measurement, abortRequest, emitDelta);
         else if (protocol === 'openai-responses') parsed = await parseOpenAiResponsesResponse(response, measurement, emitDelta);
         else parsed = await parseGoogleResponse(response, measurement, emitDelta);
+        budget.remember(body);
         updateCalibration(estimatedInputTokens, parsed.usage?.inputTokens);
         return parsed;
       } catch (error) {
         if (signal.aborted) throw signal.reason ?? error;
+        if (error instanceof AgentProviderError && error.diagnostic?.code === 'context_length_exceeded') {
+          if (emittedDelta) {
+            try { options.onTextReset?.(); } catch { /* Observer failure never aborts a run. */ }
+          }
+          if (shrinkForRetry()) continue;
+        }
         if (error instanceof ProviderFailure || error instanceof AgentProviderError || error instanceof AgentTimeoutError || error instanceof AgentResponseError) {
           throw error;
         }
         if (error instanceof Error && error.name === 'TimeoutError') throw new AgentTimeoutError({source: 'http', stage: 'model', code: 'request_timeout'});
         if (attempt < maxTurnRetries && !emittedDelta && !signal.aborted) {
-          await waitAbortable(retryDelay(attempt), signal);
+          await waitAbortable(retryDelay(attempt++), signal);
           continue;
         }
         throw new AgentProviderError({category: 'transient', code: 'provider_network'}, {...errorDiagnostics(error), source: 'http', stage: 'model'});
