@@ -343,6 +343,10 @@ export class PluginCenter {
       if(field.type==='number'?typeof value!=='number'||!Number.isFinite(value):field.type==='boolean'?typeof value!=='boolean':typeof value!=='string')throw new StoreError('Invalid plugin configuration value');
       if(field.type==='number'&&typeof value==='number'){
         if(isCli&&field.id==='maxConcurrency'&&(!Number.isInteger(value)||value<1||value>MAX_CLI_CONCURRENCY))throw new StoreError(`Max concurrency must be an integer between 1 and ${MAX_CLI_CONCURRENCY}`,422);
+        if(isCli&&field.id==='contextWindow'){
+          const {min,max}=MODEL_CONTEXT_WINDOW_LIMITS;
+          if(!Number.isInteger(value)||value<min||value>max)throw new StoreError(`Context window must be an integer between ${min} and ${max}`,400);
+        }
         if(field.min!==undefined&&value<field.min)throw new StoreError(`Configuration value for ${field.id} must be at least ${field.min}`,422);
         if(field.max!==undefined&&value>field.max)throw new StoreError(`Configuration value for ${field.id} must be at most ${field.max}`,422);
         if(field.step===1&&!Number.isInteger(value))throw new StoreError(`Configuration value for ${field.id} must be an integer`,422);

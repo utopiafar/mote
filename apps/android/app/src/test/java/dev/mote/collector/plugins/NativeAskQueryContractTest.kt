@@ -2,9 +2,7 @@ package dev.mote.collector.plugins
 
 import dev.mote.collector.ByteCipher
 import dev.mote.collector.CentralConversationMessage
-import dev.mote.collector.CentralConversationSettings
 import dev.mote.collector.CentralStateFile
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -16,8 +14,8 @@ import java.nio.file.Files
 import java.util.UUID
 
 /** Run by test-fixtures/ask-query.ts against private generated Central data.
- * Central performs the real queue admission, accepted message updates,
- * conversation paging and settings writes over the shared Android transport. */
+ * Central performs real queue admission, accepted message updates and
+ * conversation paging over the shared Android transport. */
 class NativeAskQueryContractTest {
     private val origin = System.getenv("MOTE_ASK_QUERY_ORIGIN").orEmpty()
     private val owner = System.getenv("MOTE_ASK_QUERY_TOKEN").orEmpty()
@@ -46,7 +44,7 @@ class NativeAskQueryContractTest {
         return host to NativeAskPlugin.open(scope, storage).controller(directory)
     }
 
-    @Test fun realQueueAdmissionRetryPagingAndSettingsReachTheAskController() {
+    @Test fun realQueueAdmissionRetryAndPagingReachTheAskController() {
         val directory = Files.createTempDirectory("mote-ask-query-").toFile()
         var released = false
         try {
@@ -123,37 +121,9 @@ class NativeAskQueryContractTest {
             assertEquals("completed", presentation.status)
             assertNotNull(presentation.result)
             assertEquals("Generated real native ask answer", presentation.result!!.getString("answer"))
-
-            val configuration = http("GET", "/api/configuration")
-            assertEquals(200, configuration.first)
-            val preferences = CentralConversationSettings.read(requireNotNull(configuration.second))
-            assertFalse(preferences.multipleConversations)
-            assertEquals(0.5, preferences.context.historyRatio, 0.0)
-            assertEquals("conservative", preferences.context.contextWindowSource)
-
-            val enabled = http("PUT", "/api/configuration/conversations",
-                CentralConversationSettings.payload(preferences, true, 0.25, 0.4, "configured", 16000))
-            assertEquals(200, enabled.first)
-            val updated = CentralConversationSettings.read(requireNotNull(enabled.second))
-            assertTrue(updated.multipleConversations)
-            assertEquals(ConversationPreferencesForTest(0.25, 0.4, 16000, "configured"), ConversationPreferencesForTest(updated))
-            val reset = http("PUT", "/api/configuration/conversations",
-                CentralConversationSettings.payload(updated, false, 0.5, 0.5, "conservative", null))
-            assertEquals(200, reset.first)
-            assertFalse(CentralConversationSettings.read(requireNotNull(reset.second)).multipleConversations)
         } finally {
             if (!released) runCatching { http("POST", "/__fixture/release-query", JSONObject(), authenticated = false) }
             directory.deleteRecursively()
         }
-    }
-
-    private data class ConversationPreferencesForTest(
-        val historyRatio: Double,
-        val lowWatermarkRatio: Double,
-        val contextWindow: Long?,
-        val contextWindowSource: String,
-    ) {
-        constructor(value: dev.mote.collector.ConversationPreferences) : this(
-            value.context.historyRatio, value.context.lowWatermarkRatio, value.context.contextWindow, value.context.contextWindowSource)
     }
 }

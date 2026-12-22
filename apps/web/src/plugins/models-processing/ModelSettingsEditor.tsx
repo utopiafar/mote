@@ -162,6 +162,8 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
         }
         let body: unknown;
         try {
+            if (kind === 'save' && profileId !== undefined && !active.name.trim())
+                throw new Error(moteText("请填写连接名称。"));
             body = kind === 'restore' ? { revision: active.snapshot.revision } : { ...modelSettingsRequest(active.snapshot, active.draft), ...(kind === 'save' && profileId !== undefined ? { name: active.name.trim() } : {}) };
             if (kind === 'test' && !active.draft.model.trim())
                 throw new Error(moteText("填写模型名称后才能测试连接。"));
@@ -238,7 +240,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
       {error && <p className="notice error" role="alert">{error}</p>}
       {conflict && <button className="button subtle" disabled={busy} onClick={reread}><RotateCcw size={15}/>{moteText("重新读取并还原草稿")}</button>}
       {!active && !loading && <button className="button subtle" onClick={() => setReload(n => n + 1)}>{moteText("重新读取模型设置")}</button>}
-      {active && draft && <form onSubmit={e => { e.preventDefault(); void run('save'); }}>
+      {active && draft && <form noValidate onSubmit={e => { e.preventDefault(); void run('save'); }}>
         <fieldset className="model-settings-fields" disabled={busy}>
           <div className="preference-grid">
             {profileId !== undefined && <label className="preference-field">{moteText("连接名称")}<input aria-label={moteText("连接名称")} maxLength={100} required value={active.name} onChange={e => setState({ ...active, name: e.target.value })}/></label>}

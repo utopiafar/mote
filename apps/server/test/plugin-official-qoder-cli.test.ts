@@ -10,6 +10,7 @@ import {officialPluginLocalDirectory, pluginManifestSchema} from '../src/plugin-
 import {cliDriverFromModule, isAgentRuntimeCapability} from '../src/plugins/service-plugin-loader.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import type {PluginInstanceView} from '@mote/shared';
 import type {ModelSettingsView, ModelTestResult} from '@mote/shared/models';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -393,17 +394,24 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   }, 'logged-out probe rejection');
 
   // 3. Reconfigure with logged-in fake qodercli, check -> ready, then enable!
-  const latestView = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
-  const currentInst = latestView.json.instances.find(i => i.id === blockedInst.id)!;
-  const updated = await api<{id: string; revision: number}>('PATCH', `/api/plugin-instances/${currentInst.id}`, {
+  const latestView = await api<{instances: PluginInstanceView[]}>('GET', '/api/plugins');
+  let updatedInst = latestView.json.instances.find(i => i.id === blockedInst.id)!;
+  const updateWindow = (contextWindow?: number | '') => api<PluginInstanceView>('PATCH', `/api/plugin-instances/${updatedInst.id}`, {
     name: '本机 Qoder CLI',
     scope: 'default',
-    configuration: {executable: fakeLoggedInCli, maxConcurrency: 2},
-    expectedRevision: currentInst.revision,
+    configuration: {executable: fakeLoggedInCli, maxConcurrency: 2, contextWindow},
+    expectedRevision: updatedInst.revision,
     operationId: randomUUID(),
   });
-  assert.equal(updated.status, 200);
-  const updatedInst = updated.json;
+  for (const value of [100, 4095, 10_000_001, -5, 1.5, 160_000.5]) {
+    assert.equal((await updateWindow(value)).status, 400, `reject contextWindow=${value}`);
+  }
+  for (const value of [160_000, 4096, '', 10_000_000, undefined] as const) {
+    const updated = await updateWindow(value);
+    assert.equal(updated.status, 200, `accept contextWindow=${value}`);
+    updatedInst = updated.json;
+    assert.equal(updatedInst.configuration.contextWindow, value === '' ? undefined : value);
+  }
 
   await api('POST', `/api/plugin-instances/${updatedInst.id}/check`, {
     expectedRevision: updatedInst.revision,
