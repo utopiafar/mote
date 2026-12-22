@@ -14,6 +14,7 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.BufferedSink
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
@@ -95,10 +96,17 @@ object SyncHttpClient {
         callTimeoutMs: Long? = null,
         collectorSending: Boolean = false,
         maxResponseBytes: Int? = null,
+        bodyFile: File? = null,
     ): Call {
-        val bytes = body ?: if (method in setOf("POST", "PUT", "PATCH")) ByteArray(0) else null
+        require(bodyFile == null || body == null)
+        val requestBody = when {
+            bodyFile != null -> MeteredFileBody(bodyFile, contentType, meterUpload)
+            body != null || method in setOf("POST", "PUT", "PATCH") ->
+                MeteredRequestBody(body ?: ByteArray(0), contentType, meterUpload)
+            else -> null
+        }
         val request = Request.Builder().url(url)
-            .method(method, bytes?.let { MeteredRequestBody(it, contentType, meterUpload) })
+            .method(method, requestBody)
             .tag(Options::class.java, Options(collectorSending, maxResponseBytes))
             .apply { headers.forEach { (name, value) -> header(name, value) } }
             .build()
@@ -198,6 +206,27 @@ object SyncHttpClient {
     ): Pair<Int, ByteArray?> = newCall("PUT", url, headers, body, contentType, meterUpload = true,
         collectorSending = true, maxResponseBytes = maxResponseBytes).execute().use { response ->
         response.code to response.body?.let { readAllBounded(it.byteStream(), maxResponseBytes) }
+    }
+}
+
+/** Reopen the immutable blob for each LAN/origin attempt. Never buffer an entire file. */
+private class MeteredFileBody(
+    private val file: File, contentType: String?, private val meter: Boolean,
+) : RequestBody() {
+    private val mediaType = contentType?.toMediaTypeOrNull()
+    override fun contentType() = mediaType
+    override fun contentLength(): Long = file.length()
+    override fun writeTo(sink: BufferedSink) {
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                TransferRequestGuard.check()
+                val count = input.read(buffer)
+                if (count < 0) break
+                sink.write(buffer, 0, count)
+                if (meter) UploadMeter.add(count.toLong())
+            }
+        }
     }
 }
 

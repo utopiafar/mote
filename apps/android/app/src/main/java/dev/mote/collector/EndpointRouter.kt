@@ -37,9 +37,19 @@ class EndpointRouter(
         if (!force && previous != null && clock() - previous.refreshedAt < REFRESH_MIN_MS) return
         if (previous == null) routes = null
         val result = discover(origin, token) ?: return
+        learn(origin, network, result)
+    }
+
+    internal fun currentWifi(): Long? = wifiNetwork()
+
+    /** A batch can supply discovery data, but only for the Wi-Fi that issued the request. */
+    internal fun learn(configuredBaseUrl: String, network: Long?, result: Endpoints) {
+        if (network == null) return
+        val origin = configuredBaseUrl.toHttpUrl().toString().trimEnd('/')
         val urls = result.lanUrls.filter(::isRfc1918LanUrl).map { it.trimEnd('/') }.distinct().take(MAX_CANDIDATES)
         synchronized(this) {
             if (wifiNetwork() != network) return
+            val previous = routes?.takeIf { it.origin == origin && it.network == network }
             val updated = Routes(origin, network, result.copy(lanUrls = urls), clock())
             if (previous != null) {
                 updated.cooldown.putAll(previous.cooldown.filter { it.key in urls && it.value > clock() })
