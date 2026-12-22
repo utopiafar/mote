@@ -21,7 +21,7 @@ object LocalDataFormat {
         check(directory.isDirectory || directory.mkdirs())
         FileOutputStream(marker).use { it.write(VERSION.toString().toByteArray()); it.fd.sync() }
     }
-    fun requireCurrent(context: Context) {
+    @Synchronized fun requireCurrent(context: Context) {
         val directory = context.applicationContext.noBackupFilesDir
         val hasConfiguration = context.applicationContext.getSharedPreferences("mote", Context.MODE_PRIVATE).all.isNotEmpty()
         requireCurrent(directory, hasConfiguration, FRAMEWORK_FILES)

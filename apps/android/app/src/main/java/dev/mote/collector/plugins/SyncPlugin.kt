@@ -54,6 +54,7 @@ internal class SyncPlugin private constructor(
          * returns the same owner instead of creating a second queue/status producer. */
         fun start(context: Context, host: NativeAppRuntime): SyncPlugin = synchronized(this) {
             instance?.let { return it }
+            LocalDataFormat.requireCurrent(context)
             val identity = PluginInstanceIdentity("mote.durable-upload", "builtin:mote.durable-upload", "mote.durable-upload")
             val descriptor = PluginInstanceDescriptor(
                 identity,

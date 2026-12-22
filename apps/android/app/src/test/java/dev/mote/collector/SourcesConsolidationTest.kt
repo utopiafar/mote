@@ -31,6 +31,7 @@ class SourcesConsolidationTest {
         app = RuntimeEnvironment.getApplication() as MoteApplication
         MoteI18n.initialize(app)
         if (runCatching { NativeUiPacks.registry.theme() }.isFailure) NativeUiPacks.initialize(app)
+        LocalDataFormat.requireCurrent(app)
         transport = SyncPlugin.start(app, app.pluginHost)
     }
 
