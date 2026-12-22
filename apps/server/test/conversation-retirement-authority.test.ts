@@ -47,7 +47,7 @@ test('strict selected history preserves its scope after partial and complete ord
 test('ordinary receipts are transactional, exact to turn and run, body-free, and survive SQLite backup',async t=>{
  const {node,add,query,ids}=await fixture(t),id=await add();ids([id]);
  const first=await query({question:'Generated receipt question'});assert.equal(first.statusCode,200,first.body);const conversationId=first.json().conversationId,db=node.store.db,conversations=node.conversations;
- const before=conversations.get(conversationId);db.exec("CREATE TRIGGER generated_delete_failure BEFORE DELETE ON captures BEGIN SELECT RAISE(ABORT,'generated deletion rollback'); END");
+ const before=conversations.get(conversationId);db.exec("CREATE TRIGGER generated_delete_failure BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT,'generated deletion rollback'); END");
  assert.throws(()=>node.store.delete(id),/generated deletion rollback/);assert.deepEqual(conversations.get(conversationId),before);assert.equal(db.prepare('SELECT count(*) n FROM conversation_retired_roots').get()!.n,0);
  db.exec('DROP TRIGGER generated_delete_failure');node.store.delete(id);node.store.delete(id);
  assert.equal(db.prepare('SELECT count(*) n FROM conversation_retired_roots').get()!.n,1);assert.equal(db.prepare('SELECT count(*) n FROM conversation_retired_turn_roots').get()!.n,1);
@@ -69,7 +69,7 @@ test('mixed ordinary, missing, revoked and explicitly forgotten roots never beco
  assert.equal(reader.contextDependenciesAllowed(snapshot.evidenceDependencies.ids,undefined,true,proofs),true);
  assert.equal(reader.contextDependenciesAllowed(snapshot.evidenceDependencies.ids,new EvidenceExposurePolicy([{sourceKind:'note',allow:false}]),true,proofs),false,'current exposure restriction applies to the stored identity scope');
  assert.equal(reader.contextDependenciesAllowed([...snapshot.evidenceDependencies.ids,randomUUID()],undefined,true,proofs),false,'one valid ordinary root never excuses an unknown root');
- node.store.db.prepare('DELETE FROM captures WHERE id=?').run(b);
+ node.store.db.prepare('DELETE FROM items WHERE id=?').run(b);
  const count=seen.length;await assert.rejects(withFixtureOwnerModelWork(node,()=>node.featureServices.queryAgent({question:'Missing is not an ordinary receipt',conversation:conversations.context(current)})),/context|permitted|restricted/i);assert.equal(seen.length,count);
  node.store.invalidateConversationAnswers([b],true);assert.ok(conversations.get(conversationId).turns[0].evidenceDeleted);assert.doesNotMatch(JSON.stringify(conversations.context(conversations.get(conversationId))),/GENERATED SAVED/);
 });

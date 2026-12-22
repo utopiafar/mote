@@ -19,7 +19,7 @@ test('current owner messages update then cancel their exact successful Mote even
  assert.deepEqual(f.calls.map(call=>call.input.kind),['calendar.create','calendar.update','calendar.cancel']);assert.ok(f.calls.slice(1).every(call=>call.input.externalId===original.externalId));assert.equal(new Set(f.calls.map(call=>call.operationId)).size,3);
  const duplicate=await f.api('POST','/api/conversations/messages',cancel.payload);assert.equal(duplicate.statusCode,202,duplicate.body);assert.equal(duplicate.json().id,cancelled.id);await f.restart();assert.equal(f.node.actions.get(updateId).status,'succeeded');assert.equal(f.node.actions.get(cancelId).status,'succeeded');assert.equal(f.calls.length,3);
  const page=await f.api('GET',`/api/conversations/${f.conversationId}?anchor=${cancelled.id}&limit=1`);assert.equal(page.statusCode,200,page.body);assert.deepEqual(page.json().turns.find((turn:{id:string})=>turn.id===cancelled.id).result.currentAction,{id:cancelId,kind:'calendar.cancel'});
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,0);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,0);
 });
 
 test('a real original-event version change after the Host offer rejects the late owner update before any provider write',{timeout:30000},async t=>{

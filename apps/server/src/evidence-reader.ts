@@ -1,11 +1,12 @@
-import {openingMemoryLead} from './opening-memory.js';
+import {isDeepStrictEqual} from 'node:util';
+import {openingMemoryLead,openingMemoryStandingIndexEntry} from './opening-memory.js';
 import {retiredConversationRoot} from './conversation-retention.js';
 import type {StatementSync} from 'node:sqlite';
 import {z} from 'zod';
 import {materialDependencyStatus,type MaterialInputPin} from './material-readiness.js';
 import {scopeRecord,scopeRecords,withinEvidenceScope} from './evidence-scope-record.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,attributionContextSchema,sourceContentTime,sourceContextPins,parseEvidenceRef,evidenceRefId,formatEvidenceRef,formatArtifactRef,parseArtifactRef,sourceItemKinds,sourceTextFormat,decodeSourceText,codingMessageBodySegments,moteConversationSourceId,type AttributionContext,type SourceContextDeclaration,type CaptureRecord,type QueryScope} from '@mote/shared';
-import {ContextToolError,createFactAnchorScope,episodeMemberReadKind,type ContextReader} from '@mote/agent';
+import {ContextToolError,createFactAnchorScope,episodeMemberReadKind,type ContextReader,type OpeningStandingIndexEntry,type QueryInput} from '@mote/agent';
 import {ContextReadService} from './context-read-service.js';
 import {captureMemoryFunnelInput,createCaptureMemoryFunnel,isSystemInterface} from './capture-memory-funnel.js';
 import {isSystemScreenshotSurface} from './screenshot-ocr-policy.js';
@@ -771,11 +772,17 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(this.materials)this.materials.withReadMetadata(check);
     else check();
   }
-  /** Opening leads are saved with accepted queries. Recheck them before each
-   * model boundary so a correction cannot replay an obsolete interpretation. */
-  currentMemoryLeadsAllowed(leads:NonNullable<import('@mote/agent').QueryInput['openingMemories']>,asOf?:string,ownerChatScope?:Range){
-    if(!leads.length)return true;
-    const ids=leads.map(lead=>lead.id);
+  currentMemoryLeadsAllowed(leads:NonNullable<QueryInput['openingMemories']>,asOf?:string,ownerChatScope?:Range){
+    return this.currentOpeningCardsAllowed(leads,openingMemoryLead,asOf,ownerChatScope);
+  }
+  currentStandingIndexAllowed(entries:OpeningStandingIndexEntry[],asOf?:string,ownerChatScope?:Range){
+    return this.currentOpeningCardsAllowed(entries,openingMemoryStandingIndexEntry,asOf,ownerChatScope);
+  }
+  /** Recheck the exact disclosed projection and current visibility in batches
+   * before model use and publication, including for saved queries. */
+  private currentOpeningCardsAllowed<T extends {id:string}>(entries:T[],project:(card:Memory)=>T|undefined,asOf?:string,ownerChatScope?:Range){
+    if(!entries.length)return true;
+    const ids=entries.map(entry=>entry.id);
     const cards=this.memories.getMany(ids,{...ownerChatScope,status:'published',asOf,excludeWithdrawn:true});
     const visible=this.memoryCatalogCandidates([...cards.values()],ownerChatScope??{},ownerChatScope!==undefined);
     if(visible.length!==cards.size)return false;
@@ -786,15 +793,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       LEFT JOIN item_chunks chunk ON chunk.id=d.target_id
       CROSS JOIN items c ON c.id=coalesce(chunk.item_id,d.target_id) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
       WHERE c.privacy_excluded=1 LIMIT 1`).get(JSON.stringify(ids)))return false;
-    return leads.every(lead=>{
-      const memory=cards.get(lead.id);
-      if(!memory)return false;
-      const current=openingMemoryLead(memory);
-      return current!==undefined&&current.title===lead.title&&current.statement===lead.statement&&
-        current.uncertainty===lead.uncertainty&&current.status===lead.status&&current.contextPriority===lead.contextPriority&&
-        current.tier===lead.tier&&current.createdAt===lead.createdAt&&current.validFrom===lead.validFrom&&current.validUntil===lead.validUntil&&
-        JSON.stringify(current.admission)===JSON.stringify(lead.admission)&&
-        (!memory.supersededBy||Date.parse(memory.supersededAt??'')>Date.now());
+    return entries.every(entry=>{
+      const memory=cards.get(entry.id);
+      return memory!==undefined&&(!memory.supersededBy||Date.parse(memory.supersededAt??'')>Date.now())&&
+        isDeepStrictEqual(project(memory),entry);
     });
   }
   /** Final synchronous fence for lists assembled across asynchronous reads. */

@@ -128,7 +128,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     const emptySelection=(scope.evidenceIds?.length===0||sourceIds?.length===0)&&!historicalSelection;
     const preparedScope=emptySelection?{...scope,evidenceIds:undefined}:scope;
     const toolSelection=materialOnly?['material_read','evidence']:emptySelection?[]:undefined;
-    const preliminary:QueryInput={question,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),contextTime,language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,directImages,openingMemories:opening.leads};
+    const preliminary:QueryInput={question,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),contextTime,language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,directImages,openingMemories:opening.leads,openingStandingIndex:opening.standingIndex};
     const seeds=scope.evidenceIds!==undefined?selectedRecords.map(record=>originalEvidenceReceipt(record,0,12000,scope.timeZone)):[];
     const assembled=assembleHostContext(preliminary,seeds,modelBudget.maxTokens);
     const budget=calculateContextBudget({contextWindow:modelBudget.contextWindow,outputLimit:modelBudget.maxTokens,outputReserveTokens:modelBudget.outputReserve,
@@ -142,6 +142,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
         contextWindow:budget.contextWindow,maxTokens:budget.outputLimit,outputReserve:budget.outputReserve,
         systemTokens:budget.reserves.system,toolSchemaTokens:budget.reserves.tools,currentInputTokens:budget.reserves.currentInput,
         toolReserveTokens:budget.reserves.toolReserve,totalTokens:budget.request.total,inputBudget:budget.request.inputBudget,overflow:budget.request.overflow,
+        standingIndexCount:opening.standingIndex?.entries.length??0,standingIndexTokens:opening.standingIndex?estimateSerializedTokens(opening.standingIndex).tokens:0,
         standingLeadCount,ordinaryLeadCount:opening.leads.length-standingLeadCount,leadsTokens:estimateSerializedTokens(opening.leads).tokens,
       }},'warn');
       throw Object.assign(new StoreError('Current input or required reserves exceed the context budget',413),{diagnostic:{source:'runtime',stage:'validation',code:'contextWindowExceeded'}});
@@ -159,10 +160,10 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     },{signal,commit,restoreOnly:restoreBeforeSeq!==undefined},budget);
     // Empty product selections must still answer the owner's text, but cannot
     // expose archive tools or seed the agent's nonempty extraction session.
-    const prepared:QueryInput={traceContext:{operationId:work.operationId},language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,question,modelBudget,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?{historicalSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),...(selectedRecords.length?{processingEvidence:Object.fromEntries(selectedRecords.map(record=>[record.id,memoryEvidenceFingerprint(record)]))}:{}),contextTime,modelProfileId:profile.id,modelOverride:model,directImages,openingMemories:opening.leads,contextEvidenceDependencies:{...opening.evidenceDependencies,ids:[...new Set([...opening.evidenceDependencies.ids,...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[])])]},...(conversation?{conversation}:{})};
+    const prepared:QueryInput={traceContext:{operationId:work.operationId},language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,question,modelBudget,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?{historicalSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),...(selectedRecords.length?{processingEvidence:Object.fromEntries(selectedRecords.map(record=>[record.id,memoryEvidenceFingerprint(record)]))}:{}),contextTime,modelProfileId:profile.id,modelOverride:model,directImages,openingMemories:opening.leads,openingStandingIndex:opening.standingIndex,contextEvidenceDependencies:{...opening.evidenceDependencies,ids:[...new Set([...opening.evidenceDependencies.ids,...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[])])]},...(conversation?{conversation}:{})};
     commit(()=>{
       assertModelEvidence(prepared);
-      runStore.recordEvidence(work.id,[...opening.leads.map(memory=>memory.id),...(conversation?.historyContext?.evidenceDependencies.ids??conversation?.evidenceDependencies?.ids??[]),...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[]),...directImages.map(image=>image.id)]);
+      runStore.recordEvidence(work.id,[...opening.leads.map(memory=>memory.id),...(opening.standingIndex?.entries.map(entry=>entry.id)??[]),...(conversation?.historyContext?.evidenceDependencies.ids??conversation?.evidenceDependencies?.ids??[]),...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[]),...directImages.map(image=>image.id)]);
       runStore.savePayload(work.id,{...saved,prepared,...(historyBeforeSeq===undefined?{}:{historyBeforeSeq}),configurationFingerprint:modelConfiguration(profile.id,{...profile.settings,model},modelSettings.view().revision).fingerprint});
     });
     return {...prepared,signal,onProgress};

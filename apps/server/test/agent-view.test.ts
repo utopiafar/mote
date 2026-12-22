@@ -27,14 +27,17 @@ test('activity-owned Agent view preview shares the envelope, keeps scope, pages 
  const app=Fastify(),calls:unknown[]=[];
  const record={id:'generated-evidence',capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',ocrText:'A'.repeat(4000)+'B'.repeat(4000)+'C'};
  const memory={id:'generated-memory',title:'Generated lead',statement:'Generated statement',uncertainty:'Generated uncertainty',createdAt:'2026-10-01T00:00:00Z',status:'published',tier:'consolidated'};
- const reader={memories:async(args:Record<string,unknown>)=>{calls.push(args);return {items:[memory],nextCursor:null,...(args.includeEvidence?{sourceSpans:[{record,offset:4000,length:20}]}:{})};},sourceItems:async()=>({items:[record],nextCursor:null}),evidence:async(args:Record<string,unknown>)=>{calls.push(args);return args.deviceId==='other'?[]:[record];},contextTools:()=>[]} as unknown as ContextReader;
+ const overflow={...memory,id:'generated-oversized',contextPriority:'standing',evidenceIds:[record.id],statement:'Generated details. '.repeat(1000),admission:{layer:'memory',scope:'Only here',attribution:'observed'}};
+ const reader={memories:async(args:Record<string,unknown>)=>{calls.push(args);return {items:args.contextPriority?[overflow]:[memory],nextCursor:null,...(args.includeEvidence?{sourceSpans:[{record,offset:4000,length:20}]}:{})};},sourceItems:async()=>({items:[record],nextCursor:null}),evidence:async(args:Record<string,unknown>)=>{calls.push(args);return args.deviceId==='other'?[]:[record];},contextTools:()=>[]} as unknown as ContextReader;
  const diagnostics={snapshot:()=>({lastSeq:0,agentTrace:{enabled:false}}),events:()=>({items:[],nextSeq:0,oldestSeq:null})} as unknown as import('../src/diagnostics.js').ServerDiagnostics;
  try{
   registerAgentViewRoutes(app,{archiveReader:reader,diagnostics,evidenceReader:{artifact:()=>undefined}});
   const input={question:'Generated question',deviceId:'fixture',after:'2026-09-30T00:00:00Z',before:'2026-10-02T00:00:00Z',timeZone:'Asia/Shanghai'};
   const response=await app.inject({method:'POST',url:'/api/agent-view/startup',payload:input});assert.equal(response.statusCode,200,response.body);
   const preview=response.json();assert.equal(preview.modelCalls,0);assert.equal(preview.context.untrustedMemoryLeads.length,1);assert.equal(preview.context.untrustedMemoryLeads[0].statement,memory.statement);
-  assert.deepEqual(preview.context,buildContextEnvelope({...input,contextTime:preview.context.currentTime,openingMemories:preview.context.untrustedMemoryLeads},[]));
+  const openingStandingIndex={total:1,inlineCount:0,omittedCount:0,entries:[{id:overflow.id,title:overflow.title,tier:'consolidated' as const,createdAt:overflow.createdAt,scope:'Only here',attribution:'observed' as const}]};
+  assert.deepEqual(preview.context,buildContextEnvelope({...input,contextTime:preview.context.currentTime,openingMemories:preview.context.untrustedMemoryLeads,openingStandingIndex},[]));
+  assert.doesNotMatch(JSON.stringify(preview.context),/Generated details/);
   assert.ok(calls.every((c:any)=>c.deviceId==='fixture'&&c.after===input.after&&c.before===input.before));
   const text=await app.inject('/api/agent-view/evidence?id=generated-evidence&deviceId=fixture&offset=4000&length=4000');assert.equal(text.statusCode,200);assert.equal(text.json().items[0].ocrText,'B'.repeat(4000));assert.equal(text.json().items[0].textRange.nextOffset,8000);
   assert.deepEqual((await app.inject('/api/agent-view/evidence?id=generated-evidence&deviceId=other')).json().items,[]);

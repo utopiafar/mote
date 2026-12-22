@@ -42,7 +42,14 @@ async function fixture(t:import('node:test').TestContext){
     if(control.invalidQuote)values=values.map(value=>({...value,evidence:[{id,quote:'This generated quote does not exist in the source.'}]}));
     if(input.traceContext?.phase==='extract')await control.duringExtract?.(input);
     const range=input.evidenceRanges?.find(range=>range.id===id),quote=range?evidence.ocrText.slice(range.offset,range.offset+Math.min(range.length,120)):evidence.ocrText.slice(0,120);
-    return fixtureMemoryWorkResult(input,{answer:JSON.stringify(understanding(input)?{summary:'Generated bounded conversation interpretation',evidence:[{id,quote,offset:range?.offset??0}],workRecords:[],events:[],memoryCandidates:control.emptyResults?[]:values,actionCues:[]}:{memories:control.emptyResults?[]:values}),citations:[{id,capturedAt:evidence.capturedAt,appName:evidence.appName,excerpt:''}],trace:[],runId:randomUUID()});
+    const generated=fixtureMemoryWorkResult(input,{answer:JSON.stringify(understanding(input)?{summary:'Generated bounded conversation interpretation',evidence:[{id,quote,offset:range?.offset??0}],workRecords:[],events:[],memoryCandidates:control.emptyResults?[]:values,actionCues:[]}:{memories:control.emptyResults?[]:values}),citations:[{id,capturedAt:evidence.capturedAt,appName:evidence.appName,excerpt:''}],trace:[],runId:randomUUID()});
+    if(control.invalidQuote){
+      // The agent repairs schema and quote failures within the same model
+      // session. Exercise the host callback before returning a failed repair.
+      const problem=await input.validateOutput!({...generated,runId:randomUUID()});
+      assert.equal(problem?.code,'quote_not_found');
+    }
+    return generated;
   }}};
   node=await buildApp(config,dependencies);await node.app.ready();await authorizeFixtureModels(node);
   const configure=async(recipes:typeof personal[]|null,sourceId?:string)=>{
@@ -82,8 +89,9 @@ for(const selected of [personal,SINGLE_PASS_PERSONAL_RECIPE])for(const empty of 
   assert.equal(receipt.reviewRunId===undefined,direct);
   if(direct)assert.equal(receipt.validation,'host-evidence@1');
   const task=prepareTaskContext(f.calls[0]);assert.equal(task.id,'extraction');assert.equal(task.skill?.id,'memory-strategy');assert.equal(task.profile.retrieval,'evidence');
+  for(const call of f.calls)assert.match(call.question,/Use contextPriority:"standing" sparingly/);
   if(direct)assert.match(f.calls[0].question,/without an additional independent semantic review/);
-  const reviewPhases=f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs p JOIN memory_batches b ON b.id=p.batch_id WHERE b.job_id=? AND p.phase='review'").get(job.id)!.n;
+  const reviewPhases=f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND (kind='memory.phase' OR kind LIKE 'memory.phase.%') AND json_extract(input,'$.phase')='review' AND state='succeeded'").get('memory:'+job.id)!.n;
   assert.equal(reviewPhases,direct?0:1,'direct extraction does not manufacture an independent review checkpoint');
   assert.equal(job.memoryIds.length,empty?0:1);
   if(!empty){
@@ -127,7 +135,8 @@ for(const selected of [personal,SINGLE_PASS_PERSONAL_RECIPE])test(`${selected.id
   await f.add('generated-invalid','original');await f.publish();await f.run();
   const job=f.jobs()[0];assert.equal(job.status,'failed');assert.equal(job.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);
   assert.ok(job.batches[0].validationFailures?.some(value=>value.code==='quote_not_found'&&value.phase==='extract'));
-  assert.equal(f.count('extract'),2,'the existing bounded extraction repair budget stays intact');assert.equal(f.count('review'),0);
+  assert.equal(new Set(job.batches[0].validationFailures?.filter(value=>value.code==='quote_not_found').map(value=>value.runId)).size,2,'the invalid answer and its failed in-session repair are both rejected');
+  assert.equal(f.count('extract'),1,'ordinary validation failures cannot start a second extraction session');assert.equal(f.count('review'),0);
   assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
 
@@ -238,7 +247,7 @@ test('unavailable selected definitions preserve their pinned receipt and do not 
   assert.equal(f.count('extract'),1);assert.equal(f.count('review'),1);
   const view=f.node.memoryRecipeSettings.view();assert.equal(view.items.find(i=>i.binding.recipe.id===custom.id)!.available,false);
   const scope=memoryRecipeScope(view.items.find(i=>i.binding.recipe.id===custom.id)!.binding);
-  const pending=f.node.store.db.prepare('SELECT job_id,error FROM material_memory_requests WHERE scope=?').get(scope);
+  const pending=f.node.store.db.prepare("SELECT json_extract(metadata_json,'$.job_id') AS job_id,json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND json_extract(metadata_json,'$.scope')=?").get(scope);
   assert.equal(pending!.job_id,null);assert.equal(pending!.error,'memory_enqueue_failed');
   assert.equal(f.jobs().length,1,'no fallback policy is silently substituted');
 });
@@ -284,20 +293,20 @@ test('enablement and revocation commit atomically and query agent credentials ca
   const credential=await readAgentCredential(f.node.connections);
   for(const method of ['GET','PUT'] as const){const response=await f.node.app.inject({method,url:'/api/memory-recipe-settings',headers:{authorization:'Bearer '+credential.token},...(method==='PUT'?{payload:{recipes:[]}}:{})});assert.equal(response.statusCode,403);}
   f.node.store.logicalBytes();
-  assert.ok(f.node.store.tableBytes('memory_recipe_settings')>0);
-  await f.publish();assert.ok(f.node.store.tableBytes('material_memory_requests')>0);
+  assert.ok(f.node.store.tableBytes('memory_control_state')>0);
+  await f.publish();assert.ok(f.node.store.tableBytes('pipeline_work_queue')>0);
 });
 
 test('current defaults and source inheritance preserve denied receipts across restart; empty persisted selections are rejected',async t=>{
   const f=await fixture(t);f.source('diary');f.source('inherited');
   const pinned=f.node.memoryRecipeSettings.selection()[0];assert.equal(pinned.recipe.id,SINGLE_PASS_PERSONAL_RECIPE.id);assert.equal(pinned.recipe.version,'1');
   await f.add('diary','denied');f.node.store.db.prepare("UPDATE memory_input_authorizations SET authorized=0 WHERE source_id='diary'").run();
-  f.node.store.db.prepare("UPDATE memory_recipe_settings SET json='[]' WHERE id='default'").run();
-  f.node.store.db.prepare("INSERT INTO memory_recipe_settings VALUES('source:inherited','inherited','[]')").run();
+  f.node.store.db.prepare("UPDATE memory_control_state SET metadata_json='[]' WHERE id='mrs:default'").run();
+  f.node.store.db.prepare("INSERT INTO memory_control_state(id,item_id,kind,metadata_json,created_at,updated_at) VALUES('mrs:source:inherited','inherited','memory_recipe_setting','[]',datetime('now'),datetime('now'))").run();
   assert.throws(()=>f.node.memoryRecipeSettings.selection());
-  f.node.store.db.prepare("UPDATE memory_recipe_settings SET json=? WHERE id='default'").run(JSON.stringify([pinned]));
+  f.node.store.db.prepare("UPDATE memory_control_state SET metadata_json=? WHERE id='mrs:default'").run(JSON.stringify([pinned]));
   assert.throws(()=>f.node.memoryRecipeSettings.selection('inherited'));
-  f.node.store.db.prepare("DELETE FROM memory_recipe_settings WHERE id='source:inherited'").run();
+  f.node.store.db.prepare("DELETE FROM memory_control_state WHERE id='mrs:source:inherited'").run();
   await f.restart();
   assert.deepEqual(f.node.memoryRecipeSettings.selection(),[pinned]);
   assert.equal(f.node.memoryRecipeSettings.view().items[0].available,true,'restart preserves the current pinned personal component definitions');

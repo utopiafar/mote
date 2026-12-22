@@ -950,8 +950,11 @@ export function onMemoryJobChanged(db:DatabaseSync,jobId:string,status:string):v
 
 /** Explicit replacement for `memory_phase_job_deleted` trigger. */
 export function onExecutionJobsDeleted(db:DatabaseSync,stepIds:readonly string[]):void{
-  if(!stepIds.length||!hasTable(db,'memory_phase_drafts'))return;
-  db.prepare("DELETE FROM memory_phase_drafts WHERE +kind='memory_phase_output' AND id IN (SELECT 'mpo:'||value FROM json_each(?))").run(JSON.stringify([...new Set(stepIds)]));
+  if(!stepIds.length)return;
+  const ids=JSON.stringify([...new Set(stepIds)]);
+  if(hasTable(db,'memory_phase_drafts'))db.prepare("DELETE FROM memory_phase_drafts WHERE +kind='memory_phase_output' AND id IN (SELECT 'mpo:'||value FROM json_each(?))").run(ids);
+  if(stepIds.some(id=>id.startsWith('lifecycle:'))&&hasTable(db,'memory_control_state'))
+    db.prepare("DELETE FROM memory_control_state WHERE kind='mem_int_delivery' AND content_text IN (SELECT value FROM json_each(?))").run(ids);
 }
 
 /** Explicit replacement for `memory_phase_late_insert` trigger. */

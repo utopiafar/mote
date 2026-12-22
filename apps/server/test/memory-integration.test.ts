@@ -67,6 +67,61 @@ async function fixture(t:any,capacity?:{contextWindow:number;maxTokens:number}){
  return {get node(){return node;},control,calls,add,api,queue,pins,async restart(changed=false){let selectedManifest=connectorManifest;if(changed){const selectedModule=join(directory,'changed-integrator.mjs');writeFileSync(selectedModule,readFileSync(modulePath,'utf8').replace('GENERATED_INTEGRATOR_1','Changed without a version'));selectedManifest=(await import(pathToFileURL(selectedModule).href)).default;}await node.app.close();node=await buildApp(config,{...nodeDependencies,connectorManifests:[selectedManifest]});await node.app.ready();},products:()=>node.memories.list().map(m=>node.memories.get(m.id)).filter(m=>m.tier==='consolidated'),view:()=>node.lifecycle.view().extensions.find(e=>e.id==='consolidation')!};
 }
 
+test('episode events and pending consolidation survive full app restarts without replaying success',async t=>{
+ const f=await fixture(t);
+ await f.api('PUT','/api/memory-integration-settings',{recipe:ref('base')});
+ const {products}=await f.add('generated-journal');
+ const rows=()=>f.node.store.db.prepare('SELECT rowid,* FROM memory_events ORDER BY rowid').all();
+ const saved=rows(),before=f.view();
+ assert.ok(saved.some(row=>row.revision==='memory'&&row.item_id===products[0].id));
+ assert.ok(before.pendingChanges>0);
+ await f.restart();
+ assert.deepEqual(rows(),saved);
+ assert.equal(f.view().pendingChanges,before.pendingChanges);
+ assert.equal(f.view().cursor,before.cursor);
+ const settings=f.node.lifecycle.settings();
+ settings.consolidation.enabled=true;
+ await f.node.lifecycle.save({revision:f.node.configService.revision,settings});
+ await f.node.lifecycle.tick();
+ assert.equal(f.view().error,undefined);
+ assert.equal(f.view().pendingChanges,0);
+ assert.deepEqual(f.products().map(card=>card.relatedMemoryIds),[[products[0].id]]);
+ const through=f.view().cursor,calls=f.calls.length;
+ assert.ok(through>before.cursor);
+ await f.restart();await f.node.lifecycle.tick();
+ assert.equal(f.view().cursor,through);
+ assert.equal(f.calls.length,calls);
+});
+
+test('a replaced event journal recovers both persisted offsets and processes rows 1 through 3 exactly once',async t=>{
+ const f=await fixture(t);
+ await f.api('PUT','/api/memory-integration-settings',{recipe:ref('base')});
+ const selection=f.node.memoryIntegrationSettings.selection();
+ const ids:string[]=[];
+ for(let i=0;i<3;i++)ids.push((await f.add('generated-recovery-'+i)).products[0].id);
+ const db=f.node.store.db;
+ // Reproduce the earlier startup wipe on this isolated fixture only. Retain
+ // three actual episode events as the newly populated journal.
+ const events=db.prepare("SELECT * FROM memory_events WHERE kind='memory_event' AND revision='memory' ORDER BY rowid").all();
+ assert.deepEqual(events.map(row=>row.item_id),ids);
+ db.exec('DELETE FROM memory_events');
+ for(const row of events)db.prepare('INSERT INTO memory_events(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
+  .run(row.id,row.item_id,row.kind,row.revision,row.content_text,row.metadata_json,row.current,row.created_at,row.updated_at);
+ assert.deepEqual(db.prepare('SELECT rowid FROM memory_events ORDER BY rowid').all().map(row=>row.rowid),[1,2,3]);
+ db.prepare("UPDATE memory_control_state SET metadata_json=json_set(metadata_json,'$.cursor',50) WHERE id='mls:consolidation'").run();
+ db.prepare("UPDATE runtime_state SET value=json_set(value,'$.afterSequence',50) WHERE key='memory-integration-selection'").run();
+ await f.restart();
+ assert.equal(f.view().cursor,0);assert.equal(f.view().pendingChanges,3);
+ assert.deepEqual(f.node.memoryIntegrationSettings.selection(),{...selection,afterSequence:0});
+ const settings=f.node.lifecycle.settings();settings.consolidation.enabled=true;
+ await f.node.lifecycle.save({revision:f.node.configService.revision,settings});
+ await f.node.lifecycle.tick();
+ assert.equal(f.view().error,undefined);assert.equal(f.view().cursor,3);
+ assert.deepEqual(f.products().map(card=>card.relatedMemoryIds),[ids]);
+ await f.restart();await f.node.lifecycle.tick();
+ assert.equal(f.view().cursor,3);assert.equal(f.view().pendingChanges,0);assert.equal(f.calls.length,2);
+});
+
 test('installed integration recipes independently replace generation and review through the owner API',async t=>{
  const f=await fixture(t),{products}=await f.add('diary',true);assert.equal(f.calls.length,0);
  assert.equal((await f.api('GET','/api/memory-integration-recipes')).json().items.filter((r:any)=>r.id.startsWith('fixture.')).length,3);
@@ -75,6 +130,7 @@ test('installed integration recipes independently replace generation and review 
   const response=await f.api('POST','/api/memory-integrations',{recipe:ref(recipe),inputs:f.pins(products.map(m=>m.id))});assert.equal(response.statusCode,202,response.body);await f.node.lifecycle.tick();assert.equal(f.view().error,undefined);assert.equal(f.view().active,undefined);
  }
  assert.equal(f.calls.length,12);assert.equal(f.products().length,6);assert.ok(f.calls.every(c=>c.skill==='memory-integration'&&!c.evidenceIds),JSON.stringify(f.calls.map(c=>({skill:c.skill,evidenceIds:c.evidenceIds}))));
+ for(const call of f.calls.filter(c=>c.question.startsWith('GENERATED_INTEGRATOR_')))assert.match(call.question,/Use contextPriority:"standing" sparingly/);
  assert.equal(f.calls.filter(c=>c.question.startsWith('GENERATED_INTEGRATOR_1')).length,4);assert.equal(f.calls.filter(c=>c.question.startsWith('GENERATED_INTEGRATOR_2')).length,2);
  assert.equal(f.calls.filter(c=>c.question.startsWith('GENERATED_REVIEW_1')).length,2);assert.equal(f.calls.filter(c=>c.question.startsWith('GENERATED_REVIEW_2')).length,4);
  for(const m of f.products()){assert.equal(m.status,'published');assert.equal(m.integration?.review.fingerprint,m.reviewReceipt?.strategy?.fingerprint);assert.deepEqual(m.evidenceIds,products[0].evidenceIds);assert.ok(m.relatedMemoryIds?.length);}

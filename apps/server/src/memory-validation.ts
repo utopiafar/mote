@@ -298,6 +298,7 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
 /** Schema-owned locations only; never echo arbitrary keys, bad values or model text. */
 const fields=new Set('memories domain relations admission layer reason scope attribution relatedMemoryIds coding kind applicability validation eventTime start end precision validFrom validUntil title statement uncertainty evidenceIds evidence id offset length quote citationIds coverage key state candidateIndexes contextRefs question prompt choices label answer capacity saturated memoryId fingerprint version summary memoryCandidates workRecords requirements constraints decisions results openItems artifactRefs events occurredAt actor status basis sourceTime ref actionCues cards commitments recordingItems activities action cardId relatedCardIds body reminderReason feed category subject gist matterId codingNextStep request workEvidenceIndex evidenceIndex commitmentId direction changes dueText caveat progress update'.split(' '));
 export function validationLocation(path:(string|number)[]){return path.every(key=>typeof key==='number'?Number.isSafeInteger(key)&&key>=0:fields.has(key))?path.reduce<string>((value,key)=>typeof key==='number'?value+'['+key+']':value+(value?'.':'')+key,''):'unrecognized_field';}
+const candidateEvidenceLimitGuidance='Revise the reported candidate together with every coverage row that references this candidate. Keep a sufficient set of exact original evidence within the limit and make the statement, evidenceIds, evidence entries and outer citations agree. Remove its candidate index from targets that no longer have exact verified support. Preserve other supported links and unrelated candidates. Keep a row for every target with an accurate assessment state. A fully inspected target with no selected candidates can use no_candidates. An unassessed target requires incomplete.';
 function candidateEvidenceLimitAffectsCoverage(code:MemoryOutputValidationCode,details:MemoryValidationDetails){
  return code==='schema'&&details.workContract==='range-evaluation@1'&&details.problem==='too_big'&&details.maxItems!==undefined&&
   /^memories\[\d+\]\.(?:evidenceIds|evidence)$/.test(details.fieldPath??'');
@@ -314,8 +315,12 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
   const ruleGuidance=[...new Set(details.schemaIssues.flatMap(issue=>Object.hasOwn(candidateSchemaRules,issue.problem)?[candidateSchemaRules[issue.problem as keyof typeof candidateSchemaRules] as string]:[]))];
   const hasUncoveredProblem=details.schemaIssues.some(issue=>!Object.hasOwn(candidateSchemaRules,issue.problem));
   const guidance=[...ruleGuidance,...(hasUncoveredProblem?[MEMORY_SCHEMA_FEEDBACK]:[])].join(' ');
+  // A paired evidenceIds/evidence overflow still needs the cross-row repair
+  // and the concrete array ceiling from the primary validation issue.
+  const coverage=candidateEvidenceLimitAffectsCoverage(code,details)?
+    ' '+candidateEvidenceLimitGuidance+' Use at most '+details.maxItems+' entries per evidence list.':'';
   const omitted=details.omittedSchemaIssues?' Check the remaining fields as well ('+details.omittedSchemaIssues+' additional errors).':'';
-  return 'Correct the following schema fields together: '+locations.join(', ')+'.'+omitted+' '+guidance+(complete?' Return the complete corrected object; preserve all required fields and exact target keys.':'')+' Do not repair an evidence ID by guessing.';
+  return 'Correct the following schema fields together: '+locations.join(', ')+'.'+omitted+' '+guidance+coverage+(complete?' Return the complete corrected object; preserve all required fields and exact target keys.':'')+' Do not repair an evidence ID by guessing.';
  }
  if(code==='coverage'&&details.coverageLinks?.length){
   const changes=details.coverageLinks.map(link=>'coverage['+link.rowIndex+'] '+link.action+' candidate '+link.candidateIndex).join(', ');
@@ -325,7 +330,7 @@ export function memoryValidationInstruction(code:MemoryOutputValidationCode,deta
  const candidateRule=code==='schema'&&details.problem&&Object.hasOwn(candidateSchemaRules,details.problem)
   ?candidateSchemaRules[details.problem as keyof typeof candidateSchemaRules]:undefined;
  const feedback=candidateRule??(candidateEvidenceLimitAffectsCoverage(code,details)?
-  'Revise the reported candidate together with every coverage row that references this candidate. Keep a sufficient set of exact original evidence within the limit and make the statement, evidenceIds, evidence entries and outer citations agree. Remove its candidate index from targets that no longer have exact verified support. Preserve other supported links and unrelated candidates. Keep a row for every target with an accurate assessment state. A fully inspected target with no selected candidates can use no_candidates. An unassessed target requires incomplete.':
+  candidateEvidenceLimitGuidance:
  code==='coverage'&&details.problem==='unsupported_candidate_for_target'?
   'The reported candidate lacks verified original evidence within this target range. Remove the reported index from this row and preserve its exact target key and other supported links. A fully inspected target with no selected candidates can use no_candidates. An unassessed target requires incomplete.':
  code==='coverage'&&details.problem==='missing_candidate_for_supporting_target'?

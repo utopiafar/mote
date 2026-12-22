@@ -1,3 +1,4 @@
+import {seedFileChunk} from './fixtures/file-chunk.js';
 import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -104,8 +105,7 @@ test('a complete 4097-member catalog receipt checks metadata without reading bod
  const bytes=Buffer.from('Generated attachment body'),file=node.archivedFiles.put({name:'generated.txt',mimeType:'text/plain',bytes});
  const parent=await node.sources.upsert(sourceId,{externalId:'generated-parent',revision:'1',observedAt:'2026-10-01T00:00:00Z',text:'Generated caption',kind:'message',layer:'original',document:{attachments:[{id:file.id,name:file.name,mimeType:file.mimeType}]}});node.archivedFiles.attach(parent.id,[file.id]);
  const child=await new FileAttachments(node.files).prepare(parent.id,file.id,{},()=>{}),artifact=randomUUID(),chunk=randomUUID();
- node.store.db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifact,child.captureId,'text','2026-10-01T00:00:00Z','generated',JSON.stringify({complete:true,coverage:'full'}));
- node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunk,artifact,child.captureId,0,0,'Generated attachment body','{}');
+ seedFileChunk(node.store.db,child.captureId,artifact,chunk,'Generated attachment body','text');
  const attachment=node.materials.publish({id:materialId(sourceId,'generated-attachment'),kind:'mote.message',schemaVersion:1,title:'Generated attachment',origin:{sourceId,externalId:'generated-attachment',deviceId:'generated'},members:[{id:child.captureId,kind:'capture',ref:'capture:'+child.captureId}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated attachment body',memberIds:[child.captureId]}],artifacts:[{key:'source-body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),attachmentIds=node.materials.input(attachment.ref,['source-body'])!.evidenceIds;
  const attachmentReceipt=reader.memoryCatalogMetadata({memoryWork:{members:[],contextMembers:[],authorizedMembers:attachmentIds.map(id=>({id,materialRef:attachment.ref,sourceId,attributionContext:attachment.attributionContext}))}})!;
  const originals=node.store.evidence,anchors=node.materials.evidence,text=node.materials.read,canonical=node.memories.readEvidence;

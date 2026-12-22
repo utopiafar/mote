@@ -101,7 +101,11 @@ test('execution entrypoints attribute insight, memory and isolated file analysis
 test('direct Memory extraction preserves a generated range beyond the retired count and character gates',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'mote-extract-without-read-budget-')),seen:Array<{ids:string[];ranges:unknown[];phase?:string}>=[];
   const {app,store,memories}=await buildApp(config(dir),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
-    if(input.skill==='memory-extraction')seen.push({ids:input.evidenceIds??[],ranges:input.evidenceRanges??[],phase:input.traceContext?.phase});
+    if(input.skill==='memory-extraction'){
+      assert.match(input.question,/Use contextPriority:"standing" sparingly/);
+      assert.match(input.question,/most future unrelated conversations/);
+      seen.push({ids:input.evidenceIds??[],ranges:input.evidenceRanges??[],phase:input.traceContext?.phase});
+    }
     return {answer:JSON.stringify({memories:[]}),citations:[],trace:[],runId:randomUUID()};
   }}});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});

@@ -79,21 +79,22 @@ test('installed recipes compose independent products, replace either strategy, a
   assert.deepEqual(products.map(m=>m.domain).sort(),['coding','personal']);
   for(const product of products){assert.deepEqual(product.evidenceIds,source.evidenceIds);assert.ok(product.strategy);assert.equal(product.reviewReceipt?.strategy?.fingerprint,product.strategy.review.fingerprint);}
   const personal=products.find(m=>m.domain==='personal')!;f.node.memories.publish(personal.id);
+  for(const batch of first.batches)assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(batch.id)!.n,0);
   const replacedReview=await f.run(source.evidenceIds,['review-replaced']);
   assert.equal(replacedReview.status,'completed');assert.equal(replacedReview.batches.length,1,'a different reviewer cannot hit the old completion checkpoint');
-  assert.equal(f.count('extract'),1,'same extraction inputs and evaluation time reuse the valid product');assert.equal(f.count('review'),3);
+  assert.equal(f.count('extract'),2,'a completed job retires its shared private draft before a new reviewer runs');assert.equal(f.count('review'),3);
   assert.equal(f.node.memories.get(personal.id).status,'published','reviewing another strategy never overwrites confirmed facts');
-  const replacedExtraction=await f.run(source.evidenceIds,['extraction-replaced']);assert.equal(f.node.memories.get(replacedExtraction.memoryIds[0]).skillVersion,'fixture.extract@2');assert.equal(replacedReview.batches[0].strategy?.review.version,'2');assert.equal(replacedReview.batches[0].strategy?.extract.version,'1');assert.equal(f.count('extract'),2);assert.equal(f.count('review'),4);
+  const replacedExtraction=await f.run(source.evidenceIds,['extraction-replaced']);assert.equal(f.node.memories.get(replacedExtraction.memoryIds[0]).skillVersion,'fixture.extract@2');assert.equal(replacedReview.batches[0].strategy?.review.version,'2');assert.equal(replacedReview.batches[0].strategy?.extract.version,'1');assert.equal(f.count('extract'),3);assert.equal(f.count('review'),4);
   const before=f.calls.length;await f.restart();
   assert.equal(f.calls.length,before,'restart and plugin installation do not replay history');
   assert.equal((await f.run(source.evidenceIds,['personal','coding'])).batches.length,0);assert.equal(f.calls.length,before);
   const coding=await f.add('coding',true);await f.run(coding.evidenceIds,['reject','coding']);
-  assert.equal(f.count('extract'),3,'bounded Coding understanding supplies reviewed coverage without a second generation');assert.equal(f.count('review'),6);
+  assert.equal(f.count('extract'),4,'bounded Coding understanding supplies reviewed coverage without a second generation');assert.equal(f.count('review'),6);
   const codingProducts=f.node.memories.list().map(m=>f.node.memories.get(m.id)).filter(m=>m.evidenceIds.some(id=>coding.evidenceIds.includes(id)));
   assert.equal(codingProducts.length,1);assert.equal(codingProducts[0].domain,'coding','one strategy refusing input does not veto another');
   const builtin=await f.run(source.evidenceIds,['mote.personal-memory','mote.coding-memory']);
   assert.equal(builtin.status,'completed');assert.deepEqual(builtin.memoryIds.map(id=>f.node.memories.get(id).domain).sort(),['coding','personal']);
-  assert.equal(f.count('extract'),5);assert.equal(f.count('review'),8);
+  assert.equal(f.count('extract'),6);assert.equal(f.count('review'),8);
   const personalBinding=f.node.memoryStrategies.resolve({id:'mote.personal-memory',version:'5'}).binding;
   const codingBinding=f.node.memoryStrategies.resolve({id:'mote.coding-memory',version:'3'}).binding;
   assert.equal(personalBinding.review.version,'5');assert.equal(codingBinding.review.version,'3');
@@ -117,7 +118,7 @@ test('one failed reviewer leaves the other product intact and retries only its n
   const rawMemory=resumed.memoryIds.map(id=>f.node.memories.get(id));assert.equal(rawMemory.length,2);
   await f.add('diary',false,'2');
   assert.ok(rawMemory.every(m=>f.node.memories.get(m.id).status==='stale'));
-  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE phase='extract'").get()!.n,0,'changed evidence invalidates its shared intermediate');
+  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND revision='extract'").get()!.n,0,'changed evidence invalidates its shared intermediate');
 });
 
 test('revising one source invalidates and recomputes only its product while another source stays byte-identical',async t=>{
@@ -208,14 +209,15 @@ for(const mutation of ['cancel','delete'] as const)test(`${mutation} during comp
   const job=await withFixtureOwnerModelWork(f.node,async()=>f.node.memoryPipeline.create({contextTime,evidenceIds:source.evidenceIds,recipes:[ref('personal'),ref('coding')]}));
   f.control.duringReview=()=>{f.control.duringReview=undefined;if(mutation==='cancel')f.node.memoryPipeline.cancel(job.id);else f.node.store.delete(source.id);};
   const result=await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.run(job.id));
-  assert.equal(result.status,mutation==='cancel'?'cancelled':'failed');assert.equal(result.memoryIds.length,0);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
+  assert.equal(result.status,mutation==='cancel'?'cancelled':'superseded');assert.equal(result.memoryIds.length,0);
+  if(mutation==='delete')assert.ok(result.batches.every(batch=>batch.status==='superseded'),'deleted evidence retires every dependent batch');
+  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output'").get()!.n,0);
   assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
   if(mutation==='cancel'){
     assert.equal((await f.run(source.evidenceIds,['coding'])).status,'completed','a separate owner request still completes independently');
     assert.equal(f.count('extract'),2);assert.equal(f.count('review'),2);
     assert.equal(f.node.memoryPipeline.get(job.id).status,'cancelled','later owner work cannot revive the cancelled job');
-    f.node.store.delete(source.id);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
+    f.node.store.delete(source.id);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output'").get()!.n,0);
   }
 });
 
@@ -224,7 +226,7 @@ test('cancellation before extraction validation cannot populate phase outputs wi
   f.control.duringExtract=()=>f.node.memoryPipeline.cancel(job.id);
   assert.equal((await withFixtureOwnerModelWork(f.node,()=>f.node.memoryPipeline.run(job.id))).status,'cancelled');
   assert.equal(f.count('extract'),1);assert.equal(f.count('review'),0);assert.equal(f.node.memories.list().length,0);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_phase_outputs').get()!.n,0);
+  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output'").get()!.n,0);
   assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
 });
 

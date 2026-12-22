@@ -78,7 +78,7 @@ test('stop fences an executing extension and its late commit never advances the 
   f.platform.prepare();
   f.platform.lifecycle.replace({id:'extraction',version:'generated',stream:'evidence',async run(_window,checkpoint,execution){
     checkpoint('generated-child');entered();await held;
-    execution!.commit(()=>f.store.db.prepare("INSERT INTO settings VALUES('generated-late-result','1')").run());
+    execution!.commit(()=>f.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('generated-late-result','1')").run());
   }});
   f.platform.start();
   f.platform.lifecycle.request('extraction',[randomUUID()],'generated-window');
@@ -87,7 +87,7 @@ test('stop fences an executing extension and its late commit never advances the 
   await Promise.all([running,stopping]);
   const state=f.platform.lifecycle.view().extensions.find(extension=>extension.id==='extraction')!;
   assert.equal(state.cursor,0);assert.equal(state.active?.checkpoint,'generated-child');
-  assert.equal(f.store.db.prepare("SELECT 1 FROM settings WHERE key='generated-late-result'").get(),undefined);
+  assert.equal(f.store.db.prepare("SELECT 1 FROM runtime_state WHERE key='generated-late-result'").get(),undefined);
 });
 
 test('recovery observes each durable job once while in flight and never replays a completed one',async t=>{

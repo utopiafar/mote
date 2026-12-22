@@ -1,3 +1,4 @@
+import {seedFileChunk} from './fixtures/file-chunk.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -43,8 +44,7 @@ test('description-only source changes fence in-flight raw and ASR Memory extract
   const raw=await sources.upsert(sourceId,{externalId:'generated-message',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated participant plans a walk.'});
   const bytes=Buffer.from('GENERATED RECORDING'),upload=files.begin({sourceId,previousRevision:null,item:{externalId:'generated-call',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'Generated call',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},relativePath:'generated.wav',sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
   files.part(upload.uploadId,0,bytes,()=>{});const audio=await files.commit(upload.uploadId,()=>{}),artifactId=randomUUID(),chunkId=randomUUID();
-  store.db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifactId,audio.id,'transcript','2026-10-01T00:00:00Z','fixture','{}');
-  store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunkId,artifactId,audio.id,0,1000,'Generated speaker plans a visit.','{}');
+  seedFileChunk(store.db,audio.id,artifactId,chunkId,'Generated speaker plans a visit.','transcript');
   const reader=new EvidenceReader(store,sources,files,undefined,undefined,materials),memories=reader.memories,ids=[raw.id,chunkId],before=memories.readEvidence(ids);
   assert.equal(materials.list().items.length,0);
   for(const record of before){
@@ -67,13 +67,13 @@ test('description-only source changes fence in-flight raw and ASR Memory extract
   assert.equal(memories.page({layer:'memory'}).items.length,2);
   reader.assertMemoryReadable(saved);
   for(const answer of answers){const turn=conversations.get(answer.conversationId).turns[0];assert.equal(turn.evidenceDeleted,undefined);assert.equal(turn.evidenceStale,undefined);assert.equal(turn.result?.answer,'Generated answer from a derived memory');assert.equal(turn.question,'Generated question');}
-  const currentFingerprints=Object.fromEntries(current.map(record=>[record.id,memoryEvidenceFingerprint(record)])),pendingRevision=ids.map(id=>resultFor(id)),chunks=store.db.prepare('SELECT * FROM file_chunks').all();
+  const currentFingerprints=Object.fromEntries(current.map(record=>[record.id,memoryEvidenceFingerprint(record)])),pendingRevision=ids.map(id=>resultFor(id)),chunks=store.db.prepare('SELECT * FROM item_chunks').all();
   sources.updateContext(sourceId,{expectedVersion:1,description:'Updated generated phone call description.'});
   for(let index=0;index<ids.length;index++){
     assert.notEqual(memoryEvidenceFingerprint(memories.readEvidence([ids[index]])[0]),currentFingerprints[ids[index]]);
     assert.throws(()=>memories.extract(pendingRevision[index],'fixture',{expectedFingerprints:{[ids[index]]:currentFingerprints[ids[index]]}}),{statusCode:409,message:'Memory evidence changed during extraction'});
   }
-  assert.deepEqual(store.db.prepare('SELECT * FROM file_chunks').all(),chunks);assert.equal(files.isCurrentEvidence(chunkId),true);
+  assert.deepEqual(store.db.prepare('SELECT * FROM item_chunks').all(),chunks);assert.equal(files.isCurrentEvidence(chunkId),true);
   assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='memory_input_authorizations'").get()!.n,0);
 });
 
@@ -96,7 +96,7 @@ test('Memory checks current Material originals with indexed lookups of requested
   const prepare=store.db.prepare.bind(store.db);
   let lookup:string|undefined;
   t.mock.method(store.db,'prepare',(sql:string)=>{
-    if(sql.includes('SELECT e.id,e.material_id,e.revision,e.block_id'))lookup=sql;
+    if(sql.includes('SELECT e.content_text AS id,e.item_id AS material_id,e.revision'))lookup=sql;
     return prepare(sql);
   });
   assert.equal(reader.memories.isCurrentEvidence(anchor),true);

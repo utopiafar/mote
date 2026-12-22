@@ -23,7 +23,7 @@ const draft=()=>({answer:JSON.stringify({memories:[{title:'Untrusted candidate',
 const input=():QueryInput=>({contextTime:'2026-09-01T00:00:00Z',question:'Keep speaker and event state',skill:'memory-extraction',responseMode:'memory-extraction',evidenceIds:[id],evidenceRanges:[{id,offset:0,length:16}],validateOutput:()=>undefined});
 
 test('review of a complete consolidation task fits the Agent question limit without discarding its context',async()=>{
- const context='Generated candidate context. '.repeat(100),question=MEMORY_EXTRACTION_PROMPT+'\n'+CONSOLIDATION_RELATION_POLICY+'\n'+context,d=draft();
+ const context='Generated candidate context. '.repeat(330),question=MEMORY_EXTRACTION_PROMPT+'\n'+CONSOLIDATION_RELATION_POLICY+'\n'+context,d=draft();
  assert.ok(question.length+MEMORY_ADMISSION_PROMPT.length>20000,'Fixture must cross the old duplicate-policy limit');
  await reviewMemory({...input(),question,skill:'memory-consolidation'},d,async request=>{
   assert.ok(request.question.length<=20000);assert.equal(request.question.split(MEMORY_ADMISSION_PROMPT).length-1,1);
@@ -85,7 +85,7 @@ for(const changedDeletion of [false,true])test(`direct publication rollback ${ch
  store.db.exec("CREATE TRIGGER fixture_direct_commit_failure BEFORE INSERT ON memory_checkpoints BEGIN SELECT RAISE(ABORT,'generated direct commit failure'); END");
  const failed=await pipeline.run(pipeline.create({evidenceIds:[original.id],recipes:[SINGLE_PASS_PERSONAL_RECIPE]}).id);
  assert.equal(failed.status,'failed');assert.equal(memories.list().length,0);assert.equal(extractions,1);assert.equal(reviews,0);
- const output=store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(failed.batches[0].id)!;
+ const output=store.db.prepare("SELECT metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").get(failed.batches[0].id)!;
  const saved=parseStoredJson<{reviewReceipt:unknown}>(JSON.parse(String(output.json)).private),receipt=memoryReviewReceiptSchema.parse(saved.reviewReceipt);
  assert.equal(receipt.decision,'not_required');assert.equal(receipt.validation,'host-evidence@1');assert.equal(receipt.reviewRunId,undefined);
  assert.equal(memoryReviewReceiptSchema.safeParse({...receipt,reviewRunId:'invented-review'}).success,false);

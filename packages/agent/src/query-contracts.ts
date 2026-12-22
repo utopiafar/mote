@@ -1,6 +1,24 @@
 import type {ContextRange,ContextRecord} from './context-contracts.js';
 import type {AgentAnswer} from './types.js';
 
+export interface OpeningStandingIndexEntry {
+  id: string;
+  title: string;
+  scope: string;
+  attribution: 'user' | 'third_party' | 'observed' | 'inferred';
+  tier: 'episode' | 'consolidated';
+  createdAt: string;
+  validFrom?: string;
+  validUntil?: string;
+}
+
+export interface OpeningStandingIndex {
+  total: number;
+  inlineCount: number;
+  omittedCount: number;
+  entries: OpeningStandingIndexEntry[];
+}
+
 /** The request and host-prepared context presented to a query. */
 export interface QueryRequest {
   language?: import('@mote/shared/i18n').Locale;
@@ -21,6 +39,8 @@ export interface QueryRequest {
   /** Current derived context, including complete explicitly standing items.
    * It grants neither original citations, owner identity nor Action authority. */
   openingMemories?:{id:string;title:string;statement:string;uncertainty:string;contextPriority?:'standing';status:'published'|'proposed';tier:'episode'|'consolidated';createdAt:string;admission?:{scope:string;attribution:'user'|'third_party'|'observed'|'inferred'};validFrom?:string;validUntil?:string}[];
+  /** Navigation for standing cards whose complete claims require a tool read. */
+  openingStandingIndex?: OpeningStandingIndex;
   /** Host-only permission for one optional draft proposal in the final
    * answer. Model output never chooses the draft identity, scope or capability. */
   assistantDraft?: true;

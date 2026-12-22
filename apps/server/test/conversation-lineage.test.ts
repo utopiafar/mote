@@ -21,7 +21,7 @@ test('lightweight stores recursively resolve derived ancestors and stop at cycle
  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
  const ids=[randomUUID(),randomUUID(),randomUUID()];
  assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='evidence_dependency_edges'").get(),undefined);
- const insert=store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)');
+ const insert=store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',datetime('now'))");
  insert.run(ids[1],ids[0]);insert.run(ids[2],ids[1]);insert.run(ids[0],ids[2]);
  assert.deepEqual(new Set(resolveDependencies(store,{version:1,complete:true,ids:[ids[0]]})!.ids),new Set(ids));
 });
@@ -35,9 +35,12 @@ test('set traversal preserves cross-graph file, Memory and Material ancestors th
  const memory=memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'Generated cross-source claim',statement:`Generated support [${anchor}]`,uncertainty:'Generated only',evidenceIds:[anchor],evidence:[{id:anchor,quote:'Generated cross-source support.'}]}]}),citations:[{id:anchor,capturedAt:at,appName:'Generated',excerpt:''}],trace:[],runId:randomUUID()}),'generated').items[0];
  const graph=randomUUID(),file=randomUUID(),artifact='a'.repeat(64);
  store.archive.enableMaterialLineage();
- store.db.exec('CREATE TABLE generated_lineage_edges(parent_id TEXT,child_id TEXT); DROP VIEW evidence_dependency_edges; CREATE VIEW evidence_dependency_edges AS SELECT parent_id,child_id FROM generated_lineage_edges UNION ALL SELECT evidence_id,anchor_id FROM material_evidence_dependencies;');
+ store.db.exec(`CREATE TABLE generated_lineage_edges(parent_id TEXT,child_id TEXT);
+  DROP VIEW evidence_dependency_edges;
+  CREATE VIEW evidence_dependency_edges AS SELECT parent_id,child_id FROM generated_lineage_edges
+   UNION ALL SELECT target_id,owner_id FROM evidence_links WHERE owner_type='material_anchor' AND target_type='item' AND role='evidence';`);
  for(const [parent,child] of [[file,graph],[artifact,graph],[graph,anchor]])store.db.prepare('INSERT INTO generated_lineage_edges VALUES(?,?)').run(parent,child);
- store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(memory.id,file);
+ store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',datetime('now'))").run(memory.id,file);
  const current=store.archive.save(artifact,artifact,'generated',{kind:'generated',text:'Generated interpretation',metadata:{}},[],'generated','1','generated',[],[],[{ref:material.ref,offset:0,length:30}]);
  assert.equal(current.id,artifact);
  const resolved=resolveDependencies(store,{version:1,complete:true,ids:[graph]})!;
@@ -57,7 +60,7 @@ test('resolving selected disclosure lineage does not read unrelated graph branch
  // even when the selected original has no parents.
  const read:string[]=[];store.db.function('generated_lineage_read',id=>{read.push(String(id));return id;});
  const view=String(store.db.prepare("SELECT sql FROM sqlite_master WHERE name='evidence_dependency_edges'").get()!.sql);
- store.db.exec('DROP VIEW evidence_dependency_edges;'+view.replace('observation_id parent_id','generated_lineage_read(observation_id) parent_id'));
+ store.db.exec('DROP VIEW evidence_dependency_edges;'+view.replace('target_id parent_id','generated_lineage_read(target_id) parent_id'));
  assert.deepEqual(resolveDependencies(store,{version:1,complete:true,ids:[originals[0]]})!.ids,[originals[0]]);
  assert.deepEqual(read,[],'a leaf original must not evaluate unrelated artifact inputs');
  const resolved=resolveDependencies(store,{version:1,complete:true,ids:[artifacts[0]]})!;
@@ -68,7 +71,7 @@ test('bounded dependency reads retain every ancestor beyond one page and termina
  const directory=mkdtempSync(join(tmpdir(),'mote-lineage-pages-')),store=new Store(directory);
  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
  const roots=Array.from({length:257},()=>randomUUID()),parents=roots.map(()=>randomUUID()),shared=randomUUID();
- const insert=store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)');
+ const insert=store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('file',?,'item',?,'file_evidence','{}',datetime('now'))");
  for(const [index,id] of roots.entries()){insert.run(parents[index],id);insert.run(shared,parents[index]);}
  insert.run(roots[0],shared);
  const resolved=resolveDependencies(store,{version:1,complete:true,ids:roots})!;
