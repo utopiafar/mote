@@ -139,6 +139,23 @@ test('memories defaults list to durable memory and detail to history without a l
   assert.equal(session.calls.length, 3);
 });
 
+test('standing filtering reaches every page and every exact lookup', async () => {
+  const {snapshot} = assembly();
+  const session = port({memories: {items: [], nextCursor: 'next'}});
+  const list = await execute(snapshot, 'memories', {contextPriority: 'standing', cursor: 'page'}, session.port);
+  assert.equal(list.pagination.nextCursor, 'next');
+  assert.equal(session.calls[0].args.cursor, 'page');
+  await execute(snapshot, 'memories', {id: 'one', contextPriority: 'standing'}, session.port);
+  await execute(snapshot, 'memories', {ids: ['two', 'three'], contextPriority: 'standing'}, session.port);
+  assert.deepEqual(session.calls.map(({args}) => [args.id, args.contextPriority]), [
+    [undefined, 'standing'], ['one', 'standing'], ['two', 'standing'], ['three', 'standing'],
+  ]);
+  for (const contextPriority of ['ordinary', null, ['standing']]) {
+    await assert.rejects(execute(snapshot, 'memories', {contextPriority}, session.port), {code: 'invalid_tool_arguments'});
+  }
+  assert.equal(session.calls.length, 4);
+});
+
 test('memories supports batch ids lookup with deduplication, bounded evidence and validation', async () => {
   const {snapshot} = assembly();
   const recA = {id: 'orig-a', capturedAt: '2024-01-02T00:00:00.000Z', appName: 'A', deviceId: 'generated-device', ocrText: 'Alpha quote text'};

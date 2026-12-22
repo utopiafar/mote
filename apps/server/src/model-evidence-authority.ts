@@ -17,7 +17,7 @@ import type {QueryScope} from './query-scope.js';
 export const contextFailure=(code:'context_lineage_incomplete'|'context_evidence_restricted')=>Object.assign(new StoreError(code,409),{code});
 export interface ModelEvidenceAuthorityDependencies {
   resolveLineage:(value:EvidenceDependencies|undefined)=>EvidenceDependencies|undefined;
-  reader:Pick<EvidenceReader,'sources'|'deletionContextAllowed'|'contextDependenciesAllowed'|'contextDependencyGroups'|'currentMemoryLeadsAllowed'|'hasWithdrawnMemory'|'evidence'|'memoryCatalogMetadataAllowed'|'processingEvidenceAllowed'|'memoryCatalogMetadata'|'queryMaterialReference'>;
+  reader:Pick<EvidenceReader,'sources'|'deletionContextAllowed'|'contextDependenciesAllowed'|'contextDependencyGroups'|'currentMemoryLeadsAllowed'|'currentStandingIndexAllowed'|'hasWithdrawnMemory'|'evidence'|'memoryCatalogMetadataAllowed'|'processingEvidenceAllowed'|'memoryCatalogMetadata'|'queryMaterialReference'>;
   conversations:Pick<Conversations,'assertHistoryContext'|'historyOriginalDependencies'|'retiredSelection'>;
   sourceContexts:SourceContextStore;
   authorization:Pick<BackgroundModelAuthorization,'currentId'|'currentKind'|'assertDisclosure'|'allowsDisclosure'>;
@@ -53,6 +53,11 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     ...(input?.derivedContextEvidenceIds?[{ids:input.derivedContextEvidenceIds,historical:false,snapshot:undefined}]:[]),
     ].map(group=>({...group,ids:resolveLineage({version:1,complete:true,ids:[...group.ids]})!.ids}));
   };
+  const assertOpeningContext=(input:QueryInput,scope:ReturnType<typeof ownerChatMemoryScope>)=>{
+    if(input.openingMemories?.length&&!evidenceReader.currentMemoryLeadsAllowed(input.openingMemories,input.contextTime,scope))throw contextFailure('context_evidence_restricted');
+    const entries=input.openingStandingIndex?.entries;
+    if(entries?.length&&!evidenceReader.currentStandingIndexAllowed(entries,input.contextTime,scope))throw contextFailure('context_evidence_restricted');
+  };
   const assertModelContext=(input:QueryInput|undefined)=>{
     for(const snapshot of [input?.historyContext,input?.conversation?.historyContext])if(snapshot){conversations.assertHistoryContext(snapshot);if(!snapshot.evidenceDependencies.complete)throw contextFailure('context_lineage_incomplete');}
     if(input?.historicalSelection){
@@ -67,8 +72,11 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
     if(input?.derivedContextEvidenceIds?.some(id=>!evidenceReader.deletionContextAllowed(id,new EvidenceExposurePolicy())))throw new StoreError('Derived context evidence is no longer permitted for this model',409);
     const conversationText=Boolean(input?.conversation?.workingMemory?.text||input?.conversation?.turns.some(turn=>!turn.evidenceDeleted&&turn.answer));
     const taskText=Boolean(input?.taskContext?.previousSummary||input?.taskContext?.turns?.length);
-    if((conversationText&&input?.conversation?.evidenceDependencies?.complete!==true)||((taskText||input?.openingMemories?.length)&&input?.contextEvidenceDependencies?.complete!==true)||input?.openingMemories?.length&&!input?.contextEvidenceDependencies?.ids.length)throw contextFailure('context_lineage_incomplete');
-    if(input?.openingMemories?.length&&!evidenceReader.currentMemoryLeadsAllowed(input.openingMemories,input.contextTime,ownerChatMemoryScope(input)))throw contextFailure('context_evidence_restricted');
+    const hasOpening=Boolean(input?.openingMemories?.length||input?.openingStandingIndex?.entries.length);
+    if(conversationText&&input?.conversation?.evidenceDependencies?.complete!==true||
+      (taskText||hasOpening)&&input?.contextEvidenceDependencies?.complete!==true||
+      hasOpening&&!input?.contextEvidenceDependencies?.ids.length)throw contextFailure('context_lineage_incomplete');
+    if(input&&hasOpening)assertOpeningContext(input,ownerChatMemoryScope(input));
   };
   // Exact public selections use the normal current-original exposure policy and
   // retain a content pin across preparation, outbound calls and publication.
@@ -142,7 +150,7 @@ export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthority
         if(!evidenceReader.contextDependenciesAllowed(ids,policy,group.historical,retired,deletionContextIds,ownerChatScope))throw contextFailure('context_evidence_restricted');
       }
     }
-    if(ownerChatScope&&input.openingMemories?.length&&!evidenceReader.currentMemoryLeadsAllowed(input.openingMemories,input.contextTime,ownerChatScope))throw contextFailure('context_evidence_restricted');
+    if(ownerChatScope)assertOpeningContext(input,ownerChatScope);
   };
   const assertOwnerChatMemoryBodies=(ids:string[],input:QueryInput)=>{
     const scope=ownerChatMemoryScope(input);

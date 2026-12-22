@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type {ContextReader} from '@mote/agent';
-import {openingMemoryContext} from '../src/opening-memory.js';
+import {estimateSerializedTokens,type ContextReader} from '@mote/agent';
+import {openingMemoryContext,openingMemoryStandingIndexEntry,FULL_STANDING_INLINE_MAX_CARDS,FULL_STANDING_INLINE_MAX_TOKENS,STANDING_INDEX_MAX_ENTRIES,STANDING_INDEX_MAX_TOKENS} from '../src/opening-memory.js';
 
 const createdAt='2026-09-18T00:00:00Z';
 const originalId='6f28159f-242b-5442-9a0c-a17958985a52';
@@ -51,8 +51,11 @@ test('all explicitly standing cards survive pagination and newer ordinary cards 
   return {items:ordinary.slice(0,args.limit)};
  }};
  const result=await openingMemoryContext(scoped,'Generated request',{deviceId:'generated',contextTime:'2026-09-20T00:00:00Z'});
- assert.deepEqual(result.leads.filter(item=>item.contextPriority==='standing').map(item=>item.id),standing.map(item=>item.id));
- assert.equal(result.leads.length,12,'all seven standing items coexist with five optional ordinary leads');
+ const inline=result.leads.filter(item=>item.contextPriority==='standing');
+ assert.ok(inline.length<standing.length&&estimateSerializedTokens(inline).tokens<=FULL_STANDING_INLINE_MAX_TOKENS);
+ assert.deepEqual(result.standingIndex,{total:7,inlineCount:inline.length,entries:standing.slice(inline.length).map(openingMemoryStandingIndexEntry),omittedCount:0});
+ assert.deepEqual([...inline,...result.standingIndex!.entries].map(item=>item.id),standing.map(item=>item.id));
+ assert.equal(result.leads.length,inline.length+5,'all standing items coexist with five optional ordinary leads');
  assert.equal(result.leads[0].title,standing[0].title);assert.equal(result.leads[0].statement,standing[0].statement);assert.equal(result.leads[0].uncertainty,standing[0].uncertainty);assert.equal(result.leads[0].admission?.attribution,'third_party');
  assert.equal(calls.filter(call=>call.contextPriority==='standing').length,3);
  assert.deepEqual(pageTurns,['read 0','yield 0','read 3','yield 3','read 6']);
@@ -115,4 +118,75 @@ test('large standing sets paginate the ordinary recent pass instead of starving 
  }};
  const general=await openingMemoryContext(scoped,'How was my week?',{contextTime:'2026-09-20T00:00:00Z'});
  assert.deepEqual(general.leads.map(lead=>lead.id),ordinary.map(item=>item.id));
+});
+
+const standingCard=(id:string,extra:Record<string,unknown>={})=>card(id,{
+ contextPriority:'standing',admission:{layer:'memory',scope:'Generated scope',attribution:'user'},
+ evidenceIds:['proof-'+id],...extra,
+});
+
+test('small standing vaults inline every complete card without an index or a tool read',async()=>{
+ const cards=Array.from({length:FULL_STANDING_INLINE_MAX_CARDS},(_,i)=>standingCard('small-'+i));
+ const result=await openingMemoryContext(reader(cards),'Generated',{});
+ assert.equal(result.standingIndex,undefined);
+ assert.deepEqual(result.leads.map(item=>item.statement),cards.map(item=>item.statement));
+ assert.equal(result.evidenceDependencies.ids.length,cards.length*2);
+});
+
+test('structural priority crosses pages and an oversized card cannot crowd out smaller full leads',async()=>{
+ const cards=Array.from({length:101},(_,i)=>standingCard('generated-'+i,{version:2,createdAt:'2026-09-19T00:00:00Z'}));
+ const edited=standingCard('edited',{correction:{memoryId:'older'},createdAt:'2026-09-16T00:00:00Z'});
+ const consolidated=standingCard('consolidated',{tier:'consolidated'});
+ const oversized=standingCard('oversized',{statement:'Large claim. '.repeat(2000),validFrom:'2026-09-12T00:00:00Z',validUntil:'2026-12-20T00:00:00Z',
+  admission:{layer:'memory',scope:'Only the generated narrator',attribution:'third_party'},createdAt:'2026-09-20T00:00:00Z'});
+ const result=await openingMemoryContext({memories:async args=>args.contextPriority?
+  args.cursor?{items:[cards[100],edited,consolidated]}:{items:[oversized,...cards.slice(0,100)],nextCursor:'next'}:{items:[]}},'Generated',{});
+ assert.equal(result.leads.length,FULL_STANDING_INLINE_MAX_CARDS);
+ assert.deepEqual(result.leads.slice(0,3).map(lead=>lead.id),['consolidated','edited',cards[0].id]);
+ const index=result.standingIndex!;
+ assert.deepEqual([index.total,index.inlineCount,index.entries.length,index.omittedCount],[104,20,84,0]);
+ assert.deepEqual(index.entries[0],{id:oversized.id,title:oversized.title,scope:'Only the generated narrator',attribution:'third_party',tier:'episode',createdAt:'2026-09-20T00:00:00Z',validFrom:'2026-09-12T00:00:00Z',validUntil:'2026-12-20T00:00:00Z'});
+ assert.equal(JSON.stringify(index).includes('Large claim'),false);
+ assert.equal(result.evidenceDependencies.complete,true);
+ assert.equal(result.evidenceDependencies.ids.length,208);
+});
+
+test('the entry count caps a compact index even when the token allowance has room',async()=>{
+ const cards=Array.from({length:300},(_,i)=>standingCard(String(i),{
+  title:'t',admission:{layer:'memory',scope:'s',attribution:'user'},
+ }));
+ const {standingIndex:index}=await openingMemoryContext(reader(cards),'Generated',{});
+ assert.ok(index);
+ assert.equal(index.entries.length,STANDING_INDEX_MAX_ENTRIES);
+ assert.ok(estimateSerializedTokens(index).tokens<STANDING_INDEX_MAX_TOKENS);
+ assert.equal(index.inlineCount,FULL_STANDING_INLINE_MAX_CARDS);
+ assert.equal(index.omittedCount,30);
+ assert.equal(index.total,cards.length);
+});
+
+test('large vaults count every omitted card and retain lineage only for disclosed cards',async()=>{
+ const cards=Array.from({length:350},(_,i)=>standingCard('standing-'+i,{title:'Generated title '+i}));
+ const result=await openingMemoryContext(reader(cards),'Generated',{});
+ const index=result.standingIndex!;
+ assert.equal(index.total,cards.length);
+ assert.equal(index.inlineCount,FULL_STANDING_INLINE_MAX_CARDS);
+ assert.ok(index.entries.length>0&&index.entries.length<=STANDING_INDEX_MAX_ENTRIES);
+ assert.ok(estimateSerializedTokens(index).tokens<=STANDING_INDEX_MAX_TOKENS);
+ assert.ok(index.omittedCount>0);
+ assert.equal(index.omittedCount,cards.length-index.entries.length-index.inlineCount);
+ const disclosed=[...result.leads,...index.entries];
+ assert.deepEqual(result.evidenceDependencies.ids,disclosed.flatMap(({id})=>[id,'proof-'+id]));
+ assert.equal(result.evidenceDependencies.complete,true);
+});
+
+test('missing original lineage fails closed for inline and indexed cards, but a count discloses no card',async()=>{
+ for(const evidenceIds of [undefined,[]])for(const missing of ['inline','index']){
+  const cards=[standingCard('full',missing==='inline'?{evidenceIds}:{}),standingCard('index',{statement:'x'.repeat(20000),...(missing==='index'?{evidenceIds}:{})})];
+  const result=await openingMemoryContext(reader(cards),'Generated',{});
+  assert.equal(result.standingIndex?.entries[0]?.id,'index');
+  assert.deepEqual(result.evidenceDependencies,{version:1,complete:false,ids:missing==='inline'?['full','index','proof-index']:['full','proof-full','index']});
+ }
+ const counted=await openingMemoryContext(reader([standingCard('omitted',{title:'x'.repeat(32000),evidenceIds:[]})]),'Generated',{});
+ assert.deepEqual(counted.standingIndex,{total:1,inlineCount:0,entries:[],omittedCount:1});
+ assert.deepEqual(counted.evidenceDependencies,{version:1,complete:true,ids:[]});
 });

@@ -118,6 +118,27 @@ test('host context lineage is retained for fences without being disclosed to the
  const bridge=await startBridge(reader,input,6);t.after(()=>bridge.close());assert.deepEqual(bridge.evidenceDependencies,deps);assert.deepEqual(bridge.sourceContextDependencies,[pin]);assert.equal(bridge.records.has(id),false,'lineage cannot confer citation authority');
  const missing=await startBridge(reader,{question:'Generated',openingMemories:[lead],contextEvidenceDependencies:{version:1,complete:true,ids:[]}},6);t.after(()=>missing.close());assert.equal(missing.evidenceDependencies.complete,false,'nonempty derived lead cannot claim empty complete lineage');
 });
+test('standing index navigation requires lineage even without any inline cards', async t=>{
+ const entry={id:'generated-index',title:'Generated preference',scope:'Only in the workshop',attribution:'third_party',tier:'episode',createdAt:'2026-09-18T00:00:00Z'};
+ const openingStandingIndex={total:2,inlineCount:0,omittedCount:1,entries:[entry]};
+ const input={question:'Generated',openingStandingIndex};
+ const envelope=buildContextEnvelope(input,[]);
+ assert.deepEqual(envelope.untrustedStandingMemoryIndex,openingStandingIndex);
+ assert.equal(envelope.untrustedMemoryLeads,undefined);
+ assert.match(envelope.standingMemoryIndexInstruction,/Never use a title as a complete claim/);
+ assert.match(envelope.standingMemoryIndexInstruction,/ids:.*15/);
+ assert.match(envelope.standingMemoryIndexInstruction,/contextPriority: "standing".*omittedCount/);
+ const counted={total:1,inlineCount:0,omittedCount:1,entries:[]};
+ assert.deepEqual(buildContextEnvelope({...input,openingStandingIndex:counted},[]).untrustedStandingMemoryIndex,counted);
+ const empty=buildContextEnvelope({...input,openingStandingIndex:{...counted,total:0,omittedCount:0}},[]);
+ assert.equal(empty.untrustedStandingMemoryIndex,undefined);
+ assert.equal(empty.standingMemoryIndexInstruction,undefined);
+ for(const contextEvidenceDependencies of [undefined,{version:1,complete:true,ids:[]},{version:1,complete:false,ids:[entry.id]}]){
+  const bridge=await startBridge(reader,{...input,contextEvidenceDependencies},6);
+  t.after(()=>bridge.close());
+  assert.equal(bridge.evidenceDependencies.complete,false);
+ }
+});
 test('scope and validity on an opening lead do not grant citations to its inline original locator',async t=>{
  const id='6f28159f-242b-5442-9a0c-a17958985a52',lead={id:'generated-memory',title:'Generated plan',statement:`A dated source plan [${id}]`,uncertainty:'Outcome unknown',status:'published',tier:'episode',createdAt:'2026-09-18T00:00:00Z',admission:{scope:'One generated source',attribution:'user'},validUntil:'2026-09-19T00:00:00Z'};
  const bridge=await startBridge(reader,{question:'Was it completed?',openingMemories:[lead],contextEvidenceDependencies:{version:1,complete:true,ids:[id]}},6);t.after(()=>bridge.close());

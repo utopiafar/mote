@@ -54,6 +54,7 @@ export function createMemoryReadPack(input: ReadPackInputs = {}): readonly ToolD
         if (args.query !== undefined && (typeof args.query !== 'string' || args.query.length > 500)) invalidPackArgument('Invalid memory query');
         if (args.sourceId !== undefined && (typeof args.sourceId !== 'string' || !args.sourceId.trim() || args.sourceId.length > 128)) invalidPackArgument('Invalid memory sourceId');
         if (args.order !== undefined && !['event', 'created'].includes(String(args.order))) invalidPackArgument('Invalid memory order');
+        if (args.contextPriority !== undefined && args.contextPriority !== 'standing') invalidPackArgument('Invalid memory context priority');
         if (args.tier !== undefined && !['episode', 'consolidated'].includes(String(args.tier))) invalidPackArgument('Invalid memory tier');
         if (args.kind !== undefined && !['episodic', 'semantic', 'procedural'].includes(String(args.kind))) invalidPackArgument('Invalid memory kind');
         if (args.layer !== undefined && !['observation', 'memory', 'all'].includes(String(args.layer))) invalidPackArgument('Invalid memory layer');
@@ -67,7 +68,10 @@ export function createMemoryReadPack(input: ReadPackInputs = {}): readonly ToolD
         const id = args.id as string | undefined;
         const batchIds = args.ids as string[] | undefined;
         const includeEvidence = args.includeEvidence as boolean | undefined;
-        const scope = scopedRange(port, args);
+        const scope = {
+          ...scopedRange(port, args),
+          ...(args.contextPriority === 'standing' ? {contextPriority: 'standing' as const} : {}),
+        };
         if (batchIds) {
           const uniqueIds = [...new Set(batchIds)];
           const search = {

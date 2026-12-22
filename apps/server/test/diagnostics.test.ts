@@ -745,9 +745,9 @@ test('query and followup budget diagnostics preserve structured codes and numeri
   const d=new ServerDiagnostics({directory,level:'info',traceEnabled:false});await d.init();
   const jobId=randomUUID(),batchId=randomUUID(),runId=randomUUID();
   d.record('agent.query_budget',{operation:'query',statusCode:413,category:'too_large',sizes:{
-    contextWindow:200000,outputReserve:16384,overflow:234,negative:-1,infinite:Infinity,invalid:NaN,
+    contextWindow:200000,outputReserve:16384,overflow:234,standingIndexCount:78,standingIndexTokens:5678,standingLeadCount:1.1,generatedUntrustedTitle:23,negative:-1,infinite:Infinity,invalid:NaN,
     prose:marker as unknown as number,'bad key':1,unsafe:Number.MAX_SAFE_INTEGER+1,
-  },...{question:marker,leads:[marker]}},'warn');
+  },...{question:marker,leads:[marker],openingStandingIndex:{entries:[{title:marker}]}}},'warn');
   d.record('agent.followup_budget',{jobId,bytes:32330,sizes:{contextWindow:200000,full_totalTokens:215000,badKey:-1,prose:marker as unknown as number,'bad key':5},...{message:marker}} as never,'warn');
   d.record('agent.followup_rejected',{jobId,batchId,runId,rejectReason:'memory_changed',rejectPhase:'memory_check',sizes:{memoryBefore:10,memoryAfter:10,memoryAdded:2}},'warn');
   d.record('agent.followup_rejected',{jobId,rejectReason:marker as never,rejectPhase:marker as never},'warn');
@@ -763,7 +763,7 @@ test('query and followup budget diagnostics preserve structured codes and numeri
   const events=reloaded.events().items;
   const query=events.find(e=>e.event==='agent.query_budget')!;
   assert.equal(query.level,'warn');assert.equal(query.statusCode,413);assert.equal(query.category,'too_large');assert.equal(query.operation,'query');
-  assert.deepEqual(query.sizes,{contextWindow:200000,outputReserve:16384,overflow:234});
+  assert.deepEqual(query.sizes,{contextWindow:200000,outputReserve:16384,overflow:234,standingIndexCount:78,standingIndexTokens:5678});
   const budget=events.find(e=>e.event==='agent.followup_budget')!;
   assert.equal(budget.jobId,jobId);assert.equal(budget.bytes,32330);assert.deepEqual(budget.sizes,{contextWindow:200000,full_totalTokens:215000});
   const rejected=events.filter(e=>e.event==='agent.followup_rejected');

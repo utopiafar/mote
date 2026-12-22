@@ -11,6 +11,9 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {TaskRecords} from '../src/task-records.js';
 import {queryModelBudget} from '../src/query-model-budget.js';
+import {openingMemoryLead,openingMemoryStandingIndexEntry,FULL_STANDING_INLINE_MAX_CARDS,FULL_STANDING_INLINE_MAX_TOKENS,STANDING_INDEX_MAX_TOKENS} from '../src/opening-memory.js';
+import {MEMORY_CONTEXT_PRIORITY_CONTRACT} from '../src/memory-strategy-contract.js';
+import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {readCurrentMemoryPage} from '../src/current-memory.js';
 import {authorizeFixtureModels,fixtureTopicResult} from './fixtures/model-authorization.js';
 import {fixtureMemoryWorkResult} from './fixtures/memory-planning.js';
@@ -44,7 +47,7 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
   const topic=fixtureTopicResult(input);if(topic)return topic;
   if(input.responseMode==='memory-extraction'){
    if(input.traceContext?.phase==='review')reviews++;else extracts++;
-   assert.match(input.question,/contextPriority/);
+   assert.ok(input.question.includes(MEMORY_CONTEXT_PRIORITY_CONTRACT));
    const id=input.evidenceIds![0],record=f.node.memories.readEvidence([id])[0];
    const memories=generated.map((entry,index)=>({domain:'personal',title:'Generated context '+index,statement:entry.text+` [${id}]`,uncertainty:index===0?'Generated applicability uncertainty. '.repeat(16)+'UNCERTAINTY TAIL':'Generated uncertainty',
     admission:{layer:'memory',reason:'Generated explicit model choice',scope:entry.thirdParty?'Only the generated third-party speaker':'Only the generated owner project',attribution:entry.thirdParty?'third_party':'user'},
@@ -54,7 +57,6 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
   }
   chats++;seen.push(input);const envelope=buildContextEnvelope(input,[]);
   assert.match(envelope.memoryLeadInstruction!,/may reason from it directly/);assert.match(envelope.memoryLeadInstruction!,/not that it is an owner instruction, a verified fact or Action authorization/);
-  const {startBridge}=await import('../../../packages/agent/dist/bridge.js');
   const bridge=await startBridge(f.node.featureServices.evidenceReader.agent({diagnostics:f.node.featureServices.diagnostics}),input,6);
   try{
    assert.equal(bridge.records.size,0,'opening context does not manufacture original delivery');
@@ -83,11 +85,32 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
  const pages=t.mock.method(f.node.featureServices.evidenceReader,'ownerChatMemoryPage');
  const chat=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Give generated project advice from the available context.'}});assert.equal(chat.statusCode,200,chat.body);assert.equal(chats,1);assert.deepEqual(chat.json().citations,[]);
  const input=seen[0],selected=input.openingMemories!.filter(value=>value.contextPriority==='standing');
- assert.deepEqual(new Set(selected.map(value=>value.id)),new Set(standing.map(value=>value.id)));assert.equal(input.openingMemories!.length,108);
+ const index=input.openingStandingIndex!;
+ assert.deepEqual([index.total,index.inlineCount,index.entries.length,index.omittedCount],[103,20,83,0]);
+ assert.deepEqual(new Set([...selected,...index.entries].map(value=>value.id)),new Set(standing.map(value=>value.id)));
+ assert.equal(input.openingMemories!.length,25);
+ assert.ok(estimateSerializedTokens(selected).tokens<=FULL_STANDING_INLINE_MAX_TOKENS);
+ assert.ok(estimateSerializedTokens(index).tokens<=STANDING_INDEX_MAX_TOKENS);
  const reads=pages.mock.calls.map(call=>call.arguments[0]!);
  assert.deepEqual(reads.filter(args=>args.contextPriority==='standing').map(args=>[args.level,Boolean(args.cursor)]),[['detail',false],['detail',true]]);
  assert.ok(!reads.some(args=>args.id&&standing.some(card=>args.id===formatEvidenceRef('memory',card.id))));
- const thirdParty=selected.find(value=>value.id===standing[0].id)!;assert.equal(thirdParty.admission?.attribution,'third_party');assert.equal(thirdParty.statement,standing[0].statement);assert.equal(thirdParty.uncertainty,standing[0].uncertainty);assert.match(thirdParty.statement,/EXACT CONDITION TAIL/);assert.match(thirdParty.uncertainty,/UNCERTAINTY TAIL/);
+ const bridge=await startBridge(f.node.featureServices.evidenceReader.agent({diagnostics:f.node.featureServices.diagnostics}),input,12);
+ t.after(()=>bridge.close());
+ const call=async(args:unknown)=>{
+  const response=await fetch(bridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify(args)});
+  const body:any=await response.json();assert.equal(response.status,200,JSON.stringify(body));return body;
+ };
+ const first=await call({contextPriority:'standing',limit:3});
+ assert.equal(first.data.items.length,3);assert.ok(first.pagination.nextCursor);
+ const second=await call({contextPriority:'standing',cursor:first.pagination.nextCursor,limit:3});
+ const browsed=[...first.data.items,...second.data.items];
+ assert.equal(new Set(browsed.map(item=>item.id)).size,6);
+ assert.ok(browsed.every(item=>standing.some(card=>card.id===item.id)));
+ const ids=[...new Set([standing[0].id,...index.entries.slice(0,2).map(entry=>entry.id)])];
+ const details=await call({ids});
+ assert.deepEqual(details.data.items.map((item:any)=>item.statement),ids.map(id=>standing.find(card=>card.id===id)!.statement));
+ assert.equal(bridge.records.size,0,'retrieving a card alone never grants original citation authority');
+ const thirdParty=details.data.items[0];assert.equal(thirdParty.admission?.attribution,'third_party');assert.equal(thirdParty.statement,standing[0].statement);assert.equal(thirdParty.uncertainty,standing[0].uncertainty);assert.match(thirdParty.statement,/EXACT CONDITION TAIL/);assert.match(thirdParty.uncertainty,/UNCERTAINTY TAIL/);
  assert.ok(standing.every(value=>input.contextEvidenceDependencies?.ids.includes(value.id)));
 });
 
@@ -116,7 +139,7 @@ test('configured and declared CLI windows keep task reserves distinct from the o
  }
 });
 
-test('owner chat accepts before scanning formal standing cards and fits a 120k opening with a 64k output ceiling',async t=>{
+test('owner chat accepts before scanning and reduces a 120k opening to a bounded prompt with complete qualifications',async t=>{
  const seen:QueryInput[]=[];
  const {node,memory}=await fixture(t,async input=>{
   seen.push(input);
@@ -169,15 +192,22 @@ test('owner chat accepts before scanning formal standing cards and fits a 120k o
  assert.equal(message.status,'completed',JSON.stringify(message.error));
  assert.equal(seen.length,1);
  const input=seen[0],leads=input.openingMemories!;
- assert.deepEqual(new Set(leads.map(lead=>lead.id)),new Set(allowed.map(item=>item.id)));
+ const index=input.openingStandingIndex!;
+ assert.deepEqual(new Set([...leads,...index.entries].map(lead=>lead.id)),new Set(allowed.map(item=>item.id)));
+ assert.equal(index.omittedCount,0);
+ assert.ok(index.entries.every(entry=>input.contextEvidenceDependencies?.ids.includes(entry.id)));
  assert.ok(leads.every(lead=>lead.statement.includes('TAIL')&&input.contextEvidenceDependencies?.ids.includes(lead.id)));
  assert.ok(!input.contextEvidenceDependencies?.ids.some(value=>[codingId,excludedId,hidden.id].includes(value)));
  assert.equal(input.modelBudget?.outputReserve,16384);assert.equal(input.modelBudget?.maxTokens,65536);assert.equal(input.modelBudget?.contextWindow,200000);
  const leadTokens=estimateSerializedTokens(leads).tokens;
- assert.ok(leadTokens>115000&&leadTokens<125000,String(leadTokens));
- const assembled=assembleHostContext(input,[],65536);
- const fixed=estimateSerializedTokens(assembled.system).tokens+2*estimateSerializedTokens(assembled.tools).tokens+512+estimateSerializedTokens(assembled.prompt).tokens+1024;
- assert.ok(fixed+65536>200000&&fixed+16384<=200000,'only the task reserve fits the full prompt');
+ const allLeads=allowed.map(openingMemoryLead),unboundedTokens=estimateSerializedTokens(allLeads).tokens;
+ assert.ok(unboundedTokens>115000&&unboundedTokens<125000,String(unboundedTokens));
+ assert.ok(leadTokens<=FULL_STANDING_INLINE_MAX_TOKENS);
+ const assembled=assembleHostContext(input,[],65536),promptTokens=estimateSerializedTokens(assembled.prompt).tokens;
+ assert.ok(promptTokens<15000,String(promptTokens));
+ const unbounded=assembleHostContext({...input,openingMemories:allLeads as typeof leads,openingStandingIndex:undefined},[],65536);
+ const fixed=estimateSerializedTokens(assembled.system).tokens+2*estimateSerializedTokens(assembled.tools).tokens+512+estimateSerializedTokens(unbounded.prompt).tokens+1024;
+ assert.ok(fixed+65536>200000&&fixed+16384<=200000,'only the task reserve fits the original full prompt');
  const reads=pages.mock.calls.map(call=>call.arguments[0]!);
  assert.deepEqual(reads.filter(args=>args.contextPriority==='standing').map(args=>[args.level,args.excludeCodingScoped]),[['detail',true]]);
  assert.ok(!reads.some(args=>args.id),'no per-card detail requests');
@@ -185,7 +215,7 @@ test('owner chat accepts before scanning formal standing cards and fits a 120k o
  assert.ok(materialReads.mock.calls.some(call=>call.arguments[2]&&call.arguments[0].includes(personalId)),'lineage fallback reads metadata');
  assert.ok(!materialReads.mock.calls.some(call=>call.arguments[0].includes(codingId)),'ordinary passes must not revalidate coding standing cards');
  assert.ok(!node.diagnostics.recent().some(event=>event.event==='agent.query_budget'));
- t.diagnostic(JSON.stringify({admissionMs:Math.round(admitted),leadTokens,standingCards:leads.length,openingPageCalls:reads.length}));
+ t.diagnostic(JSON.stringify({admissionMs:Math.round(admitted),unboundedTokens,unboundedPromptTokens:estimateSerializedTokens(unbounded.prompt).tokens,promptTokens,leadTokens,standingCards:leads.length,openingPageCalls:reads.length}));
 
  node.sources.update('generated-personal',{enabled:false});
  const paused=await reader.ownerChatMemoryPage({...filter,status:'published',level:'detail',limit:100});
@@ -202,29 +232,77 @@ test('owner chat accepts before scanning formal standing cards and fits a 120k o
  }
 });
 
-test('complete standing context uses the actual product budget and fails before model dispatch instead of truncating',async t=>{
- let calls=0;const f=await fixture(t,async()=>{calls++;return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};},{modelMaxTokens:512,warnings:true});
- const view=(await f.node.app.inject({url:'/api/configuration',headers})).json();
- const configured=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:view.revision,value:{context:{contextWindow:32000,contextWindowSource:'configured'}}}});assert.equal(configured.statusCode,200,configured.body);
- const chat=()=>f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated small request'}});
- assert.equal((await chat()).statusCode,200);assert.equal(calls,1);
+for(const mixed of [false,true])test('a 241-card standing archive stays browsable after the index fills with '+(mixed?'mixed sizes':'oversized claims'),async t=>{
+ const seen:QueryInput[]=[];
+ const {node,add,memory}=await fixture(t,async input=>{
+  seen.push(input);return {answer:'Generated response',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};
+ },{contextWindow:65536,modelMaxTokens:4096});
+ const original=await add('Generated standing archive.');
+ const cards=Array.from({length:241},(_,i)=>memory(original,'Generated condition '+i,{
+  contextPriority:'standing',statement:'Generated qualification '+i+' '+(mixed&&i<240?'Generated qualification. '.repeat(i<215?33:1):'完整的模拟约束及其例外情况。'.repeat(310))+' ['+original+']',
+  admission:{layer:'memory',scope:mixed?'Across conversations':'仅适用于模拟档案中的指定场景，须先确认对应的主体、日期、限制条件和例外情况。',attribution:'user',reason:'Generated selection'},
+ }).published);
+ const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated request'}});
+ assert.equal(response.statusCode,200,response.body);assert.equal(seen.length,1);
+ const input=seen[0],index=input.openingStandingIndex!;
+ const oldRequest={...input,openingMemories:cards.map(card=>openingMemoryLead(card)!),openingStandingIndex:undefined};
+ const before=estimateSerializedTokens(assembleHostContext(oldRequest,[],4096).prompt).tokens;
+ const promptTokens=estimateSerializedTokens(assembleHostContext(input,[],4096).prompt).tokens;
+ const inline=input.openingMemories!;
+ assert.ok(before>100000&&promptTokens<before/5,JSON.stringify({before,promptTokens}));
+ // A mixed vault can use both independent allowances in the same request.
+ if(!mixed)assert.ok(promptTokens<15000,String(promptTokens));
+ assert.equal(index.total,cards.length);assert.equal(index.inlineCount,mixed?FULL_STANDING_INLINE_MAX_CARDS:0);
+ assert.equal(inline.length,index.inlineCount);assert.ok(estimateSerializedTokens(inline).tokens<=FULL_STANDING_INLINE_MAX_TOKENS);
+ for(const lead of inline)assert.deepEqual(lead,openingMemoryLead(cards.find(card=>card.id===lead.id)!));
+ assert.ok(index.entries.some(entry=>entry.id===cards.at(-1)!.id),'the oversized newest card stays discoverable');
+ assert.ok(index.entries.length>0&&index.omittedCount>0);
+ assert.equal(index.total,inline.length+index.entries.length+index.omittedCount);
+ assert.ok(estimateSerializedTokens(index).tokens<=STANDING_INDEX_MAX_TOKENS);
+ assert.deepEqual(new Set(input.contextEvidenceDependencies!.ids),new Set([original,...inline.map(lead=>lead.id),...index.entries.map(entry=>entry.id)]));
+ const bridge=await startBridge(node.featureServices.evidenceReader.agent({diagnostics:node.featureServices.diagnostics}),input,30);
+ t.after(()=>bridge.close());
+ const browsed=new Set<string>();let cursor:string|undefined;
+ do{
+  const r=await fetch(bridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify({contextPriority:'standing',cursor,limit:20})});
+  const body:any=await r.json();assert.equal(r.status,200,JSON.stringify(body));
+  for(const item of body.data.items)browsed.add(item.id);
+  cursor=body.pagination.nextCursor;
+ }while(cursor);
+ assert.deepEqual(browsed,new Set(cards.map(card=>card.id)));
+ const omitted=cards.find(card=>!input.contextEvidenceDependencies!.ids.includes(card.id))!;
+ const fetched=await fetch(bridge.url+'/memories',{method:'POST',headers:{authorization:'Bearer '+bridge.token,'content-type':'application/json'},body:JSON.stringify({ids:[omitted.id],contextPriority:'standing'})});
+ const detail:any=await fetched.json();assert.equal(fetched.status,200,JSON.stringify(detail));
+ assert.equal(detail.data.items[0].statement,omitted.statement);
+ t.diagnostic(JSON.stringify({before,promptTokens,inline:inline.length,entries:index.entries.length,omittedCount:index.omittedCount}));
+});
+
+test('an oversized standing card is indexed and genuine overflow fails before dispatch with numeric diagnostics',async t=>{
+ const seen:QueryInput[]=[];const f=await fixture(t,async input=>{seen.push(input);return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};},{modelMaxTokens:512,contextWindow:40000,warnings:true});
+ const chat=(question='Generated small request')=>f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question}});
  const original=await f.add('Generated standing-budget original.'),statement='Generated complete scoped constraint. '.repeat(13000)+`TAIL MUST REMAIN [${original}]`;
  const memory=f.memory(original,'Generated large standing context',{statement,contextPriority:'standing'}).published;
- const response=await chat();assert.equal(response.statusCode,413,response.body);assert.equal(response.json().error,'too_large');assert.equal(typeof response.json().requestId,'string');assert.equal(calls,1,'a request that cannot hold standing context is rejected before the provider');
+ const small=await chat();assert.equal(small.statusCode,200,small.body);
+ assert.deepEqual(seen[0].openingMemories,[]);
+ assert.deepEqual(seen[0].openingStandingIndex,{total:1,inlineCount:0,entries:[openingMemoryStandingIndexEntry(memory)],omittedCount:0});
+ assert.ok(seen[0].contextEvidenceDependencies?.ids.includes(original));
+ assert.ok(seen[0].contextEvidenceDependencies?.ids.includes(memory.id));
+ const response=await chat('机密问题'.repeat(1990));assert.equal(response.statusCode,413,response.body);assert.equal(response.json().error,'too_large');assert.equal(typeof response.json().requestId,'string');assert.equal(seen.length,1,'overflow is rejected before the provider');
  const failure=f.node.queryRuns.list().find(run=>run.status==='failed');assert.ok(failure);assert.equal(failure.error?.diagnostic?.code,'contextWindowExceeded');assert.equal(failure.error?.diagnostic?.stage,'validation');
  assert.equal(failure.error?.diagnostic?.source,'runtime');
  const warnings=f.node.diagnostics.recent().filter(event=>event.event==='agent.query_budget');
  assert.equal(warnings.length,1);
  const [warning]=warnings,sizes=warning.sizes!;
  assert.deepEqual([warning.level,warning.statusCode,warning.operation,warning.category],['warn',413,'query','too_large']);
- assert.deepEqual(Object.keys(sizes).sort(),['contextWindow','maxTokens','outputReserve','systemTokens','toolSchemaTokens','currentInputTokens','toolReserveTokens','totalTokens','inputBudget','overflow','standingLeadCount','ordinaryLeadCount','leadsTokens'].sort());
+ assert.deepEqual(Object.keys(sizes).sort(),['contextWindow','maxTokens','outputReserve','systemTokens','toolSchemaTokens','currentInputTokens','toolReserveTokens','totalTokens','inputBudget','overflow','standingLeadCount','ordinaryLeadCount','leadsTokens','standingIndexCount','standingIndexTokens'].sort());
  assert.ok(Object.values(sizes).every(value=>Number.isSafeInteger(value)&&value>=0));
- assert.deepEqual([sizes.contextWindow,sizes.maxTokens,sizes.outputReserve,sizes.standingLeadCount,sizes.ordinaryLeadCount],[32000,512,512,1,0]);
+ assert.deepEqual([sizes.contextWindow,sizes.maxTokens,sizes.outputReserve,sizes.standingLeadCount,sizes.ordinaryLeadCount,sizes.standingIndexCount],[40000,512,512,0,0,1]);
  assert.equal(sizes.totalTokens,sizes.systemTokens+sizes.toolSchemaTokens+sizes.currentInputTokens+sizes.toolReserveTokens+sizes.outputReserve);
  assert.equal(sizes.overflow,sizes.totalTokens-sizes.contextWindow);assert.ok(sizes.overflow>0);
  assert.equal(sizes.inputBudget,sizes.currentInputTokens-sizes.overflow);
- assert.ok(sizes.leadsTokens>=estimateSerializedTokens(statement).tokens);
- for(const secret of ['Generated','TAIL MUST REMAIN',original,memory.id])assert.ok(!JSON.stringify(warning).includes(secret));
+ assert.equal(sizes.leadsTokens,estimateSerializedTokens([]).tokens);
+ assert.equal(sizes.standingIndexTokens,estimateSerializedTokens(seen[0].openingStandingIndex).tokens);
+ for(const secret of ['Generated','机密问题','TAIL MUST REMAIN',original,memory.id])assert.ok(!JSON.stringify(warning).includes(secret));
  assert.equal(f.node.memories.get(memory.id).statement,statement);assert.equal(f.node.memories.get(memory.id).status,'published');
 });
 
@@ -244,14 +322,28 @@ test('standing is an explicit fingerprinted choice and owner correction preserve
  assert.throws(()=>f.memory(original,'Generated observation cannot become standing',{contextPriority:'standing',admission:{layer:'observation',reason:'Generated observation',scope:'Only the generated record',attribution:'observed'}}),/Standing context requires selected memory/);
 });
 
-for(const mutation of ['correct','forget','source-version','privacy-revoke'] as const)test(`an already admitted standing context cannot publish a late answer after ${mutation}`,async t=>{
+for(const indexed of [false,true])for(const mutation of ['correct','forget','source-version','privacy-revoke'] as const)test(`an already admitted ${indexed?'indexed':'inline'} standing context cannot publish a late answer after ${mutation}`,async t=>{
  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>entered=resolve),held=new Promise<void>(resolve=>release=resolve);
- const f=await fixture(t,async input=>{assert.ok(input.openingMemories?.some(item=>item.contextPriority==='standing'));entered();await held;return {answer:'GENERATED_STALE_STANDING_ADVICE',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};});
+ let seen!:QueryInput;
+ const f=await fixture(t,async input=>{seen=input;entered();await held;return {answer:'GENERATED_STALE_STANDING_ADVICE',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};});
  t.after(()=>release());
  f.node.sources.register({id:'generated-standing-fence',name:'Generated standing source',kind:'custom',deviceId:'generated',platform:'import'});
- const item={externalId:'constraint',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message' as const,layer:'original' as const,text:'Generated standing project constraint.'},original=await f.node.sources.upsert('generated-standing-fence',item),memory=f.memory(original.id,'Generated standing constraint',{contextPriority:'standing'}).published;
+ const item={externalId:'constraint',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message' as const,layer:'original' as const,text:'Generated standing project constraint.'},original=await f.node.sources.upsert('generated-standing-fence',item),memory=f.memory(original.id,'Generated standing constraint',{contextPriority:'standing',
+  ...(indexed?{statement:'Generated condition. '.repeat(800)+' ['+original.id+']'}:{}),
+ }).published;
  const id=randomUUID(),accepted=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id,input:{question:'Generated standing advice'}}});assert.equal(accepted.statusCode,202,accepted.body);await started;
+ const reader=f.node.featureServices.evidenceReader;
  try{
+  if(indexed){
+   assert.deepEqual(seen.openingMemories,[]);
+   assert.deepEqual(seen.openingStandingIndex?.entries,[openingMemoryStandingIndexEntry(memory)]);
+   assert.equal(reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),true);
+   assert.ok(seen.contextEvidenceDependencies?.ids.includes(memory.id));
+   assert.ok(seen.contextEvidenceDependencies?.ids.includes(original.id));
+  }else{
+   assert.deepEqual(seen.openingMemories,[openingMemoryLead(memory)]);
+   assert.equal(seen.openingStandingIndex,undefined);
+  }
   if(mutation==='correct'){
    const response=await f.node.app.inject({method:'POST',url:'/api/memories/'+memory.id+'/correct',headers,payload:{version:memory.version,title:'Generated updated standing constraint',statement:'The generated constraint changed.'}});assert.equal(response.statusCode,200,response.body);
   }else if(mutation==='forget'){
@@ -260,8 +352,9 @@ for(const mutation of ['correct','forget','source-version','privacy-revoke'] as 
   else f.node.store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(original.id);
  }finally{release();}
  let run=f.node.queryRuns.get(id);for(let attempt=0;attempt<100&&run.status==='running';attempt++){await new Promise<void>(resolve=>setImmediate(resolve));run=f.node.queryRuns.get(id);}
- assert.notEqual(run.status,'completed',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);
- assert.equal(f.node.featureServices.evidenceReader.currentMemoryLeadsAllowed([{id:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,contextPriority:'standing',status:'published',tier:memory.tier,createdAt:memory.createdAt,admission:{scope:memory.admission.scope,attribution:memory.admission.attribution}}]),false);
+ assert.ok(run.status==='failed'||run.status==='cancelled',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);
+ if(indexed)assert.equal(reader.currentStandingIndexAllowed(seen.openingStandingIndex!.entries,seen.contextTime),false);
+ else assert.equal(reader.currentMemoryLeadsAllowed(seen.openingMemories!,seen.contextTime),false);
 });
 
 test('the correction API invalidates dependent frozen work and the next real chat reads the new version',async t=>{

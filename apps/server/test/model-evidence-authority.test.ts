@@ -11,7 +11,7 @@ import {createModelEvidenceAuthority} from '../src/model-evidence-authority.js';
 import {resolveDependencies} from '../src/conversation-lineage.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {SourceContextStore} from '../src/source-context.js';
-import {openingMemoryLead} from '../src/opening-memory.js';
+import {openingMemoryLead,openingMemoryStandingIndexEntry} from '../src/opening-memory.js';
 
 const cfg=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-model-authority-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}});
 async function fixture(t:import('node:test').TestContext){
@@ -20,9 +20,9 @@ async function fixture(t:import('node:test').TestContext){
  const resolveLineage=t.mock.fn((value:Parameters<typeof resolveDependencies>[1])=>resolveDependencies(node.store,value));
  const authority=createModelEvidenceAuthority({resolveLineage,reader:node.featureServices.evidenceReader,conversations:node.conversations,sourceContexts:new SourceContextStore(node.store),authorization:node.modelAuthorization,host:node.modelAuthorizationHost,readEvidence:ids=>node.memories.readEvidence(ids)});
  const add=async()=>{const id=randomUUID();await node.store.ingest({id,deviceId:'generated',deviceName:'Generated fixture',platform:'import',source:'note',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'Generated authority corpus '+id});return id;};
- const publish=async(id:string)=>{
+ const publish=async(id:string,standing=false)=>{
   const original=node.memories.readEvidence([id])[0];
-  const result=fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated scoped Memory',statement:'Generated derived claim ['+id+']',uncertainty:'Generated only',evidenceIds:[id]}]}),citations:[{id,capturedAt:original.capturedAt,appName:original.appName,excerpt:original.ocrText}],trace:[],runId:randomUUID()});
+  const result=fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated scoped Memory',...(standing?{contextPriority:'standing'}:{}),statement:'Generated derived claim ['+id+']',uncertainty:'Generated only',evidenceIds:[id]}]}),citations:[{id,capturedAt:original.capturedAt,appName:original.appName,excerpt:original.ocrText}],trace:[],runId:randomUUID()});
   const draft=node.memories.extract(result,'generated').items[0];
   const response=await node.app.inject({method:'POST',url:'/api/memories/'+draft.id+'/publish',headers:{authorization:'Bearer generated-model-authority-owner'},payload:{version:draft.version}});
   assert.equal(response.statusCode,200,response.body);
@@ -122,4 +122,21 @@ test('unpinned background memory-extraction passes async preflight before pinPro
  authority.assert(pinned);
  node.store.delete(id);
  assert.throws(()=>authority.assert(pinned),{code:'context_evidence_restricted'});
+});
+
+test('the model fence requires lineage and exact current metadata for index-only context',async t=>{
+ const {node,authority,add,publish}=await fixture(t),id=await add(),memory=await publish(id,true);
+ const entry=openingMemoryStandingIndexEntry(memory)!;
+ const input:QueryInput={question:'Generated',openingStandingIndex:{total:1,inlineCount:0,entries:[entry],omittedCount:0},contextEvidenceDependencies:{version:1,complete:true,ids:[memory.id,id]}};
+ authority.assert(input);await authority.assertAsync(input);
+ for(const deps of [undefined,{version:1 as const,complete:false,ids:[id]},{version:1 as const,complete:true,ids:[]}]){
+  assert.throws(()=>authority.assert({...input,contextEvidenceDependencies:deps}),{code:'context_lineage_incomplete'});
+ }
+ for(const change of [{scope:'Broader scope'},{title:'Changed title'},{attribution:'third_party' as const},{validUntil:'2026-11-01T00:00:00Z'}]){
+  const entries=[{...entry,...change}];
+  assert.equal(node.featureServices.evidenceReader.currentStandingIndexAllowed(entries),false);
+  const changed={...input,openingStandingIndex:{...input.openingStandingIndex!,entries}};
+  assert.throws(()=>authority.assert(changed),{code:'context_evidence_restricted'});
+  await assert.rejects(authority.assertAsync(changed),{code:'context_evidence_restricted'});
+ }
 });
