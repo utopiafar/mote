@@ -1968,6 +1968,10 @@ export class MemoryPipeline {
         const normalizeFailure=(error:unknown):unknown=>{
           const providerCause=error instanceof MemoryOutputValidationError&&error.cause instanceof ProviderFailure?error.cause:undefined;
           const failure=providerCause??error;
+          // Loss of a frozen target supersedes this generation. A revoked
+          // context-only read blocks disclosure without retiring valid input.
+          if(failure instanceof ProviderFailure&&failure.details.category==='blocked'&&failure.details.code==='context_evidence_restricted'&&!this.engine.isCurrentInputAuthority(batch.id))
+            return retainFailureContext(new ExecutionFailure('stale','input_changed'),failureContext(failure));
           // An input limit during an output-limit repair must not trigger
           // input partitioning for a batch whose original request fit.
           if((failure instanceof AgentResponseError&&['output_limit','response_too_large'].includes(failure.reason))||

@@ -1,3 +1,4 @@
+import {seedFileChunk} from './fixtures/file-chunk.js';
 import {authorizeFixtureModels,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -99,8 +100,7 @@ test('Memory transport guard checks all 4097 frozen anchors once per call and re
  const bytes=Buffer.from('Generated attachment original'),file=node.archivedFiles.put({name:'generated.txt',mimeType:'text/plain',bytes});
  const parent=await node.sources.upsert(sourceId,{externalId:'attachment-parent',revision:'1',observedAt:'2026-10-01T00:00:00Z',text:'Generated attachment caption',kind:'message',layer:'original',document:{attachments:[{id:file.id,name:file.name,mimeType:file.mimeType}]}});node.archivedFiles.attach(parent.id,[file.id]);
  const child=await new FileAttachments(node.files).prepare(parent.id,file.id,{},()=>{}),artifact=randomUUID(),chunk=randomUUID();
- node.store.db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifact,child.captureId,'text','2026-10-01T00:00:00Z','generated',JSON.stringify({complete:true,coverage:'full'}));
- node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunk,artifact,child.captureId,0,0,'Generated attachment original','{}');
+ seedFileChunk(node.store.db,child.captureId,artifact,chunk,'Generated attachment original','text');
  const attached=node.memories.readEvidence([chunk])[0],attachedFingerprint={[chunk]:memoryEvidenceFingerprint(attached)};assert.equal(reader.processingEvidenceAllowed([chunk],attachedFingerprint,undefined),false,'the declared source route requires Formal Memory input rather than raw attachment text');
  const attachmentMaterial=node.materials.publish({id:materialId(sourceId,'generated-attachment-body'),kind:'mote.message',schemaVersion:1,title:'Generated attachment body',origin:{sourceId,externalId:'generated-attachment-body',deviceId:'generated'},members:[{id:child.captureId,kind:'capture',ref:'capture:'+child.captureId}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated attachment original',memberIds:[child.captureId]}],artifacts:[{key:'source-body',state:'ready',blockIds:['body']}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}}),attachmentPin=node.materials.input(attachmentMaterial.ref,['source-body'])!,attachmentRecords=node.memories.readEvidence(attachmentPin.evidenceIds),attachmentFingerprints=Object.fromEntries(attachmentRecords.map(record=>[record.id,memoryEvidenceFingerprint(record)]));
  assert.equal(reader.processingEvidenceAllowed(attachmentPin.evidenceIds,attachmentFingerprints,[attachmentPin]),true);

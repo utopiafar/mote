@@ -248,7 +248,13 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     observed.assertContextAuthority=()=>{
       input.assertContextAuthority?.();
       assertMemoryPins();
-      assertOriginalDeliveries();
+      try{assertOriginalDeliveries();}catch(error){
+        // Runtime adapters preserve typed host denials. A revoked original
+        // must never become a retryable, generic transport failure.
+        if(input.responseMode==='memory-extraction'&&error instanceof StoreError&&'code' in error&&error.code==='context_evidence_restricted')
+          throw new ProviderFailure({category:'blocked',code:error.code});
+        throw error;
+      }
       if(memoryPins.size)assertOwnerChatMemoryBodies([...memoryPins.keys()],input);
       if(observed.conversation?.historyContext)conversations.assertHistoryContext(observed.conversation.historyContext);
     };

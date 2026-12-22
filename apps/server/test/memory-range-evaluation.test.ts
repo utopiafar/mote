@@ -320,7 +320,7 @@ test('explicit incomplete assessment remains unfinished until an owner retries i
  const calls=f.reviews.length;await f.pipeline.run(job.id);assert.equal(f.reviews.length,calls,'incomplete work never loops automatically');
  await f.restart();assert.equal(f.pipeline.get(job.id).errorCode,'memory_evaluation_incomplete');assert.equal(f.memories.list().length,0);
  f.setReview(async input=>result(input,[{member:work(input).members[0],quote:facts(12)[0]}],'generated-owner-retried-review'));
- const recovered=await f.pipeline.retry(job.id);assert.equal(recovered.status,'completed');assert.equal(recovered.memoryIds.length,1);assert.equal(f.extracts.length,2,'the new generation includes its prior incomplete inspection');assert.deepEqual(f.extracts[1].evidenceRanges,f.extracts[0].evidenceRanges);assert.ok((f.extracts[1].taskContext!.memoryWork as {history:{targets:MemoryWorkMember[]}[]}).history.some(inspection=>inspection.targets.some(target=>target.state==='incomplete')));assert.equal(f.reviews.length,calls+1);assert.equal(recovered.batches[0].reviewReceipt?.reviewRunId,'generated-owner-retried-review');assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
+ const recovered=await f.pipeline.retry(job.id);assert.equal(recovered.status,'completed');assert.equal(recovered.memoryIds.length,1);assert.equal(f.extracts.length,1,'review retry reuses the validated extraction');assert.deepEqual(f.reviews.at(-1)!.evidenceRanges,f.extracts[0].evidenceRanges);assert.ok((f.reviews.at(-1)!.taskContext!.memoryWork as {history:{targets:MemoryWorkMember[]}[]}).history.some(inspection=>inspection.targets.some(target=>target.state==='incomplete')));assert.equal(f.reviews.length,calls+1);assert.equal(recovered.batches[0].reviewReceipt?.reviewRunId,'generated-owner-retried-review');assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
 });
 
 test('direct single-pass incomplete assessment discards its saved extract verdict and re-runs on owner retry',async t=>{
@@ -592,7 +592,7 @@ for(const mode of ['recovered','still-limited','initial-context-limit'] as const
   assert.equal(done.status,'failed');
   assert.equal(done.batches[0].errorCode,mode==='initial-context-limit'?'processing_limit':'model_output_capacity');
   assert.deepEqual(done.memoryIds,[]);
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(done.batches[0].id)!.n,1);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").get(done.batches[0].id)!.n,1);
  }
 });
 
@@ -636,11 +636,12 @@ test('an output budget increase resumes independent review from the saved extrac
  });
  const job=f.create(),failed=await f.pipeline.run(job.id),batch=failed.batches[0];
  assert.equal(batch.errorCode,'model_output_capacity');
- const extraction=()=>f.store.db.prepare("SELECT input_hash,output_hash FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").all(batch.id);
+ const extraction=()=>f.store.db.prepare("SELECT content_text AS input_hash,json_extract(metadata_json,'$.output_hash') AS output_hash FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").all(batch.id);
  const checkpoint=extraction();
  assert.equal(checkpoint.length,1);
  const previousReview=f.reviews[0];
  await f.restart();
+ assert.deepEqual(extraction(),checkpoint,'an interrupted review retains the validated extraction across restart');
  maxOutputTokens=128000;
  reviewFailed=false;
  const completed=await f.pipeline.retry(job.id);
@@ -648,7 +649,7 @@ test('an output budget increase resumes independent review from the saved extrac
  assert.equal(completed.batches[0].reviewReceipt?.decision,'independent');
  assert.deepEqual(completed.batches[0].evidenceRanges,batch.evidenceRanges);
  assert.equal(f.extracts.length,1,'a budget change must not run extraction again');
- assert.deepEqual(extraction(),checkpoint);
+ assert.deepEqual(extraction(),[],'successful publication retires the private draft');
  assert.deepEqual(f.reviews.at(-1)?.evidenceReadRanges,previousReview.evidenceReadRanges);
  assert.equal(completed.batches[0].evaluation?.assessedTargets,2);
  assert.equal(f.memories.get(completed.memoryIds[0]).evidence![0].quote,quote);
