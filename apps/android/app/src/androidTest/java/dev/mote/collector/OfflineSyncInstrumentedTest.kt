@@ -107,11 +107,19 @@ class OfflineSyncInstrumentedTest {
         assertEquals(2, context.queue().depth())
     }
     @Test fun unboundSourceRevisionsParticipateInTheSameOriginAndBatchProtection() = fixture { context, settings ->
-        val source = LocalSource(name = "Generated offline source", kind = "local-files", uri = "content://generated/source")
+        val source = LocalSource(name = "Generated offline source", kind = "local-files", retention = "snapshot", uri = "content://generated/source")
         val store = context.localSources(); store.save(source)
-        store.scan(source, SourceScan(listOf(JSONObject().put("externalId", "generated.txt").put("title", "Generated").put("text", "Generated source body")
+        store.scan(source, SourceScan(listOf(JSONObject().put("externalId", "generated.txt").put("title", "generated.txt")
+            .put("_relativePath", "generated.txt").put("text", "Generated source body")
             .put("kind", "file").put("layer", "snapshot").put("observedAt", Instant.now().toString())), true, Instant.now().toString()))
-        assertEquals(1, SyncSchedule.pending(context).count); assertEquals(1, SyncSchedule.pending(context).pendingUpdates); assertNotNull(SyncSchedule.pending(context).oldestAt)
+        // The queued file and a pending source description are counted independently.
+        assertNotNull(SyncSchedule.pending(context).oldestAt)
+        store.save(source.copy(description = "Generated offline description", contextDirty = true))
+        assertNotNull(store.next(source.id))
+        val pending = SyncSchedule.pending(context)
+        assertEquals(1, pending.count)
+        assertEquals(1, pending.pendingUpdates)
+        assertNotNull(pending.oldestAt)
         assertEquals("local_confirmation", assertThrows(ConnectionFailure::class.java) { changeWhenIdle(context, "https://first.generated.invalid") { error("No implicit source binding") } }.category)
         changeWhenIdle(context, "https://first.generated.invalid", true) { settings.save(settings.read().copy(server = "https://first.generated.invalid", token = token)) }
         assertEquals("pending", assertThrows(ConnectionFailure::class.java) { changeWhenIdle(context, "https://other.generated.invalid", true) { error("Never redirect source data") } }.category)
