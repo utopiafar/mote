@@ -12,9 +12,7 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
     private val task = UiTask(activity)
     private val status = TextView(activity)
     private val dates = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-    private val filter = Spinner(activity)
     private val expanded = state?.getStringArrayList("history-dates")?.toMutableSet() ?: mutableSetOf()
-    private var resultFilter = state?.getInt("history-filter") ?: 0
     private var page = state?.getInt("history-page") ?: 0
     private var scroll = state?.getInt("history-scroll") ?: 0
     private var batches = emptyList<HistoryBatch>()
@@ -23,15 +21,6 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
     init {
         body.addView(status)
         body.addView(TextView(activity).apply { text = MoteI18n.text("采集、记录、来源、文件与附件的上传批次。") })
-        filter.tag = "history-result-filter"
-        filter.adapter = MoteUi.choiceAdapter(activity, listOf(MoteI18n.text("全部结果"), MoteI18n.text("有已确认记录"), MoteI18n.text("有未确认记录")))
-        filter.setSelection(resultFilter); body.addView(filter)
-        filter.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
-                if (resultFilter != position) { resultFilter = position; page = 0; scroll = 0; render() }
-            }
-        }
         body.addView(dates)
         val paging = LinearLayout(activity).also(body::addView)
         previous.text = MoteI18n.text("上一页"); previous.setOnClickListener { page--; scroll = 0; render() }
@@ -43,7 +32,7 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
     }
     private fun scroller(): ScrollView? { var p = body.parent; while (p != null) { if (p is ScrollView) return p; p = p.parent }; return null }
     fun save(state: Bundle) {
-        state.putStringArrayList("history-dates", ArrayList(expanded)); state.putInt("history-filter", resultFilter)
+        state.putStringArrayList("history-dates", ArrayList(expanded))
         state.putInt("history-page", page); state.putInt("history-scroll", scroller()?.scrollY ?: scroll)
     }
     fun load() {
@@ -56,7 +45,7 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
         }
     }
     private fun render() {
-        val filtered = UploadHistoryModel.filter(batches, resultFilter)
+        val filtered = batches
         page = page.coerceIn(0, ((filtered.size - 1).coerceAtLeast(0) / 10))
         previous.isEnabled = page > 0; next.isEnabled = (page + 1) * 10 < filtered.size
         status.text = MoteI18n.text("只显示本机保留的最近上传结果。中央处理状态另查。")
@@ -73,7 +62,7 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
             if (date in expanded) rows.forEach { batch ->
                 dates.addView(MoteUi.button(Button(activity).apply {
                     tag = "history-batch-${batch.id}"
-                    text = java.time.Instant.ofEpochMilli(batch.at).atZone(ZoneId.systemDefault()).toLocalTime().withNano(0).toString() + " · " + MoteI18n.text("已确认 {0} · 未确认 {1}", batch.received, batch.unconfirmed)
+                    text = java.time.Instant.ofEpochMilli(batch.at).atZone(ZoneId.systemDefault()).toLocalTime().withNano(0).toString() + " · " + MoteI18n.text("已确认 {0} 条", batch.received)
                     setOnClickListener { scroll = scroller()?.scrollY ?: 0; activity.startActivity(Intent(activity, UploadBatchActivity::class.java).putExtra("batchId", batch.id)) }
                 }))
             }

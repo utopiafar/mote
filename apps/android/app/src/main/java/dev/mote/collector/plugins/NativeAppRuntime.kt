@@ -138,7 +138,7 @@ class NativeAppRuntime(val registry: NativePluginRegistry) {
 /** Direct registration of Android's compiled native capability modules. */
 fun NativePluginRegistry.registerBuiltinModules(buildId: String) {
     CapturePlugin.register(this, buildId)
-    registerDurableTransport(buildId)
+    registerSync(buildId)
     SourceProviderPlugin.register(this, buildId)
     StorageBackupPlugin.register(this, buildId)
     SystemEntriesPlugin.register(this, buildId)

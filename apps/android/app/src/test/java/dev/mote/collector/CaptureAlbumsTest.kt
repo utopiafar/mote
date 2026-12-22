@@ -7,7 +7,9 @@ import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 
-class CaptureAlbumsTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class CaptureAlbumsTest : GeneratedSyncStores() {
     private class CountingCipher : ByteCipher {
         var opens = 0
         var records = 0
@@ -33,12 +35,12 @@ class CaptureAlbumsTest {
         source.listFiles()!!.forEach { file -> file.copyTo(File(target, file.name)).setLastModified(file.lastModified()) }
     }
 
-    @Test fun coldAlbumAndGridReadOnlyEncryptedProjectionAndStayPaginated() = fixture { root, cipher ->
-        val source = File(root, "source"); val queue = DurableQueue(source, cipher)
+    @Test fun coldAlbumAndGridReadOnlySqlProjectionAndStayPaginated() = fixture { root, cipher ->
+        val source = File(root, "source"); val queue = testCaptures(source)
         repeat(1000) { i -> queue.enqueue(event(java.time.Instant.parse("2026-09-14T12:00:00Z").plusMillis(i.toLong()).toString()).put("ocr", JSONObject().put("status", "completed")), byteArrayOf(1, 2, 3)) }
-        val target = File(root, "restarted"); copy(source, target)
+        queue.queue.close(); val target = source
         cipher.opens = 0; cipher.records = 0
-        val restarted = DurableQueue(target, cipher)
+        val restarted = testCaptures(target)
         val started = System.nanoTime()
         val albums = restarted.albumPage(after, before)
         assertEquals(1, albums.getInt("albumCount")); assertEquals(1000, albums.getInt("totalCount"))
@@ -46,13 +48,12 @@ class CaptureAlbumsTest {
         val first = restarted.albumImages(album.getString("after"), album.getString("before"), "fixture.app")
         val second = restarted.albumImages(album.getString("after"), album.getString("before"), "fixture.app", first.getString("nextCursor"))
         assertEquals(20, first.getJSONArray("items").length()); assertEquals(20, second.getJSONArray("items").length())
-        assertEquals(0, cipher.records); assertTrue("At most sixteen encrypted shards", cipher.opens <= 16)
+        assertEquals(0, cipher.records); assertEquals(0, cipher.opens)
         assertFalse(first.toString().contains("ocr")); assertFalse(first.toString().contains("blob"))
         println("Generated fixture: cold albums + two grid pages = ${(System.nanoTime() - started) / 1_000_000} ms; decryptions=${cipher.opens}; full records=${cipher.records}")
-        source.listFiles()!!.filter { it.name.startsWith(".browse-") }.forEach { assertFalse(it.readText().contains("fixture.app")) }
     }
     @Test fun clockWindowsAppsDatesAndMetadataOnlyRowsStaySeparate() = fixture { root, cipher ->
-        val queue = DurableQueue(root, cipher)
+        val queue = testCaptures(root)
         for ((at, app) in listOf("2026-09-14T12:14:59Z" to "a", "2026-09-14T12:15:00Z" to "a", "2026-09-14T12:15:01Z" to "b", "2026-09-15T00:00:00Z" to "a")) {
             queue.enqueue(event(at, app), byteArrayOf(1))
         }
@@ -61,41 +62,12 @@ class CaptureAlbumsTest {
     }
 
     @Test fun incomingCapturesDoNotShiftGridPagination() = fixture { root, cipher ->
-        val queue = DurableQueue(root, cipher)
+        val queue = testCaptures(root)
         repeat(3) { i -> queue.enqueue(event("2026-09-14T12:00:0${i}Z"), byteArrayOf(1)) }
         val first = queue.albumImages(after, before, "fixture.app", limit = 2)
         queue.enqueue(event("2026-09-14T12:00:05Z"), byteArrayOf(1))
         val second = queue.albumImages(after, before, "fixture.app", first.getString("nextCursor"), 2)
         assertEquals(1, second.getJSONArray("items").length())
         assertEquals("2026-09-14T12:00:00Z", second.getJSONArray("items").getJSONObject(0).getString("capturedAt"))
-    }
-    @Test fun interruptedCommitAndLegacyRecordsRebuildFromAuthoritativeFiles() = fixture { root, cipher ->
-        val source = File(root, "source"); val queue = DurableQueue(source, cipher)
-        val item = event("2026-09-14T12:00:00Z"); queue.enqueue(item, byteArrayOf(1))
-        val eventFile = File(source, "${item.getString("id")}.event")
-        QueueBrowseIndex(source, cipher).invalidate(item.getString("id"))
-        val raw = JSONObject(String(cipher.open(eventFile.readBytes()))).put("appId", "changed.app")
-        eventFile.writeBytes(cipher.seal(raw.toString().toByteArray()))
-        val target = File(root, "restarted"); copy(source, target)
-        val restarted = DurableQueue(target, cipher)
-        assertEquals("changed.app", restarted.albumPage(after, before).getJSONArray("items").getJSONObject(0).getString("appId"))
-        assertNotNull(restarted.image(item.getString("id")))
-    }
-
-    @Test fun missingOrDamagedIndexRebuildsWithoutReadingImagesAndDeletionDropsThumbnail() = fixture { root, cipher ->
-        val source = File(root, "source"); val queue = DurableQueue(source, cipher)
-        val item = event("2026-09-14T12:00:00Z"); val id = item.getString("id")
-        queue.enqueue(item, byteArrayOf(1))
-        queue.cacheThumbnail(id, byteArrayOf(4, 5))
-        val target = File(root, "restarted"); copy(source, target)
-        target.listFiles()!!.filter { it.name.startsWith(".browse-") }.forEach { it.writeText("corrupt derived fixture") }
-        cipher.records = 0
-        val restarted = DurableQueue(target, cipher)
-        assertEquals(1, restarted.albumPage(after, before).getInt("totalCount")); assertEquals(1, cipher.records)
-        assertArrayEquals(byteArrayOf(4, 5), restarted.thumbnail(id))
-        restarted.acknowledge(id)
-        assertEquals(1, restarted.albumPage(after, before).getInt("totalCount")); assertArrayEquals(byteArrayOf(4, 5), restarted.thumbnail(id))
-        assertArrayEquals(byteArrayOf(1), restarted.image(id)); assertNull(restarted.peek()); assertTrue(restarted.capture(id)!!.getBoolean("uploaded"))
-        assertTrue(target.listFiles()!!.any { it.extension in setOf("thumb", "blob") })
     }
 }

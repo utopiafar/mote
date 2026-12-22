@@ -92,7 +92,7 @@ try {
   await writeFile(badRevisionPath, JSON.stringify(bad), {mode: 0o600});
   await writeFile(unconfiguredPath, JSON.stringify(unconfiguredBody), {mode: 0o600});
   if (interrupted) throw Error('Runtime-status contract interrupted before Gradle started');
-  child = spawn(resolve(root, 'apps/android/gradlew'), ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  child = spawn(resolve(root, 'apps/android/gradlew'), ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.RuntimeStatusReceiptTest',
     '--tests', 'dev.mote.collector.RuntimeStatusReceiptContractTest'], {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_RUNTIME_STATUS_RECEIPT: receiptPath, MOTE_RUNTIME_STATUS_BAD_REVISION: badRevisionPath,

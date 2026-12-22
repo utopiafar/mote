@@ -28,13 +28,12 @@ class UploadOriginalActivity : MoteActivity() {
         // UiTask retains a paused completion. Its invalidated callback will start the fresh read.
         if (task.busy) return
         val access = CentralAccess.resolve(applicationContext)
-        val scope = CaptureUploadReceipt.scope(access.server, Settings(this).deviceId)
         fun current(): Boolean = resumed && generation == readGeneration &&
             intent.getStringExtra("batchId") == batchId && intent.getStringExtra("itemKey") == itemKey &&
             CentralAccess.resolve(applicationContext).let { it.server == access.server && it.generation == access.generation }
         task.start(MoteI18n.text("正在读取原文…"), MoteComponents.progress(status).let { show -> { message: String -> if (resumed && generation == readGeneration) show(message) } }, {
             val item = find()
-            check(item.key == itemKey && item.identity?.scope == scope && item.identity.origin == access.server)
+            check(item.key == itemKey && item.origin == access.server)
             item to HistoryOriginal.read(applicationContext, item)
         }) { result ->
             if (!current()) { if (resumed) load(); return@start }
@@ -60,63 +59,19 @@ class UploadOriginalActivity : MoteActivity() {
 }
 
 internal object HistoryOriginal {
-    fun exactBody(identity: ItemUploadIdentity, state: JSONObject): JSONObject? {
-        val pending = state.optJSONArray("pending") ?: org.json.JSONArray()
-        val bodies = (0 until pending.length()).map { pending.getJSONObject(it) } + listOfNotNull(state.optJSONObject("current")?.optJSONObject(identity.externalId)?.optJSONObject("body"))
-        return bodies.firstOrNull { it.optString("externalId")==identity.externalId && it.optString("revision")==identity.revision && SourceRules.hash(SourceRules.canonical(it))==identity.fingerprint }
-    }
-    fun verify(identity: ItemUploadIdentity, captureId: String, row: JSONObject) {
-        val provenance = row.optJSONObject("provenance")
-        check(row.optString("id")==captureId && row.optString("deviceId")==identity.deviceId && provenance?.optString("sourceId")==identity.sourceId && provenance.optString("externalId")==identity.externalId && provenance.optString("revision")==identity.revision)
-    }
-    fun verifyFile(identity: ItemUploadIdentity, captureId: String, file: JSONObject) {
-        val item=file.getJSONObject("item")
-        check(file.optString("captureId")==captureId && file.optString("sourceId")==identity.sourceId && item.optString("externalId")==identity.externalId && item.optString("revision")==identity.revision)
-        check(file.optBoolean("hasOriginal") && file.optString("sha256")==identity.sha256 && file.optLong("sizeBytes",-1)==identity.sizeBytes)
-    }
-    private fun local(context: android.content.Context, item: HistoryItem): ByteArray? {
-        val i = requireNotNull(item.identity)
-        check(Settings(context).dataOrigin().trimEnd('/') == i.origin)
-        return when(i.kind) {
-            "source-item" -> exactBody(i,context.localSources().state(i.sourceId))?.getString("text")?.toByteArray(Charsets.UTF_8)
-            "attachment" -> runCatching { context.recordDraftStore().bytes(i.attachmentId) }.getOrNull()?.takeIf { it.size.toLong()==i.sizeBytes && FileSnapshotMetadata.hash(it)==i.sha256 }
-            else -> null
+    private fun content(context: android.content.Context, item: HistoryItem): java.io.InputStream {
+        check(Settings(context).dataOrigin().trimEnd('/') == item.origin)
+        return SyncQueueStore.get(context).db.rawQuery("""SELECT blob_sha256,payload_json FROM sync_items
+            WHERE id=? AND ack_id=? AND origin=? AND status='acked' AND batch_id IS NOT NULL""",
+            arrayOf(item.key,item.captureId,item.origin)).use { c ->
+            check(c.moveToFirst())
+            if (item.kind == "source_item") JSONObject(c.getString(1)).getJSONObject("item").optString("text").byteInputStream()
+            else SyncBlobStore(context).fileFor(c.getString(0)).inputStream()
         }
     }
-    private fun remote(context: android.content.Context, item: HistoryItem): Pair<CentralClient,JSONObject> {
-        val i = requireNotNull(item.identity); check(item.captureId.isNotBlank())
-        val access = CentralAccess.resolve(context); check(access.server.trimEnd('/')==i.origin)
-        val client = requireNotNull(access.client)
-        val row = client.get("/api/capture-browser/" + android.net.Uri.encode(item.captureId)); verify(i,item.captureId,row)
-        if(i.kind != "source-item") {
-            val file=client.get("/api/files/" + android.net.Uri.encode(item.captureId))
-            verifyFile(i,item.captureId,file)
-        }
-        check(CentralAccess.resolve(context).generation==access.generation)
-        return client to row
+    fun read(context: android.content.Context, item: HistoryItem) = content(context,item).use {
+        if (item.kind == "source_item") it.bufferedReader().readText() else MoteI18n.text("原件版本已核验，可保存原件。")
     }
-    fun read(context: android.content.Context, item: HistoryItem): String {
-        val i = requireNotNull(item.identity)
-        local(context,item)?.let { return if(i.kind=="source-item") String(it,Charsets.UTF_8) else MoteI18n.text("原件版本已核验，可保存原件。") }
-        if(i.kind=="file") {
-            val row=context.fileArchives().row(i.sourceId,i.externalId)
-            val manifest=row.optJSONObject("pending")?.optJSONObject("manifest")
-            if(manifest!=null && manifest.has("sha256") && SourceRules.hash(SourceRules.canonical(manifest))==i.fingerprint) {
-                return context.fileArchives().pendingPreview(i.sourceId,i.externalId,i.revision)?.first ?: MoteI18n.text("原件版本已核验，可保存原件。")
-            }
-        }
-        val (_,row)=remote(context,item)
-        return if(i.kind=="source-item") row.optString("ocrText") else MoteI18n.text("原件版本已核验，可保存原件。")
-    }
-    fun export(context: android.content.Context, item: HistoryItem, output: java.io.OutputStream) {
-        val i=requireNotNull(item.identity)
-        local(context,item)?.let { output.write(it); return }
-        if(i.kind=="file") {
-            val manifest=context.fileArchives().row(i.sourceId,i.externalId).optJSONObject("pending")?.optJSONObject("manifest")
-            if(manifest!=null && manifest.has("sha256") && SourceRules.hash(SourceRules.canonical(manifest))==i.fingerprint) { context.fileArchives().exportPending(i.sourceId,i.externalId,i.revision,output); return }
-        }
-        val (client,row)=remote(context,item)
-        if(i.kind=="source-item") output.write(row.optString("ocrText").toByteArray(Charsets.UTF_8))
-        else client.download("/api/files/" + android.net.Uri.encode(item.captureId) + "/content",output,i.sizeBytes)
-    }
+    fun export(context: android.content.Context, item: HistoryItem, output: java.io.OutputStream) =
+        content(context,item).use { it.copyTo(output) }
 }

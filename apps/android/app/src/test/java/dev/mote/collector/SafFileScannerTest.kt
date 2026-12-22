@@ -9,7 +9,9 @@ import java.io.ByteArrayInputStream
 import java.util.UUID
 
 /** A generated provider drives the production traversal and encrypted journal. */
-class SafFileScannerTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class SafFileScannerTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val cipher = object : ByteCipher {
         override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 57).toByte() }.toByteArray()
@@ -79,7 +81,7 @@ class SafFileScannerTest {
     }
 
     @Test fun movingTheSameDocumentAndReplacingItsIdKeepDistinctOriginsWithoutReadingReferenceBytes() {
-        val queue = FileArchiveQueue(folder.newFolder(), cipher); val provider = Provider()
+        val queue = testFiles(folder.newFolder()); val provider = Provider()
         val original = provider.file("one"); provider.directory("nested")
         scanAll(queue, provider); drainReferences(queue, provider)
         provider.children.getValue("root").remove("one"); provider.children.getOrPut("nested") { mutableListOf() }.add("one")
@@ -95,7 +97,7 @@ class SafFileScannerTest {
     }
 
     @Test fun loadingInterruptionAndRevocationNeverTurnAnIncompleteScanIntoDeletion() {
-        val queue = FileArchiveQueue(folder.newFolder(), cipher); val provider = Provider()
+        val queue = testFiles(folder.newFolder()); val provider = Provider()
         val first = provider.file("first"); provider.file("second")
         scanAll(queue, provider); drainReferences(queue, provider)
         val last = queue.state(source.id).getString("lastScan")
@@ -118,20 +120,20 @@ class SafFileScannerTest {
     }
 
     @Test fun changedPageOrderAndProcessRestartRestartTheTraversalWithoutSkippingDocuments() {
-        val dir = folder.newFolder(); var queue = FileArchiveQueue(dir, cipher); val provider = Provider()
+        val dir = folder.newFolder(); var queue = testFiles(dir); val provider = Provider()
         provider.file("a"); provider.file("b"); provider.file("c")
         assertFalse(scanner(queue, provider, 1).scan(source))
         provider.children.getValue("root").reverse()
         assertFalse(scanner(queue, provider, 1).scan(source)) // checkpoint prefix no longer matches
         assertFalse(queue.state(source.id).getBoolean("scanComplete"))
-        provider.watcher = "process-2"; queue = FileArchiveQueue(dir, cipher)
+        provider.watcher = "process-2"; queue = testFiles(dir)
         scanAll(queue, provider, size = 1)
         assertEquals(setOf("a.txt", "b.txt", "c.txt"), queue.rows(source.id).map { it.getJSONObject("candidate").getString("title") }.toSet())
         assertTrue(queue.state(source.id).getBoolean("scanComplete")); assertEquals(3, queue.pendingCount(source.id))
     }
 
     @Test fun providerChangeRechecksSameSizeAndTimeWithoutSendingIdenticalBytesAgain() {
-        val dir = folder.newFolder(); var queue = FileArchiveQueue(dir, cipher); val provider = Provider()
+        val dir = folder.newFolder(); var queue = testFiles(dir); val provider = Provider()
         val archive = source.copy(retention = "archive"); provider.file("same", size = 4)
         scanAll(queue, provider, archive)
         val first = queue.prepare(archive, { provider.open("aaaa".toByteArray()) }, { true }, now = System.currentTimeMillis() + 61000)!!
@@ -141,25 +143,25 @@ class SafFileScannerTest {
         assertNull(LocalContentPresentation.currentReceipt(unverified))
         assertEquals(0, queue.progress(archive, System.currentTimeMillis() + 61000).received)
         scanAll(queue, provider, archive)
-        queue = FileArchiveQueue(dir, cipher)
+        queue = testFiles(dir)
         val changed = queue.prepare(archive, { provider.open("bbbb".toByteArray()) }, { true }, now = System.currentTimeMillis() + 61000)!!
         assertNotEquals(first.getJSONObject("pending").getJSONObject("manifest").getString("sha256"), changed.getJSONObject("pending").getJSONObject("manifest").getString("sha256"))
-        assertArrayEquals("bbbb".toByteArray(), queue.part(archive.id, 0)); ack(queue, archive, changed)
+        assertArrayEquals("bbbb".toByteArray(), queue.queuedOriginal(archive.id)); ack(queue, archive, changed)
         queue.providerChanged(archive); scanAll(queue, provider, archive)
         assertNull(queue.prepare(archive, { provider.open("bbbb".toByteArray()) }, { true }, now = System.currentTimeMillis() + 61000))
         assertNotNull(LocalContentPresentation.currentReceipt(queue.rows(archive.id).single()))
         assertEquals(0, queue.pendingCount(archive.id)); assertEquals(3, provider.opened)
     }
     @Test fun workerRechecksTheCurrentGrantBetweenPartsAndPreservesThePendingSpool() {
-        val dir = folder.newFolder(); val queue = FileArchiveQueue(dir, cipher); val provider = Provider()
+        val dir = folder.newFolder(); val queue = testFiles(dir); val provider = Provider()
         val archive = source.copy(retention = "archive"); provider.file("upload", size = 4)
         scanAll(queue, provider, archive)
         val pending = queue.prepare(archive, { provider.open("aaaa".toByteArray()) }, { true }, now = System.currentTimeMillis() + 61000)!!
         fun admitted() = SafUploadGate.runnable(true, false) { provider.granted }
         assertTrue(admitted()); provider.granted = false; assertFalse(admitted())
-        val restarted = FileArchiveQueue(dir, cipher)
+        val restarted = testFiles(dir)
         assertEquals(pending.getJSONObject("pending").toString(), restarted.next(archive.id)!!.getJSONObject("pending").toString())
-        assertArrayEquals("aaaa".toByteArray(), restarted.part(archive.id, 0))
+        assertArrayEquals("aaaa".toByteArray(), restarted.queuedOriginal(archive.id))
         provider.granted = true; assertTrue(admitted())
         ack(restarted, archive, pending); assertEquals(0, restarted.pendingCount(archive.id))
         provider.granted = false
@@ -167,14 +169,14 @@ class SafFileScannerTest {
         assertFalse(SafUploadGate.runnable(false, true) { provider.granted })
     }
     @Test fun changeWhileFirstVersionIsPendingIsNotLostWhenItsReceiptArrives() {
-        val queue = FileArchiveQueue(folder.newFolder(), cipher); val provider = Provider()
+        val queue = testFiles(folder.newFolder()); val provider = Provider()
         val archive = source.copy(retention = "archive"); provider.file("pending", size = 4)
         scanAll(queue, provider, archive)
         val first = queue.prepare(archive, { provider.open("aaaa".toByteArray()) }, { true }, now = System.currentTimeMillis() + 61000)!!
         queue.providerChanged(archive); scanAll(queue, provider, archive)
         ack(queue, archive, first)
         val next = queue.prepare(archive, { provider.open("bbbb".toByteArray()) }, { true }, now = System.currentTimeMillis() + 61000)!!
-        assertArrayEquals("bbbb".toByteArray(), queue.part(archive.id, 0))
+        assertArrayEquals("bbbb".toByteArray(), queue.queuedOriginal(archive.id))
         assertEquals(first.getJSONObject("pending").getJSONObject("manifest").getJSONObject("item").getString("revision"), next.getJSONObject("pending").getJSONObject("manifest").getString("previousRevision"))
     }
 }

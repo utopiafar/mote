@@ -93,8 +93,7 @@ class WorkMemoryJourneyInstrumentedTest {
         val settings=Settings(context);val config=settings.read()
         require(!settings.enabled && config.token.isEmpty() && config.server in setOf("",BuildConfig.DEFAULT_SERVER)) { "Generated Work fixture needs an unconfigured profile with capture disabled" }
         require(settings.lastCapture()==null && settings.dataOrigin().isBlank())
-        val queueDirectory=File(QueueStorage(context).selected().path)
-        require(listOf(".capture-stages.inbox",".capture-stages.journal").none { File(queueDirectory,it).exists() }) { "A pending capture is not an empty generated queue" }
+        require(context.queue().depth() == 0)
         require(!settings.hasPendingData())
         val draft=context.recordDraftStore().draft()
         require(draft.optString("text").isEmpty() && draft.optString("description").isEmpty() && draft.optJSONObject("origin")?.optString("text").orEmpty().isEmpty() &&

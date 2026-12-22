@@ -56,7 +56,7 @@ class FinalEditorActionsInstrumentedTest {
         require(context.packageName=="dev.mote.collector.dev"&&Build.FINGERPRINT.contains("emu64a"))
         val settings=Settings(context);val config=settings.read();require(!settings.enabled&&!ProjectionService.running&&!CaptureAccessibilityService.connected&&config.syncMode=="manual"&&config.syncPaused)
         require(settings.deviceId=="95732268-d52d-474e-91f1-ac266cabe93e")
-        val prefs=context.getSharedPreferences("mote",0);val values=prefs.all.toMap();val language=MoteI18n.preference();val appearance=MoteAppearance.preference();val location=QueueStorage(context).current();val queue=File(location.path);val queueFiles=snapshot(queue);val pointer=File(context.noBackupFilesDir,"queue-location.json").readBytes();val drafts=File(context.noBackupFilesDir,"record-draft");val draftFiles=snapshot(drafts);val pending=File(context.filesDir,"record-pending");val pendingFiles=snapshot(pending)
+        val prefs=context.getSharedPreferences("mote",0);val values=prefs.all.toMap();val language=MoteI18n.preference();val appearance=MoteAppearance.preference();require(context.queue().depth()==0);val drafts=File(context.noBackupFilesDir,"record-draft");val draftFiles=snapshot(drafts);val pending=File(context.filesDir,"record-pending");val pendingFiles=snapshot(pending)
         val privateFiles=listOf(File(context.filesDir,"final-central-journey.json"),File(context.filesDir,"final-calendar-journey.json"),File(context.noBackupFilesDir,"final-calendar-journey-state.json"));val privateBytes=privateFiles.associateWith{it.readBytes()};val receipt=NativeRecordReceipt.recordId;val firstReceipt=NativeRecordReceipt.fromFirstUse
         // Runtime grants are restored by the external sole-ADB runner after this instrumentation exits.
         try{MoteI18n.select(context,"zh-CN");main{MoteAppearance.select(context,AppearancePreference.DARK)};block()}
@@ -65,16 +65,16 @@ class FinalEditorActionsInstrumentedTest {
             until("Recording finishes before fixture restoration"){dev.mote.collector.recording.RecordingSession.snapshot().phase==dev.mote.collector.recording.RecordingPhase.IDLE}
             main{ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).toList().forEach{it.finish()}};instrumentation.waitForIdleSync();val drained=CountDownLatch(1);QuickNotes.io.execute{drained.countDown()};check(drained.await(20,TimeUnit.SECONDS));CentralDraftWrites.barrier{}
             until("No pending configuration change"){!ConnectionGuard.changing()};settings.save(config,confirmCentralEndpoint=true)
-            DurableQueue.exclusive{restore(queue,queueFiles);restore(drafts,draftFiles);restore(pending,pendingFiles)}
+            withQueueWriter{context.queue().dedupeIds().forEach { context.queue().removeGeneratedRecord(it) };restore(drafts,draftFiles);restore(pending,pendingFiles)}
             val edit=prefs.edit().clear();values.forEach{(k,v)->when(v){is String->edit.putString(k,v);is Boolean->edit.putBoolean(k,v);is Int->edit.putInt(k,v);is Long->edit.putLong(k,v);is Float->edit.putFloat(k,v);is Set<*>->edit.putStringSet(k,v.filterIsInstance<String>().toSet());else->error("Unexpected preference")}};check(edit.commit());CentralSession.get(context).select(config.server);MoteI18n.select(context,language);main{MoteAppearance.select(context,appearance)};NativeRecordReceipt.recordId=receipt;NativeRecordReceipt.fromFirstUse=firstReceipt;LocalStateChanges.changed(records=true,immediate=true)
-            assertEquals(values,prefs.all);assertEquals(config,settings.read());assertFalse(settings.enabled);assertArrayEquals(pointer,File(context.noBackupFilesDir,"queue-location.json").readBytes());assertEquals(queueFiles.keys,snapshot(queue).keys);queueFiles.forEach{(name,old)->assertArrayEquals(old.bytes,queue.resolve(name).readBytes())};privateBytes.forEach{(file,bytes)->assertArrayEquals(bytes,file.readBytes())}
+            assertEquals(values,prefs.all);assertEquals(config,settings.read());assertFalse(settings.enabled);assertEquals(0,context.queue().depth());privateBytes.forEach{(file,bytes)->assertArrayEquals(bytes,file.readBytes())}
         }
     }
     @Test fun firstUsePhotoAndMicrophoneRoutesKeepDarkFocusedDraftAndAllowSaveWhileRecording()=fixture{
         require(InstrumentationRegistry.getArguments().getString("hostMicrophoneDisabled")=="true")
         val settings=Settings(context);val store=context.recordDraftStore();require(!store.hasPrepared()&&store.pendingMedia().length()==0)
         // Temporarily expose actual first-use state; every original queue/draft byte is restored by the outer fixture.
-        DurableQueue.exclusive{File(QueueStorage(context).current().path).listFiles().orEmpty().filter{it.extension in setOf("event","blob","thumb")}.forEach{check(it.delete())}}
+        require(context.queue().depth()==0)
         store.edit("",JSONArray(),JSONObject().put("kind","manual"));settings.save(settings.read().copy(server="",token="",syncMode="manual",syncPaused=true),confirmCentralEndpoint=true);context.getSharedPreferences("mote",0).edit().remove("lastCapture").commit();NativeRecordReceipt.recordId=null;LocalStateChanges.changed(records=true,immediate=true)
         instrumentation.uiAutomation.grantRuntimePermission(context.packageName,Manifest.permission.CAMERA);instrumentation.uiAutomation.grantRuntimePermission(context.packageName,Manifest.permission.RECORD_AUDIO)
         val cameraCalls=AtomicInteger();val camera=object:Instrumentation.ActivityMonitor(){override fun onStartActivity(intent:Intent):Instrumentation.ActivityResult?=if(intent.action==MediaStore.ACTION_IMAGE_CAPTURE){assertNotNull(intent.getParcelableExtra<android.net.Uri>(MediaStore.EXTRA_OUTPUT));cameraCalls.incrementAndGet();Instrumentation.ActivityResult(Activity.RESULT_CANCELED,null)}else null}
@@ -93,7 +93,7 @@ class FinalEditorActionsInstrumentedTest {
     @Test fun firstUseRealEmulatedCameraKeepsFullOriginalThroughLocalSave()=fixture{
         require(InstrumentationRegistry.getArguments().getString("emulatedCameraOnly")=="true")
         val settings=Settings(context);val store=context.recordDraftStore();require(!store.hasPrepared()&&store.pendingMedia().length()==0)
-        DurableQueue.exclusive{File(QueueStorage(context).current().path).listFiles().orEmpty().filter{it.extension in setOf("event","blob","thumb")}.forEach{check(it.delete())}}
+        require(context.queue().depth()==0)
         store.edit("",JSONArray(),JSONObject().put("kind","manual"));settings.save(settings.read().copy(server="",token="",syncMode="manual",syncPaused=true),confirmCentralEndpoint=true);context.getSharedPreferences("mote",0).edit().remove("lastCapture").commit();NativeRecordReceipt.recordId=null;LocalStateChanges.changed(records=true,immediate=true)
         instrumentation.uiAutomation.grantRuntimePermission(context.packageName,Manifest.permission.CAMERA)
         val requests=AtomicInteger();val hook=HttpJson.onRequest;HttpJson.onRequest={requests.incrementAndGet()}
@@ -115,7 +115,7 @@ class FinalEditorActionsInstrumentedTest {
     }
     @Test fun firstUseHomeHelpCopiesAndReturnsThroughTheSavedLocalOriginal()=fixture{
         val settings=Settings(context);val store=context.recordDraftStore();require(!store.hasPrepared()&&store.pendingMedia().length()==0)
-        DurableQueue.exclusive{File(QueueStorage(context).current().path).listFiles().orEmpty().filter{it.extension in setOf("event","blob","thumb")}.forEach{check(it.delete())}}
+        require(context.queue().depth()==0)
         store.edit("",JSONArray(),JSONObject().put("kind","manual"));settings.save(settings.read().copy(server="",token="",syncMode="manual",syncPaused=true),confirmCentralEndpoint=true);context.getSharedPreferences("mote",0).edit().remove("lastCapture").commit();NativeRecordReceipt.recordId=null;LocalStateChanges.changed(records=true,immediate=true)
         val clipboard=context.getSystemService(android.content.ClipboardManager::class.java);var previous:android.content.ClipData?=null;var clipboardRead=false
         val requests=AtomicInteger();val hook=HttpJson.onRequest;HttpJson.onRequest={requests.incrementAndGet()}
@@ -133,7 +133,7 @@ class FinalEditorActionsInstrumentedTest {
     }
     @Test fun connectionPageHelpReturnsToTheSameInvitationAndLocalDraft()=fixture{
         val settings=Settings(context);val store=context.recordDraftStore();require(!store.hasPrepared()&&store.pendingMedia().length()==0)
-        DurableQueue.exclusive{File(QueueStorage(context).current().path).listFiles().orEmpty().filter{it.extension in setOf("event","blob","thumb")}.forEach{check(it.delete())}}
+        require(context.queue().depth()==0)
         val draft="Generated local draft before connection help";val explanation="Generated independent connection explanation"
         store.edit(draft,JSONArray(),JSONObject().put("kind","manual"),explanation);settings.save(settings.read().copy(server="",token="",syncMode="manual",syncPaused=true),confirmCentralEndpoint=true);context.getSharedPreferences("mote",0).edit().remove("lastCapture").commit();NativeRecordReceipt.recordId=null;LocalStateChanges.changed(records=true,immediate=true)
         val requests=AtomicInteger();val hook=HttpJson.onRequest;HttpJson.onRequest={requests.incrementAndGet()}
@@ -146,7 +146,7 @@ class FinalEditorActionsInstrumentedTest {
         }}finally{HttpJson.onRequest=hook}
     }
     @Test fun isolatedEmptyQueueBulkComparisonAndRestoreKeepsOriginalProfile()=fixture{
-        DurableQueue.exclusive{File(QueueStorage(context).current().path).listFiles().orEmpty().filter{it.extension in setOf("event","blob","thumb")}.forEach{check(it.delete())}}
+        require(context.queue().depth()==0)
         LocalStateChanges.changed(records=true,immediate=true)
         MaintenanceScreensInstrumentedTest().bulkScanCompareCancelMoveAndRestoreUseRealWorkerAndPreserveReference()
     }

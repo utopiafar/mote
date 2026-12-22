@@ -56,7 +56,7 @@ object SyncHttpClient {
             val bearer = chain.request().header("Authorization")
             if (response.code in setOf(401, 403) && bearer?.startsWith("Bearer ") == true) {
                 val body = response.failureBody()
-                HttpJson.rejectUnauthorized(response.code, chain.request().url.toString(), bearer.removePrefix("Bearer "), centralResponseFailureCode(body))
+                if (response.code != 403 || chain.request().method != "HEAD") HttpJson.rejectUnauthorized(response.code, chain.request().url.toString(), bearer.removePrefix("Bearer "), centralResponseFailureCode(body))
             }
             response
         }

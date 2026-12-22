@@ -74,8 +74,6 @@ internal class CentralClient(
     },
     private val active: () -> Boolean = { true },
     private val unauthorized: () -> Unit = {},
-    // Attachments use this adapter too, but remain collector background traffic.
-    private val backgroundRequests: Boolean = false,
 ) : CentralUploadClient {
     fun get(path: String) = request("GET", path)
     override fun post(path: String, body: JSONObject) = request("POST", path, body)
@@ -84,9 +82,7 @@ internal class CentralClient(
     fun delete(path: String, body: JSONObject? = null) = request("DELETE", path, body ?: JSONObject())
     private fun request(method: String, path: String, body: JSONObject? = null): JSONObject =
         bytes(method, path, body?.toString()?.toByteArray(Charsets.UTF_8), "application/json")
-    private fun <T> requestBudget(request: () -> T): T =
-        if (backgroundRequests) UploadBudget.background(request) else UploadBudget.foreground(request)
-    override fun bytes(method: String, path: String, body: ByteArray?, mime: String): JSONObject = requestBudget {
+    override fun bytes(method: String, path: String, body: ByteArray?, mime: String): JSONObject = run {
         exchange(method, path, body, mime)
     }
     /** This bounded, read-only hint never takes an upload slot or extends the foreground quiet period. */
@@ -107,7 +103,7 @@ internal class CentralClient(
             !uri.path.contains("/./") && path.none { it.code < 32 })
         return server.trimEnd('/') + path
     }
-    fun download(path: String, output: java.io.OutputStream, maxBytes: Long = Long.MAX_VALUE) = requestBudget {
+    fun download(path: String, output: java.io.OutputStream, maxBytes: Long = Long.MAX_VALUE) = run {
         checkActive()
         SyncHttpClient.newCall("GET", destination(path), mapOf("Authorization" to "Bearer $token"),
             readTimeoutMs = 120_000, callTimeoutMs = 0).execute().use { response ->
@@ -129,7 +125,7 @@ internal class CentralClient(
             checkActive()
         }
     }
-    fun image(path: String, archivedFile: Boolean = false): ByteArray = requestBudget {
+    fun image(path: String, archivedFile: Boolean = false): ByteArray = run {
         checkActive()
         val limit = 12 * 1024 * 1024
         SyncHttpClient.newCall("GET", destination(path), mapOf("Authorization" to "Bearer $token"),
@@ -148,9 +144,9 @@ internal class CentralClient(
         runId: String,
         cancelled: () -> Boolean = { false },
         onEvent: (QueryRunStreamEvent) -> Unit,
-    ): Unit = requestBudget {
+    ): Unit = run {
         checkActive()
-        if (cancelled()) return@requestBudget
+        if (cancelled()) return@run
         val encodedId = java.net.URLEncoder.encode(runId, "UTF-8")
         SyncHttpClient.newCall("GET", destination("/api/query-runs/$encodedId/stream"),
             mapOf("Authorization" to "Bearer $token", "Accept" to "text/event-stream"), callTimeoutMs = 0)
@@ -158,7 +154,7 @@ internal class CentralClient(
                 checkActive()
                 if (!response.isSuccessful) fail(response.code, response.failureBody())
                 val mime = response.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
-                if (!mime.equals("text/event-stream", ignoreCase = true)) return@requestBudget
+                if (!mime.equals("text/event-stream", ignoreCase = true)) return@run
                 checkNotNull(response.body).byteStream().bufferedReader(Charsets.UTF_8).use { reader ->
                     parseQueryRunSseStream(reader, cancelled = { cancelled() || !active() }) { event ->
                         if (!cancelled() && active()) onEvent(event)

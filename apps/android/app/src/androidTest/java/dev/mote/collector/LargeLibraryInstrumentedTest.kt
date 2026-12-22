@@ -31,14 +31,8 @@ class LargeLibraryInstrumentedTest {
         val root = File(context.cacheDir, "library-performance-${UUID.randomUUID()}").apply { mkdirs() }
         val measurements = JSONObject().put("records", 2000).put("distinctImages", 100)
         try {
-            val actual = LocalContentCipher()
-            var reads = 0
-            val cipher = object : ByteCipher {
-                override fun seal(bytes: ByteArray) = actual.seal(bytes)
-                override fun open(bytes: ByteArray): ByteArray { reads++; return actual.open(bytes) }
-            }
             val original = File(root, "original")
-            val queue = DurableQueue(original, cipher)
+            val queue = generatedCaptures(original)
             val bitmap = Bitmap.createBitmap(64, 96, Bitmap.Config.ARGB_8888)
             val images = (0 until 100).map { index ->
                 bitmap.eraseColor(Color.rgb(index * 2, 255 - index * 2, index))
@@ -47,19 +41,17 @@ class LargeLibraryInstrumentedTest {
             bitmap.recycle()
             val start = Instant.parse("2026-09-16T00:00:00Z")
             val seedStarted = SystemClock.elapsedRealtime()
-            queue.withDeferredIndexWrites { repeat(2000) { index ->
-                queue.enqueue(JSONObject().put("id", UUID.randomUUID().toString()).put("source", "screen")
+            run { repeat(2000) { index ->
+                queue.enqueue(JSONObject().put("id", UUID.randomUUID().toString()).put("source","screen").put("imageMime","image/png")
                     .put("capturedAt", start.plusSeconds(index.toLong()).toString()).put("appId", "generated.performance")
                     .put("appName", "Generated performance fixture").put("ocrText", "Generated fixture ".repeat(100))
                     .put("privacy", JSONObject().put("excluded", false)).put("ocr", JSONObject().put("status", "completed")),
                     images[index % images.size])
             } }
             measurements.put("seedMs", SystemClock.elapsedRealtime() - seedStarted)
-            // A fresh path avoids process caches and preserves the exact persisted metadata index.
-            val cold = File(root, "cold").apply { mkdirs() }
-            original.listFiles()!!.forEach { file -> file.copyTo(File(cold, file.name)).setLastModified(file.lastModified()) }
-            val restarted = DurableQueue(cold, cipher)
-            reads = 0
+            queue.queue.close()
+            val restarted = generatedCaptures(original)
+            assertTrue(restarted.queue.db.isWriteAheadLoggingEnabled)
             var began = SystemClock.elapsedRealtime()
             val inventory = restarted.inventory()
             assertEquals(2000, inventory.images); assertEquals(100, inventory.imageFiles)
@@ -72,28 +64,25 @@ class LargeLibraryInstrumentedTest {
             val second = restarted.albumImages(album.getString("after"), album.getString("before"), "generated.performance", page.getString("nextCursor"))
             assertEquals(20, page.getJSONArray("items").length()); assertEquals(20, second.getJSONArray("items").length())
             val browseMs = SystemClock.elapsedRealtime() - began
-            measurements.put("albumsAndTwoPagesMs", browseMs).put("coldMetadataReads", reads)
-            assertTrue("Reading inventory and pages must use bounded metadata shards: $reads", reads <= 16)
+            measurements.put("albumsAndTwoPagesMs", browseMs)
             assertTrue("Indexed metadata pages should be available within 3 seconds on fixture emulator: $browseMs", browseMs < 3000)
             val ids = restarted.dedupeIds()
             val reference = restarted.dedupeRow(ids.first())!!
             val candidates = ids.drop(1).take(1000).map { restarted.dedupeRow(it)!! }
-            reads = 0
             began = SystemClock.elapsedRealtime()
-            restarted.withDeferredIndexWrites { candidates.forEach { row ->
+            run { candidates.forEach { row ->
                 assertTrue(restarted.resolveDedupe(row.getString("id"), row.getString("blob"),
                     reference.getString("id"), reference.getString("blob"), null))
             } }
             val deleteMs = SystemClock.elapsedRealtime() - began
-            measurements.put("delete1000Ms", deleteMs).put("deleteReads", reads)
+            measurements.put("delete1000Ms", deleteMs)
             assertEquals(1000, restarted.inventory().images)
             assertNotNull(restarted.image(reference.getString("id")))
-            assertTrue("Deletion must perform bounded reads per item, not reread the whole library: $reads", reads <= 6500)
             assertTrue("1000 generated-image removals should finish within 30 seconds on fixture emulator: $deleteMs", deleteMs < 30000)
-            val pending = DurableQueue(File(root, "pending"), cipher)
+            val pending = restarted.decisionShelf()
             val moving = restarted.dedupeIds().filter { it != reference.getString("id") }.take(500).map { restarted.dedupeRow(it)!! }
             began = SystemClock.elapsedRealtime()
-            restarted.withDeferredIndexWrites { pending.withDeferredIndexWrites {
+            run { run {
                 moving.forEach { row -> assertTrue(restarted.resolveDedupe(row.getString("id"), row.getString("blob"),
                     reference.getString("id"), reference.getString("blob"), pending)) }
             } }
@@ -101,7 +90,8 @@ class LargeLibraryInstrumentedTest {
             measurements.put("move500Ms", moveMs)
             assertEquals(500, pending.inventory().images); assertEquals(500, restarted.inventory().images)
             assertTrue("500 generated-image moves should finish within 30 seconds: $moveMs", moveMs < 30000)
-            assertTrue(File(cold, "${reference.getString("id")}.event").readText().startsWith("{"))
+            assertTrue(restarted.queue.db.isDatabaseIntegrityOk)
+            restarted.queue.close()
         } finally {
             Log.i("MoteLibraryPerformance", measurements.toString())
             root.deleteRecursively()

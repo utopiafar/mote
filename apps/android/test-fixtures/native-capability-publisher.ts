@@ -41,7 +41,7 @@ try {
   assert.equal(paired.statusCode, 200, 'Generated collector redemption failed');
   assert.equal(paired.json().scope, 'collector');
   if (interrupted) throw Error('Native capability publisher interrupted before Gradle started');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.plugins.NativeCapabilityPublicationContractTest'];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_CAPABILITY_ORIGIN: origin, MOTE_CAPABILITY_TOKEN: paired.json().token, MOTE_CAPABILITY_DEVICE: deviceId}});

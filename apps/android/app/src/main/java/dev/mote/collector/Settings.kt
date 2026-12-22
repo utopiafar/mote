@@ -17,7 +17,7 @@ data class CollectorConfig(
     val jpegQuality: Int = 75, val captureMaxSide: Int = 1280, val chargingOnly: Boolean = false, val batteryPauseBelowPct: Int = 0,
     val diagnosticsEnabled: Boolean = false, val diagnosticsIntervalSeconds: Int = 60,
     val appCollectionRules: String = AppCollectionRules.DEFAULT, val metadataEnabled: Boolean = true,
-    val syncPaused: Boolean = false, val packedUpload: Boolean = true, val syncMode: String = "batch", val syncIntervalMinutes: Int = 1, val syncBatchSize: Int = 30, val jsonlWindowMinutes: Int = 10,
+    val syncPaused: Boolean = false, val syncMode: String = "batch", val syncIntervalMinutes: Int = 1, val syncBatchSize: Int = 30,
     val mediaCollectionEnabled: Boolean = false, val screenCollectionEnabled: Boolean = true,
     val notificationCollectionEnabled: Boolean = false, val deviceEventCollectionEnabled: Boolean = false,
     val syncChargingOnly: Boolean = false, val syncBatteryNotLow: Boolean = false, val imageDedupeMode: String = "balanced",
@@ -63,7 +63,6 @@ data class CollectorConfig(
         require(imageDedupeMode in setOf("off", "exact", "conservative", "balanced", "aggressive")) { MoteI18n.text("图片去重档位无效") }
         require(deviceName.isNotBlank() && deviceName.length <= 128) { MoteI18n.text("填写 1..128 字符的设备名称") }
         require(intervalSeconds in 5..300) { MoteI18n.text("采集间隔为 5..300 秒") }
-        require(jsonlWindowMinutes in 1..1440) { MoteI18n.text("JSONL 合并窗口为 1..1440 分钟") }
         Mask.parse(masks)
         AppCollectionRules.parse(appCollectionRules)
         ScopeMode.from(screenScopeMode)
@@ -138,7 +137,7 @@ class Settings(private val context: Context) {
         appCollectionRules = prefs.getString("appCollectionRules", AppCollectionRules.DEFAULT)!!,
         metadataEnabled = prefs.getBoolean("metadataEnabled", true),
         syncPaused = prefs.getBoolean("syncPaused", false), syncMode = prefs.getString("syncMode", "batch")!!,
-        packedUpload = prefs.getBoolean("packedUpload", true), syncIntervalMinutes = prefs.getInt("syncIntervalMinutes", 1), syncBatchSize = prefs.getInt("syncBatchSize", 30).coerceIn(1, 50), jsonlWindowMinutes = prefs.getInt("jsonlWindowMinutes", 10),
+        syncIntervalMinutes = prefs.getInt("syncIntervalMinutes", 1), syncBatchSize = prefs.getInt("syncBatchSize", 30).coerceIn(1, 500),
         mediaCollectionEnabled = prefs.getBoolean("mediaCollectionEnabled", false), screenCollectionEnabled = prefs.getBoolean("screenCollectionEnabled", true),
         notificationCollectionEnabled = prefs.getBoolean("notificationCollectionEnabled", false), deviceEventCollectionEnabled = prefs.getBoolean("deviceEventCollectionEnabled", false),
         syncChargingOnly = prefs.getBoolean("syncChargingOnly", false), syncBatteryNotLow = prefs.getBoolean("syncBatteryNotLow", false), imageDedupeMode = prefs.getString("imageDedupeMode", "balanced")!!,
@@ -228,7 +227,7 @@ class Settings(private val context: Context) {
             "localContentOcr" to false, "ocrMode" to c.ocrMode, "ocrAppModes" to c.ocrAppModes, "imageDedupeMode" to c.imageDedupeMode, "imageDedupeDiagnosticsEnabled" to c.imageDedupeDiagnosticsEnabled,
             "syncPaused" to c.syncPaused, "dataOrigin" to origin, "syncMode" to c.syncMode, "syncIntervalMinutes" to c.syncIntervalMinutes,
             "syncChargingOnly" to c.syncChargingOnly, "syncBatteryNotLow" to c.syncBatteryNotLow,
-            "packedUpload" to c.packedUpload, "syncBatchSize" to c.syncBatchSize, "jsonlWindowMinutes" to c.jsonlWindowMinutes, "server" to c.server.trim().trimEnd('/'),
+"syncBatchSize" to c.syncBatchSize, "server" to c.server.trim().trimEnd('/'),
             "token" to (prefs.getString("token", null)?.takeIf { credentials(it) == c.token }
                 ?: credentialValue.encode(c.token)),
             "deviceName" to c.deviceName, "interval" to c.intervalSeconds,
@@ -287,7 +286,7 @@ class Settings(private val context: Context) {
     }
     /** Sticky while records or prepared submissions exist, including after disconnecting. */
     fun dataOrigin(): String = requireNotNull(prefs.getString("dataOrigin", null)) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
-    fun hasPendingData(): Boolean = context.captureContexts().hasPendingConnectionWork() || context.fileArchives().pendingSync().count > 0 || context.queue().hasPendingConnectionWork() || BulkDedupeStore(context).quarantine().hasUnboundRecords() || BulkDedupeStore(context).quarantine().hasPendingConnectionWork() || QuickNotes.draft(context).read().prepared != null || context.recordDraftStore().pendingSubmission { context.queue().capture(it) != null } ||
+    fun hasPendingData(): Boolean = context.captureContexts().hasPendingConnectionWork() || context.localSources().sources().any { it.binaryFiles() && context.fileArchives().needsPreparation(it.id) } || context.queue().hasPendingConnectionWork() || BulkDedupeStore(context).quarantine().hasUnboundRecords() || BulkDedupeStore(context).quarantine().hasPendingConnectionWork() || QuickNotes.draft(context).read().prepared != null || context.recordDraftStore().pendingSubmission { context.queue().capture(it) != null } ||
         context.localSources().pendingSync().count > 0 || dev.mote.collector.meeting.MeetingRecordingService.runningSession != null || dev.mote.collector.meeting.MeetingRecordingUploader.active.get() || context.meetingRecordings().hasPendingConnectionWork()
     internal fun connectionGeneration(): String = synchronized(Settings::class.java) {
         prefs.getString("connectionGeneration", null) ?: UUID.randomUUID().toString().also {
@@ -307,8 +306,11 @@ class Settings(private val context: Context) {
     }
     fun lastSyncDispatch(): Long = prefs.getLong("lastSyncDispatch", 0)
     fun syncDispatched(at: Long) { prefs.edit().putLong("lastSyncDispatch", at).apply() }
-    fun lastAcknowledgedAt(): String? = prefs.getString("lastUploadAt", null)?.takeIf { prefs.getString("lastUploadOrigin", null) == read().server }
-    fun lastUploadAt(): String? = prefs.getString("lastUploadAt", null)
+    fun lastAcknowledgedAt(): String? {
+        val snapshot = SyncQueueStore.get(context).metrics.snapshot()
+        return snapshot.lastAckedAtMs?.takeIf { snapshot.lastAckOrigin == read().server.trimEnd('/') }
+            ?.let { java.time.Instant.ofEpochMilli(it).toString() }
+    }
     fun syncState(): String = prefs.getString("syncState", "idle")!!
     internal fun syncRequestRejected(): Boolean = prefs.getBoolean("syncRequestRejected", false)
     internal fun syncRequestRejected(value: Boolean) { prefs.edit().putBoolean("syncRequestRejected", value).apply() }
@@ -316,12 +318,9 @@ class Settings(private val context: Context) {
         val values = prefs.all
         return StoredSyncStatus(values["syncState"] as? String ?: "idle", values["uploadStatus"] as? String ?: MoteI18n.text("尚未上传"))
     }
-    fun syncStatus(state: String, message: String, uploaded: Boolean = false, acknowledgedOrigin: String? = null, ackGeneration: String? = null) = synchronized(Settings::class.java) {
-        if (uploaded && (acknowledgedOrigin == null || ackGeneration != connectionGeneration() || read().server.trim().trimEnd('/') != acknowledgedOrigin.trim().trimEnd('/'))) return@synchronized
-        if (!uploaded && syncState() == state && uploadStatus() == message) return@synchronized
-        val edit = prefs.edit().putString("syncState", state).putString("uploadStatus", message)
-        if (uploaded) edit.putString("lastUploadAt", java.time.Instant.now().toString()).putString("lastUploadOrigin", acknowledgedOrigin!!.trim().trimEnd('/'))
-        edit.apply()
+    fun syncStatus(state: String, message: String) = synchronized(Settings::class.java) {
+        if (syncState() != state || uploadStatus() != message)
+            prefs.edit().putString("syncState", state).putString("uploadStatus", message).apply()
     }
     companion object {
         const val LEGACY_CONFIGURATION_FORMAT_VERSION = LocalDataFormat.VERSION
@@ -332,7 +331,7 @@ class Settings(private val context: Context) {
         private var cachedConfig: CollectorConfig? = null
         private var cachedCiphertext: String? = null
         private var cachedToken = ""
-        private val configurationKeys = setOf("configurationFormat", "dataOrigin", "authSignedOut", "authExpiresAt", "authProcess", "uiPageMode", "uiPageRules", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "appCollectionRules", "batteryPauseBelowPct", "captureMaxSide", "chargingOnly", "debugHttp", "deviceEventCollectionEnabled", "deviceName", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "enabled", "excluded", "imageDedupeDiagnosticsEnabled", "imageDedupeMode", "interval", "jpegQuality", "jsonlWindowMinutes", "masks", "mediaCollectionEnabled", "metadataEnabled", "mode", "notificationCollectionEnabled", "ocrAppModes", "ocrMode", "screenCollectionEnabled", "server", "syncBatchSize", "syncBatteryNotLow", "syncChargingOnly", "syncIntervalMinutes", "syncMode", "token", "networkPolicy")
+        private val configurationKeys = setOf("configurationFormat", "dataOrigin", "authSignedOut", "authExpiresAt", "authProcess", "uiPageMode", "uiPageRules", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "appCollectionRules", "batteryPauseBelowPct", "captureMaxSide", "chargingOnly", "debugHttp", "deviceEventCollectionEnabled", "deviceName", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "enabled", "excluded", "imageDedupeDiagnosticsEnabled", "imageDedupeMode", "interval", "jpegQuality", "masks", "mediaCollectionEnabled", "metadataEnabled", "mode", "notificationCollectionEnabled", "ocrAppModes", "ocrMode", "screenCollectionEnabled", "server", "syncBatchSize", "syncBatteryNotLow", "syncChargingOnly", "syncIntervalMinutes", "syncMode", "token", "networkPolicy")
         private val optionalConfigurationKeys = setOf(
             "syncPaused", "localContentOcr", "policyMigrationVersion",
             "screenScopeMode", "screenWhitelistPackages",
@@ -365,6 +364,5 @@ class Settings(private val context: Context) {
     fun uploadStatus(): String = prefs.getString("uploadStatus", MoteI18n.text("尚未上传"))!!
 }
 
-fun Context.queue() = dev.mote.collector.plugins.DurableTransportPlugin.get(this).openQueue()
 
 internal object LoginProcess { val id: String = UUID.randomUUID().toString() }

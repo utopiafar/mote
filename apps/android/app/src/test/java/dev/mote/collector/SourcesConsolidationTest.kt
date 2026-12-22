@@ -5,7 +5,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -25,14 +25,13 @@ import java.time.Duration
 @LooperMode(LooperMode.Mode.PAUSED)
 class SourcesConsolidationTest {
     private lateinit var app: MoteApplication
-    private lateinit var transport: DurableTransportPlugin
+    private lateinit var transport: SyncPlugin
 
     @Before fun setUp() {
         app = RuntimeEnvironment.getApplication() as MoteApplication
         MoteI18n.initialize(app)
         if (runCatching { NativeUiPacks.registry.theme() }.isFailure) NativeUiPacks.initialize(app)
-        QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
-        transport = DurableTransportPlugin.start(app, app.pluginHost)
+        transport = SyncPlugin.start(app, app.pluginHost)
     }
 
     @After fun tearDown() {

@@ -1,8 +1,10 @@
 package dev.mote.collector.plugins
 
+import dev.mote.collector.*
+
 import dev.mote.collector.ByteCipher
 import dev.mote.collector.CentralClient
-import dev.mote.collector.DurableQueue
+import dev.mote.collector.CaptureStore
 import dev.mote.collector.HomeArchiveProbe
 import dev.mote.collector.LibraryPhoneFeed
 import org.json.JSONObject
@@ -18,7 +20,9 @@ import java.net.URL
 /** Run by test-fixtures/home-read-native.ts against private generated Central
  * data. Central supplies the real capture page; the JDK replaces only
  * Android's missing HTTP boundary. */
-class DailyHomeReadContractTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class DailyHomeReadContractTest : GeneratedSyncStores() {
     private val origin = System.getenv("MOTE_HOME_READ_ORIGIN").orEmpty()
     private val owner = System.getenv("MOTE_HOME_READ_TOKEN").orEmpty()
     private val evidence = System.getenv("MOTE_HOME_READ_EVIDENCE").orEmpty()
@@ -62,7 +66,7 @@ class DailyHomeReadContractTest {
     }
 
     @Test fun acknowledgedLocalCopyJoinsTheRealCentralRowWithoutASecondHomeEntry() {
-        val queue = DurableQueue(folder.newFolder(), cipher).apply { archiveOrigin = origin }
+        val queue = testCaptures(folder.newFolder(), origin)
         val event = JSONObject().put("id", evidence).put("deviceId", "generated-home-device")
             .put("capturedAt", "2026-11-04T04:00:00Z").put("platform", "android").put("source", "note")
             .put("durationMs", 0).put("ocrText", "Generated home evidence")
@@ -71,7 +75,7 @@ class DailyHomeReadContractTest {
         val localPage = queue.recentPage()
         val local = LibraryPhoneFeed.localPage { localPage }
         assertTrue(local.single().saved)
-        queue.acknowledge(evidence, retentionDays = 7)
+        queue.acknowledge(evidence)
 
         val central = LibraryPhoneFeed.page(client()::get)
         val bindings = localPage.getJSONObject("bindings")

@@ -28,7 +28,8 @@ class SourceContextTransportInstrumentedTest {
         val length = Regex("(?im)^Content-Length: ([0-9]+)").find(text)?.groupValues?.get(1)?.toInt() ?: 0
         val bytes = ByteArray(length); var offset = 0
         while (offset < bytes.size) { val count = input.read(bytes, offset, bytes.size - offset); check(count > 0); offset += count }
-        return Request(line[0], line[1], if (bytes.isEmpty()) null else JSONObject(String(bytes, Charsets.UTF_8)))
+        val body = if (line[1] == "/api/sync/batch") java.util.zip.GZIPInputStream(bytes.inputStream()).readBytes() else bytes
+        return Request(line[0], line[1], if (body.isEmpty()) null else JSONObject(String(body, Charsets.UTF_8)))
     }
     private fun respond(socket: java.net.Socket, code: Int, value: JSONObject) {
         val bytes = value.toString().toByteArray(Charsets.UTF_8)
@@ -39,7 +40,7 @@ class SourceContextTransportInstrumentedTest {
         val deadline = SystemClock.elapsedRealtime() + 20_000
         while (!predicate()) { check(SystemClock.elapsedRealtime() < deadline) { label }; Thread.sleep(30) }
     }
-    @Test fun metadataMustBeAcknowledgedBeforeFileAndLaterDescriptionEditsDoNotReplayCompletedImport() {
+    @Test fun descriptionOutageAndLaterEditsNeverReplayTheAcknowledgedBatch() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         require(context.packageName == "dev.mote.collector.dev" && Build.FINGERPRINT.contains("emu64a"))
         val settings = Settings(context); val old = settings.read()
@@ -64,9 +65,10 @@ class SourceContextTransportInstrumentedTest {
             val pending = queue.prepare(source, { java.io.ByteArrayInputStream(bytes) }, { true }, captureImmediately = true)!!
             val manifest = pending.getJSONObject("pending").getJSONObject("manifest"); val fileItem = manifest.getJSONObject("item"); val id = java.util.UUID.randomUUID().toString()
             val ack = JSONObject().put("id", id).put("sourceId", source.id).put("externalId", fileItem.getString("externalId")).put("revision", fileItem.getString("revision"))
-                .put("duplicate", false).put("sha256", manifest.getString("sha256")).put("sizeBytes", manifest.getLong("sizeBytes"))
-                .put("receipt", JSONObject().put("version", 2).put("id", id).put("kind", "file-revision").put("state", "received").put("duplicate", false)
-                    .put("sourceId", source.id).put("externalId", fileItem.getString("externalId")).put("revision", fileItem.getString("revision")))
+                .put("kind", "file").put("duplicate", false)
+            val result = JSONObject().put("serverVersion","generated").put("lanUrls",JSONArray())
+                .put("acked",JSONArray().put(ack)).put("duplicates",JSONArray()).put("failed",JSONArray())
+                .put("missingBlobs",JSONArray()).put("cursors",JSONObject().put("perception",0).put("notifications",0))
             service.submit {
                 try {
                     while (!server.isClosed) server.accept().use { socket ->
@@ -85,9 +87,15 @@ class SourceContextTransportInstrumentedTest {
                                     assertEquals(version.get(), request.body!!.getInt("expectedVersion")); remoteDescription = request.body.getString("description"); version.incrementAndGet(); respond(socket, 200, snapshot())
                                 }
                             }
-                            request.path == "/api/file-sync/v1/uploads" -> {
-                                assertTrue("File cannot travel before its description is accepted", version.get() > 0)
-                                respond(socket, 200, JSONObject().put("uploadId", java.util.UUID.randomUUID().toString()).put("partBytes", FileArchiveQueue.PART_BYTES).put("parts", JSONArray()).put("ack", ack))
+                            request.path.startsWith("/api/sync/blobs/") && request.method == "HEAD" -> {
+                                assertEquals(manifest.getString("sha256"),request.path.substringAfterLast('/'))
+                                socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            }
+                            request.path == "/api/sync/batch" -> {
+                                assertEquals("file",request.body!!.getString("kind"))
+                                assertEquals(fileItem.getString("revision"),request.body.getString("revision"))
+                                assertEquals(manifest.getString("sha256"),request.body.getString("blobSha256"))
+                                respond(socket,200,result)
                             }
                             request.path == "/api/devices/heartbeat" -> respond(socket, 200, JSONObject().put("ok", true))
                             request.path.startsWith("/api/capture-browser/updates") -> respond(socket, 200, JSONObject().put("items", JSONArray()).put("cursor", 0))
@@ -96,30 +104,30 @@ class SourceContextTransportInstrumentedTest {
                     }
                 } catch (e: Throwable) { if (!server.isClosed) fixtureError = e }
             }
-            SourceWork.schedule(context, manual = true, syncExplicit = true)
+            SyncSchedule.schedule(context, config, explicit = true)
             waitFor("Pausing between metadata GET and PATCH must defer sending", { settings.syncState() == "waiting" && settings.read().syncPaused })
-            assertTrue(store.sources().single().contextDirty); assertEquals(pending.toString(), queue.next(source.id).toString()); assertArrayEquals(bytes, queue.part(source.id, 0))
-            assertFalse(requests.any { it.method == "PATCH" && it.path.endsWith("/context") }); assertFalse(requests.any { it.path.startsWith("/api/file-sync") })
-            manager.cancelUniqueWork("mote-source-upload").result.get()
+            assertTrue(store.sources().single().contextDirty); assertEquals(0, queue.pendingCount(source.id)); assertEquals(id,queue.row(source.id, source.uri!!).getString("captureId"))
+            assertFalse(requests.any { it.method == "PATCH" && it.path.endsWith("/context") }); assertEquals(1,requests.count { it.path == "/api/sync/batch" })
+            manager.cancelUniqueWork("mote-upload").result.get()
             settings.save(config, confirmCentralEndpoint = true)
-            SourceWork.schedule(context, manual = true, syncExplicit = true)
+            SyncSchedule.schedule(context, config, explicit = true)
             waitFor("The context outage must be reported", { store.state(source.id).optString("status") == "context-http" })
-            assertTrue(store.sources().single().contextDirty); assertEquals(pending.toString(), queue.next(source.id).toString()); assertArrayEquals(bytes, queue.part(source.id, 0))
-            assertFalse(requests.any { it.path.startsWith("/api/file-sync") })
-            waitFor("Manual failed upload must finish", { manager.getWorkInfosForUniqueWork("mote-source-upload").get().all { it.state.isFinished } })
-            deny.set(false); SourceWork.schedule(context, manual = true, syncExplicit = true)
+            assertTrue(store.sources().single().contextDirty); assertEquals(0, queue.pendingCount(source.id)); assertEquals(id,queue.row(source.id, source.uri!!).getString("captureId"))
+            assertEquals(1,requests.count { it.path == "/api/sync/batch" })
+            manager.cancelUniqueWork("mote-upload").result.get()
+            deny.set(false); SyncSchedule.schedule(context, config, explicit = true)
             waitFor("Restored context and file must both be confirmed", { !store.sources().single().contextDirty && queue.pendingCount(source.id) == 0 })
-            waitFor("Manual accepted upload must finish", { manager.getWorkInfosForUniqueWork("mote-source-upload").get().all { it.state.isFinished } })
+            waitFor("Manual accepted upload must finish", { manager.getWorkInfosForUniqueWork("mote-upload").get().all { it.state.isFinished } })
             assertEquals(1, store.sources().single().contextVersion); assertTrue(queue.state(source.id).getBoolean("importCaptured"))
-            val fileRequests = requests.count { it.path.startsWith("/api/file-sync") }; assertEquals(1, fileRequests)
+            val fileRequests = requests.count { it.path == "/api/sync/batch" }; assertEquals(1, fileRequests)
             val updated = store.sources().single().copy(description = "Corrected generated context", contextDirty = true)
-            store.save(updated); SourceWork.schedule(context, manual = true, syncExplicit = true)
+            store.save(updated); SyncSchedule.schedule(context, config, explicit = true)
             waitFor("Description-only edit must receive its own version", { store.sources().single().contextVersion == 2 && !store.sources().single().contextDirty })
-            waitFor("Description-only manual upload must finish", { manager.getWorkInfosForUniqueWork("mote-source-upload").get().all { it.state.isFinished } })
-            assertEquals(fileRequests, requests.count { it.path.startsWith("/api/file-sync") }); assertTrue(queue.state(source.id).getBoolean("importCaptured")); assertNull(queue.next(source.id))
+            waitFor("Description-only manual upload must finish", { manager.getWorkInfosForUniqueWork("mote-upload").get().all { it.state.isFinished } })
+            assertEquals(fileRequests, requests.count { it.path == "/api/sync/batch" }); assertTrue(queue.state(source.id).getBoolean("importCaptured")); assertNull(queue.next(source.id))
             assertNull(fixtureError)
         } finally {
-            listOf("mote-source-scan", "mote-source-periodic", "mote-source-upload", "mote-upload", "mote-heartbeat").forEach { manager.cancelUniqueWork(it).result.get() }
+            listOf("mote-source-scan", "mote-source-periodic", "mote-upload", "mote-heartbeat").forEach { manager.cancelUniqueWork(it).result.get() }
             server.close(); service.shutdownNow(); store.remove(source.id); queue.remove(source.id); settings.save(old, confirmCentralEndpoint = true)
         }
     }

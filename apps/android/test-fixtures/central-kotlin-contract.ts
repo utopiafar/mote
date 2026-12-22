@@ -118,7 +118,7 @@ try {
   assert.equal(replayNotification.statusCode, 200, 'Repeated iOS notification content must be acknowledged');
   assert.equal(replayNotification.json().duplicate, true);
   if (interrupted) throw Error('Kotlin contract interrupted before Gradle started');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     ...(all.length ? [] : ['--tests', 'dev.mote.collector.CentralProducerContractTest'])];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_KOTLIN_CONTRACT_ORIGIN: origin, MOTE_KOTLIN_CONTRACT_TOKEN: token,

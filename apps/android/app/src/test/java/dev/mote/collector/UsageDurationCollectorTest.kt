@@ -7,8 +7,10 @@ import java.io.File
 import java.nio.file.Files
 import java.time.Instant
 
-/** Verifies UsageDurationEngine state machine invariants and crash-replay idempotency against DurableQueue. */
-class UsageDurationCollectorTest {
+/** Verifies UsageDurationEngine state machine invariants and crash-replay idempotency against CaptureStore. */
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class UsageDurationCollectorTest : GeneratedSyncStores() {
     private val baseWall = Instant.parse("2026-10-12T08:00:00Z").toEpochMilli()
     private val baseElapsed = 100_000L
     private fun clock(offsetMs: Long, bootId: String = "boot:1", wallDelta: Long = 0L) =
@@ -121,7 +123,7 @@ class UsageDurationCollectorTest {
         val dir = Files.createTempDirectory("mote-usage-crash").toFile()
         val cipher = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
         try {
-            val queue = DurableQueue(dir, cipher)
+            val queue = testCaptures(dir)
             val store = UsageDurationStore(File(dir, "usage-duration-state.json"))
             val initialized = UsageDurationEngine.process(UsageDurationState(), emptyList(), clock(0L)) { true }.nextState
             store.write(initialized)
@@ -138,11 +140,11 @@ class UsageDurationCollectorTest {
             assertEquals(2, firstStep.records.size)
             val eventA = UsageDurationEngine.buildEvent(firstStep.records[0], "dev-1", "Phone", "App A")
             val idA = queue.enqueue(eventA, null)
-            queue.acknowledge(idA, 128)
+            queue.acknowledge(idA)
             // Crash happens here: store still holds initialized checkpoint!
 
             // Attempt 2 after process restart with a LATER clock (+30s): replay both records from uncommitted state
-            val restoredQueue = DurableQueue(dir, cipher)
+            val restoredQueue = testCaptures(dir)
             val replayStep = UsageDurationEngine.process(store.read(), events, clock(830_000L)) { true }
             assertEquals(2, replayStep.records.size)
             assertEquals(

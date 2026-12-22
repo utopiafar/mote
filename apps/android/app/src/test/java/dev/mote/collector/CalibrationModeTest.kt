@@ -54,11 +54,18 @@ class CalibrationModeTest {
         assertTrue(PrivacyRules.sensitiveControl("android.widget.EditText", "field", 0x81))
         assertTrue(PrivacyRules.sensitiveControl("android.view.View", "payment_password"))
     }
+
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = android.app.Application::class, shadows = [AssistantHostSecretBoxShadow::class])
+class CalibrationSampleStoreTest : GeneratedSyncStores() {
+    @get:org.junit.Rule val samples = org.junit.rules.TemporaryFolder()
     @Test fun postsExactJsonContractWithOwnerBearerTransportAndOptionalVersions() {
         val tree = JSONObject().put("className", "android.view.View").put("children", org.json.JSONArray())
         val details = JSONObject().put("rawUiTree", tree).put("activityName", "FixtureActivity").put("appVersionName", "8.0.52")
             .put("appVersionCode", 4_000_000_000L).put("screenWidth", 1220).put("screenHeight", 2712).put("densityDpi", 480)
-        val sample = CalibrationSample("generated-device", "com.example.fixture", details, byteArrayOf(1, 2, 3), "2026-12-19T00:00:00Z", "00000000-0000-4000-8000-000000000001")
+        val sample = CalibrationSample("generated-device", "com.example.fixture", details, "2026-12-19T00:00:00Z", "00000000-0000-4000-8000-000000000001")
         var called = false
         val client = CentralClient("https://central.invalid", "generated-owner-token", transport = { method, url, body, token, mime ->
             called = true
@@ -73,16 +80,21 @@ class CalibrationModeTest {
             assertEquals(1220, json.getInt("screenWidth")); assertEquals(2712, json.getInt("screenHeight")); assertEquals(480, json.getInt("densityDpi"))
             200 to JSONObject()
         })
-        sample.post(client)
+        val dir = samples.newFolder()
+        val queue = testSync(dir)
+        val store = CalibrationSampleStore(queue, SyncBlobStore(dir.resolve("blobs")))
+        assertTrue(store.enqueue("owner", sample.json(), screenshot = byteArrayOf(1, 2, 3)))
+        queue.db.rawQuery("SELECT body,hash FROM calibration_samples",null).use {
+            assertTrue(it.moveToFirst())
+            assertFalse(JSONObject(it.getString(0)).has("screenshotBase64"))
+            assertEquals(64,it.getString(1).length)
+        }
+        assertTrue(CalibrationDrainer.clear(store,"owner",{ true }, { client.post(CalibrationSample.PATH,it) }, {}))
+        assertTrue(store.pending().isEmpty())
         assertTrue(called)
-        val optional = sample.copy(details = JSONObject().put("rawUiTree", tree).put("screenWidth", 1).put("screenHeight", 2).put("densityDpi", 3), screenshot = null).json()
+        val optional = sample.copy(details = JSONObject().put("rawUiTree", tree).put("screenWidth", 1).put("screenHeight", 2).put("densityDpi", 3)).json()
         assertFalse(optional.has("activityName")); assertFalse(optional.has("appVersionName")); assertFalse(optional.has("appVersionCode")); assertFalse(optional.has("screenshotBase64")); assertFalse(optional.has("screenshotMime"))
     }
-}
-
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = android.app.Application::class, shadows = [AssistantHostSecretBoxShadow::class])
-class CalibrationSampleStoreTest {
     @Test @Config(sdk = [29]) fun freshAndroid10SettingsSelectCompatibleProjection() {
         val config = Settings(org.robolectric.RuntimeEnvironment.getApplication()).read()
         assertEquals("projection", config.mode)
@@ -97,7 +109,7 @@ class CalibrationSampleStoreTest {
         val directory = Files.createTempDirectory("mote-calibration-fixture").toFile()
         var now = System.currentTimeMillis()
         try {
-            val store = CalibrationSampleStore(directory) { now }
+            val store = CalibrationSampleStore(testSync(directory), SyncBlobStore(directory.resolve("blobs"))) { now }
             assertTrue(store.enqueue("owner-a", JSONObject().put("sampleId", "fixture")))
             val first = store.pending().single()
             assertEquals("fixture", store.read(first, "owner-a")!!.getString("sampleId"))
@@ -105,7 +117,6 @@ class CalibrationSampleStoreTest {
             assertTrue(store.pending().isEmpty())
             repeat(CalibrationSampleStore.MAX_SAMPLES) { assertTrue(store.enqueue("owner-a", JSONObject().put("sampleId", it))) }
             assertFalse(store.enqueue("owner-a", JSONObject()))
-            store.pending().forEach { assertTrue(it.setLastModified(now)) }
             now += CalibrationSampleStore.TTL_MS
             assertTrue(store.pending().isEmpty())
             assertFalse(store.enqueue("owner-a", JSONObject().put("tooLarge", "x".repeat(CalibrationSampleStore.MAX_SAMPLE_BYTES))))

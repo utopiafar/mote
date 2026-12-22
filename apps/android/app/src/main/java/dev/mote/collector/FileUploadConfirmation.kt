@@ -15,10 +15,4 @@ internal object FileUploadConfirmation {
         val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         check(ack.optInt("part",-1)==index && ack.optLong("bytes",-1)==bytes.size.toLong() && ack.optString("hash")==hash) { MoteI18n.text("文件块确认不匹配") }
     }
-    fun envelope(identity: ItemUploadIdentity, id: String): JSONObject {
-        val receipt = JSONObject().put("version",2).put("id",id).put("kind","file-revision").put("state","received").put("duplicate",true)
-            .put("sourceId",identity.sourceId).put("externalId",identity.externalId).put("revision",identity.revision)
-        return JSONObject().put("id",id).put("captureId",id).put("sourceId",identity.sourceId).put("externalId",identity.externalId).put("revision",identity.revision)
-            .put("sha256",identity.sha256).put("sizeBytes",identity.sizeBytes).put("receipt",receipt)
-    }
 }

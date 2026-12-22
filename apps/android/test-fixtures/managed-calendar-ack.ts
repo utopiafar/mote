@@ -47,7 +47,7 @@ const startFixture = () => new Promise<{origin: string; token: string}>((done, r
 try {
   const host = await startFixture();
   if (interrupted) throw Error('Managed calendar acknowledgement interrupted before Gradle started');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.plugins.ManagedCalendarDeliveryContractTest'];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_MANAGED_CALENDAR_ORIGIN: host.origin, MOTE_MANAGED_CALENDAR_TOKEN: host.token}});

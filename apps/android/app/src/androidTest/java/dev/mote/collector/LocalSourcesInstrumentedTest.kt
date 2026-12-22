@@ -24,7 +24,7 @@ class LocalSourcesInstrumentedTest {
         try {
             val result = scanner.scan(calendar, now); assertTrue(result.complete); assertEquals(1, result.items.size)
             assertEquals(now.toString(), result.items.single().getString("observedAt")); assertEquals("2026-09-15T03:00:00Z", result.items.single().getJSONObject("calendar").getString("start"))
-            val store = LocalSourceStore(directory, LocalContentCipher()); store.save(calendar); store.scan(calendar, result)
+            val store = generatedSources(directory, LocalContentCipher()); store.save(calendar); store.scan(calendar, result)
             prefs.edit().putString("mode", "hidden").commit(); assertThrows(IllegalStateException::class.java) { scanner.scan(calendar, now) }
             assertEquals(1, store.state(calendar.id).getJSONArray("pending").length())
             prefs.edit().putString("mode", "full").commit()
@@ -66,7 +66,7 @@ class LocalSourcesInstrumentedTest {
         org.junit.Assume.assumeTrue("Only explicit synthetic central fixture configuration enables network testing", connectionFile.exists())
         val connection = org.json.JSONObject(connectionFile.readText()); val base = connection.optString("url", connection.optString("server")); val token = connection.getString("token")
         require(base == "http://127.0.0.1:57559" && token.length >= 32 && BuildConfig.MOTE_PROFILE == "dev")
-        val directory = File(context.noBackupFilesDir, "source-wire-test-${System.nanoTime()}"); val store = LocalSourceStore(directory, LocalContentCipher())
+        val directory = File(context.noBackupFilesDir, "source-wire-test-${System.nanoTime()}"); val store = generatedSources(directory, LocalContentCipher())
         val authority = context.packageName + ".source-fixtures"; val prefs = context.getSharedPreferences("source-fixture", 0)
         val scanner = SourceProviders(context.contentResolver, calendarsUri = Uri.parse("content://$authority/calendar/calendars"), instancesUri = Uri.parse("content://$authority/calendar/instances"))
         val now = Instant.parse("2026-09-14T00:00:00Z")
@@ -76,27 +76,26 @@ class LocalSourcesInstrumentedTest {
         try {
             prefs.edit().putString("mode", "full").commit()
             for (selected in listOf(source, calendar)) {
-                store.save(selected); store.selectTarget(selected.id, "fixture-target"); store.scan(selected, scanner.scan(selected, now))
+                store.save(selected); store.scan(selected, scanner.scan(selected, now))
                 val (code, registration) = HttpJson.post("$base/api/sources", selected.registration("android-source-fixture"), token)
                 assertTrue(code in 200..299); assertEquals(selected.id, registration!!.getString("id")); ids.put(selected.id)
                 val (patch, updated) = HttpJson.request("PATCH", "$base/api/sources/${selected.id}", org.json.JSONObject().put("name", selected.name).put("retention", selected.retention), token)
                 assertTrue(patch in 200..299); assertEquals(selected.id, updated!!.getString("id"))
-                val pending = store.next(selected.id, "fixture-target")!!
-                val first = HttpJson.request("PUT", "$base/api/sources/${selected.id}/items", pending, token)
-                assertTrue(first.first in 200..299); assertTrue(SourceRules.validAck(selected.id, pending, first.second))
-                // Deliberately lose the first ACK; reconstruct local storage then send the identical revision.
-                val restored = LocalSourceStore(directory, LocalContentCipher()); val retry = restored.next(selected.id, "fixture-target")!!
-                assertEquals(pending.toString(), retry.toString())
-                val repeated = HttpJson.request("PUT", "$base/api/sources/${selected.id}/items", retry, token)
-                assertTrue(repeated.first in 200..299); assertTrue(SourceRules.validAck(selected.id, retry, repeated.second)); assertTrue(repeated.second!!.getBoolean("duplicate")); assertEquals(first.second!!.getString("id"), repeated.second!!.getString("id"))
-                restored.acknowledge(selected.id, "fixture-target", retry.getString("externalId"), retry.getString("revision")); assertNull(restored.next(selected.id, "fixture-target"))
+                val pending = store.sync.peekBatch(true,true).first { org.json.JSONObject(it.payloadJson).getString("sourceId")==selected.id }
+                val first = SyncBatchClient().postBatch(base,token,listOf(pending)).acked.single()
+                val restored = generatedSources(directory,LocalContentCipher())
+                val retry = restored.sync.peekBatch(true,true).single { it.id==pending.id }
+                assertEquals(pending.payloadJson,retry.payloadJson)
+                val repeated = SyncBatchClient().postBatch(base,token,listOf(retry)).duplicates.single()
+                assertEquals(first.id,repeated.id)
+                assertEquals(1,store.sync.acknowledgeBatch(listOf(pending.id),origin=base,receipts=mapOf(pending.id to first.id)))
             }
             prefs.edit().putString("mode", "missing").commit(); store.scan(source, scanner.scan(source, now.plusSeconds(1)))
-            val deletion = store.next(source.id, "fixture-target")!!; assertTrue(deletion.getBoolean("deleted")); assertEquals("", deletion.getString("text"))
-            val deleted = HttpJson.request("PUT", "$base/api/sources/${source.id}/items", deletion, token); assertTrue(SourceRules.validAck(source.id, deletion, deleted.second)); store.acknowledge(source.id, "fixture-target", deletion.getString("externalId"), deletion.getString("revision"))
+            val deletion = store.next(source.id)!!; assertTrue(deletion.getBoolean("deleted")); assertEquals("", deletion.getString("text"))
+            assertEquals(DrainOutcome.Drained,SyncDrainEngine(store.sync,SyncBlobStore(context),{SyncNetwork.WIFI}).drain(base,token))
             prefs.edit().putString("mode", "full").commit(); store.scan(source, scanner.scan(source, now.plusSeconds(2)))
-            val restoration = store.next(source.id, "fixture-target")!!; assertFalse(restoration.optBoolean("deleted"))
-            val restoredAck = HttpJson.request("PUT", "$base/api/sources/${source.id}/items", restoration, token); assertTrue(SourceRules.validAck(source.id, restoration, restoredAck.second)); assertFalse(restoredAck.second!!.getBoolean("duplicate"))
+            val restoration = store.next(source.id)!!; assertFalse(restoration.optBoolean("deleted"))
+            assertEquals(DrainOutcome.Drained,SyncDrainEngine(store.sync,SyncBlobStore(context),{SyncNetwork.WIFI}).drain(base,token))
             val (historyCode, history) = HttpJson.get("$base/api/sources/${source.id}/history?externalId=" + java.net.URLEncoder.encode(restoration.getString("externalId"), "UTF-8"), token)
             assertEquals(200, historyCode); assertEquals(3, history!!.getJSONArray("items").length())
             val (currentCode, current) = HttpJson.get("$base/api/sources/${source.id}/items", token); assertEquals(200, currentCode)

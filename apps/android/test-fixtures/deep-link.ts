@@ -46,7 +46,7 @@ const interrupt = () => { interrupted = true; terminate(); };
 process.once('SIGINT', interrupt);
 process.once('SIGTERM', interrupt);
 try {
-  child = spawn(resolve(root, 'apps/android/gradlew'), ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  child = spawn(resolve(root, 'apps/android/gradlew'), ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.MoteLinkTest'], {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32', env: process.env});
   await new Promise<void>((done, reject) => {
     let failed: Error | undefined;

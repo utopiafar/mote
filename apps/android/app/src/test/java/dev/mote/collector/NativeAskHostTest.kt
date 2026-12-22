@@ -12,7 +12,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.mote.collector.plugins.CapturePlugin
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import dev.mote.collector.plugins.NativeAskPlugin
 import dev.mote.collector.plugins.NotesPlugin
 import org.json.JSONArray
@@ -237,8 +237,7 @@ class NativeAskHostTest {
     private fun startCaptureQueue() {
         // Initialize the pointer with JVM directory fsync. Robolectric cannot
         // open directory descriptors through Android's libcore shadow.
-        QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
-        DurableTransportPlugin.start(app, app.pluginHost)
+        SyncPlugin.start(app, app.pluginHost)
     }
 
     @Test fun photoEntryReusesTheCaptureQueueAndShowsTheSavedThumbnail() {

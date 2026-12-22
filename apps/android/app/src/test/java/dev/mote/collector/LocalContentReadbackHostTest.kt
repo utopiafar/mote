@@ -14,7 +14,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.TextView
 import dev.mote.collector.meeting.*
-import dev.mote.collector.plugins.DurableTransportPlugin
+import dev.mote.collector.plugins.SyncPlugin
 import dev.mote.collector.plugins.NativeLibraryPlugin
 import org.json.JSONObject
 import org.junit.After
@@ -47,7 +47,7 @@ class LocalContentReadbackHostTest {
     private val token = System.getenv("MOTE_READBACK_TOKEN").orEmpty()
     private lateinit var app: MoteApplication
     private lateinit var settings: Settings
-    private lateinit var transport: DurableTransportPlugin
+    private lateinit var transport: SyncPlugin
     private val activities = mutableListOf<ActivityController<out Activity>>()
     private fun client() = CentralAccess.requireClient(app)
     private fun control(body: JSONObject = JSONObject()): JSONObject = CentralClient(origin, token).post("/api/generated-readback/control", body)
@@ -57,8 +57,7 @@ class LocalContentReadbackHostTest {
         val credential = CredentialValue(RuntimeProfile.current, app.secretBox()).encode(token)
         check(app.getSharedPreferences("mote", 0).edit().putString("server", origin).putString("centralEndpoint", origin).putString("dataOrigin", origin)
             .putString("token", credential).putString("deviceName", "Generated readback phone").putBoolean("debugHttp", true).putString("syncMode", "manual").putString("networkPolicy", SyncNetworkPolicy.ANY_NETWORK.wire).commit())
-        QueueLocationStore(app.noBackupFilesDir, File(app.noBackupFilesDir, "queue"), app.localContentCipher()).current()
-        transport = DurableTransportPlugin.start(app, app.pluginHost)
+        transport = SyncPlugin.start(app, app.pluginHost)
         control(JSONObject().put("reset", true))
     }
     @After fun cleanup() {
@@ -84,10 +83,8 @@ class LocalContentReadbackHostTest {
             .put("ocrText", "GENERATED_EXACT_OWNER_BODY").put("privacy", JSONObject().put("excluded", false).put("redacted", false).put("mode", "local"))
         val image = if (source == "screen") File(requireNotNull(System.getenv("MOTE_READBACK_IMAGE"))).readBytes().also { event.put("imageMime", "image/jpeg") } else null
         val queue = app.queue(); queue.enqueue(event, image)
-        val sent = queue.peekBatch().single { it.getString("id") == event.getString("id") }
-        val ack = client().post("/api/captures", sent); assertTrue(IngressV2Protocol.validCapture(event.getString("id"), ack))
-        val receipt = CaptureUploadReceipt.create(origin, settings.deviceId, queue.archiveRecord(event.getString("id"))!!.first, sent, UUID.randomUUID().toString(), System.currentTimeMillis(), 0, settings.connectionGeneration())
-        CaptureReceiptFinalizer(DurableTransportPlugin.get(app).captureHistory()).received(queue, receipt)
+        val engine = SyncDrainEngine(queue.queue, SyncBlobStore(app), { SyncNetwork.WIFI })
+        assertEquals(DrainOutcome.Drained, engine.drain(origin, settings.read().token))
         assertTrue(queue.capture(event.getString("id"))!!.getBoolean("uploaded")); return event
     }
     private fun openCapture(event: JSONObject): CaptureRecordsActivity = Robolectric.buildActivity(CaptureRecordsActivity::class.java,

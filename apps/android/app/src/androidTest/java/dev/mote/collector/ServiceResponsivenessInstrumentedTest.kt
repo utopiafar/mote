@@ -30,7 +30,7 @@ class ServiceResponsivenessInstrumentedTest {
     private fun mainRemainsResponsiveWhileQueueBusy(action: () -> Unit) {
         val locked = CountDownLatch(1); val release = CountDownLatch(1); val done = CountDownLatch(1)
         val result = AtomicReference<Throwable?>()
-        val owner = Thread { DurableQueue.exclusive { locked.countDown(); release.await(10, TimeUnit.SECONDS) } }.apply { start() }
+        val owner = Thread { withQueueWriter { locked.countDown(); release.await(10, TimeUnit.SECONDS) } }.apply { start() }
         try {
             assertTrue(locked.await(5, TimeUnit.SECONDS))
             Handler(Looper.getMainLooper()).post {

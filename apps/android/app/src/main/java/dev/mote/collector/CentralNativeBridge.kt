@@ -65,25 +65,6 @@ internal object CentralNativeBridgeContract {
   if (window.moteNative && window.moteNative.platform === 'android') return;
   var host = window._moteAndroidBridge;
   if (!host) return;
-  var hint = function(){ if (!document.hidden) host.foregroundHint(); };
-  var api = function(value){
-    try { var u = new URL(String(value), location.href); return u.origin === location.origin && (u.pathname === '/api' || u.pathname.indexOf('/api/') === 0); }
-    catch (_) { return false; }
-  };
-  var fetch = window.fetch;
-  if (fetch) window.fetch = function(input, init){
-    var tracked = api(input && input.url || input);
-    if (tracked) hint();
-    return fetch.apply(this, arguments).then(function(response){ if (tracked) hint(); return response; }, function(error){ if (tracked) hint(); throw error; });
-  };
-  var open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
-  var requests = new WeakMap();
-  XMLHttpRequest.prototype.open = function(method, url){ requests.set(this, api(url)); return open.apply(this, arguments); };
-  XMLHttpRequest.prototype.send = function(){
-    if (requests.get(this)) { hint(); this.addEventListener('loadend', hint, {once:true}); }
-    return send.apply(this, arguments);
-  };
-  ['pointerdown', 'touchstart', 'keydown', 'scroll'].forEach(function(event){ document.addEventListener(event, hint, {passive:true, capture:true}); });
   window.moteNative = Object.freeze({
     platform: 'android',
     version: '1',
@@ -105,10 +86,6 @@ internal class CentralNativeBridge(
     private val onThemeChanged: (String) -> Unit,
     private val onStartRecording: () -> Boolean,
 ) {
-    /** Advisory only; deliberately carries no URL, token or HTTP proxy capability. */
-    @JavascriptInterface
-    fun foregroundHint() = UploadBudget.foregroundHint()
-
     @JavascriptInterface
     fun getAuthConfig(): String {
         val selected = CentralAccess.resolve(context)
@@ -173,7 +150,7 @@ internal class CentralNativeBridge(
     @JavascriptInterface
     fun captureStatus(): String {
         val config = Settings(context).read()
-        val pending = runCatching { context.queue().depth() }.getOrDefault(0)
+        val pending = runCatching { SyncQueueStore.get(context).metrics.snapshot().pendingCount }.getOrDefault(0)
         val policy = runCatching { CapturePolicySync.current(context) }.getOrNull()
         val anyEnabled = config.screenCollectionEnabled || config.notificationCollectionEnabled || config.mediaCollectionEnabled || config.deviceEventCollectionEnabled
         return CentralNativeBridgeContract.captureStatusJson(

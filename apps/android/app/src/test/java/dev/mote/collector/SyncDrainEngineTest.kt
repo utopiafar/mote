@@ -129,6 +129,21 @@ class SyncDrainEngineTest {
         .put("failed", JSONArray(failed)).put("missingBlobs", JSONArray(missing))
         .put("cursors", JSONObject().put("perception", 4_000_000_000L + batches.size).put("notifications", batches.size))
 
+    @Test fun withheldSourceAndForeignOriginLeaveHealthyCapturesRunnable() {
+        val blocked = capture(1).copy(kind = "source_item", local = SyncLocal("unavailable"))
+        val foreign = capture(2).copy(local = SyncLocal(origin = "https://other.example"))
+        val eligible = capture(3)
+        queue.enqueueBatch(listOf(blocked,foreign,eligible))
+        val run = engine
+        run.unavailableSources = { rows ->
+            if (rows.any { it.id == blocked.id }) setOf("unavailable") else emptySet()
+        }
+        respond = { response(it) }
+        assertEquals(DrainOutcome.RetryLater,run.drain(origin,token))
+        assertEquals(listOf(eligible.id),batches.single().map { it.getString("id") })
+        assertEquals(listOf(blocked.id,foreign.id),queue.peekBatch(true,true).map { it.id })
+    }
+
     @Test fun oneThousandTextRowsDrainInExactlyFourGzipRequestsAndLearnRoutes() {
         val router = EndpointRouter({ 1L }, probe = { true }, discover = { _, _ -> error("Unexpected discovery") })
         EndpointRouter.instance = router
@@ -142,7 +157,7 @@ class SyncDrainEngineTest {
         assertEquals(List(4) { "POST /api/sync/batch" }, requests)
         assertEquals(List(4) { 250 }, batches.map { it.size })
         assertEquals(items.map { it.id }, batches.flatten().map { it.getString("id") })
-        assertEquals(SyncQueueSnapshot(ackedCount = 1000, lastAckedAtMs = queue.metrics.snapshot().lastAckedAtMs),
+        assertEquals(SyncQueueSnapshot(ackedCount = 1000, lastAckOrigin=origin, active=QueueInventory(1000,0,0,0,0,0,items.sumOf { it.payloadBytes.toLong() },0), lastAckedAtMs = queue.metrics.snapshot().lastAckedAtMs),
             queue.metrics.snapshot())
         assertEquals((1L..4L).map { SyncCursors(4_000_000_000L + it, it) }, cursors)
         assertEquals("v1", router.serverVersion)

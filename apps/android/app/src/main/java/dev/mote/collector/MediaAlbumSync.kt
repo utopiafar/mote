@@ -264,7 +264,7 @@ internal interface MediaAlbumProvider {
 }
 
 /**
- * Pure incremental + full-reconciliation MediaStore scanner backed by FileArchiveQueue (file-sync/v1).
+ * Pure incremental + full-reconciliation MediaStore scanner backed by FileArchiveQueue.
  *
  * Invariants:
  * - Queries concrete MediaStore volumes with matching per-volume versions, generation cursors, and identities.
@@ -960,7 +960,7 @@ internal class AndroidMediaAlbumProvider(
     }
 }
 
-/** MediaStore album source facade plugging into FileArchiveQueue & FileUpload (file-sync/v1). */
+/** MediaStore album source facade plugging into FileArchiveQueue. */
 internal class MediaAlbumSources(
     private val context: Context,
     private val cancel: CancellationSignal = CancellationSignal()
@@ -977,7 +977,6 @@ internal class MediaAlbumSources(
     fun prepare(
         source: LocalSource,
         onSelected: ((JSONObject) -> Unit)? = null,
-        anchor: ((String) -> String?)? = null
     ): JSONObject? {
         val config = Settings(context).read()
         val gateRequired = config.uploadGate.enabled && config.uploadGate.rules().isNotEmpty()
@@ -993,7 +992,6 @@ internal class MediaAlbumSources(
                     ?: throw IllegalStateException(MoteI18n.text("文件无法打开"))
             },
             onSelected = onSelected,
-            anchor = anchor,
             reviewStaged = if (gateRequired) { _, openStream ->
                 reviewImageWithUploadGate(context, config, openStream)
             } else null
@@ -1105,7 +1103,6 @@ internal class MediaAlbumSources(
             open = open,
             unchanged = { candidate -> verifyLiveUnchanged(source, candidate, provider) },
             now = now,
-            anchor = anchor,
             onSelected = onSelected,
             lease = lease,
             cancelled = cancelled,

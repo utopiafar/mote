@@ -8,7 +8,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.UUID
 
-class LocalContentCipherTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class LocalContentCipherTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     @Test fun currentContentIsVerbatimIncludingFormerEnvelopePrefixes() {
         val cipher = LocalContentCipher()
@@ -25,6 +27,27 @@ class LocalContentCipherTest {
         assertThrows(IllegalStateException::class.java) { LocalDataFormat.requireCurrent(configured, true) }
         assertTrue(configured.listFiles()!!.isEmpty())
     }
+    @Test fun walCleanupRemovesOnlyOwnedLegacyDataWithoutFollowingLinksOrLocationPointers() {
+        val privateDir = folder.newFolder("no_backup").canonicalFile
+        val external = folder.newFolder("external").canonicalFile
+        val outside = external.resolve("untouched").apply { writeText("generated") }
+        val blobs = privateDir.resolve("sync_blobs/aa/bb").apply { mkdirs() }
+        val pending = privateDir.resolve("queue/index").apply { mkdirs() }
+        val original = blobs.resolve("original").apply { writeText("generated") }
+        val ledger = privateDir.resolve("operation-ledger.json").apply { writeText("{}") }
+        val pointer = privateDir.resolve("queue-location.json").apply { writeText(JSONObject().put("path",external.path).toString()) }
+        val history = privateDir.resolve("upload-history/received.sqlite").apply { parentFile!!.mkdirs(); writeText("old") }
+        java.nio.file.Files.createSymbolicLink(privateDir.resolve("file-archives").toPath(),external.toPath())
+        java.nio.file.Files.createSymbolicLink(pending.resolve("nested").toPath(),blobs.toPath())
+        repeat(2) { QueueStorage.removeRetiredData(privateDir) }
+        assertFalse(privateDir.resolve("queue").exists())
+        assertFalse(pointer.exists())
+        assertFalse(history.exists())
+        assertTrue(ledger.exists())
+        assertEquals("generated",original.readText())
+        assertEquals("generated",outside.readText())
+    }
+
     @Test fun currentMarkerSurvivesRestartAndWrongVersionIsNeverUpgraded() {
         val current = folder.newFolder("current"); LocalDataFormat.requireCurrent(current)
         File(current, "generated.enc").writeText("generated")
@@ -37,7 +60,7 @@ class LocalContentCipherTest {
         }
     }
     @Test fun pendingOcrAndRetiredPatchFieldsAreRejectedBeforeQueueWrites() {
-        val queue = DurableQueue(folder.newFolder("queue"), LocalContentCipher())
+        val queue = testCaptures(folder.newFolder("queue"))
         val event = JSONObject().put("id", UUID.randomUUID().toString()).put("source", "screen")
             .put("capturedAt", "2026-10-04T00:00:00Z").put("imageMime", "image/png")
             .put("privacy", JSONObject().put("excluded", false)).put("ocr", JSONObject().put("status", "pending"))
@@ -46,9 +69,9 @@ class LocalContentCipherTest {
         assertThrows(IllegalArgumentException::class.java) { queue.enqueue(event, byteArrayOf(1)) }
         assertEquals(0, queue.depth())
         event.remove("_ocrResult"); val id = queue.enqueue(event, byteArrayOf(1))
-        queue.acknowledge(id, retentionDays = 1, now = 1000)
+        queue.acknowledge(id)
         assertEquals(0, queue.pendingSync().count); assertArrayEquals(byteArrayOf(1), queue.image(id))
-        queue.recoverOrphans(); assertArrayEquals(byteArrayOf(1), queue.image(id)); assertTrue(queue.capture(id)!!.getBoolean("uploaded"))
+        queue.verifyIntegrity(); assertArrayEquals(byteArrayOf(1), queue.image(id)); assertTrue(queue.capture(id)!!.getBoolean("uploaded"))
     }
     @Test fun retiredPortableArchivesCannotBecomeCurrentQueues() {
         for (version in listOf(1, 2, 3)) {

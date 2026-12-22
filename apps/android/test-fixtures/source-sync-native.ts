@@ -34,7 +34,7 @@ try {
   const origin = await central.app.listen({host: '127.0.0.1', port: 0});
   if (interrupted) throw Error('Source sync contract interrupted before Gradle started');
   const result = join(directory, 'source-sync-result.json');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.plugins.SourceSyncContractTest'];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_SOURCE_SYNC_ORIGIN: origin, MOTE_SOURCE_SYNC_TOKEN: token, MOTE_SOURCE_SYNC_RESULT: result}});

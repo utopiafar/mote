@@ -111,7 +111,7 @@ class LibraryCaptureJourneyInstrumentedTest {
         val newer = JSONObject(original.toString()).put("id", UUID.randomUUID().toString()).put("capturedAt", Instant.now().minusSeconds(2).toString()).put("durationMs", 2000)
         newer.remove("stateSeries")
         assertEquals(id, context.queue().enqueue(newer, null))
-        context.queue().flushStages()
+        context.queue().verifyIntegrity()
         assertEquals(2, context.queue().capture(id)!!.getJSONObject("stateSeries").getJSONArray("samples").length())
         assertEquals(1, LibraryCaptureProjection.observations(api.get("/api/capture-browser/$id")))
         val beforePending = context.queue().pendingSync().count

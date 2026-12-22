@@ -9,7 +9,9 @@ import java.io.*
 import java.util.UUID
 import java.util.zip.*
 
-class IssueOneRegressionTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class IssueOneRegressionTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val plain = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
     private fun event(pending: Boolean = false) = JSONObject().put("id", UUID.randomUUID().toString()).put("source", "screen")
@@ -17,13 +19,12 @@ class IssueOneRegressionTest {
         .put("imageMime", "image/png").put("ocrText", "generated fixture")
         .put("ocr", JSONObject().put("status", if (pending) "pending" else "completed"))
     @Test fun uploadedImagesRemainBrowsableBeyondFormerDeadlineWithoutReuploading() {
-        val dir = folder.newFolder(); val queue = DurableQueue(dir, plain); val first = event(); val pending = event()
+        val dir = folder.newFolder(); val queue = testCaptures(dir); val first = event(); val pending = event()
         queue.enqueue(first, byteArrayOf(1, 2)); queue.enqueue(pending, byteArrayOf(1, 2))
-        queue.acknowledge(first.getString("id"), retentionDays = 7, now = 1000)
-        val legacyRecord = File(dir, first.getString("id") + ".event")
-        legacyRecord.writeText(JSONObject(legacyRecord.readText()).put("_retainedUntil", 1000 + 7 * 86_400_000L).toString())
-        val restarted = DurableQueue(dir, plain)
-        restarted.recoverOrphans()
+        queue.queue.acknowledgeBatch(listOf(first.getString("id")),nowMs=1000)
+        queue.queue.close()
+        val restarted = testCaptures(dir)
+        restarted.verifyIntegrity()
         assertArrayEquals(byteArrayOf(1, 2), restarted.image(first.getString("id")))
         assertTrue(restarted.capture(first.getString("id"))!!.getBoolean("uploaded"))
         assertEquals(listOf(pending.getString("id")), restarted.peekBatch().map { it.getString("id") })
@@ -33,11 +34,11 @@ class IssueOneRegressionTest {
     }
 
     @Test fun archivesRoundTripImagesAndRejectCorruptionBeforeMutatingDestination() {
-        val source = DurableQueue(folder.newFolder(), plain).apply { archiveOrigin = "https://fixture.example" }; val record = event(); source.enqueue(record, byteArrayOf(4, 5, 6))
-        source.acknowledge(record.getString("id"), retentionDays = 7)
+        val source = testCaptures(folder.newFolder(), "https://fixture.example"); val record = event(); source.enqueue(record, byteArrayOf(4, 5, 6))
+        source.acknowledge(record.getString("id"))
         val bytes = ByteArrayOutputStream().also { assertEquals(1, QueueArchive.export(source, "https://fixture.example", it)) }.toByteArray()
         val prepared = QueueArchive.prepare(bytes.inputStream(), File(folder.root, "staged"))
-        val target = DurableQueue(folder.newFolder(), plain).apply { archiveOrigin = "https://fixture.example" }
+        val target = testCaptures(folder.newFolder(), "https://fixture.example")
         assertThrows(IllegalArgumentException::class.java) { QueueArchive.restore(prepared, target, "https://different.example") }
         assertEquals(0, target.depth())
         assertEquals(1, QueueArchive.restore(prepared, target, "https://fixture.example"))
@@ -49,7 +50,7 @@ class IssueOneRegressionTest {
         assertFalse(File(folder.root, "escape").exists()); assertFalse(File(folder.root, "bad").exists())
     }
     @Test fun archivePreflightFindsConflictingIdsBeforeAddingOtherRecords() {
-        val source = DurableQueue(folder.newFolder(), plain); val target = DurableQueue(folder.newFolder(), plain); val first = event(); val second = event()
+        val source = testCaptures(folder.newFolder()); val target = testCaptures(folder.newFolder()); val first = event(); val second = event()
         source.enqueue(first, byteArrayOf(1)); source.enqueue(second, byteArrayOf(2))
         target.enqueue(JSONObject(second.toString()).put("ocrText", "different generated text"), byteArrayOf(2))
         val bytes = ByteArrayOutputStream().also { QueueArchive.export(source, "", it) }.toByteArray()

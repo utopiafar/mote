@@ -119,7 +119,7 @@ class RemainingFinalUiInstrumentedTest {
         val id=UUID.randomUUID().toString();val event=JSONObject().put("id",id).put("source","note").put("capturedAt","2026-10-29T01:00:00Z").put("durationMs",0).put("ocrText","Generated final backup note").put("privacy",JSONObject().put("excluded",false).put("redacted",false).put("mode","none"))
         context.queue().enqueue(event,null)
         try {
-            val plain=object:ByteCipher{override fun seal(bytes:ByteArray)=bytes;override fun open(bytes:ByteArray)=bytes};val source=DurableQueue(File(root,"isolated-archive"),plain);source.enqueue(event,null)
+            val plain=object:ByteCipher{override fun seal(bytes:ByteArray)=bytes;override fun open(bytes:ByteArray)=bytes};val source=generatedCaptures(File(root,"isolated-archive"));source.enqueue(event,null)
             val zip=File(root,"other-central.zip");zip.outputStream().use { QueueArchive.export(source,"http://127.0.0.1:59998",it) };val before=context.queue().inventory()
             ActivityScenario.launch<BackupActivity>(Intent(context,BackupActivity::class.java)).use { scenario->
                 tag("backup-restore-records");picker(Intent.ACTION_OPEN_DOCUMENT,zip){click("选择备份文件");until("another node ZIP rejected"){text("备份属于不同中央")}}

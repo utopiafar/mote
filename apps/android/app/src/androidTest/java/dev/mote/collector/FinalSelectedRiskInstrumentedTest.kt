@@ -71,10 +71,10 @@ class FinalSelectedRiskInstrumentedTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("nativeFinalSelectedRisk")=="true")
         require(context.packageName=="dev.mote.collector.dev"&&Build.FINGERPRINT.contains("emu64a"))
         val settings=Settings(context);val before=settings.read();val device=settings.deviceId;require(!settings.enabled&&!CaptureAccessibilityService.connected&&!ProjectionService.running&&before.syncMode=="manual"&&before.syncPaused)
-        val preferenceStore=context.getSharedPreferences("mote",0);val originalPreferenceValues=preferenceStore.all.toMap();val language=MoteI18n.preference();val appearance=MoteAppearance.preference();val ids=context.queue().dedupeIds().toSet();val originals=ids.associateWith{context.queue().capture(it)!!.toString()};val queueDirectory=File(QueueStorage(context).current().path);val queueBytes=queueDirectory.listFiles().orEmpty().filter{it.extension in setOf("event","blob")}.associate{it.name to it.readBytes()}
+        val preferenceStore=context.getSharedPreferences("mote",0);val originalPreferenceValues=preferenceStore.all.toMap();val language=MoteI18n.preference();val appearance=MoteAppearance.preference();val ids=context.queue().dedupeIds().toSet();val originals=ids.associateWith{context.queue().capture(it)!!.toString()};val queueBytes=context.queue().generatedSnapshot()
         val privateFiles=listOf(File(context.filesDir,"final-central-journey.json"),File(context.filesDir,"final-calendar-journey.json"),File(context.noBackupFilesDir,"final-calendar-journey-state.json"));val privateBytes=privateFiles.associateWith{if(it.exists())it.readBytes()else null}
         try{MoteI18n.select(context,"zh-CN");main{MoteAppearance.select(context,AppearancePreference.LIGHT)};until("Idle existing configuration"){!ConnectionGuard.changing()&&!QueueStorage.recovering};block()}
-        finally{CentralDraftWrites.barrier{};until("Test operation released configuration"){!ConnectionGuard.changing()};settings.save(before,confirmCentralEndpoint=true);restorePreferences(preferenceStore,originalPreferenceValues);CentralSession.get(context).select(before.server);MoteI18n.select(context,language);main{MoteAppearance.select(context,appearance)};assertEquals(before,settings.read());assertEquals(device,settings.deviceId);assertFalse(settings.enabled);assertEquals(ids,context.queue().dedupeIds().toSet());originals.forEach{(id,value)->assertEquals("Existing original unchanged",value,context.queue().capture(id)!!.toString())};privateBytes.forEach{(file,value)->if(value==null)assertFalse(file.exists())else assertArrayEquals(value,file.readBytes())};val afterQueue=queueDirectory.listFiles().orEmpty().filter{it.extension in setOf("event","blob")}.associate{it.name to it.readBytes()};assertEquals(queueBytes.keys,afterQueue.keys);queueBytes.forEach{(name,bytes)->assertArrayEquals(bytes,afterQueue[name])}}
+        finally{CentralDraftWrites.barrier{};until("Test operation released configuration"){!ConnectionGuard.changing()};settings.save(before,confirmCentralEndpoint=true);restorePreferences(preferenceStore,originalPreferenceValues);CentralSession.get(context).select(before.server);MoteI18n.select(context,language);main{MoteAppearance.select(context,appearance)};assertEquals(before,settings.read());assertEquals(device,settings.deviceId);assertFalse(settings.enabled);assertEquals(ids,context.queue().dedupeIds().toSet());originals.forEach{(id,value)->assertEquals("Existing original unchanged",value,context.queue().capture(id)!!.toString())};privateBytes.forEach{(file,value)->if(value==null)assertFalse(file.exists())else assertArrayEquals(value,file.readBytes())};val afterQueue=context.queue().generatedSnapshot();assertEquals(queueBytes.keys,afterQueue.keys);queueBytes.forEach{(name,bytes)->assertArrayEquals(bytes,afterQueue[name])}}
     }
     @Test fun expiredInvitationAndActualTransportFailureRetainInputAndReviewName()=fixture{
         val before=Settings(context).read();val pending=File(context.noBackupFilesDir,"connection-pending.enc");require(!pending.exists())
@@ -137,9 +137,9 @@ class FinalSelectedRiskInstrumentedTest {
         }}finally{store.clear();ImageDedupeDiagnosticsMaintenance.configure(context,false)}
     }
     @Test fun generatedBulkDeleteSucceedsAndRealUnreadableRecordIsReportedRetained()=fixture{
-        val queue=context.queue();val store=BulkDedupeStore(context);val report=store.read("report");val plan=store.read("plan");val manager=WorkManager.getInstance(context);require(manager.getWorkInfosForUniqueWork(BulkDedupeWorker.NAME).get().all{it.state.isFinished});val ids=List(3){UUID.randomUUID().toString()};val folder=File(QueueStorage(context).current().path);var blocked:File?=null;var blockedMode=384
+        val queue=context.queue();val store=BulkDedupeStore(context);val report=store.read("report");val plan=store.read("plan");val manager=WorkManager.getInstance(context);require(manager.getWorkInfosForUniqueWork(BulkDedupeWorker.NAME).get().all{it.state.isFinished});val ids=List(3){UUID.randomUUID().toString()};var blocked:File?=null;var blockedMode=384
         Settings(context).save(Settings(context).read().copy(imageDedupeMode="exact"))
-        fun enqueue(id:String,second:Boolean){queue.enqueue(JSONObject().put("id",id).put("source","screen").put("capturedAt",if(second)"2026-10-30T00:00:01Z"else"2026-10-30T00:00:00Z").put("appId","generated.final.bulk").put("appName","Generated final bulk").put("privacy",JSONObject().put("excluded",false)).put("ocr",JSONObject().put("status","disabled")),png())}
+        fun enqueue(id:String,second:Boolean){queue.enqueue(JSONObject().put("id",id).put("source","screen").put("imageMime","image/png").put("capturedAt",if(second)"2026-10-30T00:00:01Z"else"2026-10-30T00:00:00Z").put("appId","generated.final.bulk").put("appName","Generated final bulk").put("privacy",JSONObject().put("excluded",false)).put("ocr",JSONObject().put("status","disabled")),png())}
         fun finish(message:String){until(message){manager.getWorkInfosForUniqueWork(BulkDedupeWorker.NAME).get().all{it.state.isFinished}&&has(message)}}
         try{enqueue(ids[0],false);enqueue(ids[1],true)
             ActivityScenario.launch(BulkDedupeActivity::class.java).use{
@@ -147,7 +147,7 @@ class FinalSelectedRiskInstrumentedTest {
                 main{shown().filterIsInstance<CheckBox>().single().isChecked=true};click("删除候选副本");click("确认");finish("处理完成：成功 1，失效或失败 0");assertNull(queue.capture(ids[1]));assertNotNull(queue.capture(ids[0]));assertArrayEquals(png(),queue.image(ids[0]));picture("bulk-permanent-delete-success-reference-retained")
                 enqueue(ids[2],true);click("扫描本机图片");until("Rebuilt real candidate"){has("候选 1 张")&&store.read("report").getJSONArray("pairs").length()==1&&manager.getWorkInfosForUniqueWork(BulkDedupeWorker.NAME).get().all{it.state.isFinished}}
                 main{shown().filterIsInstance<CheckBox>().single().isChecked=true};click("删除候选副本");until("Confirmation before actual IO failure"){has("确认永久删除本机记录及图片？")}
-                blocked=File(folder,ids[2]+".event");blockedMode=Os.stat(blocked!!.path).st_mode and 511;Os.chmod(blocked!!.path,0);click("确认");finish("处理完成：成功 0，失效或失败 1");assertTrue(blocked!!.isFile);picture("bulk-real-io-failure-keeps-record")
+                blocked=SyncBlobStore(context).fileFor(queue.dedupeRow(ids[2])!!.getString("blob"));blockedMode=Os.stat(blocked!!.path).st_mode and 511;Os.chmod(blocked!!.path,0);click("确认");finish("处理完成：成功 0，失效或失败 1");assertTrue(blocked!!.isFile);picture("bulk-real-io-failure-keeps-record")
                 Os.chmod(blocked!!.path,blockedMode);blocked=null;assertNotNull(queue.capture(ids[2]));assertNotNull(queue.capture(ids[0]));assertArrayEquals(png(),queue.image(ids[0]));assertArrayEquals(png(),queue.image(ids[2]))
             }
         }finally{blocked?.let{Os.chmod(it.path,blockedMode)};manager.cancelUniqueWork(BulkDedupeWorker.NAME).result.get();until("Generated worker stopped"){manager.getWorkInfosForUniqueWork(BulkDedupeWorker.NAME).get().all{it.state.isFinished}};ids.forEach{id->queue.dedupeRow(id)?.let{queue.resolveDedupe(id,it.getString("blob"),null,null,null)}};store.write("report",report);store.write("plan",plan)}
@@ -187,7 +187,7 @@ class FinalSelectedRiskInstrumentedTest {
 
     @Test fun physicallyMissingLocalOriginalCannotBeReadOrResurrectedByExplicitRecovery()=fixture{
         require(context.localSources().sources().none{it.enabled})
-        val id=UUID.randomUUID().toString();lateinit var queue:DurableQueue;val dir=File(QueueStorage(context).current().path);val eventFile=File(dir,"$id.event");val held=File(context.cacheDir,"generated-missing-$id.event")
+        val id=UUID.randomUUID().toString();lateinit var queue:CaptureStore
         val recovery=context.getSharedPreferences("sync-recovery",0);val oldRecovery=recovery.all.toMap();val manager=WorkManager.getInstance(context)
         require(manager.getWorkInfosForUniqueWork("mote-sync-recovery").get().all{it.state.isFinished})
         HttpFixture().use{http->
@@ -199,7 +199,7 @@ class FinalSelectedRiskInstrumentedTest {
             queue=context.queue()
             try{
                 val body=JSONObject().put("id",id).put("deviceId",settings.deviceId).put("source","note").put("capturedAt",Instant.now().toString()).put("durationMs",0).put("ocrText","Generated local original physically removed before recovery").put("privacy",JSONObject().put("excluded",false))
-                queue.enqueue(body,null);val version=CaptureUploadVersion.of(requireNotNull(queue.archiveRecord(id)).first);assertNotNull(queue.capture(id));check(eventFile.renameTo(held));assertTrue(held.isFile);assertNull(queue.capture(id));assertFalse(eventFile.exists())
+                queue.enqueue(body,null);val version=CaptureUploadVersion.of(requireNotNull(queue.archiveRecord(id)).first);assertNotNull(queue.capture(id));queue.removeGeneratedRecord(id);assertNull(queue.capture(id))
                 ActivityScenario.launch<CaptureRecordsActivity>(Intent(context,CaptureRecordsActivity::class.java).putExtra("recordId",id).putExtra("historyOriginalVersion",version)).use{
                     until("Exact history reader reports local original unavailable"){has("历史版本不可用：本机原件已更新或清理")};assertFalse(has("中央不可用 / 已删除"));picture("recovery-missing-local-exact-reader")
                 }
@@ -207,11 +207,11 @@ class FinalSelectedRiskInstrumentedTest {
                 ActivityScenario.launch(SyncRecoveryActivity::class.java).use{
                     until("Recovery entry"){has("补传本机保留的记录")};main{shown().single{it.tag=="recovery-replay"}.performClick()};until("Explicit warning distinguishes cleaned local data"){has("已从手机清理的数据无法补传")};picture("recovery-missing-local-explicit-scope");click("开始补传")
                     until("Production recovery finishes with zero existing originals"){recovery.getString("message","")!!.startsWith("已安排补传 0 条本机采集记录及 0 个保留来源版本")&&manager.getWorkInfosForUniqueWork("mote-sync-recovery").get().all{it.state.isFinished}}
-                    until("Actual zero replay result renders"){has("已安排补传 0 条本机采集记录")};assertFalse(eventFile.exists());assertNull(queue.capture(id));assertEquals(0,http.capturePosts.get());picture("recovery-missing-local-zero-not-restored")
+                    until("Actual zero replay result renders"){has("已安排补传 0 条本机采集记录")};assertNull(queue.capture(id));assertEquals(0,http.capturePosts.get());picture("recovery-missing-local-zero-not-restored")
                 }
             }finally{
                 manager.cancelUniqueWork("mote-sync-recovery").result.get();manager.cancelUniqueWork("mote-upload").result.get();until("Selected recovery/upload stopped"){listOf("mote-sync-recovery","mote-upload").all{name->manager.getWorkInfosForUniqueWork(name).get().all{it.state.isFinished}}}
-                if(held.exists()){check(held.renameTo(eventFile));queue.resolveDedupe(id,"",null,null,null)}
+                queue.removeGeneratedRecord(id)
                 val edit=recovery.edit().clear();oldRecovery.forEach{(key,value)->when(value){is String->edit.putString(key,value);is Int->edit.putInt(key,value);is Long->edit.putLong(key,value);is Boolean->edit.putBoolean(key,value);else->error("Unsupported recovery preference")}};edit.commit()
             }
         }
@@ -281,7 +281,7 @@ class FinalSelectedRiskInstrumentedTest {
                 File(context.filesDir,"final-selected-risk/calendar-enabled-local-facts.json").writeText(facts.toString())
             }
         }finally{
-            sourceId?.let{store.setEnabled(it,false)};SourceWork.schedule(context);listOf("mote-source-scan","mote-source-periodic","mote-source-upload").forEach{manager.cancelUniqueWork(it).result.get()};until("Only temporary source work stopped"){listOf("mote-source-scan","mote-source-periodic","mote-source-upload").all{name->manager.getWorkInfosForUniqueWork(name).get().all{it.state.isFinished}}};sourceId?.let{store.remove(it)};HttpJson.onRequest=previousHook;assertEquals(before,store.sources());assertEquals(calendars,calendarRows(CalendarContract.Calendars.CONTENT_URI,arrayOf("_id","account_name","account_type","calendar_displayName"),"_id=1"));assertEquals(events,calendarRows(CalendarContract.Events.CONTENT_URI,columns,"calendar_id=1"))
+            sourceId?.let{store.setEnabled(it,false)};SourceWork.schedule(context);listOf("mote-source-scan","mote-source-periodic",SyncSchedule.MEDIA_WORK).forEach{manager.cancelUniqueWork(it).result.get()};until("Only temporary source work stopped"){listOf("mote-source-scan","mote-source-periodic",SyncSchedule.MEDIA_WORK).all{name->manager.getWorkInfosForUniqueWork(name).get().all{it.state.isFinished}}};sourceId?.let{store.remove(it)};HttpJson.onRequest=previousHook;assertEquals(before,store.sources());assertEquals(calendars,calendarRows(CalendarContract.Calendars.CONTENT_URI,arrayOf("_id","account_name","account_type","calendar_displayName"),"_id=1"));assertEquals(events,calendarRows(CalendarContract.Events.CONTENT_URI,columns,"calendar_id=1"))
         }
     }
 
@@ -313,7 +313,7 @@ class FinalSelectedRiskInstrumentedTest {
         val ids=listOf("5469611e-ea55-5e4e-acd0-9924840b7427","97f5258a-dbb7-55a2-a757-6fed4b5601b6","7e6797e0-aa66-57f4-a163-fdcc3c76b2b5")
         val expected=listOf("MOTE GENERATED TEST","Tomorrow at nine."," This is a generated mode test. The project meeting starts tomorrow at 9. Please bring the blue notebook.")
         val draftFile=File(context.noBackupFilesDir,"central-native/"+SourceRules.hash(origin)+"/ask.enc");CentralDraftWrites.barrier{};val originalDraft=if(draftFile.exists())draftFile.readBytes()else null
-        val queueDirectory=File(QueueStorage(context).current().path);val queueOriginals=queueDirectory.listFiles().orEmpty().filter{it.extension in setOf("event","blob")}.associate{it.name to it.readBytes()}
+        val queueOriginals=context.queue().generatedSnapshot()
         var temporaryOwner:String?=null
         try{
             settings.signOut() // Local login state only. Never call logout with the retained collector credential.
@@ -348,7 +348,7 @@ class FinalSelectedRiskInstrumentedTest {
             val edit=preferences.edit().clear();originalPreferences.forEach{(key,value)->when(value){is String->edit.putString(key,value);is Boolean->edit.putBoolean(key,value);is Int->edit.putInt(key,value);is Long->edit.putLong(key,value);is Float->edit.putFloat(key,value);is Set<*>->edit.putStringSet(key,value.filterIsInstance<String>().toSet());else->error("Unsupported preference")}};check(edit.commit());CentralSession.get(context).select(origin);assertEquals(before,settings.read());assertEquals(originalPreferences,preferences.all)
             assertEquals("collector",CentralAccess.requireClient(context).get("/api/connections/self").getJSONObject("credential").getString("scope"));if(temporaryOwner!=null)assertTrue("Only new owner session must be revoked",logoutConfirmed)
             File(context.filesDir,"final-selected-risk/h04-derived-reader-facts.json").takeIf{it.isFile}?.let{file->file.writeText(JSONObject(file.readText()).put("newOwnerSessionLoggedOut",logoutConfirmed).put("collectorRoleRestored",true).put("originalCredentialStoredValuesRestored",true).toString())}
-            val after=queueDirectory.listFiles().orEmpty().filter{it.extension in setOf("event","blob")}.associate{it.name to it.readBytes()};assertEquals(queueOriginals.keys,after.keys);queueOriginals.forEach{(name,bytes)->assertArrayEquals(bytes,after[name])}
+            val after=context.queue().generatedSnapshot();assertEquals(queueOriginals.keys,after.keys);queueOriginals.forEach{(name,bytes)->assertArrayEquals(bytes,after[name])}
         }
     }
 

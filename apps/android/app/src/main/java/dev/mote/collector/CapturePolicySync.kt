@@ -227,7 +227,7 @@ internal object CapturePolicySync {
         if (!force && existing.fetchedAtMs > 0L && nowMs - existing.fetchedAtMs < SYNC_INTERVAL_MS) return false
         val url = "${config.server.trim().trimEnd('/')}/api/capture-policy?platform=android"
         val headers = if (existing.etag.isNotBlank()) mapOf("If-None-Match" to existing.etag) else emptyMap()
-        val (status, body) = UploadBudget.background { HttpJson.get(url, config.connectionToken(), headers = headers) }
+        val (status, body) = run { HttpJson.get(url, config.connectionToken(), headers = headers) }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (status == 304) {
             synchronized(this) {

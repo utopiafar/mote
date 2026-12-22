@@ -20,7 +20,9 @@ import java.security.MessageDigest
 import java.util.UUID
 
 /** Run by test-fixtures/central-kotlin-contract.ts against its private real Central. */
-class CentralProducerContractTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class CentralProducerContractTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val origin = System.getenv("MOTE_KOTLIN_CONTRACT_ORIGIN").orEmpty()
     private val owner = System.getenv("MOTE_KOTLIN_CONTRACT_TOKEN").orEmpty()
@@ -47,7 +49,21 @@ class CentralProducerContractTest {
         try {
             HttpJson.onUnauthorized = { _, _ -> rejected = true }
             assertNull(EndpointRouter.discoverEndpoints(origin, collector))
-            assertFalse("Discovery scope denial must preserve an active collector", rejected)
+            val sync = SyncBatchClient()
+            val head = assertThrows(SyncHttpFailure::class.java) { sync.headBlob(origin, collector, "0".repeat(64)) }
+            assertEquals(403, head.status)
+            assertFalse(credentialRejected(head.status,head.code))
+            val id = UUID.randomUUID().toString()
+            val data = JSONObject().put("id", id).put("kind", "capture").put("source", "note")
+                .put("deviceId", device).put("capturedAt", java.time.Instant.now().toString())
+                .put("platform", "android").put("ocrText", "Generated scope probe").put("privacy",JSONObject().put("excluded",false))
+            val denied = assertThrows(SyncHttpFailure::class.java) {
+                sync.postBatch(origin, collector, listOf(SyncQueueItem(id, "capture", data.toString())))
+            }
+            assertEquals(403, denied.status)
+            assertEquals("connection_scope_denied", denied.code)
+            assertFalse(credentialRejected(denied.status,denied.code))
+            assertFalse("Discovery, blob and batch scope denials must preserve an active collector", rejected)
         } finally { HttpJson.onUnauthorized = previous }
     }
 
@@ -277,7 +293,7 @@ class CentralProducerContractTest {
         val api = client(collector); val source = LocalSource(id = "generated-saf-" + UUID.randomUUID(), name = "Generated SAF", kind = "local-files",
             retention = "reference", uri = "content://generated/tree/root", tree = true, extensions = "txt")
         api.post("/api/sources", source.registration(device))
-        val queue = FileArchiveQueue(folder.newFolder(), object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes })
+        val queue = testFiles(folder.newFolder())
         val doc = SafDocument("doc", "content://generated/tree/root/document/doc", "generated.txt", "text/plain", 7, time, false)
         queue.observe(source, doc.item(source, doc.uri), queue.configure(source).getString("generation"))
         val row = queue.prepare(source, { error("Reference must never open a provider stream") }, { error("Reference must not read bytes") })!!

@@ -9,12 +9,17 @@ import java.util.zip.*
 object QueueArchive {
     private val record = Regex("records/[a-f0-9-]{36}\\.json")
     private val image = Regex("images/[a-f0-9]{64}\\.blob")
-    private val plain = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
     data class Prepared(val directory: File, val origin: String, val count: Int) {
-        fun queue() = DurableQueue(directory, plain)
+        fun ids() = requireNotNull(directory.listFiles()).filter { it.extension == "json" }.map { it.nameWithoutExtension }
+        fun record(id: String): Pair<JSONObject, ByteArray?> {
+            val event = JSONObject(File(directory, "$id.json").readText())
+            val hash = event.optString("_blob")
+            require(hash.isEmpty() || hash.matches(syncBlobHash))
+            return event to if (hash.isEmpty()) null else File(directory,"$hash.blob").readBytes()
+        }
         fun close() { directory.deleteRecursively() }
     }
-    fun export(queue: DurableQueue, origin: String, output: OutputStream): Int {
+    fun export(queue: CaptureStore, origin: String, output: OutputStream): Int {
         var count = 0
         ZipOutputStream(output).use { zip ->
             fun write(name: String, bytes: ByteArray) { zip.putNextEntry(ZipEntry(name)); zip.write(bytes); zip.closeEntry() }
@@ -56,7 +61,7 @@ object QueueArchive {
                             val text = String(bytes, Charsets.UTF_8); StrictJson.validate(text)
                             val event = JSONObject(text); require(event.getString("id") == id); LocalDataFormat.validateEvent(event)
                             validateAuthorization(event)
-                            File(directory, "$id.event").writeBytes(bytes); count++
+                            File(directory, "$id.json").writeBytes(bytes); count++
                         }
                         else -> {
                             val hash = name.removePrefix("images/").removeSuffix(".blob")
@@ -68,18 +73,13 @@ object QueueArchive {
                 }
             }
             require(origin != null) { MoteI18n.text("缺少备份清单") }
-            val staged = DurableQueue(directory, plain)
-            // Validate the same invariants as fresh captures, including image identities and privacy.
-            val validatedDir = File(directory, "validated"); val validated = DurableQueue(validatedDir, plain)
-            for (id in staged.dedupeIds()) {
-                val (event, bytes) = requireNotNull(staged.archiveRecord(id))
-                if (event.has(ReleasedCapture.FIELD)) { ReleasedCapture.validate(event); continue }
-                val wire = wire(event)
-                validated.enqueue(wire, bytes)
+            val staged = Prepared(directory, origin!!, count)
+            for (id in staged.ids()) {
+                val (event, bytes) = staged.record(id)
+                if (event.has(ReleasedCapture.FIELD)) ReleasedCapture.validate(event)
+                else CaptureStore.validate(wire(event), bytes)
             }
-            staged.prepareIndex()
-            validatedDir.deleteRecursively()
-            return Prepared(directory, origin!!, count)
+            return staged
         } catch (error: Exception) { directory.deleteRecursively(); throw error }
     }
     private fun wire(event: JSONObject) = JSONObject(event.toString()).apply { keys().asSequence().filter { it.startsWith("_") }.toList().forEach(::remove) }
@@ -94,17 +94,17 @@ object QueueArchive {
         }
     }
     /** Same IDs merge idempotently; a conflicting existing record is rejected before any writes. */
-    fun restore(prepared: Prepared, target: DurableQueue, origin: String): Int = DurableQueue.exclusive {
+    fun restore(prepared: Prepared, target: CaptureStore, origin: String): Int = synchronized(target.queue.writer) {
         require(prepared.origin == origin) { MoteI18n.text("备份属于不同中央。连接原节点后导入") }
-        val source = prepared.queue()
-        val ids = source.dedupeIds()
+        val source = prepared
+        val ids = source.ids()
         for (id in ids) {
-            val archived = requireNotNull(source.archiveRecord(id)).first
+            val archived = requireNotNull(source.record(id)).first
             validateAuthorization(archived)
             require(!archived.has("_archiveOrigin") || archived.getString("_archiveOrigin") == origin.trim().trimEnd('/')) { MoteI18n.text("备份属于不同中央。连接原节点后导入") }
             require(archived.optJSONObject("_archiveAcknowledgment")?.getString("origin")?.let { it == origin.trim().trimEnd('/') } != false) { MoteI18n.text("备份属于不同中央。连接原节点后导入") }
             val existing = target.archiveRecord(id) ?: continue
-            val incoming = requireNotNull(source.archiveRecord(id))
+            val incoming = requireNotNull(source.record(id))
             if (existing.first.has(ReleasedCapture.FIELD)) {
                 require(CaptureUploadVersion.of(existing.first) == CaptureUploadVersion.of(incoming.first) &&
                     existing.first.getJSONObject("_archiveAcknowledgment").getString("origin") == origin.trim().trimEnd('/')) { MoteI18n.text("备份中存在同 ID 内容冲突，未导入") }
@@ -115,18 +115,18 @@ object QueueArchive {
         }
         var count = 0
         for (id in ids) {
-            val (event, bytes) = requireNotNull(source.archiveRecord(id))
+            val (event, bytes) = requireNotNull(source.record(id))
             if (target.archiveRecord(id)?.first?.has(ReleasedCapture.FIELD) == true) continue
             if (event.has(ReleasedCapture.FIELD)) { target.restoreReleased(event); count++; continue }
             val held = event.optBoolean("_reviewHeld")
             if (target.capture(id) == null) { target.enqueue(wire(event), bytes, reviewHeld = held); count++ }
             else if (held) target.holdForReview(id)
             if (event.optBoolean("_archiveMissing")) target.archiveMissing(id)
-            if (event.optBoolean("_uploadConflict")) target.uploadConflict(id)
+            if (event.optBoolean("_uploadConflict")) target.holdForReview(id)
             if (event.optBoolean("_uploaded")) {
                 val acknowledgment = event.optJSONObject("_archiveAcknowledgment")
                 if (acknowledgment == null) target.holdForReview(id)
-                else { require(acknowledgment.getString("origin") == origin.trim().trimEnd('/')); target.restoreAcknowledgment(id, acknowledgment) }
+                else { require(acknowledgment.getString("origin") == origin.trim().trimEnd('/')); target.queue.acknowledgeBatch(listOf(id),acknowledgment.getLong("at"),origin) }
             }
         }
         count

@@ -50,23 +50,4 @@ internal object SourceAdmission {
     fun quarantine(reason: String = "source_scope_changed"): JSONObject = JSONObject().put("at", Instant.now().toString()).put("localPolicy", true)
         .put("reason", reason)
 
-    fun key(item: JSONObject) = item.getString("externalId") + "\u0000" + item.getString("revision")
-
-    /** A revoked pending version is retained even after subsequent widening. */
-    fun reconcile(state: JSONObject, source: LocalSource?): Boolean {
-        val pending = state.optJSONArray("pending") ?: return false
-        val proofs = state.optJSONObject("pendingScopes") ?: JSONObject()
-        val next = JSONArray(); val held = state.optJSONArray("quarantine") ?: JSONArray()
-        var changed = false
-        repeat(pending.length()) { index ->
-            val item = pending.getJSONObject(index); val key = key(item); val proof = proofs.optJSONObject(key)
-            if (source != null && permits(source, item, proof)) next.put(item)
-            else {
-                held.put(JSONObject().put("item", item).put("sourceScope", proof ?: JSONObject.NULL).put("policy", quarantine()))
-                proofs.remove(key); changed = true
-            }
-        }
-        if (changed) state.put("pending", next).put("pendingScopes", proofs).put("quarantine", held)
-        return changed
-    }
 }

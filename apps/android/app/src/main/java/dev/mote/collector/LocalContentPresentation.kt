@@ -6,9 +6,10 @@ import org.json.JSONObject
 /** Local receipts describe transport; central processing facts are separately reported. */
 internal object LocalContentPresentation {
     fun fileStatus(row: JSONObject, now: Long = System.currentTimeMillis()): String {
+        if (row.optBoolean("isolated")) return MoteI18n.text("仅保存在本机")
         if (row.has("quarantine")) return MoteI18n.text("当前本机来源范围已变更，旧待传版本已隔离，原输入保留。")
         val entry = FileSyncEntry.from(row, row.optBoolean("syncImmediately"))
-        val active = row.optString("syncPhase").takeIf { it in setOf("PREPARING", "UPLOADING") }?.let { FileSyncTransfer(entry.key, FileSyncPhase.valueOf(it)) }
+        val active = entry.live(row)
         val failure = row.optJSONObject("syncFailure")
         val status = when (entry.phase(now, active)) {
             FileSyncPhase.RECEIVED -> if (currentReceipt(row) != null) MoteI18n.text("中央已收到 · 整理状态打开内容查看") else MoteI18n.text("已确认发送 · 中央详情待核对")

@@ -1,5 +1,7 @@
 package dev.mote.collector.plugins
 
+import dev.mote.collector.*
+
 import dev.mote.collector.ByteCipher
 import dev.mote.collector.FileArchiveQueue
 import dev.mote.collector.LocalSource
@@ -7,7 +9,6 @@ import dev.mote.collector.LocalSourceStore
 import dev.mote.collector.SourceContextSync
 import dev.mote.collector.SourceRules
 import dev.mote.collector.SourceScan
-import dev.mote.collector.UploadSlice
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,7 +31,9 @@ import java.util.UUID
 /** Run by test-fixtures/source-sync-native.ts against a real private Central
  * node. Generated local store, file metadata and HTTP only; no device grant,
  * personal file or model call. */
-class SourceSyncContractTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class SourceSyncContractTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val origin = System.getenv("MOTE_SOURCE_SYNC_ORIGIN").orEmpty()
     private val ownerToken = System.getenv("MOTE_SOURCE_SYNC_TOKEN").orEmpty()
@@ -112,8 +115,8 @@ class SourceSyncContractTest {
     }
 
     @Test fun realCentralAcceptsACompleteSourceSyncAndPreservesTheAcknowledgedRevision() {
-        val store = LocalSourceStore(folder.newFolder(), cipher)
-        val queue = FileArchiveQueue(folder.newFolder(), cipher, store)
+        val store = testSources(folder.newFolder(), cipher, device = device)
+        val queue = testFiles(folder.newFolder(), store)
         val host = NativeAppRuntime(NativePluginRegistry().apply { SourceProviderPlugin.register(this, "generated-build") })
         val identity = PluginInstanceIdentity(SourceProviderPlugin.INSTANCE_ID, "generated-installation", SourceProviderPlugin.INSTANCE_ID)
         val scope = (host.createScope(PluginInstanceDescriptor(identity, setOf("sources"))) as PluginResult.Ok).value
@@ -137,7 +140,7 @@ class SourceSyncContractTest {
         val described = source.copy(description = "Generated source background", contextDirty = true)
         owner.save(described)
         val target = SourceRules.target(origin, ownerToken)
-        val confirmed = SourceContextSync.sync(store, described, origin, target, UploadSlice(), { true }) { method, url, body ->
+        val confirmed = SourceContextSync.sync(store, described, origin, target, { true }) { method, url, body ->
             http(method, url.removePrefix(origin), body?.toString())
         }
         assertNotNull("Central accepted the exact source context", confirmed)
@@ -145,28 +148,28 @@ class SourceSyncContractTest {
         assertFalse(confirmed.contextDirty)
 
         val current = store.sources().single()
-        store.selectTarget(id, target)
+
         val observedAt = Instant.now().toString()
         val item = JSONObject().put("externalId", "content://generated/tree/root/one.txt")
             .put("uri", "content://generated/tree/root/one.txt").put("title", "one.txt")
             .put("text", "Generated source sync body").put("kind", "file").put("layer", "snapshot")
             .put("mimeType", "text/plain").put("observedAt", observedAt)
         store.scan(current, SourceScan(listOf(item), true, observedAt))
-        val pending = store.next(id, target)!!
-        val (code, ack) = http("PUT", "/api/sources/$id/items", pending.toString())
-        assertTrue("Central acknowledges the source item: $code $ack", code in 200..299)
-        assertTrue(SourceRules.validAck(id, pending, ack))
-        val duplicate = http("PUT", "/api/sources/$id/items", pending.toString())
-        assertTrue(duplicate.first in 200..299)
-        assertTrue(SourceRules.validAck(id, pending, duplicate.second))
-        assertEquals(ack!!.getString("id"), duplicate.second!!.getString("id"))
-
-        store.acknowledge(id, target, pending.getString("externalId"), pending.getString("revision"))
-        assertNull(store.next(id, target))
+        val pending = store.next(id)!!
+        val batch = store.sync.peekBatch(true,true)
+        val ack = SyncBatchClient().postBatch(origin, ownerToken, batch).acked.single()
+        assertEquals(id, ack.sourceId)
+        assertEquals(pending.getString("revision"), ack.revision)
+        val duplicate = SyncBatchClient().postBatch(origin, ownerToken, batch).duplicates.single()
+        assertTrue(duplicate.duplicate)
+        assertEquals(ack.id, duplicate.id)
+        val key = batch.single().id
+        assertEquals(1, store.sync.acknowledgeBatch(listOf(key), origin=origin, receipts=mapOf(key to ack.id)))
+        assertNull(store.next(id))
         assertEquals(0, owner.snapshots(id, 0, 20).single().pending)
         val result = JSONObject().put("sourceId", id).put("externalId", pending.getString("externalId"))
-            .put("revision", pending.getString("revision")).put("ack", ack.getString("id"))
-            .put("contextVersion", confirmed.contextVersion).put("duplicate", duplicate.second!!.getBoolean("duplicate"))
+            .put("revision", pending.getString("revision")).put("ack", ack.id)
+            .put("contextVersion", confirmed.contextVersion).put("duplicate", duplicate.duplicate)
         File(resultPath).writeText(result.toString(), Charsets.UTF_8)
     }
 }

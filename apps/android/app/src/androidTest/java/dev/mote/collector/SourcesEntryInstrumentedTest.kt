@@ -290,7 +290,7 @@ class SourcesEntryInstrumentedTest {
                 val updated = store.sources().single { it.id == old.id }
                 assertEquals(old.copy(description = updated.description, contextVersion = 1, contextTarget = "generated-target", contextDirty = true), updated)
                 assertEquals("Corrected generated background", updated.description)
-                assertEquals(pending, queue.next(old.id).toString()); assertArrayEquals(bytes, queue.part(old.id, 0)); assertTrue(queue.state(old.id).getBoolean("importCaptured"))
+                assertEquals(pending, queue.next(old.id).toString()); assertArrayEquals(bytes, queue.queuedOriginal(old.id)); assertTrue(queue.state(old.id).getBoolean("importCaptured"))
             }
         } finally { store.remove(old.id); queue.remove(old.id) }
     }

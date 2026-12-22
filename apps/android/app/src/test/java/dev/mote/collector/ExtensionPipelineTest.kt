@@ -28,21 +28,4 @@ class ExtensionPipelineTest {
         assertThrows(IllegalArgumentException::class.java) { SourcePrivacyGate.validate(source("reference"), item()) }
         SourcePrivacyGate.validate(source(), item())
     }
-    @Test fun `state aggregation runs through a versioned stage with persisted checkpoint`() {
-        val base = JSONObject().put("id", UUID.randomUUID().toString()).put("capturedAt", "2026-09-24T00:00:00Z").put("durationMs", 5000)
-            .put("source", "activity").put("appId", "fixture.app").put("appName", "Generated")
-            .put("privacy", JSONObject().put("excluded", false).put("collection", "activity"))
-        val stages = CaptureStages.default
-        assertEquals(listOf("state-series" to 1), stages.versions())
-        val first = stages.run(listOf(StageCapture(base, null)), null)
-        val second = stages.run(listOf(StageCapture(JSONObject(base.toString()).put("id", UUID.randomUUID().toString()).put("capturedAt", "2026-09-24T00:00:05Z"), null)), first.checkpoint)
-        assertEquals(base.getString("id"), second.outputs.single().event.getString("id"))
-        assertEquals(2, second.outputs.single().event.getJSONObject("stateSeries").getJSONArray("samples").length())
-        assertThrows(IllegalArgumentException::class.java) { CaptureStageRegistry().register(object : CaptureStage {
-            override val id = "bad id"
-            override val version = 1
-            override fun consume(inputs: List<StageCapture>, checkpoint: JSONObject?, held: List<StageCapture>, flush: Boolean,
-                                 deriveId: (List<String>, String) -> String) = StageResult(inputs)
-        }) }
-    }
 }

@@ -20,6 +20,7 @@ data class SyncQueueItem(
     val blobSha256: String? = null,
     val blobSize: Long = 0,
     val hasMedia: Boolean = requiresMedia(kind, blobSha256, payloadJson),
+    val local: SyncLocal? = null,
 ) {
     val payloadBytes = payloadJson.utf8Size().toInt()
 
@@ -31,6 +32,14 @@ data class SyncQueueItem(
         require(hasMedia || !requiresMedia(kind, blobSha256, payloadJson))
     }
 }
+
+/** Local-only facts never serialized by SyncBatchClient. Holds are owner policy,
+ * independent of server-version quarantine and therefore never auto-replayed. */
+data class SyncLocal(
+    val sourceId: String? = null, val summary: String? = null, val hold: String? = null,
+    val origin: String? = null, val capturedAt: Long? = null,
+    val channel: String? = null, val externalId: String? = null, val lastCapturedAt: Long? = null,
+)
 
 private fun requiresMedia(kind: String, hash: String?, payload: String) = kind == "file" || hash != null ||
     (kind == "capture" && "\"imageBase64\"" in payload && JSONObject(payload).has("imageBase64"))
@@ -45,7 +54,7 @@ data class QuarantinedSyncItem(
 )
 
 private class QueueDatabase(context: Context, name: String) : SQLiteOpenHelper(
-    context, name, 1, SQLiteDatabase.OpenParams.Builder().setSynchronousMode("NORMAL").build(),
+    context, name, 2, SQLiteDatabase.OpenParams.Builder().setSynchronousMode("NORMAL").build(),
 ) {
     // Let Android set journal_mode=WAL so its connection pool also enables concurrent readers.
     init { setWriteAheadLoggingEnabled(true) }
@@ -88,28 +97,66 @@ private class QueueDatabase(context: Context, name: String) : SQLiteOpenHelper(
         // The media column in the lane index cannot provide global FIFO order across both lanes.
         db.execSQL("CREATE INDEX idx_sync_items_pending ON sync_items(created_at_ms) WHERE status='pending'")
         db.execSQL("CREATE INDEX idx_sync_items_retention ON sync_items(status, acked_at_ms) WHERE status='acked'")
+        addLocalColumns(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) =
-        error("Unknown sync queue schema $oldVersion -> $newVersion")
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        check(oldVersion == 1 && newVersion == 2)
+        addLocalColumns(db)
+    }
+
+    private fun addLocalColumns(db: SQLiteDatabase) {
+        listOf("source_id TEXT", "local_json TEXT", "hold TEXT", "origin TEXT", "captured_at INTEGER",
+            "channel TEXT", "external_id TEXT", "last_captured_at INTEGER",
+            "ack_id TEXT", "batch_id TEXT", "derived TEXT", "thumbnail BLOB", "shelved INTEGER NOT NULL DEFAULT 0")
+            .forEach { db.execSQL("ALTER TABLE sync_items ADD COLUMN $it") }
+        db.execSQL("""CREATE TABLE file_catalog(source TEXT NOT NULL,external TEXT NOT NULL,
+            facts TEXT NOT NULL,dirty INTEGER NOT NULL,sync_id TEXT,next_prepare INTEGER NOT NULL,
+            stable_since INTEGER NOT NULL,deleted INTEGER NOT NULL,held INTEGER NOT NULL,PRIMARY KEY(source,external))""")
+        db.execSQL("CREATE INDEX file_by_sync ON file_catalog(sync_id) WHERE sync_id IS NOT NULL")
+        db.execSQL("CREATE TABLE sync_totals(key TEXT PRIMARY KEY NOT NULL, n INTEGER NOT NULL)")
+        db.execSQL("CREATE INDEX file_scan ON file_catalog(source,dirty)")
+        db.execSQL("CREATE TABLE file_scans(source TEXT PRIMARY KEY NOT NULL,facts TEXT NOT NULL)")
+        db.execSQL("""CREATE TABLE calibration_samples(id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL,
+            session INTEGER NOT NULL,created INTEGER NOT NULL,body TEXT NOT NULL,hash TEXT,bytes INTEGER NOT NULL)""")
+        db.execSQL("CREATE INDEX sync_browse ON sync_items(shelved,captured_at DESC,id DESC) WHERE kind='capture'")
+        db.execSQL("CREATE INDEX sync_sources ON sync_items(source_id,status)")
+        db.execSQL("CREATE INDEX sync_ready ON sync_items(created_at_ms) WHERE status='pending' AND hold IS NULL AND shelved=0")
+        db.execSQL("CREATE INDEX sync_dependencies ON sync_items(hold) WHERE hold IS NOT NULL")
+    }
 }
 
 /** One helper and one committed metrics stream per application. No legacy queue reads. */
 class SyncQueueStore @VisibleForTesting internal constructor(context: Context, name: String) : Closeable {
     companion object {
+        internal const val DATABASE = "sync_queue.db"
         private const val ID_SLICE = 900
         @Volatile private var instance: SyncQueueStore? = null
 
-        fun get(context: Context): SyncQueueStore = instance ?: synchronized(this) {
-            instance ?: SyncQueueStore(context.applicationContext, "sync_queue.db").also { instance = it }
+        fun get(context: Context): SyncQueueStore {
+            val app = context.applicationContext
+            return instance?.takeIf { it.app === app } ?: synchronized(this) {
+                instance?.takeIf { it.app === app } ?: SyncQueueStore(app, DATABASE).also { instance = it }
+            }
         }
     }
 
-    private val helper = QueueDatabase(context, name)
+    private val app = context.applicationContext
+    private val helper = QueueDatabase(app, name)
     @VisibleForTesting internal val db: SQLiteDatabase = helper.writableDatabase
-    private val writer = Any()
+    internal val writer = Any()
     internal val draining = AtomicBoolean()
+    @Volatile internal var sendingFiles: Set<String> = emptySet()
     val metrics = SyncQueueMetrics(initialSnapshot())
+    @Volatile internal var totals: Map<String, Long> = db.rawQuery("SELECT key,n FROM sync_totals", null).use {
+        buildMap { while (it.moveToNext()) put(it.getString(0),it.getLong(1)) }
+    }
+        private set
+
+    internal fun resetTotals() = synchronized(writer) {
+        db.delete("sync_totals", null, null)
+        totals = emptyMap()
+    }
 
     override fun close() = synchronized(Companion) {
         synchronized(writer) { helper.close() }
@@ -120,7 +167,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         val totals = SyncQueueMetrics.Delta()
         db.rawQuery("""
             SELECT status,has_media,count(*),sum(payload_bytes+blob_size),max(acked_at_ms)
-            FROM sync_items GROUP BY status,has_media
+            FROM sync_items WHERE (status!='pending' OR hold IS NULL AND shelved=0) GROUP BY status,has_media
         """.trimIndent(), null).use { rows ->
             while (rows.moveToNext()) {
                 val count = rows.getInt(2)
@@ -134,19 +181,66 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
                 }
             }
         }
-        return totals.applyTo(SyncQueueSnapshot())
+        return totals.applyTo(SyncQueueSnapshot()).copy(active = inventory(0), shelf = inventory(1)).withPositions()
+    }
+
+    private fun inventory(shelf: Int): QueueInventory {
+        val where = "kind='capture' AND shelved=$shelf"
+        return db.rawQuery("""
+            SELECT count(*),count(blob_sha256),count(DISTINCT blob_sha256),
+              count(CASE WHEN status='pending' AND hold IS NULL AND shelved=0 THEN 1 END),
+              count(CASE WHEN hold IN ('review','missing') THEN 1 END),sum(payload_bytes),
+              (SELECT sum(size) FROM (SELECT max(blob_size) size FROM sync_items WHERE $where GROUP BY blob_sha256))
+            FROM sync_items WHERE $where
+        """.trimIndent(), null).use { c ->
+            c.moveToFirst()
+            QueueInventory(c.getInt(0), c.getInt(1), c.getInt(2), c.getInt(3), 0, c.getInt(4), c.getLong(5)+c.getLong(6), 0)
+        }
+    }
+
+    private fun SyncQueueSnapshot.withPositions(): SyncQueueSnapshot {
+        val oldest = if (pendingCount == 0) null else db.compileStatement(
+            "SELECT min(created_at_ms) FROM sync_items INDEXED BY sync_ready WHERE status='pending' AND hold IS NULL AND shelved=0"
+        ).use { it.simpleQueryForLong() }
+        val origin = if (ackedCount == 0) null else db.rawQuery(
+            "SELECT origin FROM sync_items WHERE status='acked' ORDER BY acked_at_ms DESC,rowid DESC LIMIT 1", null
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
+        return copy(oldestAt = oldest, lastAckOrigin = origin)
+    }
+
+    /** Rare owner edits can change several lanes at once. Rebuild once after commit. */
+    internal fun <T> edit(block: (SQLiteDatabase) -> T): T = write { delta ->
+        delta.recount = true
+        block(db)
     }
 
     // BEGIN IMMEDIATE. Keep publication ordered with commit, even for concurrent producers.
     private inline fun <T> write(block: (SyncQueueMetrics.Delta) -> T): T = synchronized(writer) {
         val delta = SyncQueueMetrics.Delta()
         db.beginTransactionNonExclusive()
+        var next = totals
         val result = try {
-            block(delta).also { db.setTransactionSuccessful() }
+            block(delta).also {
+                // One cumulative update per channel per transaction. Never journal individual receipts.
+                if (delta.totals.isNotEmpty()) {
+                    val changed = delta.totals.mapValues { (key, n) -> (totals[key] ?: 0L) + n }
+                    db.compileStatement("INSERT OR REPLACE INTO sync_totals VALUES(?,?)").use { stmt ->
+                        for ((key,n) in changed) {
+                            stmt.bindString(1,key)
+                            stmt.bindLong(2,n)
+                            stmt.executeInsert()
+                        }
+                    }
+                    next = totals + changed
+                }
+                db.setTransactionSuccessful()
+            }
         } finally {
             db.endTransaction()
         }
-        metrics.publish(delta)
+        totals = next
+        metrics.publish(if (delta.recount) initialSnapshot() else delta.applyTo(metrics.snapshot()).withPositions())
+        if (delta.capturesChanged || delta.recount) LocalStateChanges.changed(records = true)
         result
     }
 
@@ -155,7 +249,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
     /** Use this for new originals when retention cleanup can run concurrently. */
     fun enqueueWithBlob(
         blobStore: SyncBlobStore, stream: InputStream, buildItem: (BlobMeta) -> SyncQueueItem,
-    ): Boolean = blobStore.stage(stream) { meta, publish ->
+    ): Boolean = blobStore.stage(stream) { meta, _, publish ->
         val item = buildItem(meta)
         require(item.blobSha256 == meta.sha256 && item.blobSize == meta.size)
         synchronized(writer) {
@@ -164,11 +258,19 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         }
     }
 
-    fun enqueueBatch(items: Collection<SyncQueueItem>): Int = write { delta ->
+    internal fun publishFile(item: SyncQueueItem, publish: () -> Unit, checkpoint: () -> Unit) = write { delta ->
+        publish()
+        insertItems(listOf(item), delta)
+        checkpoint()
+    }
+
+    fun enqueueBatch(items: Collection<SyncQueueItem>): Int = write { delta -> insertItems(items, delta) }
+
+    private fun insertItems(items: Collection<SyncQueueItem>, delta: SyncQueueMetrics.Delta): Int {
         db.compileStatement("""
             INSERT OR IGNORE INTO sync_items
-                (id,kind,has_media,blob_sha256,blob_size,payload_json,payload_bytes,created_at_ms,status)
-            VALUES (?,?,?,?,?,?,?,?,'pending')
+                (id,kind,has_media,blob_sha256,blob_size,payload_json,payload_bytes,created_at_ms,status,source_id,local_json,hold,origin,captured_at,channel,external_id,last_captured_at)
+            VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?)
         """.trimIndent()).use { insert ->
             for (item in items) {
                 insert.bindString(1, item.id)
@@ -179,19 +281,39 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
                 insert.bindString(6, item.payloadJson)
                 insert.bindLong(7, item.payloadBytes.toLong())
                 insert.bindLong(8, item.createdAtMs)
-                if (insert.executeInsert() != -1L) delta.pending(item.hasMedia, 1, item.payloadBytes + item.blobSize)
+                val local = item.local
+                listOf(local?.sourceId, local?.summary, local?.hold, local?.origin).forEachIndexed { i, v ->
+                    if (v == null) insert.bindNull(i+9) else insert.bindString(i+9, v)
+                }
+                if (local?.capturedAt == null) insert.bindNull(13) else insert.bindLong(13, local.capturedAt)
+                if (local?.channel == null) insert.bindNull(14) else insert.bindString(14,local.channel)
+                if (local?.externalId == null) insert.bindNull(15) else insert.bindString(15,local.externalId)
+                if (local?.lastCapturedAt == null) insert.bindNull(16) else insert.bindLong(16,local.lastCapturedAt)
+                if (insert.executeInsert() == -1L) continue
+                delta.inserted++
+                if (local?.hold == null) delta.pending(item.hasMedia, 1, item.payloadBytes + item.blobSize)
+                if (item.kind == "capture") {
+                    val first = item.blobSha256 != null && db.compileStatement(
+                        "SELECT count(*) FROM sync_items WHERE blob_sha256=? AND kind='capture' AND shelved=0"
+                    ).use { it.bindString(1, item.blobSha256); it.simpleQueryForLong() == 1L }
+                    delta.capture(item, first)
+                }
             }
         }
-        delta.text + delta.media
+        return delta.inserted
     }
 
     fun peekBatch(
         allowText: Boolean, allowMedia: Boolean, maxItems: Int = 250, maxPayloadBytes: Int = 2 * 1024 * 1024,
+        excludedSources: Set<String> = emptySet(), origin: String? = null,
     ): List<SyncQueueItem> {
         if (!allowText && !allowMedia || maxItems <= 0) return emptyList()
         val both = allowText && allowMedia
-        val index = if (both) "idx_sync_items_pending" else "idx_sync_items_drain"
+        val index = if (both) "sync_ready" else "idx_sync_items_drain"
         val lane = if (both) "" else if (allowMedia) "AND has_media=1" else "AND has_media=0"
+        val admitted = if (excludedSources.isEmpty()) "" else
+            "AND (source_id IS NULL OR source_id NOT IN (" + excludedSources.joinToString { "?" } + "))"
+        val binding = if (origin == null) "" else "AND (origin IS NULL OR origin=?)"
         val items = ArrayList<SyncQueueItem>()
         var bytes = 0L
         // A valid inline file can be larger than Android's CursorWindow. Fetch such rows
@@ -199,9 +321,9 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         db.rawQuery("""
             SELECT id,kind,has_media,blob_sha256,blob_size,created_at_ms,payload_bytes,
                    CASE WHEN payload_bytes <= 1048576 THEN payload_json END
-            FROM sync_items INDEXED BY $index WHERE status='pending' $lane
+            FROM sync_items INDEXED BY $index WHERE status='pending' AND hold IS NULL AND shelved=0 $lane $admitted $binding
             ORDER BY created_at_ms,rowid LIMIT ?
-        """.trimIndent(), arrayOf(maxItems.toString())).use { rows ->
+        """.trimIndent(), (excludedSources.toList() + listOfNotNull(origin) + maxItems.toString()).toTypedArray()).use { rows ->
             while (rows.moveToNext()) {
                 bytes += rows.getLong(6) + if (items.isEmpty()) 0 else 1 // NDJSON separator
                 if (items.isNotEmpty() && bytes > maxPayloadBytes) break
@@ -221,35 +343,52 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
 
     // Constrain by primary key. Unary + prevents choosing the low-selectivity status index
     // and scanning the entire backlog on every ACK.
-    private fun pendingIds(size: Int) = "id IN (${List(size) { "?" }.joinToString()}) AND +status='pending'"
+    private fun pendingIds(size: Int) = "id IN (${List(size) { "?" }.joinToString()}) AND +status='pending' AND hold IS NULL AND shelved=0"
 
     private fun pendingDelta(where: String, args: Array<String>, delta: SyncQueueMetrics.Delta, sign: Int): Int {
         var count = 0
-        db.rawQuery("SELECT has_media,count(*),sum(payload_bytes+blob_size) FROM sync_items WHERE $where GROUP BY has_media", args)
+        db.rawQuery("""SELECT has_media,count(*),sum(payload_bytes+blob_size),kind,channel,sum(payload_bytes)
+            FROM sync_items WHERE $where GROUP BY has_media,kind,channel""", args)
             .use { rows ->
                 while (rows.moveToNext()) {
                     count += rows.getInt(1)
+                    val capture = rows.getString(3) == "capture"
+                    if (capture) delta.capturePending += sign * rows.getInt(1)
+                    if (sign < 0) delta.account(if (capture) rows.getString(4) else "source", true, rows.getLong(1), rows.getLong(5))
                     delta.pending(rows.getInt(0) != 0, sign * rows.getInt(1), sign * rows.getLong(2))
                 }
             }
         return count
     }
 
-    fun acknowledgeBatch(ids: Collection<String>, nowMs: Long = System.currentTimeMillis()): Int {
+    fun acknowledgeBatch(ids: Collection<String>, nowMs: Long = System.currentTimeMillis(),
+                         origin: String? = null, receipts: Map<String, String> = emptyMap()): Int {
         if (ids.isEmpty()) return 0
         return write { delta ->
+            val batch = java.util.UUID.randomUUID().toString()
             for (slice in ids.chunked(ID_SLICE)) {
                 val where = pendingIds(slice.size)
                 val count = pendingDelta(where, slice.toTypedArray(), delta, -1)
                 if (count == 0) continue
-                db.execSQL("UPDATE sync_items SET status='acked',acked_at_ms=? WHERE $where",
-                    arrayOf<Any>(nowMs, *slice.toTypedArray()))
+                db.execSQL("UPDATE sync_items SET status='acked',acked_at_ms=?,origin=coalesce(?,origin),batch_id=? WHERE $where",
+                    arrayOf<Any?>(nowMs, origin, batch, *slice.toTypedArray()))
                 delta.acked += count
                 delta.ackedAt = nowMs
+            }
+            if (receipts.isNotEmpty()) {
+                db.compileStatement("UPDATE sync_items SET ack_id=? WHERE id=? AND batch_id=?").use { update ->
+                    for ((id, remote) in receipts) {
+                        update.bindString(1, remote); update.bindString(2, id); update.bindString(3, batch)
+                        update.executeUpdateDelete()
+                    }
+                }
+                resolveAttachments(db, delta)
             }
             delta.acked
         }
     }
+
+    internal fun resolveWaitingNotes() = write { delta -> resolveAttachments(db, delta) }
 
     fun recordBatchFailures(
         failures: List<SyncItemFailure>, serverVersion: String?, maxRetryableFailures: Int = 3,
@@ -262,7 +401,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
                     status=?,quarantined_server_version=? WHERE id=? AND status='pending'
             """.trimIndent()).use { update ->
                 for (ids in byId.keys.chunked(ID_SLICE)) {
-                    db.rawQuery("SELECT id,has_media,payload_bytes+blob_size,fail_count FROM sync_items WHERE ${pendingIds(ids.size)}",
+                    db.rawQuery("SELECT id,has_media,payload_bytes+blob_size,fail_count,kind FROM sync_items WHERE ${pendingIds(ids.size)}",
                         ids.toTypedArray()).use { rows ->
                         while (rows.moveToNext()) {
                             val failure = byId.getValue(rows.getString(0))
@@ -275,8 +414,19 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
                             update.bindString(5, failure.id)
                             update.executeUpdateDelete()
                             if (isolate) {
+                                // A forgotten media asset remains a tombstone across MediaStore ID reuse.
+                                if (failure.code == 410 && rows.getString(4) == "file" && failure.error != "local_blob_missing") {
+                                    val key = arrayOf(failure.id)
+                                    db.rawQuery("SELECT facts FROM file_catalog WHERE sync_id=?", key).use { files ->
+                                        if (files.moveToFirst()) {
+                                            val facts = JSONObject(files.getString(0)).put("forgotten",true)
+                                            db.execSQL("UPDATE file_catalog SET dirty=0,facts=? WHERE sync_id=?",arrayOf(facts.toString(),failure.id))
+                                        }
+                                    }
+                                }
                                 delta.pending(rows.getInt(1) != 0, -1, -rows.getLong(2))
                                 delta.quarantined++
+                                if (rows.getString(4) == "capture") delta.capturePending--
                             }
                         }
                     }
@@ -289,7 +439,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
     fun replayQuarantinedOnServerUpgrade(serverVersion: String): Int {
         if (serverVersion.isBlank() || metrics.snapshot().quarantinedCount == 0) return 0
         return write { delta ->
-            val where = "status='quarantined' AND quarantined_server_version IS NOT ?"
+            val where = "status='quarantined' AND hold IS NULL AND shelved=0 AND quarantined_server_version IS NOT ?"
             val args = arrayOf(serverVersion)
             val count = pendingDelta(where, args, delta, 1)
             if (count > 0) {
@@ -313,16 +463,24 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         }
     }
 
-    fun pruneAcked(olderThanMs: Long, blobStore: SyncBlobStore? = null): Int = synchronized(writer) {
+    fun pruneAcked(olderThanMs: Long, blobStore: SyncBlobStore? = null, obsoleteOnly: Boolean = false): Int = synchronized(writer) {
         val hashes = mutableSetOf<String>()
         val deleted = write { delta ->
-            val where = "status='acked' AND acked_at_ms < ?"
+            // Captures are the local library. Retain current file versions, note dependencies,
+            // and the most recent source revision for owner-requested replay.
+            val where = "status='acked' AND acked_at_ms < ?" + if (!obsoleteOnly) "" else """
+                AND batch_id IS NULL AND hold IS NULL AND source_id IS NOT NULL AND (
+                  (kind='file' AND source_id NOT LIKE 'notes-%' AND id NOT IN
+                    (SELECT sync_id FROM file_catalog WHERE sync_id IS NOT NULL))
+                  OR (kind='source_item' AND external_id IS NOT NULL AND rowid NOT IN
+                    (SELECT max(rowid) FROM sync_items WHERE kind='source_item' GROUP BY source_id,external_id)))
+            """.trimIndent().let { " $it" }
             val args = arrayOf(olderThanMs.toString())
             if (blobStore != null) {
                 db.rawQuery("SELECT blob_sha256 FROM sync_items WHERE $where AND blob_sha256 IS NOT NULL", args)
                     .use { rows -> while (rows.moveToNext()) hashes += rows.getString(0) }
             }
-            db.delete("sync_items", where, args).also { delta.acked -= it }
+            db.delete("sync_items", where, args).also { delta.recount = it > 0 }
         }
         // Never unlink before commit. Hold the writer gate through the last-reference check.
         if (blobStore != null && hashes.isNotEmpty()) {

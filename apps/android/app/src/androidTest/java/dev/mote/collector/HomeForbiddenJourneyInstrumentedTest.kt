@@ -181,7 +181,7 @@ class HomeForbiddenJourneyInstrumentedTest {
                             val method = text(u16()).trimEnd().split('\t')
                             require(method.size > 2)
                             val id = method[0].removePrefix("0x").toLong(16)
-                            if (method[1].replace('.', '/') == "dev/mote/collector/DurableQueue" && method[2] == "capturePage") captures.add(id)
+                            if (method[1].replace('.', '/') == "dev/mote/collector/CaptureStore" && method[2] == "capturePage") captures.add(id)
                             if (method[1].replace('.', '/') == "dev/mote/collector/HomeForbiddenJourneyInstrumentedTest" && method[2] == "traceTailControl") tail.add(id)
                         }
                         2 -> { u16(); skip(u16()) }
@@ -256,8 +256,7 @@ class HomeForbiddenJourneyInstrumentedTest {
         require(config.token.isEmpty() && config.server in setOf("", BuildConfig.DEFAULT_SERVER)) { "generated fixture needs an unconfigured profile" }
         require(!settings.enabled && settings.lastCapture() == null) { "generated fixture needs a task-owned profile: capture must not be enabled or have captured" }
         require(runCatching { settings.dataOrigin() }.getOrDefault("unreadable").isBlank()) { "generated fixture needs a profile without a retained origin" }
-        val queueDirectory = File(QueueStorage(context).selected().path)
-        require(listOf(".capture-stages.inbox", ".capture-stages.journal").none { File(queueDirectory, it).exists() }) { "generated fixture needs a profile without pending stage recovery" }
+        require(context.queue().depth() == 0)
         require(!settings.hasPendingData()) { "generated fixture needs a profile without pending records, drafts or uploads" }
         val note = QuickNotes.draft(context).read()
         require(note.text.isEmpty() && note.mood.isEmpty() && note.prepared == null) { "generated fixture needs a profile without a note draft" }
@@ -352,22 +351,6 @@ class HomeForbiddenJourneyInstrumentedTest {
             assertEquals(receipt, NativeRecordReceipt.recordId to NativeRecordReceipt.fromFirstUse)
             assertEquals("the pre-existing draft survives preflight rejection and teardown", "generated retained draft", sentinel.readText())
         } finally { check(directory.deleteRecursively()) }
-    }
-
-    @Test fun aPendingStageRejectsBeforeReplayAndUnarmedTeardown() {
-        val inbox = File(QueueStorage(context).selected().path, ".capture-stages.inbox")
-        check(!inbox.exists())
-        val bytes = "generated pending stage must never be opened by preflight".toByteArray()
-        val prefs = context.getSharedPreferences("mote", Context.MODE_PRIVATE).all.toMap()
-        try {
-            inbox.writeBytes(bytes)
-            val rejected = HomeForbiddenJourneyInstrumentedTest()
-            val failure = assertThrows(IllegalArgumentException::class.java) { rejected.generatedOnly() }
-            assertTrue("preflight rejects the stage before queue replay", failure.message.orEmpty().contains("without pending stage recovery"))
-            rejected.restore()
-            assertArrayEquals("the rejected stage is preserved", bytes, inbox.readBytes())
-            assertEquals("an unarmed teardown leaves the profile intact", prefs, context.getSharedPreferences("mote", Context.MODE_PRIVATE).all)
-        } finally { check(inbox.delete()) }
     }
 
     @Test fun oneMinuteHomeCadencePreservesFivePageFanoutAndLocalPageLifecycle() {
@@ -477,7 +460,7 @@ class HomeForbiddenJourneyInstrumentedTest {
     }
 
     @Test fun aLocalOriginalSurvivesCentralRevocationAndDisconnectWithoutDuplicates() {
-        val directory = File(QueueStorage(context).selected().path)
+        val directory = File(QueueStorage(context).current().path)
         data class Saved(val bytes: ByteArray, val modified: Long)
         val before = directory.listFiles().orEmpty().associate { it.name to Saved(it.readBytes(), it.lastModified()) }
         val id = "7f4b6d8a-1c3e-4a5b-8c7d-9e0f1a2b3c4d"
@@ -515,10 +498,7 @@ class HomeForbiddenJourneyInstrumentedTest {
                 }
             }
         } finally {
-            DurableQueue.exclusive {
-                directory.listFiles().orEmpty().forEach { check(it.delete()) }
-                before.forEach { (name, saved) -> File(directory, name).writeBytes(saved.bytes); File(directory, name).setLastModified(saved.modified) }
-            }
+            context.queue().dedupeIds().filterNot(before::contains).forEach { context.queue().removeGeneratedRecord(it) }
             LocalStateChanges.changed(records = true, immediate = true)
         }
     }

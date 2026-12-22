@@ -7,7 +7,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 
-class SyncReadinessTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35], qualifiers="zh-rCN")
+class SyncReadinessTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val connected = CollectorConfig(deviceName = "Generated fixture", server = "http://127.0.0.1:47843",
         token = "generated-android-node-token-1234567890", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "batch")
@@ -98,7 +100,7 @@ class SyncReadinessTest {
             override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 91).toByte() }.toByteArray()
             override fun open(bytes: ByteArray) = seal(bytes)
         }
-        val store = LocalSourceStore(folder.newFolder(), cipher)
+        val store = testSources(folder.newFolder(), cipher)
         val source = LocalSource(name = "Generated source", kind = "local-files", uri = "content://fixture/document/root", retention = "snapshot")
         store.save(source)
         val paused = StoredSyncStatus("paused", SyncReadiness.PAUSED)
@@ -141,9 +143,9 @@ class SyncReadinessTest {
             override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 91).toByte() }.toByteArray()
             override fun open(bytes: ByteArray) = seal(bytes)
         }
-        val store = LocalSourceStore(folder.newFolder(), cipher)
+        val store = testSources(folder.newFolder(), cipher)
         val calendar = LocalSource(name = "Generated calendar", kind = "local-calendar", calendarId = 17)
-        store.save(calendar); store.selectTarget(calendar.id, "generated-target")
+        store.save(calendar)
         val at = "2026-10-30T00:00:00Z"
         val event = JSONObject().put("externalId", "calendar:17:1").put("observedAt", at).put("title", "Generated event")
             .put("text", "Generated evidence").put("kind", "calendar").put("layer", "snapshot")
@@ -167,7 +169,7 @@ class SyncReadinessTest {
         val source = LocalSource(name = "Generated disabled source", kind = "local-files", uri = "content://fixture/document/root", enabled = false)
         fun corruptStore(enabled: Boolean): LocalSourceStore {
             val dir = folder.newFolder()
-            val store = LocalSourceStore(dir, cipher)
+            val store = testSources(dir, cipher)
             store.save(source.copy(enabled = enabled))
             File(dir, "source-${source.id}.enc").writeBytes(byteArrayOf(0))
             return store

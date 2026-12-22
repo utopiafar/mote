@@ -71,7 +71,7 @@ try {
       total: evidenceItem.textRange.total, nextOffset: evidenceItem.textRange.nextOffset},
   }), {mode: 0o600});
   if (interrupted) throw Error('Library reader contract interrupted before Gradle started');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     ...(all.length ? [] : ['--tests', 'dev.mote.collector.plugins.NativeLibraryReaderContractTest'])];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_LIBRARY_NATIVE_CONNECTION: connectionFile}});

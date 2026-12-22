@@ -7,7 +7,9 @@ import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 
-class AppPolicyAndActivityTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class AppPolicyAndActivityTest : GeneratedSyncStores() {
     @Test fun miuiStatusPluginIsChromeOnlyForVerifiedInactiveSystemBarGeometry() {
         val display=CaptureBounds(0,0,1200,2608)
         val insets=CaptureBounds(0,144,0,48)
@@ -143,15 +145,14 @@ class AppPolicyAndActivityTest {
         val directory = Files.createTempDirectory("mote-activity").toFile()
         val cipher = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
         try {
-            val changes = mutableListOf<OperationKind>()
-            val queue = DurableQueue(directory, cipher) { kind, _, _ -> changes += kind }
+            val queue = testCaptures(directory)
             val event = JSONObject().put("id", UUID.randomUUID().toString()).put("capturedAt", "2026-09-14T00:00:00Z")
                 .put("source", "activity").put("appId", "com.example.chat").put("appName", "Generated Chat").put("durationMs", 0)
                 .put("privacy", JSONObject().put("excluded", false).put("collection", "activity"))
                 .put("metadata", JSONObject().put("version", 1).put("capture", JSONObject().put("intervalMs", 30000)))
             queue.enqueue(event, null); queue.enqueue(event, null)
-            val restored = DurableQueue(directory, cipher)
-            assertEquals(StateSeries.extend(null, event).toString(), restored.peek()!!.toString()); assertEquals(1, queue.summary().getInt("activities"))
+            val restored = testCaptures(directory)
+            assertEquals(event.toString(), restored.peek()!!.toString()); assertEquals(1, queue.summary().getInt("activities"))
             assertEquals(0, directory.listFiles()!!.count { it.extension == "blob" })
             for (key in listOf("ocrText", "windowTitle", "title", "mood", "provenance")) {
                 val invalid = JSONObject(event.toString()).put("id", UUID.randomUUID().toString()).put(key, "untrusted content")
@@ -161,8 +162,8 @@ class AppPolicyAndActivityTest {
             val badMetadata = JSONObject(event.toString()).put("id", UUID.randomUUID().toString())
             badMetadata.getJSONObject("metadata").getJSONObject("capture").put("ocrEnabled", false)
             assertThrows(IllegalArgumentException::class.java) { queue.enqueue(badMetadata, null) }
-            queue.acknowledge(event.getString("id"), 123); queue.acknowledge(event.getString("id"), 123)
-            assertEquals(listOf(OperationKind.ACTIVITY_QUEUED, OperationKind.ACTIVITY_ACK), changes)
+            queue.acknowledge(event.getString("id")); queue.acknowledge(event.getString("id"))
+            assertEquals(1, queue.queue.metrics.snapshot().ackedCount)
             assertEquals(1, queue.depth()); assertEquals(0, queue.pendingSync().count)
         } finally { directory.deleteRecursively() }
     }

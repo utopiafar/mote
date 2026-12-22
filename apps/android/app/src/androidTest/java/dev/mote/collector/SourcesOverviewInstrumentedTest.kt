@@ -20,7 +20,6 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
-import java.io.RandomAccessFile
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -108,9 +107,7 @@ class SourcesOverviewInstrumentedTest {
         require(context.checkSelfPermission(android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
             context.checkSelfPermission(android.Manifest.permission.WRITE_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED) { "Grant the generated calendar fixture first" }
         require(previousSources.isEmpty()) { "Overview screenshots need an empty generated source store" }
-        val storageDirectory = File(QueueStorage(context).current().path)
-        val beforeFiles = storageDirectory.listFiles().orEmpty().map { it.name }.toSet()
-        val storageFixture = File(storageDirectory, "generated-ua17-storage.bin")
+        val beforeIds = context.queue().dedupeIds().toSet()
         val treeUri = android.provider.DocumentsContract.buildTreeDocumentUri(context.packageName + ".file-fixtures", "root")
         val created = mutableListOf<LocalSource>()
         val account = "generated-visual-" + UUID.randomUUID()
@@ -125,7 +122,7 @@ class SourcesOverviewInstrumentedTest {
 
             fun enqueue(event: JSONObject, image: ByteArray? = null) {
                 val id = queue.enqueue(event, image)
-                queue.acknowledge(id, retentionDays = 7)
+                queue.queue.acknowledgeBatch(listOf(id), at(LocalTime.of(21, 42)).toEpochMilli(), server)
             }
             val pixels = java.io.ByteArrayOutputStream().use { out ->
                 Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.WHITE) }
@@ -173,12 +170,11 @@ class SourcesOverviewInstrumentedTest {
                     syncMode = "manual", networkPolicy = SyncNetworkPolicy.WIFI_ONLY, screenCollectionEnabled = true, notificationCollectionEnabled = true,
                     deviceEventCollectionEnabled = true, mediaCollectionEnabled = true, metadataEnabled = true),
                     confirmCentralEndpoint = true)
-                prefs.edit().putBoolean("enabled", true).putString("lastUploadAt", at(LocalTime.of(21, 42)).toString())
-                    .putString("lastUploadOrigin", server).putString("syncState", "idle").commit()
+                prefs.edit().putBoolean("enabled", true)
+                    .putString("syncState", "idle").commit()
             }
             configure(connected = true)
-            val expectedStorage = 1_288_490_189L
-            RandomAccessFile(storageFixture, "rw").use { it.setLength((expectedStorage - queue.diskBytes()).coerceAtLeast(0)) }
+            val expectedStorage = queue.diskBytes()
             LocalStatusProducer.get(context).refresh()
             until("storage fixture visible") { (LocalStatusProducer.get(context).state.value.active?.diskBytes ?: 0L) >= expectedStorage }
 
@@ -219,8 +215,7 @@ class SourcesOverviewInstrumentedTest {
             }
         } finally {
             runCatching { setScreenConnected(false) }
-            runCatching { storageFixture.delete() }
-            runCatching { storageDirectory.listFiles().orEmpty().filterNot { it.name in beforeFiles }.forEach { it.delete() } }
+            context.queue().dedupeIds().filterNot(beforeIds::contains).forEach { context.queue().removeGeneratedRecord(it) }
             runCatching { context.contentResolver.releasePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             runCatching { created.forEach { store.remove(it.id) } }
             runCatching { calendarUri?.lastPathSegment?.let { id -> context.contentResolver.delete(calendarBase.buildUpon().appendPath(id).build(), null, null) } }

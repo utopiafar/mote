@@ -25,14 +25,14 @@ class SyncBlobStore(private val root: File) {
     fun delete(sha256: String): Boolean = fileFor(sha256).delete()
     fun put(bytes: ByteArray): BlobMeta = put(bytes.inputStream())
 
-    fun put(stream: InputStream): BlobMeta = stage(stream) { meta, publish ->
+    fun put(stream: InputStream): BlobMeta = stage(stream) { meta, _, publish ->
         publish()
         meta
     }
 
     // Stage outside the queue's writer gate. The queue can then serialize the short
     // publish + enqueue step with last-reference GC, even when the hash already exists.
-    internal fun <T> stage(stream: InputStream, commit: (BlobMeta, publish: () -> Unit) -> T): T {
+    internal fun <T> stage(stream: InputStream, commit: (BlobMeta, File, publish: () -> Unit) -> T): T {
         root.mkdirs()
         val temp = File.createTempFile("upload-", ".tmp", root)
         try {
@@ -42,7 +42,7 @@ class SyncBlobStore(private val root: File) {
             }
             val hash = digest.digest().toByteString().hex()
             val file = fileFor(hash)
-            return commit(BlobMeta(hash, size)) {
+            return commit(BlobMeta(hash, size), temp) {
                 file.parentFile!!.mkdirs()
                 if (!file.isFile && !temp.renameTo(file) && !file.isFile) {
                     throw IOException("Cannot publish sync blob")

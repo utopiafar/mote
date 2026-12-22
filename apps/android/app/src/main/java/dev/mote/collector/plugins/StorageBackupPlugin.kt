@@ -24,7 +24,6 @@ import dev.mote.collector.QueueArchive
 import dev.mote.collector.QueueInventory
 import dev.mote.collector.QueueLocation
 import dev.mote.collector.QueueStorage
-import dev.mote.collector.QueueStorageChoice
 import dev.mote.collector.RuntimeSettings
 import dev.mote.collector.Settings
 import dev.mote.collector.queue
@@ -47,7 +46,7 @@ private fun defaultBackupWriter(runnable: Runnable) = backupWriter.execute(runna
 private fun defaultBackupPost(runnable: Runnable) = Handler(Looper.getMainLooper()).post(runnable)
 
 /** Build-native storage, backup and recovery provider. The plugin owns the
- * queue-location controller (QueueStorage/QueueLocationStore), the storage
+ * private queue storage (QueueStorage), the storage
  * statistics scan, the backup document selection and one application-scoped
  * backup operation whose state survives Activity recreate. ConfigurationArchive
  * and QueueArchive stay the only archive formats; this plugin is their only
@@ -289,10 +288,7 @@ internal interface BackupProgress {
 }
 
 internal data class StorageStatus(
-    val selected: Result<QueueLocation>,
     val current: Result<QueueLocation>,
-    val choices: Result<List<QueueStorageChoice>>,
-    val config: CollectorConfig?,
 )
 
 internal data class StorageReport(
@@ -382,21 +378,10 @@ internal class StorageBackupOwner internal constructor(
         executor.execute {
             val result = runCatching {
                 val storage = queueStorage()
-                StorageStatus(
-                    selected = runCatching { storage.selected() },
-                    current = runCatching { storage.current() },
-                    choices = runCatching { storage.choices() },
-                    config = runCatching { Settings(app).read() }.getOrNull(),
-                )
+                StorageStatus(runCatching { storage.current() })
             }
             post { finished(result) }
         }
-    }
-
-    internal fun migrate(activity: Activity, choice: QueueStorageChoice, finished: (Result<RuntimeSettings.Applied>) -> Unit) {
-        check(active) { "Storage backup plugin is stopped" }
-        val current = runCatching { Settings(activity).read() }.getOrElse { finished(Result.failure(it)); return }
-        RuntimeSettings.apply(activity, current, change = { queueStorage().migrate(choice.id) }) { finished(it) }
     }
 
     internal fun statistics(finished: (Result<StorageReport>) -> Unit) {
@@ -427,7 +412,7 @@ internal class StorageBackupOwner internal constructor(
                             days[day] = (days[day] ?: 0L) + size
                             val kind = when (file.extension) {
                                 "blob" -> "image"
-                                "event", "enc", "json", "ndjson" -> "json"
+                                "enc", "json", "ndjson" -> "json"
                                 "gguf", "bin", "onnx" -> "model"
                                 "db", "sqlite" -> "database"
                                 else -> file.extension.ifBlank { "other" }
@@ -436,13 +421,13 @@ internal class StorageBackupOwner internal constructor(
                         }
                     } catch (_: Exception) { skipped++ }
                 }
-                listOf(File(app.applicationInfo.dataDir).canonicalFile, File(queueStorage().current().path).canonicalFile).forEach(::visit)
+                visit(File(app.applicationInfo.dataDir).canonicalFile)
                 StorageReport(
                     summary = MoteI18n.text("{0} MiB · 文件：{1}", "%.2f".format(total / 1048576.0), count) +
                         if (skipped > 0) "\n" + MoteI18n.text("部分文件无法读取，统计可能不完整。") else "",
                     total = total, types = types, days = days,
                     inventory = app.queue().inventory(),
-                    ledger = runCatching { Operations.ledger(app).read() }.getOrNull(),
+                    ledger = runCatching { Operations.snapshot(app) }.getOrNull(),
                 )
             }
             post { finished(result) }

@@ -8,7 +8,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.util.UUID
 
-class AppNameTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class AppNameTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val plain = object : ByteCipher { override fun seal(bytes: ByteArray) = bytes; override fun open(bytes: ByteArray) = bytes }
     private fun event() = JSONObject().put("id", UUID.randomUUID().toString()).put("source", "screen")
@@ -16,20 +18,20 @@ class AppNameTest {
         .put("imageMime", "image/png").put("privacy", JSONObject().put("excluded", false))
 
     @Test fun appNamesAreRequiredAndPreservedAcrossQueueRestartAndUpload() {
-        val dir = folder.newFolder(); val queue = DurableQueue(dir, plain)
+        val dir = folder.newFolder(); val queue = testCaptures(dir)
         for (name in listOf(null, "", " \t\n", "A".repeat(201))) {
             assertThrows(IllegalArgumentException::class.java) { queue.enqueue(event().put("appName", name), byteArrayOf(1)) }
         }
         assertEquals(0, queue.depth())
         val record = event(); queue.enqueue(record, byteArrayOf(1))
-        val restarted = DurableQueue(dir, plain)
+        val restarted = testCaptures(dir)
         val uploaded = restarted.peek()!!
         assertEquals("generated.app", uploaded.getString("appId")); assertEquals("生成的应用", uploaded.getString("appName"))
         assertFalse(uploaded.has("metadata"))
         assertEquals(uploaded.toString(), restarted.peek()!!.toString())
     }
     @Test fun embeddedMediaAppNamesAreRequiredEvenInScreenRecords() {
-        val queue = DurableQueue(folder.newFolder(), plain)
+        val queue = testCaptures(folder.newFolder())
         val session = JSONObject().put("appId", "generated.player").put("appName", "  ")
         val record = event().put("metadata", JSONObject().put("media", JSONObject().put("sessions", JSONArray().put(session))))
         assertThrows(IllegalArgumentException::class.java) { queue.enqueue(record, byteArrayOf(1)) }

@@ -14,7 +14,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-class SourceRuntimeTest {
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class, sdk = [35])
+class SourceRuntimeTest : GeneratedSyncStores() {
     @get:Rule val folder = TemporaryFolder()
     private val cipher = object : ByteCipher {
         override fun seal(bytes: ByteArray) = bytes.map { (it.toInt() xor 91).toByte() }.toByteArray()
@@ -26,8 +28,8 @@ class SourceRuntimeTest {
     private fun scan() = SourceScan(listOf(item().put("layer", "reference")), true, "2026-10-01T00:00:00Z")
 
     @Test fun removedSourceRejectsLateObserveFinishAndCheckpointWithoutRecreatingItsDirectory() {
-        val store = LocalSourceStore(folder.newFolder(), cipher); val source = source(); store.save(source)
-        val directory = folder.newFolder(); val queue = FileArchiveQueue(directory, cipher, store)
+        val store = testSources(folder.newFolder(), cipher); val source = source(); store.save(source)
+        val directory = folder.newFolder(); val queue = testFiles(directory, store)
         val lease = store.lease(source)!!; val generation = queue.configure(source, lease).getString("generation")
         store.remove(source.id); queue.remove(source.id)
         repeat(2) {
@@ -42,10 +44,10 @@ class SourceRuntimeTest {
     }
 
     @Test fun pauseResumeAndRemoveReaddInvalidateIndexedAndFileLeasesAcrossStoreInstances() {
-        val config = folder.newFolder(); val store = LocalSourceStore(config, cipher); val source = source().copy(retention = "reference"); store.save(source)
-        val queue = FileArchiveQueue(folder.newFolder(), cipher, store)
+        val config = folder.newFolder(); val store = testSources(config, cipher); val source = source().copy(retention = "reference"); store.save(source)
+        val queue = testFiles(folder.newFolder(), store)
         val lease = store.lease(source)!!; val generation = queue.configure(source, lease).getString("generation")
-        val editor = LocalSourceStore(config, cipher)
+        val editor = testSources(config, cipher)
         editor.save(source.copy(enabled = false)); editor.save(source)
         store.scan(source, scan(), lease = lease); queue.observe(source, item().put("layer", "reference"), generation, 0, lease)
         assertEquals(0, store.state(source.id).optJSONArray("pending")?.length() ?: 0); assertEquals(0, queue.pendingCount(source.id))
@@ -57,8 +59,8 @@ class SourceRuntimeTest {
     }
 
     @Test fun selectionScopeEditRejectsOldManifestBeforeOpeningAndRequiresCurrentConfiguration() {
-        val store = LocalSourceStore(folder.newFolder(), cipher); val source = source(); store.save(source)
-        val directory = folder.newFolder(); val queue = FileArchiveQueue(directory, cipher, store)
+        val store = testSources(folder.newFolder(), cipher); val source = source(); store.save(source)
+        val directory = folder.newFolder(); val queue = testFiles(directory, store)
         queue.observe(source, item(), queue.configure(source).getString("generation"), 0)
         assertNull(queue.prepare(source, { error("Old selection must not open") }, { true }, 61000, onSelected = {
             store.save(source.copy(excluded = "a.txt"))
@@ -70,8 +72,8 @@ class SourceRuntimeTest {
     }
 
     @Test fun blockingReadAllowsStatusAndRemovalAndCannotDeleteANewerPublishedSpool() {
-        val store = LocalSourceStore(folder.newFolder(), cipher); val source = source(); store.save(source)
-        val directory = folder.newFolder(); val queue = FileArchiveQueue(directory, cipher, store)
+        val store = testSources(folder.newFolder(), cipher); val source = source(); store.save(source)
+        val directory = folder.newFolder(); val queue = testFiles(directory, store)
         queue.observe(source, item(), queue.configure(source).getString("generation"), 0)
         val entered = CountDownLatch(1); val release = CountDownLatch(1); val closed = AtomicBoolean()
         val executor = Executors.newFixedThreadPool(2)
@@ -86,24 +88,24 @@ class SourceRuntimeTest {
             }
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             executor.submit {
-                assertEquals(1, queue.pendingSync().count); store.status(source.id, "paused")
+                assertEquals(1, queue.pendingCount(source.id)); store.status(source.id, "paused")
                 store.remove(source.id); queue.remove(source.id)
             }.get(2, TimeUnit.SECONDS)
             assertFalse(File(directory, source.id).exists())
             store.save(source)
-            val restarted = FileArchiveQueue(directory, cipher, store)
+            val restarted = testFiles(directory, store)
             restarted.observe(source, item("new"), restarted.configure(source).getString("generation"), 0)
             val bytes = "new generated bytes".toByteArray()
             val published = restarted.prepare(source, { ByteArrayInputStream(bytes) }, { true }, 61000)!!
             release.countDown(); assertNull(old.get(5, TimeUnit.SECONDS)); assertTrue(closed.get())
-            assertEquals(published.toString(), restarted.next(source.id).toString()); assertArrayEquals(bytes, restarted.part(source.id, 0))
+            assertEquals(published.toString(), restarted.next(source.id).toString()); assertArrayEquals(bytes, restarted.queuedOriginal(source.id))
             assertFalse(directory.listFiles()!!.any { it.name.startsWith(".staging-") })
         } finally { release.countDown(); executor.shutdownNow(); assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS)) }
     }
 
     @Test fun pauseResumeDuringReadCannotCommitEvenWhenConfigurationEqualsItsOriginalValue() {
-        val store = LocalSourceStore(folder.newFolder(), cipher); val source = source(); store.save(source)
-        val directory = folder.newFolder(); val queue = FileArchiveQueue(directory, cipher, store)
+        val store = testSources(folder.newFolder(), cipher); val source = source(); store.save(source)
+        val directory = folder.newFolder(); val queue = testFiles(directory, store)
         queue.observe(source, item(), queue.configure(source).getString("generation"), 0)
         assertNull(queue.prepare(source, {
             store.save(source.copy(enabled = false)); store.save(source)
@@ -115,14 +117,14 @@ class SourceRuntimeTest {
     }
 
     @Test fun failedAndCancelledReadsCleanOnlyOwnStagingAndRemainRetryableAfterRestart() {
-        val store = LocalSourceStore(folder.newFolder(), cipher); val source = source(); store.save(source)
-        val directory = folder.newFolder(); val queue = FileArchiveQueue(directory, cipher, store)
+        val store = testSources(folder.newFolder(), cipher); val source = source(); store.save(source)
+        val directory = folder.newFolder(); val queue = testFiles(directory, store)
         queue.observe(source, item(), queue.configure(source).getString("generation"), 0)
         assertThrows(IOException::class.java) {
-            queue.prepare(source, { object : ByteArrayInputStream(ByteArray(FileArchiveQueue.PART_BYTES + 2) { 7 }) {
+            queue.prepare(source, { object : ByteArrayInputStream(ByteArray((256 * 1024) + 2) { 7 }) {
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                    if (pos >= FileArchiveQueue.PART_BYTES) throw IOException("Generated failure after one staged chunk")
-                    return super.read(buffer, offset, minOf(length, FileArchiveQueue.PART_BYTES - pos))
+                    if (pos >= (256 * 1024)) throw IOException("Generated failure after one staged chunk")
+                    return super.read(buffer, offset, minOf(length, (256 * 1024) - pos))
                 }
             } }, { true }, 61000)
         }
@@ -131,15 +133,14 @@ class SourceRuntimeTest {
         val cancelled = AtomicBoolean()
         assertNull(queue.prepare(source, { cancelled.set(true); ByteArrayInputStream(byteArrayOf(1)) }, { true }, 122000, cancelled = { cancelled.get() }))
         assertFalse(directory.listFiles()!!.any { it.name.startsWith(".staging-") })
-        File(directory, ".staging-abandoned").mkdirs(); File(directory, ".staging-abandoned/0").writeText("generated orphan")
-        val restarted = FileArchiveQueue(directory, cipher, store)
-        assertFalse(File(directory, ".staging-abandoned").exists())
+        val restarted = testFiles(directory, store)
+        assertFalse(directory.resolve("blobs").walk().any { it.extension == "tmp" })
         assertNotNull(restarted.prepare(source, { ByteArrayInputStream("retry".toByteArray()) }, { true }, 123000))
     }
 
     @Test fun blockedAbsenceProbeAllowsRevocationAndCannotPublishDeletionOrScanCompletion() {
-        val store = LocalSourceStore(folder.newFolder(), cipher); val source = source(); store.save(source)
-        val directory = folder.newFolder(); val queue = FileArchiveQueue(directory, cipher, store)
+        val store = testSources(folder.newFolder(), cipher); val source = source(); store.save(source)
+        val directory = folder.newFolder(); val queue = testFiles(directory, store)
         val lease = store.lease(source)!!; val generation = queue.configure(source, lease).getString("generation")
         queue.observe(source, item(), generation, 0, lease); queue.finish(source, generation, lease) { false }
         val next = queue.state(source.id).getString("generation")

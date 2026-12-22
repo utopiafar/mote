@@ -84,7 +84,7 @@ class AnrRegressionInstrumentedTest {
         private val entered = CountDownLatch(1)
         private val release = CountDownLatch(1)
         private val holder = Thread({
-            DurableQueue.exclusive { entered.countDown(); release.await(20, TimeUnit.SECONDS) }
+            withQueueWriter { entered.countDown(); release.await(20, TimeUnit.SECONDS) }
         }, "generated-queue-contention").apply { start() }
         init { assertTrue("fixture must acquire the real queue lock", entered.await(5, TimeUnit.SECONDS)) }
         override fun close() { release.countDown(); holder.join(5000); assertFalse(holder.isAlive) }

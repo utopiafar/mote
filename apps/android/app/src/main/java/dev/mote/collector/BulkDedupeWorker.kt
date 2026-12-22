@@ -11,11 +11,11 @@ import java.io.FileOutputStream
 import java.time.Instant
 
 /** Only local metadata is persisted; pixels live in bounded worker-local buffers. */
-class BulkDedupeStore(context: Context) {
+class BulkDedupeStore(private val context: Context) {
     companion object { private val fileLock = Any() }
     private val dir = requireStorageDirectory(File(context.noBackupFilesDir, "bulk-dedupe"))
     private val cipher = context.localContentCipher()
-    fun quarantine() = DurableQueue(File(dir, "pending"), cipher, role = DurableQueue.Role.QUARANTINE, initialOnMutation = { LocalStateChanges.changed(records = it, storage = true) })
+    fun quarantine() = context.queue().decisionShelf()
     fun read(name: String): JSONObject = synchronized(fileLock) {
         require(name in listOf("report", "plan"))
         val file = File(dir, "$name.enc")
@@ -80,7 +80,7 @@ class BulkDedupeWorker(context: Context, params: WorkerParameters) : Worker(cont
         val queue = applicationContext.queue()
         progress(MoteI18n.text("读取目录"), 0, 0)
         val ids = queue.dedupeIds(); val rows = mutableListOf<JSONObject>(); var errors = 0
-        queue.withDeferredIndexWrites {
+        run {
             for ((index, id) in ids.withIndex()) {
                 if (isStopped) break
                 try { queue.dedupeRow(id)?.takeIf { it.optString("source") == "screen" && it.optBoolean("hasImage") }?.let(rows::add) } catch (_: Exception) { errors++ }
@@ -125,9 +125,7 @@ class BulkDedupeWorker(context: Context, params: WorkerParameters) : Worker(cont
         progress(MoteI18n.text("处理记录"), 0, items.length())
         val restoreLimit = Long.MAX_VALUE
         var done = 0; var skipped = 0
-        // Each record still commits and releases the queue lock independently. Only the
-        // rebuildable index writes are combined; cancellation never leaves a partial move.
-        queue.withDeferredIndexWrites { pending.withDeferredIndexWrites {
+        run {
             for (index in 0 until items.length()) {
                 if (isStopped || ConnectionGuard.reconfiguring()) break
                 val pair = items.getJSONObject(index); val row = pair.getJSONObject("candidate"); val ref = pair.optJSONObject("reference")
@@ -140,7 +138,7 @@ class BulkDedupeWorker(context: Context, params: WorkerParameters) : Worker(cont
                 } catch (error: Exception) { SupportEvents.failure(applicationContext, EventStage.DEDUPE, error); skipped++ }
                 progress(MoteI18n.text("处理记录"), index + 1, items.length(), done, skipped)
             }
-        } }
+        }
         if (isStopped) return Result.failure()
         if (ConnectionGuard.reconfiguring()) return Result.retry()
         return Result.success(workDataOf("message" to MoteI18n.text("成功 {0}，失效或失败 {1}。失败记录保留，可重扫或重试。", done, skipped)))

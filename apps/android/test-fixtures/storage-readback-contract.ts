@@ -47,7 +47,7 @@ try {
  central.app.get('/api/generated-readback/control',async()=>faults);
  const origin=await central.app.listen({host:'127.0.0.1',port:0});
  const image=join(directory,'generated.jpg');await writeFile(image,await sharp({create:{width:5,height:4,channels:3,background:'#236785'}}).jpeg().toBuffer(),{mode:0o600});
- child=spawn(resolve(root,'apps/android/gradlew'),['-p','apps/android','--no-daemon',':app:testDebugUnitTest','--rerun','--tests','dev.mote.collector.LocalContentReadbackHostTest','--tests','dev.mote.collector.LocalContentReleaseTest','--tests','dev.mote.collector.meeting.MeetingContentReleaseTest'],
+ child=spawn(resolve(root,'apps/android/gradlew'),['-p','apps/android','--no-daemon','--offline',':app:testDebugUnitTest','--rerun','--tests','dev.mote.collector.LocalContentReadbackHostTest','--tests','dev.mote.collector.LocalContentReleaseTest','--tests','dev.mote.collector.meeting.MeetingContentReleaseTest'],
   {cwd:root,stdio:'inherit',detached:true,env:{...process.env,MOTE_READBACK_ORIGIN:origin,MOTE_READBACK_TOKEN:token,MOTE_READBACK_IMAGE:image}});
  await new Promise<void>((done,reject)=>{let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;interrupt();},15*60_000);child!.once('error',error=>{clearTimeout(timeout);reject(error);});child!.once('close',code=>{clearTimeout(timeout);code===0&&!timedOut?done():reject(Error('Android readback Gradle failed: '+code));});});
  const report=await readFile(resolve(root,'apps/android/app/build/test-results/testDebugUnitTest/TEST-dev.mote.collector.LocalContentReadbackHostTest.xml'),'utf8');

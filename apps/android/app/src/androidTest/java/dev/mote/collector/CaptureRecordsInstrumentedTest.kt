@@ -57,7 +57,7 @@ class CaptureRecordsInstrumentedTest {
             (avd == "mote_fixture_api37" && Build.VERSION.SDK_INT == 37))
         require(!settings.enabled && context.queue().depth() == 0)
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap(); val ids = mutableListOf<String>()
-        fun cancel() { listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-source-upload", "mote-capture-ocr", "mote-capture-ocr-recovery").forEach {
+        fun cancel() { listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", SyncSchedule.MEDIA_WORK, "mote-capture-ocr", "mote-capture-ocr-recovery").forEach {
             WorkManager.getInstance(context).cancelUniqueWork(it).result.get(5, TimeUnit.SECONDS)
         } }
         try {
@@ -160,69 +160,6 @@ class CaptureRecordsInstrumentedTest {
 
 
 
-    private class LoopbackArchive(private val image: ByteArray) : AutoCloseable {
-        private val socket = ServerSocket(0, 20, InetAddress.getByName("127.0.0.1"))
-        val url = "http://127.0.0.1:${socket.localPort}"
-        val captures = AtomicInteger(); val patches = AtomicInteger()
-        @Volatile var wrongPatchAck = false
-        @Volatile var original: JSONObject? = null
-        @Volatile private var result: JSONObject? = null
-        @Volatile private var running = true
-        private val thread = Thread {
-            while (running) try { socket.accept().use { client ->
-                client.soTimeout = 5000
-                val input = client.getInputStream()
-                fun line(): String { val value = StringBuilder(); while (true) { val next = input.read(); if (next < 0 || next == 10) break; if (next != 13) value.append(next.toChar()) }; return value.toString() }
-                val first = line().split(' '); val method = first[0]; val route = first[1].substringBefore('?')
-                var length = 0; var authorized = false; var requestContentType = ""
-                while (true) { val header = line(); if (header.isBlank()) break; if (header.startsWith("Content-Length:", true)) length = header.substringAfter(':').trim().toInt(); if (header.startsWith("Content-Type:", true)) requestContentType = header.substringAfter(':').trim(); if (header == "Authorization: Bearer generated-capture-browser-token-1234567890") authorized = true }
-                check(authorized); require(length in 0..(12 * 1024 * 1024))
-                val body = ByteArray(length); var read = 0; while (read < length) { val count = input.read(body, read, length - read); check(count > 0); read += count }
-                val json = if (requestContentType.startsWith(CaptureBundle.CONTENT_TYPE)) {
-                    val lines = GZIPInputStream(ByteArrayInputStream(body)).bufferedReader().readLines()
-                    JSONObject().put("captures", JSONArray(lines.map(::JSONObject)))
-                } else if (length > 0) JSONObject(String(body, Charsets.UTF_8)) else JSONObject()
-                val response: ByteArray
-                var contentType = "application/json"
-                var statusCode = 200
-                if (route.endsWith("/image")) { response = image; contentType = "image/jpeg" }
-                else {
-                    val value = when {
-                        route == "/api/devices/heartbeat" -> JSONObject().put("ok", true)
-                        route == "/api/capture-browser/updates" -> JSONObject().put("items", JSONArray()).put("nextCursor", 0)
-                        method == "POST" && route in setOf("/api/captures/bundle", "/api/captures/batch") -> {
-                            val items = json.getJSONArray("captures"); check(items.length() == 1)
-                            val capture = items.getJSONObject(0)
-                            check(capture.keys().asSequence().none { it.startsWith("_") })
-                            captures.incrementAndGet(); original = capture
-                            val id = capture.getString("id")
-                            JSONObject().put("results", org.json.JSONArray().put(JSONObject().put("id", id).put("status", 201)
-                                .put("receipt", JSONObject().put("version", 2).put("id", id).put("kind", "capture")
-                                    .put("state", "received").put("duplicate", false))))
-                        }
-                        route == "/api/captures" -> { check(json.keys().asSequence().none { it.startsWith("_") }); captures.incrementAndGet(); original = json
-                            val id = json.getString("id")
-                            JSONObject().put("id", id).put("receipt", JSONObject().put("version", 2).put("id", id)
-                                .put("kind", "capture").put("state", "received").put("duplicate", false)) }
-                        method == "POST" && route.endsWith("/ocr") -> {
-                            patches.incrementAndGet(); check(original != null); check(json.getString("ocrText") == "Generated PATCH OCR"); result = json
-                            JSONObject().put("id", if (wrongPatchAck) "wrong-id" else original!!.getString("id"))
-                        }
-                        route == "/api/capture-browser" -> JSONObject().put("items", org.json.JSONArray().apply { original?.let { put(JSONObject().put("id", it.getString("id"))) } })
-                            .put("totalCount", if (original == null) 0 else 1).put("nextCursor", JSONObject.NULL)
-                        method == "GET" && route.startsWith("/api/capture-browser/") -> original?.let { JSONObject(it.toString()).apply { result?.let { put("ocrText", it.getString("ocrText")) } } } ?: JSONObject().put("error", "capture_not_found").also { statusCode = 404 }
-                        else -> error("Unexpected generated fixture route")
-                    }
-                    response = value.toString().toByteArray()
-                }
-                client.getOutputStream().apply {
-                    write("HTTP/1.1 $statusCode Fixture\r\nContent-Type: $contentType\r\nContent-Length: ${response.size}\r\nConnection: close\r\n\r\n".toByteArray()); write(response); flush()
-                }
-            } } catch (error: Exception) { if (running) throw error }
-        }.apply { isDaemon = true; start() }
-        override fun close() { running = false; socket.close(); thread.join(2000) }
-    }
-
     @Test fun deduplicationWithDiagnosticsAcrossModesSynchronizesToRealCentral() = fixture { context, settings, ids ->
         require(!CaptureAccessibilityService.connected && !ProjectionService.running)
         val args = InstrumentationRegistry.getArguments()
@@ -281,11 +218,11 @@ class CaptureRecordsInstrumentedTest {
         }
         for (mode in listOf("off", "exact", "conservative", "balanced", "aggressive")) run(mode, true, listOf(240, 240, 239, 20))
         run("balanced", false, listOf(240, 240, 240))
-        assertEquals(0L, context.queue().reservedOcrBytes())
-        assertEquals(0L, context.queue().reservedOcrBytes())
+        assertEquals(0L, context.queue().inventory().reservedOcrBytes)
+        assertEquals(0L, context.queue().inventory().reservedOcrBytes)
         val upload = settings.read()
         UploadWorker.schedule(context, upload, true)
-        waitUntil { context.queue().depth() == 0 }
+        waitUntil { context.queue().pendingSync().count == 0 }
         val client = CaptureRecordClient(upload, settings.deviceId)
         for (index in 0 until expected.length()) {
             val item = expected.getJSONObject(index); val record = client.detail(item.getString("id"))
@@ -315,10 +252,10 @@ class CaptureRecordsInstrumentedTest {
             try { assertTrue(Color.red(image.getPixel(10, 80)) < 10) } finally { image.recycle() }
             settings.enabled = false; pipeline.close()
             val original = context.queue().peek()!!.toString()
-            assertEquals(0L, context.queue().reservedOcrBytes())
+            assertEquals(0L, context.queue().inventory().reservedOcrBytes)
             shell("dumpsys battery set ac 1"); shell("dumpsys battery set status 2")
             waitUntil { Diagnostics.battery(context).second }
-            assertEquals(0L, context.queue().reservedOcrBytes())
+            assertEquals(0L, context.queue().inventory().reservedOcrBytes)
             assertFalse(settings.enabled); assertEquals("", context.queue().capture(id)!!.getString("ocrText"))
             assertEquals(original, context.queue().peek()!!.toString())
             assertFalse(context.queue().peek()!!.keys().asSequence().any { it.startsWith("_") })

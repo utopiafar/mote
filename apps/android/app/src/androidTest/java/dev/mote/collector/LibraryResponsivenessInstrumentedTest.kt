@@ -62,8 +62,8 @@ class LibraryResponsivenessInstrumentedTest {
             QueueStorage.maintaining = false
             settings.enabled = false
             WorkManager.getInstance(context).cancelAllWork().result.get(20, TimeUnit.SECONDS)
-            val queue = DurableQueue(File(QueueStorage(context).current().path), context.localContentCipher(), createMissing = false)
-            queue.withDeferredIndexWrites { ids.forEach { queue.removeGeneratedRecord(it) } }
+            val queue = context.queue()
+            run { ids.forEach { queue.removeGeneratedRecord(it) } }
             settings.save(original); settings.status(state, message); LocalStateChanges.changed(records = true, immediate = true)
             MoteI18n.select(context, language)
         }
@@ -75,7 +75,7 @@ class LibraryResponsivenessInstrumentedTest {
         // screenshot can be requested while exercising the real Start button.
         val connected = CaptureAccessibilityService::class.java.getDeclaredField("connected").apply { isAccessible = true }
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
-        val holder = Thread { DurableQueue.exclusive { entered.countDown(); release.await(20, TimeUnit.SECONDS) } }
+        val holder = Thread { withQueueWriter { entered.countDown(); release.await(20, TimeUnit.SECONDS) } }
         try {
             connected.setBoolean(null, true)
             QueueStorage.maintaining = true
@@ -104,28 +104,23 @@ class LibraryResponsivenessInstrumentedTest {
     }
 
     @Test fun twoThousandRecordsPageImmediatelyAndUnrelatedChangesKeepExistingRows() = fixture { _, ids ->
-        val queue = DurableQueue(File(QueueStorage(context).current().path), context.localContentCipher(), createMissing = false)
+        val queue = context.queue()
         val bitmap = Bitmap.createBitmap(64, 96, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(20, 100, 160)) }
         val bytes = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 75, it) }.toByteArray(); bitmap.recycle()
         val start = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant()
-        queue.withDeferredIndexWrites {
+        run {
             repeat(2000) { index ->
                 val id = UUID.randomUUID().toString(); ids += id
-                queue.enqueue(JSONObject().put("id", id).put("source", "screen").put("capturedAt", start.plusMillis(index + 1L).toString())
+                queue.enqueue(JSONObject().put("id", id).put("source","screen").put("imageMime","image/png").put("capturedAt", start.plusMillis(index + 1L).toString())
                     .put("appId", "fixture.library").put("appName", "Generated Library")
                     .put("ocr", JSONObject().put("status", "completed")).put("ocrText", "Generated $index")
                     .put("privacy", JSONObject().put("excluded", false)), bytes)
             }
         }
-        // The files a user copies/exports are ordinary JSON and original image bytes;
-        // opening the library requires no local decryption for new records.
-        val directory = File(QueueStorage(context).current().path)
-        val readable = JSONObject(File(directory, "${ids.first()}.event").readText())
-        assertEquals("Generated 0", readable.getString("ocrText"))
-        assertArrayEquals(bytes, File(directory, readable.getString("_blob") + ".blob").readBytes())
-        val indexes = directory.listFiles().orEmpty().filter { it.name.startsWith(".browse-v1-") }
-        assertTrue(indexes.isNotEmpty())
-        indexes.forEach { assertTrue(org.json.JSONArray(it.readText()).length() > 0) }
+        val readable = queue.archiveRecord(ids.first())!!
+        assertEquals("Generated 0", readable.first.getString("ocrText"))
+        assertArrayEquals(bytes,readable.second)
+        assertTrue(queue.queue.db.isWriteAheadLoggingEnabled)
         LocalStateChanges.changed(records = true, immediate = true)
         val launched = SystemClock.elapsedRealtime()
         ActivityScenario.launch(CaptureRecordsActivity::class.java).use { scenario ->

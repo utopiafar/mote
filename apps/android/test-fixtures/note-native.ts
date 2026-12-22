@@ -41,7 +41,7 @@ try {
   await writeFile(fixture, JSON.stringify({first: first.json(), duplicate: repeated.json()}), {mode: 0o600});
   if (interrupted) throw Error('Note native contract interrupted before Gradle started');
   const result = join(directory, 'note-save-result.json');
-  const args = ['-p', 'apps/android', '--no-daemon', ':app:testDebugUnitTest', '--rerun',
+  const args = ['-p', 'apps/android', '--no-daemon', '--offline', ':app:testDebugUnitTest', '--rerun',
     '--tests', 'dev.mote.collector.NotesPluginContractTest'];
   child = spawn(resolve(root, 'apps/android/gradlew'), args, {cwd: root, stdio: 'inherit', detached: process.platform !== 'win32',
     env: {...process.env, MOTE_NOTE_NATIVE_FIXTURE: fixture, MOTE_NOTE_NATIVE_RESULT: result, MOTE_NOTE_NATIVE_ID: id}});
