@@ -17,7 +17,8 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
     private var localPending = false
     private var remoteRequested = false
     private var remotePages = 0
-    private val projection = dev.mote.collector.plugins.NativeLibraryPlugin.owner(activity).sourceProjection()
+    private var retained: LibrarySourceProjection? = null
+    private var projection = dev.mote.collector.plugins.NativeLibraryPlugin.owner(activity).sourceProjection()
     private var stamp = 0
     private var identity: Pair<String, Long>? = null
     private var localCursor: Pair<String,String>? = null
@@ -63,27 +64,29 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
     }
     fun matchesCapture(item: JSONObject) = source.isBlank() || item.optJSONObject("provenance")?.optString("sourceId") == source
     val isLoading get() = task.busy || localTask.busy
-    fun count(location: String) = projection.visible(location).size
+    fun count(location: String) = entries(location).size
     fun save() = Bundle().apply { putInt("pages", maxOf(pages, remotePages, 1)); putString("sourceId", source) }
     fun restore(state: Bundle?) { restore = state?.getInt("pages", 1)?.coerceIn(1,50) ?: 1 }
     fun invalidate() {
-        stamp++; activeCriteria = emptyList(); candidates.clear()
+        stamp++; activeCriteria = emptyList(); candidates.clear(); retained = null; projection.clear()
         pendingRefresh = false; localPending = false; remoteRequested = false
     }
-    fun refresh(kind: String, selectedDay: String) {
+    fun refresh(kind: String, selectedDay: String, preserveVisible: Boolean = false) {
         val access = CentralAccess.resolve(activity)
         val scope = access.server to access.generation
         val criteria = listOf(kind, selectedDay, source)
         if ((task.busy || localTask.busy) && identity == scope && activeCriteria == criteria) { pendingRefresh = true; return }
         if (kind == filter && selectedDay == day && pages > 0) restore = pages else if (kind != filter || selectedDay != day) restore = 1
+        retained = if (preserveVisible && identity == scope) retained ?: projection else null
+        projection = dev.mote.collector.plugins.NativeLibraryPlugin.owner(activity).sourceProjection()
         stamp++; filter = kind; day = selectedDay; identity = scope; activeCriteria = criteria
-        projection.clear(); candidates.clear(); localCursor = null; originalCursor = null; materialCursor = null
+        candidates.clear(); localCursor = null; originalCursor = null; materialCursor = null
         localMore = kind != "material"; originalMore = kind != "material"; materialMore = kind.isBlank() || kind == "material"
         pages = 0; remotePages = 0; before = Instant.now().plusSeconds(1).toString(); remoteRequested = true
         changed(); load()
     }
-    fun clearRemote() { projection.clearCentral(); candidates.clear(); remoteRequested = false; originalCursor = null; materialCursor = null; originalMore = false; materialMore = false; sourceChoices = listOf("" to MoteI18n.text("全部来源")); changed() }
-    fun containsCapture(origin: String, item: JSONObject) = projection.containsCapture(origin, item)
+    fun clearRemote() { retained = null; projection.clearCentral(); candidates.clear(); remoteRequested = false; originalCursor = null; materialCursor = null; originalMore = false; materialMore = false; sourceChoices = listOf("" to MoteI18n.text("全部来源")); changed() }
+    fun containsCapture(origin: String, item: JSONObject) = (retained ?: projection).containsCapture(origin, item)
     private fun range(): Pair<String,String> {
         val after = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: "1970-01-01T00:00:00Z"
         val until = day.takeIf(String::isNotBlank)?.let { LocalDate.parse(it).plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toString() } ?: before
@@ -112,6 +115,7 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
                 }
             } else if (generation == stamp) { refresh(filter, day) }
             if (localPending) { localPending = false; load() }
+            if (!isLoading) settled()
         }
     }
     private fun fetchRemote() {
@@ -166,17 +170,29 @@ internal class LibrarySourceView(private val activity: MoteActivity, private val
                 }.onFailure { error ->
                     readState.centralFailed(readEpoch, LibraryReadState.Stream.SOURCES,
                         LibraryReadState.centralFailure(error, CentralAccess.resolve(activity).client == null))
-                    clearRemote()
-                    if (error is CentralFailure && (error.status in setOf(401, 403) || error.code == "connection_revoked")) denied(access.server)
+                    val withdrawn = error is CentralFailure && (error.status in setOf(401, 403, 404, 409, 410) || error.code == "connection_revoked")
+                    if (!withdrawn && retained != null && current.client != null) {
+                        projection = requireNotNull(retained)
+                        retained = null
+                        originalMore = false; materialMore = false; candidates.clear()
+                    } else clearRemote()
+                    if (withdrawn) denied(access.server)
                     changed()
                     if (error is CentralFailure && error.status == 409 && (originalPosition != null || materialPosition != null)) { restore = 1; pendingRefresh = true }
                 }
             } else if (generation == stamp) { refresh(filter, day) }
-            if (pendingRefresh && !localTask.busy) { pendingRefresh = false; refresh(filter, day) }
-            else fetchRemote()
+            fetchRemote()
+            if (!isLoading) settled()
         }
     }
-    fun entries(location: String) = projection.visible(location)
+    private fun settled() {
+        retained = null
+        if (pendingRefresh) {
+            pendingRefresh = false
+            refresh(filter, day, preserveVisible = true)
+        } else changed()
+    }
+    fun entries(location: String) = (retained ?: projection).visible(location)
     val localMorePages get() = localMore
     val remoteMorePages get() = originalMore || materialMore
     val hasMore get() = localMore || originalMore || materialMore

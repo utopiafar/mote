@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputFilter
 import android.text.TextUtils
@@ -107,6 +108,10 @@ internal object AssistantPlugin {
         runCatching { owner(context) }
     }
 
+    internal fun observeAccess(context: Context, access: CentralAccess.Selection?) {
+        owners[context.applicationContext.noBackupFilesDir.absolutePath]?.observeAccess(access)
+    }
+
     internal fun owner(context: Context): AssistantOwner {
         val app = context.applicationContext
         val key = app.noBackupFilesDir.absolutePath
@@ -151,6 +156,22 @@ internal class AssistantOwner internal constructor(
 ) {
     @Volatile private var closed = false
     private val ideaAcceptanceLock = Any()
+    private var cache: AssistantSnapshots? = null
+
+    internal fun snapshots(origin: String, generation: Long): AssistantSnapshots {
+        val current = cache
+        if (current != null && current.origin == origin && current.generation == generation) return current
+        current?.clear()
+        return AssistantSnapshots(origin, generation).also { cache = it }
+    }
+
+    internal fun observeAccess(access: CentralAccess.Selection?) {
+        val current = cache ?: return
+        if (access?.client == null || current.origin != access.server || current.generation != access.generation) {
+            current.clear()
+            cache = null
+        }
+    }
 
     init {
         if (scope != null) {
@@ -164,9 +185,9 @@ internal class AssistantOwner internal constructor(
                 }
                 when (page) {
                     AssistantPlugin.WORKBENCH_ROUTE -> screen.mountWorkbench(parent)
-                    AssistantPlugin.GOALS_ROUTE -> AssistantGoalsPage(screen, parent) { active }
-                    AssistantPlugin.FEED_ROUTE -> AssistantFeedPage(screen, parent) { active }
-                    AssistantPlugin.IDEAS_ROUTE -> AssistantIdeasPage(screen, parent, ideaAcceptanceLock) { active }
+                    AssistantPlugin.GOALS_ROUTE -> AssistantGoalsPage(screen, parent, this)
+                    AssistantPlugin.FEED_ROUTE -> AssistantFeedPage(screen, parent, this)
+                    AssistantPlugin.IDEAS_ROUTE -> AssistantIdeasPage(screen, parent, ideaAcceptanceLock, this)
                     else -> screen.mountAssistant(page, parent)
                 }
             }
@@ -178,7 +199,21 @@ internal class AssistantOwner internal constructor(
 
     internal fun close() {
         closed = true
+        cache?.clear()
+        cache = null
     }
+}
+
+/** At most one typed snapshot per tab. Never retains an Activity, client or View. */
+internal class AssistantSnapshots(val origin: String, val generation: Long) {
+    data class Feed(val query: AssistantFeedQuery, val grouped: Boolean, val data: AssistantFeedData)
+    data class Ideas(val filter: IdeasFilter, val search: String, val data: AssistantIdeasData, val calendar: List<CalendarNeedRow>)
+    data class Goals(val grouping: GoalGrouping, val data: GoalsSnapshot, val matters: Map<String, GoalMatterSummary>, val routines: List<AssistantRoutine>)
+    var feed: Feed? = null
+    var ideas: Ideas? = null
+    var goals: Goals? = null
+
+    fun clear() { feed = null; ideas = null; goals = null }
 }
 
 internal enum class FeedWindow(val wire: String, val label: String) {
@@ -529,15 +564,98 @@ internal fun assistantTabStatus(empty: AssistantTabStatus, loaded: Boolean, rowC
 
 private data class AssistantFilter(val id: String, val label: String, val selected: Boolean)
 
-private abstract class AssistantTabPage(
+/** Route lifetime spans tab switches. A request, in contrast, belongs to one foreground visit. */
+private abstract class AssistantRoutePage(
     protected val screen: CentralScreens,
-    parent: ViewGroup,
-    override val routeId: String,
-    private val ownerActive: () -> Boolean,
+    private val owner: AssistantOwner,
 ) : PluginViewContribution {
     protected val ui = screen.ui
     protected val activity = ui.hostActivity()
-    protected val task = UiTask(activity)
+    protected var task = UiTask(activity)
+        private set
+    protected val cache = owner.snapshots(ui.server, ui.currentAccessGeneration)
+    protected var routeVersion = ui.navigationRevision
+    @Volatile private var disposed = false
+    private var loadedAt: Long? = null
+    private var dirty = false
+    private var refreshDone: (() -> Unit)? = null
+    protected abstract val hasSnapshot: Boolean
+    protected abstract fun reload()
+
+    protected fun valid(): Boolean = ui.isRouteActive(routeVersion) && !disposed && owner.active &&
+        runCatching { CentralAccess.resolve(ui) }.getOrNull()?.let {
+            it.client != null && it.server == cache.origin && it.generation == cache.generation
+        } == true
+
+    protected fun loaded() { loadedAt = SystemClock.elapsedRealtime() }
+
+    protected fun invalidate() {
+        dirty = true
+        if (valid() && !task.busy) {
+            dirty = false
+            reload()
+            finishIfIdle()
+        }
+    }
+
+    override fun onPause() {
+        if (task.busy) dirty = true
+        refreshDone = null
+    }
+
+    override fun onResume() {
+        val last = loadedAt
+        if (!hasSnapshot || dirty || last == null || SystemClock.elapsedRealtime() - last >= 30_000L) invalidate()
+    }
+
+    override fun onRefresh(onDone: () -> Unit) {
+        if (!valid()) return onDone()
+        refreshDone = onDone
+        invalidate()
+    }
+
+    private fun finishIfIdle() {
+        if (task.busy) return
+        val done = refreshDone
+        refreshDone = null
+        done?.invoke()
+    }
+
+    // A user command can supersede a speculative read. Accepted writes are never cancelled.
+    protected fun discardRead() {
+        task.close()
+        task = UiTask(activity)
+    }
+
+    protected fun <T> work(read: () -> T, result: (Result<T>) -> Unit) {
+        if (!valid() || task.busy) return
+        val requestVisit = ui.readVisit()
+        task.start("", {}, { check(requestVisit() && valid()); read() }) { outcome ->
+            if (requestVisit() && valid()) {
+                if (withdrawn(outcome.exceptionOrNull())) cache.clear()
+                result(outcome)
+            } else if (requestVisit()) {
+                ui.recheckAccess()
+            }
+            if (dirty && !task.busy && valid()) invalidate()
+            finishIfIdle()
+        }
+    }
+
+    override fun dispose() {
+        disposed = true
+        refreshDone?.invoke()
+        refreshDone = null
+        task.close()
+    }
+}
+
+private abstract class AssistantTabPage(
+    screen: CentralScreens,
+    parent: ViewGroup,
+    override val routeId: String,
+    owner: AssistantOwner,
+) : AssistantRoutePage(screen, owner) {
     protected val api = CentralAssistant(screen.client, AssistantScope(JSONObject().put("kind", "all")), AssistantHttpBindings(screen.client))
     protected val root = LinearLayout(ui).apply {
         orientation = LinearLayout.VERTICAL
@@ -549,11 +667,6 @@ private abstract class AssistantTabPage(
         orientation = LinearLayout.VERTICAL
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
-    private val visit = ui.readVisit()
-    private val origin = ui.server
-    private val generation = ui.currentAccessGeneration
-    @Volatile private var disposed = false
-    private var afterWork: (() -> Unit)? = null
     private var menu: PopupMenu? = null
     protected var dialog: android.app.AlertDialog? = null
 
@@ -565,35 +678,14 @@ private abstract class AssistantTabPage(
         parent.addView(root)
     }
 
-    protected fun currentAccess(): Boolean = !disposed && ownerActive() && runCatching { CentralAccess.resolve(ui) }
-        .getOrNull()?.let { it.client != null && it.server == origin && it.generation == generation } == true
+    protected open val interactive get() = !task.busy
 
-    protected fun valid(): Boolean = visit() && currentAccess()
-
-    protected fun watchRevisions(refresh: () -> Unit) {
+    protected fun watchRevisions() {
         var previous: Pair<String, Int?>? = null
         ui.assistantRevisionChanged = { revision ->
             val changed = previous != null && previous != revision
             previous = revision
-            if (changed && valid()) {
-                if (task.busy) afterWork = refresh else refresh()
-            }
-        }
-    }
-
-    protected fun <T> work(read: () -> T, result: (Result<T>) -> Unit) {
-        if (!valid() || task.busy) return
-        task.start("", {}, { check(valid()); read() }) { outcome ->
-            if (!valid()) {
-                root.removeAllViews()
-                return@start
-            }
-            result(outcome)
-            if (!task.busy) {
-                val next = afterWork
-                afterWork = null
-                next?.invoke()
-            }
+            if (changed) invalidate()
         }
     }
 
@@ -614,7 +706,7 @@ private abstract class AssistantTabPage(
             }
             isSelected = choice.selected
             isFocusable = true
-            setOnClickListener { if (valid() && !task.busy) select(choice.id, it) }
+            setOnClickListener { if (valid() && interactive) select(choice.id, it) }
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.moteDp(6); bottomMargin = ui.moteDp(8) })
     }
 
@@ -629,12 +721,12 @@ private abstract class AssistantTabPage(
     }
 
     protected fun showMenu(anchor: View, options: List<Pair<String, () -> Unit>>) {
-        if (!valid() || task.busy || options.isEmpty()) return
+        if (!valid() || !interactive || options.isEmpty()) return
         menu?.dismiss()
         menu = PopupMenu(anchor.context, anchor).apply {
             options.forEachIndexed { index, (label, _) -> this.menu.add(0, index, index, MoteI18n.text(label)) }
             setOnMenuItemClickListener { item ->
-                if (valid() && !task.busy) options[item.itemId].second()
+                if (valid() && interactive) options[item.itemId].second()
                 true
             }
             show()
@@ -684,7 +776,7 @@ private abstract class AssistantTabPage(
             val label = if (unread == true) listOf(MoteI18n.text("未读"), title, detail, time) else listOf(title, detail, time)
             contentDescription = label.filterNotNull().joinToString(" · ")
             isFocusable = true
-            setOnClickListener { if (valid() && !task.busy) onClick() }
+            setOnClickListener { if (valid() && interactive) onClick() }
         }
     }
 
@@ -702,22 +794,21 @@ private abstract class AssistantTabPage(
     }
 
     override fun dispose() {
-        disposed = true
+        super.dispose()
         ui.assistantRevisionChanged = null
         ui.clearAssistantTabAction()
-        afterWork = null
         menu?.dismiss()
         dialog?.dismiss()
-        task.close()
         (root.parent as? ViewGroup)?.removeView(root)
     }
 }
 
-private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, ownerActive: () -> Boolean) :
-    AssistantTabPage(screen, parent, AssistantPlugin.FEED_ROUTE, ownerActive) {
+private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner: AssistantOwner) :
+    AssistantTabPage(screen, parent, AssistantPlugin.FEED_ROUTE, owner) {
     private val feed = AssistantFeed(api)
     private var query = AssistantFeedQuery()
     private var snapshot: AssistantFeedData? = null
+    override val hasSnapshot get() = snapshot != null
     private var error: Throwable? = null
     private var grouped = false
     private var initialWindow = true
@@ -733,8 +824,28 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     init {
         root.addView(followupBanner, 1)
         installListHeader()
-        watchRevisions { if (activeActivityId == null) refresh() else loadActivity(activeActivityId!!) }
+        watchRevisions()
+        cache.feed?.let {
+            query = it.query
+            grouped = it.grouped
+            snapshot = it.data
+            initialWindow = false
+            render()
+        }
         refresh()
+    }
+
+    override fun reload() { activeActivityId?.let { loadActivity(it) } ?: refresh() }
+
+    override fun onPause() {
+        super.onPause()
+        pollHandler.removeCallbacks(pollTick)
+        retryingFollowup = false
+    }
+
+    override fun onResume() {
+        scheduleFollowupPoll((snapshot?.followupStatus?.pendingCount ?: 0) > 0)
+        super.onResume()
     }
 
     private fun installListHeader() {
@@ -755,7 +866,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         val cursor = if (more) previous?.nextCursor ?: return else null
         val selected = query
         error = null
-        render()
+        if (previous == null) render()
         work({
             val received = feed.read(selected, cursor)
             if (cursor != null) requireNotNull(previous).append(received) else received
@@ -778,12 +889,13 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
                 }
             }.onFailure {
                 error = it
-                if (!more || withdrawn(it)) snapshot = null
+                if (withdrawn(it)) snapshot = null
             }
             if (fallback) {
                 refresh()
                 return@work
             }
+            if (result.isSuccess) loaded()
             scheduleFollowupPoll(snapshot?.followupStatus?.pendingCount?.let { it > 0 } == true)
             render()
         }
@@ -793,6 +905,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         if (explicitWindow) initialWindow = false
         if (query == next) return
         query = next
+        cache.feed = null
         snapshot = null
         refresh()
     }
@@ -824,6 +937,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             retryingFollowup = false
             result.onSuccess { refresh() }.onFailure {
                 error = it
+                if (withdrawn(it)) snapshot = null
                 render()
             }
         }
@@ -854,6 +968,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             return
         }
         val view = snapshot
+        if (view != null) cache.feed = AssistantSnapshots.Feed(query, grouped, view)
         val items = view?.items.orEmpty()
         filters(buildList {
             add(AssistantFilter("all", MoteI18n.text("全部"), query.category == null))
@@ -943,6 +1058,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         ui.clearAssistantTabAction()
         ui.detailTitle(MoteI18n.text("动态详情"))
         screen.setBack { closeActivity() }
+        routeVersion = ui.navigationRevision
         loadActivity(id)
     }
 
@@ -975,6 +1091,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
                 activityHistory = history
             }.onFailure {
                 activityError = it
+                if (withdrawn(it)) { snapshot = null; activityCard = null; activityHistory = null }
             }
             renderActivityDetail()
         }
@@ -985,6 +1102,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         work({ feed.followActivity(card.id, card.revision) }) { result ->
             result.onSuccess { loadActivity(card.id) }.onFailure {
                 activityError = it
+                if (withdrawn(it)) { snapshot = null; activityCard = null; activityHistory = null }
                 renderActivityDetail()
             }
         }
@@ -1074,23 +1192,33 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
 }
 
 private class AssistantIdeasPage(
-    screen: CentralScreens, parent: ViewGroup, private val acceptanceLock: Any, ownerActive: () -> Boolean,
-) : AssistantTabPage(screen, parent, AssistantPlugin.IDEAS_ROUTE, ownerActive) {
+    screen: CentralScreens, parent: ViewGroup, private val acceptanceLock: Any, owner: AssistantOwner,
+) : AssistantTabPage(screen, parent, AssistantPlugin.IDEAS_ROUTE, owner) {
     private val store = screen.stateFile("assistant-feed")
     private val ideas = AssistantIdeas(api, { row -> withAcceptance { startIdea(row.id, row.revision, row.title) } })
     private var filter = IdeasFilter.ALL
     private var searchQuery = ""
     private var snapshot: AssistantIdeasData? = null
+    override val hasSnapshot get() = snapshot != null
     private var calendar = emptyList<CalendarNeedRow>()
     private var ideasError: Throwable? = null
     private var calendarError: Throwable? = null
     private var commandFailed = false
     private var reading = false
+    private var commanding = false
+    override val interactive get() = !commanding && (!reading || snapshot != null)
     private var taskDetail: AssistantTaskView? = null
     private val pollHandler = Handler(Looper.getMainLooper())
     private val pollTick = Runnable { if (valid() && taskDetail == null && !task.busy) refresh() }
 
     init {
+        cache.ideas?.let {
+            filter = it.filter
+            searchQuery = it.search
+            snapshot = it.data
+            calendar = it.calendar
+            render()
+        }
         val search = LibraryBrowseUi.search(ui, "搜索点子", searchQuery).apply {
             tag = "ideas-search"
             filters = arrayOf(InputFilter.LengthFilter(200))
@@ -1111,8 +1239,27 @@ private class AssistantIdeasPage(
                 showMenu(anchor, listOf("全部忽略" to { command(view) { ideas.ignoreAll(view) } }))
             }
         }
-        watchRevisions { refresh() }
+        watchRevisions()
         refresh(readCalendar = true)
+    }
+
+    override fun reload() { if (taskDetail == null) refresh(readCalendar = true) }
+
+    override fun onRefresh(onDone: () -> Unit) {
+        taskDetail?.refresh(onDone) ?: super.onRefresh(onDone)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        pollHandler.removeCallbacks(pollTick)
+        taskDetail?.pause()
+    }
+
+    override fun onResume() {
+        if (taskDetail != null) { taskDetail?.refresh(); return }
+        if (commanding) { commanding = false; render() }
+        scheduleLivePoll()
+        super.onResume()
     }
 
     private fun scheduleLivePoll() {
@@ -1135,7 +1282,7 @@ private class AssistantIdeasPage(
         commandFailed = false
         if (readCalendar) calendarError = null
         reading = true
-        render()
+        if (snapshot == null) render()
         work({
             val remote = runCatching {
                 val current = ideas.read()
@@ -1147,29 +1294,40 @@ private class AssistantIdeasPage(
         }) { result ->
             reading = false
             result.onSuccess { (remote, needs) ->
-                snapshot = remote.getOrNull()
+                remote.onSuccess { snapshot = it; loaded() }
                 ideasError = remote.exceptionOrNull()
                 if (needs != null) {
-                    calendar = needs.getOrDefault(emptyList())
+                    needs.onSuccess { calendar = it }
                     calendarError = needs.exceptionOrNull()
                 }
-            }.onFailure { ideasError = it; snapshot = null }
+            }.onFailure { ideasError = it }
+            if (withdrawn(ideasError) || withdrawn(calendarError)) {
+                cache.clear()
+                snapshot = null
+                calendar = emptyList()
+            }
             render()
             scheduleLivePoll()
         }
     }
 
     private fun command(view: AssistantIdeasData, send: () -> AssistantIdeasData) {
-        if (snapshot != view) return
+        if (!valid() || snapshot != view || commanding) return
+        if (reading) { discardRead(); reading = false }
+        commanding = true
+        render()
         work(send) { result ->
+            commanding = false
             result.onSuccess { updated ->
                 snapshot = updated
+                render()
                 ui.ideasCountChanged?.invoke(updated.pendingCount)
                 refresh()
             }.onFailure {
                 if (withdrawn(it)) {
                     ideasError = it
                     snapshot = null
+                    calendar = emptyList()
                 } else {
                     commandFailed = true
                 }
@@ -1179,12 +1337,13 @@ private class AssistantIdeasPage(
     }
 
     private fun perform(view: AssistantIdeasData, row: AssistantIdeaRow, action: IdeaAction) {
-        if (!valid() || task.busy || snapshot != view) return
+        if (!valid() || commanding || snapshot != view) return
         if (action == IdeaAction.ANSWER) ui.openAdvancedWeb(row.answer()) else command(view) { ideas.handle(view, row, action) }
     }
 
     private fun render() {
         val view = snapshot
+        if (view != null) cache.ideas = AssistantSnapshots.Ideas(filter, searchQuery, view, calendar)
         val yours = view?.yours.orEmpty()
         val mine = view?.mine.orEmpty()
         val started = view?.started.orEmpty()
@@ -1232,7 +1391,7 @@ private class AssistantIdeasPage(
                     setPadding(ui.moteDp(8), 0, ui.moteDp(8), 0)
                 }
                 control.tag = "ideas-action:${item.id}:${action.wire}"
-                control.isEnabled = !reading
+                control.isEnabled = !commanding
                 addView(control, LinearLayout.LayoutParams(-2, -2))
             }
         }
@@ -1248,12 +1407,13 @@ private class AssistantIdeasPage(
     }
 
     private fun openTask(id: String) {
+        if (reading) { discardRead(); reading = false }
         pollHandler.removeCallbacks(pollTick)
         screen.setBack { ui.navigate(routeId, remember = false) }
         ui.assistantRevisionChanged = null
         ui.detailTitle(MoteI18n.text("任务状态"))
-        val visit = ui.readVisit()
-        val current = { visit() && currentAccess() }
+        routeVersion = ui.navigationRevision
+        val current = { valid() }
         root.removeAllViews()
         taskDetail = AssistantTaskView(activity, api, id, current) { destination ->
             when (destination) {
@@ -1455,27 +1615,22 @@ internal class AssistantGoals(private val get: (String) -> JSONObject, private v
 
 private fun dueLabel(due: LocalDateTime) = due.format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withLocale(MoteI18n.locale()))
 
-private class AssistantGoalsPage(private val screen: CentralScreens, parent: ViewGroup, private val ownerActive: () -> Boolean) : PluginViewContribution {
+private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owner: AssistantOwner) :
+    AssistantRoutePage(screen, owner) {
     override val routeId = AssistantPlugin.GOALS_ROUTE
-    private val ui = screen.ui
-    private val activity = ui.hostActivity()
-    private val visit = ui.readVisit()
-    private val origin = ui.server
-    private val generation = ui.currentAccessGeneration
     private val client = screen.client
     private val api = AssistantGoals(client::get) { path, body -> client.post(path, body) }
-    private val task = UiTask(activity)
     private val root = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
     private val status = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
     private val rows = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
     private var grouping = GoalGrouping.MATTER
     private var snapshot: GoalsSnapshot? = null
+    override val hasSnapshot get() = snapshot != null
     private var matters = emptyMap<String, GoalMatterSummary>()
     private var routines = emptyList<AssistantRoutine>()
     private var routinesError: Throwable? = null
     private var commandPending = false
     private var latestRevision: Pair<String, String>? = null
-    private var readPending = false
     private var editor: android.app.Dialog? = null
     private var picker: android.app.Dialog? = null
     private var matterMenu: PopupMenu? = null
@@ -1491,21 +1646,33 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
         ui.goalsRevisionChanged = { revision ->
             val previous = latestRevision
             latestRevision = revision
-            if (previous != null && previous != revision) refresh()
+            if (previous != null && previous != revision) invalidate()
         }
         root.addView(tabs)
         root.addView(status)
         root.addView(rows)
+        cache.goals?.let {
+            grouping = it.grouping
+            snapshot = it.data
+            matters = it.matters
+            routines = it.routines
+            render()
+        }
         tabs.select(grouping.wire)
         refresh()
     }
 
-    private fun valid(): Boolean = visit() && ownerActive() && CentralAccess.resolve(ui).let {
-        it.client != null && it.server == origin && it.generation == generation
+    override fun reload() = refresh()
+
+    override fun onPause() {
+        super.onPause()
+        if (commandPending) editor?.dismiss()
+        commandPending = false
     }
 
     private fun select(next: GoalGrouping) {
         if (grouping == next || commandPending) return
+        cache.goals = null
         grouping = next
         tabs.select(grouping.wire)
         snapshot = null
@@ -1521,38 +1688,36 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
 
     private fun refresh() {
         if (!valid()) return
-        if (task.busy) { readPending = true; return }
-        readPending = false
+        if (task.busy) { invalidate(); return }
         val selected = grouping
+        val previousMatters = matters
         if (snapshot == null) {
             status.removeAllViews()
             status.addView(MoteComponents.skeleton(ui, MoteI18n.text("正在读取…")))
         }
-        task.start("", {}, {
-            check(valid())
+        work({
             val goals = api.read(selected)
-            val loadedMatters = runCatching { api.matters() }.getOrDefault(emptyMap())
-            val loadedRoutines = runCatching { api.routines() }
+            val loadedMatters = runCatching { api.matters() }.getOrElse { if (withdrawn(it)) throw it else previousMatters }
+            val loadedRoutines = runCatching { api.routines() }.onFailure { if (withdrawn(it)) throw it }
             GoalsBundle(goals, loadedMatters, loadedRoutines)
         }) { result ->
-            if (!valid()) { rows.removeAllViews(); return@start }
-            if (selected != grouping) { refresh(); return@start }
-            result.onSuccess { loaded ->
+            if (selected != grouping) { refresh(); return@work }
+            result.onSuccess { bundle ->
                 status.removeAllViews()
-                snapshot = loaded.snapshot
-                matters = loaded.matters
-                routines = loaded.routines.getOrDefault(routines)
-                routinesError = loaded.routines.exceptionOrNull()
+                loaded()
+                snapshot = bundle.snapshot
+                matters = bundle.matters
+                routines = bundle.routines.getOrDefault(routines)
+                routinesError = bundle.routines.exceptionOrNull()
                 render()
             }.onFailure(::failure)
-            if (readPending) refresh()
         }
     }
 
     private fun failure(error: Throwable) {
         val code = (error as? CentralFailure)?.status
         val invalid = code in setOf(401, 403, 404, 409, 410)
-        if (invalid) { snapshot = null; rows.removeAllViews() }
+        if (invalid) { snapshot = null; matters = emptyMap(); routines = emptyList(); rows.removeAllViews() }
         status.removeAllViews()
         val message = when {
             code == 409 -> MoteI18n.text("目标已变化")
@@ -1566,38 +1731,35 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
     private fun command(row: GoalRow, action: GoalAction) {
         if (!valid() || task.busy || snapshot?.groups?.none { group -> group.sections.any { row in it } } != false) return
         commandPending = true
-        task.start("", {}, { check(valid()); api.run(row, action) }) { result ->
+        work({ api.run(row, action) }) { result ->
             commandPending = false
-            if (!valid()) { rows.removeAllViews(); return@start }
             result.onSuccess { change ->
                 snapshot = snapshot?.apply(row, change)
                 render()
                 refresh()
-            }.onFailure { failure(it); if (readPending) refresh() }
+            }.onFailure(::failure)
         }
     }
 
     private fun runMatterCommand(command: JSONObject) {
         if (!valid() || task.busy) return
         commandPending = true
-        task.start("", {}, { check(valid()); api.matterCommand(command) }) { result ->
+        work({ api.matterCommand(command) }) { result ->
             commandPending = false
-            if (!valid()) { rows.removeAllViews(); return@start }
-            result.onSuccess { refresh() }.onFailure { failure(it); if (readPending) refresh() }
+            result.onSuccess { refresh() }.onFailure(::failure)
         }
     }
 
     private fun toggleRoutine(rule: AssistantRoutine) {
         if (!valid() || task.busy) return
         commandPending = true
-        task.start("", {}, { check(valid()); api.toggleRoutine(rule) }) { result ->
+        work({ api.toggleRoutine(rule) }) { result ->
             commandPending = false
-            if (!valid()) { rows.removeAllViews(); return@start }
             result.onSuccess { updated ->
                 routines = routines.map { if (it.id == updated.id) updated else it }
                 render()
                 refresh()
-            }.onFailure { failure(it); if (readPending) refresh() }
+            }.onFailure(::failure)
         }
     }
 
@@ -1655,6 +1817,7 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
     }
 
     private fun render() {
+        snapshot?.let { cache.goals = AssistantSnapshots.Goals(grouping, it, matters, routines) }
         rows.removeAllViews()
         val groups = snapshot?.groups.orEmpty().filter { group -> group.recordingItems.isNotEmpty() || group.sections.any { it.isNotEmpty() } }
         if (groups.isEmpty() && routines.isEmpty() && routinesError == null) label(rows, MoteI18n.text("没有待办"), NativeFontRole.BODY)
@@ -1891,21 +2054,20 @@ private class AssistantGoalsPage(private val screen: CentralScreens, parent: Vie
             commandPending = true
             save.isEnabled = false
             val deadline = due
-            task.start("", {}, { check(valid()); api.create(name, deadline) }) { result ->
+            work({ api.create(name, deadline) }) { result ->
                 commandPending = false
-                if (!valid()) return@start
                 save.isEnabled = true
                 result.onSuccess { dialog.dismiss(); refresh() }.onFailure {
                     title.error = MoteI18n.text("操作失败")
-                    if (readPending) refresh()
+                    if (withdrawn(it)) failure(it)
                 }
             }
         }
     }
 
     override fun dispose() {
+        super.dispose()
         ui.goalsRevisionChanged = null
-        task.close()
         matterMenu?.dismiss()
         picker?.dismiss()
         editor?.dismiss()

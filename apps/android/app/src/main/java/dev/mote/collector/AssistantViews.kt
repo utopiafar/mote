@@ -19,6 +19,20 @@ internal abstract class AssistantPanel(
     private var active = true
     private var closed = false
     private var afterWork: (() -> Unit)? = null
+    private var refreshDone: (() -> Unit)? = null
+
+    fun refresh(onDone: () -> Unit) {
+        refreshDone = onDone
+        refresh()
+        finishIfIdle()
+    }
+
+    private fun finishIfIdle() {
+        if (task.busy) return
+        val done = refreshDone
+        refreshDone = null
+        done?.invoke()
+    }
     init { orientation = VERTICAL }
     protected fun allowed() = !closed && active && current() && !activity.isDestroyed && !activity.isFinishing
     protected fun launch(destination: AssistantOpen) {
@@ -31,12 +45,15 @@ internal abstract class AssistantPanel(
         // Keep one refresh so dropping that old view callback cannot blank the page.
         if (task.busy) { afterWork = { work(read, draw) }; return }
         val stamp = visit
-        removeAllViews(); addView(MoteComponents.skeleton(activity, MoteI18n.text("正在读取…"), rows = 1))
+        if (childCount == 0) addView(MoteComponents.skeleton(activity, MoteI18n.text("正在读取…"), rows = 1))
         task.start(MoteI18n.text("正在读取…"), {}, { read() }) { result ->
-            removeAllViews()
-            if (stamp == visit && allowed()) result.onSuccess { draw() }.onFailure { label(it.message ?: MoteI18n.text("操作失败")) }
+            if (stamp == visit && allowed()) {
+                removeAllViews()
+                result.onSuccess { draw() }.onFailure { label(it.message ?: MoteI18n.text("操作失败")) }
+            }
             val next = afterWork; afterWork = null
             if (allowed()) next?.invoke()
+            finishIfIdle()
         }
     }
     protected fun label(value: String, parent: LinearLayout = this, role: NativeFontRole = NativeFontRole.SUPPORT) = TextView(activity).apply {
@@ -66,8 +83,8 @@ internal abstract class AssistantPanel(
         filters = arrayOf(android.text.InputFilter.LengthFilter(8000)); parent.addView(this)
     }
     protected fun enter() { active = true }
-    override fun pause() { active = false; visit++; afterWork = null; removeAllViews() }
-    override fun close() { closed = true; pause(); task.close() }
+    override fun pause() { active = false; visit++; afterWork = null; refreshDone = null }
+    override fun close() { closed = true; pause(); task.close(); removeAllViews() }
 }
 
 internal class AssistantMatterView(
@@ -78,6 +95,11 @@ internal class AssistantMatterView(
 ) : AssistantPanel(activity, current, open, model.api.scope) {
     private var draft: String? = null
     override fun refresh() { enter(); work({ model.refresh() }, ::draw) }
+    // Controls carry expected revisions. Retire them as soon as a write is admitted.
+    private fun command(send: () -> Unit, draw: () -> Unit) {
+        removeAllViews()
+        work(send, draw)
+    }
     private fun draw() {
         model.error?.let { label(it) }
         button("刷新") { refresh() }
@@ -92,12 +114,12 @@ internal class AssistantMatterView(
             val goal = editor(draft ?: detail.goal, this)
             button("保存修改") {
                 draft = goal.text.toString()
-                work({ model.edit(detail.revision, requireNotNull(draft)) }) { if (model.error == null) draft = null; draw() }
+                command({ model.edit(detail.revision, requireNotNull(draft)) }) { if (model.error == null) draft = null; draw() }
             }
             button(if (detail.state == "paused") "恢复" else "暂停") {
-                work({ model.transition(detail.revision, if (detail.state == "paused") "resume" else "pause") }, ::draw)
+                command({ model.transition(detail.revision, if (detail.state == "paused") "resume" else "pause") }, ::draw)
             }
-            button("归档事项") { work({ model.transition(detail.revision, "archive") }, ::draw) }
+            button("归档事项") { command({ model.transition(detail.revision, "archive") }, ::draw) }
         }
         for (commitment in model.commitments) {
             val group = MoteComponents.group(activity).also(::addView)
@@ -121,13 +143,13 @@ internal class AssistantMatterView(
             label(MoteI18n.text("下一次：{0}", rule.nextDue ?: MoteI18n.text("未知")), group)
             // Matter and rule controls are independent; the server decides
             // whether a resumed rule may admit work for a paused matter.
-            button(if (rule.enabled) "暂停" else "恢复", group) { work({ model.updateRoutine(rule.id, rule.revision, !rule.enabled) }, ::draw) }
+            button(if (rule.enabled) "暂停" else "恢复", group) { command({ model.updateRoutine(rule.id, rule.revision, !rule.enabled) }, ::draw) }
             val zone = editor(schedule.getString("timeZone"), group).apply { contentDescription = MoteI18n.text("时区") }
             val time = editor(if (trigger.getString("kind") == "before-event") trigger.getInt("leadMinutes").toString() else trigger.getString("localTime"), group).apply { contentDescription = MoteI18n.text("时间") }
             button("保存修改", group) {
                 val edited = JSONObject(trigger.toString())
                 val text = time.text.toString(); val timeZone = zone.text.toString()
-                work({
+                command({
                     if (edited.getString("kind") == "before-event") edited.put("leadMinutes", text.toInt()) else edited.put("localTime", text)
                     model.updateRoutine(rule.id, rule.revision, rule.enabled, timeZone = timeZone, trigger = edited)
                 }, ::draw)

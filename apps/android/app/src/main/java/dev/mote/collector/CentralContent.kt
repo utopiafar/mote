@@ -47,10 +47,8 @@ internal class CentralContent(
         }
         catch (error: Exception) { pendingReaderReturn = null; throw error }
     }
-    /** The plugin view bound to this content; disposed when its route,
-     * pause or Activity ends while the durable owner persists. Removing the
-     * mounted slot lets the existing body.childCount == 0 resume path
-     * remount the route instead of leaving dead UI. */
+    // A route can be mounted in several tabs or windows of the same durable owner.
+    private val slotId = java.util.UUID.randomUUID().toString()
     private var pluginView: dev.mote.collector.plugins.PluginViewSession? = null
     private var pluginViewSlot: android.view.View? = null
     fun disposePluginView() {
@@ -67,13 +65,12 @@ internal class CentralContent(
         val factory = host.route(page) ?: return false
         val owner = host.routeOwner(page) ?: return false
         disposePluginView()
-        val session = host.onViewRecreated(owner)
+        val session = host.onViewRecreated(owner, "$slotId:$page")
         // The factory mounts into a disposable child slot: a thrown mount
         // removes everything it added, so the fallback never shares the body
         // with partial plugin UI.
         val parent = container as? android.view.ViewGroup
-        val mountContext = if (page in setOf(AssistantPlugin.FEED_ROUTE, AssistantPlugin.IDEAS_ROUTE, AssistantPlugin.GOALS_ROUTE) ||
-            hostsGoalsTab && page in AssistantPlugin.PAGE_ROUTES) this else activity
+        val mountContext = if (page in AssistantPlugin.PAGE_ROUTES) this else activity
         val slot: Any = parent?.let { LinearLayout(mountContext).apply { orientation = LinearLayout.VERTICAL }.also(it::addView) } ?: container
         return try {
             session.registerView(factory(session, slot))
@@ -134,11 +131,15 @@ internal class CentralContent(
     fun recreate() = activity.recreate()
     private fun localPage(page: String) { openLocalPage?.invoke(page) ?: activity.openMoteLocalPage(page) }
     private val task by lazy { UiTask(activity) }
-    private val accessTask by lazy { UiTask(activity) }
+    private var accessTask = UiTask(activity)
     private val handler = Handler(Looper.getMainLooper())
     private val session by lazy { CentralSession.get(this) }
     private lateinit var body: LinearLayout
-    private lateinit var scroll: ScrollView
+    private val pull = MotePullToRefreshLayout(this).apply { isEnabled = false }
+    private val scroll = pull.scrollView
+    var onManualRefresh: (() -> Unit)? = null
+    private var refreshCompleted: (() -> Unit)? = null
+    private var placeholder: View? = null
     private lateinit var addAction: TextView
     private lateinit var status: TextView
     /** Work on a filled page runs its line here, over the header divider, so nothing below moves. */
@@ -162,9 +163,12 @@ internal class CentralContent(
     internal val isWorking get() = task.busy || pending.isNotEmpty()
     internal val navigationRevision get() = revision
     internal val currentAccessGeneration get() = accessGeneration
+    internal fun isRouteActive(routeVersion: Long) =
+        routeVersion == revision && resumed && !isDestroyed && !isFinishing
+
     internal fun readVisit(): () -> Boolean {
         val version=revision;val foreground=foregroundRevision
-        return { version==revision && foreground==foregroundRevision && resumed && !isDestroyed && !isFinishing }
+        return { isRouteActive(version) && foreground == foregroundRevision }
     }
     private var page = "ask"
     @Volatile private var revision = 0L
@@ -172,6 +176,8 @@ internal class CentralContent(
     @Volatile private var foregroundRevision = 0L
     // This is a UI routing stamp. Authorization always reads the current session in background work.
     private var accessGeneration = -1L
+    private var connectionStamp: String? = null
+    private var accessExpiresAt = 0L
     private var accessReady = false
     private data class ReaderReturn(val origin: String, val generation: Long, val revision: Long, val conversationId: String, val scroll: Int)
     private var pendingReaderReturn: ReaderReturn? = null
@@ -216,20 +222,7 @@ internal class CentralContent(
     private val refreshLogin = object : Runnable {
         override fun run() {
             if (!resumed) return
-            if (accessReady && !accessTask.busy) {
-                val foreground = foregroundRevision
-                val version = revision
-                accessTask.start("", {}, { CentralAccess.resolve(this@CentralContent) }) { result ->
-                    if (resumed && foreground == foregroundRevision && version == revision && !isDestroyed && !isFinishing) {
-                        result.onSuccess { selected ->
-                            if (selected.generation >= accessGeneration && (selected.generation != accessGeneration || selected.server != server || (selected.client == null) != (client == null))) applyAccess(selected)
-                        }.onFailure {
-                            client = null; screens?.close(); screens?.clearPrivateState(); showUnauthenticatedPage()
-                            notice(it.message ?: MoteI18n.text("操作失败"))
-                        }
-                    }
-                }
-            }
+            if (accessReady && !accessTask.busy) checkAccess()
             handler.postDelayed(this, 1000)
         }
     }
@@ -299,41 +292,152 @@ internal class CentralContent(
         }; shell.header(status)
         collectionBar = LinearLayout(this).apply { tag = "central-collection-scope"; orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(moteDp(16), 0, moteDp(16), moteDp(8)) }
         shell.header(collectionBar)
-        scroll = ScrollView(this).apply { isFillViewport = true }
         body = LinearLayout(this).apply { tag = "central-body"; orientation = LinearLayout.VERTICAL; setPadding(moteDp(16), moteDp(12), moteDp(16), moteDp(24)) }
-        scroll.addView(body); shell.content(scroll)
+        scroll.addView(body)
+        pull.setOnRefreshListener(::manualRefresh)
+        shell.content(pull)
         composer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; tag = "ask-composer" }
         shell.footer(composer)
         MoteUi.styleTree(header); updateBackButton()
     }
 
+    private fun manualRefresh() {
+        if (!resumed || client == null) { pull.reset(); return }
+        onManualRefresh?.invoke()
+        val visit = readVisit()
+        val done = { if (visit()) pull.setRefreshing(false) }
+        val plugin = pluginView
+        if (plugin != null) plugin.refresh(done)
+        else refreshWork(done) { screens?.manualRefresh() }
+    }
+
+    /** Page readers may queue follow-up reads (e.g. a conversation and its tasks). */
+    internal fun refreshWork(onDone: () -> Unit, read: () -> Unit) {
+        refreshCompleted = onDone
+        read()
+        finishRefreshIfIdle()
+    }
+
+    private fun finishRefreshIfIdle() {
+        if (!isWorking) {
+            val done = refreshCompleted
+            refreshCompleted = null
+            done?.invoke()
+        }
+    }
+
+    private fun cancelRefresh() {
+        refreshCompleted = null
+        pull.reset()
+    }
+
+    /** Invalidate hidden tabs without mounting a login form or issuing any reads. */
+    internal fun discardStaleAccess(access: CentralAccess.Selection?) {
+        if (resumed || client == null) return
+        if (access?.client != null && access.generation == accessGeneration && access.server == server) return
+        dropPrivateContent()
+    }
+
+    private fun dropPrivateContent() {
+        revision++
+        pending.clear()
+        cancelRefresh()
+        pull.isEnabled = false
+        disposePluginView()
+        client = null
+        screens?.close()
+        screens?.clearPrivateState()
+        body.removeAllViews()
+        composer.removeAllViews()
+        composer.visibility = View.GONE
+        pendingWorkReaderReturn = null
+        pendingReaderReturn = null
+    }
+
     fun resume() {
-        resumed = true; foregroundRevision++
-        handler.removeCallbacks(refreshLogin); handler.postDelayed(refreshLogin, 1000)
-        work(MoteI18n.text("正在读取本机设置…"), { CentralAccess.resolve(this) }, allowSessionChange = true) { selected ->
-            applyAccess(selected)
-            if (client == null && browserLoginId != null && server.isNotBlank()) pollBrowserLogin()
-            deliverPendingResult()
-            if (client != null) screens?.resume()
-            pendingReaderReturn?.let { previous ->
-                pendingReaderReturn = null
-                if (resumed && page == "ask" && client != null && server == previous.origin && accessGeneration == previous.generation && revision == previous.revision && selectedAskConversationId == previous.conversationId) {
-                    restoreContentScroll(previous.scroll)
-                }
-            }
-            pendingWorkReaderReturn?.let { previous ->
-                pendingWorkReaderReturn=null
-                if(resumed && page=="activity" && client!=null && server==previous.origin && accessGeneration==previous.generation && revision==previous.revision)
-                    screens?.restoreWorkMemoryAfterReader(previous.conversationId,previous.scroll)
-                else body.visibility=View.VISIBLE
+        if (resumed) return
+        // Never paint the previous connection for even one frame while resolve() runs.
+        if (client != null && (connectionStamp != Settings(this).connectionGeneration() ||
+                accessExpiresAt > 0 && System.currentTimeMillis() >= accessExpiresAt)) {
+            AssistantPlugin.observeAccess(this, null)
+            dropPrivateContent()
+        }
+        resumed = true
+        foregroundRevision++
+        handler.removeCallbacks(refreshLogin)
+        handler.postDelayed(refreshLogin, 1000)
+        val mounted = accessGeneration >= 0 && client != null && body.childCount > 0 &&
+            placeholder == null && pluginView?.disposed != true
+        if (mounted) {
+            checkAccess(returning = true)
+        } else {
+            work(MoteI18n.text("正在读取本机设置…"), { CentralAccess.resolve(this) }, allowSessionChange = true) { selected ->
+                applyAccess(selected)
+                if (client == null && browserLoginId != null && server.isNotBlank()) pollBrowserLogin()
+                resumeScreens()
             }
         }
     }
+
+    internal fun recheckAccess() { if (resumed && !accessTask.busy) checkAccess() }
+
+    private fun checkAccess(returning: Boolean = false) {
+        val visit = readVisit()
+        accessTask.start("", {}, { CentralAccess.resolve(this) }) { result ->
+            if (!visit()) {
+                if (returning && resumed && !isDestroyed && !isFinishing) checkAccess(returning = true)
+                return@start
+            }
+            result.onSuccess { selected ->
+                val changed = selected.generation != accessGeneration || selected.server != server ||
+                    (selected.client == null) != (client == null)
+                val requested = (page == "activity" && activity.intent.hasExtra("workId")) ||
+                    (page == "ask" && activity.intent.hasExtra("conversationId"))
+                if (changed || requested) applyAccess(selected)
+                else if (returning) pluginView?.resume()
+            }.onFailure {
+                AssistantPlugin.observeAccess(this, null)
+                dropPrivateContent()
+                showUnauthenticatedPage()
+                notice(it.message ?: MoteI18n.text("操作失败"))
+            }
+            if (returning) resumeScreens()
+        }
+    }
+
+    private fun resumeScreens() {
+        deliverPendingResult()
+        pull.isEnabled = client != null
+        if (client != null) screens?.resume()
+        pendingReaderReturn?.let { previous ->
+            pendingReaderReturn = null
+            if (resumed && page == "ask" && client != null && server == previous.origin && accessGeneration == previous.generation && revision == previous.revision && selectedAskConversationId == previous.conversationId) {
+                restoreContentScroll(previous.scroll)
+            }
+        }
+        pendingWorkReaderReturn?.let { previous ->
+            pendingWorkReaderReturn=null
+            if(resumed && page=="activity" && client!=null && server==previous.origin && accessGeneration==previous.generation && revision==previous.revision)
+                screens?.restoreWorkMemoryAfterReader(previous.conversationId,previous.scroll)
+            else body.visibility=View.VISIBLE
+        }
+    }
+
     private fun applyAccess(selected: CentralAccess.Selection) {
         if (selected.generation < accessGeneration) return
-        advancedWeb.observe(webAccess(selected))
+        AssistantPlugin.observeAccess(this, selected)
+        connectionStamp = Settings(this).connectionGeneration()
+        val web = webAccess(selected)
+        accessExpiresAt = web.expiresAt
+        advancedWeb.observe(web)
         val endpoint = selected.server
         val sessionChanged = accessGeneration != selected.generation
+        val changed = server != endpoint
+        if (endpoint.isBlank() || selected.client == null || changed || sessionChanged) {
+            cancelRefresh()
+            disposePluginView()
+        }
+        pull.isEnabled = selected.client != null
         accessGeneration = selected.generation
         if (endpoint.isBlank()) {
             if (page == "ask" && server.isBlank() && client == null && localChatOrigin == endpoint) return
@@ -341,9 +445,8 @@ internal class CentralContent(
             showUnauthenticatedPage()
             return
         }
-        val changed = server != endpoint
         val authenticated = client == null && selected.client != null
-        if (sessionChanged) { pendingWorkReaderReturn=null;screens?.close(); screens?.clearPrivateState();body.visibility=View.VISIBLE }
+        if (sessionChanged || changed) { pendingWorkReaderReturn=null;screens?.close(); screens?.clearPrivateState();body.visibility=View.VISIBLE }
         server = endpoint; client = selected.client
         if (changed || screens == null) {
             screens = CentralScreens(this, body, File(noBackupFilesDir, "central-native/" + SourceRules.hash(endpoint)))
@@ -369,15 +472,42 @@ internal class CentralContent(
                 showUnauthenticatedPage()
             }
         }
-        else if (changed || authenticated || sessionChanged || requestedWork || body.childCount == 0 || (page == "ask" && activity.intent.hasExtra("conversationId"))) navigate(page) else if (page == "ask") scheduleAskPoll() else if (page == "activity") scheduleActivityPoll()
+        else if (changed || authenticated || sessionChanged || requestedWork || pluginView?.disposed == true || body.childCount == 0 || (page == "ask" && activity.intent.hasExtra("conversationId"))) navigate(page) else if (page == "ask") scheduleAskPoll() else if (page == "activity") scheduleActivityPoll()
         linkNotice?.let { message -> linkNotice = null; notice(message) }
     }
     private fun deliverPendingResult() {
         accessReady = true
         pendingResult?.let { (request, result, data) -> pendingResult = null; activityResult(request, result, data) }
     }
-    fun pause() { screens?.rememberAskScroll(); resumed = false; foregroundRevision++; accessReady = false; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshLogin); handler.removeCallbacks(refreshRun); disposePluginView(); screens?.pauseInsights(); screens?.close() }
-    fun close() { cancelAdvancedWeb(); disposePluginView(); pause(); pending.clear() }
+    fun pause() {
+        if (!resumed) return
+        screens?.rememberAskScroll()
+        resumed = false
+        foregroundRevision++
+        accessReady = false
+        pending.clear()
+        if (accessTask.busy) {
+            accessTask.close()
+            accessTask = UiTask(activity)
+        }
+        workPolling.stop()
+        handler.removeCallbacks(refreshLogin)
+        handler.removeCallbacks(refreshRun)
+        cancelRefresh()
+        pull.isEnabled = false
+        pluginView?.pause()
+        screens?.pauseInsights()
+        screens?.close()
+    }
+
+    fun close() {
+        cancelAdvancedWeb()
+        pause()
+        disposePluginView()
+        accessTask.close()
+        task.close()
+        readerImages.shutdown()
+    }
     fun saveState(state: Bundle) {
         state.putLong("browserDurationMs", browserDurationMs)
         state.putString("browserLoginId", browserLoginId); state.putString("browserVerifier", browserVerifier); state.putLong("browserGeneration", browserGeneration)
@@ -504,6 +634,7 @@ internal class CentralContent(
 
 
     internal fun navigate(requested: String, remember: Boolean = true) {
+        cancelRefresh()
         val next = MoteNavigation.centralRoute(requested)
         if (page == "ask" && next != "ask") screens?.rememberAskScroll()
         cancelAdvancedWeb()
@@ -537,6 +668,8 @@ internal class CentralContent(
         else navigate(page)
     }
     private fun showUnauthenticatedPage() {
+        cancelRefresh()
+        pull.isEnabled = false
         when {
             page == "ask" -> {
                 if (localChatOrigin == server && body.findViewWithTag<View>("chat-connect") != null) return
@@ -797,7 +930,7 @@ internal class CentralContent(
         linkNotice = MoteI18n.text(key)
         notice(linkNotice!!)
     }
-    internal fun enterDetail() { cancelAdvancedWeb(); clearAssistantTabAction(); backButton.visibility = View.VISIBLE; revision++; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshRun); composer.removeAllViews(); composer.visibility = View.GONE }
+    internal fun enterDetail() { cancelRefresh(); cancelAdvancedWeb(); clearAssistantTabAction(); backButton.visibility = View.VISIBLE; revision++; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshRun); composer.removeAllViews(); composer.visibility = View.GONE }
     internal fun requestFailure(error: Throwable, generation: Long = accessGeneration) {
         val offline = page == "ask" && networkFailure(error)
         // The composer's own notice already says what happened; a raw transport
@@ -852,7 +985,7 @@ internal class CentralContent(
         }; lock(body)
         // A page still waiting for its first content shows quiet rows instead of a sentence; work on a
         // filled page runs a thin line, and words appear only for reported progress or slow work.
-        val placeholder = if (body.childCount == 0) MoteComponents.skeleton(this, label).also(body::addView) else null
+        placeholder = if (body.childCount == 0) MoteComponents.skeleton(this, label).also(body::addView) else null
         val line = if (placeholder == null && label.isNotBlank()) MoteComponents.loadingLine(this, label).also {
             if (foreground == foregroundRevision && resumed) notice("")
             busyLine.addView(it, android.widget.FrameLayout.LayoutParams(-1, -1))
@@ -873,6 +1006,7 @@ internal class CentralContent(
             WorkValue(value, after.generation)
         }) { result ->
             placeholder?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+            placeholder = null
             line?.let(busyLine::removeView)
             inputs.forEach { it.isEnabled = true }
             if (version == revision && foreground == foregroundRevision && resumed && !isDestroyed && !isFinishing) {
@@ -886,6 +1020,7 @@ internal class CentralContent(
                     }
             }
             while (resumed && pending.isNotEmpty()) { val next = pending.removeFirst(); if (next.first == revision) { next.second.invoke(); break } }
+            finishRefreshIfIdle()
         }
     }
     internal fun pickAttachment(chat: Boolean = false) {

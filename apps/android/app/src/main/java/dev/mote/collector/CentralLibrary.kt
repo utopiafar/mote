@@ -33,7 +33,16 @@ internal class CentralLibrary(private val screens: CentralScreens) {
     private var onboardingBusy = false
     private var onboardingVisible = false
 
+    private var refreshList: (() -> Unit)? = null
+    fun refreshPage(page: String) {
+        refreshList?.invoke() ?: when (page) {
+            "archive" -> archive()
+            "files" -> ui.requestedFileId()?.let(::openFile)
+            else -> Unit
+        }
+    }
     fun show(page: String) {
+        refreshList = null
         onboardingVisible = false
         body.removeCallbacks(onboardingRefresh)
         when (page) {
@@ -71,6 +80,7 @@ internal class CentralLibrary(private val screens: CentralScreens) {
         val path = "/api/library/catalog?limit=24" + (if (source.isNotBlank()) "&sourceId=" + enc(source) else "")
         ui.work(MoteI18n.text("正在读取…"), { api.get(path) }) { result ->
             val descriptor = CentralCatalogDescriptor.read(result)
+            body.removeAllViews()
             ui.text(MoteI18n.text("全部资料"), NativeFontRole.TITLE_MOBILE)
             ui.text(MoteI18n.text("包括 Coding Agent 会话；可读内容不等待记忆整理。"))
             val filters = ui.card()
@@ -832,8 +842,13 @@ internal class CentralLibrary(private val screens: CentralScreens) {
     private fun memories() = topics.show()
     fun saveTopics(out: android.os.Bundle) = topics.save(out)
     fun restoreTopics(value: android.os.Bundle) = topics.restore(value)
+    fun refreshTopics() = topics.refresh()
+    fun resumeTopics() = topics.resume()
     fun pollTopics() = topics.poll()
-    fun clearTopics() = topics.clear()
+    fun clearTopics() {
+        refreshList = null
+        topics.clear()
+    }
     private fun memoryStatus(row: JSONObject): String = when (row.optString("status")) {
                 "proposed" -> MoteI18n.text("待重新处理")
                 "published" -> when {
@@ -1072,6 +1087,7 @@ internal class CentralLibrary(private val screens: CentralScreens) {
     private fun readerTime(value: String): String =
         runCatching { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.MEDIUM).withLocale(MoteI18n.locale()).withZone(ZoneId.systemDefault()).format(Instant.parse(value)) }.getOrDefault(value)
     fun paged(path: String, target: LinearLayout, cursor: String? = null, render: (JSONObject, LinearLayout) -> Unit) {
+        refreshList = { if (target.parent != null) paged(path, target, cursor, render) }
         val api = client
         ui.work(MoteI18n.text("正在读取…"), { api.get(path + (cursor?.let { (if (path.contains('?')) "&" else "?") + "cursor=" + enc(it) } ?: "")) }) { result ->
             renderPage(path, target, cursor, result, render)

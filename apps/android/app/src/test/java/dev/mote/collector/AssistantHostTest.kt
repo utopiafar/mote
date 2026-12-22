@@ -356,25 +356,33 @@ class AssistantHostTest {
         questionBacklink(life, "assistant.task:${taskIds.getValue(f.life)}", "Which generated life option should continue?")
     }
 
-    @Test fun pausingRemovesMountedPrivateContentAndResumeReadsWithdrawal() {
+    @Test fun anEmptyInitialThreeDayFeedFallsBackToThisWeek() {
+        withdrawn = true
+        val activity = open(AssistantPlugin.FEED_ROUTE)
+        await("Cold fallback to the week when the first window is empty") {
+            requests.count { it.first == "/api/assistant-cards" } == 2 &&
+                contains(activity, "本周") && contains(activity, "没有新动态")
+        }
+    }
+
+    @Test fun pauseRetainsThePageAndStaleResumeReadsWithdrawalInPlace() {
         val activity = open(AssistantPlugin.FEED_ROUTE)
         await("The feed is mounted") { contains(activity, "Generated activity") }
         val pageTag = "assistant-page:${AssistantPlugin.FEED_ROUTE}"
         val old = requireNotNull(tagged(activity, pageTag))
         activities.single().pause()
-        assertNull("Pausing disposes the real plugin contribution", old.parent)
-        assertFalse(contains(activity, "Generated activity"))
+        assertSame(old, tagged(activity, pageTag))
+        assertTrue(contains(activity, "Generated activity"))
         withdrawn = true
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(31))
         activities.single().resume()
-        await("Resuming remounts a current, empty feed and falls back from 3d to week") {
-            tagged(activity, pageTag) != null &&
-                requests.count { it.first == "/api/assistant-cards" } == 3 &&
-                contains(activity, "本周") &&
-                contains(activity, "没有新动态")
+        assertTrue("Previous snapshot remains until the stale read returns", contains(activity, "Generated activity"))
+        await("The retained feed revalidates its current window and removes withdrawn rows") {
+            requests.count { it.first == "/api/assistant-cards" } == 2 && contains(activity, "没有新动态")
         }
         assertFalse(contains(activity, "Generated activity"))
         val fresh = requireNotNull(tagged(activity, pageTag))
-        assertNotSame(old, fresh)
+        assertSame(old, fresh)
         (activity.application as MoteApplication).pluginHost.stopScope(AssistantPlugin.INSTANCE_ID)
         assertNull("Stopping the owning plugin withdraws the mounted page", fresh.parent)
     }
