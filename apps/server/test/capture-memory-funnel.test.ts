@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { uiPageText, type CaptureInput, type UiPageV3 } from '@mote/shared';
-import { CaptureMemoryFunnel, type CaptureMemoryFunnelInput } from '../src/capture-memory-funnel.js';
+import { buildApp } from '../src/app.js';
+import { CaptureMemoryFunnel, captureMemoryFunnelInput, type CaptureMemoryFunnelInput } from '../src/capture-memory-funnel.js';
 import { installCaptureMemoryIntake } from '../src/capture-memory-intake.js';
+import { EvidenceReader } from '../src/evidence-reader.js';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
 import { MaterialStore } from '../src/materials.js';
 import { MaterialMemoryWork } from '../src/material-memory-work.js';
+import { MaterialOrganizerRuntime } from '../src/material-organizers.js';
+import { MemoryStrategies } from '../src/memory-strategies.js';
+import { SourceStore } from '../src/sources.js';
 
 const at = '2026-10-01T00:00:00.000Z';
 const page = (text: string, extra: Partial<CaptureMemoryFunnelInput> = {}): CaptureMemoryFunnelInput => ({
@@ -47,6 +52,7 @@ test('system interfaces and high-confidence credentials are hard suppressed with
     page('账户余额 ￥82,610.50', { appId: 'generated.finance' }),
     page('Card CVV 321', { appId: 'generated.payment' }),
     page('', { appId: 'generated.authenticator' }),
+    page('Open vault', { appId: 'com.agilebits.onepassword' }),
   ];
   for (const input of sensitive) {
     const decision = funnel.evaluate(input);
@@ -66,6 +72,9 @@ test('empty screenshots are suppressed while OCR and real image evidence retain 
   assert.equal(funnel.evaluate({ source: 'screen', ocrText: '   ' }).reason, 'empty_screen');
   assert.equal(funnel.evaluate({ source: 'screen', ocrText: '生成的会议标题与正文' }).admit, true);
   assert.equal(funnel.evaluate({ source: 'screen', ocrText: '', imageBase64: 'Z2VuZXJhdGVkLWltYWdl' }).admit, true);
+  const stored = { ...capture('generated.camera', ''), receivedAt: at, indexingStatus: 'text_ready' as const };
+  assert.equal(funnel.evaluate(captureMemoryFunnelInput({ ...stored, blobHash: null, imageMime: null })).reason, 'empty_screen');
+  assert.equal(funnel.evaluate(captureMemoryFunnelInput({ ...stored, blobHash: 'a'.repeat(64), imageMime: 'image/webp' })).admit, true);
 });
 
 test('activity fragments are bounded by duration, meaningful state and per-stream bursts', () => {
@@ -182,6 +191,128 @@ function storedPage(text: string, index: number, options: { durationMs?: number;
     metadata: { version: 1, observedAt: lastAt, collector: { method: 'accessibility' }, uiPage: page },
   };
 }
+
+const recipe = { id: 'mote.personal-memory', version: '5' };
+const range = { after: at, before: '2026-10-01T00:05:00.000Z' };
+function capture(appId: string, ocrText: string, source: 'screen' | 'note' = 'screen'): CaptureInput {
+  return {
+    id: randomUUID(), deviceId: 'generated-device', deviceName: 'Generated phone', platform: 'android',
+    source, appId, appName: 'Generated app', capturedAt: at, durationMs: 0, windowTitle: '', ocrText,
+    privacy: { excluded: false, redacted: false, mode: 'local' },
+  };
+}
+
+for (const recipes of [undefined, [recipe]]) {
+  test(`manual Memory jobs ${recipes ? 'with' : 'without'} recipes filter ranges and honor exact owner selections`, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'mote-funnel-jobs-'));
+    const token = randomUUID();
+    const node = await buildApp({
+      path: join(directory, 'mote.yaml'), privateCredential: { token, tokenPath: 'fixture' },
+      initialDocument: {
+        version: 1, revision: 0, storage: { dataDir: directory, maxExportBytes: 1_000_000 },
+        server: { host: '127.0.0.1', port: 0, allowedOrigins: [] }, execution: { insightIntervalHours: 0 },
+        models: {
+          deployment: { model: '', apiKey: '', allowUnauthenticatedLocal: false, protocol: 'deepseek', reasoningEffort: 'high' },
+          embedding: { model: '', baseUrl: '', apiKey: '' },
+        },
+      },
+    }, { backgroundWorker: false, deferBackgroundStart: true, agent: { configured: false, query: async () => { throw Error('Unexpected model call'); }, close: async () => {} } });
+    t.after(async () => { await node.app.close(); rmSync(directory, { recursive: true, force: true }); });
+    const submit = (payload: object) => node.app.inject({
+      method: 'POST', url: '/api/memory-jobs', headers: { authorization: 'Bearer ' + token }, payload: { ...range, recipes, ...payload },
+    });
+    const article = '小红书的耳机测评比较了降噪效果、续航和不同门店的保修政策。';
+    // Span two store pages so resetting the funnel at a cursor would admit another copy.
+    const repeats = Array.from({ length: 201 }, (_, index) => ({ ...storedPage(article, index), appId: 'com.xingin.xhs' }));
+    const useful = [
+      { ...storedPage('闲鱼 ¥299', 3, { kind: 'product' }), appId: 'com.taobao.idlefish' },
+      capture('com.eg.android.AlipayGphone', '支付宝付款成功 ￥299.00'),
+      capture('com.ss.android.lark', '周五交稿'),
+      capture('generated.notes', '记得', 'note'),
+    ];
+    const blocked = [
+      capture('com.android.systemui', 'Notifications and quick settings'),
+      capture('com.agilebits.onepassword', 'Open vault'),
+      { ...capture('generated.login', 'Sign in'), windowTitle: 'Enter your password' },
+      capture('generated.bank', '银行卡号 6222 0202 0011 2233'),
+      capture('generated.identity', '身份证号 110101199003078421'),
+      capture('com.eg.android.AlipayGphone', '账户余额 ￥82,610.50'),
+      capture('generated.notes', '验证码 482913', 'note'),
+      storedPage('首页 推荐 更多', 4, { kind: 'nav' }),
+      storedPage('首页 为你推荐 热门 关注 发现 更多 推荐视频 推荐文章 推荐话题', 5, { kind: 'nav', durationMs: 1_200 }),
+    ];
+    await node.store.ingestBatch(blocked);
+    assert.equal((await submit({})).statusCode, 409, 'a noise-only range must not start a job');
+    await node.store.ingestBatch([...useful, ...repeats]);
+    const selected = await submit({});
+    assert.equal(selected.statusCode, 202, selected.body);
+    const ids: string[] = selected.json().evidenceIds;
+    assert.equal(ids.length, useful.length + 1);
+    for (const input of useful) assert.ok(ids.includes(input.id), input.appId);
+    for (const input of blocked) assert.ok(!ids.includes(input.id), input.appId);
+    assert.equal(repeats.filter(input => ids.includes(input.id)).length, 1);
+    assert.deepEqual((await submit({})).json().evidenceIds, ids, 'each request has independent duplicate history');
+
+    const picked = [blocked[0].id, blocked[1].id, blocked[3].id];
+    const exact = await submit({ evidenceIds: picked });
+    assert.equal(exact.statusCode, 202, exact.body);
+    assert.deepEqual(new Set(exact.json().evidenceIds), new Set(picked));
+    assert.equal((await submit({ evidenceIds: picked, deviceId: 'other' })).statusCode, 409);
+  });
+}
+
+function materialFixture(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-funnel-materials-'));
+  const store = new Store(directory), sources = new SourceStore(store), materials = new MaterialStore(store);
+  const organizer = new MaterialOrganizerRuntime(store, materials);
+  t.after(async () => { await organizer.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const reader = new EvidenceReader(store, sources, undefined, undefined, undefined, materials);
+  const bindings = [new MemoryStrategies().resolve(recipe).binding];
+  return { store, materials, organizer, reader, bindings };
+}
+
+test('manual ranges check every original behind Material anchors and keep the authored note once', async t => {
+  const { store, materials, organizer, reader, bindings } = materialFixture(t);
+  const note = capture('generated.notes', '周五', 'note');
+  const safe = capture('generated.checkout', 'Order confirmed');
+  await store.ingestBatch([
+    note, safe, { ...capture('generated.checkout', 'Enter your payment password'), capturedAt: '2026-10-01T00:00:01.000Z' },
+    capture('com.android.systemui', 'Notification shade'), capture('generated.notes', '验证码 482913', 'note'),
+  ]);
+  await organizer.tick(50);
+  const authored = materials.list({ kind: 'mote.note' }).items.find(item => item.origin.externalId === note.id)!;
+  const segments = materials.list({ kind: 'mote.screen-segment' }).items;
+  assert.deepEqual(segments.map(item => item.memberCount).sort(), [1, 2]);
+  const anchors = materials.evidenceIds(authored.ref);
+  assert.ok(anchors.length);
+  assert.deepEqual(new Set(reader.memorySelection(range).evidenceIds), new Set([...anchors, safe.id]));
+  const planned = reader.memoryPlanSelection(range, bindings);
+  assert.deepEqual(planned.manualPlans.map(plan => plan.selectedRef), [authored.ref]);
+  assert.deepEqual(planned.evidenceIds, [safe.id]);
+  const explicit = materials.evidenceIds(segments[0].ref);
+  const picked = reader.memoryPlanSelection(range, bindings, undefined, explicit);
+  assert.deepEqual(picked.manualPlans.map(plan => plan.evidenceAllowList), [explicit]);
+});
+
+test('range selection throttles activity Materials even when the latest observation is listed first', async t => {
+  const { store, materials, organizer, reader, bindings } = materialFixture(t);
+  for (const [seconds, durationMs] of [[0, 2_500], [10, 2_500], [20, 500]]) {
+    await store.ingest({
+      ...capture('generated.reader', ''), source: 'activity', durationMs,
+      capturedAt: new Date(Date.parse(at) + seconds * 1000).toISOString(),
+      privacy: { excluded: false, redacted: false, mode: 'none', collection: 'activity' },
+    });
+    await organizer.tick(20);
+  }
+  const states = materials.list({ kind: 'mote.state-series' }).items;
+  assert.equal(states.length, 3);
+  const scope = { ...range, sourceId: states[0].origin.sourceId };
+  const planned = reader.memoryPlanSelection(scope, bindings);
+  assert.equal(planned.manualPlans.length, 1);
+  const selected = planned.manualPlans[0].selectedRef;
+  assert.ok([at, '2026-10-01T00:00:10.000Z'].includes(materials.get(selected)!.origin.firstAt!));
+  assert.deepEqual(reader.memorySelection(scope).evidenceIds, materials.evidenceIds(selected));
+});
 
 test('1,200 stored mobile originals remain readable and searchable while only admitted captures receive Memory authorization', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-capture-funnel-'));
