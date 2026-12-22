@@ -4,9 +4,11 @@ import {randomUUID} from 'node:crypto';
 import {existsSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import Fastify from 'fastify';
 import sharp from 'sharp';
 import type {AppLayoutParseInput,CaptureInput,OcrBox,Transcript} from '@mote/shared';
 import {buildApp} from '../src/app.js';
+import {FeatureScope} from '../src/features/index.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {ContextItemView} from '../src/context-read-service.js';
 import {contextItemToNormalizedFact,FactStreamReader,type NormalizedFact} from '../src/fact-stream.js';
@@ -14,6 +16,8 @@ import {polygonToBBox,extractKeyValueRows,groupOcrLines,isCenteredTimestampPill}
 import {AppLayoutParserRegistry,defaultAppLayoutParserRegistry,structuredMobileFactFields} from '../src/mobile-layout-parsers/registry.js';
 import {MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,publishMobileLayoutOutputs} from '../src/mobile-layout-parsers/outputs.js';
 import {createQueryAgentSpendingRunner,deterministicSpendingDraft} from '../src/plugins/spending-ledger/analyzer.js';
+import {createSpendingLedgerPlugin} from '../src/plugins/spending-ledger/index.js';
+import {createMoteContextPort} from '../src/plugins/plugin-context-service.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
@@ -284,6 +288,77 @@ test('spending HTTP analysis accepts fully structured receipts without a configu
   assert.equal(summary.statusCode,200,summary.body);
   assert.equal(summary.json().modelConfigured,false);
   assert.equal(summary.json().entries[0].merchant,'Generated Zero-LLM Merchant');
+});
+
+test('model-free receipts survive unrelated text and leave the day open for later model analysis',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-mixed-')),store=new Store(directory),app=Fastify();
+  const date='2026-12-19',noteId=randomUUID(),receiptId=randomUUID();
+  let configured=false,calls=0;
+  const plugin=createSpendingLedgerPlugin({
+    store,facts:new FactStreamReader(store),owner:()=>{},isModelConfigured:()=>configured,
+    queryAgent:async request=>{
+      calls++;
+      assert.deepEqual(request.evidenceIds,[noteId]);
+      return {answer:JSON.stringify({transactions:[{evidenceId:noteId,merchant:'Generated cafe',amount:8}]}),citations:[],trace:[],runId:randomUUID()};
+    },
+  });
+  t.after(async()=>{await app.close();await plugin.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  const scope=new FeatureScope();
+  t.after(()=>scope.close());
+  plugin.route.mount(app,scope);
+  await plugin.build.enable();
+  const analyze=(force=false)=>app.inject({method:'POST',url:'/api/plugins/spending-ledger/analyze',payload:{date,timeZone:'UTC',force}});
+  const capture={deviceId:'generated-phone',deviceName:'Phone',platform:'android' as const,capturedAt:date+'T04:30:45.000Z',durationMs:0,privacy:{excluded:false,redacted:false,mode:'local' as const}};
+  await store.ingest({...capture,id:noteId,source:'note',ocrText:'Generated cafe expense 8 CNY'});
+  assert.equal((await analyze()).statusCode,409,'unstructured text alone still needs a model');
+  await store.ingest({...capture,id:receiptId,source:'screen',appId:'com.tencent.mm',appName:'WeChat',ocrText:'Generated receipt'});
+  const fact={kind:'payment_receipt' as const,app:'com.tencent.mm',amount:42,currency:'CNY',merchant:'Generated restaurant',occurredAt:capture.capturedAt};
+  publishMobileLayoutOutputs(store.db,receiptId,input(fact.app,[]),{matched:true,parserId:'generated',parserVersion:'1',confidence:0.98,fact});
+  const local=await analyze();
+  assert.equal(local.statusCode,200,local.body);
+  assert.equal(local.json().entriesAdded,1);
+  assert.equal(calls,0);
+  assert.equal(await plugin.store.isDateAnalyzed(date),false);
+  configured=true;
+  assert.equal((await analyze()).json().entriesAdded,2);
+  assert.equal(calls,1);
+  assert.equal(await plugin.store.isDateAnalyzed(date),true);
+  configured=false;
+  assert.equal((await analyze(true)).json().entriesAdded,1);
+  assert.equal(calls,1);
+  const summary=await plugin.store.getSummary(date,date,'UTC');
+  assert.deepEqual(summary.entries.map(entry=>entry.amount).sort((a,b)=>a-b),[8,42]);
+});
+
+test('plugin day facts batch current projections and hydrate before deduplicating in event order',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-mobile-day-')),store=new Store(directory);
+  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+  const facts=new FactStreamReader(store),context=createMoteContextPort({db:store.db,facts});
+  const receipt=async(second:number,amount:number)=>{
+    const id=randomUUID(),capturedAt=new Date(Date.parse('2026-12-19T04:30:00Z')+second*1000).toISOString();
+    const image=await sharp({create:{width:16,height:16,channels:3,background:{r:second,g:20,b:30}}}).png().toBuffer();
+    await store.ingest({id,deviceId:'generated-phone',deviceName:'Generated Phone',platform:'android',source:'screen',capturedAt,durationMs:0,appId:'com.tencent.mm',appName:'WeChat',ocrText:'',ocr:{status:'disabled'},imageMime:'image/png',imageBase64:image.toString('base64'),privacy:{excluded:false,redacted:false,mode:'local'}});
+    const fact={kind:'payment_receipt' as const,app:'com.tencent.mm',amount,currency:'CNY',merchant:'Generated Merchant'};
+    publishMobileLayoutOutputs(store.db,id,input(fact.app,[],{appVersionName:'8.0.50'}),{matched:true,parserId:'generated',parserVersion:'1',confidence:0.98,fact});
+    return id;
+  };
+  const second=await receipt(20,25),duplicate=await receipt(30,25),first=await receipt(10,12);
+  const query={date:'2026-12-19',timeZone:'UTC'};
+  const expected=facts.queryDay(query);
+  const prepare=t.mock.method(store.db,'prepare');
+  const day=await context.queryDayFacts(query);
+  assert.deepEqual(day,expected);
+  assert.equal(day.totalMatched,3);
+  assert.deepEqual(day.dated.map(f=>[f.id,f.fields?.amount?.[0],f.appVersion,f.structuredConfidence]),[[first,'12','8.0.50',0.98],[second,'25','8.0.50',0.98]]);
+  assert.match(day.dated[0]!.text,/Generated Merchant CNY 12/);
+  const reads=prepare.mock.calls.filter(call=>String(call.arguments[0]).includes("kind='structured_fact'"));
+  assert.equal(reads.length,1,'one structured output query serves all three captures');
+  const plan=store.db.prepare('EXPLAIN QUERY PLAN '+reads[0]!.arguments[0]).all(JSON.stringify([first,second,duplicate]));
+  assert.ok(plan.some(row=>String(row.detail).includes('item_outputs_item')),JSON.stringify(plan));
+  store.db.prepare("UPDATE item_outputs SET current=0 WHERE item_id=? AND kind='structured_fact'").run(second);
+  const all=await context.queryDayFacts({...query,dedupeWindowMs:0});
+  assert.deepEqual(all.dated.map(f=>f.id),[first,second,duplicate]);
+  assert.equal(all.dated[1]!.structuredFact,undefined,'superseded receipt metadata cannot create a draft');
 });
 
 async function imagePipelineFixture(t:import('node:test').TestContext){

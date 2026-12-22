@@ -189,12 +189,22 @@ export function deterministicSpendingDraft(fact:NormalizedFact):SpendingEntryDra
   };
 }
 
+export function partitionSpendingFacts(facts: readonly NormalizedFact[]) {
+  const deterministic: SpendingEntryDraft[] = [];
+  const fallbackFacts: NormalizedFact[] = [];
+  for (const fact of facts) {
+    const draft = deterministicSpendingDraft(fact);
+    if (draft) deterministic.push(draft);
+    else if (!fact.structuredKind) fallbackFacts.push(fact);
+  }
+  return { deterministic, fallbackFacts };
+}
+
 export function createQueryAgentSpendingRunner(
   queryAgent: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>,
 ): SpendingModelRunner {
   return async ({ date, timeZone, locale, facts, executionLane, modelProfileId, evidenceIds, signal }) => {
-    const deterministic=facts.flatMap(fact=>{const draft=deterministicSpendingDraft(fact);return draft?[draft]:[];});
-    const fallbackFacts=facts.filter(fact=>!fact.structuredKind&&!deterministicSpendingDraft(fact));
+    const { deterministic, fallbackFacts } = partitionSpendingFacts(facts);
     if (!fallbackFacts.length) return deterministic;
     const byId = new Map(fallbackFacts.map(f => [f.id, f]));
     const question = buildSpendingPrompt({ date, timeZone, locale, facts:fallbackFacts });

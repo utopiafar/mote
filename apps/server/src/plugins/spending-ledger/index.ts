@@ -37,8 +37,8 @@ import {
 import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
 import {
   createQueryAgentSpendingRunner,
-  deterministicSpendingDraft,
   gatherSpendingDayOffThread,
+  partitionSpendingFacts,
   planSpendingBatchOffThread,
   type SpendingModelRunner,
   type SpendingWorkerOptions,
@@ -346,11 +346,12 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
               skippedDates.push(date);
               continue;
             }
-            if (!ctx.motePluginModel.isConfigured() && dayFacts.some(fact => !deterministicSpendingDraft(fact))) {
+            const local = ctx.motePluginModel.isConfigured() ? undefined : partitionSpendingFacts(dayFacts);
+            if (local && !local.deterministic.length) {
               throw new StoreError(moteText('模型未配置，可先手动记账。'), 409);
             }
             try {
-              const drafts = await runner({
+              const drafts = local?.deterministic ?? await runner({
                 date,
                 timeZone,
                 locale,
@@ -360,8 +361,11 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
                 signal: controller.signal,
               });
               if (!active || controller.signal.aborted) break;
-              entriesAdded += await dataStore.saveInferredDay(date, timeZone, drafts, { minAmount });
+              // Unstructured observations can still be analyzed once a model is configured.
+              const partial = Boolean(local?.fallbackFacts.length);
+              entriesAdded += await dataStore.saveInferredDay(date, timeZone, drafts, { minAmount, partial });
               analyzedDates.push(date);
+              if (partial) continue;
               autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([undatedImportPolicy, minAmount, dayFacts.map(f => [f.id, f.occurredAt, f.text.slice(0, 160)])]),
