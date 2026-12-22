@@ -52,7 +52,7 @@ class AppPolicyInstrumentedTest {
         require(!settings.enabled && context.queue().depth() == 0)
         var pipeline: CapturePipeline? = null
         try {
-            val baseline = Operations.ledger(context).read().getJSONObject("counts")
+            val baseline = Operations.snapshot(context).getJSONObject("counts")
             val config = settings.read().copy(server = "https://127.0.0.1:1", token = "generated-policy-test-token-only-123456789", mode = "projection", uiPageMode = "ui_preferred",
                 appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.ACTIVITY, "").json())
             settings.save(config); settings.enabled = true; assertEquals("accessibility", config.effectiveMode())
@@ -81,7 +81,7 @@ class AppPolicyInstrumentedTest {
             assertEquals(preserved, context.queue().peek()!!.toString())
             context.queue().acknowledge(first.getString("id"))
             val second = context.queue().peek()!!; assertEquals(5_000L, second.getLong("durationMs")); assertFalse(second.has("metadata")); assertEquals("activity", second.getString("source"))
-            val after = Operations.ledger(context).read().getJSONObject("counts")
+            val after = Operations.snapshot(context).getJSONObject("counts")
             assertEquals(baseline.getLong("CAPTURE_REQUESTED"), after.getLong("CAPTURE_REQUESTED"))
             assertEquals(baseline.getLong("FRAME_RECEIVED"), after.getLong("FRAME_RECEIVED"))
             assertEquals(2, after.getLong("ACTIVITY_QUEUED") - baseline.getLong("ACTIVITY_QUEUED"))
@@ -132,8 +132,8 @@ class AppPolicyInstrumentedTest {
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap()
         val services = shell("settings get secure enabled_accessibility_services"); val accessibility = shell("settings get secure accessibility_enabled")
         require(context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) { "Host fixture must grant and later restore notification permission outside instrumentation" }
-        val baseline = Operations.ledger(context).read().getJSONObject("counts")
-        fun count(kind: String) = Operations.ledger(context).read().getJSONObject("counts").getLong(kind) - baseline.getLong(kind)
+        val baseline = Operations.snapshot(context).getJSONObject("counts")
+        fun count(kind: String) = Operations.snapshot(context).getJSONObject("counts").getLong(kind) - baseline.getLong(kind)
         fun stop() { settings.enabled = false; CaptureAccessibilityService.instance?.stopCapture(); waitUntil { ConnectionGuard.processing.get() == 0 } }
         fun records(source: String): org.json.JSONArray {
             val (status, result) = HttpJson.get("$server/api/captures?deviceId=${settings.deviceId}&source=$source&limit=50", token)
@@ -262,8 +262,8 @@ class AppPolicyInstrumentedTest {
                 val c = base.copy(appCollectionRules = AppCollectionRules.fromLines(
                     AppCollectionMode.OFF, "${context.packageName}.test=${mode.wire}\ncom.android.systemui=screenshot").json())
                 settings.save(c)
-                val before = Operations.ledger(context).read().getJSONObject("counts")
-                fun delta(key: String) = Operations.ledger(context).read().getJSONObject("counts").getLong(key) - before.getLong(key)
+                val before = Operations.snapshot(context).getJSONObject("counts")
+                fun delta(key: String) = Operations.snapshot(context).getJSONObject("counts").getLong(key) - before.getLong(key)
                 androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).awaitMainUi().use { scenario ->
                     scenario.onActivity { activity -> MainActivity::class.java.getDeclaredMethod("startCapture").apply { isAccessible = true }.invoke(activity) }
                 acceptGeneratedStartPreview()

@@ -1,5 +1,6 @@
 package dev.mote.collector
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -130,9 +131,9 @@ class PowerOptimizationInstrumentedTest {
         }
         try {
             prefs.edit().clear().commit()
-            assertEquals(AppCollectionRules.DEFAULT, Settings(isolated).read().appCollectionRules)
+            assertEquals(AppCollectionRules.CONTENT_DEFAULT, Settings(isolated).read().appCollectionRules)
             prefs.edit().putBoolean("enabled", true).commit()
-            assertEquals(AppCollectionRules.DEFAULT, Settings(isolated).read().appCollectionRules)
+            assertEquals(AppCollectionRules.CONTENT_DEFAULT, Settings(isolated).read().appCollectionRules)
             prefs.edit().remove("appCollectionRules").putInt("interval", 30).commit()
             assertThrows(IllegalStateException::class.java) { Settings(isolated) }
         } finally { prefs.edit().clear().commit() }
@@ -187,18 +188,22 @@ class PowerOptimizationInstrumentedTest {
         val settings = Settings(context); val original = settings.read()
         try {
             settings.save(original.copy(ocrMode = "dual"))
-            ActivityScenario.launch(MainActivity::class.java).awaitMainUi().use { scenario ->
+            val intent = Intent(context, MainActivity::class.java).putExtra("page", "CAPTURE_SCOPE")
+            ActivityScenario.launch<MainActivity>(intent).awaitMainUi().use { scenario ->
                 scenario.onActivity { activity ->
-                    activity.openGeneratedAdd(MoteAddAction.SCREEN)
-                    views(activity.window.decorView).filterIsInstance<TextView>().single { it.isShown && it.text.toString() == "高级：截图文字隐私审查" }.performClick()
-                    val selectors = views(activity.window.decorView).filterIsInstance<Spinner>()
-                    val ocr = selectors.single { it.adapter.count == 3 && it.adapter.getItem(0).toString() == "中文与拉丁文（单引擎）" }
+                    for (label in listOf(MoteI18n.text("资料说明与其他设置"), MoteI18n.text("高级采集设置"), MoteI18n.text("高级：截图文字隐私审查"))) {
+                        val button = views(activity.window.decorView).filterIsInstance<TextView>().single { it.isShown && it.text.toString() == label }
+                        assertTrue(button.performClick())
+                    }
+                    val selectors = views(activity.window.decorView).filterIsInstance<Spinner>().filter { it.isShown }
+                    val ocr = selectors.single { it.adapter.count == 3 && it.adapter.getItem(0).toString() == MoteI18n.text("中文与拉丁文（单引擎）") }
                     assertEquals(2, ocr.selectedItemPosition)
-                    ocr.setSelection(1); assertEquals("仅拉丁文", ocr.selectedItem.toString())
+                    ocr.setSelection(1); assertEquals(MoteI18n.text("仅拉丁文"), ocr.selectedItem.toString())
                 }
                 instrumentation.waitForIdleSync()
                 scenario.onActivity { activity ->
-                    views(activity.window.decorView).filterIsInstance<TextView>().single { it.isShown && it.text.toString() == "保存设置" }.performClick()
+                    val save = views(activity.window.decorView).filterIsInstance<TextView>().single { it.isShown && it.text.toString() == MoteI18n.text("保存设置") }
+                    assertTrue(save.performClick())
                 }
                 val deadline = System.currentTimeMillis() + 30_000
                 while (settings.read().ocrMode != "latin") { check(System.currentTimeMillis() < deadline); Thread.sleep(50) }

@@ -216,7 +216,7 @@ class CaptureRecordsInstrumentedTest {
                         assertTrue(CapturePreview.hasImage(record))
                         assertEquals("", record.getString("ocrText"))
                         assertEquals("disabled", record.getJSONObject("ocr").getString("status"))
-                        if (!metadata) assertFalse(record.getJSONObject("metadata").has("device"))
+                        if (!metadata) assertFalse(record.has("metadata"))
                         assertEquals(0L, record.getLong("durationMs"))
                         expected.put(JSONObject().put("id", id).put("duplicate", false).put("mode", mode))
                     }

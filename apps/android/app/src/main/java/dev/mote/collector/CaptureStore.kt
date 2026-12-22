@@ -7,7 +7,7 @@ import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 
-fun Context.queue() = CaptureStore(SyncQueueStore.get(this), SyncBlobStore(this), Settings(this).dataOrigin())
+fun Context.queue() = CaptureStore(SyncQueueStore.get(this), SyncBlobStore(this), Settings.dataOrigin(this))
 
 /** Retained-library view over sync_items. Owner decisions never travel on the wire. */
 class CaptureStore(

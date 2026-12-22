@@ -324,15 +324,14 @@ internal class SourceOwner internal constructor(
 
     /** Explicit pause/resume is the owner's decision; a stale UI action cannot
      * resurrect a source that was removed in the meantime. */
-    internal fun setEnabled(id: String): Boolean {
+    internal fun setEnabled(id: String, enabled: Boolean): Boolean {
         requireActive()
         val source = source(id) ?: return false
-        val changed = store.setEnabled(id, !source.enabled)
-        if (changed) {
-            if (source.enabled) scheduler.cancel(id)
-            scheduler.schedule(manual = true)
-        }
-        return changed
+        if (source.enabled == enabled) return true
+        if (!store.setEnabled(id, enabled)) return false
+        if (!enabled) scheduler.cancel(id)
+        scheduler.schedule(manual = true)
+        return true
     }
 
     internal fun save(source: LocalSource) {

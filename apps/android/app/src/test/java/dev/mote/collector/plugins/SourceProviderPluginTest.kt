@@ -82,6 +82,25 @@ class SourceProviderPluginTest : GeneratedSyncStores() {
         assertTrue(scheduler.cancelsAll > 0)
     }
 
+    @Test fun stalePauseKeepsTheSourcePausedAndRemovedSourcesRejectBothActions() {
+        val (_, owner, scheduler) = started(mutableMapOf())
+        val original = source()
+        owner.save(original)
+        val pauseTarget = !original.enabled
+        assertTrue(owner.setEnabled(original.id, false))
+        val schedules = scheduler.schedules
+        assertTrue(owner.setEnabled(original.id, pauseTarget))
+        assertFalse(owner.source(original.id)!!.enabled)
+        assertEquals(listOf(original.id), scheduler.cancelled)
+        assertEquals(schedules, scheduler.schedules)
+        assertTrue(owner.setEnabled(original.id, true))
+        assertEquals(original, owner.source(original.id))
+        owner.remove(original.id)
+        assertFalse(owner.setEnabled(original.id, false))
+        assertFalse(owner.setEnabled(original.id, true))
+        assertNull(owner.source(original.id))
+    }
+
     @Test fun removeCannotResurrectTheSourceAndCancelsOnlyItsOwnChain() {
         val (_, owner, scheduler) = started(mutableMapOf("one" to true, "two" to true))
         owner.save(source("one"))

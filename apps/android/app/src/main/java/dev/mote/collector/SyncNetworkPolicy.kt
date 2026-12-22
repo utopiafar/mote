@@ -53,11 +53,17 @@ enum class SyncNetworkPolicy(val wire: String) {
 
         internal fun fromLegacy(wifiOnly: Boolean) = if (wifiOnly) WIFI_ONLY else ANY_NETWORK
 
-        /** Preserve the existing unmetered Wi-Fi restriction. Other live transports use the mobile tier. */
         fun currentNetwork(context: Context): SyncNetwork {
             val manager = context.getSystemService(ConnectivityManager::class.java)
-            val capabilities = manager.getNetworkCapabilities(manager.activeNetwork) ?: return SyncNetwork.NONE
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return SyncNetwork.WIFI
+            return classify(manager.getNetworkCapabilities(manager.activeNetwork))
+        }
+
+        /** Unmetered Wi-Fi and Ethernet share the media tier. Other live transports use the mobile tier. */
+        internal fun classify(capabilities: NetworkCapabilities?): SyncNetwork {
+            if (capabilities == null) return SyncNetwork.NONE
+            val wifiOrEthernet = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            if (wifiOrEthernet && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return SyncNetwork.WIFI
             return SyncNetwork.CELLULAR
         }
     }

@@ -60,6 +60,36 @@ class CapturePipelineHygieneTest {
         }
     }
 
+    @Test fun screenshotsOnlyIncludeObservationAndRawMetadataWhenEnabled() {
+        fun screenshot(ms: Long, enabled: Boolean): JSONObject {
+            settings.save(config.copy(metadataEnabled = enabled))
+            val sample = CaptureObservation(at = at(ms), elapsed = ms, rawMetadata = JSONObject()
+                .put("activityName", "GeneratedReader").put("rawUiTree", JSONObject().put("text", "Generated page")))
+            val bitmap = Bitmap.createBitmap(120, 60, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+            pipeline.submit(bitmap, windows, settings.read(), sample.at, ms, sample)
+            awaitIdle()
+            val event = context.queue().peekBatch().single { it.getString("capturedAt") == sample.at }
+            assertEquals("screen", event.getString("source"))
+            assertNotNull(context.queue().image(event.getString("id")))
+            if (enabled) {
+                val metadata = event.getJSONObject("metadata")
+                assertEquals("accessibility", metadata.getJSONObject("collector").getString("method"))
+                assertEquals(120, metadata.getJSONObject("capture").getInt("width"))
+                assertEquals("GeneratedReader", metadata.getString("activityName"))
+                assertEquals("Generated page", metadata.getJSONObject("rawUiTree").getString("text"))
+                val observation = metadata.getJSONObject("captureObservation")
+                assertEquals(sample.id, observation.getString("id"))
+                val selected = observation.getJSONObject("selected")
+                assertTrue(selected.getBoolean("screenshots"))
+                assertTrue(selected.getBoolean("duration"))
+                assertTrue(selected.getBoolean("structured"))
+            }
+            return event
+        }
+        assertFalse(screenshot(0, false).has("metadata"))
+        screenshot(5_000, true)
+    }
+
     @Test fun duplicateFramesNeitherEnqueuePlaceholdersNorScheduleUploadsEvenWithLocalDiagnostics() {
         fun frame(ms: Long) {
             val bitmap = Bitmap.createBitmap(120, 60, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
