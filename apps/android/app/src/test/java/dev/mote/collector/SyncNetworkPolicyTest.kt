@@ -1,8 +1,41 @@
 package dev.mote.collector
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.work.NetworkType
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = android.app.Application::class, sdk = [35])
+class SyncNetworkTransportTest {
+    @Test fun onlyUnmeteredWifiAndEthernetUseTheMediaTier() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val network = requireNotNull(manager.activeNetwork)
+        assertEquals(SyncNetwork.NONE, SyncNetworkPolicy.classify(null))
+
+        fun classify(transport: Int, unmetered: Boolean): SyncNetwork {
+            val capabilities = ShadowNetworkCapabilities.newInstance()
+            shadowOf(capabilities).addTransportType(transport)
+            if (unmetered) shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            shadowOf(manager).setNetworkCapabilities(network, capabilities)
+            return SyncNetworkPolicy.currentNetwork(context)
+        }
+        for (transport in listOf(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            assertEquals(SyncNetwork.WIFI, classify(transport, unmetered = true))
+            assertEquals(SyncNetwork.CELLULAR, classify(transport, unmetered = false))
+        }
+        assertEquals(SyncNetwork.CELLULAR, classify(NetworkCapabilities.TRANSPORT_CELLULAR, unmetered = true))
+        assertEquals(SyncNetwork.CELLULAR, classify(NetworkCapabilities.TRANSPORT_CELLULAR, unmetered = false))
+    }
+}
 
 class SyncNetworkPolicyTest {
     @Test fun textTierAllowsSmallRecordsOnAnyLiveNetworkExceptWifiOnly() {
