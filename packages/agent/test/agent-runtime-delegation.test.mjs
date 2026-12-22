@@ -16,6 +16,8 @@ test('HTTP and Codex descriptors disable native delegation and keep only the Hos
 test('Codex App Server policy keeps native subagent and team features off', () => {
   for (const serviceTier of ['default', 'fast']) {
     const config = codexAppServerConfig({workspace: false, serviceTier});
+    assert.match(config, /^\[agents\]\nenabled = false$/m);
+    assert.doesNotMatch(config, /^multi_agent =/m, 'deprecated keys stop App Server startup');
     for (const key of CODEX_NATIVE_DELEGATION_FEATURES) assert.match(config, new RegExp(`^${key} = false$`, 'm'), key);
     assert.match(config, /^web_search = "disabled"$/m);
     if (serviceTier === 'fast') assert.match(config, /^fast_mode = true$/m);

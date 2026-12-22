@@ -17,7 +17,7 @@ export function codexContextCapacity(model:string,contextWindow=CODEX_CONSERVATI
 
 export const CODEX_APP_SERVER_ARGS = Object.freeze(['app-server', '--listen', 'stdio://']);
 /** Native subagent/team producers stay off in every Mote App Server home. */
-export const CODEX_NATIVE_DELEGATION_FEATURES = Object.freeze(['multi_agent', 'multi_agent_v2', 'collab'] as const);
+export const CODEX_NATIVE_DELEGATION_FEATURES = Object.freeze(['multi_agent_v2', 'collab'] as const);
 
 export interface CodexLaunchOptions {
   readonly executable?: string;
@@ -40,6 +40,7 @@ export function codexAppServerConfig(options: CodexAppServerConfigOptions = {}):
     '[tools.update_plan]', 'enabled = false', '[tools.experimental_request_user_input]', 'enabled = false',
     '[orchestrator.skills]', 'enabled = false', '[orchestrator.mcp]', 'enabled = false', '[skills]', 'include_instructions = false', '[skills.bundled]', 'enabled = false',
     '[history]', 'persistence = "none"', '[analytics]', 'enabled = false',
+    '[agents]', 'enabled = false',
     '[features]', ...['apps', 'connectors', 'plugins', 'hooks', 'codex_hooks', 'memories', 'goals', ...CODEX_NATIVE_DELEGATION_FEATURES, 'browser_use', 'computer_use', 'js_repl', 'code_mode', 'code_mode_only', 'image_generation', 'imagegenext', 'view_image', 'skill_mcp_dependency_install', 'tool_suggest', 'request_permissions_tool', 'shell_snapshot', 'remote_control'].map(key => `${key} = false`),
     ...(options.serviceTier === 'fast' ? ['fast_mode = true'] : []),
     `shell_tool = ${Boolean(options.workspace)}`, `unified_exec = ${Boolean(options.workspace)}`, `apply_patch_freeform = ${Boolean(options.workspace)}`,
