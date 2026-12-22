@@ -157,7 +157,9 @@ test('desktop capture-channel outbox consumes actual device context routes witho
     privacy: { excluded: false as const, redacted: false, mode: 'none' as const, collection: 'activity' as const },
   };
   await store.ingest(input);
-  const original = store.db.prepare('SELECT json FROM captures WHERE id=?').get(input.id)!.json;
+  const originalRow = () => JSON.stringify(store.db.prepare('SELECT content_text, metadata_json, revision, updated_at FROM items WHERE id=?').get(input.id));
+  const original = originalRow();
+  assert.notEqual(original, 'undefined');
   const serverUrl = await app.listen({ host: '127.0.0.1', port: 0 });
   const manager = new LocalSourceManager(join(directory, 'desktop'), {
     ...defaultConfig(), deviceId, serverUrl, token, syncMode: 'manual', syncPaused: true,
@@ -178,7 +180,7 @@ test('desktop capture-channel outbox consumes actual device context routes witho
     assert.equal(accepted.snapshot.version, 1);
     assert.equal(accepted.pending, undefined);
     assert.equal((await manager.captureContext('screen')).snapshot.description, '');
-    assert.equal(store.db.prepare('SELECT json FROM captures WHERE id=?').get(input.id)!.json, original);
+    assert.equal(originalRow(), original);
     await manager.saveCaptureContext('activity', { expectedVersion: 1, description: '' });
     await manager.flushPending(signal);
     assert.equal((await manager.captureContext('activity')).snapshot.description, '');
