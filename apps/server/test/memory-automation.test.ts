@@ -8,6 +8,7 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {MemoryInputAuthorization} from '../src/memory-input-authorization.js';
 import {MemoryAutomation} from '../src/memory-automation.js';
+import {recordMemoryLifecycleEvent,recordConversationLifecycleEvent} from '../src/memory-lifecycle-events.js';
 import {MemoryLifecycle} from '../src/memory-lifecycle.js';
 
 function fixture(t:import('node:test').TestContext){const directory=mkdtempSync(join(tmpdir(),'mote-automation-')),store=new Store(directory);t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});return store;}
@@ -46,7 +47,7 @@ test('paused integration drains an admitted window, resume skips the gap without
   lifecycle.register({id:'consolidation',version:'fixture',stream:'memory',async run(){calls++;if(calls===1){entered();await new Promise<void>(r=>release=r);}}});
   lifecycle.register({id:'working',version:'fixture',stream:'conversation',async run(){working++;}});
   lifecycle.configure({...lifecycle.settings(),consolidation:{...lifecycle.settings().consolidation,minChanges:1},working:{...lifecycle.settings().working,minChanges:1}});
-  const event=(stream:string)=>store.db.prepare('INSERT INTO memory_events(stream,entity) VALUES(?,?)').run(stream,randomUUID());
+  const event=(stream:'memory'|'conversation')=>stream==='memory'?recordMemoryLifecycleEvent(store.db,randomUUID(),'episode'):recordConversationLifecycleEvent(store.db,randomUUID());
   event('memory');const draining=lifecycle.tick();await ready;control.command('pause',command(control));event('memory');event('conversation');
   control.command('resume',command(control));release();await draining;
   await lifecycle.tick();assert.equal(calls,1,'resume did not create integration for the paused gap');assert.equal(working,1,'independent working lane is preserved');
@@ -81,16 +82,16 @@ test('resume rollback retains the admitted round and a command replay never move
  lifecycle.configure({...lifecycle.settings(),drainWindows:2,extraction:{...lifecycle.settings().extraction,minChanges:1,maxItems:1}});
  const emit=()=>store.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'upsert',?)").run(randomUUID(),new Date().toISOString());
  emit();emit();await lifecycle.tick();control.command('pause',command(control));emit();
- const before=String(store.db.prepare("SELECT json FROM memory_lifecycle_state WHERE id='extraction'").get()!.json),resume=command(control);
+ const before=String(store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE id='mls:extraction'").get()!.json),resume=command(control);
  control.onResume=()=>{lifecycle.resumeAutomaticBacklog();throw Error('Generated participant failure');};
  assert.throws(()=>control.command('resume',resume),/Generated participant failure/);
  assert.equal(control.accepting(),false);assert.equal(control.state().revision,resume.expectedRevision);
- assert.equal(store.db.prepare("SELECT json FROM memory_lifecycle_state WHERE id='extraction'").get()!.json,before);
- assert.equal(store.db.prepare('SELECT 1 FROM memory_control_commands WHERE operation_id=?').get(resume.operationId),undefined);
+ assert.equal(store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE id='mls:extraction'").get()!.json,before);
+ assert.equal(store.db.prepare("SELECT 1 FROM memory_control_state WHERE kind='mem_ctrl_cmd' AND item_id=?").get(resume.operationId),undefined);
  control.onResume=()=>lifecycle.resumeAutomaticBacklog();control.command('resume',resume);
- const committed=String(store.db.prepare("SELECT json FROM memory_lifecycle_state WHERE id='extraction'").get()!.json);
+ const committed=String(store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE id='mls:extraction'").get()!.json);
  emit();control.command('resume',resume);
- assert.equal(store.db.prepare("SELECT json FROM memory_lifecycle_state WHERE id='extraction'").get()!.json,committed,'replaying a command cannot retire later arrivals');
+ assert.equal(store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE id='mls:extraction'").get()!.json,committed,'replaying a command cannot retire later arrivals');
 });
 
 test('a failing post-commit cleanup preserves the command receipt and retry cannot repeat its effects',t=>{

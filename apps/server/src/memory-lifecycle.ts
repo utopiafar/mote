@@ -10,6 +10,7 @@ import type {ConfigService} from './config-service.js';
 import {memoryConfigDomain} from './config.js';
 import {lifecycleSettingsSchema,defaultLifecycleSettings,type LifecycleSettings} from './memory-configuration.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {memoryEventWatermark} from './memory-lifecycle-events.js';
 import {memoryLifecycleEffectiveSchemaInstallation} from './memory-lifecycle-schema.js';
 export {lifecycleSettingsSchema,defaultLifecycleSettings,type LifecycleSettings} from './memory-configuration.js';
 
@@ -31,7 +32,6 @@ function memoryLifecycleSchema(db:DatabaseSync){
       DROP TRIGGER IF EXISTS memory_event_update;
       DROP TRIGGER IF EXISTS conversation_event_insert;
       DROP TRIGGER IF EXISTS conversation_event_update;
-      DROP TABLE IF EXISTS memory_events;
     `);
 }
 
@@ -83,10 +83,24 @@ export class MemoryLifecycle {
   register(extension:LifecycleExtension){
     if(this.extensions.has(extension.id))throw new Error('Duplicate lifecycle extension: '+extension.id);
     const exists=this.store.db.prepare("SELECT id FROM memory_control_state WHERE id=? AND kind='mem_lifecycle_state'").get(`mls:${extension.id}`);
-    if(exists&&this.state(extension.id).stream!==extension.stream)throw new StoreError('Unsupported lifecycle stream structure',409);
+    const state:State=exists?this.state(extension.id):{stream:extension.stream,cursor:0,lastSuccess:this.now(),failures:0};
+    if(state.stream!==extension.stream)throw new StoreError('Unsupported lifecycle stream structure',409);
+    if(!exists)this.saveState(extension.id,state);
+    else if(extension.stream!=='evidence'){
+      // Older startups recreated the journal. Repair impossible offsets before
+      // the first append can reuse them, including row 1 of an empty journal.
+      const high=memoryEventWatermark(this.store.db);
+      if(high!==undefined&&Math.max(state.cursor,state.drainThrough??0,state.resumeAfter??0,state.active?.through??0)>high){
+        if(state.cursor>high)state.cursor=0;
+        delete state.drainThrough;
+        delete state.resumeAfter;
+        // Retain the frozen inputs, checkpoint and retry/cancellation state.
+        // Completion must never acknowledge rows in the replacement journal.
+        if(state.active&&state.active.through>high)state.active.from=state.active.through=0;
+        this.saveState(extension.id,state);
+      }
+    }
     this.extensions.set(extension.id,extension);
-    if(!exists)this.saveState(extension.id,{stream:extension.stream,cursor:0,lastSuccess:this.now(),failures:0});
-    const state=this.state(extension.id);
     // Cancellation can outlive its running listener. Replay the exact durable
     // checkpoint; automatic authority withdrawal preserves independent replies.
     if(state.cancelled&&state.active)extension.cancel?.(structuredClone(state.active),state.cancellationCause??(state.active.manual?'owner':'authority'));

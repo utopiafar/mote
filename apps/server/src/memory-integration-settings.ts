@@ -3,6 +3,7 @@ import {z} from 'zod';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import type {MemoryStrategies} from './memory-strategies.js';
 import {memoryIntegrationBindingSchema,memoryStrategyRefSchema} from './memory-strategy-contract.js';
+import {memoryEventWatermark} from './memory-lifecycle-events.js';
 import {defaultMemoryIntegrationRecipe} from './memory-integration-policy.js';
 
 export const memoryIntegrationSelectionSchema=z.object({activation:z.string().uuid(),afterSequence:z.number().int().min(0),binding:memoryIntegrationBindingSchema.nullable()}).strict();
@@ -14,6 +15,7 @@ export class MemoryIntegrationSettings {
   onApplied?:(through:number)=>void;
   constructor(private store:Store,private strategies:MemoryStrategies){
     if(!store.db.prepare('SELECT 1 FROM runtime_state WHERE key=?').get(settingKey))this.save(this.newSelection(strategies.resolveIntegration(defaultMemoryIntegrationRecipe).binding));
+    else this.selection(); // Recover before a first post-restart append can reuse the old cutoff.
   }
   private latest(){
     if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'").get())return 0;
@@ -21,7 +23,19 @@ export class MemoryIntegrationSettings {
   }
   private newSelection(binding:MemoryIntegrationSelection['binding']):MemoryIntegrationSelection{return {activation:randomUUID(),afterSequence:this.latest(),binding};}
   private save(value:MemoryIntegrationSelection){const json=JSON.stringify(value);this.store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(settingKey,json);}
-  selection(){return memoryIntegrationSelectionSchema.parse(JSON.parse(String(this.store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(settingKey)!.value)));}
+  selection(){
+    const value=memoryIntegrationSelectionSchema.parse(JSON.parse(String(this.store.db.prepare('SELECT value FROM runtime_state WHERE key=?').get(settingKey)!.value)));
+    // Preserve the activation and recipe pin. Only a cutoff beyond the entire
+    // append-only journal proves that the old rowid sequence was lost.
+    if(value.afterSequence>0){
+      const high=memoryEventWatermark(this.store.db);
+      if(high!==undefined&&value.afterSequence>high){
+        value.afterSequence=0;
+        this.save(value);
+      }
+    }
+    return value;
+  }
   view(){const selection=this.selection();let available=false;if(selection.binding)try{this.strategies.resolvePinnedIntegration(selection.binding);available=true;}catch{}return {...selection,available};}
   current(selection:MemoryIntegrationSelection){return JSON.stringify(this.selection())===JSON.stringify(selection);}
   configure(raw:unknown){

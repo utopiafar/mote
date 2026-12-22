@@ -5,6 +5,13 @@ function hasMemoryEvents(db:DatabaseSync):boolean{
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events'").get());
 }
 
+/** All streams share one append-only rowid sequence. An empty journal has
+ * watermark zero, while an uninstalled journal cannot establish a reset. */
+export function memoryEventWatermark(db:DatabaseSync):number|undefined {
+  if(!hasMemoryEvents(db))return;
+  return Number(db.prepare('SELECT coalesce(max(rowid),0) AS n FROM memory_events').get()!.n);
+}
+
 /** Explicit application-layer replacement for `memory_event_insert` / `memory_event_update` triggers. */
 export function recordMemoryLifecycleEvent(db:DatabaseSync,memoryId:string,tier?:string|null,now=new Date().toISOString()):void{
   if(tier!=='episode'||!hasMemoryEvents(db))return;

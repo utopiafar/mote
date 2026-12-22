@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import type {QueryInput,ContextReader} from '@mote/agent';
 import {startBridge} from '../../../packages/agent/dist/bridge.js';
 import {buildApp} from '../src/app.js';
+import {onExecutionJobsDeleted} from '../src/retirement-hooks.js';
 import {ExecutionFailure} from '../src/execution-engine.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -66,7 +67,7 @@ async function fixture(t:TestContext,providerId:'feishu'|'dingtalk',mode:Mode){
  const cards=node.memories.list().map(card=>node.memories.get(card.id)).filter(card=>card.status==='published'&&card.admission?.layer==='memory');assert.equal(cards.length,1);assert.deepEqual(seedDeliveries,[1,1]);
  const originalDependencies=node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND owner_id=? AND role='evidence'").all(cards[0].id).map(row=>String(row.evidence_id));assert.ok(originalDependencies.includes(rawId));
  if(mode==='late-audio'){
-  const anchor=cards[0].evidenceIds[0],pin=node.store.db.prepare('SELECT material_id,revision FROM material_evidence WHERE id=?').get(anchor)!;
+  const anchor=cards[0].evidenceIds[0],pin=node.store.db.prepare("SELECT item_id AS material_id,revision FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(anchor)!;
   assert.equal(source.counts.audio,0);audioAvailable=true;
   await api('POST',`/api/connectors/${providerId}-recordings/retry`);
   await drainRecordings();await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);
@@ -75,14 +76,14 @@ async function fixture(t:TestContext,providerId:'feishu'|'dingtalk',mode:Mode){
   assert.notEqual(current.revision,pin.revision,'late backup audio publishes a new Material revision');
   assert.ok(node.materials.isCurrentEvidence(anchor),'the original transcript anchor remains current');
   assert.equal(node.memories.get(cards[0].id).status,'published');
-  const request=node.store.db.prepare('SELECT revision FROM material_memory_requests WHERE material_id=?').get(current.id);
+  const request=node.store.db.prepare("SELECT json_extract(metadata_json,'$.revision') AS revision FROM pipeline_work_queue WHERE kind='material_memory_request' AND item_id=?").get(current.id);
   assert.equal(request?.revision,current.revision,'recipe work moved to the current Material revision');
  }
  if(mode==='bad-proof')node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.evidence[0].contentHash',?) WHERE id=?").run('0'.repeat(64),cards[0].id);
  if(mode==='deferred'){const current=(await node.app.inject({url:'/api/model-authorization',headers:{authorization:'Bearer '+token}})).json();const closed=await node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers:{authorization:'Bearer '+token},payload:{revision:current.authorization.revision,operationId:randomUUID(),action:'off'}});assert.equal(closed.statusCode,200,closed.body);}
  const next=node.lifecycle.settings();next.consolidation.enabled=true;next.consolidation.minChanges=1;await node.lifecycle.save({revision:node.configService.revision,settings:next});
  const view=()=>node.lifecycle.view().extensions.find(item=>item.id==='consolidation')!;const before=view();await node.lifecycle.tick();
- return {get node(){return node;},cards,rawId,sourceId:source.sourceId,calls,wire,before,view,headers:{authorization:'Bearer '+token},get transportDenied(){return transportDenied;},async restart(){await node.app.close();node=await buildApp(cfg,dependencies);await node.app.ready();},receipts:()=>node.store.db.prepare('SELECT json FROM memory_integration_deliveries').all().map(row=>JSON.parse(String(row.json)))};
+ return {get node(){return node;},cards,rawId,sourceId:source.sourceId,calls,wire,before,view,headers:{authorization:'Bearer '+token},get transportDenied(){return transportDenied;},async restart(){await node.app.close();node=await buildApp(cfg,dependencies);await node.app.ready();},receipts:()=>node.store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE kind='mem_int_delivery'").all().map(row=>JSON.parse(String(row.json)))};
 }
 
 for(const source of ['feishu','dingtalk'] as const)test(`${source} recording reaches actual Memory tools through its exact Material proof without granting raw reads`,async t=>{
@@ -107,7 +108,7 @@ test('A1: automatic consolidation waits while the switch is off and completes on
  const current=(await f.node.app.inject({url:'/api/model-authorization',headers:f.headers})).json();
  const opened=await f.node.app.inject({method:'POST',url:'/api/model-authorization/commands',headers:f.headers,payload:{revision:current.authorization.revision,operationId:randomUUID(),action:'on'}});
  assert.equal(opened.statusCode,200,opened.body);
- f.node.store.db.prepare("UPDATE memory_lifecycle_state SET json=json_remove(json,'$.retryAt','$.error','$.failures') WHERE id='consolidation'").run();f.node.executor.retry('lifecycle:'+active.id,true);await f.node.lifecycle.tick();
+ f.node.store.db.prepare("UPDATE memory_control_state SET metadata_json=json_remove(metadata_json,'$.retryAt','$.error','$.failures') WHERE id='mls:consolidation'").run();f.node.executor.retry('lifecycle:'+active.id,true);await f.node.lifecycle.tick();
  assert.deepEqual(phases(),['extract','review'],'opening backfills one automatic consolidation with one independent review');
  assert.equal(f.view().active,undefined);assert.equal(f.view().error,undefined);assert.ok(f.view().cursor>f.before.cursor);
  assert.equal(f.receipts().length,1);assert.deepEqual(f.receipts()[0].memoryIds,f.cards.map(card=>card.id));
@@ -139,7 +140,7 @@ test('a mixed direct raw proof still requires its own recording raw permission',
 });
 test('private ancestors revoke the entire derived Memory while exact Material bodies still exist',async t=>{
  const f=await fixture(t,'feishu','read'),reader=f.node.featureServices.evidenceReader;
- f.node.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(f.rawId);
+ f.node.store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(f.rawId);
  assert.throws(()=>reader.assertMemoryReadable(f.cards),{statusCode:409});
 });
 test('a recording Memory read rechecks current attribution before disclosing its body',async t=>{
@@ -153,6 +154,9 @@ test('an explicitly retried window replaces its one receipt and deleting its lif
  const f=await fixture(t,'feishu','skip'),window=f.view().active!;
  assert.equal(f.receipts().length,1);f.node.lifecycle.retry('consolidation',window.id);await f.node.lifecycle.tick();
  assert.equal(f.calls.filter(call=>call.skill==='memory-integration').length,2);assert.equal(f.receipts().length,1,'attempts do not append unbounded receipt rows');
- const row=f.node.store.db.prepare('SELECT step_id FROM memory_integration_deliveries').get()!;assert.equal(row.step_id,'lifecycle:'+window.id);
- f.node.store.db.prepare('DELETE FROM jobs WHERE id=?').run(String(row.step_id));assert.equal(f.receipts().length,0,'receipts share the durable lifecycle step lifetime');
+ const row=f.node.store.db.prepare("SELECT content_text AS step_id FROM memory_control_state WHERE kind='mem_int_delivery'").get()!;assert.equal(row.step_id,'lifecycle:'+window.id);
+ const removed=f.node.store.db.prepare('DELETE FROM jobs WHERE id=? RETURNING id').all(String(row.step_id));
+ assert.equal(removed.length,1);
+ onExecutionJobsDeleted(f.node.store.db,removed.map(step=>String(step.id)));
+ assert.equal(f.receipts().length,0,'receipts share the durable lifecycle step lifetime');
 });

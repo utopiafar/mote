@@ -11,7 +11,10 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine} from '../src/execution-engine.js';
 import {MemoryStore} from '../src/memory.js';
 import {MemoryPipeline} from '../src/memory-pipeline.js';
+import {recordMemoryLifecycleEvent,recordConversationLifecycleEvent} from '../src/memory-lifecycle-events.js';
 import {MemoryLifecycle} from '../src/memory-lifecycle.js';
+import {MemoryIntegrationSettings} from '../src/memory-integration-settings.js';
+import {MemoryStrategies} from '../src/memory-strategies.js';
 import {ConfigService} from '../src/config-service.js';
 import {lifecycleSettingsSchema,defaultLifecycleSettings} from '../src/memory-configuration.js';
 import {Conversations} from '../src/conversations.js';
@@ -78,7 +81,7 @@ test('consolidation model timeout remains visible across restart without changin
   try{
    lifecycle.register({id:'consolidation',version:'fixture',stream:'memory',async run(_window,checkpoint){calls++;checkpoint('generated-consolidation');throw new AgentTimeoutError();}});
    lifecycle.configure({...lifecycle.settings(),consolidation:{...lifecycle.settings().consolidation,minChanges:1}});
-   store.db.prepare("INSERT INTO memory_events(stream,entity) VALUES('memory',?)").run(randomUUID());
+   recordMemoryLifecycleEvent(store.db,randomUUID(),'episode');
    await lifecycle.tick();const failed=lifecycle.view().extensions[0];
    assert.equal(failed.error,'provider_timeout');assert.equal(failed.status,'retry_wait');assert.equal(failed.failures,1);assert.equal(failed.cursor,0);assert.equal(failed.retryAt,now+120000);assert.equal(failed.active?.checkpoint,'generated-consolidation');
    await lifecycle.close();lifecycle=new MemoryLifecycle(store,()=>true,()=>now,engine);
@@ -101,7 +104,7 @@ test('480 originals across six months replay all current segments; FTS finds old
   for(const id of data.currentIds.slice(0,160)){const record=store.evidence([id])[0];memories.extract(fixtureMemoryResult(memories,{answer:JSON.stringify({memories:[{title:'索引候选 '+id,statement:`原文记录 [${id}]`,uncertainty:'合成验证',evidenceIds:[id],evidence:[{id,offset:0,quote:record.ocrText}]}]}),citations:[{id,capturedAt:record.capturedAt,appName:'Generated',excerpt:record.ocrText}],trace:[],runId:randomUUID()}),'fixture-only');}
   const all:string[]=[];let cursor:string|undefined;do{const page=memories.page({query:'索引候选',limit:17,cursor});all.push(...page.items.map(m=>m.id));cursor=page.nextCursor??undefined;}while(cursor);assert.equal(new Set(all).size,160);
   const oldest=memories.get(all.at(-1)!);assert.equal(memories.page({id:oldest.id,level:'detail'}).items[0].id,oldest.id);assert.match(memories.text(oldest.id),/Provenance/);
-  store.delete(oldest.evidenceIds[0]);assert.equal(memories.page({id:oldest.id,includeStale:true}).items.length,0);assert.equal(store.db.prepare('SELECT id FROM memories_fts WHERE id=?').get(oldest.id),undefined);
+  store.delete(oldest.evidenceIds[0]);assert.equal(memories.page({id:oldest.id,includeStale:true}).items.length,0);assert.equal(store.db.prepare("SELECT item_id FROM items_fts WHERE kind='memory' AND item_id=?").get(oldest.id),undefined);
 });
 
 test('working summary preserves prefix, discloses recent turns and cannot survive source deletion or conversation deletion',async t=>{
@@ -113,7 +116,7 @@ test('working summary preserves prefix, discloses recent turns and cannot surviv
   store.invalidateMemoryEvidence(randomUUID());assert.equal(working.get(conversations.get(id!))?.text,'早期决定：只处理合成资料；待办：验证分页。','An unrelated source revision preserves committed working context');
   store.invalidateConversationAnswers();assert.equal(working.get(conversations.get(id!)),undefined);
   await working.compact(id!,settings,async()=>{conversations.delete(id!);return {...empty(),answer:'禁止复活'};}).then(()=>assert.fail('Deleted conversation resurrected'),()=>{});
-  assert.equal(store.db.prepare('SELECT count(*) AS n FROM working_memories').get()!.n,0);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM runtime_state WHERE key LIKE 'wm:%'").get()!.n,0);
 });
 
 test('lexical scope is applied before the former 500-candidate global limit',async t=>{
@@ -182,7 +185,7 @@ test('startup recovers explicit jobs while lifecycle windows retain their own re
   for(const errorCode of ['memory_owner_input_required','memory_context_required','memory_owner_material_required','image_disclosure_disabled'])store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('parked-'+errorCode,new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion:1,errorCode,activationRequired:false}));
   store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('waiting-future',new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion:1,errorCode:'memory_input_pending',availableAt:Date.now()+60000,activationRequired:false}));
   store.db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run('waiting-due',new Date().toISOString(),JSON.stringify({status:'waiting_for_input',inputPlanVersion:1,errorCode:'memory_input_pending',availableAt:Date.now()-1000,activationRequired:false}));
-  store.db.prepare('UPDATE memory_lifecycle_state SET json=? WHERE id=?').run(JSON.stringify({cursor:0,lastSuccess:0,failures:1,retryAt:Date.now()+60000,active:{id:'generated-window',contextTime:new Date().toISOString(),checkpoint:'active',ids:[]}}),'extraction');
+  store.db.prepare('UPDATE memory_control_state SET metadata_json=? WHERE id=?').run(JSON.stringify({cursor:0,lastSuccess:0,failures:1,retryAt:Date.now()+60000,active:{id:'generated-window',contextTime:new Date().toISOString(),checkpoint:'active',ids:[]}}),'mls:extraction');
   assert.deepEqual(recoverableMemoryJobs(store,lifecycle),['manual','waiting-1','waiting-due']);
   const settings=lifecycle.settings();assert.throws(()=>lifecycle.configure({...settings,extraction:{...settings.extraction,enabled:false}}));
   assert.deepEqual(recoverableMemoryJobs(store,lifecycle),['manual','waiting-1','waiting-due']);
@@ -224,7 +227,7 @@ test('provider Retry-After survives lifecycle restart and exceeds the ordinary b
 test('shared lifecycle counts each failed invocation once and retains three-attempt exhaustion across restart',async t=>{
  const store=fixture(t);let now=Date.now(),calls=0,engine=new ExecutionEngine(store,()=>now),lifecycle=new MemoryLifecycle(store,()=>true,()=>now,engine);
  const register=()=>lifecycle.register({id:'consolidation',version:'bounded-fixture',stream:'memory',async run(_window,checkpoint){calls++;checkpoint('retained-window');throw new ProviderFailure({category:'transient',code:'provider_network',retryAfterMs:1000});}});
- register();lifecycle.configure({...lifecycle.settings(),consolidation:{...lifecycle.settings().consolidation,minChanges:1}});store.db.prepare("INSERT INTO memory_events(stream,entity) VALUES('memory',?)").run(randomUUID());
+ register();lifecycle.configure({...lifecycle.settings(),consolidation:{...lifecycle.settings().consolidation,minChanges:1}});recordMemoryLifecycleEvent(store.db,randomUUID(),'episode');
  try{
   for(let attempt=1;attempt<=3;attempt++){
    await lifecycle.tick();const state=lifecycle.view().extensions[0];assert.equal(calls,attempt);assert.equal(state.failures,attempt);assert.equal(state.cursor,0);assert.equal(state.active?.checkpoint,'retained-window');
@@ -249,8 +252,8 @@ test('a committed failure receipt survives a failed window accounting write and 
  };
  const restart=async()=>{await lifecycle.close();await engine.close();store.close();open();};
  open();t.after(async()=>{await lifecycle.close();await engine.close();store.close();rmSync(directory,{recursive:true,force:true});});
- store.db.prepare("INSERT INTO memory_events(stream,entity) VALUES('memory',?)").run(randomUUID());
- store.db.exec("CREATE TEMP TRIGGER generated_window_accounting_failure BEFORE INSERT ON memory_lifecycle_state WHEN new.id='consolidation' AND json_extract(new.json,'$.countedFailure') IS NOT NULL BEGIN SELECT RAISE(ABORT,'Generated window accounting failure'); END");
+ recordMemoryLifecycleEvent(store.db,randomUUID(),'episode');
+ store.db.exec("CREATE TEMP TRIGGER generated_window_accounting_failure BEFORE INSERT ON memory_control_state WHEN new.id='mls:consolidation' AND json_extract(new.metadata_json,'$.countedFailure') IS NOT NULL BEGIN SELECT RAISE(ABORT,'Generated window accounting failure'); END");
  await assert.rejects(lifecycle.tick(),/Generated window accounting failure/);
  const before=lifecycle.view().extensions[0],stepId='lifecycle:'+before.active!.id,step=engine.get(stepId)!,receipt=engine.failure(stepId)!;
  assert.equal(calls,1);assert.equal(before.failures,0);assert.equal(before.retryAt,undefined);assert.equal(before.active!.checkpoint,'retained-receipt-gap-input');
@@ -261,10 +264,10 @@ test('a committed failure receipt survives a failed window accounting write and 
  await lifecycle.tick();const accounted=lifecycle.view().extensions[0];
  assert.equal(calls,1,'account the retained receipt before dispatching another invocation');assert.equal(accounted.failures,1);assert.equal(accounted.retryAt,expectedRetryAt,'recovery keeps the failure time, not the restart time');
  assert.equal(accounted.active!.id,before.active!.id);assert.equal(accounted.active!.checkpoint,before.active!.checkpoint);
- const counted=String(store.db.prepare("SELECT json_extract(json,'$.countedFailure') counted FROM memory_lifecycle_state WHERE id='consolidation'").get()!.counted);assert.match(counted,/^[a-f0-9]{64}$/);
+ const counted=String(store.db.prepare("SELECT json_extract(metadata_json,'$.countedFailure') counted FROM memory_control_state WHERE id='mls:consolidation'").get()!.counted);assert.match(counted,/^[a-f0-9]{64}$/);
  await lifecycle.tick();await restart();await lifecycle.tick();
  assert.equal(calls,1);assert.equal(lifecycle.view().extensions[0].failures,1);assert.equal(lifecycle.view().extensions[0].retryAt,expectedRetryAt);
- assert.equal(store.db.prepare("SELECT json_extract(json,'$.countedFailure') counted FROM memory_lifecycle_state WHERE id='consolidation'").get()!.counted,counted);
+ assert.equal(store.db.prepare("SELECT json_extract(metadata_json,'$.countedFailure') counted FROM memory_control_state WHERE id='mls:consolidation'").get()!.counted,counted);
  now=expectedRetryAt-1;await lifecycle.tick();assert.equal(calls,1);
  for(let attempt=2;attempt<=3;attempt++){
   now=lifecycle.view().extensions[0].retryAt!;await lifecycle.tick();
@@ -274,4 +277,57 @@ test('a committed failure receipt survives a failed window accounting write and 
  assert.equal(lifecycle.view().extensions[0].manualRetryRequired,true);assert.equal(engine.get(stepId)!.state,'failed');
  now+=86400000;await restart();await lifecycle.tick();await lifecycle.tick();
  assert.equal(calls,3);assert.equal(lifecycle.view().extensions[0].failures,3);assert.equal(engine.get(stepId)!.attempts,3);
+});
+
+test('an empty replacement journal recovers before row 1, while changes and valid watermarks stay independent',async t=>{
+ const store=fixture(t),seen:string[]=[];
+ let lifecycle=new MemoryLifecycle(store,()=>true);
+ const register=()=>{
+  lifecycle.register({id:'working',version:'generated',stream:'conversation',async run(window){seen.push(...window.ids);}});
+  lifecycle.register({id:'extraction',version:'generated',stream:'artifact',async run(){}});
+  lifecycle.register({id:'insights',version:'generated',stream:'evidence',async run(){}});
+ };
+ register();await lifecycle.close();
+ store.db.prepare("UPDATE memory_control_state SET metadata_json=json_set(metadata_json,'$.cursor',1) WHERE kind='mem_lifecycle_state'").run();
+ assert.equal(store.db.prepare('SELECT count(*) n FROM memory_events').get()!.n,0);
+ lifecycle=new MemoryLifecycle(store,()=>true);register();
+ assert.deepEqual(lifecycle.view().extensions.map(item=>item.cursor),[0,0,1]);
+ const id=randomUUID();recordConversationLifecycleEvent(store.db,id);
+ lifecycle.configure({...lifecycle.settings(),working:{...lifecycle.settings().working,minChanges:1}});
+ await lifecycle.tick();assert.deepEqual(seen,[id]);await lifecycle.close();
+ lifecycle=new MemoryLifecycle(store,()=>true);register();t.after(()=>lifecycle.close());
+ assert.deepEqual(lifecycle.view().extensions.map(item=>item.cursor),[1,0,1]);
+});
+
+test('a saved cutoff of one on an empty replacement journal does not skip the first episode',t=>{
+ const store=fixture(t),strategies=new MemoryStrategies();
+ const original=new MemoryIntegrationSettings(store,strategies).selection();
+ store.db.prepare("UPDATE runtime_state SET value=json_set(value,'$.afterSequence',1) WHERE key='memory-integration-selection'").run();
+ const settings=new MemoryIntegrationSettings(store,strategies);
+ const id=randomUUID();recordMemoryLifecycleEvent(store.db,id,'episode');
+ assert.deepEqual(settings.selection(),original);
+ assert.deepEqual(settings.eligible([id],settings.selection().afterSequence,1),[id]);
+ const valid=settings.configure({recipe:null});
+ assert.equal(valid.afterSequence,1);
+ assert.equal(new MemoryIntegrationSettings(store,strategies).selection().afterSequence,1);
+});
+
+test('a retained window cannot acknowledge new rows in a replacement journal',async t=>{
+ const store=fixture(t),visits:string[][]=[];
+ let lifecycle=new MemoryLifecycle(store,()=>true);
+ const register=()=>lifecycle.register({id:'working',version:'generated',stream:'conversation',async run(window){
+  visits.push(window.ids);
+  if(window.manual)assert.equal(window.checkpoint,'generated-checkpoint');
+ }});
+ register();
+ const previous=randomUUID(),current=randomUUID();
+ lifecycle.request('working',[previous],'generated-checkpoint');
+ await lifecycle.close();
+ store.db.prepare("UPDATE memory_control_state SET metadata_json=json_set(metadata_json,'$.cursor',50,'$.active.from',50,'$.active.through',50,'$.drainThrough',51,'$.resumeAfter',52) WHERE id='mls:working'").run();
+ recordConversationLifecycleEvent(store.db,current);
+ lifecycle=new MemoryLifecycle(store,()=>true);register();t.after(()=>lifecycle.close());
+ lifecycle.configure({...lifecycle.settings(),working:{...lifecycle.settings().working,minChanges:1}});
+ await lifecycle.tick();await lifecycle.tick();
+ assert.deepEqual(visits,[[previous],[current]]);
+ assert.equal(lifecycle.view().extensions[0].cursor,1);
 });
