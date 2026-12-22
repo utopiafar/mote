@@ -22,6 +22,21 @@ import dev.mote.collector.ui.MoteGlyph
 import dev.mote.collector.ui.MoteIconButtonStyle
 import dev.mote.collector.ui.moteGlyph
 
+internal fun Activity.registerGestureBack(back: () -> Unit) {
+    if (android.os.Build.VERSION.SDK_INT >= 33) {
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+    }
+}
+
+internal fun Context.textAction() = TextView(this).apply {
+    accessibilityDelegate = object : View.AccessibilityDelegate() {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(host, info)
+            info.className = Button::class.java.name
+        }
+    }
+}
+
 /** Shared, native presentation for the collector and its detail screens. */
 internal object MoteUi {
     val background get() = MoteTheme.background

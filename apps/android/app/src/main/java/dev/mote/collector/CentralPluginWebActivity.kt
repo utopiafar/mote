@@ -50,6 +50,7 @@ class CentralPluginWebActivity : MoteActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        registerGestureBack(::handleBack)
         targetRoute = intent.getStringExtra(EXTRA_ROUTE).orEmpty()
         targetTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { MoteI18n.text("插件页面") }
         embedMode = if (intent.getStringExtra(EXTRA_EMBED_MODE) == "shell") "shell" else "mobile"
@@ -126,6 +127,7 @@ class CentralPluginWebActivity : MoteActivity() {
         super.onDestroy()
     }
 
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 29–32 fallback for registerGestureBack.
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         handleBack()

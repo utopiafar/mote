@@ -1,11 +1,8 @@
 package dev.mote.collector
 
-import android.content.Context
+import android.app.Activity
 import android.content.Intent
-import android.os.Build
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
+import android.view.HapticFeedbackConstants
 import android.webkit.JavascriptInterface
 import org.json.JSONObject
 
@@ -81,7 +78,7 @@ internal object CentralNativeBridgeContract {
 }
 
 internal class CentralNativeBridge(
-    private val context: Context,
+    private val context: Activity,
     private val onGoBack: () -> Unit,
     private val onThemeChanged: (String) -> Unit,
     private val onStartRecording: () -> Boolean,
@@ -130,20 +127,15 @@ internal class CentralNativeBridge(
 
     @JavascriptInterface
     fun haptic(style: String) {
-        val durationMs = when (style) {
-            "heavy" -> 24L
-            "medium" -> 16L
-            "selection" -> 8L
-            else -> 12L
+        // Use the window's feedback policy, including the user's system setting.
+        val effect = when (style) {
+            "heavy" -> HapticFeedbackConstants.LONG_PRESS
+            "medium" -> HapticFeedbackConstants.VIRTUAL_KEY
+            "selection" -> HapticFeedbackConstants.CLOCK_TICK
+            else -> HapticFeedbackConstants.KEYBOARD_TAP
         }
-        runCatching {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-            vibrator?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+        context.runOnUiThread {
+            if (!context.isFinishing && !context.isDestroyed) context.window.decorView.performHapticFeedback(effect)
         }
     }
 

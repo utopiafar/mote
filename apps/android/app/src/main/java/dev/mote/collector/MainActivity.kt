@@ -230,7 +230,7 @@ class MainActivity : MoteActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         restoreNavigation(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { popPageOrFinish() }
+        registerGestureBack { popPageOrFinish() }
         centralState = savedInstanceState?.getBundle("centralContent")
         activityState = savedInstanceState?.getBundle("activityContent")
         centralTabPages.forEach { page -> savedInstanceState?.getBundle("central:${page.name}")?.let { tabCentralStates[page] = it } }
@@ -2899,7 +2899,7 @@ class MainActivity : MoteActivity() {
             (layoutParams as LinearLayout.LayoutParams).apply { topMargin = dp(MoteTheme.spaceItem); bottomMargin = dp(4) }
         }
     }
-    private fun lightTextAction(label: String, parent: LinearLayout=content, action: () -> Unit): TextView = object:TextView(this) { override fun getAccessibilityClassName(): CharSequence = Button::class.java.name }.apply {
+    private fun lightTextAction(label: String, parent: LinearLayout=content, action: () -> Unit): TextView = textAction().apply {
         text=label; contentDescription=label; isFocusable=true; minimumHeight=dp(44); gravity=Gravity.START or Gravity.CENTER_VERTICAL
         MoteUi.type(this,NativeFontRole.SUPPORT); MoteUi.textColor(this,NativeColorRole.MUTED); background=MoteUi.clickable(this@MainActivity,android.graphics.Color.TRANSPARENT,0,false)
         setOnClickListener { action() }

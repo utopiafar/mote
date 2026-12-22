@@ -69,6 +69,7 @@ class ConnectionActivity : MoteActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        registerGestureBack(::navigateBack)
         savedInstanceState?.getString(SELECTION_STAMP)?.let { stamp ->
             val request = savedInstanceState.getInt(SELECTION_REQUEST)
             if (stamp.matches(Regex("[a-f0-9]{64}")) && request in 1..2) selection = PickerSelection(stamp, request)
@@ -84,7 +85,7 @@ class ConnectionActivity : MoteActivity() {
     }
     private fun buildUi(initial: AdministrationConnection.Initial) {
         val config = initial.config
-        val root = moteDetailPage(title = MoteI18n.text("连接你的 Mote"),onBack = { onBackPressed() })
+        val root = moteDetailPage(title = MoteI18n.text("连接你的 Mote"),onBack = ::navigateBack)
         fun text(value: String, size: Float = MoteTheme.fontBody.toFloat()) = TextView(this).apply { text = value; MoteUi.type(this, size.toInt()); setPadding(0, moteDp(MoteTheme.spaceInline), 0, moteDp(MoteTheme.spaceInline)) }.also(root::addView)
         fun button(label: String, primary: Boolean = false, action: () -> Unit) = MoteUi.button(Button(this).apply { text = label; setOnClickListener { if (!working && !task.busy) runCatching(action).onFailure { showFailure(it) } } }, primary).also(root::addView)
         text(MoteI18n.text("先在中央网页生成一次性邀请。扫码、选择 JSON 文件或粘贴邀请后，核对节点再确认连接；不会自动开始截图。邀请有效期 10 分钟，勿分享。"))
@@ -286,8 +287,13 @@ class ConnectionActivity : MoteActivity() {
             while (ancestor is View) { if (ancestor is ScrollView) ancestor.scrollTo(0,0); ancestor = ancestor.parent }
         } }
     }
+    private fun navigateBack() {
+        if (::reviewForm.isInitialized && reviewForm.visibility == View.VISIBLE && !working) showInvitation() else finish()
+    }
+
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 29–32 fallback for registerGestureBack.
     @Deprecated("Native Activity back navigation")
-    override fun onBackPressed() { if (::reviewForm.isInitialized && reviewForm.visibility == View.VISIBLE && !working) showInvitation() else super.onBackPressed() }
+    override fun onBackPressed() = navigateBack()
     private fun <T> run(progress: String, work: () -> T, completed: (T) -> String) {
         if (working || task.busy) return
         working = true; status.text = progress

@@ -34,7 +34,10 @@ internal class MeetingAudioCapture(
     private var mixer: Thread? = null
     private val writer = MeetingWaveWriter(file, SAMPLE_RATE, 1)
 
-    fun start() {
+    fun start(context: android.content.Context) {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            error(MoteI18n.text("麦克风权限未授予，会议录音没有开始。"))
+        }
         val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(min > 0) { MoteI18n.text("麦克风缓冲不可用") }
         val microphone = AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 2)

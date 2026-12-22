@@ -6,7 +6,6 @@ import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.os.Bundle
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.content.pm.PackageManager
@@ -84,7 +83,7 @@ class CalendarActionsActivity : MoteActivity() {
         button(tools,MoteI18n.text("更早建议")){if(nextCursor>0){cursor=nextCursor;refresh()}}
         button(tools,MoteI18n.text("刷新并同步已确认日程"),primary=true){sync()}
         MoteUi.styleTree(body)
-        if(Build.VERSION.SDK_INT>=33)onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,::navigateBack)
+        registerGestureBack(::navigateBack)
         selectTab(selectedTab)
     }
     private fun selectTab(next:String){
@@ -103,6 +102,7 @@ class CalendarActionsActivity : MoteActivity() {
         }
     }
     private fun navigateBack(){if(selectedTab=="todos"&&todoContent?.backWithinPage()==true)return;finish()}
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 29–32 fallback for registerGestureBack.
     @Deprecated("Native back navigation") override fun onBackPressed()=navigateBack()
     override fun onSaveInstanceState(state:Bundle){state.putString("actionTab",selectedTab);state.putString("focusActionId",focusActionId);state.putLong("calendarCursor",cursor);state.putBundle("todoContent",Bundle().also { todoContent?.saveState(it) ?: todoState?.let(it::putAll) });super.onSaveInstanceState(state)}
     override fun onResume(){super.onResume();active=true;selectTab(selectedTab)}

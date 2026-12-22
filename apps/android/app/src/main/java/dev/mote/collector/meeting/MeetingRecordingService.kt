@@ -65,7 +65,7 @@ class MeetingRecordingService : Service() {
             val directory = File(applicationContext.filesDir, "meeting-recordings").apply { mkdirs() }
             val file = File(directory, "meeting-${session.id}.wav")
             val capture = MeetingAudioCapture(projection, file)
-            capture.start()
+            capture.start(this)
             this.capture = capture
             runningSession = id
             startedAt = System.currentTimeMillis()

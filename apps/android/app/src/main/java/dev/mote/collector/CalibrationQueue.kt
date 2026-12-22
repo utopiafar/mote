@@ -99,7 +99,7 @@ internal object CalibrationQueue {
     fun submit(context: Context, bitmap: Bitmap, windows: WindowSnapshot, config: CollectorConfig,
                sample: CaptureObservation, current: () -> Boolean) {
         val session = sample.calibrationSession ?: return
-        if (!CalibrationMode.current(session) || !sample.calibrationCurrent()) { CalibrationMode.skip(session); return }
+        if (android.os.Build.VERSION.SDK_INT < 30 || !CalibrationMode.current(session) || !sample.calibrationCurrent()) { CalibrationMode.skip(session); return }
         val copy = bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: run { CalibrationMode.skip(session); return }
         try { io.execute {
             var accepted = false

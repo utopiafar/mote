@@ -38,6 +38,7 @@ class BackupActivity : MoteActivity() {
     }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state); window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        registerGestureBack(::returnOrFinish)
         includeToken = state?.getBoolean("includeToken") ?: false
         exportOrigin = state?.getString("exportOrigin"); exportGeneration = state?.getLong("exportGeneration") ?: -1L
         configTab = state?.getBoolean("configTab") ?: false
@@ -130,6 +131,7 @@ class BackupActivity : MoteActivity() {
         operation.landing()
     }
     private fun returnOrFinish() { if (::operation.isInitialized && operation.showing) returnFromOperation() else finish() }
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 29–32 fallback for registerGestureBack.
     @Deprecated("Native back callback") override fun onBackPressed() = returnOrFinish()
     private fun create(code: Int, mime: String, name: String) {
         if (!canChooseFile()) return
