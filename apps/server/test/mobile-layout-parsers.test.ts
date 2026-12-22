@@ -12,7 +12,7 @@ import type {ContextItemView} from '../src/context-read-service.js';
 import {contextItemToNormalizedFact,FactStreamReader,type NormalizedFact} from '../src/fact-stream.js';
 import {polygonToBBox,extractKeyValueRows,groupOcrLines,isCenteredTimestampPill} from '../src/mobile-layout-parsers/geometry.js';
 import {AppLayoutParserRegistry,defaultAppLayoutParserRegistry,structuredMobileFactFields} from '../src/mobile-layout-parsers/registry.js';
-import {publishMobileLayoutOutputs} from '../src/mobile-layout-parsers/outputs.js';
+import {MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,publishMobileLayoutOutputs} from '../src/mobile-layout-parsers/outputs.js';
 import {createQueryAgentSpendingRunner,deterministicSpendingDraft} from '../src/plugins/spending-ledger/analyzer.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
@@ -159,6 +159,34 @@ test('Idlefish native and Flutter listings produce product facts rather than pay
   assert.equal(flutter.channel,'ocr');assert.equal(flutter.fact?.kind,'product_listing');
   const home=defaultAppLayoutParserRegistry.parse(input('com.taobao.idlefish',[box('合成推荐商品',0.04,0.28,0.7),box('¥88.00',0.04,0.38,0.3)],{activityName:'com.taobao.idlefish.maincontainer.activity.MainActivity',screenWidth:1200,screenHeight:2608}));
   assert.equal(home.matched,false);
+});
+
+test('Idlefish Flutter detail and inquiry pages without native view ids fall back to semantic text outlines',()=>{
+  const flutterActivity='com.idlefish.flutterbridge.flutterboost.boost.FishFlutterBoostActivity';
+  const semantic=(lines:string[],activityName?:string,extra:Partial<AppLayoutParseInput>={})=>pixelInput('com.taobao.idlefish',activityName??'',lines.map((text,index)=>({text,className:index%2?'android.view.View':'android.widget.TextView',bounds:{x:40,y:200+index*60,w:900,h:48},...(index%2?{contentDesc:text}:{})})),extra);
+  const detail=defaultAppLayoutParserRegistry.parse(semantic(['返回','分享','合成九成新机械键盘 几乎全新','¥128.00','想要 12','浏览 345','我想要','立即购买','包邮','卖家 合成卖家','卖家回应及时','成色 九成新','发货地 浙江杭州','合成宝贝描述：办公室闲置，功能完好，包邮出。'],flutterActivity));
+  assert.equal(detail.matched,true,JSON.stringify(detail));
+  assert.equal(detail.parserVersion,'1.1.0');
+  assert.equal(detail.channel,'ui_tree');
+  assert.ok(detail.confidence>=MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD);
+  assert.deepEqual(detail.fact,{kind:'product_listing',app:'com.taobao.idlefish',title:'合成九成新机械键盘 几乎全新',price:128,currency:'CNY',seller:'合成卖家',location:'浙江杭州',condition:'九成新',description:'合成九成新机械键盘 几乎全新\n¥128.00\n想要 12\n浏览 345\n我想要\n立即购买\n包邮\n卖家 合成卖家\n卖家回应及时\n成色 九成新\n发货地 浙江杭州\n合成宝贝描述：办公室闲置，功能完好，包邮出。'});
+  const inquiry=defaultAppLayoutParserRegistry.parse(semantic(['卖家昵称 合成卖家','在线','合成聊单商品 全新未拆封','¥45','我想要','发送','你好，这个还在吗？'],flutterActivity));
+  assert.equal(inquiry.matched,true,JSON.stringify(inquiry));
+  assert.ok(inquiry.confidence>=MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD);
+  assert.deepEqual(inquiry.fact,{kind:'product_listing',app:'com.taobao.idlefish',title:'合成聊单商品 全新未拆封',price:45,currency:'CNY',seller:'合成卖家',condition:'全新未拆封',description:'卖家昵称 合成卖家\n在线\n合成聊单商品 全新未拆封\n¥45\n我想要\n发送\n你好，这个还在吗？'});
+  // A yuan-denominated price is still a price.
+  const yuan=defaultAppLayoutParserRegistry.parse(semantic(['合成 元计价商品','260 元','包邮自提','我想要'],undefined));
+  assert.equal(yuan.fact?.price,260);
+  assert.equal(yuan.fact?.title,'合成 元计价商品');
+  // Recommendation feeds keep several listings or lack the detail call to action.
+  const feed=defaultAppLayoutParserRegistry.parse(semantic(['首页','搜索','合成推荐商品甲','¥88.00','12人想要','包邮','超赞','合成推荐商品乙','¥66.00','3人想要','包邮','合成推荐商品丙','¥199','8人想要','包邮'],flutterActivity));
+  assert.equal(feed.matched,false,JSON.stringify(feed));
+  const twoCards=defaultAppLayoutParserRegistry.parse(semantic(['首页','搜索','合成推荐商品甲','¥88.00','12人想要','包邮','超赞','合成推荐商品乙','¥66.00','3人想要','包邮']));
+  assert.equal(twoCards.matched,false,JSON.stringify(twoCards));
+  const pricedOnly=defaultAppLayoutParserRegistry.parse(semantic(['合成只有价格的页面','¥88.00','浏览 12'],flutterActivity));
+  assert.equal(pricedOnly.matched,false);
+  assert.ok(pricedOnly.diagnostics?.includes('product_title_or_price_missing'));
+  assert.equal(defaultAppLayoutParserRegistry.parse(semantic(['合成推荐商品甲','¥88.00','12人想要','包邮','超赞'],'com.taobao.idlefish.maincontainer.activity.MainActivity')).matched,false);
 });
 
 test('Lark chat tree separates owner bubbles and MainActivity projects conversation rows',()=>{
