@@ -1,7 +1,8 @@
 import {historyEvidenceDependencies} from '../conversation-lineage.js';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import type {ContextReader,QueryInput} from '@mote/agent';
-import type {ConversationSettings,QueryResult} from '@mote/shared';
+import type {CliWindowHost} from '../query-model-budget.js';
+import type {QueryResult} from '@mote/shared';
 import {QueryRuns,type QueryWork} from '../query-runs.js';
 import type {RunDeadline} from '../run-execution.js';
 import {StoreError,sha256,type EvidenceStore as Store} from '../evidence-store.js';
@@ -53,7 +54,7 @@ export interface QueryRunDependencies {
   readonly working:Pick<WorkingMemory,'prepare'>;
   readonly conversationMemory?:ConversationMemory;
   readonly lifecycleSettings:()=>LifecycleSettings;
-  readonly conversationSettings:()=>ConversationSettings;
+  readonly cliRuntimeHost?:CliWindowHost;
   readonly archiveReader:ContextReader;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'>;
   readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'assert'|'contextDependencies'|'ownerChatMemoryScope'|'selectedQuerySources'|'selectedQueryEvidence'|'selectedQueryMaterial'>;
@@ -98,7 +99,7 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
     const id=work.id.slice('query:'.length),states=['owner-query:'+id,'automatic-conversations:'+work.operationId].map(workId=>modelAuthorizationHost.control.workState(workId));
     if(states.includes('revoked'))throw new ExecutionFailure('stale','ask_revoked');
   };
-  const prepareQuery=createQueryPreparation({store,files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,conversationSettings:dependencies.conversationSettings,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
+  const prepareQuery=createQueryPreparation({store,files,conversations,runs:getRuns,modelSettings,working,lifecycleSettings,cliRuntimeHost:dependencies.cliRuntimeHost,archiveReader,memoryReader:evidenceReader,configured:()=>agent.configured,authority:modelEvidenceAuthority,
     diagnostics:dependencies.diagnostics,query:input=>queryRuntime.queryAgent(input,'query','conversations')});
   const steerConversation=createConversationSteering(dependencies,getRuns,queryRuntime);
   const assertMessage=(id:string,body:unknown)=>{

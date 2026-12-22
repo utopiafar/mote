@@ -1,4 +1,5 @@
 import {DEFAULT_MODEL_MAX_TOKENS,isLocalCliProtocol,MODEL_REASONING_EFFORTS,OPENCODE_GO_PROVIDER,type ModelProtocol} from '@mote/shared/models';
+import {codexContextCapacity} from '../runtime/codex/launch.js';
 import {AgentConfigurationError, type AgentOptions} from '../types.js';
 
 const protocols: ModelProtocol[] = ['deepseek', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'codex-app-server', 'cli-plugin'];
@@ -83,17 +84,19 @@ export function resolveTaskBudget(options: {
   contextWindow?: number;
   maxTokens?: number;
   declaredContextWindow?: number;
+  model?: string;
   codexCapacity?: {contextWindow: number; maxOutputTokens: number};
   taskKind?: ModelTaskKind;
 }): ResolvedTaskBudget {
   const maxOutputTokens = options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS;
   const reserveCap = options.taskKind ? TASK_OUTPUT_RESERVE_CAPS[options.taskKind] : maxOutputTokens;
-  if (options.protocol === 'codex-app-server' && options.codexCapacity) {
-    const contextWindow = options.contextWindow ?? options.codexCapacity.contextWindow;
+  const native = options.protocol === 'codex-app-server' ? options.codexCapacity ?? codexContextCapacity(options.model ?? '') : undefined;
+  if (native) {
+    const contextWindow = options.contextWindow ?? native.contextWindow;
     return {
       contextWindow,
-      maxOutputTokens: options.codexCapacity.maxOutputTokens,
-      outputReserve: Math.min(options.codexCapacity.maxOutputTokens, Math.max(1, contextWindow - 1)),
+      maxOutputTokens: native.maxOutputTokens,
+      outputReserve: Math.min(native.maxOutputTokens, Math.max(1, contextWindow - 1)),
       contextWindowSource: options.contextWindow !== undefined ? 'configured' : 'known',
     };
   }

@@ -29,7 +29,7 @@ const diary=(beginning+middle+cat).padEnd(1024,'.');
 assert.equal(diary.indexOf(repair),256);assert.equal(diary.indexOf(cat),480);assert.equal(diary.length,1024);
 const instruction='Most of these recordings are my diary; a few are conversations or consultations with others. Filename dates are recording dates in UTC+8.';
 const otherText='A generated continuation confirms this diary retrospective covers 2024.';
-type Scenario='read-context'|'unread-quote'|'context-only-candidate'|'corrected-during-read'|'cross-original-context'|'review-only-context'|'unused-context-correction'|'unused-context-deletion'|'resume-review-capacity'|'first-review-over-budget';
+type Scenario='read-context'|'unread-quote'|'context-only-candidate'|'corrected-during-read'|'cross-original-context'|'review-only-context'|'unused-context-correction'|'unused-context-deletion'|'resume-review-capacity'|'first-review-automatic-window';
 type Call={phase:string|undefined;target:{id:string;offset:number;length:number}[];seedIds:string[];readRanges:{id:string;offset:number;length:number}[];contextReads:{id:string;offset:number;length:number}[]};
 
 async function until<T>(read:()=>Promise<T>,done:(value:T)=>boolean):Promise<T>{
@@ -41,12 +41,14 @@ async function until<T>(read:()=>Promise<T>,done:(value:T)=>boolean):Promise<T>{
 async function fixture(t:TestContext,scenario:Scenario){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-memory-context-http-')),token='generated-memory-context-owner';
  const resumeReview=scenario==='resume-review-capacity';
- const nativeReview=resumeReview||scenario==='first-review-over-budget';
+ const nativeReview=resumeReview||scenario==='first-review-automatic-window';
  const deployment=nativeReview
-  ?{model:'gpt-6.1-terra',provider:'codex',protocol:'codex-app-server' as const,apiKey:'',allowUnauthenticatedLocal:false,reasoningEffort:'max' as const,maxTokens:65536}
+  ?{model:'gpt-6.1-terra',provider:'codex',protocol:'codex-app-server' as const,apiKey:'',allowUnauthenticatedLocal:false,reasoningEffort:'max' as const,maxTokens:65536,...(resumeReview?{contextWindow:400000}:{})}
   :{model:'generated-model',provider:'custom',protocol:'openai-completions' as const,baseUrl:'https://generated.invalid/v1',apiKey:'generated-unused-key',allowUnauthenticatedLocal:false,reasoningEffort:'high' as const};
- const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:2_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:1},models:{deployment,embedding:{model:'',baseUrl:'',apiKey:''},...(nativeReview?{codex:{memoryReviewContextWindow:resumeReview?400000:128001}}:{})},diagnostics:{enabled:false}}};
+ const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:2_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0,memoryConcurrency:1},models:{deployment,embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}};
  const selectedOther=nativeReview||['cross-original-context','review-only-context','unused-context-correction','unused-context-deletion'].includes(scenario);
+ // Capture the persisted extraction while the review is active. Completed jobs prune it.
+ const reviewedDrafts=new Map<string,{id:string;json:string}[]>();
  const calls:Call[]=[],rejections:{code:string;feedback:string}[]=[],spyFailures:string[]=[];
  let otherId='',otherCaptureId='',otherMaterialRef='',materialRef='',corrected=false,firstReviewFailed=false;
  let node:Awaited<ReturnType<typeof buildApp>>;
@@ -55,6 +57,11 @@ async function fixture(t:TestContext,scenario:Scenario){
   writeFileSync(join(workspace,'records.jsonl'),records.map(record=>JSON.stringify({item:{...record,revision:'generated-v1',kind:'file',layer:'original',observedAt:'2025-02-03T12:45:27Z',document:{recordedAt:'2025-02-03T20:45:27+08:00',timeBasis:'recorded',contentRole:'transcript'}},evidencePaths:inputPaths})).join('\n')+'\n');
   return {summary:'Two generated independent diary originals'};
  },createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async(input:QueryInput):Promise<QueryResult>=>{
+  if(input.traceContext?.phase==='review'&&input.traceContext.batchId){
+   const batch=input.traceContext.batchId;
+   const draft=node.store.db.prepare("SELECT id,metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").get(batch) as {id:string;json:string}|undefined;
+   if(draft)reviewedDrafts.set(batch,[...(reviewedDrafts.get(batch)??[]),draft]);
+  }
   const targets=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members;
   if((scenario==='unused-context-correction'||scenario==='unused-context-deletion')&&targets.length===1&&targets[0].offset===256&&targets[0].length===256&&input.traceContext?.phase==='extract'&&!corrected){
    corrected=true;
@@ -145,8 +152,8 @@ async function fixture(t:TestContext,scenario:Scenario){
  const source=await api('GET',`/api/materials/${material.id}/read?offset=0&length=1024`);assert.equal(source.statusCode,200,source.body);assert.equal(source.json().text,diary);assert.equal(source.json().material.attributionContext.itemAnnotations[0].note,instruction);
  const selected=[...node.materials.input(material.ref,['source-body'])!.evidenceIds,...(selectedOther?[otherId]:[])];
  const start=await api('POST','/api/memory-jobs',{evidenceIds:selected,recipes:[{id:'mote.personal-memory',version:'5'}]});assert.equal(start.statusCode,202,start.body);
- const done=await until(async()=>(await api('GET','/api/memory-jobs/'+start.json().id)).json(),job=>['completed','failed','cancelled'].includes(job.status));
- return {get node(){return node;},api,done,calls,rejections,material,selected,spyFailures,otherId,otherCaptureId,otherMaterialRef,importId,async restart(){await node.app.close();node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in import-deletion restart');},async close(){}}});}};
+ const done=await until(async()=>(await api('GET','/api/memory-jobs/'+start.json().id)).json(),job=>['completed','failed','cancelled','superseded'].includes(job.status));
+ return {get node(){return node;},api,done,calls,reviewedDrafts,rejections,material,selected,spyFailures,otherId,otherCaptureId,otherMaterialRef,importId,async restart(){await node.app.close();node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in import-deletion restart');},async close(){}}});}};
 }
 
 const failureSummary=(f:Awaited<ReturnType<typeof fixture>>)=>JSON.stringify({spyFailures:f.spyFailures,batches:f.done.batches.map((batch:any)=>({offset:batch.evidenceRanges[0]?.offset,length:batch.evidenceRanges[0]?.length,status:batch.status,error:batch.errorCode,failures:batch.validationFailures}))});
@@ -156,15 +163,21 @@ test('Central shares exact authorized pages on the first independent review and 
  assert.equal(f.done.status,'failed',failureSummary(f));
  const failed=f.done.batches.find((batch:any)=>batch.phase==='review'&&batch.errorCode==='processing_limit');
  assert.ok(failed,failureSummary(f));
- const extraction=()=>f.node.store.db.prepare("SELECT step_id,output_hash FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").all(failed.id);
+ const extraction=()=>f.node.store.db.prepare("SELECT id,json_extract(metadata_json,'$.output_hash') AS output_hash FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").all(failed.id);
  const saved=extraction();
  assert.equal(saved.length,1);
  const retry=await f.api('POST','/api/memory-jobs/'+f.done.id+'/retry');
  assert.equal(retry.statusCode,202,retry.body);
- const done=await until(async()=>(await f.api('GET','/api/memory-jobs/'+f.done.id)).json(),job=>['completed','failed','cancelled'].includes(job.status));
+ const done=await until(async()=>(await f.api('GET','/api/memory-jobs/'+f.done.id)).json(),job=>['completed','failed','cancelled','superseded'].includes(job.status));
  assert.equal(done.status,'completed',failureSummary({...f,done}));
  assert.equal(done.configuration.fingerprint,f.done.configuration.fingerprint);
- assert.deepEqual(extraction(),saved);
+ const reviews=f.reviewedDrafts.get(failed.id)!;
+ assert.equal(reviews.length,2);
+ for(const {id,json} of reviews){
+  assert.equal(id,saved[0].id);
+  assert.equal(JSON.parse(json).output_hash,saved[0].output_hash);
+ }
+ assert.deepEqual(extraction(),[],'successful settlement purges the private draft');
  const reviewed=done.batches.find((batch:any)=>batch.id===failed.id);
  assert.deepEqual(reviewed.evidenceRanges,failed.evidenceRanges);
  assert.equal(reviewed.reviewReceipt.decision,'independent');
@@ -177,8 +190,8 @@ test('Central shares exact authorized pages on the first independent review and 
  assert.ok(memory.evidence.some((span:any)=>span.id===f.otherId&&span.quote===otherText));
 });
 
-test('Central keeps first-review pages on demand when the complete request exceeds the configured window',{timeout:30000},async t=>{
- const f=await fixture(t,'first-review-over-budget');
+test('Central keeps first-review pages on demand with the automatic native window',{timeout:30000},async t=>{
+ const f=await fixture(t,'first-review-automatic-window');
  assert.equal(f.done.status,'completed',failureSummary(f));
  const middle=f.calls.filter(call=>call.target.length===1&&call.target[0].offset===256&&call.target[0].length===256);
  assert.deepEqual(middle.map(call=>call.phase),['extract','review']);
@@ -195,7 +208,7 @@ test('HTTP diary import preserves model-selected retrospective and continuation 
  const middle=f.calls.filter(call=>call.target[0].offset===256&&call.target[0].length===256);assert.deepEqual(middle.map(call=>call.phase),['extract','review']);
  for(const call of middle){assert.deepEqual(call.contextReads.map(range=>({offset:range.offset,length:range.length})),[{offset:0,length:header.length},{offset:480,length:cat.length}]);assert.ok(call.readRanges.some(range=>range.offset===0&&range.length>=header.length));assert.ok(call.readRanges.some(range=>range.offset<=480&&range.offset+range.length>=480+cat.length));}
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges[0]?.offset===256&&batch.evidenceRanges[0]?.length===256);
- const phaseRow=f.node.store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(leaf.id)!;
+ const phaseRow=f.reviewedDrafts.get(leaf.id)![0];
  const draft=parseStoredJson<{result:{evidenceReadRanges:unknown}}>(JSON.parse(String(phaseRow.json)).private).result;
  assert.deepEqual(draft.evidenceReadRanges,middle[0].readRanges,'private phase recovery preserves actual delivery, not the broader authorization catalog');
  assert.equal(f.done.memoryIds.length,2);
@@ -231,10 +244,10 @@ test('HTTP selected originals allow cross-original context citations after the r
 test('releasing a read context original purges its private draft; explicit Material forgetting still removes published dependent Memory',{timeout:30000},async t=>{
  const f=await fixture(t,'cross-original-context');assert.equal(f.done.status,'completed',failureSummary(f));
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges.length===1&&batch.evidenceRanges[0].offset===256&&batch.evidenceRanges[0].length===256);
- const prior=f.node.store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(leaf.id)!;assert.ok(String(prior.json).includes(otherText),'the private stage really contains the additional original');
+ const prior=f.reviewedDrafts.get(leaf.id)![0];assert.ok(String(prior.json).includes(otherText),'the private stage really contains the additional original');
  const dependent=f.done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;
  const deleted=await f.api('DELETE','/api/captures/'+f.otherCaptureId);assert.equal(deleted.statusCode,200,deleted.body);
- assert.equal(f.node.store.db.prepare('SELECT json FROM memory_phase_outputs WHERE batch_id=?').get(leaf.id),undefined,'a retired context original cannot remain in a reusable private target phase output');
+ assert.equal(f.node.store.db.prepare("SELECT metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(leaf.id),undefined,'a retired context original cannot remain in a reusable private target phase output');
  const withdrawn=await f.api('GET','/api/memories/'+dependent.id);assert.equal(withdrawn.statusCode,410,withdrawn.body);assert.ok(!withdrawn.body.includes(dependent.statement));assert.equal((await f.api('GET','/api/captures/'+f.otherCaptureId)).statusCode,404);
  f.node.materials.forget(f.otherMaterialRef.split('@')[0].replace('material:',''));const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);
  assert.ok(f.node.memories.list().some(memory=>memory.title==='Generated toy-cat reaction'&&memory.status==='published'),'the separately supported target event remains available');
@@ -246,14 +259,14 @@ test('a reviewer-only context read gains durable dependencies; ordinary deletion
  assert.ok(middle.every(call=>!call.seedIds.includes(f.otherId)),'neither phase receives the additional original as an initial seed');
  assert.ok(!middle[0].readRanges.some(range=>range.id===f.otherId));assert.ok(middle[1].readRanges.some(range=>range.id===f.otherId));
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges.length===1&&batch.evidenceRanges[0].offset===256&&batch.evidenceRanges[0].length===256);
- const draft=f.node.store.db.prepare("SELECT json FROM memory_phase_outputs WHERE batch_id=? AND phase='extract'").get(leaf.id)!;assert.ok(!String(draft.json).includes(otherText),'extraction did not preserve a body it never read');
+ const draft=f.reviewedDrafts.get(leaf.id)![0];assert.ok(!String(draft.json).includes(otherText),'extraction did not preserve a body it never read');
  assert.ok(f.node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=? AND target_id=? AND role='evidence'").get(leaf.id,f.otherId),'review-only disclosure becomes a durable batch dependency');
  const dependent=f.done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;assert.ok(dependent);
  const deleted=await f.api('DELETE','/api/captures/'+f.otherCaptureId);assert.equal(deleted.statusCode,200,deleted.body);
- assert.equal(f.node.store.db.prepare('SELECT json FROM memory_phase_outputs WHERE batch_id=?').get(leaf.id),undefined);
+ assert.equal(f.node.store.db.prepare("SELECT metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(leaf.id),undefined);
  const withdrawn=await f.api('GET','/api/memories/'+dependent.id);assert.equal(withdrawn.statusCode,410,withdrawn.body);assert.ok(!withdrawn.body.includes(dependent.statement));assert.equal((await f.api('GET','/api/captures/'+f.otherCaptureId)).statusCode,404);
  assert.equal(f.node.memories.get(dependent.id).id,dependent.id);
- f.node.store.db.exec(`CREATE TEMP TRIGGER generated_import_source_failure BEFORE DELETE ON source_connections WHEN old.id='${f.material.origin.sourceId}' BEGIN SELECT RAISE(ABORT,'generated import source failure');END;`);assert.notEqual((await f.api('DELETE','/api/imports/'+f.importId)).statusCode,200);assert.equal(f.node.memories.get(dependent.id).id,dependent.id,'failed source withdrawal rolls back Memory with the source');assert.equal(f.node.sources.getSource(f.material.origin.sourceId).enabled,true);f.node.store.db.exec('DROP TRIGGER generated_import_source_failure');
+ f.node.store.db.exec(`CREATE TEMP TRIGGER generated_import_source_failure BEFORE DELETE ON sources WHEN old.id='${f.material.origin.sourceId}' BEGIN SELECT RAISE(ABORT,'generated import source failure');END;`);assert.notEqual((await f.api('DELETE','/api/imports/'+f.importId)).statusCode,200);assert.equal(f.node.memories.get(dependent.id).id,dependent.id,'failed source withdrawal rolls back Memory with the source');assert.equal(f.node.sources.getSource(f.material.origin.sourceId).enabled,true);f.node.store.db.exec('DROP TRIGGER generated_import_source_failure');
  const forgotten=await f.api('DELETE','/api/imports/'+f.importId);assert.equal(forgotten.statusCode,200,forgotten.body);assert.equal(forgotten.json().retainedSharedSource,false);const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);
  assert.throws(()=>f.node.memories.get(dependent.id),{statusCode:404});
  assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);await f.restart();assert.equal((await f.api('GET','/api/memories/'+dependent.id)).statusCode,404);assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);assert.throws(()=>f.node.memories.publish(dependent.id,dependent.version),{statusCode:404});

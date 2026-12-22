@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {AgentResponseError,assembleHostContext,estimateSerializedTokens,resolveModelCapabilities,type QueryInput} from '@mote/agent';
+import {AgentResponseError,assembleHostContext,createHttpConversation,estimateSerializedTokens,resolveModelCapabilities,type QueryInput} from '@mote/agent';
 import {ProviderFailure,type ContentHash} from '@mote/shared';
 import {OPENCODE_GO_PROVIDER} from '@mote/shared/models';
 import {startBridge} from '../../../packages/agent/dist/bridge.js';
@@ -629,7 +629,7 @@ test('owner retry coalesces over-fragmented untouched pending batches when rebas
  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,40);
 });
 
-test('runtime Split-on-Overflow automatically halves multi-chunk and single-chunk batches on contextWindowExceeded without manual retry',async t=>{
+for(const adapter of ['runtime','http'] as const)test(`${adapter} Split-on-Overflow automatically halves multi-chunk and single-chunk batches without manual retry`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-split-on-overflow-'));
  const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
  const seenLengths:number[]=[];
@@ -637,6 +637,16 @@ test('runtime Split-on-Overflow automatically halves multi-chunk and single-chun
   const ranges=input.evidenceRanges??[];
   const totalChars=ranges.reduce((sum,r)=>sum+r.length,0);
   if(ranges.length>4||totalChars>2500){
+   if(adapter==='http'){
+    // The transport must retain the subtype through an exhausted recovery.
+    const http=createHttpConversation({
+     protocol:'anthropic-messages',model:'generated',apiKey:'generated',systemPrompt:'Generated review',tools:[],taskKind:'memory',
+     executeTool:async()=>assert.fail('overflow does not invoke tools'),
+     fetchImpl:async()=>Response.json({error:{type:'invalid_request_error',message:'prompt is too long: generated fixture'}},{status:400}),
+    });
+    await http.run(JSON.stringify({request:input.question,taskId:'generated',conversation:{turns:[{answer:'history '.repeat(600)}]}}),new AbortController().signal);
+    assert.fail('a repeated upstream overflow cannot deliver a result');
+   }
    throw new ProviderFailure(
     {category:'permanent',code:'processing_limit',executionStarted:false},
     'Context window exceeded',

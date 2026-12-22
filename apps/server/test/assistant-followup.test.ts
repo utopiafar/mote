@@ -1,3 +1,4 @@
+import {assistantChangeWork} from './fixtures/assistant-change-work.js';
 import {testScope} from './fixtures/plugin-scope.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,16 +41,16 @@ const card=(proof:ReturnType<typeof evidence>,changes:Record<string,unknown>={})
 const answer=(cards:unknown[]=[],commitments:unknown[]=[],reason='Generated result')=>({reason,cards,commitments});
 async function until(check:()=>boolean){const end=Date.now()+10000;while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Timed out waiting for the generated batch');}
 
-async function fixture(t:TestContext){
+async function fixture(t:TestContext,contextWindow?:number){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-assistant-followup-'));
- const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-followup-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-followup-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://generated.invalid',...(contextWindow?{contextWindow,maxTokens:4000}:{}),apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const programs:Program[]=[],seen:Context[]=[],grants:string[][]=[];let providerFailure:unknown;
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query:async(input:QueryInput):Promise<QueryResult>=>{
   // Component-only provider double. The HTTP journeys exercise the actual
   // complete-request gate; this estimate only bounds this generated input.
   const tokens=estimateSerializedTokens({question:input.question,taskContext:input.taskContext,evidenceIds:input.evidenceIds,contextTime:input.contextTime}).tokens;
   assert.ok(tokens+4000<=32000,'generated request must fit the declared small fixture window');
-  const context=input.taskContext as unknown as Context;assert.ok(context?.materials);seen.push(context);grants.push([...(input.evidenceIds??[])]);
+  const context=input.taskContext as unknown as Context;assert.ok(context?.materials);seen.push(context);grants.push([...new Set([...(input.evidenceIds??[]),...(input.evidenceReadRanges??[]).map(range=>range.id)])]);
   const program=programs.shift();assert.ok(program,'A generated model response must be explicitly supplied');
   try{
    const produced=await program(context,input) as Record<string,unknown>;
@@ -111,7 +112,7 @@ test('automatic recording review publishes quiet activities and updates the same
   f.node.assistantChanges.tick(100);
   clock+=60001;
   await f.service.tick(f.node.assistantChanges);
-  const analysis=f.node.store.db.prepare(`SELECT f.id FROM assistant_change_work w JOIN task_records b ON b.id=w.started_batch
+  const analysis=f.node.store.db.prepare(`SELECT f.id FROM ${assistantChangeWork} w JOIN task_records b ON b.id=w.started_batch
    JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=? AND f.kind='assistant.followup'`).get(captureId);
   assert.ok(analysis,'the recording enters automatic follow-up');
   const task=f.tasks.get(String(analysis.id));
@@ -129,7 +130,7 @@ test('automatic recording review publishes quiet activities and updates the same
   await f.node.materialOrganizer.tick(100);
   await f.node.sourcePipelines.tick(100);
   await f.node.executor.tick();
-  await until(()=>['blocked','succeeded','failed'].includes(String(f.node.store.db.prepare('SELECT summary_state FROM file_jobs WHERE capture_id=?').get(ack.id)?.summary_state)));
+  await until(()=>['blocked','succeeded','failed'].includes(String(f.node.store.db.prepare("SELECT content_text AS summary_state FROM pipeline_work_queue WHERE kind='file_job' AND item_id=?").get(ack.id)?.summary_state)));
   const material=f.node.materials.list({sourceId}).items.find(value=>value.origin.externalId===externalId);
   assert.ok(material);
   return {id:ack.id,ref:material.ref};
@@ -286,7 +287,8 @@ test('each execution grant validates shared Assistant context once and checks ag
   return answer();
  });
  const task=await f.start([note.material.ref]),batchId=f.service.progress(task.id).batch!.task.id;
- await until(()=>f.batch.progress(batchId).items[0].state==='stale');
+ await until(()=>f.batch.progress(batchId).items[0].state==='superseded');
+ assert.equal(f.batch.progress(batchId).items[0].error,'input_changed');
  assert.throws(()=>f.batch.result(batchId),{statusCode:409});
 });
 
@@ -511,7 +513,7 @@ test('a life correction without a new file retires the old reminder and reaches 
  assert.deepEqual(next.cardIds,first.cardIds);
  const page=f.node.featureServices.assistantCards.page({scope:all});assert.deepEqual(page.items.map(value=>value.id),next.cardIds);assert.match(page.items[0].body,/planned for Tuesday/);
  const notices=await f.node.app.inject({url:'/api/assistant-notifications?'+new URLSearchParams({scope:JSON.stringify(all)}),headers});assert.equal(notices.statusCode,200,notices.body);assert.deepEqual(notices.json().items,[],'the corrected old conflict cannot keep notifying');
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM file_versions').get()!.n,0,'only the owner correction was added, with no new file');
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='file_version'").get()!.n,0,'only the owner correction was added, with no new file');
 });
 
 test('scope filters mixed cards before model disclosure and deletion prevents a late publication',async t=>{
@@ -793,12 +795,12 @@ test('a very long Assistant file pages every exact original grant when its inlin
  assert.deepEqual(selected.evidenceReadRanges,prepared.evidenceReadRanges);
 });
 
-test('OpenCode Go follow-up fits original quotes to the conversation budget and retains the full read grants',async t=>{
+test('OpenCode Go follow-up fits original quotes to the model window and retains the full read grants',async t=>{
  const dataDir=mkdtempSync(join(tmpdir(),'mote-followup-budget-'));let calls=0;
  let grantedIds:string[]=[];
- const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-followup-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',maxTokens:512,provider:OPENCODE_GO_PROVIDER.id,baseUrl:OPENCODE_GO_PROVIDER.baseUrl,apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:OPENCODE_GO_PROVIDER.protocol,reasoningEffort:'max'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-followup-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',maxTokens:512,contextWindow:32000,provider:OPENCODE_GO_PROVIDER.id,baseUrl:OPENCODE_GO_PROVIDER.baseUrl,apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:OPENCODE_GO_PROVIDER.protocol,reasoningEffort:'max'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query:async(input:QueryInput)=>{
-  calls++;assert.deepEqual(input.modelBudget,{contextWindow:32000,maxTokens:512,outputReserve:512,historyRatio:0.5,lowWatermarkRatio:0.5,tokenCounting:'estimated',contextWindowSource:'configured'});
+  calls++;assert.deepEqual(input.modelBudget,{contextWindow:32000,maxTokens:512,outputReserve:512,historyRatio:0.8,lowWatermarkRatio:0.55,tokenCounting:'estimated',contextWindowSource:'configured'});
   assert.ok(input.evidenceRanges?.length);
   assert.ok(input.evidenceReadRanges?.length);
   assert.deepEqual(input.evidenceIds,[...new Set(input.evidenceRanges.map(range=>range.id))]);
@@ -811,9 +813,6 @@ test('OpenCode Go follow-up fits original quotes to the conversation budget and 
   return result;
  },close:async()=>{}}});
  await node.app.ready();t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
- const view=await node.app.inject({method:'GET',url:'/api/configuration',headers});
- const configured=await node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:view.json().revision,value:{context:{contextWindow:32000,contextWindowSource:'configured'}}}});
- assert.equal(configured.statusCode,200,configured.body);
  const id=randomUUID(),created=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:at,text:'Generated budget-block note.'}});
  assert.equal(created.statusCode,201,created.body);await node.materialOrganizer.tick(100);
  const material=node.materials.list({kind:'mote.note',limit:100}).items.find(item=>item.origin.externalId===id)!;assert.ok(material);
@@ -929,7 +928,7 @@ test('a current catalog original already reviewed with a due group is claimed on
  paused.mock.restore();f.programs.push(()=>answer([],[],'Generated current inputs were reviewed.'));
  await f.service.tick(f.node.assistantChanges);
  const task=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup'").get();assert.ok(task);await f.wait(f.tasks.get(String(task.id)));await f.service.tick(f.node.assistantChanges);
- const rows=f.node.store.db.prepare('SELECT capture_id,started_batch,t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE capture_id IN (?,?)').all(due.id,context.id);
+ const rows=f.node.store.db.prepare(`SELECT capture_id,started_batch,t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE capture_id IN (?,?)`).all(due.id,context.id);
  assert.equal(rows.length,2);assert.ok(rows.every(row=>row.state==='succeeded'));assert.equal(rows[0].started_batch,rows[1].started_batch);
  assert.ok(f.seen[0].originals.some(original=>original.quote.includes(context.text)),'the covered original was actually supplied in the existing review');
  now+=60001;await f.service.tick(f.node.assistantChanges);
@@ -970,7 +969,7 @@ test('an owner can resume independent cards from a saved duplicate proposal with
  // The previous publisher rejected the whole stored answer after its model batch succeeded.
  const legacy=t.mock.method(f.service,'finish',async()=>{throw new StoreError('Assistant card identity is inconsistent',409);});
  paused.mock.restore();await f.service.tick(f.node.assistantChanges);
- const row=f.node.store.db.prepare("SELECT f.id FROM assistant_change_work w JOIN task_records b ON b.id=w.started_batch JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=? AND f.kind='assistant.followup'").get(note.id);
+ const row=f.node.store.db.prepare(`SELECT f.id FROM ${assistantChangeWork} w JOIN task_records b ON b.id=w.started_batch JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=? AND f.kind='assistant.followup'`).get(note.id);
  assert.ok(row);const task=f.tasks.get(String(row.id));await f.wait(task);await f.service.tick(f.node.assistantChanges);legacy.mock.restore();
  assert.equal(f.tasks.get(task.id).state,'blocked');
  const calls=f.seen.length,change=f.node.assistantChanges,batch=f.service.progress(task.id).batch!;
@@ -985,7 +984,7 @@ test('an owner can resume independent cards from a saved duplicate proposal with
  assert.equal(result.cardIds.length,1);assert.equal(f.node.featureServices.assistantCards.get(result.cardIds[0],all).title,'Generated independent suggestion');
  assert.equal(f.node.featureServices.assistantCards.get(id,all).revision,prior.revision);
  assert.equal(f.tasks.get(task.id).state,'succeeded');assert.equal(f.batch.progress(batch.task.id).items[0].attempts,batch.items[0].attempts);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?').get(batch.task.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?`).get(batch.task.id)!.state,'succeeded');
  assert.throws(()=>f.service.retry(task.id,view.task.revision,view.scope,change),{statusCode:409});
  assert.equal(f.seen.length,calls);
 });
@@ -1022,7 +1021,7 @@ test('automatic follow-up keeps a prior card’s Memory artifact in lineage with
  const raw:QueryResult={answer:JSON.stringify({memories:[{title:'Generated prior Memory',statement:`${prior.text} [${prior.id}]`,uncertainty:'Generated fixture',evidenceIds:[prior.id]}]}),
   citations:[{id:prior.id,capturedAt:at,appName:'Generated',excerpt:prior.text}],trace:[],runId:randomUUID()};
  const draft=f.node.memories.extract(fixtureMemoryResult(f.node.memories,raw),'generated').items[0]!,memory=f.node.memories.publish(draft.id,draft.version);
- f.node.store.db.prepare('INSERT INTO memory_artifact_dependencies VALUES(?,?)').run(memory.id,artifact);
+ f.node.store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',?,'ctx_artifact',?,'artifact_dep','{}',?)").run(memory.id,artifact,at);
  const existing=f.node.featureServices.assistantCards.publish({id:randomUUID(),kind:'suggestion',matterId:null,version:'generated-initial',state:'open',
   title:'Generated earlier suggestion',body:'Generated history for the new review.',evidence:[{id:prior.id,offset:0,quote:prior.text}],
   evidenceDependencies:{version:1,complete:true,ids:[prior.id,memory.id]}},undefined,all,f.assertCurrent);
@@ -1033,16 +1032,19 @@ test('automatic follow-up keeps a prior card’s Memory artifact in lineage with
  f.node.assistantChanges.tick(100);now+=60001;
  f.programs.push((context,input)=>{
   assert.ok(context.cards.some(value=>value.id===existing.id));
-  assert.ok(input.evidenceIds!.includes(note.id));
-  assert.ok(!input.evidenceIds!.includes(artifact));
+  const granted=new Set([...input.evidenceIds!,...(input.evidenceReadRanges??[]).map(range=>range.id)]);
+  assert.ok(granted.has(note.id));
+  assert.ok(!granted.has(artifact));
   return answer();
  });
  paused.mock.restore();await f.service.tick(f.node.assistantChanges);
  const analysis=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup'").get();
  assert.ok(analysis,'the artifact dependency must not block admission to an original selection');
- const task=f.tasks.get(String(analysis.id));await f.wait(task);await f.service.tick(f.node.assistantChanges);
+ const task=f.tasks.get(String(analysis.id));
+ assert.ok(f.tasks.evidenceDependencies(task.id,task.revision,f.assertCurrent).ids.includes(artifact));
+ await f.wait(task);await f.service.tick(f.node.assistantChanges);
  const completed=f.tasks.get(task.id);assert.equal(completed.state,'succeeded');
- assert.ok(f.tasks.evidenceDependencies(task.id,completed.revision,f.assertCurrent).ids.includes(artifact));
+ assert.deepEqual(f.tasks.evidenceDependencies(task.id,completed.revision,f.assertCurrent).ids,[],'settled automatic work prunes private links');
 });
 
 test('automatic follow-up reads and respects all visible cards when their count exceeds the preview limit',async t=>{
@@ -1072,28 +1074,36 @@ test('automatic follow-up reads and respects all visible cards when their count 
  const task=f.tasks.get(String(analysis.id));await f.wait(task);await f.service.tick(f.node.assistantChanges);
  assert.equal(f.tasks.get(task.id).state,'succeeded');
  assert.equal(cards.get(oldest.id,all).revision,suppressed.revision,'the oldest visible never-remind decision still prevents publication');
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note.id)!.state,'succeeded');
 });
 
 test('an oversized automatic group is split with headroom and every original reaches a completed analysis',async t=>{
- const f=await fixture(t);let now=Date.now()+60001;
+ const f=await fixture(t,42000);let now=Date.now()+60001;
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
  const notes=[await f.add('生成首份资料。'+'甲'.repeat(990),'generated-first')];
  await f.produce(notes[0],'生成理解。'+'乙'.repeat(5990));
  for(let n=1;n<6;n++)notes.push(await f.add('生成资料'+n+'。'+'丙'.repeat(990),'generated-'+n));
  f.node.assistantChanges.tick(100);now+=60001;
- for(let n=0;n<12;n++)f.programs.push(()=>answer([],[],'Generated reviewed input; no supported new help.'));
+ const quotes:string[]=[];
+ for(let n=0;n<12;n++)f.programs.push((_context,input)=>{
+  // Packing can remove duplicate quotes when the exact spans are already seeded.
+  for(const range of input.evidenceRanges??[]){
+   const [record]=f.node.memories.readEvidence([range.id]);
+   quotes.push(record.ocrText.slice(range.offset,range.offset+range.length));
+  }
+  return answer([],[],'Generated reviewed input; no supported new help.');
+ });
  for(let n=0;n<12;n++){
   await f.service.tick(f.node.assistantChanges);
   const pending=f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").all();
   for(const task of pending)await f.wait(f.tasks.get(String(task.id)));
   await f.service.tick(f.node.assistantChanges);
-  if(notes.every(note=>f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)?.state==='succeeded'))break;
+  if(notes.every(note=>f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note.id)?.state==='succeeded'))break;
  }
  for(const note of notes){
-  assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)?.state,'succeeded');
-  assert.ok(f.seen.some(context=>context.originals.some(original=>original.quote.includes(note.text.slice(0,30)))),'the original is supplied without dropping later queued work');
+  assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note.id)?.state,'succeeded');
+  assert.ok(quotes.some(quote=>quote.includes(note.text.slice(0,30))),'the original is supplied without dropping later queued work');
  }
  assert.ok(f.seen.length>=2,'the oversized group must be processed in smaller batches');
  assert.ok(f.seen.every(context=>Buffer.byteLength(JSON.stringify(context))<=38400),'automatic contexts retain twenty percent transport headroom');
@@ -1102,7 +1112,7 @@ test('an oversized automatic group is split with headroom and every original rea
 
 
 test('one oversized original stays visibly blocked and unclaimed while later work completes, then recovers without reimport',async t=>{
- const f=await fixture(t);let now=Date.now()+60001;
+ const f=await fixture(t,32000);let now=Date.now()+60001;
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
  const oversized=await f.add('Generated oversized source with intact original.','generated-oversized');
@@ -1116,7 +1126,7 @@ test('one oversized original stays visibly blocked and unclaimed while later wor
   for(const row of f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").all())await f.wait(f.tasks.get(String(row.id)));
  }
  await f.service.tick(f.node.assistantChanges);
- const state=(id:string)=>f.node.store.db.prepare('SELECT t.state,w.started_batch FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)!;
+ const state=(id:string)=>f.node.store.db.prepare(`SELECT t.state,w.started_batch FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(id)!;
  assert.equal(state(oversized.id).state,'blocked');assert.equal(state(oversized.id).started_batch,null);
  assert.equal(state(later.id).state,'succeeded');
  const failure=diagnostics.mock.calls.find(call=>call.arguments[0]==='agent.failed'&&call.arguments[1]?.category==='too_large');
@@ -1175,13 +1185,13 @@ test('unsuppressed stale cards without a historical grant do not deadlock automa
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
  assert.equal(diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed').length,0,'automatic follow-up must not fail with 409');
- const work=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(fresh.id) as {started_batch:string|null}|undefined;
+ const work=f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(fresh.id) as {started_batch:string|null}|undefined;
  assert.ok(work?.started_batch,'automatic batch was submitted');
  const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(work!.started_batch) as {id:string}|undefined;
  assert.ok(analysis);
  await f.wait(f.tasks.get(analysis!.id));
  await f.service.tick(f.node.assistantChanges);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(fresh.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(fresh.id)!.state,'succeeded');
 });
 
 test('a never-remind stale card sharing invalidated evidence with an unsuppressed stale card does not deadlock unrelated automatic follow-up',async t=>{
@@ -1209,16 +1219,16 @@ test('a never-remind stale card sharing invalidated evidence with an unsuppresse
  });
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
- const work=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(unrelated.id) as {started_batch:string|null}|undefined;
+ const work=f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(unrelated.id) as {started_batch:string|null}|undefined;
  assert.ok(work?.started_batch);
  const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(work!.started_batch) as {id:string}|undefined;
  await f.wait(f.tasks.get(analysis!.id));
  await f.service.tick(f.node.assistantChanges);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(unrelated.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(unrelated.id)!.state,'succeeded');
 });
 
 test('repeatedly failing automatic follow-up backs off exponentially and immediately retries when relevant state changes',async t=>{
- const f=await fixture(t);
+ const f=await fixture(t,32000);
  let changeNow=Date.now()+60001,serviceNow=Date.parse('2026-10-01T12:00:00.000Z');
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>changeNow;
  (f.service as unknown as {now:()=>string}).now=()=>new Date(serviceNow).toISOString();
@@ -1249,11 +1259,11 @@ test('repeatedly failing automatic follow-up backs off exponentially and immedia
  assert.ok(analysis,'state-stamp change bypasses backoff immediately');
  await f.wait(f.tasks.get(analysis!.id));
  await f.service.tick(f.node.assistantChanges);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(oversized.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(oversized.id)!.state,'succeeded');
 });
 
 test('unrelated artifact mutations and capture supersedes do not reset deferred follow-up exponential backoff',async t=>{
- const f=await fixture(t);
+ const f=await fixture(t,32000);
  let changeNow=Date.now()+60001,serviceNow=Date.parse('2026-10-01T12:00:00.000Z');
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>changeNow;
  (f.service as unknown as {now:()=>string}).now=()=>new Date(serviceNow).toISOString();
@@ -1305,7 +1315,7 @@ test('unrelated artifact mutations and capture supersedes do not reset deferred 
  assert.ok(analysis,'mutating the deferred task own artifact bypasses backoff immediately');
  await f.wait(f.tasks.get(analysis!.id));
  await f.service.tick(f.node.assistantChanges);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(oversized.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(oversized.id)!.state,'succeeded');
 });
 
 test('an invalid background catalog material does not abort catalog padding for a healthy ready material',async t=>{
@@ -1320,7 +1330,7 @@ test('an invalid background catalog material does not abort catalog padding for 
  f.programs.push(()=>answer([],[],'Generated initial background review succeeded.'));
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
- const initialBatch=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(healthyBg.id) as {started_batch:string|null}|undefined;
+ const initialBatch=f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(healthyBg.id) as {started_batch:string|null}|undefined;
  assert.ok(initialBatch?.started_batch);
  const initialAnalysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(initialBatch!.started_batch) as {id:string}|undefined;
  await f.wait(f.tasks.get(initialAnalysis!.id));
@@ -1342,12 +1352,12 @@ test('an invalid background catalog material does not abort catalog padding for 
  f.programs.push(()=>answer([],[],'Generated target review succeeded with healthy catalog context.'));
  paused2.mock.restore();
  await f.service.tick(f.node.assistantChanges);
- const work=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(target.id) as {started_batch:string|null}|undefined;
+ const work=f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(target.id) as {started_batch:string|null}|undefined;
  assert.ok(work?.started_batch,'healthy target material must submit despite invalid background catalog artifact');
  const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(work!.started_batch) as {id:string}|undefined;
  await f.wait(f.tasks.get(analysis!.id));
  await f.service.tick(f.node.assistantChanges);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(target.id)!.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(target.id)!.state,'succeeded');
  assert.equal(diagnostics.mock.calls.filter(call=>call.arguments[0]==='agent.failed').length,0,'no agent.failed should be logged for skipped 409 catalog padding');
  assert.ok(f.seen[seenBefore].materials.some(m=>m.ref===healthyBg.material.ref),'healthy background material remains included in catalog padding');
  assert.ok(!f.seen[seenBefore].materials.some(m=>m.ref===corruptBg.material.ref),'corrupt background material is omitted from catalog padding');
@@ -1390,7 +1400,7 @@ test('published cards and goals bind only their own cited lineage and survive un
  await f.node.materialOrganizer.tick(100);
  await f.node.sourcePipelines.tick(100);
  await f.node.executor.tick();
- await until(()=>['blocked','succeeded','failed'].includes(String(f.node.store.db.prepare('SELECT summary_state FROM file_jobs WHERE capture_id=?').get(ack.id)?.summary_state)));
+ await until(()=>['blocked','succeeded','failed'].includes(String(f.node.store.db.prepare("SELECT content_text AS summary_state FROM pipeline_work_queue WHERE kind='file_job' AND item_id=?").get(ack.id)?.summary_state)));
  f.node.assistantChanges.tick(100);
  clock+=60001;
  f.programs.push(context=>{
@@ -1408,7 +1418,7 @@ test('published cards and goals bind only their own cited lineage and survive un
  });
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
- const analysis=f.node.store.db.prepare(`SELECT f.id FROM assistant_change_work w JOIN task_records b ON b.id=w.started_batch
+ const analysis=f.node.store.db.prepare(`SELECT f.id FROM ${assistantChangeWork} w JOIN task_records b ON b.id=w.started_batch
   JOIN task_records f ON f.operation_id=b.operation_id WHERE w.capture_id=? AND f.kind='assistant.followup'`).get(ack.id) as {id:string}|undefined;
  assert.ok(analysis);
  await f.wait(f.tasks.get(analysis!.id));
@@ -1489,7 +1499,7 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
  paused.mock.restore();
  await f.service.tick(f.node.assistantChanges);
  const newest=topFive.at(-1)!;
- const newestWork=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(newest.id) as {started_batch:string|null}|undefined;
+ const newestWork=f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(newest.id) as {started_batch:string|null}|undefined;
  assert.ok(newestWork?.started_batch,'newest recording enters the very first automatic batch');
  const analysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(newestWork!.started_batch) as {id:string}|undefined;
  assert.ok(analysis);
@@ -1497,7 +1507,7 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
  await f.service.tick(f.node.assistantChanges);
 
  // Batch 2 picks up the remaining 6th-oldest recent recording while still skipping upload and >14d backfill.
- const oldestWork=f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(oldestRecent.id) as {started_batch:string|null}|undefined;
+ const oldestWork=f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(oldestRecent.id) as {started_batch:string|null}|undefined;
  assert.ok(oldestWork?.started_batch,'6th-oldest recent recording enters the second automatic batch');
  const secondAnalysis=f.node.store.db.prepare("SELECT f.id FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(oldestWork!.started_batch) as {id:string}|undefined;
  assert.ok(secondAnalysis);
@@ -1509,8 +1519,8 @@ test('automatic follow-up prioritizes newest content and skips bulk upload impor
  assert.ok(!seenChangedRefs.includes(oldestRecent.ref),'6th-oldest recent recording waits behind the 5 newest recordings');
  assert.deepEqual(new Set(seenChangedRefs),new Set(topFive.map(item=>item.ref)),'first automatic batch selects exactly the 5 newest eligible items');
  assert.deepEqual(secondChangedRefs,[oldestRecent.ref],'second automatic batch processes the remaining recent item without pulling backfill or upload');
- assert.equal(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(uploadCapture.id)!.started_batch,null);
- assert.equal(f.node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(backfill.id)!.started_batch,null);
+ assert.equal(f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(uploadCapture.id)!.started_batch,null);
+ assert.equal(f.node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(backfill.id)!.started_batch,null);
 
  // Explicit manual review of a bulk upload import remains supported.
  const manual=await f.run([uploadMaterial.ref],context=>{
@@ -1820,8 +1830,8 @@ test('blocked multi-item automatic follow-up splits into single-item retries so 
  const feed=f.node.featureServices.assistantCards.page({scope:all}).items.filter(c=>c.kind==='activity');
  assert.equal(feed.length,1);
  assert.equal(feed[0].title,'Healthy split card');
- const badWork=f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(badId) as {state:string};
- const goodWork=f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(goodId) as {state:string};
+ const badWork=f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(badId) as {state:string};
+ const goodWork=f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(goodId) as {state:string};
  assert.equal(badWork.state,'blocked');
  assert.equal(goodWork.state,'succeeded');
 });
@@ -1868,18 +1878,21 @@ test('preparation-error fallback preserves singleton isolation for remaining blo
  assert.deepEqual(attemptedSizes,[1,1,1]);
 });
 
-test('assistant followup honors configured timeZone including explicit UTC and falls back to local host zone only when unset',async t=>{
+test('assistant followup respects the configured action, notification and explicit scope time zones',async t=>{
  const f=await fixture(t);
  const note=await f.add('Generated reminder to review sprint notes.');
  const seenZones:(string|undefined)[]=[];
- // Unset notifications.timeZone falls back to the host's resolved local timezone.
- const expectedLocal=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
+ // The default action zone takes priority over notifications.
+ const expectedLocal='Asia/Shanghai';
  await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Unset local fallback check');});
  assert.deepEqual(seenZones,[expectedLocal]);
 
  // Explicitly configured UTC is honored even on a non-UTC host.
  let view=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
  assert.equal(view.statusCode,200,view.body);
+ const actions=await f.node.app.inject({method:'PUT',url:'/api/configuration/actions',headers,payload:{revision:view.json().revision,value:{enabled:false,timeZone:'UTC'}}});
+ assert.equal(actions.statusCode,200,actions.body);
+ view=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
  let updated=await f.node.app.inject({method:'PUT',url:'/api/configuration/notifications',headers,payload:{revision:view.json().revision,value:{enabled:true,timeZone:'UTC',quietHours:null,minIntervalMinutes:60}}});
  assert.equal(updated.statusCode,200,updated.body);
  await f.run([note.material.ref],(_context,input)=>{seenZones.push(input.timeZone);return answer([],[],'Explicit UTC check');});
@@ -1950,7 +1963,7 @@ test('legacy multi-item blocked automatic follow-up splits once on tick and publ
  assert.deepEqual(seenOrder,['legacy-newer','legacy-older']);
  assert.equal(f.tasks.get(followupRow.id).state,'cancelled');
  for(const id of [olderId,newerId]){
-  const row=f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id) as {state:string};
+  const row=f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(id) as {state:string};
   assert.equal(row.state,'succeeded');
  }
 });
@@ -2010,7 +2023,7 @@ test('feed exposes followupStatus for blocked recent work and owner retry-blocke
  const retryRes=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers});
  assert.equal(retryRes.statusCode,200,retryRes.body);
  assert.equal(retryRes.json().retried,1);
- await until(()=>f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(ack.id)?.state==='succeeded');
+ await until(()=>f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(ack.id)?.state==='succeeded');
  const afterFeed=await f.node.app.inject({url:'/api/assistant-cards?scope='+encodeURIComponent(JSON.stringify({kind:'all'})),headers});
  assert.equal(afterFeed.statusCode,200);
  // The blocked recording is now succeeded (blockedCount=0); only the newly added unrelated note remains pending.
@@ -2062,7 +2075,7 @@ test('unrelated concurrent memory publication does not abort an automatic change
  const unrelated=await f.add('Generated unrelated card trigger.','generated-unrelated-card');
  f.node.assistantChanges.tick(100);now+=60001;
  // Settle unrelated first or isolate note2 by completing unrelated.
- f.node.store.db.prepare("UPDATE task_records SET state='succeeded' WHERE id IN (SELECT task_id FROM assistant_change_work WHERE capture_id=?)").run(unrelated.id);
+ f.node.store.db.prepare(`UPDATE task_records SET state='succeeded' WHERE id IN (SELECT task_id FROM ${assistantChangeWork} WHERE capture_id=?)`).run(unrelated.id);
  f.programs.push(
   context=>answer([card(evidence(context,note2.text),{title:'First attempt before card conflict'})]),
   context=>answer([card(evidence(context,note2.text),{title:'Recovered after auto-retry'})]),
@@ -2098,7 +2111,7 @@ test('unrelated concurrent memory publication does not abort an automatic change
  assert.ok(rowRetry,'auto-retry submitted a fresh follow-up batch');
  await f.wait(f.tasks.get(rowRetry.id));
  await f.service.tick(f.node.assistantChanges);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note2.id)?.state,'succeeded');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note2.id)?.state,'succeeded');
  assert.ok(f.node.featureServices.assistantCards.page({scope:all}).items.some(c=>c.title==='Recovered after auto-retry'));
 });
 
@@ -2112,9 +2125,9 @@ test('empty silent audio recording with zero speech spans settles directly witho
  f.node.files.part(session.uploadId,0,bytes,()=>{});
  const ack=await f.node.files.commit(session.uploadId,()=>{});
  // Simulate finished FunASR transcription with 0 speech segments (exact shape of silent call_rec).
- f.node.store.db.prepare("INSERT INTO file_artifacts(id,capture_id,kind,created_at,config_revision,json,current) VALUES(?,?,?,?,?,?,1)")
-  .run(randomUUID(),ack.id,'transcript',at,'1',JSON.stringify({transcript:{durationMs:1000,coverage:'full',segments:[]},complete:true,coverage:'full'}));
- f.node.store.db.prepare("UPDATE file_jobs SET state='succeeded' WHERE capture_id=?").run(ack.id);
+ f.node.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'file_artifact','transcript','1',?,1,?,?)")
+  .run(randomUUID(),ack.id,JSON.stringify({transcript:{durationMs:1000,coverage:'full',segments:[]},complete:true,coverage:'full'}),at,at);
+ f.node.store.db.prepare("UPDATE pipeline_work_queue SET revision='succeeded' WHERE kind='file_job' AND item_id=?").run(ack.id);
  await f.node.materialOrganizer.tick(100);
  let now=Date.now()+60001;
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
@@ -2124,7 +2137,7 @@ test('empty silent audio recording with zero speech spans settles directly witho
  const diagnostics=t.mock.method(f.node.diagnostics,'record');
  await f.service.tick(f.node.assistantChanges);
  assert.equal(f.seen.length,callsBefore,'empty silent audio recording must not invoke the model');
- const workRow=f.node.store.db.prepare('SELECT t.state,w.started_batch,w.needs_review FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(ack.id) as {state:string;started_batch:string|null;needs_review:number}|undefined;
+ const workRow=f.node.store.db.prepare(`SELECT t.state,w.started_batch,w.needs_review FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(ack.id) as {state:string;started_batch:string|null;needs_review:number}|undefined;
  assert.ok(workRow);
  assert.equal(workRow.state,'succeeded');
  assert.equal(workRow.started_batch,null);
@@ -2140,7 +2153,7 @@ test('single-item recoverable 409 stops auto-retrying after the cap and recovers
  (f.node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
  f.node.assistantChanges.tick(100);now+=60001;
- f.node.store.db.prepare("UPDATE task_records SET state='succeeded' WHERE id IN (SELECT task_id FROM assistant_change_work WHERE capture_id=?)").run(unrelated.id);
+ f.node.store.db.prepare(`UPDATE task_records SET state='succeeded' WHERE id IN (SELECT task_id FROM ${assistantChangeWork} WHERE capture_id=?)`).run(unrelated.id);
  for(let i=0;i<4;i++)f.programs.push(context=>answer([card(evidence(context,note.text),{title:`Attempt ${i}`})]));
  await f.service.tick(f.node.assistantChanges);
  // Cause 3 consecutive cards_changed conflicts: attempts 1 and 2 auto-retry, attempt 3 settles to blocked.
@@ -2157,12 +2170,12 @@ test('single-item recoverable 409 stops auto-retrying after the cap and recovers
   },undefined,all,()=>{});
   await f.service.tick(f.node.assistantChanges);
  }
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)?.state,'blocked','after 2 automatic retries, the 3rd conflict blocks honestly');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note.id)?.state,'blocked','after 2 automatic retries, the 3rd conflict blocks honestly');
  assert.equal(f.service.feedStatus().blockedCount,1);
  // Explicit owner retry clears the automatic retry cap and succeeds.
  const retryRes=await f.node.app.inject({method:'POST',url:'/api/assistant/followup/retry-blocked',headers});
  assert.equal(retryRes.statusCode,200,retryRes.body);
  assert.equal(retryRes.json().retried,1);
- await until(()=>f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(note.id)?.state==='succeeded');
+ await until(()=>f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note.id)?.state==='succeeded');
  assert.equal(f.service.feedStatus().blockedCount,0);
 });

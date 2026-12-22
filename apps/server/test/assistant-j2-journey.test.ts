@@ -1,3 +1,4 @@
+import {assistantChangeWork} from './fixtures/assistant-change-work.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -36,7 +37,11 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
  });
  const originalRead=FileObservationReader.prototype.read;
  t.mock.method(FileObservationReader.prototype,'read',function(this:FileObservationReader,input){const value=originalRead.call(this,input);observations.push(value);return value;});
+ const disclosed=new Set<string>();
  const provider=createServer((req,res)=>{void (async()=>{
+  // Successful automatic follow-ups prune their private links. Inspect the active grant.
+  for(const row of node.store.db.prepare(`SELECT e.target_id FROM evidence_links e JOIN task_records t ON t.id=e.owner_id
+    WHERE t.kind='batch' AND e.owner_type='task' AND e.role='evidence'`).all())disclosed.add(String(row.target_id));
   let wire='';for await(const chunk of req)wire+=chunk;requests.push(wire);
   const serialized=JSON.parse(wire);assert.ok(estimateSerializedTokens(serialized).tokens+512<=32000,'the complete controlled-provider request fits its declared 32k fixture window');
   const messages=serialized.messages as {content?:unknown}[];
@@ -59,14 +64,10 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
   send({id:'generated-j2',choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});res.end('data: [DONE]\n\n');
  })().catch(error=>{providerErrors.push(error);if(!res.headersSent)res.writeHead(500);res.end();});});
  await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,contextWindow:interruption==='budget'?1024:32000,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
  let node:Awaited<ReturnType<typeof buildApp>>,base='',now=Date.now();
  const start=async()=>{
   node=await buildApp(config,{backgroundWorker:false});
-  const settings=await node.app.inject({method:'GET',url:'/api/configuration',headers});
-  const configured=await node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,
-   value:{context:{contextWindow:interruption==='budget'?1024:32000,contextWindowSource:'configured'}}}});
-  assert.equal(configured.statusCode,200,configured.body);
   (node.assistantChanges as unknown as {now:()=>number}).now=()=>now;
   base=await node.app.listen({host:'127.0.0.1',port:0});
  };
@@ -106,9 +107,10 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
   return call('POST','/api/model-authorization/commands',{action,revision:state.authorization.revision,operationId:randomUUID(),...(excludedSourceIds?{excludedSourceIds}:{})});
  };
  if(interruption==='budget'){
-  const batchId=String(await until(()=>node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(changed)?.started_batch,'the automatic review to enter its durable batch'));
-  const rejected=await until(()=>node.batchProcessing.progress(batchId).items.find(item=>item.state==='failed'||item.state==='blocked'),'the production budget to reject the full automatic request');
-  assert.equal(rejected.error,'processing_limit');assert.equal(requests.length,0,'an over-budget request never reaches the provider');
+  const rejected=await until(()=>node.store.db.prepare(`SELECT w.started_batch,t.state FROM ${assistantChangeWork} w
+    JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=? AND t.state='blocked'`).get(changed),'the planner to block the oversized original');
+  assert.equal(rejected.started_batch,null,'the original stays unclaimed for retry after a capacity correction');
+  assert.equal(requests.length,0,'an over-budget request never reaches the provider');
   assert.deepEqual((await call('GET',cardsPath)).items,[]);
   assert.deepEqual((await call('GET','/api/assistant-notifications?'+scopeQuery)).items,[]);
   const calls=requests.length;await node.materialOrganizer.tick(100);await node.executor.tick();
@@ -116,7 +118,7 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
  }
  if(interruption){
   await until(()=>{if(providerErrors.length)throw providerErrors[0];return entered;},'the real automatic provider request before its response');
-  const batchId=String(node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(changed)!.started_batch);
+  const batchId=String(node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(changed)!.started_batch);
   if(interruption==='restart'){await node.app.close();held.resolve();await start();}
   else {await command(interruption,interruption==='exclude'?['j2-excluded','device:j2-device']:undefined);held.resolve();}
   if(interruption==='stop'||interruption==='exclude'){
@@ -134,7 +136,7 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
   }
  }
  const first=await until(async()=>{if(providerErrors.length)throw providerErrors[0];return (await call('GET',cardsPath)).items.find((card:any)=>card.state==='open');},`automatic suggestion for A4 task ${ready.task.id}`).catch(error=>{
-  const work=node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE task_id=?').get(ready.task.id);
+  const work=node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE task_id=?`).get(ready.task.id);
   const followups=node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.followup'").get()!.n;
   const steps=work?.started_batch?node.batchProcessing.progress(String(work.started_batch)).items.map(item=>({state:item.state,error:item.error})):[];
   const trace=node.diagnostics.recent(15).map(item=>({event:item.event,type:item.trace?.type}));
@@ -145,17 +147,17 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
  assert.ok(requests.some(wire=>wire.includes(requirement)&&wire.includes(missing)),'the provider saw both the old requirement and the changed document');
  assert.ok(requests.every(wire=>![secret,'EXCLUDED_J2_TITLE','EXCLUDED_J2_PATH','j2-excluded'].some(value=>wire.includes(value))),'no excluded source body, title, path or identity enters an actual provider request');
  assert.equal(first.evidence.some(value=>value.quote===requirement),true);assert.equal(first.evidence.some(value=>value.quote===missing),true);
- const changedTask=node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(changed);assert.ok(changedTask?.started_batch,'the file version points at the real queued batch');
+ const changedTask=node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(changed);assert.ok(changedTask?.started_batch,'the file version points at the real queued batch');
  const firstAnalysis=node.store.db.prepare("SELECT f.id,f.state FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(changedTask.started_batch)!;
  assert.equal(firstAnalysis.state,'succeeded');assert.equal(first.version,`followup:${firstAnalysis.id}:0`);
- assert.ok(node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(changedTask.started_batch,changed));
- assert.ok(node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(changedTask.started_batch,noteId));
+ assert.ok(disclosed.has(changed)&&disclosed.has(noteId));
+ assert.equal(node.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='task' AND owner_id=?").get(changedTask.started_batch)!.n,0);
  const beforeNotices=await call('GET','/api/assistant-notifications?'+scopeQuery);
  assert.equal(beforeNotices.items.filter((item:any)=>item.id===first.id).length,1,'a real eligible reminder exists before resolving the issue');
  const revised=await upload('2','1',complete);assert.notEqual(revised,changed);now+=60001;
  if(interruption==='off'){
   assert.equal(node.assistantChanges.ready().length,0,'off withholds the newly uploaded version');
-  assert.equal(node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(revised)!.started_batch,null);
+  assert.equal(node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(revised)!.started_batch,null);
   await command('on');
  }
  await node.materialOrganizer.tick(100);
@@ -165,7 +167,7 @@ async function journey(t:TestContext,interruption?:'restart'|'off'|'stop'|'exclu
  assert.ok(observations.some(value=>value.current.captureId===revised));
  assert.ok(requests.every(wire=>![secret,'EXCLUDED_J2_TITLE','EXCLUDED_J2_PATH','j2-excluded'].some(value=>wire.includes(value))));
  const notices=await call('GET','/api/assistant-notifications?'+scopeQuery);assert.equal(notices.items.some((item:any)=>item.id===first.id),false);
- const finalBatch=node.store.db.prepare('SELECT started_batch FROM assistant_change_work WHERE capture_id=?').get(revised)?.started_batch;assert.ok(finalBatch);
+ const finalBatch=node.store.db.prepare(`SELECT started_batch FROM ${assistantChangeWork} WHERE capture_id=?`).get(revised)?.started_batch;assert.ok(finalBatch);
  const finalAnalysis=node.store.db.prepare("SELECT f.id,f.state FROM task_records b JOIN task_records f ON f.operation_id=b.operation_id WHERE b.id=? AND f.kind='assistant.followup'").get(finalBatch)!;
  assert.equal(finalAnalysis.state,'succeeded');assert.equal(final.version,`followup:${finalAnalysis.id}:0`);
  assert.equal(node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.followup'").get()!.n,2,'only the two original input groups were analyzed');

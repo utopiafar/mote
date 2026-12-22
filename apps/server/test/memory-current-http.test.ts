@@ -4,13 +4,12 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {assembleHostContext,buildContextEnvelope,estimateSerializedTokens,parseAnswer,type QueryInput} from '@mote/agent';
+import {assembleHostContext,buildContextEnvelope,estimateSerializedTokens,parseAnswer,resolveTaskBudget,type QueryInput} from '@mote/agent';
 import {formatEvidenceRef} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {TaskRecords} from '../src/task-records.js';
-import {queryModelBudget} from '../src/query-model-budget.js';
 import {openingMemoryLead,openingMemoryStandingIndexEntry,FULL_STANDING_INLINE_MAX_CARDS,FULL_STANDING_INLINE_MAX_TOKENS,STANDING_INDEX_MAX_TOKENS} from '../src/opening-memory.js';
 import {MEMORY_CONTEXT_PRIORITY_CONTRACT} from '../src/memory-strategy-contract.js';
 import {startBridge} from '../../../packages/agent/dist/bridge.js';
@@ -80,8 +79,6 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
  const secondPage=await f.node.app.inject({url:'/api/memories?contextPriority=standing&limit=100&cursor='+encodeURIComponent(firstPage.json().nextCursor),headers});assert.equal(secondPage.statusCode,200,secondPage.body);assert.equal(secondPage.json().items.length,3);
  await produce('newer-ordinary',Array.from({length:12},(_,index)=>({text:`Generated newer ordinary preference ${index}; no standing selection was made.`,standing:false})));
  assert.equal(extracts,2);assert.equal(reviews,recipe.id===SINGLE_PASS_PERSONAL_RECIPE.id?0:2);
- const configuration=(await f.node.app.inject({url:'/api/configuration',headers})).json();
- const capacity=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:configuration.revision,value:{context:{contextWindow:256000,contextWindowSource:'configured'}}}});assert.equal(capacity.statusCode,200,capacity.body);
  const pages=t.mock.method(f.node.featureServices.evidenceReader,'ownerChatMemoryPage');
  const chat=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Give generated project advice from the available context.'}});assert.equal(chat.statusCode,200,chat.body);assert.equal(chats,1);assert.deepEqual(chat.json().citations,[]);
  const input=seen[0],selected=input.openingMemories!.filter(value=>value.contextPriority==='standing');
@@ -129,12 +126,11 @@ test('standing SQL exclusion handles absent, null, non-array and empty scope ref
 });
 
 test('configured and declared CLI windows keep task reserves distinct from the output ceiling',()=>{
- const preferences={historyRatio:0.5,lowWatermarkRatio:0.5,contextWindow:null,contextWindowSource:'conservative' as const};
  for(const taskKind of ['chat','insight','memory','followup','semantic'] as const){
   const reserve=taskKind==='chat'||taskKind==='insight'?16384:8192;
   for(const capacity of [{contextWindow:200000},{declaredContextWindow:200000}]){
-   const budget=queryModelBudget({protocol:'cli-plugin',maxTokens:65536,taskKind,...capacity},preferences);
-   assert.equal(budget.maxTokens,65536);assert.equal(budget.outputReserve,reserve);assert.equal(budget.contextWindow,200000);
+   const budget=resolveTaskBudget({protocol:'cli-plugin',maxTokens:65536,taskKind,...capacity});
+   assert.equal(budget.maxOutputTokens,65536);assert.equal(budget.outputReserve,reserve);assert.equal(budget.contextWindow,200000);
   }
  }
 });
@@ -277,7 +273,7 @@ for(const mixed of [false,true])test('a 241-card standing archive stays browsabl
  t.diagnostic(JSON.stringify({before,promptTokens,inline:inline.length,entries:index.entries.length,omittedCount:index.omittedCount}));
 });
 
-test('an oversized standing card is indexed and genuine overflow fails before dispatch with numeric diagnostics',async t=>{
+test('an oversized standing card is indexed and an over-window estimate emits only numeric diagnostics while chat dispatches',async t=>{
  const seen:QueryInput[]=[];const f=await fixture(t,async input=>{seen.push(input);return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};},{modelMaxTokens:512,contextWindow:40000,warnings:true});
  const chat=(question='Generated small request')=>f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question}});
  const original=await f.add('Generated standing-budget original.'),statement='Generated complete scoped constraint. '.repeat(13000)+`TAIL MUST REMAIN [${original}]`;
@@ -287,17 +283,20 @@ test('an oversized standing card is indexed and genuine overflow fails before di
  assert.deepEqual(seen[0].openingStandingIndex,{total:1,inlineCount:0,entries:[openingMemoryStandingIndexEntry(memory)],omittedCount:0});
  assert.ok(seen[0].contextEvidenceDependencies?.ids.includes(original));
  assert.ok(seen[0].contextEvidenceDependencies?.ids.includes(memory.id));
- const response=await chat('机密问题'.repeat(1990));assert.equal(response.statusCode,413,response.body);assert.equal(response.json().error,'too_large');assert.equal(typeof response.json().requestId,'string');assert.equal(seen.length,1,'overflow is rejected before the provider');
- const failure=f.node.queryRuns.list().find(run=>run.status==='failed');assert.ok(failure);assert.equal(failure.error?.diagnostic?.code,'contextWindowExceeded');assert.equal(failure.error?.diagnostic?.stage,'validation');
- assert.equal(failure.error?.diagnostic?.source,'runtime');
+ const question='机密问题'.repeat(1990);
+ const response=await chat(question);assert.equal(response.statusCode,200,response.body);
+ assert.equal(seen.length,2);assert.equal(seen[1].question,question);
+ assert.equal(seen[1].modelBudget?.contextWindow,40000);
+ assert.ok(!f.node.queryRuns.list().some(run=>run.status==='failed'));
  const warnings=f.node.diagnostics.recent().filter(event=>event.event==='agent.query_budget');
  assert.equal(warnings.length,1);
  const [warning]=warnings,sizes=warning.sizes!;
- assert.deepEqual([warning.level,warning.statusCode,warning.operation,warning.category],['warn',413,'query','too_large']);
- assert.deepEqual(Object.keys(sizes).sort(),['contextWindow','maxTokens','outputReserve','systemTokens','toolSchemaTokens','currentInputTokens','toolReserveTokens','totalTokens','inputBudget','overflow','standingLeadCount','ordinaryLeadCount','leadsTokens','standingIndexCount','standingIndexTokens'].sort());
+ assert.deepEqual([warning.level,warning.statusCode,warning.operation],['warn',undefined,'query']);
+ assert.deepEqual(Object.keys(sizes).sort(),['contextWindow','maxTokens','outputReserve','systemTokens','toolSchemaTokens','currentInputTokens','toolReserveTokens','historyTokens','totalTokens','inputBudget','overflow','standingLeadCount','ordinaryLeadCount','leadsTokens','standingIndexCount','standingIndexTokens'].sort());
  assert.ok(Object.values(sizes).every(value=>Number.isSafeInteger(value)&&value>=0));
  assert.deepEqual([sizes.contextWindow,sizes.maxTokens,sizes.outputReserve,sizes.standingLeadCount,sizes.ordinaryLeadCount,sizes.standingIndexCount],[40000,512,512,0,0,1]);
- assert.equal(sizes.totalTokens,sizes.systemTokens+sizes.toolSchemaTokens+sizes.currentInputTokens+sizes.toolReserveTokens+sizes.outputReserve);
+ assert.equal(sizes.historyTokens,0);
+ assert.equal(sizes.totalTokens,sizes.historyTokens+sizes.systemTokens+sizes.toolSchemaTokens+sizes.currentInputTokens+sizes.toolReserveTokens+sizes.outputReserve);
  assert.equal(sizes.overflow,sizes.totalTokens-sizes.contextWindow);assert.ok(sizes.overflow>0);
  assert.equal(sizes.inputBudget,sizes.currentInputTokens-sizes.overflow);
  assert.equal(sizes.leadsTokens,estimateSerializedTokens([]).tokens);

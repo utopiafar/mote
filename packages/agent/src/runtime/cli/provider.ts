@@ -45,6 +45,7 @@ import {
 } from '../contracts.js';
 import type {ResolvedRunSelection, RuntimeProfileConfiguration} from '../profile.js';
 import {CONSERVATIVE_CONTEXT_WINDOW} from '../../models/provider-registry.js';
+import {resolveCliPluginContextWindow} from './contracts.js';
 import type {
   CliDriverErrorCode,
   CliFinishReason,
@@ -123,7 +124,7 @@ function mapDriverError(
     );
   }
   if (code === 'context_limit') {
-    return new AgentProviderError({category: 'permanent', code: 'processing_limit'}, diag);
+    return new AgentProviderError({category: 'permanent', code: 'processing_limit'}, {...diag, code: 'contextWindowExceeded'});
   }
   if (code === 'model_unavailable') {
     return new AgentProviderError({category: 'permanent', code: 'provider_failed', executionStarted: false}, diag);
@@ -906,7 +907,7 @@ export function createCliImportAgent(
             model: options.model!,
             reasoningEffort: options.reasoningEffort,
             maxTokens: options.maxTokens,
-            contextWindow: options.contextWindow,
+            contextWindow: options.contextWindow ?? resolveCliPluginContextWindow(binding),
             systemPrompt: importSkillDescriptor.content,
             prompt: effectivePrompt,
             outputSchema: IMPORT_ANSWER_SCHEMA,

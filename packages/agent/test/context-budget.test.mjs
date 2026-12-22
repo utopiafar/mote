@@ -3,24 +3,22 @@ import assert from 'node:assert/strict';
 import {
   AgentConfigurationError,
   CONSERVATIVE_CONTEXT_WINDOW,
-  DEFAULT_CONTEXT_BUDGET_CONFIGURATION,
   calculateContextBudget,
+  resolveTaskBudget,
   estimateSerializedTokens,
   estimateTextTokens,
-  normalizeContextBudgetConfiguration,
 } from '../dist/index.js';
 
 const base = {
   contextWindow: 8192,
   outputLimit: 1024,
-  configuration: {historyRatio: 0.5, lowWatermarkRatio: 0.5},
   usage: {systemTokens: 512, toolSchemaTokens: 256, currentInputTokens: 512, toolReserveTokens: 512, historyTokens: 0},
 };
 
-test('history target uses the smaller of the configured ratio and remaining window, with a lower watermark', () => {
-  const budget = calculateContextBudget({...base, usage: {...base.usage, historyTokens: 4095}});
-  assert.equal(budget.history.target, 4096);
-  assert.equal(budget.history.lowWatermark, 2048);
+test('compaction starts above 80% of the entire window and targets 55%, including fixed costs', () => {
+  const budget = calculateContextBudget({...base, usage: {...base.usage, historyTokens: 3736}});
+  assert.equal(budget.history.target, 3737);
+  assert.equal(budget.history.lowWatermark, 1689);
   assert.ok(budget.history.lowWatermark < budget.history.target);
   assert.equal(budget.reserves.total, 2816);
   assert.equal(budget.request.inputBudget, 5888);
@@ -28,13 +26,13 @@ test('history target uses the smaller of the configured ratio and remaining wind
   assert.equal(budget.history.compactionRequired, false);
   assert.equal(budget.status, 'fits');
 
-  const atTarget = calculateContextBudget({...base, usage: {...base.usage, historyTokens: 4096}});
+  const atTarget = calculateContextBudget({...base, usage: {...base.usage, historyTokens: 3737}});
   assert.equal(atTarget.history.atOrOverTarget, true);
   assert.equal(atTarget.history.overTarget, false);
   assert.equal(atTarget.history.compactionRequired, false, 'reaching the target still fits the complete request');
   assert.equal(atTarget.request.fitsWindow, true);
 
-  const over = calculateContextBudget({...base, usage: {...base.usage, historyTokens: 4097}});
+  const over = calculateContextBudget({...base, usage: {...base.usage, historyTokens: 3738}});
   assert.equal(over.history.overTarget, true);
   assert.equal(over.history.compactionRequired, true);
   assert.equal(over.history.remaining, 0);
@@ -42,19 +40,12 @@ test('history target uses the smaller of the configured ratio and remaining wind
   assert.equal(over.request.fitsWindow, true);
 });
 
-test('history ratio 10% and 50% scale the target while output growth reduces remaining space', () => {
-  const ten = calculateContextBudget({...base, configuration: {historyRatio: 0.1, lowWatermarkRatio: 0.5}});
-  const fifty = calculateContextBudget(base);
-  assert.equal(ten.history.target, 819);
-  assert.equal(ten.history.lowWatermark, 409);
-  assert.equal(fifty.history.target, 4096);
-  assert.ok(ten.history.lowWatermark < ten.history.target);
-
+test('larger fixed costs reduce both history allowances without shifting the window thresholds', () => {
   const largerOutput = calculateContextBudget({...base, outputLimit: 4096});
   assert.equal(largerOutput.reserves.total, 5888);
-  assert.equal(largerOutput.history.target, 2304);
-  assert.ok(largerOutput.history.target < fifty.history.target);
-  assert.ok(largerOutput.history.lowWatermark < largerOutput.history.target);
+  assert.equal(largerOutput.history.target, 665);
+  assert.equal(largerOutput.history.lowWatermark, 0);
+  assert.ok(largerOutput.history.target < calculateContextBudget(base).history.target);
 
   const impossibleOutput = calculateContextBudget({...base, outputLimit: 8192});
   assert.equal(impossibleOutput.history.target, 0);
@@ -71,7 +62,7 @@ test('an explicit provider output reserve replaces the output limit instead of b
   assert.equal(replaced.outputReserve, 2048);
   assert.equal(replaced.reserves.output, 2048);
   assert.equal(replaced.reserves.total, 3840);
-  assert.equal(replaced.history.target, 4096);
+  assert.equal(replaced.history.target, 2713);
   assert.notEqual(replaced.history.target, largerOutput.history.target);
 });
 
@@ -111,9 +102,9 @@ test('actual serialized Chinese, emoji, code and tool-schema counts drive the sa
     outputLimit: 1024,
     usage: {systemTokens: system, toolSchemaTokens: tools, currentInputTokens: currentInput, toolReserveTokens: 512, historyTokens: history},
   });
-  const expected = Math.max(0, Math.floor(Math.min(0.5 * 8192, 8192 - (system + tools + currentInput + 1024 + 512))));
+  const expected = Math.max(0, Math.floor(0.8 * 8192) - (system + tools + currentInput + 1024 + 512));
   assert.equal(budget.history.target, expected);
-  assert.equal(budget.configuration.countingStrategy, 'conservative-unicode-v1');
+  assert.equal(budget.countingStrategy, 'conservative-unicode-v1');
   assert.ok(budget.request.total <= 8192);
   assert.ok(budget.history.lowWatermark < budget.history.target);
 });
@@ -146,25 +137,27 @@ test('serialized counting covers Chinese, emoji, code and tool schemas without c
   assert.ok(estimateSerializedTokens('中文').tokens > estimateTextTokens('中文').tokens, 'JSON quoting and escaping are part of the real serialized count');
 });
 
-test('budget configuration separates ratio, low watermark and counting strategy with strict validation', () => {
-  assert.deepEqual(normalizeContextBudgetConfiguration(), {
-    historyRatio: 0.5,
-    lowWatermarkRatio: 0.5,
-    countingStrategy: 'conservative-unicode-v1',
-  });
-  assert.equal(DEFAULT_CONTEXT_BUDGET_CONFIGURATION.historyRatio, 0.5);
-  assert.equal(normalizeContextBudgetConfiguration({historyRatio: 0.1}).historyRatio, 0.1);
-  for (const configuration of [
-    {historyRatio: -0.1}, {historyRatio: 1.1}, {historyRatio: Number.NaN},
-    {lowWatermarkRatio: 1}, {lowWatermarkRatio: -0.1},
-    {countingStrategy: 'fixed-cjk-ratio'},
-    {unknownSetting: true},
-  ]) assert.throws(() => normalizeContextBudgetConfiguration(configuration), AgentConfigurationError);
-
-  const budget = calculateContextBudget({...base, configuration: {historyRatio: 0.1}});
-  assert.equal(budget.configuration.historyRatio, 0.1);
-  assert.equal(budget.configuration.lowWatermarkRatio, 0.5);
-  assert.equal(budget.configuration.countingStrategy, 'conservative-unicode-v1');
-  assert.ok(budget.history.lowWatermark < budget.history.target);
+test('zero history allowance still requests compaction if any older turns remain', () => {
+  const budget = calculateContextBudget({...base, outputLimit: 8192, usage: {...base.usage, historyTokens: 1}});
+  assert.equal(budget.history.target, 0);
+  assert.equal(budget.history.lowWatermark, 0);
+  assert.equal(budget.history.compactionRequired, true);
   assert.equal(CONSERVATIVE_CONTEXT_WINDOW, 98_304);
+});
+
+test('model overrides beat driver or known capacity and all tasks use the same window', () => {
+  const cli = {protocol: 'cli-plugin', maxTokens: 65_536, declaredContextWindow: 200_000};
+  const known = {protocol: 'codex-app-server', model: 'gpt-5.4'};
+  for (const taskKind of ['chat', 'memory', 'followup', 'insight']) {
+    assert.equal(resolveTaskBudget({...cli, taskKind}).contextWindow, 200_000);
+    assert.equal(resolveTaskBudget({...known, taskKind}).contextWindow, 272_000);
+    for (const profile of [cli, known]) {
+      const budget = resolveTaskBudget({...profile, taskKind, contextWindow: 400_000});
+      assert.equal(budget.contextWindow, 400_000);
+      assert.equal(budget.contextWindowSource, 'configured');
+    }
+    const fallback = resolveTaskBudget({protocol: 'openai-completions', taskKind});
+    assert.equal(fallback.contextWindow, CONSERVATIVE_CONTEXT_WINDOW);
+    assert.equal(fallback.contextWindowSource, 'conservative');
+  }
 });

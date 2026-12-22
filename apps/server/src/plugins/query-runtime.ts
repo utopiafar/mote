@@ -3,14 +3,14 @@ import {randomUUID} from 'node:crypto';
 import {ConversationRuntimeControls} from '../conversation-runtime-controls.js';
 import type {PluginLifecycle,StopReason} from '@mote/shared/plugin-contracts';
 import {AgentNotConfiguredError,AgentTimeoutError,AgentYieldError,createHostReportFiles,prepareTaskContext,type AgentAnswer,type AgentProgress,type AgentTraceEvent,type QueryInput} from '@mote/agent';
-import {ProviderFailure,errorDiagnostics,type ConversationSettings,type InsightSnapshot,type QueryResult} from '@mote/shared';
+import {ProviderFailure,errorDiagnostics,type InsightSnapshot,type QueryResult} from '@mote/shared';
 import type {QueryScope as ReaderQueryScope} from '../query-scope.js';
 import type {AgentRunFinalizer,ModelQueryInput,QueryRunLease} from '../query-agent.js';
 import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {ExecutionEngine} from '../execution-engine.js';
 import {ExecutionFailure} from '../execution-engine.js';
 import {modelConfiguration} from '../model-configuration.js';
-import {queryModelBudget} from '../query-model-budget.js';
+import {queryModelBudget,type CliWindowHost} from '../query-model-budget.js';
 import {createMemoryModelAuthorityJobReader} from '../memory-model-authority.js';
 import {createHostRunUsageObserver} from '../agent-runtime-events.js';
 import {retainFailureContext} from '../execution-failures.js';
@@ -67,7 +67,7 @@ export interface QueryRuntimeDependencies {
   readonly modelAuthorizationHost:Pick<ModelAuthorizationHost,'automatic'|'evidenceTriggers'|'queryTriggers'|'manual'>;
   readonly executor:Pick<ExecutionEngine,'get'>;
   readonly modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
-  readonly conversationSettings:()=>ConversationSettings;
+  readonly cliRuntimeHost?:CliWindowHost;
   readonly agent:Pick<AgentRuntimeRegistry,'configured'|'query'>;
   readonly observabilityAssembly:Pick<ObservabilityAssembly,'admittedUsage'>;
   readonly modelEvidenceAuthority:Pick<ReturnType<typeof createModelEvidenceAuthority>,'contextDependencies'|'sourceContextDependencies'|'ownerChatMemoryScope'|'assertOwnerChatMemoryBodies'|'pinProcessingEvidence'|'selectedQuerySources'>;
@@ -150,7 +150,10 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     if(input.maxToolCalls===undefined&&feature==='chat'&&input.executionLane!=='background')input={...input,maxToolCalls:INTERACTIVE_CHAT_TOOL_CALLS};
     const profile=modelSettings.select(feature,input.modelProfileId);
     const resolvedModel=input.modelOverride??profile.settings.model;
-    if(!input.modelBudget&&moduleId==='conversations')input={...input,modelBudget:queryModelBudget({maxTokens:profile.settings.maxTokens,contextWindow:profile.settings.contextWindow,protocol:profile.settings.protocol,model:resolvedModel,taskKind:feature==='insight'?'insight':'chat'},dependencies.conversationSettings().context)};
+    if(!input.modelBudget&&(moduleId==='conversations'||profile.settings.protocol==='cli-plugin')){
+      const taskKind=feature==='chat'&&input.executionLane==='background'?'followup':feature;
+      input={...input,modelBudget:queryModelBudget({...profile.settings,model:resolvedModel},dependencies.cliRuntimeHost,taskKind)};
+    }
     input={...input,language:input.language??requestLocale.getStore()??'zh-CN',modelProfileId:profile.id,modelOverride:resolvedModel};
     if(input.contextEvidenceDependencies)input={...input,contextEvidenceDependencies:resolveDependencies(store,input.contextEvidenceDependencies)};
     const settings={...profile.settings,model:input.modelOverride!};

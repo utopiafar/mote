@@ -33,9 +33,9 @@ export {
   type ResolvedTaskBudget,
 } from './models/provider-registry.js';
 export {
-  TOKEN_COUNTING_STRATEGIES, DEFAULT_TOKEN_COUNTING_STRATEGY, DEFAULT_CONTEXT_BUDGET_CONFIGURATION,
-  estimateTextTokens, estimateSerializedTokens, normalizeContextBudgetConfiguration, calculateContextBudget,
-  type TokenCountingStrategy, type TokenEstimate, type ContextBudgetConfiguration, type ContextBudgetUsage,
+  TOKEN_COUNTING_STRATEGIES, DEFAULT_TOKEN_COUNTING_STRATEGY, CONTEXT_COMPACTION,
+  estimateTextTokens, estimateSerializedTokens, calculateContextBudget,
+  type TokenCountingStrategy, type TokenEstimate, type ContextBudgetUsage,
   type ContextBudgetInput, type ContextBudgetResult,
 } from './models/context-budget.js';
 export {SYSTEM_PROMPT, SOURCE_TIME_INSTRUCTIONS, ATTRIBUTION_CONTEXT_INSTRUCTIONS, systemInstructions} from './instructions.js';
@@ -44,6 +44,7 @@ export {CodexSession} from './codex-session.js';
 export {codexContextCapacity} from './runtime/codex/launch.js';
 export {
   CLI_RUNTIME_DRIVER_API_VERSION,
+  resolveCliPluginContextWindow,
   validateCliRuntimeDriver,
   type CliCatalogModel,
   type CliDriverErrorCode,

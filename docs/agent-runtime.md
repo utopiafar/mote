@@ -98,6 +98,14 @@ The host control tool `delegation_calendar_propose` belongs to an admitted Mote 
 
 The Actions owner commits the exact payload and a connection-scoped request UUID to the same transaction as the approved Action. The existing connector dispatcher rechecks the bound target, connection and Memory before it claims the operation. A retry returns the original receipt. On recovery an interrupted claim becomes uncertain. An issued connector write can still settle after the external connection has been revoked.
 
+## Context windows and overflow
+
+Preparation resolves one token window per request. An explicit model `contextWindow` wins, followed by the CLI instance setting, the driver declaration, known model capacity and finally a conservative fallback. HTTP models can leave the advanced field blank. Qoder CLI defaults to 200,000 tokens. Older `conversations.context` settings still load and have no effect on sizing.
+
+Interactive chat includes the [bounded standing core and index](memory.md) in the estimate. Above 80% of the window, the host compacts older turns and the HTTP runner can omit previously delivered tool results, aiming for 55% total usage. Both thresholds include the task’s output reserve. The HTTP `maxTokens` ceiling remains separate. The current question and unsent tool results survive compaction. An estimate over the window produces an `agent.query_budget` diagnostic and chat proceeds to dispatch without a local HTTP 413.
+
+On a provider context overflow, HTTP retries once if it can shrink the request, even when the estimate remains high. A second overflow or an irreducible request returns a structured context-limit diagnostic without provider prose. Background tasks plan against the same window with task-specific reserves. Memory can split batches on reported HTTP, Codex and CLI context limits and surface a single item that still cannot fit.
+
 ## Context and delivered evidence
 
 Catalog, search, paged reads, Memory, original images and progress use the shared bridge. Models choose how far to expand; a small overview is a navigation aid rather than evidence that every original was read. Original ranges become citable only after successful authorized delivery. Image questions need actual image delivery where selected; an OCR description is a different product. Permissions and source versions are checked again at read and publication boundaries.

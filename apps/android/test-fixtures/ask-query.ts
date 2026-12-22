@@ -8,8 +8,8 @@ import {fileURLToPath} from 'node:url';
 import {buildApp} from '../../server/src/app.js';
 import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 
-// Real Central queue admission, accepted message state, conversation paging
-// and settings responses feed the production native Ask controller over OkHttp.
+// Real Central queue admission, accepted message state and conversation
+// paging feed the production native Ask controller over OkHttp.
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 assert.deepEqual(process.argv.slice(2), [], 'This case accepts no arguments');
 const directory = await mkdtemp(join(tmpdir(), 'mote-ask-query-'));
@@ -74,7 +74,7 @@ try {
   const suite = report.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
   assert.ok(Number(suite.match(/\btests="(\d+)"/)?.[1]) >= 1, 'The Ask query case must execute');
   for (const attribute of ['skipped', 'failures', 'errors']) assert.match(suite, new RegExp(`\\b${attribute}="0"`), `Ask query ${attribute}`);
-  console.log('Real Fastify queue admission/conversation/settings → Kotlin Ask controller passed (generated SQLite/HTTP; no device or model).');
+  console.log('Real Fastify queue admission and conversation paging → Kotlin Ask controller passed (generated SQLite/HTTP; no device or model).');
 } catch (error) {
   failure = error;
 } finally {

@@ -12,6 +12,7 @@ export type CodexServiceTier = typeof CODEX_SERVICE_TIERS[number];
 export function normalizeCodexServiceTier(tier: string): string {
   return tier === 'priority' ? 'fast' : tier;
 }
+export const MODEL_CONTEXT_WINDOW_LIMITS = Object.freeze({min: 4096, max: 10_000_000, step: 1});
 export const DEFAULT_MODEL_MAX_TOKENS = 65_536;
 export const MODEL_OUTPUT_BUDGETS = [8192, 16384, 32768, DEFAULT_MODEL_MAX_TOKENS, 128000] as const;
 export const DEFAULT_MODEL_REQUEST_TIMEOUT_MS = 300_000;

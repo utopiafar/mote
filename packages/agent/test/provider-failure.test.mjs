@@ -67,13 +67,13 @@ test('provider context overflow recovers once with marked history reduction and 
    assert.equal(prompt(requests[1]).request,'Generated current question');
   }finally{await agent.close();}
   mode='always';requests.length=0;agent=createAgent(options);
-  try{await assert.rejects(agent.query({question:'Generated failure question',conversation:history}),error=>error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.diagnostic.httpStatus===400&&error.diagnostic.upstreamRequestId==='req_generated_context');assert.equal(requests.length,2);}
+  try{await assert.rejects(agent.query({question:'Generated failure question',conversation:history}),error=>error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.diagnostic.httpStatus===400&&error.diagnostic.code==='context_length_exceeded'&&error.diagnostic.upstreamRequestId==='req_generated_context');assert.equal(requests.length,2);}
   finally{await agent.close();}
   requests.length=0;agent=createAgent(options);
   try{await assert.rejects(agent.query({question:'Generated irreducible input'}),error=>error instanceof AgentProviderError&&error.details.code==='processing_limit');assert.equal(requests.length,1);}
   finally{await agent.close();}
   requests.length=0;agent=createAgent({...options,contextWindow:20000});
-  try{await assert.rejects(agent.query({question:'Oversized generated input '+('x'.repeat(20000))}),error=>error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.diagnostic.code==='input_too_large'&&error.diagnostic.httpStatus===undefined&&/context limit/i.test(error.message));assert.equal(requests.length,0,'irreducible input is rejected before provider I/O');}
+  try{await assert.rejects(agent.query({question:'Oversized generated input '+('x'.repeat(20000))}),error=>error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.diagnostic.code==='context_length_exceeded'&&error.diagnostic.httpStatus===400&&/context limit/i.test(error.message));assert.equal(requests.length,1,'only a real provider error can reject irreducible chat input');}
   finally{await agent.close();}
   mode='recover';requests.length=0;let admissions=0;const {ProviderFailure}=await import('@mote/shared');
   agent=createAgent({...options,authorizeModelRequest:()=>{if(++admissions===2)throw new ProviderFailure({category:'blocked',code:'context_evidence_restricted'});}});

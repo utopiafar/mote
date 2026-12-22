@@ -54,14 +54,10 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
   send({id:'generated-j1',choices:[{index:0,delta:{},finish_reason:finish}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});res.end('data: [DONE]\n\n');
  });
  await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
- const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated-fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated-fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,contextWindow:32000,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
  let node:Awaited<ReturnType<typeof buildApp>>,central='';
  const start=async()=>{
   node=await buildApp(config,{backgroundWorker:false});
-  const settings=await node.app.inject({method:'GET',url:'/api/configuration',headers:{authorization:'Bearer '+token}});
-  const configured=await node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers:{authorization:'Bearer '+token},payload:{revision:settings.json().revision,
-   value:{context:{contextWindow:32000,contextWindowSource:'configured'}}}});
-  assert.equal(configured.statusCode,200,configured.body);
   central=await node.app.listen({host:'127.0.0.1',port:0});
  };
  await start();
@@ -113,7 +109,7 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
  assert.deepEqual(turn.result.draft.scope,message.scope);
  dom=new JSDOM('<div id="root"></div>',{url:base+'/#/ask'});
  let pendingCommand:Promise<Response>|undefined,pendingTaskRead:Promise<Response>|undefined;
- const webFetch=(path:string,init:RequestInit)=>{const pending=nativeFetch(base+path,init);if(path==='/api/assistant/commands')pendingCommand=pending;if(path.includes('/assistant-tasks?'))pendingTaskRead=pending;return pending;};
+ const webFetch=(path:string,init:RequestInit)=>{if(!path.startsWith('/'))return nativeFetch(path,init);const pending=nativeFetch(base+path,init);if(path==='/api/assistant/commands')pendingCommand=pending;if(path.includes('/assistant-tasks?'))pendingTaskRead=pending;return pending;};
  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,fetch:webFetch})){
   prior.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
  }

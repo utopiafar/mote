@@ -40,35 +40,13 @@ export function estimateSerializedTokens(value: unknown): TokenEstimate {
   return estimateTextTokens(typeof serialized === 'string' ? serialized : '');
 }
 
-/** Model capacity is separate from the output limit. A missing window is not
- * silently treated as 128k; the resolver uses an explicitly named conservative
- * fallback that callers can surface as a configuration prompt. */
-export const CONSERVATIVE_CONTEXT_WINDOW = 98_304;
+/** Both watermarks are fractions of the full window, including fixed costs.
+ * Older serialized model budgets still carry these fields for compatibility. */
+export const CONTEXT_COMPACTION = Object.freeze({historyRatio: 0.8, lowWatermarkRatio: 0.55});
 
-export interface ContextBudgetConfiguration {
-  /** Fraction of the context window targeted for dialogue history. */
-  historyRatio: number;
-  /** Fraction of the history target retained after compaction; always below 1. */
-  lowWatermarkRatio: number;
-  countingStrategy: TokenCountingStrategy;
-}
-
-export const DEFAULT_CONTEXT_BUDGET_CONFIGURATION: Readonly<ContextBudgetConfiguration> = Object.freeze({
-  historyRatio: 0.5,
-  lowWatermarkRatio: 0.5,
-  countingStrategy: DEFAULT_TOKEN_COUNTING_STRATEGY,
-});
-
-export function normalizeContextBudgetConfiguration(configuration: Partial<ContextBudgetConfiguration> = {}): ContextBudgetConfiguration {
-  const unknown = Object.keys(configuration).filter(key => !['historyRatio', 'lowWatermarkRatio', 'countingStrategy'].includes(key));
-  if (unknown.length) throw new AgentConfigurationError('Unknown context budget settings.');
-  const historyRatio = configuration.historyRatio ?? DEFAULT_CONTEXT_BUDGET_CONFIGURATION.historyRatio;
-  const lowWatermarkRatio = configuration.lowWatermarkRatio ?? DEFAULT_CONTEXT_BUDGET_CONFIGURATION.lowWatermarkRatio;
-  const countingStrategy = configuration.countingStrategy ?? DEFAULT_CONTEXT_BUDGET_CONFIGURATION.countingStrategy;
-  if (typeof historyRatio !== 'number' || !Number.isFinite(historyRatio) || historyRatio < 0 || historyRatio > 1) throw new AgentConfigurationError('History ratio must be between 0 and 1.');
-  if (typeof lowWatermarkRatio !== 'number' || !Number.isFinite(lowWatermarkRatio) || lowWatermarkRatio < 0 || lowWatermarkRatio >= 1) throw new AgentConfigurationError('History low watermark ratio must be at least 0 and below 1.');
-  if (!TOKEN_COUNTING_STRATEGIES.includes(countingStrategy)) throw new AgentConfigurationError('Unsupported token counting strategy.');
-  return Object.freeze({historyRatio, lowWatermarkRatio, countingStrategy});
+export function contextWatermarks(contextWindow: number, fixedTokens: number) {
+  const remaining = (ratio: number) => Math.max(0, Math.floor(contextWindow * ratio) - fixedTokens);
+  return {target: remaining(CONTEXT_COMPACTION.historyRatio), lowWatermark: remaining(CONTEXT_COMPACTION.lowWatermarkRatio)};
 }
 
 export interface ContextBudgetUsage {
@@ -85,7 +63,6 @@ export interface ContextBudgetInput {
   /** Vendor-specific completion/reasoning reserve. When present it replaces
    * outputLimit in the reserve; it is never added on top of it. */
   outputReserveTokens?: number;
-  configuration?: Partial<ContextBudgetConfiguration>;
   usage: ContextBudgetUsage;
 }
 
@@ -93,7 +70,7 @@ export interface ContextBudgetResult {
   contextWindow: number;
   outputLimit: number;
   outputReserve: number;
-  configuration: ContextBudgetConfiguration;
+  countingStrategy: TokenCountingStrategy;
   reserves: {
     system: number;
     tools: number;
@@ -103,15 +80,14 @@ export interface ContextBudgetResult {
     total: number;
   };
   history: {
-    /** H = max(0, min(historyRatio * W, W - R)). */
+    /** History allowance before the whole request exceeds 80% of the window. */
     target: number;
-    /** L = floor(H * lowWatermarkRatio), always below a positive H. */
+    /** History allowance at 55% of the window after compaction. */
     lowWatermark: number;
     used: number;
     remaining: number;
     atOrOverTarget: boolean;
     overTarget: boolean;
-    /** H=0 never enters a compaction loop. */
     compactionRequired: boolean;
   };
   request: {
@@ -132,7 +108,6 @@ function nonNegativeInteger(name: string, value: number): number {
 export function calculateContextBudget(input: ContextBudgetInput): ContextBudgetResult {
   if (!Number.isInteger(input.contextWindow) || input.contextWindow < 1) throw new AgentConfigurationError('Context window must be a positive integer.');
   if (!Number.isInteger(input.outputLimit) || input.outputLimit < 1) throw new AgentConfigurationError('Output limit must be a positive integer.');
-  const configuration = normalizeContextBudgetConfiguration(input.configuration);
   const system = nonNegativeInteger('system tokens', input.usage.systemTokens);
   const tools = nonNegativeInteger('tool schema tokens', input.usage.toolSchemaTokens);
   const currentInput = nonNegativeInteger('current input tokens', input.usage.currentInputTokens);
@@ -140,13 +115,11 @@ export function calculateContextBudget(input: ContextBudgetInput): ContextBudget
   const historyUsed = nonNegativeInteger('history tokens', input.usage.historyTokens);
   const outputReserve = nonNegativeInteger('output reserve tokens', input.outputReserveTokens ?? input.outputLimit);
   const reserveTotal = system + tools + currentInput + outputReserve + toolReserve;
-  const remainingWindow = input.contextWindow - reserveTotal;
-  const historyTarget = Math.max(0, Math.floor(Math.min(configuration.historyRatio * input.contextWindow, remainingWindow)));
-  const lowWatermark = historyTarget > 0 ? Math.min(historyTarget - 1, Math.floor(historyTarget * configuration.lowWatermarkRatio)) : 0;
+  const {target: historyTarget, lowWatermark} = contextWatermarks(input.contextWindow, reserveTotal);
   const total = reserveTotal + historyUsed;
   const overflow = Math.max(0, total - input.contextWindow);
-  const overTarget = historyTarget > 0 && historyUsed > historyTarget;
-  const atOrOverTarget = historyTarget > 0 && historyUsed >= historyTarget;
+  const overTarget = historyUsed > historyTarget;
+  const atOrOverTarget = historyUsed >= historyTarget;
   const inputBudget = Math.max(0, input.contextWindow - (system + tools + outputReserve + toolReserve));
   const currentInputExceedsBudget = currentInput > inputBudget;
   const fitsWindow = overflow === 0;
@@ -154,7 +127,7 @@ export function calculateContextBudget(input: ContextBudgetInput): ContextBudget
     contextWindow: input.contextWindow,
     outputLimit: input.outputLimit,
     outputReserve,
-    configuration,
+    countingStrategy: DEFAULT_TOKEN_COUNTING_STRATEGY,
     reserves: {system, tools, currentInput, output: outputReserve, toolReserve, total: reserveTotal},
     history: {
       target: historyTarget,

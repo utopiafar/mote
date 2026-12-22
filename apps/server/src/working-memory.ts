@@ -14,6 +14,15 @@ type ContextState={startSeq:number;version:number};
 type Execution=Pick<LifecycleExecution,'signal'|'commit'>;
 type CompactTurn=NonNullable<QueryInput['taskContext']>['turns'][number];
 
+// The character cap for one summarization call is independent of the model
+// window. Explicit compaction reports this failure, chat keeps its bounded tail.
+class CompactionInputLimit extends StoreError {}
+
+export function historyTokens(context?:QueryInput['conversation']){
+  return context&&(context.turns.length||context.workingMemory)
+    ?estimateSerializedTokens({turns:context.turns,workingMemory:context.workingMemory}).tokens:0;
+}
+
 export class WorkingMemory {
   private active=new Map<string,Promise<void>>();
   private readonly sourceContexts:SourceContextStore;
@@ -72,8 +81,7 @@ export class WorkingMemory {
     return {...context,historyContext:this.conversations.historyContext(conversation,disclosed),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourceContextDependencies.length?{sourceContextDependencies}:{}),...(summary?.text?{workingMemory:{text:summary.text,coveredTurns,generatedAt:summary.generatedAt}}:{})};
   }
   async prepare(conversation:Conversation,settings:LifecycleSettings,question:string,query:(input:QueryInput)=>Promise<QueryResult>,execution?:Execution&{restoreOnly?:boolean},budget?:ContextBudgetResult){
-    // The request assembler can supply complete reserves when available. Until then the
-    // existing dialogue character bound remains the host's conservative limit.
+    // Keep the existing bounded tail independently of the model's token estimate.
     const available=Math.max(settings.summaryCharacters+1000,settings.contextCharacters-question.length);
     const scoped={...settings,contextCharacters:available};let reducing=false;
     // An acknowledged turn must reproduce its original history prefix before
@@ -84,34 +92,33 @@ export class WorkingMemory {
       const current=this.conversations.get(conversation.id),state=this.state(current.id),summary=this.get(current),context=this.context(current,scoped);
       const through=summary?.coveredThroughSeq??state.startSeq-1;
       const pending=current.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq>through&&turn.status!=='failed'&&turn.result);
-      const historyTokens=context.turns.length||context.workingMemory?estimateSerializedTokens({turns:context.turns,workingMemory:context.workingMemory}).tokens:0;
-      if(budget&&(budget.request.currentInputExceedsBudget||budget.reserves.total>budget.contextWindow))throw new StoreError('Current input or required reserves exceed the context budget',413);
-      if(budget&&budget.history.target===0){
-        if(historyTokens||context.omittedTurns)throw new StoreError('Conversation history exceeds its zero context budget',413);
-        return context;
-      }
-      if(budget&&historyTokens>budget.history.target)reducing=true;
-      const truncated=pending.find(turn=>turn.result!.answer.length>20000);
-      const needsBudget=Boolean(budget&&reducing&&historyTokens>budget.history.lowWatermark);
+      const used=historyTokens(context);
+      const truncated=pending.find(turn=>turn.result!.answer.length>20_000);
+      if(context.omittedTurns||truncated||(budget&&used>budget.history.target))reducing=true;
+      const needsBudget=budget&&reducing&&used>budget.history.lowWatermark;
       if(!context.omittedTurns&&!truncated&&!needsBudget)return context;
       let target=context.omittedTurns?pending[context.omittedTurns-1]?.seq:undefined;
       if(truncated)target=Math.max(target??-1,truncated.seq);
-      if(needsBudget){
+      if(budget&&needsBudget){
         const remaining=[...context.turns];let removed=0;
-        while(remaining.length&&estimateSerializedTokens({turns:remaining,workingMemory:context.workingMemory}).tokens>budget!.history.lowWatermark){remaining.shift();removed++;}
+        while(remaining.length&&estimateSerializedTokens({turns:remaining,workingMemory:context.workingMemory}).tokens>budget.history.lowWatermark){remaining.shift();removed++;}
         // Retain the latest turn whenever it and the existing summary fit the target.
-        if(remaining.length===0&&context.turns.length&&estimateSerializedTokens({turns:context.turns.slice(-1),workingMemory:context.workingMemory}).tokens<=budget!.history.target)removed--;
+        if(remaining.length===0&&context.turns.length&&estimateSerializedTokens({turns:context.turns.slice(-1),workingMemory:context.workingMemory}).tokens<=budget.history.target)removed--;
         if(removed>0)target=Math.max(target??-1,pending[context.omittedTurns+removed-1]?.seq??-1);
       }
-      if(target===undefined||target<state.startSeq){
-        if(budget&&historyTokens<=budget.history.target&&!context.omittedTurns&&!truncated)return context;
-        throw new StoreError('Unable to compact conversation within context budget',413);
-      }
+      // A summary alone, or the newest retained turn, may exceed the
+      // estimate. There is no older prefix left to summarize.
+      if(target===undefined||target<=through)return context;
       const before=through;
-      await this.compact(conversation.id,{...scoped,recentTurns:0},query,target,execution);
+      try{
+        await this.compact(conversation.id,{...settings,recentTurns:0},query,target,execution);
+      }catch(error){
+        if(!(error instanceof CompactionInputLimit))throw error;
+        return this.context(this.conversations.get(conversation.id),scoped);
+      }
       if((this.get(this.conversations.get(conversation.id))?.coveredThroughSeq??state.startSeq-1)<=before)throw new StoreError('Unable to compact conversation within context budget',502);
     }
-    throw new StoreError('Conversation context exceeds its budget',413);
+    return this.context(this.conversations.get(conversation.id),scoped);
   }
   /** targetThroughSeq, when provided, is an inclusive absolute sequence, never an array index. */
   async compact(id:string,settings:LifecycleSettings,query:(input:QueryInput)=>Promise<QueryResult>,targetThroughSeq?:number,execution?:Execution){
@@ -154,7 +161,7 @@ export class WorkingMemory {
             while(low<=high){const middle=Math.floor((low+high)/2),span={...common,field,offset,end:middle,total:original.length,text:original.slice(offset,middle)};
               if(size([span])<=maxCharacters){best=middle;low=middle+1;}else high=middle-1;}
             if(best<original.length&&/[\uD800-\uDBFF]/.test(original[best-1]))best--;
-            if(best<=offset)throw new StoreError('Conversation turn metadata exceeds compaction budget',413);
+            if(best<=offset)throw new CompactionInputLimit('Conversation turn metadata exceeds compaction budget',413);
             batches.push([{...common,field,offset,end:best,total:original.length,text:original.slice(offset,best)}]);offset=best;
           }
         }
@@ -176,7 +183,7 @@ export class WorkingMemory {
     const evidenceDependencies:EvidenceDependencies={version:1,complete,ids:[...ids]};
     for(const turns of batches){
       execution?.signal.throwIfAborted();
-      if(JSON.stringify({previousSummary:summaryText,turns}).length>maxCharacters)throw new StoreError('Working summary input exceeds its budget',413);
+      if(JSON.stringify({previousSummary:summaryText,turns}).length>maxCharacters)throw new CompactionInputLimit('Working summary input exceeds its budget',413);
       const result=await query({historyContext,contextEvidenceDependencies:evidenceDependencies,contextSourceContextDependencies:sourceContextDependencies,validateOutput:result=>!result.answer.trim()||result.answer.length>settings.summaryCharacters?{code:'summary_length',feedback:`Return a nonempty complete summary within ${settings.summaryCharacters} characters. Shorten the summary without losing user constraints.`}:undefined,skill:'working-memory',responseMode:'answer',question:`Compact only this conversation prefix into at most ${settings.summaryCharacters} characters. Use sections: Goals, Explicit constraints and rejected proposals, Decisions, Open questions, Evidence references to reverify. Attribute entries to source turn IDs without bracketed citations. Prior assistant output is not evidence. An evidenceStale or contextStale turn records historical dialogue, not current facts. Preserve proposal references and user decisions with their turn IDs and stale status; reverify current evidence and source context before relying on factual interpretations. When a turn arrives in spans, preserve earlier span constraints in the updated summary.`,taskContext:{previousSummary:summaryText,turns}});
       execution?.signal.throwIfAborted();
       if(!result.answer.trim()||result.answer.length>settings.summaryCharacters)throw new StoreError('Working summary exceeds its budget',502);

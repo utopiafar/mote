@@ -236,10 +236,10 @@ function detectFinishReason(stopReason) {
 
 function classifyError(typeOrMessage) {
   const lower = String(typeOrMessage ?? '').toLowerCase();
+  if (/context.*(?:length|window|limit)|too many tokens|maximum context|input.*too.*large|prompt is too long/.test(lower)) return 'context_limit';
   if (/not logged in|authentication|unauthori[sz]ed|invalid.*token|login|401/.test(lower)) return 'auth_required';
   if (/quota|credit|insufficient.*balance|limit exceeded|allowance/.test(lower)) return 'quota_exhausted';
   if (/rate.?limit|too many requests|429|throttl/.test(lower)) return 'rate_limited';
-  if (/context.*(?:length|window|limit)|too many tokens|maximum context|input.*too.*large/.test(lower)) return 'context_limit';
   if (/model.*not.*found|unknown model|unsupported model/.test(lower)) return 'model_unavailable';
   return 'provider_failed';
 }
@@ -253,9 +253,12 @@ function parseStreamObject(obj) {
     events.push({type: 'session', sessionId: obj.sessionId});
   }
 
+  if ((obj.message?.stop_reason ?? obj.stop_reason) === 'model_context_window_exceeded') {
+    return [...events, {type: 'error', code: 'context_limit'}];
+  }
   if (obj.type === 'error' || obj.is_error === true || obj.error) {
     const err = obj.error && typeof obj.error === 'object' ? obj.error : undefined;
-    const rawMsg = err?.message ?? obj.message ?? obj.result ?? err?.type ?? 'provider_failed';
+    const rawMsg = err?.message ?? (typeof obj.error === 'string' ? obj.error : undefined) ?? obj.message ?? obj.result ?? err?.type ?? 'provider_failed';
     const rawType = err?.type ?? err?.code ?? obj.code ?? rawMsg;
     const retryAfter = Number(err?.retry_after_ms ?? obj.retry_after_ms ?? (err?.retry_after ? Number(err.retry_after) * 1000 : NaN));
     events.push({
@@ -325,6 +328,7 @@ export const cliRuntimeDriver = Object.freeze({
     images: true,
     importWorkspace: true,
     resumeRepair: true,
+    // The host applies the per-instance contextWindow override before planning and invocation.
     contextWindow: 200_000,
     reasoningEfforts: Object.freeze(['auto', 'off', 'low', 'medium', 'high']),
   }),

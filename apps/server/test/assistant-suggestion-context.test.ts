@@ -20,7 +20,7 @@ const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>
 
 /** Real Home HTTP command, queue, query assembly and provider transport. Only
  * the loopback provider is generated; no actual owner profile is opened. */
-async function fixture(t:TestContext){
+async function fixture(t:TestContext,contextWindow?:number){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-suggestion-origin-')),headers={authorization:'Bearer generated-suggestion-owner'};
  const requests:{request:Request;envelope:Envelope}[]=[],held=deferred(),entered=deferred();
  let hold=false,askChoice=false,readIds:string[]|undefined;
@@ -47,7 +47,7 @@ async function fixture(t:TestContext){
   send({id:'generated-origin',choices:[{index:0,delta:{},finish_reason:finish}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});res.end('data: [DONE]\n\n');
  });
  await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
- const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-suggestion-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-suggestion-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,contextWindow,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
  const build=async()=>{const node=await buildApp(config,{backgroundWorker:false});await node.app.ready();return node;};
  let node=await build();
  t.after(async()=>{held.resolve();await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dataDir,{recursive:true,force:true});});
@@ -57,7 +57,8 @@ async function fixture(t:TestContext){
  const original=async(source:string,index:number,text:string)=>node.sources.upsert(source,{externalId:'call-'+index,revision:'1',observedAt:`2026-11-01T0${index}:00:00Z`,title:'Generated call '+index+'.wav',kind:'file',layer:'original',text,document:{recordedAt:`2026-10-20T0${index}:00:00Z`,timeBasis:'recorded',contentRole:'transcript'}});
  const calls=[];
  for(let index=1;index<=3;index++)calls.push(await original('generated-calls',index,`Generated call ${index}: Please check the requested documents.\nThe sender and owner identity are unknown for call ${index}.`));
- const context=await original('generated-context',4,'Generated background: document requirements may vary across calls.');
+ // Keep one genuine continuation beyond the inline seed so the evidence tool is available.
+ const context=await original('generated-context',4,'Generated background: document requirements may vary across calls.'+' More background.'.repeat(800));
  const outside=await original('generated-outside',5,'GENERATED_FORBIDDEN_UNRELATED_CALL');
  const selected=calls[1],selectedText=node.store.evidence([selected.id])[0].ocrText,firstQuote='Please check the requested documents.',secondQuote='The sender and owner identity are unknown for call 2.';
  const publication={id:randomUUID(),kind:'suggestion' as const,matterId:null,version:'generated-v1',state:'open' as const,title:'Generated check the documents from this call',
@@ -107,7 +108,7 @@ for(const edited of [false,true])test(`Home ${edited?'edited':'default'} Start i
  const taskId=response.json().taskId,result=await f.settled(taskId);
  assert.equal(result.task.state,'completed',JSON.stringify(result));assert.equal(result.result.answer,'Generated checklist for Generated call 2.wav');assert.deepEqual(result.task.scope,f.card.taskScope);
  assert.ok(f.requests.length>=2);for(const {request,envelope} of f.requests){
-  assertOrigin(f,envelope);assert.ok(envelope.request.includes(command.goal));assert.deepEqual(request.tools?.map(tool=>tool.function.name),['evidence','skill']);
+  assertOrigin(f,envelope);assert.ok(envelope.request.includes(command.goal));assert.deepEqual(request.tools?.map(tool=>tool.function.name),['evidence'],'a background review may read its originals but cannot load unrelated skills');
   const boundary=estimateSerializedTokens(request).tokens+512,copy=structuredClone(request);
   assert.equal(createRequestBudget(boundary,512).fit(copy as any),true);
   assert.equal(createRequestBudget(boundary-1,512).fit(copy as any),false,'the actual send budget includes the entire card on initial and tool-continuation requests');
@@ -159,13 +160,13 @@ for(const invalidation of ['card-version','withdrawal','source-declaration'] as 
 test('an oversized suggestion background rolls back admission rather than dropping its original body or quotes',async t=>{
  const f=await fixture(t);f.publish({version:'generated-large',body:'合'.repeat(17000)},f.card.revision);
  const {response}=await f.start();assert.equal(response.statusCode,413,response.body);assert.equal(f.requests.length,0);
- for(const table of ['task_records','assistant_task_scopes'])assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM '+table).get()!.n,0);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM task_records').get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM assistant_control_state WHERE kind IN ('assistant_task_turn','assistant_task_scope')").get()!.n,0);
  assert.equal((await f.home()).acceptedTaskId,null);
 });
 
 test('the provider budget counts the whole suggestion background before any model disclosure',async t=>{
- const f=await fixture(t);f.publish({version:'generated-budget',body:'合'.repeat(7000)},f.card.revision);
- const settings=await f.api('GET','/api/configuration'),configured=await f.api('PUT','/api/configuration/conversations',{revision:settings.json().revision,value:{context:{contextWindow:12288,contextWindowSource:'configured'}}});assert.equal(configured.statusCode,200,configured.body);
+ const f=await fixture(t,12288);f.publish({version:'generated-budget',body:'合'.repeat(7000)},f.card.revision);
  const {response}=await f.start();assert.equal(response.statusCode,200,response.body);const result=await f.settled(response.json().taskId);
  assert.equal(result.task.state,'failed',JSON.stringify(result));assert.equal(result.error,'processing_limit');assert.equal(result.result,undefined);assert.equal(f.requests.length,0);
 });

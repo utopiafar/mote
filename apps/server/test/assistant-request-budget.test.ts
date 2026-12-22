@@ -1,3 +1,4 @@
+import {assistantChangeWork} from './fixtures/assistant-change-work.js';
 import {modelsConfigDomain,conversationsConfigDomain} from '../src/config.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -118,8 +119,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  await node.app.ready();
  node.modelAuthorization.command({action:'off',revision:node.modelAuthorization.view().revision,operationId:randomUUID()});
  const configuration=await node.app.inject({method:'GET',url:'/api/configuration',headers}),models=node.featureServices.configService.current(modelsConfigDomain);
- const fast=await node.app.inject({method:'PUT',url:'/api/configuration/models',headers,payload:{revision:configuration.json().revision,value:{...models,deployment:{...models.deployment,serviceTier:'fast'}}}});assert.equal(fast.statusCode,200,fast.body);
- if(window!==272000){const settings=await node.app.inject({method:'GET',url:'/api/configuration',headers});const changed=await node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:window,contextWindowSource:'configured'}}}});assert.equal(changed.statusCode,200,changed.body);}
+ const fast=await node.app.inject({method:'PUT',url:'/api/configuration/models',headers,payload:{revision:configuration.json().revision,value:{...models,deployment:{...models.deployment,serviceTier:'fast',...(window===272000?{}:{contextWindow:window})}}}});assert.equal(fast.statusCode,200,fast.body);
  const id=randomUUID(),text='Generated complete source. '+Array.from({length:80},(_,i)=>`Generated block ${i}. `+'证'.repeat(1000)).join('');
  const created=await node.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt:at,text}});assert.equal(created.statusCode,201,created.body);
  await node.materialOrganizer.tick(100);
@@ -180,7 +180,8 @@ test('owner retry after restart resumes a settled automatic follow-up with its e
  assert.throws(()=>service.retry(taskId,view.task.revision,view.scope,f.node.assistantChanges),{statusCode:409},'a lost command response cannot reset the same retry a second time');
  assert.equal((await wait(f,batch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);
  const after=service.retryView(taskId,{kind:'all'});assert.equal(after.task.state,'succeeded');assert.deepEqual(after.allowedActions,[]);
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?').get(batch)!.state,'succeeded','the settled change record resumes and completes with its saved follow-up');
+ assert.throws(()=>service.retry(taskId,after.task.revision,after.scope,f.node.assistantChanges),{statusCode:409});
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.started_batch=?`).get(batch)!.state,'succeeded','the settled change record resumes and completes with its saved follow-up');
  assert.equal(f.requests.length,2,'retry uses one fresh bounded native turn with no replay of prior work');
  assert.equal(failed.items[0].attempts,1);assert.equal(f.node.batchProcessing.progress(batch).items[0].attempts,1,'the existing explicit owner retry resets its bounded attempt budget');
 });
@@ -199,7 +200,7 @@ test('full request packing splits automatic work below the transport ceiling and
  await assert.rejects(service.start({operationId:randomUUID(),requestId:randomUUID(),scope:{kind:'all'},materialRefs:refs,mode:{kind:'change'}},{identities:[],connections:f.node.featureServices.availableModelConnections()}),error=>{
   assert.ok(error instanceof Error&&'bytes' in error);assert.ok((error as {bytes:number}).bytes<38400,'the complete request, not the byte ceiling, requires the split');return true;
  });
- const states=()=>notes.map(id=>String(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)?.state));
+ const states=()=>notes.map(id=>String(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(id)?.state));
  for(let i=0;i<8&&!states().every(state=>state==='succeeded');i++){
   await service.tick(f.node.assistantChanges);
   for(const row of f.node.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.followup' AND state='waiting'").all()){const batch=service.progress(String(row.id)).batch!.task.id;const progress=await wait(f,batch);assert.equal(progress.task.state,'succeeded',JSON.stringify({serverErrors:f.serverErrors.map(String),items:progress.items.map(item=>f.node.executor.failure(item.id)??{state:item.state,error:item.error})}));}
@@ -222,7 +223,7 @@ test('a single large automatic review reaches the native model with its complete
  f.node.modelAuthorization.command({action:'on',revision:f.node.modelAuthorization.view().revision,operationId:randomUUID()});
  f.node.assistantChanges.tick(100);now+=60001;
  await service.tick(f.node.assistantChanges);
- const change=()=>store.db.prepare('SELECT t.state,w.started_batch FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)!;
+ const change=()=>store.db.prepare(`SELECT t.state,w.started_batch FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(id)!;
  const batch=change().started_batch;assert.equal(typeof batch,'string','the full single-Material review fits the effective model window');
  const progress=await wait(f,String(batch));assert.equal(progress.task.state,'succeeded',JSON.stringify(progress.items.map(item=>({state:item.state,error:item.error}))));
  await service.tick(f.node.assistantChanges);
@@ -243,7 +244,7 @@ test('an indivisible full request stays blocked and unclaimed, then resumes afte
  await f.node.materialOrganizer.tick(100);f.node.assistantChanges.tick(100);now+=60001;
  const recordCalls=t.mock.method(f.node.diagnostics,'record');
  await service.tick(f.node.assistantChanges);
- const state=()=>f.node.store.db.prepare('SELECT t.state,w.started_batch FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(id)!;
+ const state=()=>f.node.store.db.prepare(`SELECT t.state,w.started_batch FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(id)!;
  assert.equal(state().state,'blocked');assert.equal(state().started_batch,null);assert.equal(f.requests.length,0);
  const budgetCall=recordCalls.mock.calls.find(call=>call.arguments[0]==='agent.followup_budget'&&call.arguments[2]==='warn');
  assert.ok(budgetCall,'oversized request records a numeric budget breakdown');
@@ -266,14 +267,16 @@ test('an indivisible full request stays blocked and unclaimed, then resumes afte
  const preparedEmpty=assistantQueryInput({question:'test',evidenceIds:allRecords.map(r=>r.id),taskContext:{turns:[]} as never},[],allRecords);
  assert.deepEqual(preparedEmpty.evidenceIds,[emptyTarget.id]);assert.equal(preparedEmpty.evidenceRanges,undefined);assert.equal(preparedEmpty.evidenceReadRanges?.length,505);
  const settings=await f.node.app.inject({method:'GET',url:'/api/configuration',headers});
- const changed=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:272000,contextWindowSource:'configured'}}}});assert.equal(changed.statusCode,200,changed.body);
+ const models=f.node.featureServices.configService.current(modelsConfigDomain);
+ const changed=await f.node.app.inject({method:'PUT',url:'/api/configuration/models',headers,payload:{revision:settings.json().revision,value:{...models,deployment:{...models.deployment,contextWindow:272000}}}});
+ assert.equal(changed.statusCode,200,changed.body);
  f.setExpectedWindow(272000);
  await service.tick(f.node.assistantChanges);
  const batch=String(state().started_batch);assert.notEqual(batch,'null');assert.equal((await wait(f,batch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);
- const origBatch=f.node.store.db.prepare('SELECT w.started_batch FROM assistant_change_work w WHERE w.capture_id=?').get(f.originalId)?.started_batch;
+ const origBatch=f.node.store.db.prepare(`SELECT w.started_batch FROM ${assistantChangeWork} w WHERE w.capture_id=?`).get(f.originalId)?.started_batch;
  if(typeof origBatch==='string'){assert.equal((await wait(f,origBatch)).task.state,'succeeded');await service.tick(f.node.assistantChanges);}
  assert.equal(state().state,'succeeded');
- assert.equal(f.node.store.db.prepare('SELECT t.state FROM assistant_change_work w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?').get(f.originalId)!.state,'succeeded','the blocked new original and the fixture original both complete');
+ assert.equal(f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(f.originalId)!.state,'succeeded','the blocked new original and the fixture original both complete');
 });
 
 test('withdrawal after the native context read rejects the late answer and the owner retry command',async t=>{

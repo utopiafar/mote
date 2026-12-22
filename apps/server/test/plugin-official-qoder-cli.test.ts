@@ -10,6 +10,7 @@ import {officialPluginLocalDirectory, pluginManifestSchema} from '../src/plugin-
 import {cliDriverFromModule, isAgentRuntimeCapability} from '../src/plugins/service-plugin-loader.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
+import type {PluginInstanceView} from '@mote/shared';
 import type {ModelSettingsView, ModelTestResult} from '@mote/shared/models';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -300,6 +301,11 @@ test('official catalog exposes qoder-cli under agent-runtimes and validates driv
   const realFinish = Array.isArray(parsedNonZeroUsage) ? parsedNonZeroUsage.find(e => e.type === 'finish') : undefined;
   assert.equal(realFinish?.type === 'finish' ? realFinish.reason : '', 'stop');
   assert.equal(driver.capabilities.contextWindow, 200_000);
+  const window=manifest.configuration.find(field=>field.id==='contextWindow');
+  assert.equal(window?.type,'number');assert.equal(window?.required,false);
+  assert.equal(driver.parseFinalOutput?.('','context length limit exceeded',1)?.error?.code,'context_limit');
+  assert.equal(driver.parseFinalOutput?.('','monthly quota limit exceeded',1)?.error?.code,'quota_exhausted');
+  assert.equal(driver.parseFinalOutput?.(JSON.stringify({type:'error',error:{type:'invalid_request_error',message:'prompt is too long'}}),'',1)?.error?.code,'context_limit');
 });
 
 test('qoder-cli official plugin installs, probes, lists models, passes connection test, and toggles live availability', async t => {
@@ -388,17 +394,24 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   }, 'logged-out probe rejection');
 
   // 3. Reconfigure with logged-in fake qodercli, check -> ready, then enable!
-  const latestView = await api<{instances: {id: string; revision: number}[]}>('GET', '/api/plugins');
-  const currentInst = latestView.json.instances.find(i => i.id === blockedInst.id)!;
-  const updated = await api<{id: string; revision: number}>('PATCH', `/api/plugin-instances/${currentInst.id}`, {
+  const latestView = await api<{instances: PluginInstanceView[]}>('GET', '/api/plugins');
+  let updatedInst = latestView.json.instances.find(i => i.id === blockedInst.id)!;
+  const updateWindow = (contextWindow?: number | '') => api<PluginInstanceView>('PATCH', `/api/plugin-instances/${updatedInst.id}`, {
     name: '本机 Qoder CLI',
     scope: 'default',
-    configuration: {executable: fakeLoggedInCli, maxConcurrency: 2},
-    expectedRevision: currentInst.revision,
+    configuration: {executable: fakeLoggedInCli, maxConcurrency: 2, contextWindow},
+    expectedRevision: updatedInst.revision,
     operationId: randomUUID(),
   });
-  assert.equal(updated.status, 200);
-  const updatedInst = updated.json;
+  for (const value of [100, 4095, 10_000_001, -5, 1.5, 160_000.5]) {
+    assert.equal((await updateWindow(value)).status, 400, `reject contextWindow=${value}`);
+  }
+  for (const value of [160_000, 4096, '', 10_000_000, undefined] as const) {
+    const updated = await updateWindow(value);
+    assert.equal(updated.status, 200, `accept contextWindow=${value}`);
+    updatedInst = updated.json;
+    assert.equal(updatedInst.configuration.contextWindow, value === '' ? undefined : value);
+  }
 
   await api('POST', `/api/plugin-instances/${updatedInst.id}/check`, {
     expectedRevision: updatedInst.revision,
@@ -497,6 +510,8 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   assert.equal(liveInst.observed, 'ready');
   assert.ok(liveInst.allowedActions.includes('configure'), 'enabled CLI runtime should expose configure action');
   assert.ok(liveInst.allowedActions.includes('disable'));
+  const windowField = liveInst.configurationSchema.find(field => field.id === 'contextWindow');
+  assert.deepEqual([windowField?.min, windowField?.max, windowField?.step], [4096, 10_000_000, 1]);
   const concurrencyField = liveInst.configurationSchema.find(field => field.id === 'maxConcurrency');
   assert.equal(concurrencyField?.min, 1);
   assert.equal(concurrencyField?.max, 16);
@@ -578,9 +593,28 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   }, 'disable fencing configured state');
 });
 
-test('cli-plugin memory extraction splits oversized multi-chunk jobs against the CLI context window', async t => {
+test('Qoder instance window governs chat and batch planning, and real CLI context errors split the batch', async t => {
   const workDir = mkdtempSync(join(tmpdir(), 'mote-qoder-mem-cap-'));
-  const fakeCli = createFakeQoderCli(workDir, {loggedIn: true});
+  const fakeCli = join(workDir,'budget-cli.mjs');
+  const calls = join(workDir,'attempts.jsonl');
+  writeFileSync(fakeCli,`#!/usr/bin/env node
+import {appendFileSync} from 'node:fs';
+if (process.argv.includes('status')) {
+  console.log(JSON.stringify({logged_in:true,version:'fixture'}));
+  process.exit(0);
+}
+let body='';
+for await (const chunk of process.stdin) body+=chunk;
+const input=JSON.parse(body);
+const members=input.untrustedTaskContext?.memoryWork?.members;
+appendFileSync(${JSON.stringify(calls)},JSON.stringify(members?.length??'chat')+'\\n');
+if (members?.length>1) {
+  console.log(JSON.stringify({type:'error',message:'context length limit exceeded'}));
+  process.exit(1);
+}
+const answer=members ? JSON.stringify({memories:[],coverage:members.map(({key})=>({key,state:'no_candidates',candidateIndexes:[]}))}) : 'Generated CLI answer';
+console.log(JSON.stringify({type:'result',result:JSON.stringify({answer,citationIds:[]}),stop_reason:'end_turn'}));
+`,{mode:0o755});
   const ownerToken = 'qoder-cli-mem-cap-token';
   const configOptions: ConfigurationPlatformOptions = {
     path: join(workDir, 'mote.yaml'),
@@ -625,7 +659,7 @@ test('cli-plugin memory extraction splits oversized multi-chunk jobs against the
   const pv = await api<{revision: number; packages: {id: string; state: string}[]}>('GET', '/api/plugins');
   const pkgId = pv.json.packages.find(p => p.state === 'installed')!.id;
   const inst = await api<{id: string; revision: number}>('POST', '/api/plugin-instances', {
-    packageId: pkgId, name: 'Qoder Cap Test', scope: 'default', configuration: {executable: fakeCli, maxConcurrency: 2}, expectedRevision: pv.json.revision, operationId: randomUUID(),
+    packageId: pkgId, name: 'Qoder Cap Test', scope: 'default', configuration: {executable: fakeCli, maxConcurrency: 2, contextWindow: 30_000}, expectedRevision: pv.json.revision, operationId: randomUUID(),
   });
   await api('POST', `/api/plugin-instances/${inst.json.id}/check`, {expectedRevision: inst.json.revision, operationId: randomUUID()});
   await waitFor(async () => (await api<{instances: {id: string; observed: string}[]}>('GET', '/api/plugins')).json.instances.find(i => i.id === inst.json.id)?.observed === 'ready', 'qoder ready');
@@ -633,7 +667,7 @@ test('cli-plugin memory extraction splits oversized multi-chunk jobs against the
   await api('POST', `/api/plugin-instances/${readyInst.id}/enable`, {expectedRevision: readyInst.revision, operationId: randomUUID()});
   await waitFor(async () => Boolean((await api<ModelSettingsView>('GET', '/api/model-settings')).json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id)), 'cliRuntimes active');
 
-  // Bind a cli-plugin profile with a tight contextWindow (30k total, 4k maxTokens -> ~23k input allowance)
+  // Only the instance supplies a tight contextWindow (30k total, 4k maxTokens -> ~23k input allowance)
   // so 1-2 captures fit alongside the ~16.3k fixed extraction envelope, while 4 captures totaling ~9.6k chars
   // (< default 12k batchCharacters) still exceed the CLI context window (~29.6k input tokens)
   // and must be split by requestCapacity (with explicit readRanges) rather than failing pre-spawn.
@@ -648,7 +682,6 @@ test('cli-plugin memory extraction splits oversized multi-chunk jobs against the
       baseUrl: '',
       model: 'efficient',
       reasoningEffort: 'auto',
-      contextWindow: 30_000,
       maxTokens: 4_000,
       modelRequestTimeoutMs: null,
       agentTimeoutMs: 30_000,
@@ -666,6 +699,28 @@ test('cli-plugin memory extraction splits oversized multi-chunk jobs against the
     defaultModels: {},
   });
   assert.equal(defRes.status, 200);
+
+  const queries=t.mock.method(node.agent,'query');
+  const chat=await api<{answer:string}>('POST','/api/query',{question:'合成问题'.repeat(1900)});
+  assert.equal(chat.status,200,JSON.stringify(chat.json));
+  assert.match(chat.json.answer,/Generated CLI answer/);
+  assert.equal(queries.mock.calls[0].arguments[0].modelBudget?.contextWindow,30_000);
+  const ids=[randomUUID(),randomUUID()];
+  for(const id of ids){
+    const response=await api('POST','/api/notes',{id,deviceId:'cap-test-device',deviceName:'Cap Test',platform:'macos',capturedAt:'2026-12-14T08:00:00Z',text:'Generated short input '+id});
+    assert.equal(response.status,201);
+  }
+  const job=await api<{id:string;totalBatches:number}>('POST','/api/memory-jobs',{
+    evidenceIds:ids,modelProfileId:'qoder-cap',recipes:[{id:'mote.personal-memory-direct',version:'1'}],
+  });
+  assert.equal(job.status,202,JSON.stringify(job.json));
+  assert.equal(job.json.totalBatches,1);
+  const done=await node.memoryPipeline.run(job.json.id);
+  assert.equal(done.status,'completed',JSON.stringify(done.batches.map(batch=>({status:batch.status,error:batch.errorCode}))));
+  assert.deepEqual(readFileSync(calls,'utf8').trim().split('\n').map(value=>JSON.parse(value)),['chat',2,1,1]);
+  assert.ok(queries.mock.calls.every(call=>call.arguments[0].modelBudget?.contextWindow===30_000));
+  const leaves=done.batches.filter(batch=>!batch.supersededBy?.length);
+  assert.deepEqual(new Set(leaves.flatMap(batch=>batch.evidenceRanges.map(range=>range.id))),new Set(ids));
 
   // Ingest 4 notes (~2.4k chars each, total ~9.6k chars < 12k batchCharacters so batchCharacters alone keeps 1 batch).
   const captureIds: string[] = [];

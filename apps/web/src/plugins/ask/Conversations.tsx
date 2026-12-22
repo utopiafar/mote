@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {conversationSettingsSchema, pageHash, type ConversationTaskStatus, type OwnerQuestion, type ServerConfiguration} from '@mote/shared';
+import {pageHash, type ConversationTaskStatus, type OwnerQuestion} from '@mote/shared';
 import {moteText} from '@mote/shared/i18n';
 import {ApiError, type Answer, type Api, type Device} from '../../api';
 import {Loading, LoadingText} from '../../Loading';
@@ -11,7 +11,6 @@ import {useHashChoice} from '../../useHashChoice';
 import {useOperationUpdates} from '../../useOperationUpdates';
 import {operationFeed} from '../work/operation-feed';
 import {useResource} from '../../useResource';
-import {ConversationSettingsView} from './ConversationSettings';
 import {ConversationDialog} from './ConversationTurnDetails';
 import {ConversationSourceScope, type SourceScopeChoice} from './ConversationSourceScope';
 import {ChatComposer, createChatDraft} from './ChatComposer';
@@ -95,11 +94,6 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
   const [receiptError, setReceiptError] = useState<unknown>();
   const [unavailableReference, setUnavailableReference] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [contextSettings, setContextSettings] = useState(false);
-  const configuration = useResource<ServerConfiguration>(api, contextSettings ? '/api/configuration' : null);
-  const settings = useMemo(() => conversationSettingsSchema.safeParse(
-    configuration.data?.domains?.find(domain => domain.id === 'conversations')?.effective,
-  ), [configuration.data]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [cancelling, setCancelling] = useState<string>();
   const [streamTextByRunId, setStreamTextByRunId] = useState<Record<string, string>>({});
@@ -737,13 +731,6 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
       footer={<button className="button subtle" onClick={() => setUnavailableReference(false)}>{moteText('返回原对话')}</button>}>
       {null}
     </ConversationDialog>}
-    {contextSettings && <ConversationDialog open title={moteText('上下文设置')} onClose={() => setContextSettings(false)}>
-      {configuration.loading && !configuration.data ? <Loading/> :
-        configuration.error ? <div className="chat-error" role="alert">
-          {moteText('读取失败')}<button className="text-button" onClick={configuration.refresh}>{moteText('重试')}</button>
-        </div> : <ConversationSettingsView api={api} settings={settings.data}
-          revision={configuration.data?.revision} onSaved={configuration.refresh}/>}
-    </ConversationDialog>}
     <div className="chat-composer-area">
       {Boolean(readError || error || retryable) && <div className="chat-error" role="alert">
         <span>{offline ? moteText('没连上') : error || (retryable ? moteText('发送结果待确认') : moteText('读取失败'))}</span>
@@ -765,10 +752,7 @@ function Chat({api, configured, renderAnswer, onOpen, onSettings, onRefresh}: Om
         onModel={changeModel} onOverride={changeOverride}
         onEdit={value => {queryRecovery.draftEdited(api); draft.set(value);}}
         onSend={() => void submit()}
-        options={<>
-          <ConversationSourceScope api={api} scope={outgoingScope} onChange={changeScope} disabled={preparing || busy}/>
-          <button type="button" className="text-button" onClick={() => setContextSettings(true)}>{moteText('上下文设置')}</button>
-        </>}
+        options={<ConversationSourceScope api={api} scope={outgoingScope} onChange={changeScope} disabled={preparing || busy}/>}
         scopeTag={!supplement && about ? <ChatAboutTag about={about} onClear={clearAbout} disabled={busy}/> : undefined}
         reference={supplement ? <nav className="filter-bar" aria-label={moteText('补充任务')}>
           <span>{moteText('补充任务')} · {supplement.goal}</span>

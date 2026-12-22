@@ -1,16 +1,15 @@
 import {AgentNotConfiguredError,assembleHostContext,calculateContextBudget,estimateSerializedTokens,originalEvidenceReceipt,type ContextReader,type QueryInput} from '@mote/agent';
-import type {ConversationSettings} from '@mote/shared';
 import type {QueryResult} from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {FileStore} from '../files.js';
 import {fileAttachmentAvailable} from '../file-attachments.js';
 import type {Conversations} from '../conversations.js';
 import type {QueryRuns,QueryWork} from '../query-runs.js';
-import type {WorkingMemory} from '../working-memory.js';
+import {historyTokens,type WorkingMemory} from '../working-memory.js';
 import type {LifecycleSettings} from '../memory-lifecycle.js';
 import type {ModelSettingsStore} from '../model-settings.js';
 import {modelConfiguration} from '../model-configuration.js';
-import {queryModelBudget} from '../query-model-budget.js';
+import {queryModelBudget,type CliWindowHost} from '../query-model-budget.js';
 import {memoryEvidenceFingerprint} from '../memory.js';
 import {openingMemoryContext,openingMemoryFilters} from '../opening-memory.js';
 import {readCurrentMemoryPage} from '../current-memory.js';
@@ -32,7 +31,7 @@ export interface QueryPreparationDependencies {
   modelSettings:Pick<ModelSettingsStore,'select'|'view'>;
   working:Pick<WorkingMemory,'prepare'>;
   lifecycleSettings:()=>LifecycleSettings;
-  conversationSettings:()=>ConversationSettings;
+  cliRuntimeHost?:CliWindowHost;
   archiveReader:ContextReader;
   memoryReader:Pick<EvidenceReader,'memoryPageAsync'|'ownerChatMemoryPage'>;
   configured:()=>boolean;
@@ -41,7 +40,7 @@ export interface QueryPreparationDependencies {
 }
 /** Prepare and pin the accepted request under its active query run token. */
 export function createQueryPreparation(dependencies:QueryPreparationDependencies){
-  const {store,files,conversations,runs,modelSettings,working,lifecycleSettings,conversationSettings,archiveReader,memoryReader,configured,authority,query}=dependencies;
+  const {store,files,conversations,runs,modelSettings,working,lifecycleSettings,cliRuntimeHost,archiveReader,memoryReader,configured,authority,query}=dependencies;
   const {assert:assertModelEvidence,selectedQueryEvidence,selectedQueryMaterial}=authority;
   const queryImages=(ids:string[])=>ids.map(id=>{
     const detail=files.detail(id),version=files.version(id),mimeType=detail.item.mimeType;
@@ -121,8 +120,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
         const visible=await Promise.all(page.items.map(item=>archiveReader.memories!({...args,id:item.id,query:undefined,cursor:undefined,limit:1})));
         return {...page,items:page.items.filter((item,index)=>visible[index].items.some(value=>Boolean(value&&typeof value==='object'&&(value as {id?:unknown}).id===item.id)))};
       }},question,{...scope,contextTime,includeCodingStanding});
-    const preferences=conversationSettings().context;
-    const modelBudget=queryModelBudget({maxTokens:profile.settings.maxTokens,contextWindow:profile.settings.contextWindow,protocol:profile.settings.protocol,model},preferences);
+    const modelBudget=queryModelBudget({...profile.settings,model},cliRuntimeHost);
     // Estimate fixed and current portions before preparing the history tail.
     // The transport subsequently checks the actual serialized provider body.
     const emptySelection=(scope.evidenceIds?.length===0||sourceIds?.length===0)&&!historicalSelection;
@@ -132,32 +130,36 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     const seeds=scope.evidenceIds!==undefined?selectedRecords.map(record=>originalEvidenceReceipt(record,0,12000,scope.timeZone)):[];
     const assembled=assembleHostContext(preliminary,seeds,modelBudget.maxTokens);
     const budget=calculateContextBudget({contextWindow:modelBudget.contextWindow,outputLimit:modelBudget.maxTokens,outputReserveTokens:modelBudget.outputReserve,
-      configuration:{historyRatio:modelBudget.historyRatio,lowWatermarkRatio:modelBudget.lowWatermarkRatio},usage:{
+      usage:{
       systemTokens:estimateSerializedTokens(assembled.system).tokens,toolSchemaTokens:estimateSerializedTokens(assembled.tools).tokens*2+512,
       currentInputTokens:estimateSerializedTokens(assembled.prompt).tokens,toolReserveTokens:Math.min(1024,Math.floor(modelBudget.contextWindow*0.05)),historyTokens:0,
     }});
-    if(budget.request.currentInputExceedsBudget||budget.reserves.total>budget.contextWindow){
-      const standingLeadCount=opening.leads.filter(lead=>lead.contextPriority==='standing').length;
-      dependencies.diagnostics?.record('agent.query_budget',{operation:'query',statusCode:413,category:'too_large',sizes:{
-        contextWindow:budget.contextWindow,maxTokens:budget.outputLimit,outputReserve:budget.outputReserve,
-        systemTokens:budget.reserves.system,toolSchemaTokens:budget.reserves.tools,currentInputTokens:budget.reserves.currentInput,
-        toolReserveTokens:budget.reserves.toolReserve,totalTokens:budget.request.total,inputBudget:budget.request.inputBudget,overflow:budget.request.overflow,
-        standingIndexCount:opening.standingIndex?.entries.length??0,standingIndexTokens:opening.standingIndex?estimateSerializedTokens(opening.standingIndex).tokens:0,
-        standingLeadCount,ordinaryLeadCount:opening.leads.length-standingLeadCount,leadsTokens:estimateSerializedTokens(opening.leads).tokens,
-      }},'warn');
-      throw Object.assign(new StoreError('Current input or required reserves exceed the context budget',413),{diagnostic:{source:'runtime',stage:'validation',code:'contextWindowExceeded'}});
-    }
     const scopedConversation=()=>{
       if(!scopedPrevious)return undefined;
-      const characters=Math.max(0,Math.min(lifecycleSettings().contextCharacters-question.length,budget.history.target));
+      // A restricted selection cannot reuse or replace the whole-conversation
+      // summary. Keep the newest authorized tail and rebuild its disclosure pins.
+      const characters=Math.max(0,lifecycleSettings().contextCharacters-question.length);
       let result=conversations.context(scopedPrevious,20,characters);
-      while(result.turns.length&&estimateSerializedTokens({turns:result.turns}).tokens>budget.history.target)
-        result=conversations.context(scopedPrevious,result.turns.length-1,characters);
+      if(historyTokens(result)>budget.history.target||result.omittedTurns||result.turns.some(turn=>turn.answerTruncated)){
+        while(result.turns.length&&historyTokens(result)>budget.history.lowWatermark)
+          result=conversations.context(scopedPrevious,result.turns.length-1,characters);
+      }
       return result;
     };
     const conversation=!previous?.turns.length?undefined:scopedPrevious?scopedConversation():await working.prepare(previous,lifecycleSettings(),question,input=>{
       return query({...input,modelBudget,contextTime,traceContext:{...input.traceContext,operationId:work.operationId},executionLane:'interactive',modelProfileId:profile.id,modelOverride:model,signal});
     },{signal,commit,restoreOnly:restoreBeforeSeq!==undefined},budget);
+    const history=historyTokens(conversation),totalTokens=budget.reserves.total+history;
+    if(totalTokens>budget.contextWindow){
+      const standingLeadCount=opening.leads.filter(lead=>lead.contextPriority==='standing').length;
+      dependencies.diagnostics?.record('agent.query_budget',{operation:'query',sizes:{
+        contextWindow:budget.contextWindow,maxTokens:budget.outputLimit,outputReserve:budget.outputReserve,
+        systemTokens:budget.reserves.system,toolSchemaTokens:budget.reserves.tools,currentInputTokens:budget.reserves.currentInput,
+        toolReserveTokens:budget.reserves.toolReserve,historyTokens:history,totalTokens,inputBudget:budget.request.inputBudget,overflow:totalTokens-budget.contextWindow,
+        standingIndexCount:opening.standingIndex?.entries.length??0,standingIndexTokens:opening.standingIndex?estimateSerializedTokens(opening.standingIndex).tokens:0,
+        standingLeadCount,ordinaryLeadCount:opening.leads.length-standingLeadCount,leadsTokens:estimateSerializedTokens(opening.leads).tokens,
+      }},'warn');
+    }
     // Empty product selections must still answer the owner's text, but cannot
     // expose archive tools or seed the agent's nonempty extraction session.
     const prepared:QueryInput={traceContext:{operationId:work.operationId},language:saved.language??'zh-CN',executionLane:'interactive',streamMarkdown:true,question,modelBudget,...preparedScope,...(toolSelection?{hostToolSelection:toolSelection}:{}),...(historicalSelection?{historicalSelection}:{}),...(historicalSelection?.evidenceIds&&scope.evidenceIds?.length===0?{hostRetrieval:'none' as const}:{}),...(selectedRecords.length?{processingEvidence:Object.fromEntries(selectedRecords.map(record=>[record.id,memoryEvidenceFingerprint(record)]))}:{}),contextTime,modelProfileId:profile.id,modelOverride:model,directImages,openingMemories:opening.leads,openingStandingIndex:opening.standingIndex,contextEvidenceDependencies:{...opening.evidenceDependencies,ids:[...new Set([...opening.evidenceDependencies.ids,...(scope.evidenceIds??[]),...(scope.anchorEvidenceIds??[])])]},...(conversation?{conversation}:{})};

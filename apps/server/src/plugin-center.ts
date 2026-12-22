@@ -1,4 +1,5 @@
 import {actionPluginCapabilitySchema,pluginNavIcon,type PluginNavIcon,type ActionPluginProvider,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt,type PluginSourceContribution} from '@mote/shared';
+import {MODEL_CONTEXT_WINDOW_LIMITS} from '@mote/shared/models';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -266,6 +267,7 @@ export class PluginCenter {
   private normalizedConfigurationSchema(pkg:StoredPackage):PluginConfigurationField[]{
     const isCli=this.isCliRuntimeManifest(pkg.manifest);
     return pkg.manifest.configuration.map(field=>{
+      if(isCli&&field.id==='contextWindow'&&field.type==='number')return {...field,...MODEL_CONTEXT_WINDOW_LIMITS};
       if(!isCli||field.id!=='maxConcurrency'||field.type!=='number')return {...field};
       const description=field.description?field.description.replace(/1[–-]4/g,`1–${MAX_CLI_CONCURRENCY}`):undefined;
       return {...field,...(description!==undefined?{description}:{}),min:1,max:MAX_CLI_CONCURRENCY,step:1};
@@ -341,6 +343,10 @@ export class PluginCenter {
       if(field.type==='number'?typeof value!=='number'||!Number.isFinite(value):field.type==='boolean'?typeof value!=='boolean':typeof value!=='string')throw new StoreError('Invalid plugin configuration value');
       if(field.type==='number'&&typeof value==='number'){
         if(isCli&&field.id==='maxConcurrency'&&(!Number.isInteger(value)||value<1||value>MAX_CLI_CONCURRENCY))throw new StoreError(`Max concurrency must be an integer between 1 and ${MAX_CLI_CONCURRENCY}`,422);
+        if(isCli&&field.id==='contextWindow'){
+          const {min,max}=MODEL_CONTEXT_WINDOW_LIMITS;
+          if(!Number.isInteger(value)||value<min||value>max)throw new StoreError(`Context window must be an integer between ${min} and ${max}`,400);
+        }
         if(field.min!==undefined&&value<field.min)throw new StoreError(`Configuration value for ${field.id} must be at least ${field.min}`,422);
         if(field.max!==undefined&&value>field.max)throw new StoreError(`Configuration value for ${field.id} must be at most ${field.max}`,422);
         if(field.step===1&&!Number.isInteger(value))throw new StoreError(`Configuration value for ${field.id} must be an integer`,422);

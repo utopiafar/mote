@@ -134,6 +134,15 @@ test('an owner can persist a long-output profile with a separate context window'
   const edited=await save(view,{...retained,agentTimeoutMs:600000});
   assert.equal(edited.statusCode,200,edited.body);
   assert.equal((await get()).profiles.find(profile=>profile.id==='generated-long')?.settings.contextWindow,1000000);
+  const changed=await save(await get(),{...retained,contextWindow:200000});
+  assert.equal(changed.statusCode,200,changed.body);
+  assert.equal(prepared.get('generated-long'),200000);
+  const cleared=await save(await get(),{...retained,contextWindow:null});
+  assert.equal(cleared.statusCode,200,cleared.body);
+  const profile=(await get()).profiles.find(profile=>profile.id==='generated-long')!;
+  assert.equal(profile.settings.contextWindow,undefined);
+  assert.equal(profile.settings.apiKeyConfigured,true);
+  assert.equal(prepared.get('generated-long'),undefined);
 });
 
 test('connection probe redacts thrown provider text and requires an actual evidence tool result', async () => {

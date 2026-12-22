@@ -19,7 +19,7 @@ const token='generated-task-journey-owner',headers={authorization:'Bearer '+toke
 const text='GENERATED BLUE ORCHID FILE EVIDENCE';
 async function until(check:()=>boolean,details?:()=>string){const end=Date.now()+10000;while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}throw Error(`Timed out waiting for generated task${details?': '+details():''}`);}
 
-async function fixture(t:TestContext){
+async function fixture(t:TestContext,contextWindow?:number){
  const directory=mkdtempSync(join(tmpdir(),'mote-task-journey-'));
  let evidenceId='',wire='',taskCalls=0,hold=false,readIds:string[]|undefined,citationIds:string[]|undefined,release!:()=>void,entered!:()=>void;
  const held=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{entered=resolve;});
@@ -41,7 +41,7 @@ async function fixture(t:TestContext){
   send({id:'generated-task',choices:[{index:0,delta:{},finish_reason:finish}],usage:{prompt_tokens:20,completion_tokens:10,total_tokens:30}});res.end('data: [DONE]\n\n');
  });
  await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
- const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512,contextWindow,apiKey:'generated-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false,level:'silent'}}};
  const build=async()=>{
   const node=await buildApp(config,{backgroundWorker:false});
   await node.app.ready();return node;
@@ -137,17 +137,16 @@ test('a failed draft enqueue rolls back its task and turn link before the same c
  const payload={conversationId:turn.conversationId,turnId:turn.turnId,requestId:turn.draft.requestId,expectedRevision:turn.draft.revision,capability:'assistant.task.start',goal:turn.draft.goal,scope:turn.draft.scope};
  const submit=t.mock.method(f.node.batchProcessing,'submit',()=>{throw Error('Generated enqueue failure');});
  const failed=await f.node.app.inject({method:'POST',url:'/api/assistant/commands',headers,payload});assert.equal(failed.statusCode,500,failed.body);
- for(const table of ['task_records','assistant_task_turns','assistant_task_scopes'])assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM '+table).get().n,0,table+' must roll back');
+ assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM task_records').get().n,0,'task must roll back');
+ for(const kind of ['assistant_task_turn','assistant_task_scope'])assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM assistant_control_state WHERE kind=?').get(kind).n,0,kind+' must roll back');
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM jobs WHERE kind='batch.item'").get().n,0);
  submit.mock.restore();const retried=await f.start(turn);await until(()=>f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(retried.taskId)?.state==='succeeded');
  assert.equal((await f.start(turn)).taskId,retried.taskId);
 });
 
 test('the assembled product rejects an over-budget task before provider disclosure',async t=>{
- const f=await fixture(t);await f.note('Generated available evidence');const turn=await f.draft();
- const settings=await f.node.app.inject({url:'/api/configuration',headers});
- const configured=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:settings.json().revision,value:{context:{contextWindow:1024,contextWindowSource:'configured'}}}});
- assert.equal(configured.statusCode,200,configured.body);const started=await f.start(turn);
+ const f=await fixture(t,1024);await f.note('Generated available evidence');const turn=await f.draft();
+ const started=await f.start(turn);
  await until(()=>f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(started.taskId)?.state==='failed');
  const [view]=await f.read(turn);assert.equal(view.error,'processing_limit');assert.equal(view.result,undefined);assert.equal(f.taskCalls,0);
 });
@@ -214,7 +213,7 @@ test('an accepted suggestion links its real result to its matter, and withdrawal
  const restricted=await f.node.app.inject({url:'/api/assistant/tasks/'+started.id+'?'+new URLSearchParams({scope:JSON.stringify({kind:'selection',evidenceIds:[]})}),headers});assert.equal(restricted.statusCode,404);
  const deleted=await f.node.app.inject({method:'DELETE',url:'/api/captures/'+original,headers});assert.equal(deleted.statusCode,200,deleted.body);
  const expired=await f.node.app.inject({url:path,headers});assert.equal(expired.statusCode,200,expired.body);assert.equal(expired.json().task.state,'stale');assert.equal(expired.json().result,undefined);
- assert.equal(f.node.store.db.prepare('SELECT snapshot_json FROM assistant_task_scopes WHERE task_id=?').get(started.id)!.snapshot_json,null);
+ assert.equal(f.node.store.db.prepare("SELECT json_extract(metadata_json,'$.snapshot_json') AS snapshot_json FROM assistant_control_state WHERE kind='assistant_task_scope' AND item_id=?").get(started.id)!.snapshot_json,null);
  const record=f.node.store.db.prepare('SELECT input_json,result_json FROM task_records WHERE id=?').get(started.id)!;assert.equal(record.input_json,null);assert.equal(record.result_json,null);
  assert.equal(f.node.featureServices.assistantMatters.detail(matter.id,authority).linkedTasks[0].state,'stale');
 });

@@ -66,10 +66,10 @@ function historySlots(value:unknown, slots:Slot[]=[], withinUser=false):Slot[]{
 
 /** One isolated transport tracks only hashes of tool results accepted by a
  * preceding provider request. Unsent reads are never shortened here. */
-export function createRequestBudget(window:number,output:number,protocol?:ModelProtocol){
+export function createRequestBudget(window:number,outputReserve:number,protocol?:ModelProtocol){
   const delivered=new Set<string>();
   const measureInput=(body:unknown)=>estimateHttpRequestTokens(body,protocol);
-  const measure=(body:unknown)=>measureInput(body)+output;
+  const measure=(body:unknown)=>measureInput(body)+outputReserve;
   const remember=(body:unknown)=>{for(const slot of resultSlots(body))delivered.add(fingerprint(slot.get()));};
   const isAlreadyOmitted=(value:unknown)=>
     value===omission||(Boolean(value&&typeof value==='object'&&!Array.isArray(value)&&(value as Record<string,unknown>).budgetCoverage===omission));

@@ -23,10 +23,12 @@ async function until<T>(read:()=>T|Promise<T>,description:string):Promise<NonNul
   do{value=await read();if(value)return value as NonNullable<T>;await new Promise(resolve=>setTimeout(resolve,10));}while(Date.now()<deadline);
   throw Error(`Timed out waiting for ${description}: ${JSON.stringify(value)}`);
 }
-async function fixture(t:TestContext,query:QueryAgent['query']){
+async function fixture(t:TestContext,query:QueryAgent['query'],window?:number){
   const dir=mkdtempSync(join(tmpdir(),'mote-conversation-queue-'));
   let implementation=query;
-  const build=()=>buildApp(config(dir),{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:(input,lease)=>{
+  const options=config(dir);
+  if(window)Object.assign(options.initialDocument!.models.deployment,{contextWindow:window,maxTokens:512});
+  const build=()=>buildApp(options,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:(input,lease)=>{
     if(input.responseMode==='other'){const route=JSON.parse(input.question);if(route.task==='mote.conversation-disposition')return Promise.resolve(result(JSON.stringify({kind:'supplement',targetMessageId:route.candidates[0].id,reply:'Generated related-message acknowledgement.'})));}
     return implementation(input,lease);
   }}});
@@ -354,13 +356,13 @@ test('one-turn model selection is persisted and part of idempotent admission',as
   assert.equal(conflict.statusCode,409,conflict.body);
 });
 
-test('query preparation applies the saved model budget to C4 before the next conversation request',async t=>{
+test('query preparation compacts against the model window even with a conflicting legacy Ask budget',async t=>{
  const seen:QueryInput[]=[];
  const f=await fixture(t,async input=>{
   seen.push(input);
   if(input.skill==='working-memory')return result('Generated compact summary of earlier dialogue');
-  return result('Generated answer '+input.question+' '+('x'.repeat(2500)));
- });
+  return result('Generated answer '+input.question+' '+('文'.repeat(3800)));
+ },60000);
  const id=await main(f.node);
  for(let i=0;i<4;i++){const turn=await post(f.node,id,'Generated history '+i);assert.equal((await settled(f.node,id,turn.message.id)).status,'completed');}
  const configResponse=await f.node.app.inject({url:'/api/configuration',headers}),configView=configResponse.json();
@@ -370,7 +372,7 @@ test('query preparation applies the saved model budget to C4 before the next con
  assert.equal(finished.status,'completed',JSON.stringify(finished));
  const compactions=seen.filter(input=>input.skill==='working-memory');assert.ok(compactions.length>0,'the existing C4 summarizer was used');
  const final=seen.find(input=>input.question==='Generated follow-up after budget change')!;
- assert.equal(final.modelBudget?.contextWindow,120000);assert.equal(final.modelBudget?.historyRatio,0.01);assert.match(final.conversation?.workingMemory?.text??'',/compact summary/);
+ assert.equal(final.modelBudget?.contextWindow,60000);assert.ok(compactions.every(call=>call.modelBudget?.contextWindow===60000));assert.match(final.conversation?.workingMemory?.text??'',/compact summary/);
  assert.ok(final.conversation!.turns.length>0,'the latest dialogue tail remains present');
  assert.equal(f.node.conversations.get(id).turns.length,5,'compaction does not remove the original history');
 });

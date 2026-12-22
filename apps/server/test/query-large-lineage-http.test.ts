@@ -25,6 +25,8 @@ for(const mutation of ['lease-renewal','delete-during-validation','delete-during
  });await new Promise<void>(resolve=>endpoint.listen(0,'127.0.0.1',resolve));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-provider',provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(endpoint.address() as {port:number}).port}/v1`,apiKey:'generated-fixture-only',allowUnauthenticatedLocal:false,reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  node=await buildApp(config,{backgroundWorker:false});await node.app.ready();
+ // Keep automatic Assistant reviews of the generated originals off this endpoint.
+ node.modelAuthorization.command({action:'off',revision:node.modelAuthorization.view().revision,operationId:randomUUID()});
  t.after(async()=>{await node.app.close();endpoint.closeAllConnections();await new Promise<void>(resolve=>endpoint.close(()=>resolve()));rmSync(directory,{recursive:true,force:true});});
  const dependencies:string[]=[];
  for(let index=0;index<3;index++){
@@ -36,15 +38,22 @@ for(const mutation of ['lease-renewal','delete-during-validation','delete-during
  }
  assert.equal(dependencies.length,8193);
  const saved=node.conversations.append(undefined,{question:'Generated previous overview'},{answer:'Generated previous overview.',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:dependencies}});
- const reader=node.featureServices.evidenceReader,validate=reader.contextDependenciesAllowed.bind(reader);let metadataChecks=0;
- reader.contextDependenciesAllowed=(ids,...args)=>{metadataChecks++;const allowed=validate(ids,...args);
+ const reader=node.featureServices.evidenceReader,validate=reader.contextDependenciesAllowed.bind(reader);const checkedBefore=new Set<string>(),checkedAfter=new Set<string>();
+ let yieldedBeforeDispatch=false;
+ reader.contextDependenciesAllowed=(ids,...args)=>{const allowed=validate(ids,...args);
+  if(allowed){
+   const checked=providerStarts===0?checkedBefore:checkedAfter;
+   for(const id of ids)checked.add(id);
+   if(!providerStarts&&ids.includes(victim))setImmediate(()=>{if(!providerStarts)yieldedBeforeDispatch=true;});
+  }
   if(mutation==='delete-during-validation'&&ids.includes(victim)&&!deleted){deleted=true;setImmediate(()=>node.store.delete(victim));}
   return allowed;
  };
  const started=performance.now(),response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated follow-up',conversationId:saved.conversationId}});
  if(mutation!=='lease-renewal'){assert.equal(response.statusCode,409,response.body);assert.equal(deleted,true);assert.equal(providerStarts,mutation==='delete-during-validation'?0:1);return;}
  assert.equal(response.statusCode,200,response.body);assert.equal(providerStarts,1,'lease renewal never repeats a submitted provider call');
- assert.ok(performance.now()-started>=31_000);assert.ok(metadataChecks>32,'the entire authorization set is processed, with scheduling yields');
+ assert.ok(performance.now()-started>=31_000);assert.ok(yieldedBeforeDispatch,'validation yields before network dispatch');
+ assert.ok(dependencies.every(id=>checkedBefore.has(id)&&checkedAfter.has(id)),'all private dependencies are validated before dispatch and again before publication');
  assert.equal(response.json().evidenceDependencies.complete,true);assert.deepEqual(new Set(response.json().evidenceDependencies.ids),new Set(dependencies));
  const runs=node.queryRuns.list().filter(run=>run.conversationId===saved.conversationId);
  assert.equal(runs.length,1);

@@ -87,27 +87,27 @@ test('E2E: SQLite query plans use targeted indexes with zero temp B-tree sorts o
   assert.equal(catalogRes.statusCode, 200, catalogRes.body);
 
   // 1. EvidenceArchive observation_key lookup
-  const obsPlan = planOf(store, 'SELECT id FROM captures WHERE observation_key=? ORDER BY captured_at,id LIMIT 1001', 'a'.repeat(64));
-  assert.match(obsPlan, /USING (COVERING )?INDEX captures_observation_key/, `obsPlan: ${obsPlan}`);
+  const obsPlan = planOf(store, 'SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=? ORDER BY occurred_at,id LIMIT 1001', 'a'.repeat(64));
+  assert.match(obsPlan, /USING (COVERING )?INDEX items_cap_observation_key/, `obsPlan: ${obsPlan}`);
   assert.doesNotMatch(obsPlan, /TEMP B-TREE/, `obsPlan: ${obsPlan}`);
 
   // 2. ClimateMap effective-time range scan
   const climatePlan = planOf(
     store,
-    'SELECT id FROM captures WHERE COALESCE(context_at,captured_at)>=? AND COALESCE(context_at,captured_at)<=?',
+    'SELECT id FROM items WHERE fingerprint IS NOT NULL AND COALESCE(context_at,occurred_at)>=? AND COALESCE(context_at,occurred_at)<=?',
     '2026-10-01T00:00:00.000Z',
     '2026-10-31T00:00:00.000Z',
   );
-  assert.match(climatePlan, /USING (COVERING )?INDEX captures_effective_time/, `climatePlan: ${climatePlan}`);
+  assert.match(climatePlan, /USING (COVERING )?INDEX items_cap_effective_time/, `climatePlan: ${climatePlan}`);
 
-  // 3. Captures blob_hash partial index
-  const blobPlan = planOf(store, 'SELECT DISTINCT blob_hash FROM captures WHERE blob_hash IS NOT NULL');
-  assert.match(blobPlan, /USING (COVERING )?INDEX captures_blob_hash/, `blobPlan: ${blobPlan}`);
+  // 3. Capture asset_hash partial index
+  const blobPlan = planOf(store, 'SELECT DISTINCT asset_hash FROM items WHERE asset_hash IS NOT NULL AND deleted_at IS NULL');
+  assert.match(blobPlan, /USING (COVERING )?INDEX items_asset/, `blobPlan: ${blobPlan}`);
 
   // 4. MaterialCatalog order='source' (strftime sort)
   const sourceOrderPlan = planOf(
     store,
-    "SELECT h.id FROM material_heads h WHERE h.retired=0 ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(h.last_at,h.first_at,h.updated_at)) DESC,h.id DESC LIMIT 25",
+    "SELECT h.item_id FROM material_state h WHERE h.kind='material_head' AND h.current=1 ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at)) DESC,h.item_id DESC LIMIT 25",
   );
   assert.match(sourceOrderPlan, /USING (COVERING )?INDEX material_catalog_source_order/, `sourceOrderPlan: ${sourceOrderPlan}`);
   assert.doesNotMatch(sourceOrderPlan, /TEMP B-TREE/, `sourceOrderPlan: ${sourceOrderPlan}`);
@@ -115,9 +115,9 @@ test('E2E: SQLite query plans use targeted indexes with zero temp B-tree sorts o
   // 5. MaterialStore order='library'
   const libraryOrderPlan = planOf(
     store,
-    'SELECT h.id FROM material_heads h WHERE h.retired=0 ORDER BY COALESCE(h.last_at,h.updated_at) DESC,h.id DESC LIMIT 25',
+    "SELECT h.item_id FROM material_state h WHERE h.kind='material_head' AND h.current=1 ORDER BY COALESCE(json_extract(h.metadata_json,'$.last_at'),h.updated_at) DESC,h.item_id DESC LIMIT 25",
   );
-  assert.match(libraryOrderPlan, /USING (COVERING )?INDEX material_heads_library_order/, `libraryOrderPlan: ${libraryOrderPlan}`);
+  assert.match(libraryOrderPlan, /USING (COVERING )?INDEX material_state_head_library_order/, `libraryOrderPlan: ${libraryOrderPlan}`);
   assert.doesNotMatch(libraryOrderPlan, /TEMP B-TREE/, `libraryOrderPlan: ${libraryOrderPlan}`);
 
   // 6. MemoryStore event-order sort
@@ -137,11 +137,11 @@ test('E2E: SQLite query plans use targeted indexes with zero temp B-tree sorts o
   );
   assert.match(toolPlan, /USING INDEX plugin_control_state_kind_created/, `toolPlan: ${toolPlan}`);
 
-  // 8. CaptureTimeline browse scope uses captures_time + captures_state_series instead of full SCAN captures
+  // 8. CaptureTimeline browse scope uses items_cap_time + items_cap_state_series instead of full SCAN items
   const scope = store.captureBrowseScope({ after: '2026-10-01T00:00:00.000Z', before: '2026-10-02T00:00:00.000Z' });
-  const timelinePlan = planOf(store, `SELECT id FROM captures${scope.where}`, ...(scope.values as (string | number)[]));
-  assert.match(timelinePlan, /captures_time/, `timelinePlan: ${timelinePlan}`);
-  assert.match(timelinePlan, /captures_state_series/, `timelinePlan: ${timelinePlan}`);
+  const timelinePlan = planOf(store, `SELECT id FROM items${scope.where}`, ...(scope.values as (string | number)[]));
+  assert.match(timelinePlan, /items_cap_time/, `timelinePlan: ${timelinePlan}`);
+  assert.match(timelinePlan, /items_cap_state_series/, `timelinePlan: ${timelinePlan}`);
 });
 
 test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse read metadata across blocks', async t => {
@@ -228,11 +228,11 @@ test('E2E: GET /api/materials/:id and /source-view batch anchor checks and reuse
   assert.equal(viewRes.statusCode, 200, viewRes.body);
   const viewBody = viewRes.json();
   assert.equal(viewBody.items.length, 32);
-  const headSelects = executions.filter(sql => sql.includes('FROM material_heads WHERE id=?'));
-  assert.equal(headSelects.length, 1, `Expected 1 material_heads lookup via withReadMetadata, got ${headSelects.length}`);
+  const headSelects = executions.filter(sql => sql.includes('FROM material_state h WHERE h.id=?'));
+  assert.equal(headSelects.length, 1, `Expected 1 material head lookup via withReadMetadata, got ${headSelects.length}`);
 
   // 3. Invalidating a single anchor must immediately drop it from currentEvidenceIds and flip memorySource off ready.
-  store.db.prepare('UPDATE material_evidence SET invalidated=1 WHERE id=?').run(detailBody.memorySource.evidenceIds[10]);
+  store.db.prepare("UPDATE material_state SET current=0 WHERE kind='material_evidence' AND id='me:'||?").run(detailBody.memorySource.evidenceIds[10]);
   assert.equal(materials.currentEvidenceIds(detailBody.memorySource.evidenceIds).size, blockCount - 1);
   const invalidatedRes = await app.inject({ url: `/api/materials/${id}`, headers: ownerHeaders });
   assert.equal(invalidatedRes.statusCode, 200, invalidatedRes.body);
@@ -406,7 +406,7 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
   await store.ingestBatch([early, late]);
 
   // Verify observation_key populated on insert and aggregate works via index.
-  const keys = store.db.prepare('SELECT id, observation_key FROM captures WHERE id IN (?, ?)').all(early.id, late.id) as {
+  const keys = store.db.prepare('SELECT id, observation_key FROM items WHERE id IN (?, ?)').all(early.id, late.id) as {
     id: string;
     observation_key: string | null;
   }[];
@@ -475,18 +475,21 @@ test('E2E: memories.sort_at ordering, rollback safety, and upgraded-vault observ
 
   // Verify upgraded-vault NULL observation_key backfill on reopen + aggregate,
   // AND verify ALTER TABLE memories ADD COLUMN sort_at succeeds when existing
-  // captures triggers referencing mote_observation_key are already in sqlite_master.
-  store.db.prepare('UPDATE captures SET observation_key=NULL WHERE id=?').run(early.id);
+  // item triggers referencing mote_observation_key are already in sqlite_master.
+  store.db.prepare('UPDATE items SET observation_key=NULL WHERE id=?').run(early.id);
   store.db.exec(`
     DROP TRIGGER IF EXISTS memories_sort_at_insert;
     DROP TRIGGER IF EXISTS memories_sort_at_update;
     DROP INDEX IF EXISTS memories_sort_order;
     DROP INDEX IF EXISTS memories_status_sort_order;
+    DROP INDEX IF EXISTS memories_status_sort;
+    DROP INDEX IF EXISTS memories_materialized_status_sort;
+    DROP INDEX IF EXISTS memories_materialized_tier_kind;
     ALTER TABLE memories DROP COLUMN sort_at;
   `);
   const reopened = new EvidenceStore(directory);
   t.after(() => reopened.close());
-  const backfilled = reopened.db.prepare('SELECT observation_key FROM captures WHERE id=?').get(early.id) as {
+  const backfilled = reopened.db.prepare('SELECT observation_key FROM items WHERE id=?').get(early.id) as {
     observation_key: string | null;
   };
   assert.equal(backfilled.observation_key, keys.find(k => k.id === early.id)!.observation_key);
@@ -516,21 +519,22 @@ test('E2E: jobs_parent_grant_step and jobs_ancestors_covering eliminate full-tab
   );
   assert.ok(siblingPlan.includes('jobs_parent_grant_step'), `expected jobs_parent_grant_step index, got: ${siblingPlan}`);
 
-  // Verify the actual terminalPreparationParents join + sibling subquery use
-  // SEARCH ... USING INDEX jobs_parent_grant_step (unary + strips TEXT column affinity).
+  // Settlement starts from terminal semantic children. Each child looks up its
+  // parent by ID and any live siblings by the parent grant.
   const settlementPlan = planOf(
     store,
     `WITH candidates AS MATERIALIZED (
       SELECT child.id AS child_id, child.state AS child_state, child.payload_json AS child_payload, parent.id AS parent_id
-      FROM jobs parent
+      FROM jobs child
+      CROSS JOIN jobs parent ON parent.id=json_extract(child.payload_json,'$.parentGrant.stepId')
       JOIN memory_batches b ON b.id=parent.id
       JOIN memory_jobs j ON j.id=b.job_id
-      JOIN jobs child ON child.payload_json IS NOT NULL
-        AND json_extract(child.payload_json,'$.parentGrant.stepId')=+parent.id
-        AND child.state IN ('failed','succeeded')
-        AND child.pool='semantic'
-        AND child.kind='context-dag.semantic'
-      WHERE parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
+      WHERE child.pool='semantic' AND child.kind='context-dag.semantic'
+        AND child.state IN ('failed','succeeded') AND child.payload_json IS NOT NULL
+        AND json_extract(child.payload_json,'$.parentGrant.stepId') IS NOT NULL
+        AND json_extract(child.payload_json,'$.processor')='mote.coding-conversation-understanding'
+        AND json_extract(child.payload_json,'$.config.memoryPreparation')=1
+        AND parent.pool='memory.batch' AND parent.kind='memory.batch' AND parent.state='waiting' AND parent.available_at<=?
         AND parent.error IN ('semantic_processing_pending','background_model_authorization_required','interrupted')
     )
     SELECT DISTINCT c.parent_id AS id, c.child_state AS childState
@@ -543,9 +547,10 @@ test('E2E: jobs_parent_grant_step and jobs_ancestors_covering eliminate full-tab
         AND sibling.id!=c.child_id)`,
     Date.now(),
   );
-  assert.match(settlementPlan, /SEARCH child USING INDEX jobs_parent_grant_step/, `settlementPlan: ${settlementPlan}`);
+  assert.match(settlementPlan, /SEARCH child USING INDEX jobs_kind_state \(kind=\? AND state=\?\)/, `settlementPlan: ${settlementPlan}`);
   assert.match(settlementPlan, /SEARCH sibling USING INDEX jobs_parent_grant_step/, `settlementPlan: ${settlementPlan}`);
-  assert.doesNotMatch(settlementPlan, /jobs_kind_state|jobs_recovery_deadline/, `settlementPlan: ${settlementPlan}`);
+  assert.match(settlementPlan, /SEARCH parent USING INDEX .* \(id=\?\)/, `settlementPlan: ${settlementPlan}`);
+  assert.doesNotMatch(settlementPlan, /SCAN (?:child|sibling|parent)|jobs_recovery_deadline/, `settlementPlan: ${settlementPlan}`);
 
   const pendingPrepPlan = planOf(
     store,

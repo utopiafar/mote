@@ -165,22 +165,15 @@ test('a host-validated draft appears in its own answer card with the smallest ed
  await click(d,'查看将使用的范围',card);assert.deepEqual(writes,[{path:'/api/assistant/commands',body:{conversationId:id,turnId:'generated-turn',requestId:draft.requestId,expectedRevision:1,capability:'assistant.task.preview',goal:draft.goal,scope:draft.scope}}]);
 });
 
-test('context settings preserve the server conversation option and save the edited budget',async t=>{
- const {root,d}=await fixture(t),writes:{path:string;body:any}[]=[];
- let config={revision:1,domains:[{id:'conversations',effective:{multipleConversations:true,context:{historyRatio:0.5,lowWatermarkRatio:0.5,contextWindow:null,contextWindowSource:'conservative'}},saved:{},fields:[],status:'applied'}]};
+test('Ask keeps the scope picker and main thread without offering a separate context budget',async t=>{
+ const {root,d}=await fixture(t),reads:string[]=[];
  const base=api(),owner={...base,request:async(p:string,init?:RequestInit)=>{
-  if(p==='/api/configuration')return config;
-  if(p==='/api/configuration/conversations'&&init?.method==='PUT'){const body=JSON.parse(String(init.body));writes.push({path:p,body});config={revision:config.revision+1,domains:[{...config.domains[0],effective:body.value}]};return config;}
-  return base.request(p,init);
+  reads.push(p);return base.request(p,init);
  }} as Api;
- await view(root,owner);await options(d);await click(d,'上下文设置');
- const panel=dialog(d);assert.equal(panel.getAttribute('aria-label'),'上下文设置');
- assert.equal(panel.querySelector('input[type=checkbox]'),null);
- await field(d,'[role=dialog] input[type=number]','0.4');
- await click(d,'保存对话设置',panel);
- assert.equal(writes.some(item=>item.path==='/api/configuration/conversations'),true);
- const saved=writes.find(item=>item.path==='/api/configuration/conversations')!.body;
- assert.equal(saved.revision,1);assert.equal(saved.value.multipleConversations,true);assert.equal(saved.value.context.historyRatio,0.4);
+ await view(root,owner);await options(d);
+ assert.ok(d.querySelector('.chat-add select[aria-label="来源范围"]'));
+ assert.doesNotMatch(d.querySelector('.chat-add')!.textContent!,/上下文设置|历史预算比例|低水位比例|模型窗口/);
+ assert.equal(reads.includes('/api/configuration/conversations'),false);
  assert.equal([...d.querySelectorAll('button')].some(button=>button.textContent==='新对话'),false,'the page exposes only the main thread regardless of the server preference');
 });
 

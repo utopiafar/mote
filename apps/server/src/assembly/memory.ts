@@ -3,7 +3,8 @@ import {skillCatalog,codexContextCapacity} from '@mote/agent';
 import {assertMemoryRequestFits,httpMemoryRequestCapacity,memoryRequestUsage,type MemoryRequestCapacity} from '../memory-request-budget.js';
 import type {ServerRouteRegistry} from '../foundation.js';
 import type {QueryResult} from '@mote/shared';
-import {OPENCODE_GO_PROVIDER,type ModelSettings} from '@mote/shared/models';
+import {declaredContextWindow,queryModelBudget} from '../query-model-budget.js';
+import type {ModelSettings} from '@mote/shared/models';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {sha256,StoreError,type EvidenceStore as Store} from '../evidence-store.js';
 import type {ConnectionCredential} from '../connections.js';
@@ -169,16 +170,9 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   };
   const requestCapacity=(profileId?:string,modelOverride?:string):MemoryRequestCapacity|undefined=>{
     const settings=modelSettings.select('memory',profileId).settings;
-    if(settings.protocol==='codex-app-server')return nativeRequestCapacity(settings,modelOverride);
-    if(settings.protocol==='cli-plugin'){
-      const declaredContextWindow=settings.pluginInstanceId
-        ?cliRuntimeHost?.resolve(settings.pluginInstanceId)?.binding.driver.capabilities.contextWindow
-        :undefined;
-      return httpMemoryRequestCapacity({...settings,declaredContextWindow});
-    }
-    if(settings.provider===OPENCODE_GO_PROVIDER.id||settings.contextWindow!==undefined){
-      return httpMemoryRequestCapacity(settings);
-    }
+    return (settings.protocol==='codex-app-server'?nativeRequestCapacity(settings,modelOverride):undefined)??httpMemoryRequestCapacity({
+      ...settings,declaredContextWindow:declaredContextWindow(settings,cliRuntimeHost),
+    });
   };
   const nativeCapacityForRequest=(input:QueryInput):MemoryRequestCapacity|undefined=>{
     const settings=modelSettings.select('memory',input.modelProfileId).settings;
@@ -207,12 +201,9 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       const configuredWindow=settings.contextWindow;
       if(!resumedFromExtraction&&(configuredWindow===undefined||!withExtractionContext))return input;
       if(settings.protocol!=='codex-app-server')return input;
-      const capacity=nativeRequestCapacity({...settings,contextWindow:undefined},input.modelOverride);
-      if(!capacity)return input;
-      const modelBudget:QueryInput['modelBudget']=configuredWindow===undefined?input.modelBudget:{
-        contextWindow:Math.min(configuredWindow,input.modelBudget?.contextWindow??configuredWindow),
-        maxTokens:capacity.maxOutputTokens,historyRatio:0,lowWatermarkRatio:0.5,tokenCounting:'estimated',contextWindowSource:'configured',
-      };
+      if(!nativeRequestCapacity(settings,input.modelOverride))return input;
+      const modelBudget=input.modelBudget??(configuredWindow===undefined?undefined:
+        queryModelBudget({...settings,model:input.modelOverride??settings.model},cliRuntimeHost,'memory'));
       if(withExtractionContext){
         const candidate=modelBudget?{...withExtractionContext,modelBudget}:withExtractionContext;
         const reviewCapacity=nativeCapacityForRequest(candidate);

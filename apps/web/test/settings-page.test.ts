@@ -49,6 +49,50 @@ test('ST1-01 the settings landing groups destinations without sending a model pr
  await act(async()=>button(d,'后台处理').click());assert.equal(w.location.hash,'#/system/models?category=processing');
 });
 
+test('the optional HTTP context window appears only in advanced settings and the configured value summary',async t=>{
+ const {root,d}=await fixture(t,'#/system/models');
+ const view=modelView();view.settings.contextWindow=200000;
+ const api={request:async(path:string)=>path==='/api/model-settings'?view:{items:[]}} as Api;
+ await act(async()=>root.render(React.createElement(ModelSettingsEditor,{api,revision:1,onApplied:()=>{}})));
+ const inputs=d.querySelectorAll<HTMLInputElement>('input[aria-label="上下文窗口（tokens）"]');
+ assert.equal(inputs.length,1);const input=inputs[0];
+ assert.ok(input.closest('details.model-advanced'));
+ assert.deepEqual([input.type,input.required,input.min,input.max,input.step,input.placeholder,input.value],['number',false,'4096','10000000','1','留空自动检测','200000']);
+ assert.match(d.querySelector('.model-effective-settings')!.textContent!,/上下文窗口（tokens）200,000/);
+});
+
+test('saving a model profile shows localized validation errors without sending a PUT',async t=>{
+ const {root,d,w}=await fixture(t,'#/system/models');
+ const view=modelView();
+ view.profiles.push({id:'fixture',name:'Fixture',settings:view.settings});
+ let puts=0;
+ const api={request:async(path:string,init?:RequestInit)=>{
+  if(init?.method==='PUT')puts++;
+  return path==='/api/model-settings'?view:{items:[]};
+ }} as Api;
+ await act(async()=>root.render(React.createElement(ModelSettingsEditor,{api,revision:1,profileId:'fixture',onApplied:()=>{}})));
+ Object.assign(w.HTMLInputElement.prototype,{attachEvent(){},detachEvent(){}});
+ const edit=async(label:string,value:string)=>act(async()=>{
+  const input=d.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  input.focus();
+  Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value')!.set!.call(input,value);
+  input.dispatchEvent(new w.Event('input',{bubbles:true}));
+  input.dispatchEvent(new w.KeyboardEvent('keyup',{bubbles:true}));
+ });
+ const expectError=async(message:string)=>{
+  await act(async()=>button(d,'保存并应用').click());
+  assert.equal(d.querySelector('[role="alert"]')?.textContent,message);
+  assert.equal(puts,0);
+ };
+ for(const value of ['4095','160000.5']){
+  await edit('上下文窗口（tokens）',value);
+  await expectError('上下文窗口须为空，或为 4096–10000000 之间的整数。');
+ }
+ await edit('上下文窗口（tokens）','160000');
+ await edit('连接名称','');
+ await expectError('请填写连接名称。');
+});
+
 test('ST1-02 opening the model subpage probes with loading, a bounded failure and retry',async t=>{
  const {root,d}=await fixture(t,'#/system/models'),probes:{signal:AbortSignal|undefined}[]=[];let rejectFirst!:(error:unknown)=>void,resolveRetry!:(value:unknown)=>void;
  const first=new Promise((_,reject)=>{rejectFirst=reject;}),retry=new Promise(resolve=>{resolveRetry=resolve;});

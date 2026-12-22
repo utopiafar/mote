@@ -17,9 +17,8 @@ import {estimateSerializedTokens} from './models/context-budget.js';
 import {contextToolPayload} from './models/http-runner.js';
 import {estimateToolPayloadTokens} from './models/image-budget.js';
 import {resolveTaskBudget, validateModelOptions, type ModelTaskKind} from './models/provider-registry.js';
-import type {CliRuntimeBinding} from './runtime/cli/contracts.js';
+import {resolveCliPluginContextWindow, type CliRuntimeBinding} from './runtime/cli/contracts.js';
 import {CLI_RUNTIME_ID_PREFIX, cliRuntimeId, createCliImportAgent, createCliRuntimeProvider, prepareCliRun, type CliModelAdapter} from './runtime/cli/provider.js';
-import {CODEX_CONSERVATIVE_CONTEXT_WINDOW, codexContextCapacity} from './runtime/codex/launch.js';
 import {CODEX_RUNTIME_ID, createCodexRuntimeProvider, prepareCodexRun, type CodexModelAdapter} from './runtime/codex/provider.js';
 import {runtimeService, type RuntimeCapabilities, type RuntimeProvider, type RuntimeToolCall, type RuntimeToolDefinition} from './runtime/contracts.js';
 import {createDirectBinding, createDirectLease, createDirectScope, type DirectScope} from './runtime/direct-scope.js';
@@ -727,31 +726,25 @@ export class MoteAgentService extends Service {
           ? 'memory'
           : input.skill === 'personal-insight'
             ? 'insight'
-            : 'chat';
-        const configuredWindow = input.modelBudget?.contextWindowSource === 'configured'
-          ? input.modelBudget.contextWindow
-          : options.contextWindow;
-        const resolvedBudget = resolveTaskBudget({
-          protocol: selectedRuntime.id === CODEX_RUNTIME_ID ? 'codex-app-server' : selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX) ? 'cli-plugin' : options.protocol,
-          contextWindow: configuredWindow,
-          maxTokens: input.modelBudget?.maxTokens ?? options.maxTokens,
-          declaredContextWindow: selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX)
-            ? liveCliBinding?.driver.capabilities.contextWindow
-            : input.modelBudget?.contextWindowSource === 'known'
-              ? input.modelBudget.contextWindow
-              : undefined,
-          codexCapacity: selectedRuntime.id === CODEX_RUNTIME_ID
-            ? (codexContextCapacity(options.model ?? '', configuredWindow) ?? {
-                contextWindow: configuredWindow ?? CODEX_CONSERVATIVE_CONTEXT_WINDOW,
-                maxOutputTokens: input.modelBudget?.maxTokens ?? options.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS,
-              })
-            : undefined,
-          taskKind,
-        });
-        const window = resolvedBudget.contextWindow;
-        const outputReserve = resolvedBudget.outputReserve;
+            : input.executionLane === 'background' ? 'followup' : 'chat';
+        // Prepared requests pin the window and task reserve, including a
+        // plugin's instance override. Resolve only for direct or legacy calls.
+        const pinned = input.modelBudget;
+        const {contextWindow: window, outputReserve} = pinned?.outputReserve !== undefined
+          ? {contextWindow: pinned.contextWindow, outputReserve: pinned.outputReserve}
+          : resolveTaskBudget({
+              protocol: selectedRuntime.id === CODEX_RUNTIME_ID ? 'codex-app-server' : selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX) ? 'cli-plugin' : options.protocol,
+              model: options.model,
+              contextWindow: pinned?.contextWindow ?? options.contextWindow,
+              maxTokens: pinned?.maxTokens ?? options.maxTokens,
+              declaredContextWindow: resolveCliPluginContextWindow(liveCliBinding),
+              taskKind,
+            });
         const initialEstimate = estimateSerializedTokens({system, tools: definitions, prompt, outputSchema}).tokens;
-        if ((selectedRuntime.id === CODEX_RUNTIME_ID || selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX)) && initialEstimate + outputReserve > window) {
+        // Saved Assistant batches can predate the current packing policy.
+        const batch = taskKind === 'memory' || taskKind === 'insight' || (taskKind === 'followup' && input.traceContext?.batchId !== undefined);
+        const native = selectedRuntime.id === CODEX_RUNTIME_ID || selectedRuntime.id.startsWith(CLI_RUNTIME_ID_PREFIX);
+        if (batch && native && initialEstimate + outputReserve > window) {
           throw new AgentProviderError({category: 'permanent', code: 'processing_limit', executionStarted: false}, {source: 'runtime', stage: 'startup', code: 'contextWindowExceeded', modelId: options.model});
         }
 
@@ -923,7 +916,7 @@ export class MoteAgentService extends Service {
           else if (event.type === 'tools.ready') trace({type: 'bridge.ready', stage: 'starting', status: 'succeeded', payload: {tools: event.tools.length}});
         };
 
-        const modelValue = {...modelPort.value, contextWindow: window};
+        const modelValue = {...modelPort.value, contextWindow: window, outputReserve, taskKind};
         const model = Object.freeze({
           binding: modelPort.binding,
           signal: modelPort.signal,

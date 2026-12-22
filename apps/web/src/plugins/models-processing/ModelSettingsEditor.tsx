@@ -5,7 +5,7 @@ import { moteText, getLocale } from '@mote/shared/i18n';
 import { pageHash } from '@mote/shared';
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, ExternalLink, KeyRound, LoaderCircle, RotateCcw, Save, SlidersHorizontal, TestTube2 } from 'lucide-react';
-import { DEFAULT_MODEL_MAX_TOKENS, isLocalCliProtocol, MODEL_OUTPUT_BUDGETS, MODEL_PROVIDER_PRESETS, MODEL_REASONING_EFFORTS, normalizeCodexServiceTier, OPENCODE_GO_PROVIDER, type ModelSettingsView, type ModelTestResult } from '@mote/shared/models';
+import { DEFAULT_MODEL_MAX_TOKENS, MODEL_CONTEXT_WINDOW_LIMITS, isLocalCliProtocol, MODEL_OUTPUT_BUDGETS, MODEL_PROVIDER_PRESETS, MODEL_REASONING_EFFORTS, normalizeCodexServiceTier, OPENCODE_GO_PROVIDER, type ModelSettingsView, type ModelTestResult } from '@mote/shared/models';
 import { ApiError, errorMessage, type Api } from '../../api';
 import { createModelDraft, modelDraftChanged, modelSettingsRequest, retainedCredentialsNeedConfirmation, type CredentialAction, type ModelSettingsDraft } from './model-settings-form';
 import { codexReasoningChoices, type CatalogModel } from './model-reasoning';
@@ -125,7 +125,8 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
             const destinationChanged = 'provider' in patch || 'protocol' in patch || 'baseUrl' in patch || 'pluginInstanceId' in patch;
             const protocol = patch.protocol ?? previous.draft.protocol;
             const effort = patch.reasoningEffort ?? previous.draft.reasoningEffort;
-            return { ...previous, draft: { ...previous.draft, ...(destinationChanged ? { allowCredentialReuse: false } : {}), ...patch,
+            return { ...previous, draft: { ...previous.draft, ...(destinationChanged ? { allowCredentialReuse: false } : {}),
+                    ...(destinationChanged || ('model' in patch && patch.model !== previous.draft.model) ? { contextWindow: '' } : {}), ...patch,
                     ...(protocol !== 'codex-app-server' ? { serviceTier: 'default' } : {}),
                     ...(protocol !== 'cli-plugin' ? { pluginInstanceId: '' } : {}),
                     ...(!isLocalCliProtocol(protocol) && ['minimal', 'medium', 'xhigh', 'ultra'].includes(effort) ? { reasoningEffort: 'auto' } : {}) } };
@@ -161,6 +162,8 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
         }
         let body: unknown;
         try {
+            if (kind === 'save' && profileId !== undefined && !active.name.trim())
+                throw new Error(moteText("请填写连接名称。"));
             body = kind === 'restore' ? { revision: active.snapshot.revision } : { ...modelSettingsRequest(active.snapshot, active.draft), ...(kind === 'save' && profileId !== undefined ? { name: active.name.trim() } : {}) };
             if (kind === 'test' && !active.draft.model.trim())
                 throw new Error(moteText("填写模型名称后才能测试连接。"));
@@ -237,7 +240,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
       {error && <p className="notice error" role="alert">{error}</p>}
       {conflict && <button className="button subtle" disabled={busy} onClick={reread}><RotateCcw size={15}/>{moteText("重新读取并还原草稿")}</button>}
       {!active && !loading && <button className="button subtle" onClick={() => setReload(n => n + 1)}>{moteText("重新读取模型设置")}</button>}
-      {active && draft && <form onSubmit={e => { e.preventDefault(); void run('save'); }}>
+      {active && draft && <form noValidate onSubmit={e => { e.preventDefault(); void run('save'); }}>
         <fieldset className="model-settings-fields" disabled={busy}>
           <div className="preference-grid">
             {profileId !== undefined && <label className="preference-field">{moteText("连接名称")}<input aria-label={moteText("连接名称")} maxLength={100} required value={active.name} onChange={e => setState({ ...active, name: e.target.value })}/></label>}
@@ -293,6 +296,10 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
           {!localCli && <div className="preference-advanced">
             <div className="preference-grid"><label className="preference-field">{moteText("输出预算档位")}<select aria-label={moteText("输出预算档位")} value={!customBudget && MODEL_OUTPUT_BUDGETS.some(n => String(n) === draft.maxTokens) ? draft.maxTokens : 'custom'} onChange={e => { setCustomBudget(e.target.value === 'custom'); if (e.target.value !== 'custom')
                 change({ maxTokens: e.target.value }); }}>{MODEL_OUTPUT_BUDGETS.map(n => <option key={n} value={n}>{n.toLocaleString(getLocale())} tokens{n === DEFAULT_MODEL_MAX_TOKENS ? moteText(" · 默认") : ''}</option>)}<option value="custom">{moteText("自定义 · 在右侧填写")}</option></select><small>{moteText("常用默认 65,536；选择支持当前预算的模型。")}</small></label><label className="preference-field">{moteText("最大输出 token 数")}<input aria-label={moteText("输出 token 上限")} type="number" min={1} max={128000} value={draft.maxTokens} onChange={e => change({ maxTokens: e.target.value })}/><small>{moteText("1–128000。单次响应 token 上限，包含服务商计入的推理内容。")}</small></label></div>
+            <label className="preference-field">{moteText("上下文窗口（tokens）")}
+              <input aria-label={moteText("上下文窗口（tokens）")} type="number" {...MODEL_CONTEXT_WINDOW_LIMITS}
+                placeholder={moteText("留空自动检测")} value={draft.contextWindow} onChange={e => change({ contextWindow: e.target.value })}/>
+            </label>
             <label className="preference-toggle"><span><strong>{moteText("允许本机模型免密访问")}</strong><small>{moteText("只适用于回环地址；容器中的“本机”指容器本身。")}</small></span><input type="checkbox" role="switch" checked={draft.allowUnauthenticatedLocal} onChange={e => change({ allowUnauthenticatedLocal: e.target.checked })}/></label>
             <div className="model-advanced-block">{credentialChoice('headersAction', moteText("自定义请求头操作"), active.snapshot.settings.headersConfigured)}{draft.headersAction === 'replace' && <label className="preference-field">{moteText("自定义请求头 JSON")}<textarea aria-label={moteText("自定义请求头 JSON")} rows={5} autoComplete="off" spellCheck={false} value={draft.headers} onChange={e => change({ headers: e.target.value })} placeholder={'{"X-Custom-Header": "value"}'}/><small>{moteText("名称与值均为字符串；整体替换。已有值不会读取或回显。")}</small></label>}</div>
             <div className="model-advanced-block">{credentialChoice('extraBodyAction', moteText("高级请求参数操作"), active.snapshot.settings.extraBodyConfigured)}{draft.extraBodyAction === 'replace' && <label className="preference-field">{moteText("高级请求参数 JSON")}<textarea aria-label={moteText("高级请求参数 JSON")} rows={6} autoComplete="off" spellCheck={false} value={draft.extraBody} onChange={e => change({ extraBody: e.target.value })} placeholder={'{"temperature": 0.7}'}/><small>{moteText("JSON 整体替换。系统管理必需字段，已有值不回显。")}</small></label>}</div>
@@ -316,6 +323,7 @@ export function ModelSettingsEditor({ api, revision, onApplied, profileId, initi
                 [moteText("服务"), saved.protocol === 'cli-plugin' ? (cliRuntimes.find(item => item.instanceId === saved.pluginInstanceId)?.name || saved.pluginInstanceId || moteText("本机 CLI 插件")) : (MODEL_PROVIDER_PRESETS.find(p => p.id === saved.provider)?.name || saved.provider)], [moteText("模型"), saved.model || moteText("未设置（问答与模型回顾关闭）")],
                 [moteText("协议"), moteText(protocolNames[saved.protocol])], [moteText("服务地址"), saved.baseUrl], [moteText("推理强度"), moteText(reasoningNames[saved.reasoningEffort])],
                 ...(saved.protocol === 'codex-app-server' ? [[moteText("速度模式"), saved.serviceTier === 'fast' ? 'Fast' : 'Standard']] : []),
+                ...(saved.contextWindow ? [[moteText("上下文窗口（tokens）"), saved.contextWindow.toLocaleString(getLocale())]] : []),
                 [moteText("输出上限 / 超时"), saved.protocol === 'codex-app-server' ? moteText("Codex 管理输出；Agent 总运行超时 {0}", saved.agentTimeoutMs === null ? moteText("未设置") : saved.agentTimeoutMs / 1000 + ' 秒') : saved.protocol === 'cli-plugin' ? moteText("本机 CLI 管理输出；Agent 总运行超时 {0}", saved.agentTimeoutMs === null ? moteText("未设置") : saved.agentTimeoutMs / 1000 + ' 秒') : moteText("{0}；单次模型请求 {1} 秒；Agent 总运行 {2} 秒", saved.maxTokens + ' tokens', saved.modelRequestTimeoutMs === null ? moteText("未设置") : saved.modelRequestTimeoutMs / 1000, saved.agentTimeoutMs === null ? moteText("未设置") : saved.agentTimeoutMs / 1000)],
                 ['API key', saved.apiKeyConfigured ? moteText("已配置") : moteText("未配置")], [moteText("自定义请求头"), saved.headersConfigured ? moteText("已配置") : moteText("未配置")], [moteText("高级请求参数"), saved.extraBodyConfigured ? moteText("已配置") : moteText("未配置")],
             ] as const).map(([label, value]) => <div className="effective-field" key={label}><div><strong>{label}</strong></div><div>{value}</div></div>)}
