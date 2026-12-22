@@ -242,7 +242,7 @@ class ConnectionInstrumentedTest {
             connectThroughRuntime(client, first)
             waitUntil { ConnectionGuard.sync { true } == true }; stopUploads()
             assertEquals("owner", client.test()); assertEquals(deviceId, settings.deviceId)
-            val config = settings.read().copy(wifiOnly = false, diagnosticsEnabled = false, syncMode = "manual"); settings.save(config)
+            val config = settings.read().copy(networkPolicy = SyncNetworkPolicy.ANY_NETWORK, diagnosticsEnabled = false, syncMode = "manual"); settings.save(config)
             val credential = context.getSharedPreferences("connection", 0).getString("credentialId", "")!!
             assertEquals(410, HttpJson.post("$server/api/connections/redeem", JSONObject().put("code", first.code).put("deviceId", deviceId).put("deviceName", "合成").put("platform", "android")).first)
             assertEquals(200, HttpJson.get("$server/api/configuration", config.token).first)

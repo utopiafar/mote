@@ -263,7 +263,7 @@ class SecondaryScreensInstrumentedTest {
     @Test fun generatedCentralCheckReplayAndHistoryKeepMissingDeletedAndConflictStatesDistinct() = fixture {
         assumeTrue(InstrumentationRegistry.getArguments().getString("nativeCentralFixture")=="true")
         val origin="http://127.0.0.1:47883";val token="generated-native-central-owner-token-123456"
-        val settings=Settings(context);settings.save(settings.read().copy(server=origin,token=token,debugHttp=true,syncPaused=false,syncMode="manual",wifiOnly=false,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true)
+        val settings=Settings(context);settings.save(settings.read().copy(server=origin,token=token,debugHttp=true,syncPaused=false,syncMode="manual",networkPolicy = SyncNetworkPolicy.ANY_NETWORK,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true)
         val api=CentralClient(origin,token)
         fun note(label:String)=org.json.JSONObject().put("id",java.util.UUID.randomUUID().toString()).put("deviceId",settings.deviceId).put("deviceName","Generated recovery phone").put("platform","android").put("source","note").put("capturedAt",java.time.Instant.now().toString()).put("durationMs",0).put("ocrText",label).put("privacy",org.json.JSONObject().put("excluded",false))
         val present=note("Generated recovery already present");val missing=note("Generated recovery missing");val deleted=note("Generated recovery owner deleted");val conflict=note("Generated recovery local conflict")

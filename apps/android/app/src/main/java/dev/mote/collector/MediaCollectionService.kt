@@ -315,7 +315,7 @@ class MediaCollectionService : NotificationListenerService() {
             "enabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled",
             "screenCollectionEnabled", "mediaCollectionEnabled", "metadataEnabled",
             "appCollectionRules", "excluded", "chargingOnly", "batteryPauseBelowPct",
-            "server", "token", "syncMode", "wifiOnly", "policyMigrationVersion",
+            "server", "token", "syncMode", "networkPolicy", "policyMigrationVersion",
             "notificationScopeMode", "notificationPackages", "notificationContentLevel",
             "mediaScopeMode", "mediaPackages", "mediaContentLevel"
         )

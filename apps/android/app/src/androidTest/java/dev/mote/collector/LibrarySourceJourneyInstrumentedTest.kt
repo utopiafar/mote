@@ -39,7 +39,7 @@ class LibrarySourceJourneyInstrumentedTest {
     @Test fun actualFileUploadVersionsMaterialReadDenialAndNativeRestore() {
         guard(); val keysFile=keys(); check(!keysFile.exists()) { "Use a fresh generatedFixtureRunId for a Library upload phase." }; val args=InstrumentationRegistry.getArguments(); val api=api(); val settings=Settings(context)
         context.localSources().sources().filter { it.id.startsWith("generated-b1-") }.forEach { context.fileArchives().remove(it.id); context.localSources().remove(it.id) }
-        val config=settings.read().copy(server=args.getString("uiJourneyServer")!!,token=args.getString("uiJourneyToken")!!,wifiOnly=false,syncPaused=false,syncMode="manual",authSignedOut=false,authExpiresAt=0,authProcess="",debugHttp=true)
+        val config=settings.read().copy(server=args.getString("uiJourneyServer")!!,token=args.getString("uiJourneyToken")!!,networkPolicy = SyncNetworkPolicy.ANY_NETWORK,syncPaused=false,syncMode="manual",authSignedOut=false,authExpiresAt=0,authProcess="",debugHttp=true)
         settings.save(config,confirmCentralEndpoint=true); MoteI18n.select(context,"zh-CN")
         api.post("/api/fixture/library-denial",JSONObject().put("mode","none"))
         val source=LocalSource(id="generated-b1-"+System.nanoTime(),name="Generated B1 file",kind="local-files",uri="content://generated/b1.txt",retention="archive",tree=false,syncContinuously=false,allowRead=true)

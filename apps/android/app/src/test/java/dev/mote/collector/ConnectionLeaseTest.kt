@@ -33,7 +33,7 @@ class ConnectionLeaseTest {
         transport = DurableTransportPlugin.start(app, app.pluginHost)
     }
     @After fun closeStores() { if (::transport.isInitialized) transport.close(); app.pluginHost.quit() }
-    private fun connection(settings: Settings, origin: String) = settings.read().copy(server = origin, token = "generated-${"x".repeat(40)}", wifiOnly = false, syncMode = "manual")
+    private fun connection(settings: Settings, origin: String) = settings.read().copy(server = origin, token = "generated-${"x".repeat(40)}", networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
 
     @Test fun returningToTheSameNodeDoesNotReviveOldCallbacksAndDelayedSummaryKeepsTheActualAckOrigin() {
         val settings = Settings(app); val a = "https://generated-a.invalid"; val b = "https://generated-b.invalid"
@@ -67,6 +67,24 @@ class ConnectionLeaseTest {
         assertTrue(settings.hasPendingData())
         assertThrows(IllegalArgumentException::class.java) { settings.save(connection(settings, "https://generated-b.invalid")) }
         assertEquals(a, settings.read().server); assertTrue(audio.isFile); assertTrue(store.sessions().single().quarantined)
+    }
+
+    @Test fun existingProfilesMigrateTheirNetworkChoiceWithoutResettingCredentials() {
+        val settings = Settings(app)
+        assertEquals(SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI, settings.read().networkPolicy)
+        val existing = connection(settings, "https://generated.invalid")
+        settings.save(existing)
+        val prefs = app.getSharedPreferences("mote", 0)
+        for ((old, expected) in listOf(true to SyncNetworkPolicy.WIFI_ONLY, false to SyncNetworkPolicy.ANY_NETWORK)) {
+            assertTrue(prefs.edit().remove("networkPolicy").putBoolean("wifiOnly", old).commit())
+            val restored = Settings(app).read()
+            assertEquals(expected, restored.networkPolicy)
+            assertEquals(existing.token, restored.connectionToken())
+            assertFalse(prefs.contains("wifiOnly"))
+            assertEquals(expected.wire, prefs.getString("networkPolicy", null))
+        }
+        assertTrue(prefs.edit().remove("networkPolicy").commit())
+        assertThrows(IllegalStateException::class.java) { Settings(app).read() }
     }
 
     @Test fun obsoletePreferenceQuotasCannotRestoreAutomaticCollectionPermissions() {

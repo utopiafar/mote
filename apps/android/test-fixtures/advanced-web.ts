@@ -7,6 +7,7 @@ import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildApp} from '../../server/src/app.js';
 import {sha256} from '../../server/src/evidence-store.js';
+import {writeFileTranscriptChunks} from '../../server/src/file-transcript-chunks.js';
 import {consumeAdvancedTargets,type AdvancedContractOutput} from '../../web/test/advanced-web-contract.js';
 
 // Actual Central ticket HTTP -> production Kotlin handoff -> actual Web
@@ -26,9 +27,14 @@ try{
  const bytes=Buffer.alloc(44+160);bytes.write('RIFF');bytes.writeUInt32LE(bytes.length-8,4);bytes.write('WAVEfmt ',8);bytes.writeUInt32LE(16,16);bytes.writeUInt16LE(1,20);bytes.writeUInt16LE(1,22);bytes.writeUInt32LE(8000,24);bytes.writeUInt32LE(16000,28);bytes.writeUInt16LE(2,32);bytes.writeUInt16LE(16,34);bytes.write('data',36);bytes.writeUInt32LE(160,40);
  const upload=node.files.begin({sourceId:'generated-advanced-recording',item:{externalId:'generated.wav',revision:'1',observedAt:when,kind:'file',layer:'original',mimeType:'audio/wav',title:'Generated advanced recording.wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});node.files.part(upload.uploadId,0,bytes,()=>{});const id=(await node.files.commit(upload.uploadId,()=>{})).id;
  const raw=randomUUID(),dialogue=randomUUID(),diarization=randomUUID(),segments=[{startMs:0,endMs:5,text:'Generated current recording',speaker:'SPEAKER_0'},{startMs:5,endMs:10,text:'Generated second speaker',speaker:'SPEAKER_1'}];
- for(const [artifact,kind,value]of [[raw,'transcript',{complete:true,transcript:{durationMs:10,segments:segments.map(value=>({...value,text:'Generated raw recording'}))}}],[dialogue,'dialogue',{complete:true,transcript:{durationMs:10,segments},inputArtifacts:[raw]}],[diarization,'diarization',{durationMs:10,segments:segments.map(({startMs,endMs,speaker})=>({startMs,endMs,speaker})),samples:[{speaker:'SPEAKER_0'},{speaker:'SPEAKER_1'}],warnings:[],observedSpeakers:2}]] as const)node.store.db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifact,id,kind,when,'generated-controlled-ASR',JSON.stringify(value));
- for(const [index,segment]of segments.entries())node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata,ordinal) VALUES(?,?,?,?,?,?,?,?)').run(randomUUID(),dialogue,id,segment.startMs,segment.endMs,segment.text,JSON.stringify({speaker:segment.speaker}),index);
- for(const speaker of ['SPEAKER_0','SPEAKER_1'])node.files.saveAsset(diarization,'speaker_samples/'+speaker+'.wav','audio/wav',bytes);node.store.db.prepare("UPDATE file_jobs SET state='succeeded',summary_state='skipped',error=NULL WHERE capture_id=?").run(id);
+ for(const [artifact,kind,value]of [[raw,'transcript',{complete:true,transcript:{durationMs:10,segments:segments.map(value=>({...value,text:'Generated raw recording'}))}}],[dialogue,'dialogue',{complete:true,transcript:{durationMs:10,segments},inputArtifacts:[raw]}],[diarization,'diarization',{durationMs:10,segments:segments.map(({startMs,endMs,speaker})=>({startMs,endMs,speaker})),samples:[{speaker:'SPEAKER_0'},{speaker:'SPEAKER_1'}],warnings:[],observedSpeakers:2}]] as const){
+  node.store.db.prepare(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+   VALUES(?,?,'file_artifact',?,'generated-controlled-ASR',?,1,?,?)`).run(artifact,id,kind,JSON.stringify(value),when,when);
+ }
+ writeFileTranscriptChunks(node.store,id,dialogue,{durationMs:10,segments},{kind:'dialogue'});
+ for(const speaker of ['SPEAKER_0','SPEAKER_1'])node.files.saveAsset(diarization,'speaker_samples/'+speaker+'.wav','audio/wav',bytes);
+ node.store.db.prepare(`UPDATE pipeline_work_queue SET revision='succeeded',content_text='skipped',
+  metadata_json=json_set(metadata_json,'$.error',null) WHERE item_id=? AND kind='file_job'`).run(id);
  const settings=node.processing.view(),archive=settings.policy.profiles.find(value=>value.processorId==='archive');assert.ok(archive);
  const configured=await node.app.inject({method:'PUT',url:'/api/file-processing',headers:{authorization:'Bearer '+token},payload:{revision:settings.revision,settings:settings.settings,policy:{...settings.policy,rules:[{type:'audio/*',profileId:archive.id},{type:'image/*',profileId:archive.id},...settings.policy.rules.filter(value=>value.sourceId||!['audio/*','image/*'].includes(value.type))]}}});assert.equal(configured.statusCode,200,configured.body);
  const authority=structuredClone(node.modelAuthorization.view()),policy=structuredClone(node.processing.view()),selection=node.pluginCenter.buildView('local-image').desired,output=join(directory,'kotlin-targets.json');

@@ -54,7 +54,7 @@ class SourceContextTransportInstrumentedTest {
         var remoteDescription = ""
         var fixtureError: Throwable? = null
         val config = old.copy(server = "http://127.0.0.1:${server.localPort}", token = "generated-source-context-owner-token-1234567890", debugHttp = true,
-            syncMode = "manual", syncPaused = false, wifiOnly = false, syncChargingOnly = false, syncBatteryNotLow = false, metadataEnabled = false)
+            syncMode = "manual", syncPaused = false, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncChargingOnly = false, syncBatteryNotLow = false, metadataEnabled = false)
         fun snapshot() = JSONObject().put("sourceId", source.id).put("version", version.get()).put("description", remoteDescription)
             .apply { if (version.get() > 0) put("fingerprint", "a".repeat(64)) }
         val manager = WorkManager.getInstance(context)

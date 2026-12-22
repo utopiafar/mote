@@ -13,7 +13,9 @@ adb -s <dedicated-device-serial> install -r apps/android/app/build/outputs/apk/d
 
 `debug` is the automation package `dev.mote.collector.test`; `development` is Mote Dev (`dev.mote.collector.dev`); `release` is `dev.mote.collector`. Build Dev with `:app:assembleDevelopment`. UIDs, identities, settings, drafts, permissions and WorkManager state are separate. Dev credentials use private files; Prod uses Keystore. Do not clear or uninstall a daily app to switch environments.
 
-Dev initially targets `http://127.0.0.1:47842` after explicit configuration. A dedicated emulator can use `adb -s <serial> reverse tcp:47842 tcp:47842`. Phone localhost is the phone. Production connections require HTTPS; see [connections](connections.md).
+Dev initially targets `http://127.0.0.1:47842` after explicit configuration. A dedicated emulator can use `adb -s <serial> reverse tcp:47842 tcp:47842`. Phone localhost is the phone. Production requires HTTPS for the configured Central URL. See [connections](connections.md).
+
+On Wi-Fi, Android asks the configured Central for private IPv4 endpoints. An owner-authorized response can enable a direct HTTP route after an anonymous health check. The check confirms reachability only. Use this with trusted Wi-Fi because local HTTP carries bearer credentials and content in cleartext. Leaving Wi-Fi or losing the local route returns sync to the configured address. A failed address waits 60 seconds before another probe. Pairing and login stay on the configured address.
 
 ## Capture and system entries
 
@@ -44,6 +46,10 @@ Files and folders use the Storage Access Framework with stable versions, one-tim
 Screenshots, saved records and completed meeting recordings remain local after upload confirmation. ACKs mark the exact version as uploaded without automatically resending it, deleting its original or starting a retention deadline. There is no aggregate byte/count storage quota or uploaded-retention setting. Request, codec, scan and receipt-page resource budgets still apply; actual write failures preserve earlier records and unconfirmed inputs. The local ZIP backup includes capture records, their upload state and associated images. Source files, record attachments and meeting WAV files need separate backup.
 
 Source edits persistently quarantine pending versions outside the current URI, extension, exclusion or privacy representation. Unknown legacy admission facts are held too. Pending input that remains allowed under unchanged privacy can resume; widening later never revives quarantined versions. A fresh authorized scan creates a new admission/revision and preserves the held bytes. Each request and local ACK/spool release checks its connection generation and source lease, so returning A→B→A cannot revive a stale callback. Pending, in-flight and quarantined meeting audio participates in connection pinning. Local byte removal and permission-checked Central readback are separate future workflows.
+
+The default network policy sends text on any connected network and holds media, attachments and files for unmetered Wi-Fi. The other options send everything on unmetered Wi-Fi or everything on any connected network. Manual sending respects the same restrictions. Upgrading preserves the previous Wi-Fi preference.
+
+Assistant notification checks run on foreground entry and on successful heartbeats while visible, at most once per minute. They use no upload slots. Android expires the displayed notification at the end of its delivery window.
 
 The four sending modes share [collection policy](collection-and-sync.md). WorkManager applies network, battery and charging constraints. Doze/OEM restrictions may delay execution, and force-stop cannot promise background continuation. Retry preserves UUIDs, bytes and timestamps; HTTP success without a matching ACK is not completion.
 

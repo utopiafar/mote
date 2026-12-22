@@ -145,7 +145,7 @@ class ItemUploadFlowInstrumentedTest {
         check(!marker.exists()) { "Use a fresh generatedFixtureRunId and a clean debug app for the item upload phase." }
         val settings=Settings(context); val base="http://127.0.0.1:47890"; val token="generated-item-history-fixture-token"
         settings.saveConnection(base,token,"Generated history fixture",true)
-        settings.save(settings.read().copy(wifiOnly=false,chargingOnly=false,syncMode="manual"))
+        settings.save(settings.read().copy(networkPolicy = SyncNetworkPolicy.ANY_NETWORK,chargingOnly=false,syncMode="manual"))
         val config=settings.read(); val source=LocalSource(name="Generated history source",kind="local-files",uri="content://generated/history",tree=false,retention="archive",syncContinuously=false)
         val sourceStore=context.localSources(); sourceStore.save(source)
         assertEquals(200,HttpJson.post("$base/api/sources",source.registration(settings.deviceId),token).first)

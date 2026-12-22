@@ -56,7 +56,7 @@ class SyncSourceScanPauseInstrumentedTest {
         try {
             cancel()
             val config = settings.read().copy(server = "http://127.0.0.1:47843", token = "generated-android-node-token-1234567890", debugHttp = true,
-                authSignedOut = false, authExpiresAt = 0, authProcess = "", syncPaused = false, syncMode = "manual", wifiOnly = false)
+                authSignedOut = false, authExpiresAt = 0, authProcess = "", syncPaused = false, syncMode = "manual", networkPolicy = SyncNetworkPolicy.ANY_NETWORK)
             settings.save(config, confirmCentralEndpoint = true); settings.syncRequestRejected(false)
             context.localSources().save(source)
             val request = OneTimeWorkRequestBuilder<SourceScanWorker>().setInputData(workDataOf("manual" to true, "syncExplicit" to true, "sourceId" to source.id)).build()

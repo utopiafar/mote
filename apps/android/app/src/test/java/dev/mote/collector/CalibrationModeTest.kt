@@ -81,7 +81,7 @@ class CalibrationModeTest {
 }
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = android.app.Application::class)
+@Config(sdk = [34], application = android.app.Application::class, shadows = [AssistantHostSecretBoxShadow::class])
 class CalibrationSampleStoreTest {
     @Test @Config(sdk = [29]) fun freshAndroid10SettingsSelectCompatibleProjection() {
         val config = Settings(org.robolectric.RuntimeEnvironment.getApplication()).read()

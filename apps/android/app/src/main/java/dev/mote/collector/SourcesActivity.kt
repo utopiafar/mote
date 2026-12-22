@@ -246,21 +246,18 @@ class SourcesActivity : MoteActivity() {
             files = snapshots.filter { it.source.kind == "local-files" }.map(::facts),
             calendars = snapshots.filter { it.source.kind == "local-calendar" }.map(::facts),
             albums = albumSources.map(::facts))
-        val sendState = when {
-            UploadHistoryRecovery.unavailable -> "error"
-            local.error != null || (local.active?.blocked ?: 0) > 0 -> "blocked"
-            else -> settings.syncState()
-        }
-        val send = CaptureSyncPresentation.send(config.server, config.hasSyncConnection(), config.syncPaused, sendState,
-            local.pending, settings.lastAcknowledgedAt())
+        val facts = PhoneSyncPresentation.readFacts(this, local)
+        val send = CaptureSyncPresentation.send(facts.server, facts.connected, facts.sendPaused,
+            if (facts.historyUnavailable) "blocked" else facts.syncState, facts.pending, facts.lastAcknowledgedAt,
+            manual = facts.manual, offline = facts.offline)
         val storageBytes = local.active?.diskBytes?.plus(local.quarantine?.diskBytes ?: 0)
         val configOverview = CaptureSyncPresentation.configOverview(
             config = config,
             oemFamily = OemKeepAliveGuide.detect(),
             missingPermissionCount = missingPermissions,
         )
-        val phoneSync = PhoneSyncPresentation.project(PhoneSyncPresentation.readFacts(this, local))
-        return Overview(rows, send, phoneSync, CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.wifiOnly),
+        val phoneSync = PhoneSyncPresentation.project(facts)
+        return Overview(rows, send, phoneSync, CaptureSyncPresentation.sendMethodLabel(config.syncMode, config.networkPolicy),
             config.syncPaused, CaptureSyncPresentation.storageLabel(storageBytes),
             ManageMenu.state(settings.enabled, config.screenCollectionEnabled, screenLive, config.syncPaused),
             configOverview)
@@ -393,7 +390,8 @@ class SourcesActivity : MoteActivity() {
     }
 
     private fun sendAction(send: CaptureSyncPresentation.SendView) = when (send.state) {
-        CaptureSyncPresentation.SendState.PENDING -> requestSyncNow()
+        CaptureSyncPresentation.SendState.PENDING, CaptureSyncPresentation.SendState.RETRYING -> requestSyncNow()
+        CaptureSyncPresentation.SendState.ATTENTION -> startActivity(Intent(this, SyncQueueActivity::class.java))
         else -> openMoteLocalPage("CONNECTION")
     }
 
@@ -493,8 +491,12 @@ class SourcesActivity : MoteActivity() {
             hint = getString(R.string.sync_batch_range)
         })
         form.addView(intervalLabel); form.addView(interval); form.addView(batchLabel); form.addView(batch)
-        val wifi = CheckBox(this).apply { text = MoteI18n.text("仅非计费 Wi-Fi"); isChecked = config.wifiOnly; minHeight = moteDp(44) }
-        form.addView(wifi)
+        val policyLabel = TextView(this).apply { text = MoteI18n.text("同步网络") }
+        val policyGroup = RadioGroup(this)
+        SyncNetworkPolicy.entries.forEachIndexed { index, policy ->
+            policyGroup.addView(RadioButton(this).apply { id = modes.size + index; text = CaptureSyncPresentation.networkPolicyLabel(policy); isChecked = policy == config.networkPolicy; minHeight = moteDp(44) })
+        }
+        form.addView(policyLabel); form.addView(policyGroup)
         fun refreshFields() {
             val mode = modes[modeGroup.checkedRadioButtonId.coerceAtLeast(0)]
             val timed = mode in setOf("interval", "batch")
@@ -506,14 +508,14 @@ class SourcesActivity : MoteActivity() {
         val dialog = MoteDialogBuilder(this).setTitle(MoteI18n.text("发送方式")).setView(form)
             .setNegativeButton(MoteI18n.text("取消"), null).setPositiveButton(MoteI18n.text("保存"), null).create()
         dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (task.busy || modeGroup.checkedRadioButtonId < 0) return@setOnClickListener
+            if (task.busy || modeGroup.checkedRadioButtonId < 0 || policyGroup.checkedRadioButtonId < 0) return@setOnClickListener
             try {
                 val mode = modes[modeGroup.checkedRadioButtonId]
                 val intervalMinutes = interval.text.toString().toInt(); val batchSize = batch.text.toString().toInt()
                 SyncPolicy(mode, intervalMinutes, batchSize).validate()
-                val wifiOnly = wifi.isChecked
+                val policy = SyncNetworkPolicy.entries[policyGroup.checkedRadioButtonId - modes.size]
                 task.start(MoteI18n.text("正在保存发送设置…"), statusProgress(read = false), {
-                    SendPauseControl.setSendMethod(applicationContext, mode, intervalMinutes, batchSize, wifiOnly)
+                    SendPauseControl.setSendMethod(applicationContext, mode, intervalMinutes, batchSize, policy)
                 }) { result ->
                     result.onSuccess { dialog.dismiss() }.onFailure { toast(it.message ?: MoteI18n.text("操作失败，重试")) }
                     render()

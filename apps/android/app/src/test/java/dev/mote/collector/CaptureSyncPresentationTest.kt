@@ -38,13 +38,46 @@ class CaptureSyncPresentationTest {
         assertNull(view.actionLabel)
     }
 
-    @Test fun invalidCredentialsAndSendErrorsAskForReconnect() {
-        for (view in listOf(send(connected = false), send(state = "error"), send(state = "blocked"))) {
-            assertEquals(CaptureSyncPresentation.SendState.RECONNECT, view.state)
-            assertEquals("需要重新连接", view.text)
-            assertTrue(view.warn)
-            assertEquals("连接", view.actionLabel)
-        }
+    @Test fun onlyDisconnectionAsksForReconnect() {
+        val view = send(connected = false)
+        assertEquals(CaptureSyncPresentation.SendState.RECONNECT, view.state)
+        assertEquals("需要重新连接", view.text)
+        assertTrue(view.warn)
+        assertEquals("连接", view.actionLabel)
+    }
+
+    @Test fun transientSendErrorsStayConnectedAndRetryCalmly() {
+        val view = send(state = "error")
+        assertEquals(CaptureSyncPresentation.SendState.RETRYING, view.state)
+        assertEquals("等待网络或服务恢复，稍后自动重试", view.text)
+        assertFalse(view.warn)
+        assertEquals("立即发送", view.actionLabel)
+    }
+
+    @Test fun offlineKeepsSendAvailableEvenWhenNoRecordIsPending() {
+        val view = CaptureSyncPresentation.send(server, true, false, "waiting", 0, null, offline = true)
+        assertEquals(CaptureSyncPresentation.SendState.RETRYING, view.state)
+        assertEquals("立即发送", view.actionLabel)
+        assertFalse(view.warn)
+        assertTrue(view.text.contains("稍后自动重试"))
+    }
+
+    @Test fun manualErrorsOfferSendWithoutPromisingAnAutomaticRetry() {
+        val view = CaptureSyncPresentation.send(server, true, false, "error", 3, null, manual = true)
+        assertEquals(CaptureSyncPresentation.SendState.RETRYING, view.state)
+        assertEquals("立即发送", view.actionLabel)
+        assertFalse(view.text.contains("自动"))
+        assertFalse(view.warn)
+        assertEquals(CaptureSyncPresentation.SendState.PAUSED, send(paused = true, state = "error").state)
+        assertEquals(CaptureSyncPresentation.SendState.RECONNECT, send(connected = false, state = "error").state)
+    }
+
+    @Test fun blockedSendsNeedAttentionWithoutReconnect() {
+        val view = send(state = "blocked")
+        assertEquals(CaptureSyncPresentation.SendState.ATTENTION, view.state)
+        assertEquals("发送需要处理", view.text)
+        assertTrue(view.warn)
+        assertEquals("处理", view.actionLabel)
     }
 
     @Test fun aNeverConfiguredCentralStaysLocalWithoutAnAction() {
@@ -66,13 +99,20 @@ class CaptureSyncPresentationTest {
         assertEquals("尚未连接", CaptureSyncPresentation.host("  "))
     }
 
-    @Test fun sendMethodSummarizesWifiOnlyOrTheSyncMode() {
-        assertEquals("仅 Wi-Fi", CaptureSyncPresentation.sendMethodLabel("realtime", wifiOnly = true))
-        assertEquals("仅 Wi-Fi", CaptureSyncPresentation.sendMethodLabel("batch", wifiOnly = true))
-        assertEquals("仅手动发送", CaptureSyncPresentation.sendMethodLabel("manual", wifiOnly = false))
-        assertEquals("有新内容时发送", CaptureSyncPresentation.sendMethodLabel("realtime", wifiOnly = false))
+    @Test fun sendMethodSummarizesTheNetworkPolicyTier() {
+        assertEquals("仅 Wi-Fi", CaptureSyncPresentation.sendMethodLabel("realtime", SyncNetworkPolicy.WIFI_ONLY))
+        assertEquals("仅 Wi-Fi", CaptureSyncPresentation.sendMethodLabel("batch", SyncNetworkPolicy.WIFI_ONLY))
+        assertEquals("仅手动发送", CaptureSyncPresentation.sendMethodLabel("manual", SyncNetworkPolicy.ANY_NETWORK))
+        assertEquals("有新内容时发送", CaptureSyncPresentation.sendMethodLabel("realtime", SyncNetworkPolicy.ANY_NETWORK))
+        assertEquals("有新内容时发送 · 媒体和文件仅 Wi-Fi", CaptureSyncPresentation.sendMethodLabel("realtime", SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI))
         assertEquals("有新内容时发送", CaptureSyncPresentation.syncModeLabel("realtime"))
         assertEquals("定时发送", CaptureSyncPresentation.syncModeLabel("interval"))
+    }
+
+    @Test fun networkPolicyTierCaptions() {
+        assertEquals("仅 Wi-Fi", CaptureSyncPresentation.networkPolicyLabel(SyncNetworkPolicy.WIFI_ONLY))
+        assertEquals("文字随时传 · 媒体和文件仅 Wi-Fi", CaptureSyncPresentation.networkPolicyLabel(SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI))
+        assertEquals("任意网络", CaptureSyncPresentation.networkPolicyLabel(SyncNetworkPolicy.ANY_NETWORK))
     }
 
     private fun sources(

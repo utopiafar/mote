@@ -54,6 +54,7 @@ class SourceUploadWorker(context: Context, params: WorkerParameters) : Worker(co
     private fun work(): Result {
         val store = applicationContext.localSources(); val settings = Settings(applicationContext)
         var failed = false; var blocked = false; var more = false; var readyMore = false
+        var mediaWait: String? = null
         val manualOnly = settings.read().syncMode == "manual" && inputData.getBoolean("manual", false)
         fun failure(): Result {
             settings.syncStatus("error", MoteI18n.text("部分来源尚未同步，记录保留在本机；{0}", if (manualOnly) MoteI18n.text("再次点击立即同步") else MoteI18n.text("稍后自动重试")))
@@ -111,6 +112,12 @@ class SourceUploadWorker(context: Context, params: WorkerParameters) : Worker(co
                     source = confirmed
                     sourceLease = store.lease(source)
                     if (SourceAdapters.default.forKind(source.kind).queueKind == SourceQueueKind.FILE_ARCHIVE) {
+                        val wait = SyncSchedule.waitingReason(applicationContext, config, media = true)
+                        if (wait != null) {
+                            if (applicationContext.fileArchives().pendingCount(source.id) > 0 ||
+                                (explicit && source.retention == "snapshot" && source.syncContinuously)) mediaWait = wait
+                            continue
+                        }
                         if (explicit && source.retention == "snapshot" && source.syncContinuously) {
                             SyncSchedule.requireConditions(applicationContext, config)
                             val (recoveryCode, recovery) = http().get("${config.server}/api/file-sync/v1/recovery?sourceId=${android.net.Uri.encode(source.id)}", config.connectionToken())
@@ -182,12 +189,16 @@ class SourceUploadWorker(context: Context, params: WorkerParameters) : Worker(co
                 }
                 finally { dispatch.record(slice.bytes, slice.requests) }
             }
+            if (mediaWait != null) SyncSchedule.waitForMedia(applicationContext, config, explicit)
             if (blocked) {
                 settings.syncStatus("error", MoteI18n.text("部分来源尚未同步，记录保留在本机；{0}", MoteI18n.text("再次点击立即同步")))
                 Result.failure()
             } else if (failed) failure()
             else if (more) { SourceWork.enqueueUpload(applicationContext, settings.read(), inputData.getBoolean("manual", false), continuation = true, delaySeconds = if (readyMore) 0 else 60); Result.success() }
-            else {
+            else if (mediaWait != null) {
+                settings.syncStatus("waiting", mediaWait)
+                Result.success()
+            } else {
                 SyncHealth.finish(applicationContext)
                 // Explicit source sync has its own final report because manual mode sends no later automatic heartbeat.
                 SyncHeartbeat.send(applicationContext, settings, config, applicationContext.queue())

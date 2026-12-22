@@ -4,9 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
 
 internal class CaptureRecordClient(private val config: CollectorConfig, private val deviceId: String, private val owner: CentralClient? = null) {
@@ -38,22 +35,15 @@ internal class CaptureRecordClient(private val config: CollectorConfig, private 
             val path = URIPath(url, it.server)
             return if (image) it.image(path) else it.get(path).toString().toByteArray(Charsets.UTF_8)
         }
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = if (thumbnail) 5_000 else 15_000; connection.readTimeout = if (thumbnail) 8_000 else 30_000
-            connection.instanceFollowRedirects = false
-            connection.setRequestProperty("Accept-Language", MoteI18n.language())
-            connection.setRequestProperty("Authorization", "Bearer ${config.connectionToken()}")
-            val code = connection.responseCode
-            check(code == 200) { centralFailureMessage(code, "") }
-            if (image) check(connection.contentType?.startsWith("image/") == true) { MoteI18n.text("中央未返回图片") }
-            val limit = if (image) 16 * 1024 * 1024 else 2 * 1024 * 1024
-            return connection.inputStream.use { input ->
-                val output = ByteArrayOutputStream(); val buffer = ByteArray(8192)
-                while (true) { val count = input.read(buffer); if (count < 0) break; check(output.size() + count <= limit) { MoteI18n.text("记录响应超过大小上限") }; output.write(buffer, 0, count) }
-                output.toByteArray()
-            }
-        } finally { connection.disconnect() }
+        val limit = if (image) 16 * 1024 * 1024 else 2 * 1024 * 1024
+        return SyncHttpClient.newCall("GET", url,
+            headers = mapOf("Accept-Language" to MoteI18n.language(), "Authorization" to "Bearer ${config.connectionToken()}"),
+            connectTimeoutMs = if (thumbnail) 5_000 else null, readTimeoutMs = if (thumbnail) 8_000 else null,
+            maxResponseBytes = limit).execute().use { response ->
+            check(response.code == 200) { centralFailureMessage(response.code, "") }
+            if (image) check(response.header("Content-Type")?.startsWith("image/") == true) { MoteI18n.text("中央未返回图片") }
+            SyncHttpClient.readAllBounded(checkNotNull(response.body).byteStream(), limit)
+        }
     }
     private fun URIPath(url: String, server: String): String {
         require(url.startsWith(server.trimEnd('/') + "/api/")); return url.removePrefix(server.trimEnd('/'))

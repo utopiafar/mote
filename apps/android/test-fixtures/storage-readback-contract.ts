@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Readable} from 'node:stream';
+import {gunzipSync,gzipSync} from 'node:zlib';
 import sharp from 'sharp';
 import {buildApp} from '../../server/src/app.js';
 
@@ -22,13 +23,20 @@ try {
  central=await buildApp({path:(join(directory,'central'))+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated-only'},initialDocument:{version:1,revision:0,storage:{dataDir:join(directory,'central'),maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}},
   {backgroundWorker:false,agent:{configured:false,async query(){modelCalls++;throw Error('Models are forbidden in the readback contract');},async close(){}}});
  central.app.addHook('onRequest',async(req,reply)=>{const path=req.url.split('?')[0]!;if(!path.startsWith('/api/generated-readback'))faults.paths.push(req.method+' '+path);if(faults.offline===path)reply.raw.destroy();});
- central.app.addHook('onSend',async(req,_reply,payload)=>{
+ central.app.addHook('onSend',async(req,reply,payload)=>{
   const path=req.url.split('?')[0]!;
   if(req.method==='GET'&&faults.hold===path){faults.started=true;await new Promise<void>(done=>{release=done;});faults.hold='';}
   if(req.method==='GET'&&faults.corrupt===path){
    const chunks:Buffer[]=[];for await(const part of payload as Readable)chunks.push(Buffer.from(part));const bytes=Buffer.concat(chunks);assert.ok(bytes.length>44&&bytes.length<1_000_000);bytes[44]^=0x7f;return bytes;
   }
-  if(req.method==='GET'&&faults.wrongRevision===path){const value=JSON.parse(String(payload));value.item.revision='0'.repeat(64);return JSON.stringify(value);}
+  if(req.method==='GET'&&faults.wrongRevision===path){
+   // Central may already have applied gzip for OkHttp. Change only the revision.
+   const gzip=reply.getHeader('content-encoding')==='gzip';
+   const value=JSON.parse(gzip?gunzipSync(payload as Buffer).toString('utf8'):String(payload));
+   value.item.revision='0'.repeat(64);
+   const changed=JSON.stringify(value);
+   return gzip?gzipSync(changed):changed;
+  }
   return payload;
  });
  central.app.post('/api/generated-readback/control',async req=>{const input=req.body as {hold?:string;corrupt?:string;offline?:string;wrongRevision?:string;release?:boolean;reset?:boolean};

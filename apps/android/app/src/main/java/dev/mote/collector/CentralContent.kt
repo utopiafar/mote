@@ -807,7 +807,7 @@ internal class CentralContent(
         if (client == null && body.childCount == 0) {
             button(MoteI18n.text("重试")) { recreate() }; connectionButton()
         }
-        if (error is CentralFailure && error.status == 401 && error.code in setOf("", "unauthorized")) {
+        if (error is CentralFailure && credentialRejected(error.status, error.code)) {
             work(MoteI18n.text("正在退出登录…"), { session.signOut(generation); CentralAccess.resolve(this) }, allowSessionChange = true) { selected -> applyAccess(selected); notice(error.message.orEmpty()) }
         } else {
             handler.removeCallbacks(refreshLogin); handler.post(refreshLogin)

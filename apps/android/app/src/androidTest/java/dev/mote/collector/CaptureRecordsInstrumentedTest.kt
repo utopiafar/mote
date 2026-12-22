@@ -233,7 +233,7 @@ class CaptureRecordsInstrumentedTest {
         var sequence = 0
         val start = Instant.now().minusSeconds(720)
         // Diagnostics deliberately exercises the reviewed-pair path; early discard is covered separately.
-        val base = settings.read().copy(server = url, token = token, debugHttp = true, wifiOnly = false, imageDedupeDiagnosticsEnabled = true,
+        val base = settings.read().copy(server = url, token = token, debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, imageDedupeDiagnosticsEnabled = true,
             syncMode = "manual", syncChargingOnly = false, syncBatteryNotLow = false,
             chargingOnly = false, masks = "")
         fun run(mode: String, metadata: Boolean, changes: List<Int>) {

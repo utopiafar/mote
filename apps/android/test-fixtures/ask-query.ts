@@ -9,8 +9,7 @@ import {buildApp} from '../../server/src/app.js';
 import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 
 // Real Central queue admission, accepted message state, conversation paging
-// and settings responses feed the production native Ask controller. Only the
-// unavailable Android HTTP runtime is replaced by JDK HTTP inside the JVM test.
+// and settings responses feed the production native Ask controller over OkHttp.
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 assert.deepEqual(process.argv.slice(2), [], 'This case accepts no arguments');
 const directory = await mkdtemp(join(tmpdir(), 'mote-ask-query-'));

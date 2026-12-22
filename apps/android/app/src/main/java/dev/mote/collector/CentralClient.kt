@@ -3,9 +3,7 @@ package dev.mote.collector
 import android.content.Context
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 
 /** Server/provider detail is untrusted. Only protocol codes select recovery advice. */
 internal class CentralFailure(val status: Int, val code: String = "", val detail: String = "") : IllegalStateException(centralFailureMessage(status, code))
@@ -20,7 +18,7 @@ internal fun centralFailureMessage(status: Int, code: String): String {
         "provider_timeout" -> return MoteI18n.text("请求等待超时，查看任务状态")
         "provider_network" -> return MoteI18n.text("连接暂时中断，检查网络")
         "origin_denied" -> return MoteI18n.text("网页地址未获中央允许")
-        "unauthorized", "connection_revoked" -> return MoteI18n.text("访问凭据已失效，重新连接")
+        "unauthorized", "connection_revoked" -> if (credentialRejected(status, code)) return MoteI18n.text("访问凭据已失效，重新连接")
         "forbidden", "connection_scope_denied" -> return MoteI18n.text("当前连接没有执行此操作的权限，检查连接权限")
         "login_expired" -> return MoteI18n.text("登录请求已失效或过期，重新发起登录")
         "invitation_invalid_or_expired" -> return MoteI18n.text("邀请无效、已使用或已过期，在中央重新生成")
@@ -57,6 +55,13 @@ internal fun centralFailureMessage(status: Int, code: String): String {
     }
 }
 
+// A connector, origin or operation-specific scope denial is not a rejected node credential.
+internal fun credentialRejected(status: Int, code: String) =
+    status in setOf(401, 403) && code in setOf("", "unauthorized", "connection_revoked")
+
+internal fun okhttp3.Response.failureBody(): JSONObject? =
+    runCatching { JSONObject(peekBody(64 * 1024).string()) }.getOrNull()
+
 internal fun centralResponseFailureCode(value: JSONObject?): String = listOf(value?.opt("reason"), value?.opt("code"), value?.optJSONObject("error")?.opt("code") ?: value?.opt("error"))
     .filterIsInstance<String>().firstOrNull { it.matches(Regex("[a-z][a-z0-9_.-]{0,99}")) }.orEmpty()
 
@@ -82,11 +87,18 @@ internal class CentralClient(
     private fun <T> requestBudget(request: () -> T): T =
         if (backgroundRequests) UploadBudget.background(request) else UploadBudget.foreground(request)
     override fun bytes(method: String, path: String, body: ByteArray?, mime: String): JSONObject = requestBudget {
+        exchange(method, path, body, mime)
+    }
+    /** This bounded, read-only hint never takes an upload slot or extends the foreground quiet period. */
+    fun notificationSnapshot(scope: String): JSONObject =
+        exchange("GET", "/api/assistant-notifications?$scope", null, "application/json")
+
+    private fun exchange(method: String, path: String, body: ByteArray?, mime: String): JSONObject {
         checkActive()
         val (status, value) = transport(method, destination(path), body, token, mime)
         checkActive()
         if (status !in 200..299) fail(status, value)
-        value ?: if (status == 204) JSONObject() else throw IllegalStateException(MoteI18n.text("中央响应格式无效，刷新后重试"))
+        return value ?: if (status == 204) JSONObject() else throw IllegalStateException(MoteI18n.text("中央响应格式无效，刷新后重试"))
     }
     internal fun destination(path: String): String {
         val uri = URI(path)
@@ -97,79 +109,67 @@ internal class CentralClient(
     }
     fun download(path: String, output: java.io.OutputStream, maxBytes: Long = Long.MAX_VALUE) = requestBudget {
         checkActive()
-        val connection = URL(destination(path)).openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false; connection.connectTimeout = 15000; connection.readTimeout = 120000
-            connection.setRequestProperty("Authorization", "Bearer $token")
+        SyncHttpClient.newCall("GET", destination(path), mapOf("Authorization" to "Bearer $token"),
+            readTimeoutMs = 120_000, callTimeoutMs = 0).execute().use { response ->
             checkActive()
-            val status = connection.responseCode
-            checkActive()
-            if (status !in 200..299) fail(status)
-            connection.inputStream.use { input ->
-                val buffer = ByteArray(65536); var total = 0L
+            if (!response.isSuccessful) fail(response.code, response.failureBody())
+            response.body?.byteStream()?.let { input ->
+                val buffer = ByteArray(65536)
+                var total = 0L
                 while (true) {
-                    checkActive(); val count = input.read(buffer); checkActive(); if (count < 0) break
-                    total += count; require(total <= maxBytes) { MoteI18n.text("响应超过大小限制") }; output.write(buffer, 0, count)
+                    checkActive()
+                    val count = input.read(buffer)
+                    checkActive()
+                    if (count < 0) break
+                    total += count
+                    require(total <= maxBytes) { MoteI18n.text("响应超过大小限制") }
+                    output.write(buffer, 0, count)
                 }
             }
             checkActive()
-        } finally { connection.disconnect() }
+        }
     }
     fun image(path: String, archivedFile: Boolean = false): ByteArray = requestBudget {
         checkActive()
-        val connection = URL(destination(path)).openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false; connection.connectTimeout = 15000; connection.readTimeout = 30000
-            connection.setRequestProperty("Authorization", "Bearer $token")
+        val limit = 12 * 1024 * 1024
+        SyncHttpClient.newCall("GET", destination(path), mapOf("Authorization" to "Bearer $token"),
+            maxResponseBytes = limit).execute().use { response ->
             checkActive()
-            val status = connection.responseCode
-            checkActive()
-            if (status !in 200..299) fail(status)
-            val mime = connection.contentType?.substringBefore(';')
+            if (!response.isSuccessful) fail(response.code, response.failureBody())
+            val mime = response.header("Content-Type")?.substringBefore(';')
             require(mime?.startsWith("image/") == true || archivedFile && mime == "application/octet-stream" &&
                 Regex("^/api/files/[a-f0-9-]{36}/content$").matches(path))
-            val bytes = connection.inputStream.use { input ->
-                val output = java.io.ByteArrayOutputStream(); val buffer = ByteArray(8192)
-                while (true) { checkActive(); val count = input.read(buffer); checkActive(); if (count < 0) break
-                    require(output.size() + count <= 12 * 1024 * 1024) { MoteI18n.text("响应超过大小限制") }; output.write(buffer, 0, count)
-                }; output.toByteArray()
-            }; checkActive(); bytes
-        } finally { connection.disconnect() }
+            TransferRequestGuard.within({ check(active()) }) {
+                SyncHttpClient.readAllBounded(checkNotNull(response.body).byteStream(), limit)
+            }
+        }
     }
     fun streamQueryRun(
         runId: String,
         cancelled: () -> Boolean = { false },
         onEvent: (QueryRunStreamEvent) -> Unit,
-    ) = requestBudget {
+    ): Unit = requestBudget {
         checkActive()
+        if (cancelled()) return@requestBudget
         val encodedId = java.net.URLEncoder.encode(runId, "UTF-8")
-        val connection = URL(destination("/api/query-runs/$encodedId/stream")).openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            connection.setRequestProperty("Authorization", "Bearer $token")
-            connection.setRequestProperty("Accept", "text/event-stream")
-            checkActive()
-            if (cancelled()) return@requestBudget
-            val status = connection.responseCode
-            checkActive()
-            if (status !in 200..299) fail(status)
-            val mime = connection.contentType?.substringBefore(';')?.trim().orEmpty()
-            if (!mime.equals("text/event-stream", ignoreCase = true)) return@requestBudget
-            connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                parseQueryRunSseStream(reader, cancelled = { cancelled() || !active() }) { event ->
-                    if (!cancelled() && active()) onEvent(event)
+        SyncHttpClient.newCall("GET", destination("/api/query-runs/$encodedId/stream"),
+            mapOf("Authorization" to "Bearer $token", "Accept" to "text/event-stream"), callTimeoutMs = 0)
+            .execute().use { response ->
+                checkActive()
+                if (!response.isSuccessful) fail(response.code, response.failureBody())
+                val mime = response.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
+                if (!mime.equals("text/event-stream", ignoreCase = true)) return@requestBudget
+                checkNotNull(response.body).byteStream().bufferedReader(Charsets.UTF_8).use { reader ->
+                    parseQueryRunSseStream(reader, cancelled = { cancelled() || !active() }) { event ->
+                        if (!cancelled() && active()) onEvent(event)
+                    }
                 }
             }
-        } finally {
-            connection.disconnect()
-        }
     }
     private fun checkActive() { TransferRequestGuard.check(); check(active()) { MoteI18n.text("登录会话已变更，重新打开中央页面") } }
     private fun fail(status: Int, value: JSONObject? = null): Nothing {
         val code = centralResponseFailureCode(value)
-        if (status == 401 && code in setOf("", "unauthorized")) runCatching(unauthorized)
+        if (credentialRejected(status, code)) runCatching(unauthorized)
         throw CentralFailure(status, code, value?.optString("message").orEmpty())
     }
     override fun toString() = "CentralClient(credentials=redacted)"

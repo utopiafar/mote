@@ -1,27 +1,19 @@
 package dev.mote.collector
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import androidx.work.*
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
 object HttpJson {
-    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpURLConnection>()
-    private val sending = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpURLConnection>()
-    fun cancelActive() { active.toList().forEach { runCatching { it.disconnect() } } }
-    internal fun track(connection: HttpURLConnection, collectorSending: Boolean = false) { active.add(connection); if (collectorSending) sending.add(connection) }
-    internal fun cancelSending() { sending.toList().forEach { runCatching { it.disconnect() } } }
-    internal fun untrack(connection: HttpURLConnection) { sending.remove(connection); active.remove(connection) }
+    fun cancelActive() = SyncHttpClient.cancelActive()
+    internal fun cancelSending() = SyncHttpClient.cancelSending()
     @Volatile var onRequest: (() -> Unit)? = null
     @Volatile var onUnauthorized: ((String, String) -> Unit)? = null
     @Volatile var onComplete: ((Long) -> Unit)? = null
     internal fun rejectUnauthorized(status: Int, url: String, token: String?, error: String?) {
-        if (status == 401 && !token.isNullOrBlank() && error.orEmpty() in setOf("", "unauthorized", "connection_revoked"))
+        if (!token.isNullOrBlank() && credentialRejected(status, error.orEmpty()))
             runCatching { onUnauthorized?.invoke(url, token) }
     }
     fun post(url: String, body: JSONObject, token: String? = null): Pair<Int, JSONObject?> = request("POST", url, body, token)
@@ -30,65 +22,36 @@ object HttpJson {
     fun get(url: String, token: String? = null, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject?> = request("GET", url, null, token, headers = headers)
     fun request(method: String, url: String, body: JSONObject?, token: String? = null, maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject?> =
         requestBytes(method, url, body?.toString()?.toByteArray(Charsets.UTF_8), token, "application/json", maxResponseBytes, headers)
-    fun requestBytes(method: String, url: String, body: ByteArray?, token: String? = null, contentType: String = "application/json", maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap(), sendingContext: Context? = null): Pair<Int, JSONObject?> {
-        val request = { performRequest(method, url, body, token, contentType, maxResponseBytes, headers, sendingContext) }
+    fun requestBytes(method: String, url: String, body: ByteArray?, token: String? = null, contentType: String = "application/json", maxResponseBytes: Int = 256 * 1024, headers: Map<String, String> = emptyMap(), sendingContext: Context? = null, media: Boolean = false): Pair<Int, JSONObject?> {
+        val request = { performRequest(method, url, body, token, contentType, maxResponseBytes, headers, sendingContext, media) }
         return if (sendingContext != null) UploadBudget.background(request) else request()
     }
-    private fun performRequest(method: String, url: String, body: ByteArray?, token: String?, contentType: String, maxResponseBytes: Int, headers: Map<String, String>, sendingContext: Context?): Pair<Int, JSONObject?> {
-        val started = android.os.SystemClock.elapsedRealtime()
+    private fun performRequest(method: String, url: String, body: ByteArray?, token: String?, contentType: String, maxResponseBytes: Int, headers: Map<String, String>, sendingContext: Context?, media: Boolean): Pair<Int, JSONObject?> {
+        val started = System.nanoTime()
         runCatching { onRequest?.invoke() }
         TransferRequestGuard.check()
-        val connection = URL(url).openConnection() as HttpURLConnection
-        track(connection, collectorSending = sendingContext != null)
+        val meter = url.substringAfter("/api/", "").substringBefore('/') in setOf("captures", "capture-browser", "file-sync", "sources")
+        val requestHeaders = buildMap {
+            put("Accept-Language", MoteI18n.language())
+            putAll(headers)
+            if (IngressV2Protocol.uploadWrite(method, url)) put(IngressV2Protocol.HEADER, IngressV2Protocol.VERSION)
+            token?.let { put("Authorization", "Bearer $it") }
+        }
         try {
-            sendingContext?.let { SyncSchedule.requireConditions(it, Settings(it).read()) }
-            if (ConnectionGuard.reconfiguring() && !ConnectionGuard.ownsConfiguration()) throw java.io.InterruptedIOException("Configuration changed")
-            connection.requestMethod = method
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 30_000
-            connection.instanceFollowRedirects = false // Never leak owner tokens through redirects.
-            connection.doOutput = body != null
-            if (body != null) connection.setRequestProperty("Content-Type", contentType)
-            connection.setRequestProperty("Accept-Language", MoteI18n.language())
-            headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
-            if (IngressV2Protocol.uploadWrite(method, url)) connection.setRequestProperty(IngressV2Protocol.HEADER, IngressV2Protocol.VERSION)
-            token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
-            if (body != null) {
-                TransferRequestGuard.check()
-                connection.setFixedLengthStreamingMode(body.size)
-                connection.outputStream.use { out ->
-                    var offset = 0
-                    while (offset < body.size) {
-                        TransferRequestGuard.check()
-                        val count = minOf(64 * 1024, body.size - offset)
-                        out.write(body, offset, count); offset += count
-                        if (url.substringAfter("/api/", "").substringBefore('/') in setOf("captures", "capture-browser", "file-sync", "sources")) UploadMeter.add(count.toLong())
-                    }
+            val call = SyncHttpClient.newCall(method, url, requestHeaders, body, contentType, meterUpload = meter,
+                collectorSending = sendingContext != null, maxResponseBytes = maxResponseBytes)
+            return TransferRequestGuard.within({
+                sendingContext?.let { SyncSchedule.requireConditions(it, Settings(it).read(), media) }
+                if (ConnectionGuard.reconfiguring() && !ConnectionGuard.ownsConfiguration()) throw java.io.InterruptedIOException("Configuration changed")
+            }) {
+                call.execute().use { response ->
+                    val bytes = response.body?.let { SyncHttpClient.readAllBounded(it.byteStream(), maxResponseBytes) }
+                    val value = bytes?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
+                    TransferRequestGuard.check()
+                    response.code to value
                 }
             }
-            TransferRequestGuard.check()
-            val code = connection.responseCode
-            TransferRequestGuard.check()
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val response = stream?.use { input ->
-                val output = java.io.ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    TransferRequestGuard.check()
-                    val count = input.read(buffer)
-                    TransferRequestGuard.check()
-                    if (count < 0) break
-                    require(output.size() + count <= maxResponseBytes) { MoteI18n.text("响应超过大小限制") }
-                    output.write(buffer, 0, count)
-                }
-                output.toString("UTF-8")
-            }
-            val value = response?.let { runCatching { JSONObject(it) }.getOrNull() }
-            TransferRequestGuard.check()
-            // External connector authorization failures do not invalidate the node login.
-            rejectUnauthorized(code, url, token, value?.optString("error"))
-            return code to value
-        } finally { untrack(connection); connection.disconnect(); runCatching { onComplete?.invoke(android.os.SystemClock.elapsedRealtime() - started) } }
+        } finally { runCatching { onComplete?.invoke(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)) } }
     }
 }
 
@@ -130,11 +93,13 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
             val requestedStamp = inputData.getString("syncStamp")
             if (requestedStamp != null && requestedStamp != SyncSchedule.stamp(config)) { SyncSchedule.schedule(applicationContext, config); return Result.success() }
             config.validate(); config.validateConnection()
-            if (runAttemptCount == 0 && !inputData.getBoolean("continuation", false) && (SyncSchedule.delay(applicationContext, config, explicit) ?: Long.MAX_VALUE) > 0) {
+            val mediaWake = inputData.getBoolean("mediaWake", false)
+            val newDispatch = runAttemptCount == 0 && !mediaWake && !inputData.getBoolean("continuation", false)
+            if (newDispatch && (SyncSchedule.delay(applicationContext, config, explicit) ?: Long.MAX_VALUE) > 0) {
                 SyncSchedule.schedule(applicationContext, config); return Result.success()
             }
-            if (runAttemptCount == 0 && !inputData.getBoolean("continuation", false)) settings.syncDispatched(System.currentTimeMillis())
-            SyncSchedule.waitingReason(applicationContext, config)?.let {
+            if (newDispatch) settings.syncDispatched(System.currentTimeMillis())
+            SyncSchedule.waitingReason(applicationContext, config, media = mediaWake)?.let {
                 settings.syncStatus("waiting", it); return Result.retry()
             }
             stage = EventStage.QUEUE
@@ -169,8 +134,16 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                 }
                 stage = EventStage.QUEUE
                 val preferNew = liveBytes < 16L * 1024 * 1024
-                val events = queue.peekUploadBatch(remaining, config.packedUpload, config.jsonlWindowMinutes, if (preferNew) preferSince else null)
+                val textOnly = !config.networkPolicy.canUploadMediaOrFile(SyncSchedule.network(applicationContext, config))
+                val events = queue.peekUploadBatch(remaining, config.packedUpload, config.jsonlWindowMinutes,
+                    if (preferNew) preferSince else null, if (textOnly) applicationContext.recordDraftStore().recordsWithAttachments() else null)
                 if (events.isEmpty()) {
+                    if (textOnly && queue.pendingSync().hasWork) {
+                        settings.syncStatus("waiting", MoteI18n.text("媒体和文件等待 Wi-Fi"))
+                        if (mediaWake) return Result.retry()
+                        SyncSchedule.waitForMedia(applicationContext, config, explicit)
+                        return Result.success()
+                    }
                     finishStatus()
                     runCatching { PerceptionSync.pull(applicationContext, settings, config, queue) }
                     runCatching { SyncHeartbeat.send(applicationContext, settings, config, queue) }
@@ -198,7 +171,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                     } catch (error: Exception) {
                         skippedAttachments++
                         Operations.record(applicationContext, OperationKind.UPLOAD_RETRY, Operations.failure(error, stage), recordId = pendingRecordId)
-                        if (error is CentralFailure && error.status == 401) return failed(error.message ?: MoteI18n.text("访问凭据已失效，重新连接"), false)
+                        if (error is CentralFailure && credentialRejected(error.status, error.code)) return failed(error.message ?: MoteI18n.text("访问凭据已失效，重新连接"), false)
                         if (error is java.io.FileNotFoundException || error is IllegalArgumentException || error is org.json.JSONException || error is CentralFailure && error.status in setOf(400, 403, 409, 410, 413, 426)) queue.uploadConflict(pendingRecordId!!)
                         else attachmentRetry = true
                     }
@@ -212,13 +185,14 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                 pendingRecordId = sent.first().getString("id")
                 var wireBytes = 0L
                 val individual = !config.packedUpload
+                fun hasMedia(batch: List<JSONObject>) = batch.any { it.has("imageBase64") || it.optJSONObject("metadata")?.has("attachments") == true }
                 val outcome: dev.mote.collector.plugins.CaptureSendOutcome
                 try {
                     outcome = if (individual) {
                         wireBytes = sent.first().toString().toByteArray(Charsets.UTF_8).size.toLong()
                         SyncSchedule.requireConditions(applicationContext, config)
                         transport.send(sent, events, individual = true, bytes = wireBytes) {
-                            CollectorHttp(applicationContext).post("${config.server}/api/captures", sent.first(), config.connectionToken())
+                            CollectorHttp(applicationContext).post("${config.server}/api/captures", sent.first(), config.connectionToken(), media = hasMedia(sent))
                         }
                     } else {
                         var last: dev.mote.collector.plugins.CaptureSendOutcome? = null
@@ -228,7 +202,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
                             wireBytes += bundle.size
                             SyncSchedule.requireConditions(applicationContext, config)
                             transport.send(batch, events, individual = false, bytes = bundle.size.toLong()) {
-                                CollectorHttp(applicationContext).postBytes("${config.server}/api/captures/bundle", bundle, config.connectionToken(), CaptureBundle.CONTENT_TYPE)
+                                CollectorHttp(applicationContext).postBytes("${config.server}/api/captures/bundle", bundle, config.connectionToken(), CaptureBundle.CONTENT_TYPE, media = hasMedia(batch))
                             }.also { last = it }.response
                         }
                         sent = result.first
@@ -291,7 +265,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
             if (error is UploadHistoryUnavailable) {
                 UploadHistoryRecovery.report(applicationContext)
                 if (manualOnly) Result.failure() else Result.retry()
-            } else failed(MoteI18n.text("同步失败，检查连接"))
+            } else failed(MoteI18n.text("等待网络或服务恢复"))
         }
     }
     private fun finishStatus() = SyncHealth.finish(applicationContext)
@@ -300,11 +274,6 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
         fun heartbeat(context: Context, config: CollectorConfig) = dev.mote.collector.plugins.DurableTransportPlugin.get(context).heartbeat()
         fun schedule(context: Context, config: CollectorConfig, manual: Boolean = false) =
             dev.mote.collector.plugins.DurableTransportPlugin.get(context).scheduleUpload(config, manual)
-        fun isWifi(context: Context): Boolean {
-            val manager = context.getSystemService(ConnectivityManager::class.java)
-            val capabilities = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
-            return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        }
     }
 }
 
@@ -352,6 +321,8 @@ internal object SyncHeartbeat {
             throw RecordedHeartbeatFailure()
         }
         prefs.edit().putLong("at", now).putString("state", state).putString("stamp", SyncSchedule.stamp(config)).apply()
+        EndpointRouter.refreshAsync(context)
+        dev.mote.collector.plugins.SystemEntriesPlugin.onHeartbeat()
         return true
     }
 }

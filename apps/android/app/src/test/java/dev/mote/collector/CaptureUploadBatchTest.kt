@@ -35,6 +35,25 @@ class CaptureUploadBatchTest {
     }
     private fun List<JSONObject>.ids() = map { it.getString("id") }
 
+    @Test fun cellularSkipsHeldImagesAndAttachmentsBeforeChoosingWindowOrApplyingLimits() {
+        for (packed in listOf(false, true)) {
+            val dir = folder.newFolder()
+            val cipher = CountingCipher()
+            val queue = DurableQueue(dir, cipher)
+            enqueue(queue, dir, 1, 1000, blob(1, 3 * 1024 * 1024))
+            enqueue(queue, dir, 2, 2000, null)
+            enqueue(queue, dir, 3, 3000, null, "2026-10-20T00:25:00Z")
+            cipher.blobOpens.clear()
+            val chosen = queue.peekUploadBatch(1, packed, 10, null, deferredAttachments = setOf(id(2)))
+            assertEquals(listOf(id(3)), chosen.ids())
+            queue.acknowledge(id(3))
+            assertTrue(queue.peekUploadBatch(50, packed, 10, null, deferredAttachments = setOf(id(2))).isEmpty())
+            assertTrue(cipher.blobOpens.isEmpty())
+            assertEquals(2, queue.pendingSync().count)
+            assertEquals(listOf(id(1)), queue.peekUploadBatch(1, packed, 10, null).ids())
+        }
+    }
+
     @Test fun nonPackedOnlyOpensTheFirstBlobAndRetryKeepsExactPayload() {
         val dir = folder.newFolder(); val cipher = CountingCipher(); val queue = DurableQueue(dir, cipher)
         for (number in 1..8) enqueue(queue, dir, number, number * 1000L)

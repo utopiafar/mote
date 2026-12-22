@@ -20,27 +20,27 @@ internal object RecordAttachmentSync {
             val item = attachments.getJSONObject(index); val id = item.getString("id")
             var capture = record.getJSONObject("acks").optString(id)
             if (capture.isBlank()) {
-                SyncSchedule.requireConditions(context, Settings(context).read())
+                SyncSchedule.requireConditions(context, Settings(context).read(), media = true)
                 val spool = File.createTempFile("mote-record-", ".tmp", context.cacheDir)
                 try {
                     spool.writeBytes(store.bytes(id))
                     var identity: ItemUploadIdentity? = null
                     var manifest: JSONObject? = null
                     val client = CentralClient(config.server, config.connectionToken(), backgroundRequests = true, transport = { method, url, body, token, mime ->
-                        SyncSchedule.requireConditions(context, Settings(context).read())
+                        SyncSchedule.requireConditions(context, Settings(context).read(), media = true)
                         if (url.endsWith("/api/file-sync/v1/uploads") && body != null) {
                             manifest = JSONObject(String(body, Charsets.UTF_8))
                             identity = history.identity("attachment", manifest!!.getString("sourceId"), manifest!!.getJSONObject("item"), manifest!!, original.getString("id"), id)
                         }
                         val itemIdentity = identity
-                        if (itemIdentity == null) HttpJson.requestBytes(method, url, body, token, mime, sendingContext = context)
+                        if (itemIdentity == null) HttpJson.requestBytes(method, url, body, token, mime, sendingContext = context, media = true)
                         else history.send(itemIdentity, if (url.contains("/parts/")) "part" else if (url.endsWith("/commit")) "commit" else "manifest", (body?.size ?: 0).toLong(), { status, ack ->
                             if (status !in 200..299) "unknown" else {
                                 if (url.contains("/parts/")) FileUploadConfirmation.part(checkNotNull(ack), url.substringAfterLast('/').toInt(), checkNotNull(body))
                                 val final = ack?.optJSONObject("ack") ?: ack?.takeIf { it.has("receipt") }
                                 if (final != null) { FileUploadConfirmation.canonicalId(itemIdentity.sourceId, manifest!!, final); "received" } else "transferred"
                             }
-                        }) { HttpJson.requestBytes(method, url, body, token, mime, sendingContext = context) }
+                        }) { HttpJson.requestBytes(method, url, body, token, mime, sendingContext = context, media = true) }
                     })
                     capture = CentralAttachments.upload(client, spool, item.getString("name"), item.getString("mime"), Settings(context).deviceId,
                         resolveTime = { java.time.Instant.parse(original.getString("capturedAt")).toEpochMilli() }, identityScope = original.getString("id"))

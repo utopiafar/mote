@@ -81,6 +81,12 @@ internal class Notifications(
         assistant.start()
     }
 
+    /** The assistant notification pulls on entry and stops immediately in background. */
+    fun onForegroundChanged(visible: Boolean) { if (visible) assistant.onForeground() else assistant.onBackground() }
+
+    /** Forward existing heartbeat events to the visible notification reader. */
+    fun onHeartbeat() { assistant.onHeartbeat() }
+
     /** The foreground service needs a notification immediately, before it has
      * finished validating its configuration; the passed text is its fallback
      * title until the first status read succeeds. */

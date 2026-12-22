@@ -14,6 +14,7 @@ import {GitHubPluginReleases} from '../../src/plugin-release.js';
 import {CalendarActions,type CalendarActionIO} from '../../../desktop/src/calendar-actions.js';
 
 export const owner='generated-managed-calendar-owner',text='Generated appointment on 18 September 2099.',event={title:'Generated appointment',start:'2099-09-18T15:00:00Z',end:'2099-09-18T16:00:00Z',timeZone:'UTC',allDay:false,location:'Generated room',description:'Generated evidence only'};
+export const fixtureCalendarCapability={id:'calendar.manage',version:1,inputSchema:'calendar.event.v1',outputSchema:'calendar.receipt.v1',operations:['calendar.create','calendar.update','calendar.cancel','calendar.complete'],executionLocation:'device',risk:'calendar-write',constraints:{writableCalendar:true,completeEvent:true,currentEvidence:true,unexpiredCreatesAndUpdates:true,noParticipants:true,existingMoteEventsOnly:true,sameDeviceCalendar:true,completionInMoteOnly:true}};
 export const command=(expectedRevision:number)=>({operationId:randomUUID(),expectedRevision});
 async function until(check:()=>boolean){const end=Date.now()+5000;while(!check()){assert.ok(Date.now()<end,'generated installation settles');await delay(5);}}
 export async function fixture(t:Pick<TestContext,'after'>,options:{skipDeviceConnect?:boolean;beforeListen?:(node:Awaited<ReturnType<typeof buildApp>>)=>void}={}){
@@ -23,13 +24,12 @@ export async function fixture(t:Pick<TestContext,'after'>,options:{skipDeviceCon
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(directory,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1000000},server:{profile:'test',host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture-model',baseUrl:'https://generated.invalid',apiKey:'generated',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
  let node=await buildApp(config,{agent,backgroundWorker:false});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
- await setFixtureModelProcessing(node,'off');
  options.beforeListen?.(node);
+ await setFixtureModelProcessing(node,'off');
  let origin=await node.app.listen({host:'127.0.0.1',port:0});
  const request=async(path:string,body?:unknown,token=owner,method=body?'POST':'GET')=>{const response=await fetch(origin+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:body?JSON.stringify(body):undefined});const value=await response.json();if(!response.ok)throw Object.assign(Error(JSON.stringify(value)),{status:response.status});return value as any;};
  const archive=zipSync({'device.mjs':strToU8('export function createMemoryProvider(){throw Error("Unexpected worker execution")};')}),base='https://github.com/generated-fixture/calendar/releases/download/v1/';
- const capability={id:'calendar.manage',version:1,inputSchema:'calendar.event.v1',outputSchema:'calendar.receipt.v1',operations:['calendar.create','calendar.update','calendar.cancel','calendar.complete'],executionLocation:'device',risk:'calendar-write',constraints:{writableCalendar:true,completeEvent:true,currentEvidence:true,unexpiredCreatesAndUpdates:true,noParticipants:true,existingMoteEventsOnly:true,sameDeviceCalendar:true,completionInMoteOnly:true}};
- const manifest={schemaVersion:1,id:'generated.calendar',name:'Generated calendar',version:'1',runtime:'worker',entry:'device.mjs',archive:{asset:'adapter.zip',sha256:sha256(archive)},capabilities:['calendar.manage'],actionCapabilities:[capability],configuration:[],dependencies:[],access:['Generated fixture calendar']};
+ const manifest={schemaVersion:1,id:'generated.calendar',name:'Generated calendar',version:'1',runtime:'worker',entry:'device.mjs',archive:{asset:'adapter.zip',sha256:sha256(archive)},capabilities:['calendar.manage'],actionCapabilities:[fixtureCalendarCapability],configuration:[],dependencies:[],access:['Generated fixture calendar']};
  // Only the unavailable GitHub network boundary is substituted. Resolve, hash
  // verification, archive installation, owner routes and feature startup are real.
  const releases=new GitHubPluginReleases(node.pluginCenter.releases.directory,async url=>{

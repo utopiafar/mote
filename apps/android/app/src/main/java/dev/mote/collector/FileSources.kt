@@ -5,8 +5,6 @@ import android.net.Uri
 import android.os.CancellationSignal
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 fun Context.fileArchives(): FileArchiveQueue {
 
@@ -85,23 +83,26 @@ object FileUpload {
     private fun request(context: Context, stage: EventStage, config: CollectorConfig, path: String, method: String, body: ByteArray? = null, binary: Boolean = false): Pair<Int, JSONObject> = UploadBudget.background {
         val started = android.os.SystemClock.elapsedRealtime()
         SupportEvents.record(context, stage, EventCode.STARTED)
-        val connection = URL(config.server.trimEnd('/') + path).openConnection() as HttpURLConnection
+        val url = config.server.trimEnd('/') + path
+        val requestHeaders = buildMap {
+            put("Accept-Language", MoteI18n.language())
+            put("Authorization", "Bearer ${config.connectionToken()}")
+            if (IngressV2Protocol.uploadWrite(method, url)) put(IngressV2Protocol.HEADER, IngressV2Protocol.VERSION)
+        }
+        val call = SyncHttpClient.newCall(method, url, requestHeaders, body,
+            if (binary) "application/octet-stream" else "application/json", meterUpload = true,
+            collectorSending = true, maxResponseBytes = 1024 * 1024)
         var status: Int? = null
-        HttpJson.track(connection, collectorSending = true)
         try {
-            SyncSchedule.requireConditions(context, config)
+            SyncSchedule.requireConditions(context, config, media = true)
             TransferRequestGuard.check()
-            connection.instanceFollowRedirects = false; connection.requestMethod = method; connection.connectTimeout = 15000; connection.readTimeout = 30000
-            connection.setRequestProperty("Accept-Language", MoteI18n.language())
-            connection.setRequestProperty("Authorization", "Bearer ${config.connectionToken()}")
-            if (IngressV2Protocol.uploadWrite(method, config.server.trimEnd('/') + path)) connection.setRequestProperty(IngressV2Protocol.HEADER, IngressV2Protocol.VERSION)
-            if (body != null) { connection.doOutput = true; connection.setRequestProperty("Content-Type", if (binary) "application/octet-stream" else "application/json"); connection.setFixedLengthStreamingMode(body.size); connection.outputStream.use { out -> var offset = 0; while (offset < body.size) { TransferRequestGuard.check(); val count = minOf(64 * 1024, body.size - offset); out.write(body, offset, count); offset += count; UploadMeter.add(count.toLong()) } } }
-            TransferRequestGuard.check()
-            status = connection.responseCode
-            requireAccepted(status)
-            val bytes = connection.inputStream.use { readResponse(it) }
-            status to JSONObject(String(bytes, Charsets.UTF_8)).also { SupportEvents.record(context, stage, EventCode.OK, android.os.SystemClock.elapsedRealtime() - started, status) }
-        } catch (error: Exception) { SupportEvents.record(context, stage, status?.takeIf { it !in 200..299 }?.let { EventJournal.httpFailure(it) } ?: EventJournal.failure(error, stage), android.os.SystemClock.elapsedRealtime() - started, status, errorName = EventJournal.errorName(error)); throw error } finally { HttpJson.untrack(connection); connection.disconnect() }
+            call.execute().use { response ->
+                status = response.code
+                requireAccepted(response.code)
+                val bytes = response.body?.byteStream()?.use { readResponse(it) } ?: ByteArray(0)
+                response.code to JSONObject(String(bytes, Charsets.UTF_8)).also { SupportEvents.record(context, stage, EventCode.OK, android.os.SystemClock.elapsedRealtime() - started, status) }
+            }
+        } catch (error: Exception) { SupportEvents.record(context, stage, status?.takeIf { it !in 200..299 }?.let { EventJournal.httpFailure(it) } ?: EventJournal.failure(error, stage), android.os.SystemClock.elapsedRealtime() - started, status, errorName = EventJournal.errorName(error)); throw error }
     }
     /** Originals yield between acknowledged parts; a yield never spends a failure attempt. */
     fun sync(context: Context, source: LocalSource, config: CollectorConfig, stillSelected: () -> Boolean): Boolean = sync(context, source, config, UploadSlice(), stillSelected)
@@ -111,7 +112,7 @@ object FileUpload {
     private fun syncSlice(context: Context, source: LocalSource, config: CollectorConfig, slice: UploadSlice, stillSelected: () -> Boolean, history: ItemUploadSession): Boolean {
         require(source.retention != "snapshot" || source.centralProcessingConsent) { MoteI18n.text("编辑来源并确认完整文件上传到中央处理，处理后不保留中央原件。") }
         val queue = context.fileArchives()
-        val connectionLease = ConnectionLease(context, config)
+        val connectionLease = ConnectionLease(context, config, media = true)
         val sourceLease = queue.sourceLease(source)
         val owner = Any(); val transferKey = queue.transferKey(source.id)
         val fileSlice = requestSlice(slice)
@@ -129,7 +130,7 @@ object FileUpload {
         }
         try {
             fun send(stage: EventStage, path: String, method: String, body: ByteArray? = null, binary: Boolean = false): JSONObject = UploadBudget.background {
-                SyncSchedule.requireConditions(context, config)
+                SyncSchedule.requireConditions(context, config, media = true)
                 if (!fileSlice.admit(body?.size ?: 0) || !slice.admit(body?.size ?: 0)) throw SliceYield()
                 current()
                 observedRow?.let { queue.clearFailure(source.id, it) }

@@ -10,7 +10,7 @@ import java.io.File
 class SyncReadinessTest {
     @get:Rule val folder = TemporaryFolder()
     private val connected = CollectorConfig(deviceName = "Generated fixture", server = "http://127.0.0.1:47843",
-        token = "generated-android-node-token-1234567890", debugHttp = true, wifiOnly = false, syncMode = "batch")
+        token = "generated-android-node-token-1234567890", debugHttp = true, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "batch")
     private val disconnected = connected.copy(server = "", token = "")
     private val old = StoredSyncStatus("unconfigured", SyncReadiness.NOT_CONFIGURED)
     private val empty = QueueInventory(0, 0, 0, 0, 0, 0, 0, 0)
@@ -64,7 +64,7 @@ class SyncReadinessTest {
             assertEquals(VisibleSyncStatus.Message(status.message), visible(connected, status))
             assertEquals(status.state, heartbeat(connected, status))
         }
-        val wait = SyncConditions(false, false, true).waitingReason(false, null, false)
+        val wait = SyncConditions(false, false, SyncNetworkPolicy.WIFI_ONLY).waitingReason(false, null, SyncNetwork.CELLULAR)
         assertEquals(VisibleSyncStatus.Message("等待非计费 Wi-Fi"), visible(connected, old, waiting = wait))
         assertEquals(VisibleSyncStatus.Message("已暂停全部发送 · 本机继续保存"),
             visible(connected.copy(syncPaused = true), old, waiting = "已暂停全部发送 · 本机继续保存"))

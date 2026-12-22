@@ -51,7 +51,7 @@ class FinalCentralJourneyInstrumentedTest {
         val settings=Settings(context); val origin=config.getString("origin"); val token=config.getString("token")
         ConnectionGuard.change(context,origin,bindLocal=true) {
             settings.saveConnection(origin,token,"Generated final Android",true)
-            settings.save(settings.read().copy(syncMode="manual",syncPaused=false,wifiOnly=false,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true)
+            settings.save(settings.read().copy(syncMode="manual",syncPaused=false,networkPolicy = SyncNetworkPolicy.ANY_NETWORK,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true)
         }
         return CentralClient(origin,token).also { assertEquals("owner",it.get("/api/connections/self").getJSONObject("credential").getString("scope")) }
     }

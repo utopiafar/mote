@@ -82,6 +82,7 @@ class ConnectionClient(private val context: Context) {
         check(settings.read().let { it.server == server && it.token == response.getString("token") })
         prefs.edit().putString("credentialId", response.getString("credentialId")).putString("scope", "owner").putString("targetHash", SourceRules.target(server, response.getString("token"))).putString("status", "connected").putLong("at", System.currentTimeMillis()).commit()
         pending.delete(); Operations.record(context, OperationKind.CONNECTION_OK)
+        EndpointRouter.refreshAsync(context)
     }
     private fun scheduleUploads() {
         // RuntimeSettings schedules once producers can run again. Enqueuing here while its

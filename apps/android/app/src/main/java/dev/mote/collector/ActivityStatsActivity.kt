@@ -118,7 +118,7 @@ class ActivityStatsActivity : MoteActivity() {
                     append(MoteI18n.text("应用私有文件合计：{0}\n设备此分区可用：{1}\n", size(directoryBytes(File(applicationInfo.dataDir))), size(noBackupFilesDir.usableSpace)))
                     append(MoteI18n.text("目录大小缓存 30 秒\n"))
                     append(MoteI18n.text("\n生效设置\n实际配置：每 {0} 秒，JPEG {1}，最长边 {2}px\n", config.intervalSeconds, config.jpegQuality, config.captureMaxSide))
-                    append(MoteI18n.text("仅非计费 Wi-Fi：{0} · 仅充电采集：{1} · 低于 {2}% 暂停（0 关闭）\n", if (config.wifiOnly) MoteI18n.text("开启") else MoteI18n.text("关闭"), if (config.chargingOnly) MoteI18n.text("开启") else MoteI18n.text("关闭"), config.batteryPauseBelowPct))
+                    append(MoteI18n.text("同步网络：{0} · 仅充电采集：{1} · 低于 {2}% 暂停（0 关闭）\n", CaptureSyncPresentation.networkPolicyLabel(config.networkPolicy), if (config.chargingOnly) MoteI18n.text("开启") else MoteI18n.text("关闭"), config.batteryPauseBelowPct))
                     append(MoteI18n.text("设备元数据：{0} · 应用规则 {1} 项\n", if (config.metadataEnabled) MoteI18n.text("上传新记录的实际状态") else MoteI18n.text("新记录不附带"), AppCollectionRules.parse(config.appCollectionRules).apps.size))
                     append(MoteI18n.text("\n统计口径与限制\n已保存表示本机入队成功；已上传表示节点已确认收到。本机副本按中央确认时间和保留天数清理；中央内容识别状态不影响本机保留。被过滤的画面不会入队。暂停按原因变更计次，无法用来计数丢弃的截图；请求可能因系统或进程中断缺少后续结果。统计与队列分开持久化，进程在两次写入之间终止时累计数可能少记；当前队列数量包含同步失败和待复核保留的图片。\n"))
                     append(MoteI18n.text("文件字节合计不是 Android 系统的安装占用；不含 APK、系统配额或其他分区。目录仅可由本应用读取，不是共享相册。"))

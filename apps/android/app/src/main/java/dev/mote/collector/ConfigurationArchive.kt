@@ -10,7 +10,7 @@ object ConfigurationArchive {
             .put("server", c.server)
             .put("deviceName", c.deviceName)
             .put("intervalSeconds", c.intervalSeconds)
-            .put("wifiOnly", c.wifiOnly)
+            .put("networkPolicy", c.networkPolicy.wire)
             .put("excludedPackages", c.excludedPackages)
             .put("masks", c.masks)
             .put("debugHttp", c.debugHttp)
@@ -73,7 +73,14 @@ object ConfigurationArchive {
             server = nextServer,
             deviceName = string(values, "deviceName", current.deviceName),
             intervalSeconds = int(values, "intervalSeconds", current.intervalSeconds),
-            wifiOnly = boolean(values, "wifiOnly", current.wifiOnly),
+            networkPolicy = when {
+                values.has("networkPolicy") -> {
+                    val wire = string(values, "networkPolicy", current.networkPolicy.wire)
+                    SyncNetworkPolicy.entries.single { it.wire == wire }
+                }
+                values.has("wifiOnly") -> SyncNetworkPolicy.fromLegacy(boolean(values, "wifiOnly", true))
+                else -> current.networkPolicy
+            },
             excludedPackages = string(values, "excludedPackages", current.excludedPackages),
             masks = string(values, "masks", current.masks),
             debugHttp = boolean(values, "debugHttp", current.debugHttp),
@@ -139,5 +146,5 @@ object ConfigurationArchive {
     private fun int(j: JSONObject, key: String, fallback: Int): Int {
         val n = long(j, key, fallback.toLong()); require(n in Int.MIN_VALUE..Int.MAX_VALUE); return n.toInt()
     }
-    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel", "projectionAllowStandaloneFullDisplay")
+    private val keys = setOf("syncPaused", "packedUpload", "uploadGateEnabled", "uploadGateText", "uploadGateFailure", "uiPageMode", "uiPageRules", "server", "token", "deviceName", "intervalSeconds", "networkPolicy", "wifiOnly", "excludedPackages", "masks", "debugHttp", "mode", "jpegQuality", "captureMaxSide", "chargingOnly", "batteryPauseBelowPct", "diagnosticsEnabled", "diagnosticsIntervalSeconds", "appCollectionRules", "metadataEnabled", "syncMode", "syncIntervalMinutes", "syncBatchSize", "jsonlWindowMinutes", "mediaCollectionEnabled", "screenCollectionEnabled", "notificationCollectionEnabled", "deviceEventCollectionEnabled", "syncChargingOnly", "syncBatteryNotLow", "imageDedupeMode", "localContentOcr", "ocrMode", "ocrAppModes", "imageDedupeDiagnosticsEnabled", "policyMigrationVersion", "screenScopeMode", "screenWhitelistPackages", "durationCollectionEnabled", "durationScopeMode", "durationPackages", "notificationScopeMode", "notificationPackages", "notificationContentLevel", "mediaScopeMode", "mediaPackages", "mediaContentLevel", "projectionAllowStandaloneFullDisplay")
 }

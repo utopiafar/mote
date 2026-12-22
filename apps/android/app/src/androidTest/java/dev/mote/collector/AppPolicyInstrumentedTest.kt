@@ -133,7 +133,7 @@ class AppPolicyInstrumentedTest {
             shell("settings put secure accessibility_enabled 1")
             waitUntil { CaptureAccessibilityService.connected }
             openFixture()
-            val config = settings.read().copy(server = server, token = token, deviceName = "合成 Android 分级采集", intervalSeconds = 5, wifiOnly = false, debugHttp = true, syncMode = "realtime",
+            val config = settings.read().copy(server = server, token = token, deviceName = "合成 Android 分级采集", intervalSeconds = 5, networkPolicy = SyncNetworkPolicy.ANY_NETWORK, debugHttp = true, syncMode = "realtime",
                 mode = "projection", uiPageMode = "screen_only", appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.ACTIVITY, "").json())
             settings.save(config)
             assertEquals("accessibility", config.effectiveMode())
@@ -241,7 +241,7 @@ class AppPolicyInstrumentedTest {
             shell("settings put secure enabled_accessibility_services ${context.packageName}/dev.mote.collector.CaptureAccessibilityService")
             shell("settings put secure accessibility_enabled 1"); waitUntil { CaptureAccessibilityService.connected }
             val base = settings.read().copy(server = fixture.getString("serverUrl"), token = fixture.getString("token"), deviceName = "合成 Android 投屏分级", intervalSeconds = 5,
-                wifiOnly = false, debugHttp = true, syncMode = "realtime", mode = "projection", uiPageMode = "screen_only", excludedPackages = "")
+                networkPolicy = SyncNetworkPolicy.ANY_NETWORK, debugHttp = true, syncMode = "realtime", mode = "projection", uiPageMode = "screen_only", excludedPackages = "")
             var activityRequests = -1L; var contentRequests = -1L
             for (mode in listOf(AppCollectionMode.ACTIVITY, AppCollectionMode.CONTENT)) {
                 val c = base.copy(appCollectionRules = AppCollectionRules.fromLines(AppCollectionMode.OFF, "${context.packageName}.test=${mode.wire}\ncom.android.systemui=content").json())

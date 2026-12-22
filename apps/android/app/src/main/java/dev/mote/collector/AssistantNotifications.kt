@@ -75,7 +75,7 @@ internal data class AssistantCardPreview(val id: String, val revision: Long, val
 internal class AssistantNotificationReader(private val client: CentralClient) {
     data class Page(val items: List<AssistantCardPreview>, val nextCursor: String?)
     private val scope = "scope=" + URLEncoder.encode("{\"kind\":\"all\"}", "UTF-8")
-    fun snapshot() = client.get("/api/assistant-notifications?$scope").also(AssistantNotice::snapshot)
+    fun snapshot() = client.notificationSnapshot(scope).also(AssistantNotice::snapshot)
     fun page(cursor: String? = null): Page {
         val value = client.get("/api/assistant-cards?$scope&limit=30" + (cursor?.let { "&cursor=" + URLEncoder.encode(it, "UTF-8") } ?: ""))
         val items = value.getJSONArray("items"); require(items.length() <= 30)

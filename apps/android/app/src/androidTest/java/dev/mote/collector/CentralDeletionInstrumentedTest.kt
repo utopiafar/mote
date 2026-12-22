@@ -39,7 +39,7 @@ class CentralDeletionInstrumentedTest {
         MoteI18n.select(context,"zh-CN");return value
     }
     private fun connect(value:JSONObject):CentralClient {
-        val origin=value.getString("origin");val token=value.getString("token");ConnectionGuard.change(context,origin,bindLocal=true) { Settings(context).let { settings -> settings.saveConnection(origin,token,"Generated deletion fixture",true);settings.save(settings.read().copy(syncMode="manual",syncPaused=true,wifiOnly=false,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true) } }
+        val origin=value.getString("origin");val token=value.getString("token");ConnectionGuard.change(context,origin,bindLocal=true) { Settings(context).let { settings -> settings.saveConnection(origin,token,"Generated deletion fixture",true);settings.save(settings.read().copy(syncMode="manual",syncPaused=true,networkPolicy = SyncNetworkPolicy.ANY_NETWORK,syncChargingOnly=false,syncBatteryNotLow=false),confirmCentralEndpoint=true) } }
         return CentralClient(origin,token)
     }
     private inner class ReaderSession(val host:ActivityScenario<CentralActivity>,val reader:Activity):AutoCloseable {

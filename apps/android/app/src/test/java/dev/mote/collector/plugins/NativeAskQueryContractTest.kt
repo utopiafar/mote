@@ -10,15 +10,14 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
-import java.net.HttpURLConnection
+import dev.mote.collector.HttpJson
 import java.net.URL
 import java.nio.file.Files
 import java.util.UUID
 
 /** Run by test-fixtures/ask-query.ts against private generated Central data.
  * Central performs the real queue admission, accepted message updates,
- * conversation paging and settings writes; the JDK replaces only Android's
- * missing HTTP boundary. */
+ * conversation paging and settings writes over the shared Android transport. */
 class NativeAskQueryContractTest {
     private val origin = System.getenv("MOTE_ASK_QUERY_ORIGIN").orEmpty()
     private val owner = System.getenv("MOTE_ASK_QUERY_TOKEN").orEmpty()
@@ -35,23 +34,7 @@ class NativeAskQueryContractTest {
     }
 
     private fun http(method: String, path: String, body: JSONObject? = null, authenticated: Boolean = true): Pair<Int, JSONObject?> {
-        val connection = URL(origin + path).openConnection() as HttpURLConnection
-        try {
-            connection.requestMethod = method
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            if (authenticated) connection.setRequestProperty("Authorization", "Bearer $owner")
-            if (body != null) {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            }
-            val status = connection.responseCode
-            val text = (if (status in 200..299) connection.inputStream else connection.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            return status to text?.takeIf(String::isNotBlank)?.let(::JSONObject)
-        } finally { connection.disconnect() }
+        return HttpJson.request(method, origin + path, body, if (authenticated) owner else null, maxResponseBytes = 8 * 1024 * 1024)
     }
 
     private fun started(directory: java.io.File): Pair<NativeAppRuntime, NativeAskController> {
@@ -95,11 +78,14 @@ class NativeAskQueryContractTest {
             assertTrue(receipt.status in CentralConversationMessage.statuses)
             assertEquals(evidenceId, message.getJSONArray("anchorEvidenceIds").getString(0))
 
-            recreated.receive(message, request)
+            assertTrue("acceptance clears the admitted draft", recreated.receive(message, request).clearDraft)
+            recreated.persistNow()
             assertEquals(receipt.id, recreated.messageId())
             assertFalse(recreated.state.has("pending"))
             assertEquals(receipt.status, recreated.status())
-            assertNull("an accepted message is never submitted twice", recreated.admission("Generated later question", "UTC"))
+            assertNull("there is no pending request to replay", recreated.admission("", "UTC"))
+            val later = requireNotNull(recreated.admission("Generated later question", "UTC"))
+            assertNotEquals("a later question must have a new identity", receipt.clientRequestId, later.getString("clientRequestId"))
 
             val replay = http("POST", "/api/conversations/messages", request)
             assertEquals(202, replay.first)
@@ -108,7 +94,9 @@ class NativeAskQueryContractTest {
             val restoredAgain = started(directory).second
             restoredAgain.restore()
             assertEquals(receipt.id, restoredAgain.messageId())
-            assertNull("process recreation never resubmits an accepted message", restoredAgain.admission("Generated later question", "UTC"))
+            assertFalse(restoredAgain.state.has("pending"))
+            assertNull("process recreation never resubmits an accepted message", restoredAgain.admission("", "UTC"))
+            restoredAgain.editQuestion("Generated unsent draft")
 
             assertEquals(200, http("POST", "/__fixture/release-query", JSONObject(), authenticated = false).first)
             released = true
@@ -122,7 +110,8 @@ class NativeAskQueryContractTest {
             }
             assertEquals("completed", current.getString("status"))
             val update = restoredAgain.receive(current)
-            assertTrue(update.clearDraft)
+            assertFalse("completion cannot clear a later draft", update.clearDraft)
+            assertEquals("Generated unsent draft", restoredAgain.state.getString("question"))
             assertEquals(receipt.id, update.messageId)
 
             val page = http("GET", "/api/conversations/$conversationId")

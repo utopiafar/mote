@@ -9,7 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
-import java.net.Socket
+import dev.mote.collector.SyncHttpClient
 import java.net.URL
 
 /** Run by test-fixtures/plugin-control-native.ts against private generated Central data. */
@@ -28,25 +28,10 @@ class PluginCenterNativeContractTest {
     private fun http(method: String, url: String, credential: String, body: ByteArray? = null): Pair<Int, JSONObject?> {
         val target = URL(url)
         assertEquals("127.0.0.1", target.host)
-        return Socket(target.host, target.port).use { socket ->
-            socket.soTimeout = 30_000
-            val bytes = body ?: byteArrayOf()
-            socket.getOutputStream().apply {
-                write(("$method ${target.file} HTTP/1.1\r\nHost: ${target.authority}\r\n" +
-                    "Authorization: Bearer $credential\r\nContent-Type: application/json\r\n" +
-                    "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray())
-                write(bytes); flush()
-            }
-            val response = socket.getInputStream().bufferedReader()
-            val status = response.readLine().split(' ')[1].toInt()
-            var contentLength: Int? = null
-            while (true) {
-                val header = response.readLine() ?: error("Incomplete generated HTTP response")
-                if (header.isEmpty()) break
-                if (header.startsWith("content-length:", ignoreCase = true)) contentLength = header.substringAfter(':').trim().toInt()
-            }
-            assertNotNull("Generated Central sends a fixed JSON response", contentLength)
-            status to response.readText().takeIf(String::isNotBlank)?.let(::JSONObject)
+        val headers = mapOf("Authorization" to "Bearer $credential", "Accept-Encoding" to "identity")
+        return SyncHttpClient.newCall(method, url, headers, body, "application/json").execute().use { response ->
+            assertNotNull("Generated Central sends a fixed JSON response", response.header("Content-Length"))
+            response.code to response.body?.string()?.takeIf(String::isNotBlank)?.let(::JSONObject)
         }
     }
 
@@ -56,7 +41,7 @@ class PluginCenterNativeContractTest {
         val inventory = control.inventory()
         assertTrue(inventory.revision > 0)
         assertTrue(inventory.installation.getBoolean("supported"))
-        assertEquals("worker", inventory.installation.getString("runtime"))
+        assertEquals("service", inventory.installation.getString("runtime"))
 
         val pkg = inventory.packages.single()
         assertEquals(packageId, pkg.id)
@@ -79,7 +64,8 @@ class PluginCenterNativeContractTest {
         assertFalse(instance.desired)
         assertEquals("unknown", instance.capabilities.single().state)
         assertFalse(inventory.catalog.any { it.getString("group") == "memory" })
-        assertEquals(4, inventory.catalog.size)
+        assertEquals(5, inventory.catalog.size)
+        assertTrue(inventory.catalog.any { it.getString("group") == "agent-runtimes" })
         assertTrue(inventory.catalog.any { it.getString("group") == "connectors" })
         assertTrue(inventory.catalog.all { it.has("repository") && it.has("name") && it.has("description") })
         assertNotNull(inventory.sourceContributions)
