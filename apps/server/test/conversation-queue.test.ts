@@ -107,7 +107,11 @@ test('two clients keep accepted messages in sequence and the real query complete
   const tasks=new TaskRecords(f.node.store),task=tasks.create({operationId:'generated-independent-task',kind:'assistant',requestId:randomUUID(),input:{goal:'Generated long work'},evidenceDependencies:{version:1,complete:true,ids:[]}},()=>{});assert.equal(task.state,'waiting');
   const second=await post(f.node,id,'Generated second',{authorization:`Bearer ${redeemed.token}`});
   assert.deepEqual([first.message.seq,second.message.seq],[0,1]);assert.equal(second.message.status,'queued');assert.equal(seen.length,1);
-  const pending=(await f.node.app.inject({url:`/api/conversations/${id}`,headers})).json();assert.deepEqual(pending.turns.map((turn:any)=>turn.question),['  Generated first  ','Generated second']);
+  const pending=await until(async()=>{
+    const conversation=(await f.node.app.inject({url:`/api/conversations/${id}`,headers})).json();
+    return conversation.status==='running'?conversation:undefined;
+  },'the queue processing the accepted second turn');
+  assert.deepEqual(pending.turns.map((turn:any)=>turn.question),['  Generated first  ','Generated second']);
   assert.equal(pending.status,'running');assert.equal(pending.turnCount,2);
   const listed=new Conversations(f.node.store).list();assert.equal(listed.items.find(item=>item.id===id)?.turnCount,2);
   const retried=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:second.payload});assert.equal(retried.statusCode,202,retried.body);assert.equal(retried.json().id,second.message.id);
@@ -228,8 +232,8 @@ test('source-only history excludes the wider main summary and exposes only compa
   f.node.conversations.append(f.node.conversations.get(id),{question:'GENERATED_WIDE_QUESTION',kind:'all'},result('GENERATED_WIDE_ANSWER',ids));
   f.node.conversations.append(f.node.conversations.get(id),{question:'GENERATED_HIDDEN_QUESTION',kind:'selection',sourceIds:['generated-hidden']},result('GENERATED_HIDDEN_ANSWER',[ids[1]]));
   f.node.conversations.append(f.node.conversations.get(id),{question:'GENERATED_HIDDEN_TAINTED_HISTORY',kind:'selection',sourceIds:['generated-visible']},result('GENERATED_HIDDEN_TAINTED_ANSWER',[ids[0]]));
-  const conversation=f.node.conversations.get(id),summary={text:'GENERATED_WIDE_SUMMARY',coveredThroughSeq:3,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:createHash('sha256').update(JSON.stringify([3,0,conversation.turns])).digest('hex'),evidenceDependencies:{version:1,complete:true,ids}};
-  f.node.store.db.prepare('INSERT INTO working_memories(id,json) VALUES(?,?)').run(id,JSON.stringify(summary));
+  const conversation=f.node.conversations.get(id),summary={text:'GENERATED_WIDE_SUMMARY',coveredThroughSeq:3,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:createHash('sha256').update(JSON.stringify([0,3,conversation.turns])).digest('hex'),evidenceDependencies:{version:1,complete:true,ids}};
+  f.node.store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run('wm:'+id,JSON.stringify(summary),summary.generatedAt);
   const turn=await post(f.node,id,'Generated source follow-up',headers,{kind:'selection',sourceIds:['generated-visible']});
   const finished=await settled(f.node,id,turn.message.id);if(failure)throw failure;assert.equal(finished.status,'completed',JSON.stringify(f.node.conversations.message(turn.message.id)));
 });

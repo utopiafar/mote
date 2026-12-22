@@ -6,6 +6,8 @@ export const modelBudgetSchema=z.object({
   contextWindow:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   // Existing provider meaning: output limit, not the input/context window.
   maxTokens:z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  // Task-specific input planning reserve. Older budgets use the output limit.
+  outputReserve:z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   historyRatio:z.number().min(0).max(1).default(0.5),
   lowWatermarkRatio:z.number().min(0).lt(1),
   tokenCounting:z.enum(['exact','estimated']),

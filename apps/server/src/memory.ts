@@ -94,6 +94,14 @@ function encodeMemoryCursor(row:{sort_at?:unknown;created_at?:unknown;id?:unknow
 }
 
 export type MemoryExtractOptions={workContract?:MemoryWorkContract;timeZone?:string;at?:string;integration?:Memory['integration'];strategy?:Memory['strategy'];reviewRunId?:string;reviewReceipt?:MemoryReviewReceipt;validateOnly?:boolean;profile?:'personal'|'coding';tier?:Memory['tier'];relatedMemoryIds?:string[];skillVersion?:string;evidenceRanges?:EvidenceRange[];expectedFingerprints?:Record<string,string>;onSaved?:(items:Memory[])=>void};
+export interface MemoryPageOptions {
+  includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];
+  projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;
+  id?:string;query?:string;contextPriority?:'standing';excludeCodingScoped?:boolean;excludeStanding?:boolean;
+  tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';
+  order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;
+  level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string;eventAfter?:string;eventBefore?:string;
+}
 export class MemoryStore {
   readonly deletions:MemoryDeletions;
   // Retain compiled handles only. Each guard still reads the current transaction.
@@ -179,7 +187,7 @@ export class MemoryStore {
     if(!row)return null;
     return order==='created'?Buffer.from(JSON.stringify({at:row.created_at,id:row.id})).toString('base64url'):encodeMemoryCursor(row);
   }
-  private buildPageQuery(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string;eventAfter?:string;eventBefore?:string}){
+  private buildPageQuery(args:MemoryPageOptions){
     const materialized=!hasUnmaterializedMemoryRows(this.store.db);
     const column=(name:string,path:string)=>materialized?`memories.${name}`:`json_extract(memories.json,'$.${path}')`;
     const conditions:string[]=[],values:(string|number)[]=[];
@@ -192,6 +200,8 @@ export class MemoryStore {
     if(args.id){conditions.push('memories.id=?');values.push(args.id);}
     if(args.layer&&args.layer!=='all'){conditions.push("json_extract(memories.json,'$.admission.layer')=?");values.push(args.layer);}
     if(args.contextPriority){conditions.push("json_extract(memories.json,'$.contextPriority')=?");values.push(args.contextPriority);}
+    if(args.excludeCodingScoped===true)conditions.push("COALESCE(json_extract(memories.json,'$.domain'),'')!='coding' AND COALESCE(json_array_length(memories.json,'$.scopeRefs'),0)=0");
+    if(args.excludeStanding===true)conditions.push("json_extract(memories.json,'$.contextPriority') IS NOT 'standing'");
     if(args.evidenceIds!==undefined){
       conditions.push("EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id) AND NOT EXISTS(SELECT 1 FROM evidence_links d WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.owner_id=memories.id AND d.target_id NOT IN (SELECT value FROM json_each(?)))");
       values.push(JSON.stringify(args.evidenceIds));
@@ -258,7 +268,7 @@ export class MemoryStore {
     const sortMs=typeof row.sort_at==='number'&&Number.isFinite(row.sort_at)?row.sort_at:undefined;
     return {...JSON.parse(String(row.json)),...(sortMs!==undefined?{eventAt:new Date(sortMs).toISOString()}:{}),...(row.context_priority?{contextPriority:row.context_priority}:{}),disclosure:{detail:'/api/memories/'+row.id,evidence:'/api/memories/'+row.id+'/evidence',text:'/api/memories/'+row.id+'/text'}};
   }
-  *iterateOverview(args:Parameters<MemoryStore['page']>[0]={},batchSize=200):Generator<{item:any;cursor:string}[]>{
+  *iterateOverview(args:MemoryPageOptions={},batchSize=200):Generator<{item:any;cursor:string}[]>{
     const {pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
     const orderBy=byCreated?'memories.created_at DESC,memories.id DESC':'memories.sort_at DESC,memories.created_at DESC,memories.id DESC';
     const statement=this.store.db.prepare(`SELECT id,created_at,${memoryOverviewProjectionSql} AS json,memories.sort_at AS sort_at,json_extract(memories.json,'$.contextPriority') AS context_priority FROM memories ${pageConditions.length?'WHERE '+pageConditions.join(' AND '):''} ORDER BY ${orderBy}`);
@@ -271,7 +281,7 @@ export class MemoryStore {
     if(chunk.length)yield chunk;
   }
   /** Lightweight metadata iterator for visibility counting without constructing overview JSON projections. */
-  *iterateVisibilityMeta(args:Parameters<MemoryStore['page']>[0]={},batchSize=500):Generator<Array<{id:string;evidence:string;evidenceIds:string|null;status:string|null;contextPriority:string|null;domain:string|null;codingKind:string|null}>>{
+  *iterateVisibilityMeta(args:MemoryPageOptions={},batchSize=500):Generator<Array<{id:string;evidence:string;evidenceIds:string|null;status:string|null;contextPriority:string|null;domain:string|null;codingKind:string|null}>>{
     const {conditions,values}=this.buildPageQuery(args);
     const statement=this.store.db.prepare(`SELECT id,
       json_extract(memories.json,'$.evidence') AS evidence,
@@ -309,7 +319,7 @@ export class MemoryStore {
     const parsed=row?.next_at?Date.parse(String(row.next_at)):NaN;
     return Number.isFinite(parsed)?parsed:Infinity;
   }
-  page(args:{includeHistory?:boolean;asOf?:string;sourceId?:string;sourceIds?:readonly string[];evidenceIds?:readonly string[];projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;id?:string;query?:string;contextPriority?:'standing';tier?:Memory['tier'];kind?:Memory['kind'];status?:Memory['status'];layer?:'observation'|'memory'|'all';order?:'created'|'event';cursor?:string;offset?:number;excludeWithdrawn?:boolean;includeTotal?:boolean;level?:'overview'|'detail';limit?:number;includeStale?:boolean;deviceId?:string;after?:string;before?:string;eventAfter?:string;eventBefore?:string}={}):{items:any[];nextCursor:string|null;total?:number} {
+  page(args:MemoryPageOptions={}):{items:any[];nextCursor:string|null;total?:number} {
     if(args.cursor&&args.offset!==undefined)throw new StoreError('Cannot combine memory cursor and offset',400);
     const limit=Math.max(1,Math.min(args.limit??30,200)),offset=args.offset===undefined?0:Math.max(0,Math.trunc(args.offset));
     const {conditions,values,pageConditions,pageValues,byCreated}=this.buildPageQuery(args);
@@ -322,6 +332,19 @@ export class MemoryStore {
   }
   list(args:Parameters<MemoryStore['page']>[0]={}){return this.page(args).items;}
   text(id:string){const m=this.get(id);return `# ${m.title}\n\n${m.statement}\n\n## Uncertainty\n\n${m.uncertainty}\n\n## Provenance\n\nStatus: ${m.status}\nTier: ${m.tier??'episode'}\nKind: ${m.kind??'episodic'}\nModel: ${m.model}\nSkill: ${m.skillVersion??'unknown'}\n\n${(m.evidence??[]).map(e=>`- ${e.id} (${e.occurredAt??e.recordedAt??e.capturedAt})${e.quote?'\n  '+e.quote.replaceAll('\n','\n  '):''}`).join('\n')}\n`;}
+  /** Fetch canonical cards for one synchronous visibility or transport check. */
+  getMany(ids:readonly string[],filter?:MemoryPageOptions){
+    const cards=new Map<string,Memory>();
+    if(!ids.length)return cards;
+    const {conditions,values}=filter?this.buildPageQuery(filter):{conditions:[],values:[]};
+    const rows=this.store.db.prepare(`SELECT memories.json FROM json_each(?) wanted CROSS JOIN memories ON memories.id=wanted.value
+      ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).all(JSON.stringify([...new Set(ids)]),...values);
+    for(const row of rows){
+      const card=memorySchema.parse(JSON.parse(String(row.json)));
+      cards.set(card.id,card);
+    }
+    return cards;
+  }
   get(id:string):Memory{const row=this.store.db.prepare('SELECT json FROM memories WHERE id=?').get(id) as {json:string}|undefined;if(!row)throw new StoreError('Memory not found',404);return memorySchema.parse(JSON.parse(row.json));}
   /** Retire products of this interpretation, not the independent originals.
    * The existing evidence invalidation also fences frozen task inputs and late

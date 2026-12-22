@@ -37,8 +37,8 @@ for(const mutation of ['lease-renewal','delete-during-validation','delete-during
  assert.equal(dependencies.length,8193);
  const saved=node.conversations.append(undefined,{question:'Generated previous overview'},{answer:'Generated previous overview.',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:dependencies}});
  const reader=node.featureServices.evidenceReader,validate=reader.contextDependenciesAllowed.bind(reader);let metadataChecks=0;
- reader.contextDependenciesAllowed=(ids,policy)=>{metadataChecks++;const allowed=validate(ids,policy);
-  if(mutation==='delete-during-validation'&&ids.length===256&&!deleted){deleted=true;setImmediate(()=>node.store.delete(victim));}
+ reader.contextDependenciesAllowed=(ids,...args)=>{metadataChecks++;const allowed=validate(ids,...args);
+  if(mutation==='delete-during-validation'&&ids.includes(victim)&&!deleted){deleted=true;setImmediate(()=>node.store.delete(victim));}
   return allowed;
  };
  const started=performance.now(),response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated follow-up',conversationId:saved.conversationId}});
@@ -46,6 +46,7 @@ for(const mutation of ['lease-renewal','delete-during-validation','delete-during
  assert.equal(response.statusCode,200,response.body);assert.equal(providerStarts,1,'lease renewal never repeats a submitted provider call');
  assert.ok(performance.now()-started>=31_000);assert.ok(metadataChecks>32,'the entire authorization set is processed, with scheduling yields');
  assert.equal(response.json().evidenceDependencies.complete,true);assert.deepEqual(new Set(response.json().evidenceDependencies.ids),new Set(dependencies));
- const execution=node.store.db.prepare("SELECT state,attempts FROM jobs WHERE kind='delegation.coordinator.query' ORDER BY rowid DESC LIMIT 1").get()!;
- assert.equal(execution.state,'succeeded');assert.equal(execution.attempts,1);
+ const runs=node.queryRuns.list().filter(run=>run.conversationId===saved.conversationId);
+ assert.equal(runs.length,1);
+ assert.equal(runs[0].execution?.status,'succeeded');assert.equal(runs[0].execution?.attempts,1);
 });

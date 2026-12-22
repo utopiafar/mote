@@ -109,6 +109,40 @@ test('an acknowledged amendment survives Central restart as controlled prepared 
   const firstPid=rpc.find(row=>row.method==='turn/start').pid,initialTools=rpc.find(row=>row.method==='thread/start'&&row.pid===firstPid).params.dynamicTools,recoveredTools=rpc.find(row=>row.method==='thread/start'&&row.pid===recovered.pid).params.dynamicTools;assert.deepEqual(recoveredTools,initialTools,'recovery adds no history/search or other runtime tool');assert.equal(envelope.conversation,undefined,'later conversation bodies are not injected while restoring the original task');
 });
 
+test('acknowledged recovery with prior history keeps only the original history prefix',{timeout:30000},async t=>{
+  const f=await fixture(t);
+  const prior=await f.post('GENERATED-PRIOR-HISTORY');
+  assert.equal((await f.settled(prior.message.id)).status,'completed');
+  f.setMode('hold-terminal');
+  const first=await f.post('GENERATED-LONG-WORK');await f.started(first.message.id);
+  const second=await f.post('GENERATED-OWNER-CORRECTION');
+  assert.equal((await f.settled(second.message.id)).steering.state,'accepted');
+  const later=await f.post('GENERATED-UNRELATED');
+  assert.equal((await f.settled(later.message.id)).status,'completed');
+  await f.restart();
+  assert.equal((await f.settled(first.message.id)).status,'completed');
+  const attempts=f.rpc().filter(row=>row.method==='turn/start').map(row=>JSON.parse(row.params.input[0].text)).filter(input=>input.request==='GENERATED-LONG-WORK');
+  assert.equal(attempts.length,2);
+  assert.match(JSON.stringify(attempts[0].conversation),/GENERATED-PRIOR-HISTORY/);
+  assert.deepEqual(attempts[1].conversation,attempts[0].conversation);
+  assert.doesNotMatch(JSON.stringify(attempts[1]),/GENERATED-UNRELATED/);
+  assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);
+});
+
+test('a changed preparation pin blocks acknowledged steering recovery before dispatch',{timeout:30000},async t=>{
+  const f=await fixture(t);f.setMode('hold-terminal');
+  const first=await f.post('GENERATED-LONG-WORK');await f.started(first.message.id);
+  const second=await f.post('GENERATED-OWNER-CORRECTION');
+  assert.equal((await f.settled(second.message.id)).steering.state,'accepted');
+  const before=f.rpc().filter(row=>row.method==='turn/start').length;
+  const changed=f.node.store.db.prepare("UPDATE conversation_turns SET json=json_set(json,'$.steering.preparation.fingerprint',?) WHERE id=? AND json_type(json,'$.steering.preparation.fingerprint')='text'").run('0'.repeat(64),second.message.id);
+  assert.equal(changed.changes,1);
+  await f.restart();
+  assert.equal((await f.settled(first.message.id)).status,'failed');
+  assert.equal(f.rpc().filter(row=>row.method==='turn/start').length,before);
+  assert.equal(f.rpc().filter(row=>row.method==='turn/steer').length,1);
+});
+
 test('current original withdrawal rejects in-flight disposition and its old task while a fresh empty-scope message remains independent',{timeout:30000},async t=>{
   const f=await fixture(t);f.setMode('hold-route');const id=randomUUID(),text='GENERATED-PRIVATE-ORIGINAL-STEERING-CONTENT';
   const intake=await f.node.app.inject({method:'POST',url:'/api/captures',headers:f.headers,payload:{id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',capturedAt:new Date().toISOString(),durationMs:0,ocrText:text}});assert.equal(intake.statusCode,201,intake.body);

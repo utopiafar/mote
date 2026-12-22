@@ -4,21 +4,24 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {buildContextEnvelope,parseAnswer,type QueryInput} from '@mote/agent';
+import {assembleHostContext,buildContextEnvelope,estimateSerializedTokens,parseAnswer,type QueryInput} from '@mote/agent';
+import {formatEvidenceRef} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 import {TaskRecords} from '../src/task-records.js';
+import {queryModelBudget} from '../src/query-model-budget.js';
 import {readCurrentMemoryPage} from '../src/current-memory.js';
 import {authorizeFixtureModels,fixtureTopicResult} from './fixtures/model-authorization.js';
 import {fixtureMemoryWorkResult} from './fixtures/memory-planning.js';
 import {RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE} from '../src/memory-range-selection-policy.js';
 
 const headers={authorization:'Bearer generated-current-memory-owner'};
-async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<any>=async()=>({answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}}),options:{modelMaxTokens?:number}={}){
+async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<any>=async()=>({answer:'Generated answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}}),options:{modelMaxTokens?:number;contextWindow?:number;warnings?:boolean}={}){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-current-memory-'));
- const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-current-memory-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
+ const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-current-memory-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:options.warnings?'warn':'silent'}}};
  if(options.modelMaxTokens!==undefined)Object.assign(config.initialDocument!.models.deployment,{maxTokens:options.modelMaxTokens});
+ if(options.contextWindow!==undefined)Object.assign(config.initialDocument!.models.deployment,{contextWindow:options.contextWindow});
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query,close:async()=>{}}});await node.app.ready();
  t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
  const add=async(text:string,deviceId='generated-work')=>{
@@ -27,7 +30,7 @@ async function fixture(t:TestContext,query:(input:QueryInput)=>Promise<any>=asyn
   return id;
  };
  const memory=(id:string,title:string,extra:Record<string,unknown>={})=>{
-  const record=node.store.evidence([id])[0]!;
+  const record=node.memories.readEvidence([id])[0]!;
   const raw={answer:JSON.stringify({memories:[{title,statement:`${record.ocrText} [${id}]`,uncertainty:'Generated fixture',evidenceIds:[id],...extra}]}),citations:[{id,capturedAt:record.capturedAt,appName:'Generated',excerpt:record.ocrText}],trace:[],runId:randomUUID()};
   const draft=node.memories.extract(fixtureMemoryResult(node.memories,raw),'generated').items[0]!;
   return {draft,published:node.memories.publish(draft.id,draft.version),raw};
@@ -77,15 +80,130 @@ for(const recipe of [RANGE_SELECTION_PERSONAL_RECIPE,SINGLE_PASS_PERSONAL_RECIPE
  assert.equal(extracts,2);assert.equal(reviews,recipe.id===SINGLE_PASS_PERSONAL_RECIPE.id?0:2);
  const configuration=(await f.node.app.inject({url:'/api/configuration',headers})).json();
  const capacity=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:configuration.revision,value:{context:{contextWindow:256000,contextWindowSource:'configured'}}}});assert.equal(capacity.statusCode,200,capacity.body);
+ const pages=t.mock.method(f.node.featureServices.evidenceReader,'ownerChatMemoryPage');
  const chat=await f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Give generated project advice from the available context.'}});assert.equal(chat.statusCode,200,chat.body);assert.equal(chats,1);assert.deepEqual(chat.json().citations,[]);
  const input=seen[0],selected=input.openingMemories!.filter(value=>value.contextPriority==='standing');
  assert.deepEqual(new Set(selected.map(value=>value.id)),new Set(standing.map(value=>value.id)));assert.equal(input.openingMemories!.length,108);
+ const reads=pages.mock.calls.map(call=>call.arguments[0]!);
+ assert.deepEqual(reads.filter(args=>args.contextPriority==='standing').map(args=>[args.level,Boolean(args.cursor)]),[['detail',false],['detail',true]]);
+ assert.ok(!reads.some(args=>args.id&&standing.some(card=>args.id===formatEvidenceRef('memory',card.id))));
  const thirdParty=selected.find(value=>value.id===standing[0].id)!;assert.equal(thirdParty.admission?.attribution,'third_party');assert.equal(thirdParty.statement,standing[0].statement);assert.equal(thirdParty.uncertainty,standing[0].uncertainty);assert.match(thirdParty.statement,/EXACT CONDITION TAIL/);assert.match(thirdParty.uncertainty,/UNCERTAINTY TAIL/);
  assert.ok(standing.every(value=>input.contextEvidenceDependencies?.ids.includes(value.id)));
 });
 
+test('standing SQL exclusion handles absent, null, non-array and empty scope references',async t=>{
+ const {node,add,memory}=await fixture(t);
+ const card=memory(await add('Generated scope filter'),'Generated rule',{contextPriority:'standing'}).published;
+ const included=()=>node.memories.page({contextPriority:'standing',excludeCodingScoped:true}).items.some(item=>item.id===card.id);
+ assert.equal(included(),true);
+ const set=node.store.db.prepare("UPDATE memories SET json=json_set(json,'$.domain',json(?),'$.scopeRefs',json(?)) WHERE id=?");
+ for(const refs of [null,[],false,42,'fixture',{},[{}]]){
+  for(const domain of [null,'personal','coding']){
+   set.run(JSON.stringify(domain),JSON.stringify(refs),card.id);
+   assert.equal(included(),domain!=='coding'&&!(Array.isArray(refs)&&refs.length>0),JSON.stringify({domain,refs}));
+  }
+ }
+});
+
+test('configured and declared CLI windows keep task reserves distinct from the output ceiling',()=>{
+ const preferences={historyRatio:0.5,lowWatermarkRatio:0.5,contextWindow:null,contextWindowSource:'conservative' as const};
+ for(const taskKind of ['chat','insight','memory','followup','semantic'] as const){
+  const reserve=taskKind==='chat'||taskKind==='insight'?16384:8192;
+  for(const capacity of [{contextWindow:200000},{declaredContextWindow:200000}]){
+   const budget=queryModelBudget({protocol:'cli-plugin',maxTokens:65536,taskKind,...capacity},preferences);
+   assert.equal(budget.maxTokens,65536);assert.equal(budget.outputReserve,reserve);assert.equal(budget.contextWindow,200000);
+  }
+ }
+});
+
+test('owner chat accepts before scanning formal standing cards and fits a 120k opening with a 64k output ceiling',async t=>{
+ const seen:QueryInput[]=[];
+ const {node,memory}=await fixture(t,async input=>{
+  seen.push(input);
+  return {answer:'Generated response',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:input.contextEvidenceDependencies};
+ },{contextWindow:200000,modelMaxTokens:65536,warnings:true});
+ const observedAt='2026-10-01T00:00:00Z';
+ node.sources.register({id:'generated-coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-work',platform:'macos'});
+ node.sourcePipelines.configure('generated-coding',{settleSeconds:0});
+ await node.sources.upsert('generated-coding',{externalId:'event',revision:'1',observedAt,kind:'message',layer:'original',text:'Generated workspace constraint.',
+  document:{recordedAt:observedAt,timeBasis:'recorded',contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'fixture',projectIdentity:'workspace',sessionId:'session',eventId:'event',role:'user',attribution:'human',part:0,parts:1}}});
+ node.sources.register({id:'generated-personal',name:'Generated personal',kind:'custom',deviceId:'generated-work',platform:'import'});
+ const personal=async(externalId:string)=>node.sources.upsert('generated-personal',{externalId,revision:'1',observedAt,kind:'message',layer:'original',text:'Generated personal evidence '+externalId,document:{contentRole:'authored'}});
+ await personal('allowed');const excluded=await personal('excluded');
+ await node.materialOrganizer.tick();await node.sourcePipelines.tick();
+ const original=(sourceId:string,externalId?:string)=>{
+  const material=node.materials.list({sourceId}).items.find(item=>!externalId||item.origin.externalId===externalId)!;
+  assert.ok(material);if(!externalId)assert.equal(material.kind,'mote.coding-session');
+  return node.materials.evidenceIds(material.ref)[0]!;
+ };
+ const codingId=original('generated-coding'),personalId=original('generated-personal','allowed'),excludedId=original('generated-personal','excluded');
+ const coding=Array.from({length:120},(_,i)=>memory(codingId,'Generated workspace '+i,{
+  statement:'Generated workspace '+i+' ['+codingId+']',contextPriority:'standing',
+  ...(i%2?{coding:{kind:'preference',scope:'session',applicability:'Generated workspace',validation:'observed'}}:{domain:'personal'}),
+ }).published);
+ assert.ok(coding.every(card=>card.scopeRefs?.length));
+ const allowed=Array.from({length:40},(_,i)=>memory(personalId,'Generated personal '+i,{
+  statement:'Generated personal condition '+i+' '+('Generated complete condition. ').repeat(235)+'TAIL ['+personalId+']',contextPriority:'standing',
+ }).published);
+ const hidden=memory(excludedId,'Generated private constraint',{contextPriority:'standing'}).published;
+ node.store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(excluded.id);
+ const reader=node.featureServices.evidenceReader,filter={contextPriority:'standing' as const,excludeCodingScoped:true};
+ assert.equal(node.memories.page({contextPriority:'standing',includeTotal:true}).total,161);
+ const filteredIds=new Set([...allowed,hidden].map(item=>item.id));
+ assert.deepEqual(new Set(node.memories.page({...filter,limit:100}).items.map(item=>item.id)),filteredIds);
+ assert.deepEqual(new Set([...node.memories.iterateOverview(filter)].flat().map(row=>row.item.id)),filteredIds);
+ assert.deepEqual(new Set([...node.memories.iterateVisibilityMeta(filter)].flat().map(row=>row.id)),filteredIds);
+ const conversationId=(await node.app.inject({url:'/api/conversations/main',headers})).json().id;
+ const pages=t.mock.method(reader,'ownerChatMemoryPage'),materialReads=t.mock.method(node.materials,'evidence');
+ const storePages=t.mock.method(reader.memories,'page');
+ const start=performance.now();
+ const receipt=await node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId,clientRequestId:randomUUID(),question:'你好',scope:{kind:'all'}}});
+ const admitted=performance.now()-start;
+ assert.equal(receipt.statusCode,202,receipt.body);
+ assert.equal(pages.mock.callCount(),0,'HTTP admission must finish before synchronous opening work begins');
+ const id=receipt.json().id,deadline=Date.now()+10000;
+ let message=node.conversations.message(id);
+ while(!['completed','failed','cancelled'].includes(message.status)&&Date.now()<deadline){
+  await new Promise<void>(resolve=>setTimeout(resolve,10));message=node.conversations.message(id);
+ }
+ assert.equal(message.status,'completed',JSON.stringify(message.error));
+ assert.equal(seen.length,1);
+ const input=seen[0],leads=input.openingMemories!;
+ assert.deepEqual(new Set(leads.map(lead=>lead.id)),new Set(allowed.map(item=>item.id)));
+ assert.ok(leads.every(lead=>lead.statement.includes('TAIL')&&input.contextEvidenceDependencies?.ids.includes(lead.id)));
+ assert.ok(!input.contextEvidenceDependencies?.ids.some(value=>[codingId,excludedId,hidden.id].includes(value)));
+ assert.equal(input.modelBudget?.outputReserve,16384);assert.equal(input.modelBudget?.maxTokens,65536);assert.equal(input.modelBudget?.contextWindow,200000);
+ const leadTokens=estimateSerializedTokens(leads).tokens;
+ assert.ok(leadTokens>115000&&leadTokens<125000,String(leadTokens));
+ const assembled=assembleHostContext(input,[],65536);
+ const fixed=estimateSerializedTokens(assembled.system).tokens+2*estimateSerializedTokens(assembled.tools).tokens+512+estimateSerializedTokens(assembled.prompt).tokens+1024;
+ assert.ok(fixed+65536>200000&&fixed+16384<=200000,'only the task reserve fits the full prompt');
+ const reads=pages.mock.calls.map(call=>call.arguments[0]!);
+ assert.deepEqual(reads.filter(args=>args.contextPriority==='standing').map(args=>[args.level,args.excludeCodingScoped]),[['detail',true]]);
+ assert.ok(!reads.some(args=>args.id),'no per-card detail requests');
+ assert.ok(!storePages.mock.calls.some(call=>call.arguments[0]?.id),'transport revalidation also uses a batch');
+ assert.ok(materialReads.mock.calls.some(call=>call.arguments[2]&&call.arguments[0].includes(personalId)),'lineage fallback reads metadata');
+ assert.ok(!materialReads.mock.calls.some(call=>call.arguments[0].includes(codingId)),'ordinary passes must not revalidate coding standing cards');
+ assert.ok(!node.diagnostics.recent().some(event=>event.event==='agent.query_budget'));
+ t.diagnostic(JSON.stringify({admissionMs:Math.round(admitted),leadTokens,standingCards:leads.length,openingPageCalls:reads.length}));
+
+ node.sources.update('generated-personal',{enabled:false});
+ const paused=await reader.ownerChatMemoryPage({...filter,status:'published',level:'detail',limit:100});
+ assert.deepEqual(new Set(paused.items.map(card=>card.id)),new Set(allowed.map(card=>card.id)));
+ assert.equal((await reader.memoryPageAsync({...filter,status:'published',level:'detail'})).items.length,0);
+ const projection=({id,deviceId,privacy,source,capturedAt,provenance}:import('@mote/shared').CaptureRecord)=>({id,deviceId,privacy,source,capturedAt,provenance});
+ for(const anchor of [personalId,codingId]){
+  const refs=[formatEvidenceRef('capture',anchor)];
+  const [full]=reader.archivedEvidence(refs,{});
+  const [meta]=reader['readEvidence'](refs,{},true,{scoped:new Map(),heads:new Map()},'metadata');
+  assert.ok(meta.privacy&&meta.provenance);
+  assert.deepEqual(projection(meta),projection(full));
+  assert.equal(meta.ocrText,'');
+ }
+});
+
 test('complete standing context uses the actual product budget and fails before model dispatch instead of truncating',async t=>{
- let calls=0;const f=await fixture(t,async()=>{calls++;return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};},{modelMaxTokens:512});
+ let calls=0;const f=await fixture(t,async()=>{calls++;return {answer:'Generated budget answer',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};},{modelMaxTokens:512,warnings:true});
  const view=(await f.node.app.inject({url:'/api/configuration',headers})).json();
  const configured=await f.node.app.inject({method:'PUT',url:'/api/configuration/conversations',headers,payload:{revision:view.revision,value:{context:{contextWindow:32000,contextWindowSource:'configured'}}}});assert.equal(configured.statusCode,200,configured.body);
  const chat=()=>f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated small request'}});
@@ -94,6 +212,19 @@ test('complete standing context uses the actual product budget and fails before 
  const memory=f.memory(original,'Generated large standing context',{statement,contextPriority:'standing'}).published;
  const response=await chat();assert.equal(response.statusCode,413,response.body);assert.equal(response.json().error,'too_large');assert.equal(typeof response.json().requestId,'string');assert.equal(calls,1,'a request that cannot hold standing context is rejected before the provider');
  const failure=f.node.queryRuns.list().find(run=>run.status==='failed');assert.ok(failure);assert.equal(failure.error?.diagnostic?.code,'contextWindowExceeded');assert.equal(failure.error?.diagnostic?.stage,'validation');
+ assert.equal(failure.error?.diagnostic?.source,'runtime');
+ const warnings=f.node.diagnostics.recent().filter(event=>event.event==='agent.query_budget');
+ assert.equal(warnings.length,1);
+ const [warning]=warnings,sizes=warning.sizes!;
+ assert.deepEqual([warning.level,warning.statusCode,warning.operation,warning.category],['warn',413,'query','too_large']);
+ assert.deepEqual(Object.keys(sizes).sort(),['contextWindow','maxTokens','outputReserve','systemTokens','toolSchemaTokens','currentInputTokens','toolReserveTokens','totalTokens','inputBudget','overflow','standingLeadCount','ordinaryLeadCount','leadsTokens'].sort());
+ assert.ok(Object.values(sizes).every(value=>Number.isSafeInteger(value)&&value>=0));
+ assert.deepEqual([sizes.contextWindow,sizes.maxTokens,sizes.outputReserve,sizes.standingLeadCount,sizes.ordinaryLeadCount],[32000,512,512,1,0]);
+ assert.equal(sizes.totalTokens,sizes.systemTokens+sizes.toolSchemaTokens+sizes.currentInputTokens+sizes.toolReserveTokens+sizes.outputReserve);
+ assert.equal(sizes.overflow,sizes.totalTokens-sizes.contextWindow);assert.ok(sizes.overflow>0);
+ assert.equal(sizes.inputBudget,sizes.currentInputTokens-sizes.overflow);
+ assert.ok(sizes.leadsTokens>=estimateSerializedTokens(statement).tokens);
+ for(const secret of ['Generated','TAIL MUST REMAIN',original,memory.id])assert.ok(!JSON.stringify(warning).includes(secret));
  assert.equal(f.node.memories.get(memory.id).statement,statement);assert.equal(f.node.memories.get(memory.id).status,'published');
 });
 
@@ -126,7 +257,7 @@ for(const mutation of ['correct','forget','source-version','privacy-revoke'] as 
   }else if(mutation==='forget'){
    const response=await f.node.app.inject({method:'DELETE',url:'/api/memories/'+memory.id,headers});assert.equal(response.statusCode,200,response.body);
   }else if(mutation==='source-version')await f.node.sources.upsert('generated-standing-fence',{...item,revision:'2',text:'Generated replacement constraint.'});
-  else f.node.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(original.id);
+  else f.node.store.db.prepare("UPDATE items SET privacy_excluded=1,payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").run(original.id);
  }finally{release();}
  let run=f.node.queryRuns.get(id);for(let attempt=0;attempt<100&&run.status==='running';attempt++){await new Promise<void>(resolve=>setImmediate(resolve));run=f.node.queryRuns.get(id);}
  assert.notEqual(run.status,'completed',JSON.stringify(run));assert.doesNotMatch(JSON.stringify(run),/GENERATED_STALE_STANDING_ADVICE/);
@@ -144,7 +275,7 @@ test('the correction API invalidates dependent frozen work and the next real cha
  const corrected=await f.node.app.inject({method:'POST',url:`/api/memories/${old.id}/correct`,headers,payload:{version:old.version,title:'Generated Tuesday appointment',statement:'The appointment was moved to Tuesday.'}});assert.equal(corrected.statusCode,200,corrected.body);
  const next=corrected.json();assert.equal(f.node.store.evidence([next.correction.noteId])[0].ocrText,'The appointment was moved to Tuesday.');
  assert.ok(f.node.store.db.prepare("SELECT 1 FROM changes WHERE seq>? AND id=? AND operation='upsert'").get(previousChange,next.correction.noteId),'the existing change stream records the new owner evidence');
- assert.ok(f.node.store.db.prepare("SELECT 1 FROM memory_events WHERE stream='memory' AND entity=?").get(next.id),'the existing Memory stream records the current revision');
+ assert.ok(f.node.store.db.prepare("SELECT 1 FROM memory_events WHERE kind='memory_event' AND revision='memory' AND item_id=?").get(next.id),'the existing Memory stream records the current revision');
  assert.equal(tasks.get(task.id).state,'stale');assert.equal(f.node.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(task.id)!.input_json,null);
  assert.throws(()=>tasks.saveResult(task.id,task.revision,{answer:'Generated late Monday result'},{version:1,complete:true,ids:[old.id]},()=>{}),{statusCode:409});
  const prior=f.node.conversations.get(before.conversationId);assert.equal(prior.turns[0].evidenceStale,true);

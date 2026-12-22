@@ -38,10 +38,16 @@ test('all explicitly standing cards survive pagination and newer ordinary cards 
   statement:'Generated scoped constraint. '.repeat(40)+'EXACT APPLICABILITY TAIL',uncertainty:'Generated uncertainty. '.repeat(20)+'UNCERTAINTY TAIL',
   admission:{layer:'memory',reason:'Generated standing choice',scope:'Only this generated project',attribution:index===0?'third_party':'user'}}));
  const ordinary=Array.from({length:12},(_,index)=>card('recent-'+index,{title:'Newer generated ordinary card',createdAt:'2026-09-19T00:00:00Z'})),details=[...standing,...ordinary],calls:any[]=[];
+ const pageTurns:string[]=[];
  const scoped:ContextReader={...reader(details),memories:async args=>{
   calls.push(args);
   if(args.id)return {items:details.filter(item=>item.id===args.id)};
-  if(args.contextPriority==='standing'){const offset=Number(args.cursor??0);return {items:standing.slice(offset,offset+3),nextCursor:offset+3<standing.length?String(offset+3):null};}
+  if(args.contextPriority==='standing'){
+   const offset=Number(args.cursor??0);
+   pageTurns.push('read '+offset);
+   if(offset+3<standing.length)setImmediate(()=>pageTurns.push('yield '+offset));
+   return {items:standing.slice(offset,offset+3),nextCursor:offset+3<standing.length?String(offset+3):null};
+  }
   return {items:ordinary.slice(0,args.limit)};
  }};
  const result=await openingMemoryContext(scoped,'Generated request',{deviceId:'generated',contextTime:'2026-09-20T00:00:00Z'});
@@ -49,8 +55,20 @@ test('all explicitly standing cards survive pagination and newer ordinary cards 
  assert.equal(result.leads.length,12,'all seven standing items coexist with five optional ordinary leads');
  assert.equal(result.leads[0].title,standing[0].title);assert.equal(result.leads[0].statement,standing[0].statement);assert.equal(result.leads[0].uncertainty,standing[0].uncertainty);assert.equal(result.leads[0].admission?.attribution,'third_party');
  assert.equal(calls.filter(call=>call.contextPriority==='standing').length,3);
+ assert.deepEqual(pageTurns,['read 0','yield 0','read 3','yield 3','read 6']);
+ assert.equal(calls.filter(call=>call.id).length,0,'complete cards do not need another disclosure round trip');
  assert.ok(calls.every(call=>call.deviceId==='generated'&&call.asOf==='2026-09-20T00:00:00Z'));
  assert.ok(standing.every(item=>result.evidenceDependencies.ids.includes(item.id)));assert.equal(result.evidenceDependencies.complete,true);
+});
+
+test('an overview missing the statement or evidence ids still requires a detail read',async()=>{
+ const details=[card('missing-statement'),card('missing-ids')],expanded:string[]=[];
+ const result=await openingMemoryContext({memories:async args=>{
+  if(args.id){expanded.push(args.id);return {items:details.filter(item=>item.id===args.id)};}
+  return {items:args.contextPriority?[]:[{...details[0],statement:undefined},{...details[1],evidenceIds:undefined}]};
+ }},'Generated request',{});
+ assert.deepEqual(expanded,details.map(item=>item.id));
+ assert.deepEqual(result.evidenceDependencies,{version:1,complete:true,ids:['missing-statement',originalId,'missing-ids']});
 });
 
 test('a repeated standing cursor fails explicitly instead of returning a partial standing set',async()=>{

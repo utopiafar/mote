@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
+import {insertEvidenceLink} from '../src/evidence-links.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 import {ContextAnnotationStore} from '../src/context-annotations.js';
@@ -45,7 +46,7 @@ test('reading a recording batch resolves each exact original context once while 
  const material=materials.publish({id:materialId('generated-recording-context','combined'),kind:'mote.note',schemaVersion:1,title:'Generated combined recordings',origin:{sourceId:'generated-recording-context',externalId:'combined'},members:originals.map(original=>({id:original.id,kind:'capture',ref:'capture:'+original.id})),blocks,artifacts:[{key:'material',state:'ready',blockIds:blocks.map(block=>block.id)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
  const reader=new EvidenceReader(store,sources,files,undefined,undefined,materials),ids=materials.evidenceIds(material.ref),individual=ids.flatMap(id=>reader.memories.readEvidence([id]));
  const rawIndividual=chunkIds.flatMap(id=>reader.memories.readEvidence([id]));let rawContextReads=0;
- const rawPrepare=store.db.prepare.bind(store.db),rawSpy=t.mock.method(store.db,'prepare',(sql:string)=>{if(sql.includes('CROSS JOIN material_members'))rawContextReads++;return rawPrepare(sql);});
+ const rawPrepare=store.db.prepare.bind(store.db),rawSpy=t.mock.method(store.db,'prepare',(sql:string)=>{if(sql.includes('CROSS JOIN evidence_links m')&&sql.includes('FROM originals o'))rawContextReads++;return rawPrepare(sql);});
  const rawBatch=reader.memories.readEvidence(chunkIds);rawSpy.mock.restore();
  assert.deepEqual(rawBatch,rawIndividual,'raw transcript lineage preserves the same exact per-original declarations as individual reads');
  assert.equal(rawContextReads,2,'raw transcript siblings resolve each exact original context once per synchronous read');
@@ -72,13 +73,13 @@ test('reading a recording batch resolves each exact original context once while 
  const current=reader.memories.readEvidenceIfCurrent(ids);currentProof.mock.restore();
  assert.deepEqual(current,records);
  assert.equal(originalReads,1,'current proof must share one canonical read');
- store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(originals[1].id,originals[0].chunks[0].id);
+ insertEvidenceLink(store.db,'file',originals[1].id,'item',originals[0].chunks[0].id,'file_evidence');
  const selected=[ids[0],ids[1],ids[40]],linked=reader.memories.readEvidence(selected);
  assert.deepEqual(linked,selected.flatMap(id=>reader.memories.readEvidence([id])),'an explicit chunk-parent link must not reuse a sibling context');
  assert.deepEqual(linked[0].attributionContext?.itemAnnotations?.map(statement=>statement.note).sort(),['Generated owner description 0','Generated owner description 1']);
  assert.deepEqual(linked[1].attributionContext?.itemAnnotations?.map(statement=>statement.note),['Generated owner description 0']);
  assert.throws(()=>reader.memories.extract(output,'generated',options),/Memory evidence changed/,'the next validation must observe changed original attribution');
- store.db.prepare('INSERT INTO file_evidence_links(parent_id,capture_id) VALUES(?,?)').run(originals[1].id,originals[0].id);
+ insertEvidenceLink(store.db,'file',originals[1].id,'item',originals[0].id,'file_evidence');
  const changedRaw=reader.memories.readEvidence(originals[0].chunks.map(chunk=>chunk.id));
  assert.ok(changedRaw.every(record=>record.attributionContext?.itemAnnotations?.length===2),'the next raw read observes a new exact ancestor for every sibling');
  assert.deepEqual(reader.memories.readEvidence([originals[1].chunks[0].id])[0].attributionContext?.itemAnnotations?.map(statement=>statement.note),['Generated owner description 1'],'an independent original never borrows a sibling cache');
@@ -164,8 +165,8 @@ test('bulk Formal input validation preserves appended Coding prefixes and reject
  store.invalidateMemoryEvidence(firstIds[0]);parity();assert.equal(materials.input(next.ref,['conversation'])!.ready,false);assert.equal(materials['currentEvidenceIds'](ids).has(ids[0]),false);
  // The resolver applies the current head's visibility fence independently of
  // the anchor's immutable origin revision and active interval membership.
- store.db.prepare('UPDATE material_heads SET min_visible_sequence=sequence+1 WHERE id=?').run(next.id);parity();assert.equal(materials['currentEvidenceIds'](ids).size,0);assert.equal(materials.input(next.ref,['conversation']),undefined);
- store.db.prepare('UPDATE material_heads SET min_visible_sequence=sequence WHERE id=?').run(next.id);materials.retire(next.id,{expectedRevision:next.revision});parity();assert.equal(materials['currentEvidenceIds'](ids).size,0);
+ store.db.prepare("UPDATE material_state SET metadata_json=json_set(metadata_json,'$.min_visible_sequence',json_extract(metadata_json,'$.sequence')+1) WHERE kind='material_head' AND item_id=?").run(next.id);parity();assert.equal(materials['currentEvidenceIds'](ids).size,0);assert.equal(materials.input(next.ref,['conversation']),undefined);
+ store.db.prepare("UPDATE material_state SET metadata_json=json_set(metadata_json,'$.min_visible_sequence',json_extract(metadata_json,'$.sequence')) WHERE kind='material_head' AND item_id=?").run(next.id);materials.retire(next.id,{expectedRevision:next.revision});parity();assert.equal(materials['currentEvidenceIds'](ids).size,0);
 });
 
 // Functional allowance covers startup and all three complete extraction/review

@@ -71,11 +71,14 @@ export class WorkingMemory {
     const coveredTurns=conversation.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq<=through).length;
     return {...context,historyContext:this.conversations.historyContext(conversation,disclosed),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourceContextDependencies.length?{sourceContextDependencies}:{}),...(summary?.text?{workingMemory:{text:summary.text,coveredTurns,generatedAt:summary.generatedAt}}:{})};
   }
-  async prepare(conversation:Conversation,settings:LifecycleSettings,question:string,query:(input:QueryInput)=>Promise<QueryResult>,execution?:Execution,budget?:ContextBudgetResult){
+  async prepare(conversation:Conversation,settings:LifecycleSettings,question:string,query:(input:QueryInput)=>Promise<QueryResult>,execution?:Execution&{restoreOnly?:boolean},budget?:ContextBudgetResult){
     // The request assembler can supply complete reserves when available. Until then the
     // existing dialogue character bound remains the host's conservative limit.
     const available=Math.max(settings.summaryCharacters+1000,settings.contextCharacters-question.length);
     const scoped={...settings,contextCharacters:available};let reducing=false;
+    // An acknowledged turn must reproduce its original history prefix before
+    // any new model call. Its caller verifies the complete preparation pin.
+    if(execution?.restoreOnly)return this.context(conversation,scoped);
     for(let attempt=0;attempt<=conversation.turns.length;attempt++){
       execution?.signal.throwIfAborted();
       const current=this.conversations.get(conversation.id),state=this.state(current.id),summary=this.get(current),context=this.context(current,scoped);

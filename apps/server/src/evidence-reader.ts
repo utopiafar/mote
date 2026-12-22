@@ -74,7 +74,7 @@ import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-or
 import {combineSourceContextDependencies,sourceContextDeclarationsIntact,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
-import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
+import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadQuery,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 export type {MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
 const attributionMetadata=(context:AttributionContext)=>JSON.stringify(attributionContextMetadata(context));
 function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
@@ -113,8 +113,18 @@ function rangeCaptureAdmission(store:Store){
   return {capture,material};
 }
 
+type EvidenceBatchViews={scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>};
+type MemoryLineageBatch={
+  materialAccess:Map<string,boolean>;batchViews:EvidenceBatchViews;paused?:ReadonlySet<string>;
+  declarations:{sources:Map<string,boolean>;intact:Map<string,boolean>};
+  current:Map<string,boolean>;ancestors:Map<string,string[]>;
+};
+function memoryLineageBatch():MemoryLineageBatch {
+  return {materialAccess:new Map(),batchViews:{scoped:new Map(),heads:new Map()},
+    declarations:{sources:new Map(),intact:new Map()},current:new Map(),ancestors:new Map()};
+}
 const ownerChatMemory=Symbol('owner chat Memory');
-export type MemoryPageArgs=NonNullable<Parameters<MemoryStore['page']>[0]>&Range&{category?:MemoryCategoryFilter};
+export type MemoryPageArgs=MemoryReadQuery;
 export type MemoryExposure=MemoryReadExposure&{[ownerChatMemory]?:true};
 export class MemoryOriginalWithdrawn extends StoreError {
   constructor(){super('Memory invalidated by original deletion',410);}
@@ -152,7 +162,6 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private dependencyDerivedStatement?:StatementSync;
   private dependencyTombstoneStatement?:StatementSync;
   private dependencyMemoriesStatement?:StatementSync;
-  private memoryOriginalsStatement?:StatementSync;
   private readonly ownerMemoryTotalCache=new Map<string,{total:number;expiresAt:number}>();
   constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store),memory?:{records?:MemoryStore}){
     this.archivedFiles=new ArchivedFileStore(store);
@@ -181,7 +190,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   evidence(refs:string[],scope:Range={}){
     return this.readEvidence(refs,scope,false);
   }
-  private evidenceById(ids:string[],scope:Range={},batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>}){return this.readEvidence(ids.map(id=>formatEvidenceRef('capture',z.string().uuid().parse(id))),scope,false,batchViews);}
+  private evidenceById(ids:string[],scope:Range={},batchViews?:EvidenceBatchViews){return this.readEvidence(ids.map(id=>formatEvidenceRef('capture',z.string().uuid().parse(id))),scope,false,batchViews);}
   /** Owner archive views may inspect retained old quotes; model tools stay current-only. */
   archivedEvidence(refs:string[],scope:Range={}){
     return this.readEvidence(refs,scope,true);
@@ -198,9 +207,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       scope.projectKey===undefined&&scope.repositoryKey===undefined&&scope.provider===undefined&&scope.sessionId===undefined&&
       scope.after===undefined&&scope.before===undefined&&scope.appId===undefined&&scope.collection===undefined&&scope.ocrStatus===undefined;
   }
-  private readEvidence(refs:string[],scope:Range,includeHistorical:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},metadataOnly=false){
+  private readEvidence(refs:string[],scope:Range,includeHistorical:boolean,batchViews?:EvidenceBatchViews,mode:'full'|'metadata'|'membership'='full'){
     const ids=[...new Set(refs.map(ref=>parseEvidenceRef(ref)).filter(ref=>ref?.kind==='capture').map(ref=>ref!.id))];
-    const fastOwnerMembership=metadataOnly&&includeHistorical&&EvidenceReader.isEmptyRange(scope);
+    // Only the archive membership counter may consume id-only records.
+    // Lineage also needs privacy and provenance for paused, unbounded sources.
+    const metadataOnly=mode!=='full';
+    const fastOwnerMembership=mode==='membership'&&includeHistorical&&EvidenceReader.isEmptyRange(scope);
     const rawMaterialRecords=this.materials?.evidence(ids,false,metadataOnly)??[];
     const currentMaterialIds=rawMaterialRecords.length?this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined;
     const materialRecords=rawMaterialRecords.flatMap(record=>{
@@ -275,11 +287,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     this.assertOpen();
     const page=ownerArchive
       ?this.ownerMemoryPage(args)
-      :this.agentMemoryPage({...args,level:'overview'},exposure);
+      :this.agentMemoryPage(args,exposure);
     if(args.level!=='detail')return page;
     const items:Memory[]=[];
     for(const metadata of page.items){
-      try{items.push(memoryWithOriginalAvailability(this.store,memorySchema.parse(this.memories.get(metadata.id))));}
+      try{items.push(memoryWithOriginalAvailability(this.store,ownerArchive?this.memories.get(metadata.id):metadata));}
       catch(error){if(!(error instanceof StoreError&&error.statusCode===404))throw error;}
     }
     const present=this.memoryListStillPresent(items,ownerArchive||exposure[ownerChatMemory]===true);
@@ -428,7 +440,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         OR (json_extract(s.config_json,'$.retention')='reference' AND coalesce(json_extract(c.payload_json,'$.provenance.layer'),'')!='reference'))`)
       .all(JSON.stringify(ids)).map(row=>String(row.memory_id)));
   }
-  private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},cache?:Map<string,number>){
+  private memoryOriginalsInScope(ids:readonly string[],scope:Range,ownerArchive:boolean,batchViews?:EvidenceBatchViews,cache?:Map<string,number>){
     const counts=new Map<string,number>(),missing:string[]=[];
     for(const id of new Set(ids)){
       const cached=cache?.get(id);
@@ -438,7 +450,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(missing.length){
       const fetched=new Map<string,number>();
       const refs=missing.map(id=>formatEvidenceRef('capture',id));
-      for(const record of this.readEvidence(refs,scope,ownerArchive,batchViews??{scoped:new Map(),heads:new Map()},true))fetched.set(record.id,(fetched.get(record.id)??0)+1);
+      for(const record of this.readEvidence(refs,scope,ownerArchive,batchViews??{scoped:new Map(),heads:new Map()},'membership'))fetched.set(record.id,(fetched.get(record.id)??0)+1);
       for(const id of missing){
         const value=fetched.get(id)??0;
         if(value>0)counts.set(id,value);
@@ -522,7 +534,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private ownerMemoryTotal(
     args:MemoryPageArgs,
     queryArgs:NonNullable<Parameters<MemoryStore['page']>[0]>,
-    batchViews:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},
+    batchViews:EvidenceBatchViews,
     originalsCache:Map<string,number>,
     category:MemoryCategoryFilter|undefined,
     members:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>}|undefined,
@@ -572,10 +584,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(args.id!==undefined&&!id)return {items:[],nextCursor:null};
     const withdrawnOnly=visibility==='withdrawn';
     const page=this.memories.page({...args,id,excludeWithdrawn:!withdrawnOnly,includeTotal:false,level:'overview'});
-    const ids=page.items.map(value=>value.id);
+    const items=this.memoryCatalogCandidates(page.items,args,ownerArchive,withdrawnOnly);
+    return {...page,items:!withdrawnOnly&&args.level==='detail'?items.map(value=>memoryWithOriginalAvailability(this.store,this.memories.get(value.id))):items};
+  }
+  private memoryCatalogCandidates<T extends {id:string}>(cards:T[],args:Range,ownerArchive:boolean,withdrawnOnly=false){
+    const ids=cards.map(value=>value.id);
     const withdrawn=this.withdrawnMemoryIds(ids);
     const revoked=ownerArchive?new Set<string>():this.memorySourceRevokedIds(ids);
-    const candidates=page.items.filter(value=>withdrawn.has(value.id)===withdrawnOnly&&!revoked.has(value.id));
+    const candidates=cards.filter(value=>withdrawn.has(value.id)===withdrawnOnly&&!revoked.has(value.id));
     // Every dependency must remain in scope, including filters not indexed by MemoryStore.
     const scoped=['deviceId','source','sourceId','appId','collection','projectKey','repositoryKey','provider','sessionId','after','before','ocrStatus'].some(key=>args[key as keyof Range]!==undefined);
     let items=candidates;
@@ -590,7 +606,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         })());
       });
     }
-    return {...page,items:!withdrawnOnly&&args.level==='detail'?items.map(value=>memoryWithOriginalAvailability(this.store,this.memories.get(value.id))):items};
+    return items;
   }
   get disposed(){return this.lifecycleDisposed;}
   /** Release only this reader's retained snapshots. Borrowed Store/source/file/
@@ -600,8 +616,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     this.lifecycleDisposed=true;
     this.releaseDerivedRead?.();this.releaseDerivedRead=undefined;
   }
-  private memoryLineage(card:Memory){
-    const dependencyIds=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(card.id).map(row=>String(row.evidence_id));
+  private memoryLineage(card:Memory,dependencyIds?:string[]){
+    dependencyIds??=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(card.id).map(row=>String(row.evidence_id));
     return {dependencyIds,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash,attributionContext:value.attributionContext})),scopeRefs:card.scopeRefs};
   }
   private memoryDetailVisible(id:string,scope:Range,ownerArchive:boolean,exposure:MemoryExposure,strictProof:boolean){
@@ -612,17 +628,21 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!ownerArchive&&!exposure.reportWithdrawn)return false;
       if(!this.memoryCatalogPage(args,ownerArchive,'withdrawn').items.length)return false;
     }
-    if(!ownerArchive&&!this.memoryLineageVisible(id,this.memoryLineage(this.memories.get(id)),scope,false,exposure,strictProof))return false;
+    if(!ownerArchive){
+      const card=this.memories.get(id);
+      if(!this.memoryLineageVisible(card,this.memoryLineage(card),scope,false,exposure,strictProof))return false;
+    }
     if(!available)throw new MemoryOriginalWithdrawn();
     return true;
   }
   /** One visibility rule for live cards and integration admission.
    * An ancestor is a revocation dependency, not a grant to read its raw body.
    * Only the exact current evidence cited by this card can cover that ancestor. */
-  private memoryLineageVisible(memoryId:string,lineage:ReturnType<EvidenceReader['memoryLineage']>,scope:Range,ownerArchive:boolean,exposure:MemoryExposure,strictProof=true,materialAccess=new Map<string,boolean>()){
+  private memoryLineageVisible(card:Memory,lineage:ReturnType<EvidenceReader['memoryLineage']>,scope:Range,ownerArchive:boolean,exposure:MemoryExposure,strictProof=true,batch?:MemoryLineageBatch){
+    const memoryId=card.id,materialAccess=batch?.materialAccess??new Map<string,boolean>();
     const ids=[...new Set(lineage.dependencyIds)];if(!ids.length)return false;
     if(!this.memoryCodingScopeMatches(scope,lineage.scopeRefs))return false;
-    const card=this.memories.get(memoryId),retained=(id:string,representation?:EvidenceRepresentation)=>{
+    const retained=(id:string,representation?:EvidenceRepresentation)=>{
       const release=releasedMemoryOriginal(this.store,id);if(!release||release.memoryFingerprints[memoryId]!==card.fingerprint||!withinEvidenceScope(release.record,scope))return false;
       if(!ownerArchive&&release.restoredArchive)return false;
       if(!ownerArchive&&(card.status!=='published'||Boolean(card.supersededBy)))return false;
@@ -635,11 +655,15 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }
       return ownerArchive||this.exposureAllows({sourceKind:source?String(source.kind):release.sourceKind,sourceId,deviceId:release.record.deviceId,representation:representation??release.representation,operation:exposure.operation,phase:release.phase},exposure.policy);
     };
-    if(!this.memoryDeclarationsCurrent(card.evidence))return false;
+    if(!this.memoryDeclarationsCurrent(card.evidence,batch?.declarations))return false;
     if(ownerArchive)return ids.every(id=>this.archivedEvidence([formatEvidenceRef('capture',id)],scope).length===1||retained(id));
-    const allowPausedSource=exposure[ownerChatMemory]===true&&this.memorySourceRevokedIds([memoryId]).has(memoryId);
+    const allowPausedSource=exposure[ownerChatMemory]===true&&(batch?.paused??this.memorySourceRevokedIds([memoryId])).has(memoryId);
     const readableFile=(id:string)=>allowPausedSource?this.files?.retainedMemoryFile(id):this.files?.readableFile(id);
-    const currentEvidence=(id:string)=>this.memories.isCurrentEvidence(id)||allowPausedSource&&Boolean(readableFile(id));
+    const currentEvidence=(id:string)=>{
+      const current=batch?.current.get(id)??this.memories.isCurrentEvidence(id);
+      batch?.current.set(id,current);
+      return current||allowPausedSource&&Boolean(readableFile(id));
+    };
     const captureAllowed=(record:CaptureRecord,operation=exposure.operation,metadataOnly=false)=>
       this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
     const anchors=allowPausedSource?this.memories.readEvidence(lineage.evidenceIds):this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
@@ -649,12 +673,18 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     for(const id of lineage.evidenceIds){const release=releasedMemoryOriginal(this.store,id);if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);}
     for(const anchor of anchors){
       if(allowPausedSource&&!currentEvidence(anchor.id)||!captureAllowed(anchor))return false;
-      if(anchor.provenance?.uri?.startsWith('material:'))for(const id of this.memories.dependencyIds(anchor.id))materialAncestors.add(id);
+      // readEvidenceIfCurrent checked this exact canonical record already.
+      if(!allowPausedSource)batch?.current.set(anchor.id,true);
+      if(anchor.provenance?.uri?.startsWith('material:')){
+        const parents=batch?.ancestors.get(anchor.id)??this.memories.dependencyIds(anchor.id);
+        batch?.ancestors.set(anchor.id,parents);
+        for(const id of parents)materialAncestors.add(id);
+      }
     }
     const direct=new Set(lineage.evidenceIds);
     for(const id of ids){
       // Raw lineage checks do not load the archived JSON/text/image payload.
-      const record=scopeRecord(this.store,id)??(allowPausedSource?this.archivedEvidence([formatEvidenceRef('capture',id)],scope):this.evidenceById([id],scope))[0];
+      const record=scopeRecord(this.store,id)??this.readEvidence([formatEvidenceRef('capture',id)],scope,allowPausedSource,batch?.batchViews,'metadata')[0];
       if(!record){if(retained(id,!direct.has(id)&&materialAncestors.has(id)?'material':undefined))continue;return false;}
       if(record.privacy.excluded||!withinEvidenceScope(record,scope)||!currentEvidence(id)||!fileAttachmentAvailable(this.store,id,true))return false;
       const p=record.provenance;
@@ -700,7 +730,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  private ownerMemoryListVisible(items:Memory[],scope:Range,batchViews?:{scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>},originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>},declarationCache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
+  private ownerMemoryListVisible(items:Memory[],scope:Range,batchViews?:EvidenceBatchViews,originalsCache?:Map<string,number>,category?:MemoryCategoryFilter,members?:{personIds:ReadonlySet<string>;matterEvidenceIds:ReadonlySet<string>},declarationCache?:{sources:Map<string,boolean>;intact:Map<string,boolean>}){
     if(!items.length)return items;
     const ids=items.map(value=>value.id),dependencies=this.memoryDependencyIds(ids);
     const originals=this.memoryOriginalsInScope([...dependencies.values()].flat(),scope,true,batchViews,originalsCache);
@@ -733,9 +763,9 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       // Topic and integration guards often receive many exact anchors from
       // one recording. Share its route check only inside this synchronous
       // pass. Every send still checks the current source and anchor proofs.
-      const materialAccess=new Map<string,boolean>();
+      const batch=memoryLineageBatch();
       for(const card of cards){
-        if(!this.memoryLineageVisible(card.id,this.memoryLineage(card),{},false,{policy,operation:'memory'},true,materialAccess))throw new StoreError('Integration Memory or its exact original proof is not readable',409);
+        if(!this.memoryLineageVisible(this.memories.get(card.id),this.memoryLineage(card),{},false,{policy,operation:'memory'},true,batch))throw new StoreError('Integration Memory or its exact original proof is not readable',409);
       }
     };
     if(this.materials)this.materials.withReadMetadata(check);
@@ -744,10 +774,21 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   /** Opening leads are saved with accepted queries. Recheck them before each
    * model boundary so a correction cannot replay an obsolete interpretation. */
   currentMemoryLeadsAllowed(leads:NonNullable<import('@mote/agent').QueryInput['openingMemories']>,asOf?:string,ownerChatScope?:Range){
+    if(!leads.length)return true;
+    const ids=leads.map(lead=>lead.id);
+    const cards=this.memories.getMany(ids,{...ownerChatScope,status:'published',asOf,excludeWithdrawn:true});
+    const visible=this.memoryCatalogCandidates([...cards.values()],ownerChatScope??{},ownerChatScope!==undefined);
+    if(visible.length!==cards.size)return false;
+    // A privacy change can precede derived-card invalidation. Check the
+    // current originals (including chunk parents) again at each boundary.
+    if(this.store.db.prepare(`SELECT 1 FROM json_each(?) wanted
+      CROSS JOIN evidence_links d ON d.owner_type='memory' AND d.owner_id=wanted.value AND d.target_type IN ('item','capture') AND d.role='evidence'
+      LEFT JOIN item_chunks chunk ON chunk.id=d.target_id
+      CROSS JOIN items c ON c.id=coalesce(chunk.item_id,d.target_id) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
+      WHERE c.privacy_excluded=1 LIMIT 1`).get(JSON.stringify(ids)))return false;
     return leads.every(lead=>{
-      const page=this.memoryCatalogPage({...ownerChatScope,id:formatEvidenceRef('memory',lead.id),status:'published',asOf,limit:1},ownerChatScope!==undefined);
-      if(!page.items.length)return false;
-      const memory=this.memories.get(lead.id);
+      const memory=cards.get(lead.id);
+      if(!memory)return false;
       const current=openingMemoryLead(memory);
       return current!==undefined&&current.title===lead.title&&current.statement===lead.statement&&
         current.uncertainty===lead.uncertainty&&current.status===lead.status&&current.contextPriority===lead.contextPriority&&
@@ -1067,8 +1108,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   contextDependencyGroups(ids:readonly string[],ownerChat=false):string[][] {
     const remaining=new Set(ids),groups:string[][]=[],encoded=JSON.stringify([...remaining]);
     const paused=ownerChat?this.memorySourceRevokedIds(ids):undefined;
-    for(const row of this.store.db.prepare('SELECT id FROM memories WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(encoded)){
-      const id=String(row.id),dependencies=this.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?").all(id).map(row=>String(row.evidence_id));
+    const cards=this.store.db.prepare('SELECT id FROM memories WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(encoded);
+    const originals=this.memoryDependencyIds(cards.map(row=>String(row.id)));
+    for(const row of cards){
+      const id=String(row.id),dependencies=originals.get(id)??[];
       if(!paused?.has(id)&&!dependencies.some(id=>releasedMemoryOriginal(this.store,id)))continue;
       const group=[id,...dependencies];groups.push([...new Set(group)]);for(const member of group)remaining.delete(member);
     }
@@ -1117,7 +1160,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     const allowMaterial=(current:MaterialRecord)=>{if(!materialAllowed.has(current.ref))materialAllowed.set(current.ref,this.materialExposure(current,'expand',policy,undefined,false,undefined,true)&&policy.allows({sourceKind:this.materialKind(current),sourceId:current.origin.sourceId,representation:'material',operation:'expand',phase:current.coverage.state}));return materialAllowed.get(current.ref)!;};
     const allowRecord=(record:CaptureRecord,attachmentId=record.id)=>{
-      if(!attachment(attachmentId))return false;
+      if(record.privacy.excluded||!attachment(attachmentId))return false;
       if(this.files?.fileForRead(attachmentId)&&!this.files.readableFile(attachmentId)){
         if(!historical||!this.fileHistoricalObservationAllowed(attachmentId,{kind:'all'},policy))return false;
       }
@@ -1129,16 +1172,18 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const pausedClaims=new Set<string>();
     const paused=ownerChatScope?this.memorySourceRevokedIds(selected):undefined;
     const withdrawn=ownerChatScope?this.withdrawnMemoryIds(selected):undefined;
-    for(const row of (this.dependencyMemoriesStatement??=db.prepare('SELECT json FROM memories WHERE id IN (SELECT value FROM json_each(?))')).all(encoded)){
+    const cards=(this.dependencyMemoriesStatement??=db.prepare('SELECT id,json FROM memories WHERE id IN (SELECT value FROM json_each(?))')).all(encoded);
+    const originals=this.memoryDependencyIds(cards.map(row=>String(row.id)));
+    for(const row of cards){
       const card=memorySchema.parse(JSON.parse(String(row.json)));
-      const dependencies=(this.memoryOriginalsStatement??=db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='memory' AND target_type IN ('item','capture') AND role='evidence' AND owner_id=?")).all(card.id).map(row=>String(row.evidence_id));
+      const dependencies=originals.get(card.id)??[];
       if(ownerChatScope&&paused?.has(card.id)&&!withdrawn?.has(card.id)){
-        if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card.id,this.memoryLineage(card),ownerChatScope,false,{policy,operation:'expand',[ownerChatMemory]:true}))return false;
+        if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card,this.memoryLineage(card,dependencies),ownerChatScope,false,{policy,operation:'expand',[ownerChatMemory]:true}))return false;
         for(const id of dependencies)pausedClaims.add(id);
         continue;
       }
       if(!dependencies.some(id=>releasedMemoryOriginal(this.store,id)))continue;
-      if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card.id,{dependencyIds:dependencies,evidenceIds:card.evidenceIds,evidence:card.evidence.map(value=>({id:value.id,contentHash:value.contentHash,attributionContext:value.attributionContext})),scopeRefs:card.scopeRefs},{},false,{policy,operation:'expand'}))return false;
+      if(card.status!=='published'||card.supersededBy||!this.memoryLineageVisible(card,this.memoryLineage(card,dependencies),{},false,{policy,operation:'expand'}))return false;
       for(const id of dependencies)if(releasedMemoryOriginal(this.store,id))retainedClaims.add(id);
     }
     for(const id of selected){
@@ -1657,25 +1702,34 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return {summary:{totalSessions,interactiveSessions,singleTurnSessions,...(emptySessions?{emptySessions}:{}),...(truncated?{truncated:true}:{})},refs};
   }
   private agentMemoryPage(args:MemoryPageArgs,exposure:MemoryExposure){
-    const limit=Math.min(100,Math.max(1,args.limit??30));
-    const items:ReturnType<EvidenceReader['memoryPage']>['items']=[];
-    let cursor=args.cursor;
-    for(let scan=0;scan<20;scan++){
-      const page=this.memoryCatalogPage({...args,cursor,limit:100},exposure[ownerChatMemory]===true);
-      for(let index=0;index<page.items.length;index++){
-        const memory=page.items[index];
-        const card=this.memories.get(memory.id);
-        if(!this.memoryLineageVisible(card.id,this.memoryLineage(card),args,false,exposure,exposure.operation==='memory'))continue;
-        items.push(memory);
-        if(items.length===limit){
-          const more=index<page.items.length-1||page.nextCursor!==null;
-          return {items,nextCursor:more?this.memories.cursorFor(memory.id,args.order):null};
+    return this.withReadMetadata(()=>{
+      const limit=Math.min(100,Math.max(1,args.limit??30));
+      const items:ReturnType<EvidenceReader['memoryPage']>['items']=[];
+      const ownerChat=exposure[ownerChatMemory]===true;
+      const batch=memoryLineageBatch();
+      let cursor=args.cursor;
+      for(let scan=0;scan<20;scan++){
+        const page=this.memoryCatalogPage({...args,level:'overview',cursor,limit:100},ownerChat);
+        const ids=page.items.map(item=>item.id),dependencies=this.memoryDependencyIds(ids);
+        const cards=this.memories.getMany(ids);
+        if(ownerChat)batch.paused=this.memorySourceRevokedIds(ids);
+        for(let index=0;index<page.items.length;index++){
+          const memory=page.items[index],card=cards.get(memory.id);
+          if(!card)continue;
+          const lineage=this.memoryLineage(card,dependencies.get(card.id)??[]);
+          if(!this.memoryLineageVisible(card,lineage,args,false,exposure,exposure.operation==='memory',batch))continue;
+          // Reuse the canonical card validated in this synchronous pass.
+          items.push(args.level==='detail'?card:memory);
+          if(items.length===limit){
+            const more=index<page.items.length-1||page.nextCursor!==null;
+            return {items,nextCursor:more?this.memories.cursorFor(memory.id,args.order):null};
+          }
         }
+        cursor=page.nextCursor??undefined;
+        if(!cursor)return {items,nextCursor:null};
       }
-      cursor=page.nextCursor??undefined;
-      if(!cursor)return {items,nextCursor:null};
-    }
-    return {items,nextCursor:cursor??null};
+      return {items,nextCursor:cursor??null};
+    });
   }
   agent(options:EvidenceReaderAgentOptions):ContextReader {
     const fenced=<T>(read:()=>T):T=>{

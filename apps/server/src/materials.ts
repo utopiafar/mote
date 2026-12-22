@@ -768,7 +768,7 @@ export class MaterialStore {
         ${BLOCK_TEXT_JOIN} LEFT JOIN material_state c ON c.id='mat_ec:'||e.content_text AND c.kind='material_evidence_ctx'`))
     ).all(JSON.stringify(snapshotIds)) as EvidenceBlockRow[]:[];
     const codingRows=codingIds.length?(metadataOnly
-      ?(this.codingEvidenceMetaStatement??=db.prepare(`SELECT e.content_text AS id,'' text,NULL locator,c.metadata_json evidence_context
+      ?(this.codingEvidenceMetaStatement??=db.prepare(`SELECT e.content_text AS id,'' text,json_extract(b.metadata_json,'$.locator') AS locator,c.metadata_json evidence_context
         FROM json_each(?) wanted CROSS JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'
         CROSS JOIN material_state b ON b.kind='material_block_version' AND b.item_id=e.item_id AND b.revision=e.revision AND json_extract(b.metadata_json,'$.block_id')=json_extract(e.metadata_json,'$.block_id') AND json_extract(b.metadata_json,'$.anchor_id')=+e.content_text
         LEFT JOIN material_state c ON c.id='mat_ec:'||e.content_text AND c.kind='material_evidence_ctx'`))
@@ -787,7 +787,8 @@ export class MaterialStore {
     // A material's range is not a block's authored/recording/event time. Only
     // the organizer can declare that context; captured prose cannot supply it.
     const document=context?.document??{timeBasis:'unknown',contentRole:'other'};
-    const messages=!metadataOnly&&coding&&block.locator?codingMessages(JSON.parse(block.locator)):[];
+    // Transcript timestamps participate in withinEvidenceScope even for a metadata read.
+    const messages=coding&&block.locator?codingMessages(JSON.parse(block.locator)):[];
     return [{id,attributionContext:material.attributionContext??unknownAttributionContext(),deviceId:material.origin.deviceId??material.origin.sourceId,deviceName:'Material',platform:'import',capturedAt:at,receivedAt:material.createdAt,durationMs:0,source:'message',appId:'mote.material',appName:material.title,windowTitle:material.title,ocrText:metadataOnly?'':block.text,indexingStatus:'indexed',privacy:{excluded:false,redacted:false,mode:'none'},provenance:{sourceId:material.origin.sourceId,externalId:material.id,revision:material.revision,layer:'snapshot',deleted:false,uri:material.ref+'#'+anchor.block_id,document:{...document,...(messages.length?{codingMessages:messages}:{}),...(coding?{coding:{version:1,provider:material.origin.provider,projectKey:material.origin.projectKey,projectName:material.origin.projectName,projectIdentity:material.origin.projectIdentity,cwd:material.origin.cwd,repositoryKey:material.origin.repositoryKey,branch:material.origin.branch,sessionId:material.origin.sessionId,eventId:anchor.block_id,role:'transcript',part:0,parts:1}}:{})}}} as CaptureRecord];
   });}
   private currentEvidenceRow(id:string){return (this.currentEvidenceStatement??=this.store.db.prepare(currentEvidenceSelection+" WHERE e.id=? AND e.kind='material_evidence'")).get(materialEvidenceId(id)) as CurrentEvidenceRow|undefined;}

@@ -798,7 +798,7 @@ test('OpenCode Go follow-up fits original quotes to the conversation budget and 
  let grantedIds:string[]=[];
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-followup-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',maxTokens:512,provider:OPENCODE_GO_PROVIDER.id,baseUrl:OPENCODE_GO_PROVIDER.baseUrl,apiKey:'generated-key',allowUnauthenticatedLocal:false,protocol:OPENCODE_GO_PROVIDER.protocol,reasoningEffort:'max'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,agent:{configured:true,query:async(input:QueryInput)=>{
-  calls++;assert.deepEqual(input.modelBudget,{contextWindow:32000,maxTokens:512,historyRatio:0.5,lowWatermarkRatio:0.5,tokenCounting:'estimated',contextWindowSource:'configured'});
+  calls++;assert.deepEqual(input.modelBudget,{contextWindow:32000,maxTokens:512,outputReserve:512,historyRatio:0.5,lowWatermarkRatio:0.5,tokenCounting:'estimated',contextWindowSource:'configured'});
   assert.ok(input.evidenceRanges?.length);
   assert.ok(input.evidenceReadRanges?.length);
   assert.deepEqual(input.evidenceIds,[...new Set(input.evidenceRanges.map(range=>range.id))]);

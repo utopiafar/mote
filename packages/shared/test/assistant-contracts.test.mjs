@@ -61,6 +61,10 @@ test('file extraction counts and document coordinates survive the existing evide
 test('context window and output limit remain distinct and conservative estimates are labelled',()=>{
   const input={contextWindow:8000,maxTokens:1200,lowWatermarkRatio:0.8,tokenCounting:'estimated',contextWindowSource:'conservative'};
   assert.deepEqual(roundTrip(modelBudgetSchema,input),{...input,historyRatio:0.5});
+  assert.deepEqual(roundTrip(modelBudgetSchema,{...input,outputReserve:512}),{...input,outputReserve:512,historyRatio:0.5});
+  for(const outputReserve of [0,-1,0.5,Number.MAX_SAFE_INTEGER+1,'512',null])
+    assert.equal(modelBudgetSchema.safeParse({...input,outputReserve}).success,false);
+  assert.equal(modelBudgetSchema.safeParse({...input,outputReserveTokens:512}).success,false);
   assert.equal(modelBudgetSchema.parse({...input,lowWatermarkRatio:0}).lowWatermarkRatio,0);
   assert.equal(modelBudgetSchema.safeParse({...input,lowWatermarkRatio:1}).success,false);
   assert.equal(modelBudgetSchema.safeParse({...input,contextWindowSource:undefined}).success,false);
