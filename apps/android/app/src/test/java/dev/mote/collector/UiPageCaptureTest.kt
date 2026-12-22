@@ -30,6 +30,35 @@ class UiPageCaptureTest {
         val values=field.getJSONArray("values");return (0 until values.length()).map { values.getJSONObject(it).getString("text") }
     }
     private fun body(page: JSONObject) = values(page,"body")
+    @Test fun rulePagesDedupeAcrossVisitsButNewIdentityAndMergedContentSurvive() {
+        val cache = SemanticTreeDedupe()
+        val merge = UiPageMerge()
+        val page = article(listOf("Paragraph ".repeat(25), "shared"))
+        cache.accepted("fixture.Page", "fixture", page)
+        merge.accepted(page, "1:fixture")
+        val next = article(listOf("shared", "new paragraph"))
+        assertFalse(cache.isDuplicate("fixture.Page", "fixture", merge.merge(next, "1:fixture")))
+        merge.reset()
+        val revisit = article(body(page), whenAt = "2026-10-10T00:00:10Z")
+        assertTrue(cache.isDuplicate("fixture.Page", "fixture", revisit))
+        val other = JSONObject(page.toString().replace("article/1", "article/2"))
+        assertFalse(cache.isDuplicate("fixture.Page", "fixture", other))
+        assertEquals(listOf("shared", "new paragraph"), body(merge.merge(next, "2:fixture")))
+    }
+
+    @Test fun smallPriceChangeOnALongNamedPageIsNewEvidence() {
+        val cache = SemanticTreeDedupe()
+        val text = (0 until 180).joinToString("") { (0x4e00 + it).toChar().toString() }
+        fun priced(value: String) = article(listOf(text)).also {
+            it.getJSONArray("objects").getJSONObject(0).getJSONArray("fields").put(
+                JSONObject().put("name", "price").put("values", JSONArray().put(
+                    JSONObject().put("text", value).put("source", "text"))))
+        }
+        cache.accepted("fixture.Page", "fixture", priced("123.00"))
+        assertTrue(cache.isDuplicate("fixture.Page", "fixture", priced("123.00")))
+        assertFalse(cache.isDuplicate("fixture.Page", "fixture", priced("123.01")))
+    }
+
     @Test fun articleRequiresVisibleTitleAndBodyAtTheExactVersion() {
         val input = snapshot(listOf(node("title","Generated title"),node("author","Generated author"),node("body","Generated original paragraph"),node("url","https://example.invalid/a"),node("other","DO NOT UPLOAD CONTROLS")))
         val page=UiPageRules.extractAll(input,rules(articleRule())).single()

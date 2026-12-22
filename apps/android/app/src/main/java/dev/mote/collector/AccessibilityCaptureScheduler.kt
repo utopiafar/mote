@@ -77,8 +77,8 @@ internal class AccessibilityCaptureScheduler(
     }
 
     companion object {
-        const val DEFAULT_SETTLE_DELAY_MS = 600L
-        const val DEFAULT_SCROLL_DEBOUNCE_MS = 800L
-        const val DEFAULT_MIN_COOLDOWN_MS = 1_000L
+        const val DEFAULT_SETTLE_DELAY_MS = 1_200L
+        const val DEFAULT_SCROLL_DEBOUNCE_MS = 1_500L
+        const val DEFAULT_MIN_COOLDOWN_MS = 3_000L
     }
 }

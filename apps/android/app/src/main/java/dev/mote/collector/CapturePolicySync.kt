@@ -153,10 +153,16 @@ internal object CapturePolicySync {
         }
         val cadenceObj = policy.optJSONObject("captureCadence")
         val cadence = if (cadenceObj != null) {
+            // Central v1 materializes its original defaults even for an unconfigured policy.
+            // Upgrade only that exact tuple. Keep custom cadence and independent image settings.
+            val defaults = CaptureCadenceConfig()
+            val legacy = cadenceObj.optLong("textSettleMs") == 600L &&
+                cadenceObj.optLong("textScrollDebounceMs") == 800L && cadenceObj.optLong("textCooldownMs") == 1_000L
+            fun timing(key: String, fallback: Long) = if (legacy) fallback else cadenceObj.optLong(key, fallback)
             CaptureCadenceConfig(
-                textSettleMs = cadenceObj.optLong("textSettleMs", 600L).coerceIn(100L, 10_000L),
-                textScrollDebounceMs = cadenceObj.optLong("textScrollDebounceMs", 800L).coerceIn(100L, 10_000L),
-                textCooldownMs = cadenceObj.optLong("textCooldownMs", 1_000L).coerceIn(200L, 30_000L),
+                textSettleMs = timing("textSettleMs", defaults.textSettleMs).coerceIn(100L, 10_000L),
+                textScrollDebounceMs = timing("textScrollDebounceMs", defaults.textScrollDebounceMs).coerceIn(100L, 10_000L),
+                textCooldownMs = timing("textCooldownMs", defaults.textCooldownMs).coerceIn(200L, 30_000L),
                 screenshotMinIntervalMs = cadenceObj.optLong("screenshotMinIntervalMs", 15_000L).coerceIn(1_000L, 300_000L),
                 defaultImageDedupeMode = cadenceObj.optString("defaultImageDedupeMode", "balanced")
                     .takeIf { it in setOf("off", "strict", "balanced") } ?: "balanced"

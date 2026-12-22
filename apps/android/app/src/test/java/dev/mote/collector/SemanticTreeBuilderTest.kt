@@ -317,6 +317,43 @@ class SemanticTreeBuilderTest {
         assertFalse(uninspectedOutline.contains("Partially offscreen secret"))
     }
 
+    @Test fun recentCommittedPagesSurviveWindowChangesButExpireWithoutSlidingTheTtl() {
+        var now = 0L
+        val cache = SemanticTreeDedupe { now }
+        val body = (0 until 150).joinToString("") { (0x4e00 + it).toChar().toString() }
+        fun page(text: String) = SemanticTreeBuilder.buildPage(frame(children = listOf(textNode(text))),
+            "dev.generated.app", "1.0", "Main", observedAt, viewport, emptyList(), emptyList())!!
+        val original = page("$body 8")
+        cache.accepted("Main", "a", original)
+        assertFalse(cache.isDuplicate("Main", "b", original))
+        cache.accepted("Main", "b", original)
+        cache.accepted("Main", "a", page("other page"))
+        now = 299_999
+        assertTrue(cache.isDuplicate("Main", "a", original))
+        assertTrue(cache.isDuplicate("Main", "a", page("$body 9")))
+        assertTrue(cache.isDuplicate("Main", "a", page("${body.drop(24)} 8")))
+        assertFalse(cache.isDuplicate("Main", "a", page("$body 8 Important new message")))
+        assertFalse(cache.isDuplicate("Main", "a", page("${body.drop(12)} New appointment")))
+        assertFalse(cache.isDuplicate("Main", "a", JSONObject(original.toString()).put("appVersion", "2")))
+        now++
+        assertFalse(cache.isDuplicate("Main", "a", original))
+    }
+
+    @Test fun lruEvictsBothAppsAndPagesAndHitsProtectRecentlyReadEntries() {
+        val cache = SemanticTreeDedupe { 0L }
+        fun page(i: Int) = SemanticTreeBuilder.buildPage(frame(children = listOf(textNode("Page $i"))),
+            "dev.generated.app", "1.0", "Main", observedAt, viewport, emptyList(), emptyList())!!
+        repeat(16) { cache.accepted("Main", "app0", page(it)) }
+        assertTrue(cache.isDuplicate("Main", "app0", page(0)))
+        cache.accepted("Main", "app0", page(16))
+        assertFalse(cache.isDuplicate("Main", "app0", page(1)))
+        for (i in 1..31) cache.accepted("Main", "app$i", page(0))
+        assertTrue(cache.isDuplicate("Main", "app0", page(0)))
+        cache.accepted("Main", "app32", page(0))
+        assertFalse(cache.isDuplicate("Main", "app1", page(0)))
+        assertTrue(cache.isDuplicate("Main", "app0", page(0)))
+    }
+
     @Test fun semanticDedupeUsesExactNormalizedHashAndPrivacyGenerationIgnoresContentTicks() {
         val page1 = SemanticTreeBuilder.buildPage(frame(children = listOf(textNode("Timer 12:01"))), "dev.generated.app", "1.0", "Main", observedAt, viewport, emptyList(), emptyList())!!
         val page1Same = SemanticTreeBuilder.buildPage(frame(children = listOf(textNode("Timer   12:01"))), "dev.generated.app", "1.0", "Main", observedAt, viewport, emptyList(), emptyList())!!

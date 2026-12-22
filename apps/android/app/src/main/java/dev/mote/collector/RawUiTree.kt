@@ -23,12 +23,15 @@ internal object RawUiTree {
                 pruned = pruned || private
                 safe?.let(children::put)
             }
+            val left = node.bounds.left.coerceAtLeast(0)
+            val top = node.bounds.top.coerceAtLeast(0)
+            val right = node.bounds.right.coerceAtLeast(left)
+            val bottom = node.bounds.bottom.coerceAtLeast(top)
             val json = JSONObject().put("className", node.className.take(300)).put("viewId", node.resourceId.take(300))
                 .put("text", if (pruned) "" else node.text.take(1024))
                 .put("contentDesc", if (pruned) "" else node.contentDescription.take(1024))
-                .put("bounds", JSONObject().put("x", node.bounds.left).put("y", node.bounds.top)
-                    .put("w", (node.bounds.right - node.bounds.left).coerceAtLeast(0))
-                    .put("h", (node.bounds.bottom - node.bounds.top).coerceAtLeast(0)))
+                .put("bounds", JSONObject().put("x", left).put("y", top)
+                    .put("w", right - left).put("h", bottom - top))
                 .put("clickable", node.clickable).put("scrollable", node.scrollable).put("children", children)
             return json to pruned
         }

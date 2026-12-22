@@ -71,28 +71,33 @@ class ImageDedupeDiagnosticsInstrumentedTest {
                 masks = "0,0,0.25,1", excludedPackages = "", appCollectionRules = AppCollectionRules.CONTENT_DEFAULT,
                 imageDedupeMode = "balanced", imageDedupeDiagnosticsEnabled = false)
             settings.save(base); settings.enabled = true
-            fun capture(config: CollectorConfig, gray: Int, privateColor: Int = Color.RED, source: String = "screen"): JSONObject {
+            fun capture(config: CollectorConfig, gray: Int, privateColor: Int = Color.RED, duplicate: Boolean = false): JSONObject? {
+                val before = context.queue().depth()
                 val at = start.plusSeconds(++sequence).toString()
                 pipeline.submit(generated(gray, privateColor), WindowSnapshot(setOf("dev.mote.generated"), "dev.mote.generated", true), config, at, sequence * 30000)
                 waitUntil("pipeline $sequence") { !pipeline.isBusy() }
-                val rows = context.queue().capturePage(start.toString(), start.plusSeconds(1000).toString(), limit = 60, source = source).getJSONArray("items")
+                val rows = context.queue().capturePage(start.toString(), start.plusSeconds(1000).toString(), limit = 60, source = "").getJSONArray("items")
                 val item = (0 until rows.length()).map { rows.getJSONObject(it) }.singleOrNull { row ->
                     val samples = row.optJSONObject("stateSeries")?.optJSONArray("samples")
                     row.getString("capturedAt") == at || (samples != null && (0 until samples.length()).any { i -> samples.getJSONObject(i).getString("at") == at })
                 }
 
+                if (duplicate) {
+                    assertNull("A discarded frame cannot produce any queue entry", item)
+                    assertEquals(before, context.queue().depth())
+                    return null
+                }
                 assertNotNull("Generated capture persisted: ${settings.message()}", item)
                 return context.queue().capture(item!!.getString("id"))!!.also { ids += it.getString("id") }
             }
-            capture(base, 240); val silentDuplicate = capture(base, 235, source = "activity")
-            assertEquals("activity", silentDuplicate.getString("source"))
-            assertNull(context.queue().image(silentDuplicate.getString("id")))
+            capture(base, 240); assertNull(capture(base, 235, duplicate = true))
+            assertEquals(0, context.queue().summary().getInt("activities"))
             assertTrue(context.imageDedupeDiagnostics().list().isEmpty()); assertTrue(directory.listFiles().orEmpty().isEmpty())
 
             val enabled = base.copy(imageDedupeDiagnosticsEnabled = true); settings.save(enabled)
-            val accepted = capture(enabled, 240, Color.RED)
-            val rejected1 = capture(enabled, 235, Color.GREEN)
-            val rejected2 = capture(enabled, 230, Color.BLUE)
+            val accepted = requireNotNull(capture(enabled, 240, Color.RED))
+            assertNull(capture(enabled, 235, Color.GREEN, duplicate = true))
+            assertNull(capture(enabled, 230, Color.BLUE, duplicate = true))
             val store = context.imageDedupeDiagnostics(); val pairs = store.list()
             assertEquals(2, pairs.size)
             val originalBytes = requireNotNull(context.queue().image(accepted.getString("id")))
@@ -107,8 +112,12 @@ class ImageDedupeDiagnosticsInstrumentedTest {
                 assertFalse(pair.referenceImage.contentEquals(pair.duplicateImage))
                 assertMasked(pair.referenceImage); assertMasked(pair.duplicateImage)
             }
-            for (event in listOf(rejected1, rejected2)) {
-                assertNull(context.queue().image(event.getString("id")))
+            for (pair in pairs) {
+                assertNull(context.queue().capture(pair.getString("captureId")))
+                assertNull(context.queue().image(pair.getString("captureId")))
+            }
+            for (id in ids) {
+                val event = requireNotNull(context.queue().capture(id))
                 assertEquals("", event.getString("ocrText"))
                 assertFalse(event.toString().contains("referenceCaptureId")); assertFalse(event.toString().contains("hashSimilarityPercent"))
             }
@@ -149,10 +158,10 @@ class ImageDedupeDiagnosticsInstrumentedTest {
             }
             pipeline.pause("合成诊断 fixture 重启采样")
             settings.save(enabled); settings.enabled = true
-            capture(enabled, 240); capture(enabled, 235); assertEquals(1, store.list().size)
+            capture(enabled, 240); capture(enabled, 235, duplicate = true); assertEquals(1, store.list().size)
             settings.save(base)
             assertTrue(store.list().isEmpty()); assertTrue(directory.listFiles().orEmpty().isEmpty())
-            capture(base, 240); capture(base, 235, source = "activity"); assertTrue(store.list().isEmpty())
+            capture(base, 240); capture(base, 235, duplicate = true); assertTrue(store.list().isEmpty())
             File(context.filesDir, "dedupe-diagnostics-result.json").writeText(JSONObject().put("generatedOnly", true).put("passed", true)
                 .put("pairsVerified", 2).put("lastAcceptedReference", true).put("privacyMasks", true).put("excludedFrameBlocked", true)
                 .put("disabledNoRetention", true).put("localOnly", true).put("bothImagesAndMetricsDisplayed", true).put("deleteAndClear", true).toString())

@@ -28,6 +28,19 @@ class RawUiTreeTest {
         assertEquals(100, tree.getJSONObject("bounds").getInt("w"))
         assertEquals(200, tree.getJSONObject("bounds").getInt("h"))
     }
+    @Test fun clipsOffscreenAndInvertedBoundsBeforeCalculatingDimensions() {
+        val cases = listOf(
+            AxBounds(-50, -20, 80, 95) to listOf(0, 0, 80, 95),
+            AxBounds(-20, 10, -5, 15) to listOf(0, 10, 0, 5),
+            AxBounds(15, 20, -10, -30) to listOf(15, 20, 0, 0),
+            AxBounds(Int.MIN_VALUE, -8, Int.MAX_VALUE, -1) to listOf(0, 0, Int.MAX_VALUE, 0)
+        )
+        val tree = RawUiTree.serialize(node(children = cases.map { node().copy(bounds = it.first) }), app)!!
+        cases.forEachIndexed { index, (_, expected) ->
+            val bounds = tree.getJSONArray("children").getJSONObject(index).getJSONObject("bounds")
+            assertEquals(expected, listOf("x", "y", "w", "h").map(bounds::getInt))
+        }
+    }
     @Test fun hardPrunesPasswordsSensitiveControlsAndTheirMirroringAncestors() {
         val secret = node("secret-value")
         for (private in listOf(secret.copy(password = true), secret.copy(editable = true), secret.copy(accessibilityDataSensitive = true),

@@ -40,6 +40,63 @@ class CentralProducerContractTest : GeneratedSyncStores() {
         assertTrue(owner.isNotEmpty() && collector.isNotEmpty())
     }
 
+    @org.robolectric.annotation.Config(application = MoteApplication::class,
+        shadows = [AssistantHostApplicationShadow::class, AssistantHostSecretBoxShadow::class], sdk = [35])
+    @Test fun foldedActivityAndClippedPageSurviveRealSyncBatchAndReplay() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val settings = Settings(context)
+        settings.save(settings.read().copy(server = "", token = "", deviceName = "Generated phone", syncMode = "manual",
+            appCollectionRules = AppCollectionRules.CONTENT_DEFAULT))
+        settings.enabled = true
+        val config = settings.read()
+        val app = "fixture.article"
+        val windows = WindowSnapshot(setOf(app), app, true)
+        val queue = context.queue()
+        val pipeline = CapturePipeline(context) {}
+        val last = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS)
+        try {
+            org.robolectric.Shadows.shadowOf(context.getSystemService(android.app.AppOpsManager::class.java)).setMode(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), context.packageName, android.app.AppOpsManager.MODE_IGNORED)
+            for (tick in 0..20) {
+                pipeline.recordDuration(windows, config, CaptureObservation(at = last.minusSeconds((20 - tick) * 3L).toString(), elapsed = tick * 3000L))
+            }
+            val deadline = System.nanoTime() + 10_000_000_000L
+            while (ConnectionGuard.processing.get() > 0 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(0, ConnectionGuard.processing.get())
+            val activity = queue.peekBatch().single()
+            assertEquals("activity", activity.getString("source"))
+            assertEquals(last.toString(), activity.getString("capturedAt"))
+            assertEquals(60_000L, activity.getLong("durationMs"))
+
+            val viewport = AxBounds(0, 0, 400, 800)
+            val root = AxNode(app, "android.widget.FrameLayout", bounds = viewport, children = listOf(
+                AxNode(app, "android.widget.TextView", text = "Generated article", bounds = AxBounds(0, 20, 120, 50)),
+                AxNode(app, "android.view.View", bounds = AxBounds(-100, -50, 35, 10))))
+            val at = last.toString()
+            val page = SemanticTreeBuilder.buildPage(root, app, "1", "Main", at, viewport, emptyList(), emptyList())!!
+            val raw = RawUiTree.serialize(root, app)!!
+            val event = JSONObject().put("id", UUID.randomUUID().toString()).put("deviceId", settings.deviceId)
+                .put("deviceName", config.deviceName).put("platform", "android").put("source", "ui_page")
+                .put("appId", app).put("appName", "Fixture article").put("durationMs", 0).put("capturedAt", at)
+                .put("ocrText", UiPageRules.text(page)).put("privacy", JSONObject().put("collection", "content").put("mode", "local"))
+                .put("metadata", JSONObject().put("version", 1).put("observedAt", at).put("rawUiTree", raw)
+                    .put("collector", JSONObject().put("method", "accessibility")).put("uiPage", page))
+            queue.enqueue(event, null)
+            val batch = queue.queue.peekBatch(true, true)
+            assertEquals(2, batch.size)
+            val sync = SyncBatchClient()
+            val accepted = sync.postBatch(origin, owner, batch)
+            assertTrue(accepted.failed.toString(), accepted.failed.isEmpty())
+            assertEquals(batch.map { it.id }.toSet(), accepted.acked.map { it.id }.toSet())
+            assertTrue(accepted.duplicates.isEmpty())
+            val replay = sync.postBatch(origin, owner, batch)
+            assertEquals(batch.map { it.id }.toSet(), replay.duplicates.map { it.id }.toSet())
+        } finally {
+            pipeline.close()
+            queue.queue.close()
+        }
+    }
+
     @Test fun syncDiscoveryRequiresOwnerAndDoesNotAdvertiseLoopback() {
         val discovery = checkNotNull(EndpointRouter.discoverEndpoints(origin, owner))
         assertTrue(discovery.serverVersion.isNotBlank())

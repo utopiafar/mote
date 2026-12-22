@@ -74,9 +74,16 @@ class OfflineSyncInstrumentedTest {
         try {
             val windows = WindowSnapshot(setOf("dev.mote.generated"), "dev.mote.generated", true)
             assertTrue(pipeline.canCollect(config, windows, AppCollectionMode.ACTIVITY))
-            pipeline.submitActivity(windows, config)
-            waitUntil { context.queue().pendingSync().count == 1 && !pipeline.isBusy() }
+            val start = Instant.parse("2026-10-05T00:00:00Z")
+            pipeline.submitActivity(windows, config, start.toString(), 0)
+            waitUntil { !pipeline.isBusy() }
+            pipeline.submitActivity(windows, config, start.plusSeconds(5).toString(), 5_000)
+            waitUntil { !pipeline.isBusy() }
+            assertEquals(0, context.queue().depth())
+            pipeline.flushActivity()
+            waitUntil { context.queue().pendingSync().count == 1 && ConnectionGuard.processing.get() == 0 }
             val record = context.queue().peek()!!
+            assertEquals(5_000L, record.getLong("durationMs"))
             assertEquals("activity", record.getString("source")); assertFalse(record.has("imageBase64")); assertFalse(record.has("ocrText"))
             assertEquals("unconfigured", settings.syncState())
         } finally { settings.enabled = false; pipeline.close() }

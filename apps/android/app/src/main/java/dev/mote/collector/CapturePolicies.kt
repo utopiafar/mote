@@ -75,20 +75,9 @@ data class AppScopePolicy(val mode: ScopeMode, val packages: Set<String>) {
     }
 }
 
-/**
- * Optional, transparent suggestion list for high-privacy apps.
- * Never implicitly active; only applied when the owner explicitly selects it in UI.
- */
+/** Shared with the Central defaults and the stricter calibration fence. */
 object SuggestedPrivacyExclusions {
-    val packages: List<String> = listOf(
-        "com.eg.android.AlipayGphone",
-        "com.unionpay",
-        "com.icbc",
-        "com.chinamworld.main",
-        "com.cmbchina.pb",
-        "com.abchina.ebank",
-        "com.bankcomm.Bankcomm",
-        "com.pingan.paces.ccms",
+    val credentialApps = setOf(
         "com.agilebits.onepassword",
         "com.onepassword.android",
         "com.x8bit.bitwarden",
@@ -97,6 +86,37 @@ object SuggestedPrivacyExclusions {
         "com.azure.authenticator",
         "com.authy.authy"
     )
+
+    val packages: List<String> = listOf(
+        "com.eg.android.AlipayGphone",
+        "com.unionpay",
+        "com.icbc",
+        "com.chinamworld.main",
+        "com.cmbchina.pb",
+        "com.abchina.ebank",
+        "com.bankcomm.Bankcomm",
+        "com.pingan.paces.ccms"
+    ) + credentialApps
+}
+
+/** Soft defaults for visible content only. Never infer sensitivity from arbitrary substrings. */
+internal object SystemNoiseSurfaces {
+    private val packages = setOf(
+        "com.miui.home", "com.google.android.apps.nexuslauncher", "com.huawei.android.launcher",
+        "com.oppo.launcher", "com.vivo.launcher", "com.sec.android.app.launcher",
+        "com.oneplus.launcher", "com.hihonor.android.launcher", "com.android.settings",
+        "com.android.systemui", "miui.systemui.plugin", "com.android.keyguard",
+        "com.android.permissioncontroller", "com.google.android.permissioncontroller",
+        "com.android.packageinstaller", "com.google.android.packageinstaller",
+        "com.samsung.android.honeyboard", "com.touchtype.swiftkey", "com.sohu.inputmethod.sogou",
+        "com.lastpass.lpandroid", "com.dashlane", "com.beemdevelopment.aegis",
+        "org.fedorahosted.freeotp", "com.bitwarden.app"
+    ) + SuggestedPrivacyExclusions.credentialApps
+    private val imeSegment = Regex("""(?:^|\.)(?:inputmethod|ime)(?:\.|$)""")
+
+    fun isDefaultSuppressed(packageName: String): Boolean =
+        packageName in packages || packageName.startsWith("com.android.launcher") ||
+            imeSegment.containsMatchIn(packageName)
 }
 
 internal object RecommendedNotificationApps {
