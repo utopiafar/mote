@@ -15,6 +15,7 @@ import {registerHotwordRoutes} from './hotwords.js';
 import {registerVoiceprintRoutes} from './voiceprints.js';
 import {registerRefinementRoutes} from './transcript-refinement.js';
 import {registerAuxiliaryAsrRoutes} from './plugins/auxiliary-asr.js';
+import {createSyncIngress} from './plugins/sync-ingress.js';
 import {registerCalibrationSampleRoutes} from './calibration-samples.js';
 import {queryModelBudget} from './query-model-budget.js';
 import {codexContextCapacity,moteAgentPlugin,resolveTaskBudget} from '@mote/agent';
@@ -342,6 +343,11 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
+  const syncIngress=createSyncIngress({diagnostics,serverVersion},{changeCursor:()=>store.changeCursor(),assets:store.assets,sources});
+  resources.defer(()=>syncIngress.close());
+  await syncIngress.prepare();
+  syncIngress.bindAuthorization(captureC04);
+  syncIngress.start();
   const {ownerQuestions}=workInputs({store,routes,resources,credential,modelAuthorization:modelAuthorizationHost,availableModelConnections:()=>late.availableModelConnections(),invalidation});
   routes.add('mote.models',(app:FastifyInstance)=>authorizationPlatform.modelAuthorizationRoutes(app,{credential}));
   const context=(records:CaptureRecord[])=>evidenceReader.context(records);
@@ -1144,6 +1150,10 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     sources:{credential,evidenceReader,sources,store,materials,sourcePipelines},
     notes:{assertRequestActive,connections,credential,diagnostics,files,ingress,notesSource,notesCapture},
   });
+  routes.add('mote.sync',(app:FastifyInstance)=>syncIngress.routes(app,{
+    request:(request:FastifyRequest)=>pins.get(request),
+    requireOwner:(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);},
+  }));
   routes.add('mote.developer-access',developerAccessFeature({host:developerAccess,credential,connectionIdentity}));
   await installFeatureRoutes(featureRoutes,routes.routes(DEFAULT_FEATURE_ORDER,id=>agentFeatures.dispose(id)));
   await configurationPlatform.start();

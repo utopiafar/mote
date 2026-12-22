@@ -49,7 +49,7 @@ export function captureContextOriginals(store:Store,sourceId:string):string[]{
   const source=JSON.parse(String(row.json)) as SourceConnection;
   const channel=Object.values(sourceByChannel).find(kind=>captureContextSourceId(kind,source.deviceId)===sourceId);
   if(!channel||source.kind!=='custom')return [];
-  return store.db.prepare("SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND json_extract(payload_json,'$.source')=? AND json_extract(payload_json,'$.platform')=? ORDER BY id").all(source.deviceId,channel,source.platform).map(row=>String(row.id));
+  return store.db.prepare("SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND capture_source=? AND platform=? ORDER BY id").all(source.deviceId,channel,source.platform).map(row=>String(row.id));
 }
 function sourceIdentity(store:Store,deviceId:string,channel:Channel){
   const row=store.db.prepare('SELECT json FROM devices WHERE id=?').get(deviceId);

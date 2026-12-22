@@ -16,6 +16,10 @@ export type CaptureC04Port={
   readonly captureIntake:Readonly<{
     capture(input:CaptureInput,authority:CommitAuthority):ReturnType<CaptureIntake['capture']>;
     captureSettled(inputs:CaptureInput[],authority:CommitAuthority):ReturnType<CaptureIntake['captureSettled']>;
+    captureSettledBlobs(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority):ReturnType<CaptureIntake['captureSettledBlobs']>;
+  }>;
+  readonly fileRevisions:Readonly<{
+    revision(input:unknown,authority:CommitAuthority,onCommit?:(id:string)=>unknown):ReturnType<FileStore['revision']>;
   }>;
   readonly sourceIntake:Readonly<{
     sourceItem(sourceId:string,input:Parameters<SourceIntake['sourceItem']>[1],authority:CommitAuthority):ReturnType<SourceIntake['sourceItem']>;
@@ -35,6 +39,7 @@ export type CaptureC04Port={
   captureCommit():CommitAuthority;
   withCapture<T>(request:RequestAuthority,input:CaptureInput|CaptureInput[],work:()=>Promise<T>):Promise<T>;
   withSource<T>(request:RequestAuthority,sourceId:string,input:unknown,work:()=>Promise<T>):Promise<T>;
+  withFileRevision<T>(request:RequestAuthority,input:unknown,work:()=>Promise<T>):Promise<T>;
 };
 
 export interface CapturePort {
@@ -90,6 +95,10 @@ export function createCaptureOwner(dependencies:CaptureOwnerDependencies){
     captureIntake:Object.freeze({
       capture:(input:CaptureInput,authority:CommitAuthority)=>authorization.captureIntake.capture(input,authority),
       captureSettled:(inputs:CaptureInput[],authority:CommitAuthority)=>authorization.captureIntake.captureSettled(inputs,authority),
+      captureSettledBlobs:(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority)=>authorization.captureIntake.captureSettledBlobs(inputs,blobHashes,authority),
+    }),
+    fileRevisions:Object.freeze({
+      revision:(input:unknown,authority:CommitAuthority,onCommit?:(id:string)=>unknown)=>authorization.fileRevisions.revision(input,authority,onCommit),
     }),
     sourceIntake:Object.freeze({
       sourceItem:(sourceId:string,input:Parameters<SourceIntake['sourceItem']>[1],authority:CommitAuthority)=>authorization.sourceIntake.sourceItem(sourceId,input,authority),
@@ -109,6 +118,7 @@ export function createCaptureOwner(dependencies:CaptureOwnerDependencies){
     captureCommit:()=>authorization.commits.capture(),
     withCapture:<T>(request:RequestAuthority,input:CaptureInput|CaptureInput[],work:()=>Promise<T>)=>authorization.withCapture(request,input,work),
     withSource:<T>(request:RequestAuthority,sourceId:string,input:unknown,work:()=>Promise<T>)=>authorization.withSource(request,sourceId,input,work),
+    withFileRevision:<T>(request:RequestAuthority,input:unknown,work:()=>Promise<T>)=>authorization.withFileRevision(request,input,work),
   });
   return Object.freeze({
     port,

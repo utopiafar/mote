@@ -72,7 +72,7 @@ export class EvidenceArchive {
   /** Installed after MaterialStore creates its tables. Revision changes invalidate
    * derived artifacts and their descendants through the existing archive graph. */
   enableMaterialLineage(){installSchemaPlan(this.store.db,[evidenceMaterialLineageSchemaInstallation]);}
-  fingerprint(id:string){const row=this.store.db.prepare("SELECT fingerprint,json_extract(payload_json,'$.source') source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(id);if(!row||!this.store.isCurrentEvidence(id))return null;return hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),this.store.db.prepare("SELECT revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id=? AND kind='perception_result' AND current=1 ORDER BY revision").all(id)]);}
+  fingerprint(id:string){const row=this.store.db.prepare("SELECT fingerprint,capture_source source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(id);if(!row||!this.store.isCurrentEvidence(id))return null;return hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),this.store.db.prepare("SELECT revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id=? AND kind='perception_result' AND current=1 ORDER BY revision").all(id)]);}
   fingerprints(ids:readonly string[]):Map<string,string>{
     const out=new Map<string,string>(),unique=[...new Set(ids)];
     if(!unique.length)return out;
@@ -80,7 +80,7 @@ export class EvidenceArchive {
     const currentIds=unique.filter(id=>currentSet.has(id));
     if(!currentIds.length)return out;
     const encoded=JSON.stringify(currentIds),db=this.store.db;
-    const rows=db.prepare("SELECT id,fingerprint,json_extract(payload_json,'$.source') source FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))").all(encoded) as {id:string;fingerprint:string;source:string|null}[];
+    const rows=db.prepare("SELECT id,fingerprint,capture_source source FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))").all(encoded) as {id:string;fingerprint:string;source:string|null}[];
     const perceptions=new Map<string,{kind:string;text:unknown}[]>();
     for(const p of db.prepare("SELECT item_id,revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_result' AND current=1 ORDER BY item_id,revision").all(encoded) as {item_id:string;kind:string;text:unknown}[]){
       const list=perceptions.get(p.item_id)??[];list.push({kind:p.kind,text:p.text});perceptions.set(p.item_id,list);
@@ -149,7 +149,7 @@ export class EvidenceArchive {
     return groups.length;
   }
   save(id:string,group:string,revision:string,output:ArtifactOutput,inputs:{id:string;fingerprint:string}[],processor:string,version:string,configFingerprint:string,representatives=inputs.map(i=>i.id),parents:{id:string;revision:string}[]=[],materialInputs:ArtifactMaterialInput[]=[]){
-    const db=this.store.db,records=inputs.map(i=>db.prepare("SELECT occurred_at AS capturedAt,device_id AS deviceId,json_extract(payload_json,'$.appId') AS appId,json_extract(payload_json,'$.source') AS source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(i.id)).filter(Boolean) as {capturedAt:string;deviceId:string;appId:string;source:string}[],upstream=parents.map(ref=>this.get(ref.id));
+    const db=this.store.db,records=inputs.map(i=>db.prepare("SELECT occurred_at AS capturedAt,device_id AS deviceId,json_extract(payload_json,'$.appId') AS appId,capture_source AS source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(i.id)).filter(Boolean) as {capturedAt:string;deviceId:string;appId:string;source:string}[],upstream=parents.map(ref=>this.get(ref.id));
     if(materialInputs.length>32)throw new Error('material_input_limit');
     const materialHeads=materialInputs.map(ref=>{const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(ref.ref);if(!match||!Number.isSafeInteger(ref.offset)||ref.offset<0||!Number.isSafeInteger(ref.length)||ref.length<1||ref.length>12000)throw new Error('evidence_changed');
       const head=db.prepare("SELECT item_id AS id,json_extract(metadata_json,'$.first_at') AS first_at,json_extract(metadata_json,'$.last_at') AS last_at,created_at FROM material_state WHERE id='mh:'||? AND kind='material_head' AND revision=? AND current=1").get(match[1],match[2]) as {id:string;first_at:string|null;last_at:string|null;created_at:string}|undefined;

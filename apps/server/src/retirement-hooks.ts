@@ -321,28 +321,30 @@ export function recordSupersedeChange(db:DatabaseSync,ids:string|readonly string
 /** Explicit replacement for `captures_context_insert`, `context_observation_insert`,
  * `perception_ingest`, and `image_capture_intake` triggers. */
 export function onCaptureInserted(db:DatabaseSync,captureId:string):void{
-  if(!hasTable(db,'items'))return;
+  onCapturesInserted(db,[captureId]);
+}
+
+/** Batch variant of `onCaptureInserted` for ingest transactions. Fresh inserts
+ * already store JS-computed context columns, so the per-item recompute UPDATE is
+ * skipped; context artifact cleanup runs once per unique observation key and
+ * pipeline queue intake runs per item. */
+export function onCapturesInserted(db:DatabaseSync,captureIds:readonly string[]):void{
+  if(!hasTable(db,'items')||!captureIds.length)return;
   const hasObs=hasColumn(db,'items','observation_key');
-  const hasCtx=hasColumn(db,'items','context_at')&&hasColumn(db,'items','context_end')&&hasColumn(db,'items','event_time_basis');
-  if(hasCtx&&hasObs){
-    db.prepare('UPDATE items SET context_at=mote_context_time(payload_json),context_end=mote_context_end(payload_json),event_time_basis=mote_event_time_basis(payload_json),observation_key=mote_observation_key(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
-  }else if(hasCtx){
-    db.prepare('UPDATE items SET context_at=mote_context_time(payload_json),context_end=mote_context_end(payload_json),event_time_basis=mote_event_time_basis(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
-  }else if(hasObs){
-    db.prepare('UPDATE items SET observation_key=mote_observation_key(payload_json) WHERE id=? AND fingerprint IS NOT NULL').run(captureId);
-  }
-  const row=db.prepare(
-    `SELECT id,device_id,asset_hash AS blob_hash,mime,fingerprint,payload_json AS json,${hasObs?'observation_key':'NULL AS observation_key'} FROM items WHERE id=? AND fingerprint IS NOT NULL`,
-  ).get(captureId) as {id:string;device_id:string;blob_hash:string|null;mime:string|null;fingerprint:string;json:string;observation_key:string|null}|undefined;
-  if(!row)return;
-  if(row.observation_key){
-    deleteContextArtifactsByGroup(db,row.observation_key);
-    markContextGroupDirty(db,row.observation_key);
-  }
-  if(row.blob_hash&&hasTable(db,'pipeline_work_queue')){
+  const placeholders=captureIds.map(()=>'?').join(',');
+  const rows=db.prepare(
+    `SELECT id,device_id,asset_hash AS blob_hash,mime,fingerprint,payload_json AS json,${hasObs?'observation_key':'NULL AS observation_key'} FROM items WHERE fingerprint IS NOT NULL AND id IN (${placeholders})`,
+  ).all(...captureIds) as {id:string;device_id:string;blob_hash:string|null;mime:string|null;fingerprint:string;json:string;observation_key:string|null}[];
+  if(!rows.length)return;
+  const dirtyKeys=[...new Set(rows.map(row=>row.observation_key).filter((key):key is string=>typeof key==='string'&&key.length>0))];
+  for(const key of dirtyKeys)deleteContextArtifactsByGroup(db,key);
+  if(dirtyKeys.length)markContextGroupDirty(db,dirtyKeys);
+  if(!hasTable(db,'pipeline_work_queue'))return;
+  const nowSec=Math.floor(Date.now()/1000)*1000;
+  const nowIso=new Date().toISOString();
+  for(const row of rows){
+    if(!row.blob_hash)continue;
     const parsed=(()=>{try{return JSON.parse(row.json) as {source?:string;appId?:string;platform?:string};}catch{return {};}})();
-    const nowSec=Math.floor(Date.now()/1000)*1000;
-    const nowIso=new Date().toISOString();
     if(parsed.source==='screen'){
       db.prepare(
         `INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)

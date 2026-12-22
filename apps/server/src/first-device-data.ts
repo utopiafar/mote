@@ -33,11 +33,11 @@ export function firstDeviceData(store:Store,files:FileStore,reader:Pick<CaptureR
  for(const device of devices.slice(0,DEVICE_LIMIT)){
   // Exclude observations without originals before limiting the candidate page,
   // so frequent media or activity records cannot hide an older original.
-  const rows=store.db.prepare(`SELECT id,created_at AS received_at,json_extract(payload_json,'$.platform') platform,
-   json_extract(payload_json,'$.source') source,json_extract(payload_json,'$.privacy.collection') collection,
+  const rows=store.db.prepare(`SELECT id,created_at AS received_at,platform,
+   capture_source AS source,privacy_collection AS collection,
    json_extract(payload_json,'$.appId') app_id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=?
-   AND COALESCE(json_extract(payload_json,'$.source'),'') NOT IN ('activity','media')
-   AND COALESCE(json_extract(payload_json,'$.privacy.collection'),'')!='activity'
+   AND COALESCE(capture_source,'') NOT IN ('activity','media')
+   AND COALESCE(privacy_collection,'')!='activity'
    ORDER BY occurred_at DESC,id DESC LIMIT ?`).all(device.id,RECORD_LIMIT+1);
   windowLimited ||= rows.length>RECORD_LIMIT;
   for(const row of rows.slice(0,RECORD_LIMIT)){

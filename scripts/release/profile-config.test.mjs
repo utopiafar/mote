@@ -28,7 +28,7 @@ function changedPaths(before,after,path=[]) {
 test('CLI accepts a busy authenticated Central beyond 1.5 seconds while stalled, unauthorized and redirected probes remain unhealthy',{timeout:10000},async t=>{
  let mode='busy',received,reply;
  const requested=new Promise(resolve=>received=resolve),server=createServer((req,res)=>{
-  assert.equal(req.url,'/api/status');assert.equal(req.headers.authorization,'Bearer generated-health-owner');
+  assert.equal(req.url,'/api/health');assert.equal(req.headers.authorization,'Bearer generated-health-owner');
   if(mode==='busy'){reply=res;received();}
   else if(mode==='unauthorized'){res.writeHead(401);res.end();}
   else if(mode==='redirect'){res.writeHead(302,{location:'/generated-redirect'});res.end();}
@@ -37,7 +37,7 @@ test('CLI accepts a busy authenticated Central beyond 1.5 seconds while stalled,
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
  const p={url:`http://127.0.0.1:${server.address().port}`,env:{MOTE_TOKEN:'generated-health-owner'}};
- const busy=health(p);await requested;await delay(1800);reply.writeHead(200);reply.end();assert.equal(await busy,true,'normal bounded backlog work must not make the CLI report a healthy Central as failed');
+ const busy=health(p);await requested;await delay(1800);reply.writeHead(200,{'content-type':'application/json'});reply.end('{"ok":true}');assert.equal(await busy,true,'normal bounded backlog work must not make the CLI report a healthy Central as failed');
  for(mode of ['unauthorized','redirect','stalled'])assert.equal(await health(p),false,mode+' must never be reported healthy');
 });
 test('init creates one private YAML without a model, preserves secret references during atomic edits, and rejects ambient server overrides',async t=>{

@@ -53,7 +53,7 @@ export class ServerRouteRegistry {
 export const DEFAULT_FEATURE_ORDER=Object.freeze([
   'mote.activity','mote.files','mote.actions','mote.connections','mote.developer-access',
   'mote.system','mote.storage','mote.capture','mote.context','mote.materials',
-  'mote.coding','mote.sources','mote.models','mote.processing','mote.notes',
+  'mote.coding','mote.sources','mote.sync','mote.models','mote.processing','mote.notes',
   'mote.devices','mote.media','mote.owner-questions','mote.memory','mote.imports',
   'mote.ask','mote.insights','mote.agent-view','mote.features',
 ] as const);

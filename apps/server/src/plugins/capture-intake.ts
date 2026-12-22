@@ -19,7 +19,7 @@ export type CaptureIntakeAuthority=CaptureC04Port;
 
 export interface CaptureIntakeOptions {
   /** Diagnostics is optional trusted hosting; routes work without metric recording. */
-  readonly diagnostics?:Pick<ServerDiagnostics,'measure'>;
+  readonly diagnostics?:Pick<ServerDiagnostics,'measure'|'record'>;
 }
 export interface CaptureIntakeDependencies {
   /** Trusted capture owner; the real Ingress and repositories stay private. */
@@ -59,6 +59,15 @@ export async function parseCaptureBundle(body:unknown):Promise<CaptureInput[]>{
 
 const unavailable=()=>new StoreError('Capture intake is unavailable',503);
 
+/** Server errors inside a settled batch must surface in the error-level diagnostic
+ * log without exposing capture content. `safeError` categories/diagnostics are
+ * sanitized by the diagnostics writer; item ids and status codes are the only
+ * identifiers recorded. */
+function logSettledFailure(diagnostics:Pick<ServerDiagnostics,'record'>|undefined,itemId:string,failure:ReturnType<typeof safeError>,kind:'capture'|'source'):void{
+  if(failure.status<500)return;
+  diagnostics?.record('ingest.failed',{operation:'capture',statusCode:failure.status,evidenceId:itemId,category:failure.category,reason:failure.reason,diagnostic:failure.diagnostic},'error');
+}
+
 /** Owns the capture write transport and its published intake ports. It borrows
  * the vault, the source/file/material repositories and the single authorization platform;
  * closing it revokes admission and drains nothing it does not own. */
@@ -78,6 +87,7 @@ export function createCaptureIntake(options:CaptureIntakeOptions,dependencies:Ca
   const captureIntake:CaptureIntake=Object.freeze({
     capture:(input:CaptureInput,authority:CommitAuthority)=>{current();return bound().captureIntake.capture(input,authority);},
     captureSettled:(inputs:CaptureInput[],authority:CommitAuthority)=>{current();return bound().captureIntake.captureSettled(inputs,authority);},
+    captureSettledBlobs:(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority)=>{current();return bound().captureIntake.captureSettledBlobs(inputs,blobHashes,authority);},
   });
   const sourceIntake:SourceIntake=Object.freeze({
     sourceItem:(sourceId:string,input:unknown,authority:CommitAuthority)=>{current();return bound().sourceIntake.sourceItem(sourceId,input,authority);},
@@ -85,6 +95,14 @@ export function createCaptureIntake(options:CaptureIntakeOptions,dependencies:Ca
   });
   const sourceRepository:SourceRepository=port.sources;
   const ports:CaptureIntakePorts=Object.freeze({captureIntake,sourceIntake,sources:sourceRepository});
+  const settledResults=(committed:Awaited<ReturnType<CaptureIntake['captureSettled']>>)=>{
+    return committed.map(item=>{
+      if(item.result)return {...item.result,status:item.result.duplicate?200:201};
+      const failure=safeError(item.error);
+      logSettledFailure(options.diagnostics,item.id,failure,'capture');
+      return {id:item.id,status:failure.status,error:failure.category};
+    });
+  };
   const close=()=>closing??=(async()=>{phase='disposed';})();
   function routes(app:FastifyInstance,context:CaptureRouteContext){
     if(routesInstalled)throw new StoreError('Capture routes are already installed',409);
@@ -105,13 +123,13 @@ export function createCaptureIntake(options:CaptureIntakeOptions,dependencies:Ca
       const captures=await parseCaptureBundle(req.body),request=pin(req);
       if(new Set(captures.map(input=>input.id)).size!==captures.length)throw new StoreError('Duplicate IDs in bundle');
       const committed=await bound().withCapture(request,captures,()=>captureIntake.captureSettled(captures,bound().captureCommit()));
-      return {results:committed.map(item=>{if(item.result)return {...item.result,status:item.result.duplicate?200:201};const failure=safeError(item.error);return {id:item.id,status:failure.status,error:failure.category};})};
+      return {results:settledResults(committed)};
     });
     app.post('/api/captures/batch',{bodyLimit:12*1024*1024},async req=>{
       const {captures}=z.object({captures:z.array(captureSchema).min(1).max(25)}).strict().parse(req.body),request=pin(req);
       if(new Set(captures.map(input=>input.id)).size!==captures.length)throw new StoreError('Duplicate IDs in batch');
       const committed=await bound().withCapture(request,captures,()=>captureIntake.captureSettled(captures,bound().captureCommit()));
-      return {results:committed.map(item=>{if(item.result)return {...item.result,status:item.result.duplicate?200:201};const failure=safeError(item.error);return {id:item.id,status:failure.status,error:failure.category};})};
+      return {results:settledResults(committed)};
     });
     app.get('/api/captures',async req=>{
       current();const raw=req.query as Record<string,string>,args=rangeSchema.parse(raw);

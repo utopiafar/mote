@@ -66,6 +66,16 @@ export class IngressService {
     const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription));
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
+  /** Sync batch path: captures whose image bytes are already admitted as
+   * content-addressed blobs. Idempotency and fingerprints are identical to the
+   * inline path because both hash the same original bytes. */
+  async captureSettledBlobs(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authorize?:()=>void){
+    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription),item=>{
+      const hash=blobHashes.get(item.id);
+      return hash?this.store.prepareCaptureBlob(item,hash):this.store.prepare(item);
+    });
+    return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
+  }
   async sourceItem(sourceId:string,input:unknown,authorize?:()=>void){
     const ack=await this.sources.upsert(sourceId,input,authorize);
     return {...ack,receipt:sourceReceipt(ack)};

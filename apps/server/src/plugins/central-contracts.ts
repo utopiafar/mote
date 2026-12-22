@@ -98,6 +98,11 @@ export type ModelAdmission = Pick<ModelAuthorizationHost, 'manual' | 'automatic'
 export interface CaptureIntake {
   capture(input: CaptureInput, authority: CommitAuthority): ReturnType<IngressService['capture']>;
   captureSettled(inputs: CaptureInput[], authority: CommitAuthority): ReturnType<IngressService['captureSettled']>;
+  /** Sync transport: captures whose image bytes are already admitted as
+   * content-addressed blobs. The inputs carry the shared policy sentinel view
+   * (`imageBase64:'blob'`) for blob-backed items; preparation resolves the
+   * referenced blob instead of decoding inline bytes. */
+  captureSettledBlobs(inputs: CaptureInput[], blobHashes: ReadonlyMap<string, string>, authority: CommitAuthority): ReturnType<IngressService['captureSettledBlobs']>;
 }
 export interface SourceIntake {
   sourceItem(sourceId: string, input: Parameters<IngressService['sourceItem']>[1], authority: CommitAuthority): ReturnType<IngressService['sourceItem']>;

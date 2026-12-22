@@ -28,11 +28,11 @@ try {
   assert.equal(devMedia.MOTE_MEDIA_ASR_ENDPOINT, `http://127.0.0.1:${devMedia.MOTE_MEDIA_ASR_PORT}/transcribe`);
   assert.equal(devMedia.MOTE_MEDIA_OCR_ENDPOINT, `http://127.0.0.1:${devMedia.MOTE_MEDIA_OCR_PORT}/ocr`);
   assert.equal((await stat(dev.configFile)).mode & 0o777, 0o600);
-  assert.equal(dev.env.MOTE_LOG_DIR, './logs'); assert.equal(dev.env.MOTE_LOG_MAX_ENTRIES, '2000'); assert.equal(dev.env.MOTE_AGENT_TRACE_ENABLED, '1'); assert.equal(test.env.MOTE_AGENT_TRACE_ENABLED, '0');
-  assert.equal(dev.document.diagnostics.debug, true); assert.equal(test.document.diagnostics.debug, false);
-  assert.equal(dev.env.MOTE_LOG_MAX_MB, '100'); assert.equal(Object.hasOwn(dev.savedDocument.diagnostics, 'maxBytes'), false); assert.equal(test.env.MOTE_LOG_MAX_MB, '2');
-  assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiB, 100);
-  assert.equal(JSON.parse((await cli(home, 'test', 'config')).stdout).diagnostics.logMaxMiB, 2);
+  assert.equal(dev.env.MOTE_LOG_DIR, './logs'); assert.equal(dev.env.MOTE_LOG_MAX_ENTRIES, '2000'); assert.equal(dev.env.MOTE_AGENT_TRACE_ENABLED, '0'); assert.equal(test.env.MOTE_AGENT_TRACE_ENABLED, '0');
+  assert.equal(dev.document.diagnostics.debug, false); assert.equal(test.document.diagnostics.debug, false);
+  assert.equal(dev.env.MOTE_LOG_MAX_MB, '16'); assert.equal(Object.hasOwn(dev.savedDocument.diagnostics, 'maxBytes'), false); assert.equal(test.env.MOTE_LOG_MAX_MB, '16');
+  assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiB, 16);
+  assert.equal(JSON.parse((await cli(home, 'test', 'config')).stdout).diagnostics.logMaxMiB, 16);
   const hostile = { MOTE_PROFILE: 'prod', MOTE_ENV_FILE: '/missing/formal.env', MOTE_DATA_DIR: '/missing/formal-data', MOTE_TOKEN: 'synthetic-hostile-ambient-token', MOTE_MODEL: 'ambient-model-must-not-load', MOTE_MODEL_API_KEY: 'synthetic-ambient-key', MOTE_DEBUG: '1' };
   const isolated = await cli(home, undefined, 'exec', ['--', process.execPath, '-e', "console.log(JSON.stringify({profile:process.env.MOTE_PROFILE,file:process.env.MOTE_CONFIG_FILE,model:process.env.MOTE_MODEL,key:process.env.MOTE_MODEL_API_KEY,debug:process.env.MOTE_DEBUG,url:process.env.MOTE_URL}))"], { env: hostile });
   assert.deepEqual(JSON.parse(isolated.stdout), { profile: 'dev', file: dev.configFile, url: dev.url });
@@ -49,10 +49,10 @@ try {
 
   await cli(home, 'dev', 'start', [], { env: hostile }); await cli(home, 'test', 'start');
   assert.equal(JSON.parse((await cli(home, 'dev', 'status')).stdout).healthy, true);
-  assert.deepEqual((await request(dev, '/api/diagnostics')).limits, { maxFileBytes: 100 * 1024 * 1024, maxFiles: 3, maxEvents: 2000 });
-  assert.deepEqual((await request(test, '/api/diagnostics')).limits, { maxFileBytes: 2 * 1024 * 1024, maxFiles: 3, maxEvents: 2000 });
+  assert.deepEqual((await request(dev, '/api/diagnostics')).limits, { maxFileBytes: 16 * 1024 * 1024, maxEvents: 2000 });
+  assert.deepEqual((await request(test, '/api/diagnostics')).limits, { maxFileBytes: 16 * 1024 * 1024, maxEvents: 2000 });
   // Upgrading an existing numeric DEV setting never overwrites it. Adopting the
-  // larger default is explicit and applies only after the owner's next restart.
+  // profile default is explicit and applies only after the owner's next restart.
   await cli(home, 'dev', 'stop');
   dev = await updateEnvironment(dev, { MOTE_LOG_MAX_MB: '2' });
   const legacyEnv = await readFile(dev.configFile);
@@ -60,18 +60,18 @@ try {
   assert.deepEqual(await readFile(dev.configFile), legacyEnv);
   assert.equal((await request(dev, '/api/diagnostics')).limits.maxFileBytes, 2 * 1024 * 1024);
   const adoption = JSON.parse((await cli(home, 'dev', 'log-retention', ['--defaults'])).stdout);
-  assert.deepEqual(adoption, { profile: 'dev', changed: true, before: { maxFileMiB: 2, maxFiles: 3 }, after: { maxFileMiB: 100, maxFiles: 3 }, restartRequired: true });
+  assert.deepEqual(adoption, { profile: 'dev', changed: true, before: { maxFileMiB: 2, maxTotalMiB: 2048 }, after: { maxFileMiB: 16, maxTotalMiB: 2048 }, restartRequired: true });
   assert.equal((await request(dev, '/api/diagnostics')).limits.maxFileBytes, 2 * 1024 * 1024);
   const adopted = await settledConfiguration(dev);
   assert.equal(Object.hasOwn(adopted.profile.savedDocument.diagnostics, 'maxBytes'), false, 'Configuration reload must preserve the profile-default omission');
   assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiBSource, 'profile-default');
   const repeatedAdoption = JSON.parse((await cli(home, 'dev', 'log-retention', ['--defaults'])).stdout);
-  assert.deepEqual(repeatedAdoption, { profile: 'dev', changed: false, before: { maxFileMiB: 100, maxFiles: 3 }, after: { maxFileMiB: 100, maxFiles: 3 }, restartRequired: true });
+  assert.deepEqual(repeatedAdoption, { profile: 'dev', changed: false, before: { maxFileMiB: 16, maxTotalMiB: 2048 }, after: { maxFileMiB: 16, maxTotalMiB: 2048 }, restartRequired: true });
   const repeated = await settledConfiguration(dev);
   assert.equal(repeated.raw, adopted.raw, 'Repeated adoption after configuration reload must not rewrite YAML');
   assert.equal(repeated.view.revision, adopted.view.revision, 'Repeated adoption must not change the revision');
   const execution = repeated.view.domains.find(domain => domain.id === 'execution');
-  await request(dev, '/api/configuration/execution', { method: 'PUT', body: { revision: repeated.view.revision, value: { ...execution.saved, agentConcurrency: execution.saved.agentConcurrency + 1 } } });
+  await request(dev, '/api/configuration/execution', { method: 'PUT', body: { revision: repeated.view.revision, value: { ...execution.saved, insightIntervalHours: execution.saved.insightIntervalHours + 1 } } });
   const unrelatedSave = await settledConfiguration(dev);
   assert.equal(unrelatedSave.view.revision, repeated.view.revision + 1);
   assert.equal(Object.hasOwn(unrelatedSave.profile.savedDocument.diagnostics, 'maxBytes'), false, 'An unrelated online save must preserve profile-default provenance');
@@ -79,13 +79,13 @@ try {
   assert.equal((await request(dev, '/api/diagnostics')).limits.maxFileBytes, 2 * 1024 * 1024, 'Adoption and unrelated hot edits must leave capacity restart-required');
   await cli(home, 'dev', 'stop'); await cli(home, 'dev', 'start');
   dev = await loadProfile(profilePaths('dev', home));
-  assert.equal((await request(dev, '/api/diagnostics')).limits.maxFileBytes, 100 * 1024 * 1024);
+  assert.equal((await request(dev, '/api/diagnostics')).limits.maxFileBytes, 16 * 1024 * 1024);
   // A number equal to the default is still a deliberate explicit override.
-  await updateProfileConfiguration(dev, document => { document.diagnostics.maxBytes = 100 * 1024 * 1024; });
+  await updateProfileConfiguration(dev, document => { document.diagnostics.maxBytes = 16 * 1024 * 1024; });
   const explicitDefault = await settledConfiguration(dev), explicitExecution = explicitDefault.view.domains.find(domain => domain.id === 'execution');
-  await request(dev, '/api/configuration/execution', { method: 'PUT', body: { revision: explicitDefault.view.revision, value: { ...explicitExecution.saved, agentConcurrency: explicitExecution.saved.agentConcurrency + 1 } } });
+  await request(dev, '/api/configuration/execution', { method: 'PUT', body: { revision: explicitDefault.view.revision, value: { ...explicitExecution.saved, insightIntervalHours: explicitExecution.saved.insightIntervalHours + 1 } } });
   const explicitSaved = await settledConfiguration(dev);
-  assert.equal(explicitSaved.profile.savedDocument.diagnostics.maxBytes, 100 * 1024 * 1024);
+  assert.equal(explicitSaved.profile.savedDocument.diagnostics.maxBytes, 16 * 1024 * 1024);
   assert.equal(JSON.parse((await cli(home, 'dev', 'config')).stdout).diagnostics.logMaxMiBSource, 'explicit');
   dev = explicitSaved.profile;
   console.info('[profiles] DEV defaults, explicit limits, settled reload adoption/idempotence, unrelated online save and real restart passed');
@@ -146,21 +146,11 @@ try {
   await cli(restoreHome, 'test', 'restore', ['--from', tampered], { fail: true }); assert.deepEqual(await readFile(join(restored.dataDir, 'mote.sqlite')), before);
   console.info('[profiles] Offline backup, SHA validation, vault lock, empty-only restore and encrypted blob recovery passed');
 
-  // A separately built release fixture uses the actual server; no semantic/mock API substitutes.
-  const release = join(directory, 'release-next'); await mkdir(join(release, 'apps/server/dist'), { recursive: true });
-  await writeFile(join(release, 'package.json'), '{"type":"module"}');
-  await writeFile(join(release, 'apps/server/dist/index.js'), `import ${JSON.stringify(new URL('apps/server/dist/index.js', 'file://' + repository + '/').href)};\n`);
-  await cp(join(repository, 'apps/server/dist/deployment-contract.json'), join(release, 'apps/server/dist/deployment-contract.json'));
-  await cli(home, 'dev', 'start'); await cli(home, 'dev', 'upgrade', ['--release', release]);
-  assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
-  const afterUpgrade = note(); await request(dev, '/api/notes', { method: 'POST', body: afterUpgrade, status: 201 });
-  await cli(home, 'dev', 'rollback', ['--restore-data']);
-  assert.equal((await request(dev, `/api/notes/${saved.id}`)).ocrText, saved.text);
-  await request(dev, `/api/notes/${afterUpgrade.id}`, { status: 404 });
-  assert.deepEqual(await request(dev, `/api/captures/${screen.id}/image`, { binary: true }), image);
-  assert.ok((await readdir(dev.directory)).some(name => name.startsWith('data.before-rollback-')));
+  // The release upgrade/rollback commands were retired with the update pipeline;
+  // the native supervisor and PID identity journeys remain the live lifecycle checks.
+  await cli(home, 'dev', 'start');
   dev = await loadProfile(profilePaths('dev', home));
-  assert.equal(dev.meta.release, repository); assert.ok(dev.meta.previous.backup.includes('pre-rollback-'));
+  assert.equal(dev.meta.release, repository);
   const supervisor = await nativeIdentity(dev);
   const activeDataDir = dev.dataDir; await updateProfileConfiguration(dev, document => { document.storage.dataDir = './pending-data'; document.storage.source = join(dev.directory, 'pending-data'); });
   dev = await loadProfile(profilePaths('dev', home)); assert.notEqual(dev.dataDir, activeDataDir); assert.equal(supervisor.record.dataDir, activeDataDir);
@@ -178,7 +168,7 @@ try {
   } finally { if (foreground.exitCode === null) foreground.kill('SIGKILL'); }
   await atomicJson(dev.processFile, { pid: process.pid, marker: randomUUID() });
   await cli(home, 'dev', 'stop', [], { fail: true }); await rm(dev.processFile);
-  console.info('[profiles] Actual release upgrade, snapshot rollback, preservation of new data and PID identity protection passed');
+  console.info('[profiles] Native supervisor recovery, foreground run shutdown and PID identity protection passed');
 
   // The bounded supervisor must cap large chunks and repeated restarts independently of server logging.
   const noisy = join(directory, 'noisy.mjs'), log = join(directory, 'bounded.log');

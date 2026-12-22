@@ -5,7 +5,7 @@ import {navigationScopeSchema} from './context-navigation.js';
 import type {ServerDiagnostics,Operation} from './diagnostics.js';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import {FILE_PART_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema,type FileRevision} from '@mote/shared';
+import {FILE_PART_BYTES,SYNC_BLOB_MAX_BYTES,formatEvidenceRef,fileDiarizationOptionsSchema,type FileRevision} from '@mote/shared';
 import {FileStore} from './files.js';
 import {FILE_THUMBNAIL_MAX_ORIGINAL_BYTES,FILE_THUMBNAIL_TYPES,acquireFileThumbnails,appendVaryHeader,etagMatches,negotiateThumbnailFormat,readAll,renderFileThumbnail,thumbnailContentType,thumbnailEtag} from './file-thumbnails.js';
 import {join} from 'node:path';
@@ -42,7 +42,9 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     return {id,version:v,hasOriginal:!!v.object_hash};
   };
   const file=(req:FastifyRequest)=>files.detail(fileAccess(req).id);
-  app.addContentTypeParser('application/octet-stream',{parseAs:'buffer',bodyLimit:FILE_PART_BYTES},(_req,body,done)=>done(null,body));
+  // Raised to the sync blob ceiling: legacy upload routes keep their own
+  // route-level limits, so only the unified /api/sync/blobs PUT benefits.
+  app.addContentTypeParser('application/octet-stream',{parseAs:'buffer',bodyLimit:SYNC_BLOB_MAX_BYTES},(_req,body,done)=>done(null,body));
   app.get('/api/file-sync/v1/capabilities',async()=>files.capabilities());
   app.get('/api/file-sync/v1/head',async req=>{const q=z.object({sourceId:z.string().min(1).max(128),externalId:z.string().min(1).max(1000)}).strict().parse(req.query);authorize(req,q.sourceId);return files.syncHead(q.sourceId,q.externalId);});
   app.get('/api/file-sync/v1/recovery',async req=>{const q=z.object({sourceId:z.string().min(1).max(128)}).strict().parse(req.query);authorize(req,q.sourceId);return files.snapshotRecovery(q.sourceId);});

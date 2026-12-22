@@ -149,7 +149,7 @@ export class BackgroundModelAuthorization {
     if(root.startsWith('routine:'))return 'mote.routines';
     const captureId=root.startsWith('capture:')?root.slice(8):UUID_RE.test(root)?root:undefined;
     if(captureId&&this.hasTable('items')){
-      const row=this.store.db.prepare("SELECT coalesce(json_extract(payload_json,'$.provenance.sourceId'),'device:'||device_id) AS source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(captureId);
+      const row=this.store.db.prepare("SELECT coalesce(source_id,'device:'||device_id) AS source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(captureId);
       if(row?.source_id)return String(row.source_id);
     }
     return undefined;

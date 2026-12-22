@@ -307,7 +307,10 @@ export async function nativeIdentity(p) {
 const HEALTH_PROBE_TIMEOUT_MS = 5000;
 const NATIVE_STARTUP_TIMEOUT_MS = 60000;
 export async function health(p, timeoutMs = HEALTH_PROBE_TIMEOUT_MS) {
-  try { await deploymentProbe(p,'/api/status',timeoutMs);return true; }
+  // /api/health is a pure in-memory route: it never walks archive/diagnostic
+  // statistics, so cold-cache startups probe in milliseconds instead of
+  // blocking the supervisor's startup deadline behind heavy status scans.
+  try { await deploymentProbe(p,'/api/health',timeoutMs);return true; }
   catch { return false; }
 }
 export async function deploymentProbe(p,route,timeoutMs=HEALTH_PROBE_TIMEOUT_MS){
@@ -315,10 +318,18 @@ export async function deploymentProbe(p,route,timeoutMs=HEALTH_PROBE_TIMEOUT_MS)
     const id=await dockerContainer(p);
     return JSON.parse(await execute('docker',['exec',id,'node','scripts/docker-runtime-probe.mjs',route,String(timeoutMs)],{capture:true,timeoutMs:timeoutMs+5000}));
   }
-  const response=await fetch(p.url+route,{headers:{Authorization:`Bearer ${p.env.MOTE_TOKEN}`},redirect:'error',signal:AbortSignal.timeout(timeoutMs)});
-  if(!response.ok)throw Error('Deployment probe failed');
-  // /api/status health callers need only the status, including bodyless probes.
-  return route==='/api/status'?{}:response.json();
+  // Probes always target the profile's 127.0.0.1 listener; under
+  // NODE_USE_ENV_PROXY an ambient proxy would otherwise intercept the fetch.
+  const previousNoProxy=process.env.NO_PROXY,previousNoProxyLower=process.env.no_proxy;
+  const restore=()=>{if(previousNoProxy===undefined)delete process.env.NO_PROXY;else process.env.NO_PROXY=previousNoProxy;if(previousNoProxyLower===undefined)delete process.env.no_proxy;else process.env.no_proxy=previousNoProxyLower;};
+  try{
+    const bypass=[...new Set([previousNoProxy,previousNoProxyLower,'127.0.0.1,localhost,::1,[::1]'].filter(Boolean).flatMap(value=>value.split(',')).map(value=>value.trim()).filter(Boolean))].join(',');
+    process.env.NO_PROXY=process.env.no_proxy=bypass;
+    const response=await fetch(p.url+route,{headers:{Authorization:`Bearer ${p.env.MOTE_TOKEN}`},redirect:'error',signal:AbortSignal.timeout(timeoutMs)});
+    if(!response.ok)throw Error('Deployment probe failed');
+    // /api/status health callers need only the status, including bodyless probes.
+    return route==='/api/status'?{}:response.json();
+  }finally{restore();}
 }
 async function ensurePortFree(p) {
   await new Promise((resolvePromise, reject) => {
