@@ -14,7 +14,8 @@ class PluginOwnerSession internal constructor(
     internal val disposers = mutableListOf<() -> Unit>()
     internal var revoked = false
     val routeState = mutableMapOf<String, String>()
-    var view: PluginViewSession? = null; internal set
+    private val views = mutableMapOf<String?, PluginViewSession>()
+    val view: PluginViewSession? get() = views[null]
 
     fun registerRoute(routeId: String, factory: PluginRouteFactory) {
         check(!revoked) { "scope is revoked" }
@@ -36,11 +37,19 @@ class PluginOwnerSession internal constructor(
 
     fun defer(dispose: () -> Unit) { disposers += dispose }
 
-    fun createView(): PluginViewSession {
+    fun createView(): PluginViewSession = replaceView(null)
+    fun createView(slotKey: String): PluginViewSession = replaceView(slotKey)
+
+    private fun replaceView(slot: String?): PluginViewSession {
         check(!revoked) { "scope is revoked" }
-        view?.dispose()
-        return PluginViewSession(this).also { view = it }
+        views[slot]?.dispose()
+        return PluginViewSession(this).also { session ->
+            views[slot] = session
+            session.defer { views.remove(slot, session) }
+        }
     }
+
+    internal fun disposeViews() = views.values.toList().flatMap { it.dispose() }
 }
 
 data class PluginJob(val id: String, val durable: Boolean = false, val drain: (() -> Unit)? = null)
@@ -94,10 +103,8 @@ class NativeAppRuntime(val registry: NativePluginRegistry) {
         PluginResult.Failed("startup_failed", error.message ?: "module startup failed", scope.identity.packageId, scope.identity.instanceId)
     }
 
-    fun onViewRecreated(owner: PluginOwnerSession): PluginViewSession {
-        owner.view?.dispose()
-        return owner.createView()
-    }
+    fun onViewRecreated(owner: PluginOwnerSession) = owner.createView()
+    fun onViewRecreated(owner: PluginOwnerSession, slotKey: String) = owner.createView(slotKey)
 
     fun quit(): List<Throwable> {
         quitResult?.let { return it }
@@ -122,8 +129,7 @@ class NativeAppRuntime(val registry: NativePluginRegistry) {
     private fun revokeScope(scope: PluginOwnerSession, keepDurable: Boolean): List<Throwable> {
         val errors = mutableListOf<Throwable>()
         scope.revoked = true
-        errors += scope.view?.dispose() ?: emptyList()
-        scope.view = null
+        errors += scope.disposeViews()
         for (id in scope.jobs.keys.toList()) {
             val job = scope.jobs.getValue(id)
             if (!(keepDurable && job.durable)) scope.jobs.remove(id)

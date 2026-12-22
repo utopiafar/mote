@@ -14,6 +14,9 @@ sealed interface PluginResult<out T> {
 /** One mounted view contribution: what the host binds to the shell's slots. */
 interface PluginViewContribution {
     val routeId: String
+    fun onPause() {}
+    fun onResume() {}
+    fun onRefresh(onDone: () -> Unit) { onDone() }
     fun dispose()
 }
 
@@ -34,6 +37,23 @@ class PluginViewSession internal constructor(
     fun defer(dispose: () -> Unit) {
         check(!disposed) { "view session is disposed" }
         disposers += dispose
+    }
+
+    fun pause() { if (!disposed) contributions.forEach { it.onPause() } }
+    fun resume() { if (!disposed) contributions.forEach { it.onResume() } }
+
+    fun refresh(onDone: () -> Unit) {
+        if (disposed || contributions.isEmpty()) return onDone()
+        var remaining = contributions.size
+        contributions.toList().forEach { view ->
+            var finished = false
+            view.onRefresh {
+                if (!finished) {
+                    finished = true
+                    if (--remaining == 0) onDone()
+                }
+            }
+        }
     }
 
     /** Only the view layer is revoked: reads, callbacks, contributions. The
