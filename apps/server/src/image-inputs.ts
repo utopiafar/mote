@@ -2,7 +2,7 @@ import {fileAttachmentAvailable,fileProcessingObjectHash,FileAttachments} from '
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {FileStore} from './files.js';
 
-export type ImageInputRow={capture_id:string;adapter:string;source_id:string;hash:string|null;mime:string;revision:string;override_id:string|null;app_id:string;platform:string;screen_mode:string|null;auto_eligible:number;generation:number;policy_json:string|null;created_at:number;understanding_enabled:number;reuse_allowed:number;semantic_withdrawn:number};
+export type ImageInputRow={capture_id:string;adapter:string;source_id:string;hash:string|null;mime:string;revision:string;override_id:string|null;app_id:string;platform:string;screen_mode:string|null;auto_eligible:number;generation:number;policy_json:string|null;created_at:number;understanding_enabled:number;reuse_allowed:number;semantic_withdrawn:number;ocr_policy?:string|null};
 export type ImageOriginal={hash:string;mimeType:string;sizeBytes:number;read():AsyncIterable<Buffer>};
 export type ImageInputAdapter={id:string;version:string;resolve(row:ImageInputRow):ImageOriginal|undefined};
 /** Trusted adapters read accepted originals. Thumbnail/region outputs never enter

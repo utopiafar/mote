@@ -33,6 +33,9 @@ import {APPLEDOUBLE_REASON,isAppleDouble} from './appledouble.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import {captureLayoutInput,defaultAppLayoutParserRegistry} from './mobile-layout-parsers/registry.js';
 import {MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,publishMobileLayoutOutputs} from './mobile-layout-parsers/outputs.js';
+import {evaluateScreenshotOcrPolicy,findScreenshotTextCompanion,type ScreenshotOcrPolicyDecision} from './screenshot-ocr-policy.js';
+
+const SCREENSHOT_OCR_COLD_STORE='screenshot_ocr_cold_store';
 
 const settingsSchema=imageSettingsSchema;
 export type ImageSettings=z.infer<typeof settingsSchema>;
@@ -285,6 +288,15 @@ export class ImageProcessing {
   return fileExtractionPrivacy(this.processing.files,row.capture_id);
  }
  private semanticWithdrawn(id:string){return Boolean(this.row(id)?.semantic_withdrawn);}
+ /** Automatic screen OCR routing: system/sensitive surfaces, client OCR and
+ * dense accessibility text already covering the page keep the image cold. */
+ private screenshotOcrPolicy(row:ImageInputRow):ScreenshotOcrPolicyDecision{
+  const capture=this.store.db.prepare('SELECT device_id,occurred_at,payload_json FROM items WHERE id=?').get(row.capture_id) as {device_id:string|null;occurred_at:string;payload_json:string}|undefined;
+  let payload:{platform?:string;appId?:string;appName?:string;windowTitle?:string;ocrText?:string;metadata?:{activityName?:string}}={};
+  try{payload=capture?JSON.parse(capture.payload_json):{};}catch{/* An unreadable payload keeps the default OCR path. */}
+  const companion=capture?.device_id?findScreenshotTextCompanion(this.store.db,{deviceId:capture.device_id,appId:row.app_id||payload.appId||'',capturedAt:capture.occurred_at,excludeId:row.capture_id}):null;
+  return evaluateScreenshotOcrPolicy({platform:row.platform||payload.platform,appId:row.app_id||payload.appId,appName:payload.appName,windowTitle:payload.windowTitle,activityName:payload.metadata?.activityName,clientOcrText:payload.ocrText,companion});
+ }
  private valid(step:ExecutionStep){
   if(this.closed||this.exclusion(String(step.input.captureId)))return false;if(step.kind!=='images.ocr'&&this.semanticWithdrawn(String(step.input.captureId)))return false;const row=this.row(String(step.input.captureId));if(!row||row.hash!==step.input.hash||row.generation!==step.input.generation||step.input.ownerIntentId!==this.processing.modelIntent(row.capture_id,'image')||!this.store.isCurrentEvidence(row.capture_id))return false;
   try{const plan=this.recipe(row),stage=plan.steps.find(s=>s.name===step.input.name);return Boolean(this.inputPrivacy(row)&&stage&&this.fingerprint(row,stage)===step.input.fingerprint&&this.inputs.get(row.adapter)?.version===step.input.adapterVersion);}catch{return false;}
@@ -431,6 +443,14 @@ export class ImageProcessing {
        }
        continue;
       }
+      if(stage.kind==='ocr'&&row.adapter==='mote.capture-image'&&row.screen_mode!=='ocr_and_vlm'&&row.ocr_policy!=='explicit'){
+       const decision=row.ocr_policy?null:this.screenshotOcrPolicy(row);
+       if(decision)this.updateInput(row.capture_id,{ocr_policy:decision.priority});
+       if(row.ocr_policy==='cold_store'||decision?.shouldRunOcr===false){
+        for(const planned of plan.steps)this.upsertJob(row.capture_id,planned.name,'cancelled',SCREENSHOT_OCR_COLD_STORE);
+        break;
+       }
+      }
      }
      if(stage.kind!=='ocr'&&this.semanticWithdrawn(row.capture_id)){this.upsertJob(row.capture_id,stage.name,'cancelled','attribution_context_changed');continue;}
      this.upsertJob(row.capture_id,stage.name,'waiting',null,Date.now(),1,true);
@@ -565,7 +585,7 @@ export class ImageProcessing {
    changed=modelChanged||changedStages.length>0;
   }catch{changed=true;/* Retry may adopt a new policy even when the old service or recipe is unavailable. */}
   if(intentChanged){for(const step of this.engine.list({operationId:'image:'+id,limit:100}).items)if(['waiting','running','blocked'].includes(step.state))this.engine.cancel(step.id);}else this.cancel(id,false);
-  this.updateInput(id,{semantic_withdrawn:0,auto_eligible:1,generation:row.generation+Number(recompute||intentChanged||changed),reuse_allowed:Number(!recompute),policy_json:null,screen_mode:nextScreenMode,understanding_enabled:nextUnderstanding});
+  this.updateInput(id,{semantic_withdrawn:0,auto_eligible:1,generation:row.generation+Number(recompute||intentChanged||changed),reuse_allowed:Number(!recompute),policy_json:null,screen_mode:nextScreenMode,understanding_enabled:nextUnderstanding,ocr_policy:'explicit'});
   // Explicit completion grants a fresh budget to the unfinished current plan.
   // Successful OCR and superseded generations keep their existing receipts.
   if(!recompute&&!intentChanged&&!changed)for(const pending of this.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND active=1 AND json_extract(input,'$.generation')=? AND state='cancelled'").all('image:'+id,row.generation))this.engine.retry(String(pending.id),true);
