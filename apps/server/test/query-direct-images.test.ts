@@ -70,7 +70,7 @@ test('direct metadata grants never survive file or source deletion before a regi
  for(const mode of ['file','deleted']){
   const manifest={sourceId:'generated-upload',item:{externalId:mode,revision:'1',observedAt:'2026-09-27T00:00:00Z',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length};
   const upload=node.files.begin(manifest,()=>{});node.files.part(upload.uploadId,0,bytes,()=>{});const ack=await node.files.commit(upload.uploadId,()=>{});
-  revoke=()=>{if(mode==='file')node.store.delete(ack.captureId);else node.store.db.prepare('UPDATE source_heads SET deleted=1 WHERE source_id=? AND external_id=?').run('generated-upload',mode);};
+  revoke=()=>{if(mode==='file')node.store.delete(ack.captureId);else node.store.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND item_id=? AND revision=?").run('generated-upload',mode);};
   await node.app.inject({method:'POST',url:'/api/query',headers:{authorization:'Bearer '+token},payload:{question:'Generated revocation',attachmentIds:[ack.captureId]}});
  }
  assert.equal(blocked,2);
