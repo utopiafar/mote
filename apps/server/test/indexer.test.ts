@@ -88,7 +88,7 @@ test('local synthetic embedding provider moves pending observations to indexed a
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].authorization, `Bearer ${config.apiKey}`);
   assert.deepEqual(calls[0].body, { model: config.model, input: `Generated Application\n\n${event.ocrText}` });
-  const row = store.db.prepare('SELECT embedding,embedding_model FROM captures WHERE id=?').get(event.id) as { embedding: Uint8Array; embedding_model: string };
+  const row = store.db.prepare('SELECT embedding,embedding_model FROM items WHERE id=?').get(event.id) as { embedding: Uint8Array; embedding_model: string };
   assert.deepEqual([...decodeVector(row.embedding)!], [0.25, 0.5, 0.75]);
   assert.equal(row.embedding_model, config.model);
 });
@@ -143,7 +143,7 @@ test('provider failure marks evidence failed; explicit retry returns it to pendi
   const event = capture('Generated retry evidence.'); await store.ingest(event);
   await indexer.tick();
   assert.equal(store.evidence([event.id])[0].indexingStatus, 'failed');
-  const failed = store.db.prepare('SELECT attempts,index_error FROM captures WHERE id=?').get(event.id) as { attempts: number; index_error: string };
+  const failed = store.db.prepare('SELECT attempts,index_error FROM items WHERE id=?').get(event.id) as { attempts: number; index_error: string };
   assert.equal(failed.attempts, 1); assert.match(failed.index_error, /provider_unavailable/);
   await indexer.tick(); assert.equal(calls.length, 1, 'failed rows wait for explicit retry');
   assert.deepEqual(indexer.retry(), { queued: 1 });
@@ -152,13 +152,13 @@ test('provider failure marks evidence failed; explicit retry returns it to pendi
   assert.equal(store.evidence([event.id])[0].indexingStatus, 'indexed');
   assert.equal(store.evidence([event.id])[0].ocrText, event.ocrText);
   assert.deepEqual(calls[1].body, calls[0].body);
-  assert.equal((store.db.prepare('SELECT index_error FROM captures WHERE id=?').get(event.id) as { index_error: null }).index_error, null);
+  assert.equal((store.db.prepare('SELECT index_error FROM items WHERE id=?').get(event.id) as { index_error: null }).index_error, null);
 });
 
 test('malformed provider vectors fail closed instead of storing unusable embeddings', async t => {
   const { store, indexer } = await fixture(t, () => ({ body: { data: [{ embedding: [1, 'not-a-number'] }] } }));
   const event = capture('Generated malformed-vector evidence.'); await store.ingest(event); await indexer.tick();
-  const row = store.db.prepare('SELECT index_status,embedding,index_error FROM captures WHERE id=?').get(event.id) as { index_status: string; embedding: null; index_error: string };
+  const row = store.db.prepare('SELECT index_status,embedding,index_error FROM items WHERE id=?').get(event.id) as { index_status: string; embedding: null; index_error: string };
   assert.equal(row.index_status, 'failed'); assert.equal(row.embedding, null); assert.match(row.index_error, /embedding_invalid/);
 });
 
@@ -167,7 +167,7 @@ test('oversized provider JSON is bounded even when its embedding is valid, and r
   const {store,indexer,calls}=await fixture(t,()=>({body:{data:[{embedding:[1,0]}],...(oversized?{padding:'x'.repeat(2*1024*1024)}:{})}}));
   const event=capture('Generated bounded-provider-response test');await store.ingest(event);await indexer.tick();
   assert.equal(store.evidence([event.id])[0].indexingStatus,'failed');assert.equal(calls.length,1);
-  const row=store.db.prepare('SELECT embedding,index_error FROM captures WHERE id=?').get(event.id) as {embedding:null;index_error:string};
+  const row=store.db.prepare('SELECT embedding,index_error FROM items WHERE id=?').get(event.id) as {embedding:null;index_error:string};
   assert.equal(row.embedding,null);assert.match(row.index_error,/embedding_invalid/);
   oversized=false;indexer.retry();await indexer.tick();assert.equal(store.evidence([event.id])[0].indexingStatus,'indexed');
 });

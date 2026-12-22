@@ -296,7 +296,7 @@ test('main chat cannot cancel a suggestion task after its original is excluded o
  f.publish('suggestion',excludedOriginal,{title:'Generated excluded task'});
  const firstCommand=await f.taskInput((await f.read()).mine[0]);
  const firstTaskId=(await f.start(firstCommand)).json<{taskId:string}>().taskId;
- f.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(excludedOriginal.id);
+ f.store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('true')),privacy_excluded=1 WHERE id=?").run(excludedOriginal.id);
  const deniedExcluded=await f.app.inject({method:'POST',url:`/api/conversations/${main.id}/assistant-tasks/${firstTaskId}/cancel`,headers});
  assert.equal(deniedExcluded.statusCode,404);
 

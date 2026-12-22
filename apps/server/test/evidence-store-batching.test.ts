@@ -43,6 +43,7 @@ test('EvidenceStore batches record hydration and preview blob sizes in O(1) SQL 
    windowTitle:`Window ${i}`,
    capturedAt:new Date(Date.UTC(2026,8,21,1,0,i)).toISOString(),
    durationMs:1000,
+   ocr:{status:i%2===0?'completed':'disabled'},
    ocrText:i%2===0?`Generated text ${i}`:'',
    imageMime:'image/png',
    imageBase64,
@@ -50,20 +51,18 @@ test('EvidenceStore batches record hydration and preview blob sizes in O(1) SQL 
  }
  await store.ingestBatch(batch);
 
- // Attach central OCR result to even records and pending OCR jobs to odd records.
- const blobHash=String(store.db.prepare('SELECT blob_hash FROM captures WHERE id=?').get(ids[0])!.blob_hash);
+ // Give every third record a central OCR result and mark odd records' OCR jobs as failed.
+ const blobHash=store.db.prepare('SELECT asset_hash FROM items WHERE id=?').get(ids[0])!.asset_hash;
+ assert.equal(typeof blobHash,'string');
  for(let i=0;i<ids.length;i++){
   if(i%3===0){
-   store.db.prepare('INSERT INTO perception_results(id,capture_id,kind,fingerprint,json,current) VALUES(?,?,?,?,?,1)').run(
-    randomUUID(),
-    ids[i],
-    'ocr',
-    'a'.repeat(64),
-    JSON.stringify({id:randomUUID(),fingerprint:'a'.repeat(64),text:`Central OCR ${i}`,inputHash:blobHash,engine:'fixture',engineVersion:'1',configRevision:'1',generatedAt:'2026-09-21T02:00:00Z',transcript:null}),
-   );
+   store.savePerception(ids[i],'ocr',{
+    id:randomUUID(),fingerprint:'a'.repeat(64),text:`Central OCR ${i}`,inputHash:blobHash,
+    engine:'fixture',engineVersion:'1',configRevision:'1',generatedAt:'2026-09-21T02:00:00Z',transcript:null,
+   });
   }
   if(i%2===1){
-   store.db.prepare("UPDATE perception_jobs SET state='failed',error=? WHERE capture_id=? AND kind='ocr'").run('fixture-error-'+i,ids[i]);
+   store.db.prepare("UPDATE pipeline_work_queue SET content_text='failed',metadata_json=json_set(metadata_json,'$.error',?) WHERE item_id=? AND kind='perception_job' AND revision='ocr'").run('fixture-error-'+i,ids[i]);
   }
  }
 
@@ -74,13 +73,16 @@ test('EvidenceStore batches record hydration and preview blob sizes in O(1) SQL 
   try{fn();}finally{store.db.prepare=original;}
   return seen;
  };
+ const assertBatchedHydration=(queries:string[])=>{
+  const count=queries.filter(sql=>/perception_result|perception_job|file_snapshot_index|perception-effective/.test(sql)).length;
+  assert.ok(count>0&&count<=5,`expected 1–5 hydration queries for 30 rows, got ${count}`);
+ };
 
  // 1. list(30) should hydrate all 30 items with constant SQL calls, matching single-item reads.
  let listed!:ReturnType<EvidenceStore['list']>;
  const listSql=countPrepares(()=>{listed=store.list({limit:30});});
  assert.equal(listed.items.length,30);
- const perRowTables=listSql.filter(sql=>/perception_results|perception_jobs|file_snapshot_index|perception-effective/.test(sql));
- assert.ok(perRowTables.length<=5,`expected O(1) hydration queries for 30 rows, got ${perRowTables.length}`);
+ assertBatchedHydration(listSql);
  for(const item of listed.items){
   const single=store.evidence([item.id])[0];
   assert.deepEqual(item,single,'batched list record must match single-row record');
@@ -90,17 +92,18 @@ test('EvidenceStore batches record hydration and preview blob sizes in O(1) SQL 
  let meta!:ReturnType<EvidenceStore['evidenceMetadata']>;
  const metaSql=countPrepares(()=>{meta=store.evidenceMetadata(ids);});
  assert.equal(meta.length,30);
- assert.ok(metaSql.filter(sql=>/perception_results|perception_jobs|file_snapshot_index|perception-effective/.test(sql)).length<=5);
+ assertBatchedHydration(metaSql);
  for(const item of meta)assert.equal(item.ocrText,'');
  assert.equal(meta[0].ocr?.status,'completed');
  assert.equal(meta[0].perception?.results[0]?.engine,'fixture');
+ assert.equal(meta[1].ocr?.status,'failed');
  assert.deepEqual(meta[0],store.evidenceMetadata([ids[0]])[0]);
 
  // 3. previews(30) fetches blob sizes in a single batched query.
  let previews!:ReturnType<EvidenceStore['previews']>;
  const previewSql=countPrepares(()=>{previews=store.previews({limit:30});});
  assert.equal(previews.items.length,30);
- const blobLookups=previewSql.filter(sql=>/FROM blobs WHERE hash/.test(sql));
+ const blobLookups=previewSql.filter(sql=>/FROM assets WHERE hash/.test(sql));
  assert.equal(blobLookups.length,1,'blob sizes should be fetched in one batched query');
  for(const item of previews.items){
   const single=store.preview(store.evidence([item.id])[0]);
