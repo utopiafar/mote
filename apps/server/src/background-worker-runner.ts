@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import {
@@ -195,8 +196,10 @@ export class BackgroundWorkerRunner {
         signal: options.signal,
         timeoutMs,
         terminateOnAbort,
-        resolve: resolve as (value: unknown) => void,
-        reject,
+        // Worker events, external aborts and shutdown can run in another
+        // request. All settlement paths use these two task-local callbacks.
+        resolve: AsyncResource.bind(resolve, 'BackgroundWorker.resolve') as PendingTask['resolve'],
+        reject: AsyncResource.bind(reject, 'BackgroundWorker.reject'),
         settled: false,
       };
       if (options.signal) {

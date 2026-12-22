@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { promiseHooks } from 'node:v8';
 import { buildApp } from '../src/app.js';
 import { isBackgroundWorkerEnabled, resolveDiskSqlitePath } from '../src/background-worker-protocol.js';
 import { BackgroundWorkerRunner } from '../src/background-worker-runner.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
+import { ServerDiagnostics } from '../src/diagnostics.js';
+import { EvidenceStore } from '../src/evidence-store.js';
 import { FactStreamReader } from '../src/fact-stream.js';
+import { Indexer } from '../src/indexer.js';
 import { insertMemoryRow } from '../src/memory-storage-schema.js';
 import { gatherSpendingDayOffThread, planSpendingBatchOffThread } from '../src/plugins/spending-ledger/analyzer.js';
 import { getVectorWorkerDiagnostics, scanVectors, shutdownVectorWorkerPool } from '../src/vector-work.js';
@@ -444,6 +449,93 @@ test('worker isolation keeps foreground HTTP P95 < 40ms and max < 150ms during h
 
   assert.ok(p95 < 40, `foreground HTTP P95 ${p95.toFixed(2)}ms exceeded 40ms threshold`);
   assert.ok(max < 150, `foreground HTTP max ${max.toFixed(2)}ms exceeded 150ms threshold`);
+});
+
+test('worker success, error, abort and timeout settle in the submitting request context', { timeout: 30_000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-worker-context-'));
+  const diagnostics = new ServerDiagnostics({ directory: join(directory, 'logs') });
+  const caller = new AsyncLocalStorage<{ requestId: string }>();
+  const runner = new BackgroundWorkerRunner({ maxWorkers: 1, terminateOnAbort: true });
+  t.after(async () => {
+    await runner.close();
+    await diagnostics.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await diagnostics.init();
+  // Spawn the reusable worker outside either caller's context.
+  const warm = await runner.healthCheck();
+  const check = (index: number, run: () => Promise<{ threadId: number }>, error?: RegExp) => {
+    const owner = { requestId: itemId(index) };
+    return caller.run(owner, () => diagnostics.run(owner.requestId, async () => {
+      const pending = run();
+      // An await continuation can retain its own context even if the worker
+      // settled the underlying promise in the wrong one. Check both points.
+      let settledOwner: typeof owner | undefined, settledRequest: string | undefined;
+      const stop = promiseHooks.onSettled(promise => {
+        if (promise !== pending) return;
+        settledOwner = caller.getStore();
+        settledRequest = diagnostics.requestId();
+      });
+      try {
+        if (error) await assert.rejects(pending, error);
+        else assert.equal((await pending).threadId, warm.threadId);
+      } finally {
+        stop();
+      }
+      assert.equal(settledOwner, owner);
+      assert.equal(settledRequest, owner.requestId);
+      assert.equal(caller.getStore(), owner);
+      assert.equal(diagnostics.requestId(), owner.requestId);
+      diagnostics.record(error ? 'index.failed' : 'queue.snapshot');
+    }));
+  };
+  await Promise.all([
+    check(1, () => runner.run({ type: 'ping' })),
+    check(2, () => runner.run({ type: 'jobs.findBlockedDependents', dbPath: join(directory, 'missing.sqlite') }), /unable to open database/i),
+  ]);
+  const controller = new AbortController();
+  const aborted = check(3, () => runner.run({ type: 'ping' }, { signal: controller.signal }), /cancelled by caller/);
+  controller.abort(new Error('cancelled by caller'));
+  await aborted;
+  // Abort terminated the worker, so this deadline elapses during a cold start.
+  await check(4, () => runner.run({ type: 'ping' }, { timeoutMs: 1 }), /background_worker_timeout_1ms/);
+  assert.deepEqual(diagnostics.events().items.map(event => [event.event, event.requestId]), [
+    ['queue.snapshot', itemId(1)], ['index.failed', itemId(2)], ['index.failed', itemId(3)], ['index.failed', itemId(4)],
+  ]);
+  assert.equal(caller.getStore(), undefined);
+  assert.equal(diagnostics.requestId(), undefined);
+});
+
+test('an in-flight background dependency scan cannot take over the indexing request ID', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-index-worker-context-'));
+  const diagnostics = new ServerDiagnostics({ directory: join(directory, 'logs'), level: 'debug' });
+  const store = new EvidenceStore(directory, { embeddingEnabled: true });
+  const runner = new BackgroundWorkerRunner();
+  const indexer = new Indexer(store, { baseUrl: 'http://127.0.0.1:9', model: 'generated', apiKey: '' }, diagnostics);
+  indexer.engine.attachBackgroundWorker(runner);
+  t.after(async () => {
+    await indexer.close();
+    await runner.close();
+    await diagnostics.close();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await diagnostics.init();
+  t.mock.method(globalThis, 'fetch', async () => new Response('unavailable', { status: 503 }));
+  await store.ingest({
+    id: itemId(10), deviceId: 'generated', deviceName: 'Generated device', platform: 'macos', source: 'note',
+    capturedAt: '2026-11-15T12:00:00.000Z', durationMs: 0, ocrText: 'Generated indexing request correlation',
+    privacy: { excluded: false, redacted: false, mode: 'local' },
+  });
+  const scan = diagnostics.run(itemId(11), () => indexer.engine.tick());
+  assert.equal(runner.stats().inFlight, 1);
+  await Promise.all([scan, indexer.tick()]);
+  const events = diagnostics.events().items;
+  const requestId = events.find(event => event.event === 'queue.snapshot')?.requestId;
+  assert.ok(requestId);
+  assert.notEqual(requestId, itemId(11));
+  assert.deepEqual(events.filter(event => event.event.startsWith('index.')).map(event => [event.event, event.requestId]),
+    [['index.started', requestId], ['index.failed', requestId]]);
 });
 
 test('background worker auto-recovers from unexpected exit, supports MOTE_BG_WORKER=0 fallback, and closes cleanly', { timeout: 30_000 }, async t => {
