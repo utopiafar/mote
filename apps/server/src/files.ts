@@ -1,6 +1,7 @@
 import {forgetRetiredConversationRoots,retiredConversationRoot} from './conversation-retention.js';
 import {z} from 'zod';
 import {textSearch} from './text-search.js';
+import {encodeVector} from './vector-codec.js';
 import {randomUUID} from 'node:crypto';
 import {existsSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
@@ -653,11 +654,13 @@ export class FileStore {
     return {items:this.chunkRecords(selected),nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({t:last.context_at,id:last.id})).toString('base64url'):null};
   }
   pendingIndex(model:string){
-    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all() as {rowid:number;id:string;text:string}[];
-    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND c.embedding IS NOT NULL AND (json_extract(c.metadata_json,'$.embedding_model')<? OR json_extract(c.metadata_json,'$.embedding_model')>?) ORDER BY c.rowid LIMIT 8`).all(model,model) as {rowid:number;id:string;text:string}[];
+    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND COALESCE(json_extract(c.metadata_json,'$.index_skipped'),0)=0 AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all() as {rowid:number;id:string;text:string}[];
+    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND COALESCE(json_extract(c.metadata_json,'$.index_skipped'),0)=0 AND c.embedding IS NOT NULL AND (json_extract(c.metadata_json,'$.embedding_model')<? OR json_extract(c.metadata_json,'$.embedding_model')>?) ORDER BY c.rowid LIMIT 8`).all(model,model) as {rowid:number;id:string;text:string}[];
     return [...unembedded,...staleModel].sort((a,b)=>a.rowid-b.rowid).slice(0,8).map(({id,text})=>({id,text}));
   }
-  indexed(id:string,vector:number[],model:string){const json=JSON.stringify(vector);this.store.db.prepare("UPDATE item_chunks SET embedding=?,metadata_json=json_set(metadata_json,'$.embedding_model',?,'$.index_error',null) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IN (SELECT id FROM item_outputs WHERE kind='file_artifact' AND current=1)").run(json,model,id);}
+  indexed(id:string,vector:number[],model:string){this.store.db.prepare("UPDATE item_chunks SET embedding=?,metadata_json=json_set(metadata_json,'$.embedding_model',?,'$.index_error',null) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IN (SELECT id FROM item_outputs WHERE kind='file_artifact' AND current=1)").run(encodeVector(vector),model,id);}
+  /** A low-signal excerpt leaves the vector queue instead of starving it. */
+  skipIndex(id:string){this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_skipped',1) WHERE id=?").run(id);}
   indexFailed(id:string){this.store.db.prepare("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error','provider_failed') WHERE id=?").run(id);}
   vectorQuery(model:string,args:Range){
     if(args.source&&args.source!=='file'||args.collection==='activity')return;

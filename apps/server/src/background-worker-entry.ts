@@ -16,6 +16,7 @@ import { FactStreamReader } from './fact-stream.js';
 import { centralOcrState } from './plugins/central-ocr-state.js';
 import { CAPTURE_ITEM_SQL, CAPTURE_ROW_COLS, sourceCaptureCurrentSql } from './unified-storage.js';
 import type { VectorScan } from './vector-work.js';
+import { decodeVector, vectorDigest } from './vector-codec.js';
 
 if (isMainThread || !parentPort) {
   throw new Error('background-worker-entry must run inside a worker_threads.Worker');
@@ -318,7 +319,7 @@ function runVectorScan(
         err.name = 'AbortError';
         throw err;
       }
-      const best: Array<{ id: string; score: number; embedding: string }> = [];
+      const best: Array<{ id: string; score: number; embedding: unknown }> = [];
       let scanned = 0;
       let invalid = 0;
       const iterator = db.prepare(query.sql).iterate(...query.values);
@@ -330,24 +331,24 @@ function runVectorScan(
             throw err;
           }
           scanned++;
-          let vector: unknown;
-          try {
-            vector = JSON.parse(String(row.embedding));
-          } catch {
-            invalid++;
-            continue;
-          }
-          if (!Array.isArray(vector) || vector.length !== request.vector.length || !vector.every(Number.isFinite)) {
+          const vector = decodeVector(row.embedding);
+          if (!vector || vector.length !== request.vector.length) {
             invalid++;
             continue;
           }
           let product = 0;
           let squared = 0;
+          let finite = true;
           for (let i = 0; i < vector.length; i++) {
-            product += vector[i]! * request.vector[i]!;
-            squared += vector[i]! * vector[i]!;
+            const value = vector[i]!;
+            if (!Number.isFinite(value)) {
+              finite = false;
+              break;
+            }
+            product += value * request.vector[i]!;
+            squared += value * value;
           }
-          if (!norm || !squared) {
+          if (!finite || !norm || !squared) {
             invalid++;
             continue;
           }
@@ -356,7 +357,7 @@ function runVectorScan(
             invalid++;
             continue;
           }
-          const item = { id: String(row.id), score, embedding: String(row.embedding) };
+          const item = { id: String(row.id), score, embedding: row.embedding };
           const last = best.at(-1);
           if (best.length >= request.limit && last && (item.score < last.score || item.score === last.score && item.id.localeCompare(last.id) >= 0)) {
             continue;
@@ -369,9 +370,10 @@ function runVectorScan(
         iterator.return?.();
       }
       scans.push({
-        candidates: best.map(({ id, embedding }) => ({
+        candidates: best.map(({ id, score, embedding }) => ({
           id,
-          embeddingHash: createHash('sha256').update(embedding).digest('hex'),
+          score,
+          embeddingHash: vectorDigest(embedding),
         })),
         coverage: { candidateLimit: null, scanned, invalid, bounded: false, selection: 'all_indexed_within_scope' },
       });

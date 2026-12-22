@@ -13,6 +13,7 @@ import {vaultStorageMeters} from './vault-storage-meters.js';
 import {isStateExtension,samples as stateSamples} from '@mote/shared/state-series';
 import { moteText } from './i18n.js';
 import {textSearch,broadenedTextSearch} from './text-search.js';
+import {encodeVector} from './vector-codec.js';
 import {LEXICAL_SCORE_TEXT_LIMIT,literalTerms,broadenedTerms,rankDocuments,type LexicalDocument,type RankedDocument} from './lexical-bm25.js';
 import {availableFileAttachmentSql,readableFileSql} from './file-access.js';
 import {systemEventText,sourceContentTime,resolveCaptureEventTime,resolveFileRule,evidenceDependenciesSchema,capturePolicySchema,defaultCapturePolicy,resolveScreenImageProcessing,type FilePolicy} from '@mote/shared';
@@ -45,6 +46,15 @@ export function notificationEmbeddingText(record:Pick<CaptureInput,'source'|'pri
 export function hasIndexableCaptureText(record:Pick<CaptureInput,'source'|'ocrText'|'privacy'|'metadata'>){
   if(record.source==='activity')return false;
   return Boolean(record.ocrText?.trim()||notificationEmbeddingText(record));
+}
+const SUBSTANTIVE_TEXT=/[\p{L}\p{N}]{2,}/u;
+const SYSTEM_DESKTOP_NOISE=/^(?:desktop|windows desktop|program manager|screen ?\d*|untitled|wallpaper|lock screen|screensaver|壁纸|桌面|任务栏|锁屏|屏保)$/iu;
+/** High-signal gate for automatic vectorization. A vector over a body-less
+ * timing fragment or a bare desktop label costs storage and returns noise. */
+export function hasHighSignalVectorText(text:string){
+  const body=text.replace(/\s+/g,' ').trim();
+  if(!body||SYSTEM_DESKTOP_NOISE.test(body))return false;
+  return SUBSTANTIVE_TEXT.test(body);
 }
 import {memorySchema} from './memory-schema.js';
 import type { DatabaseSync } from 'node:sqlite';
@@ -1263,7 +1273,10 @@ export class EvidenceStore {
     }
     return result;
   }
-  indexed(id:string,embedding:number[],model:string) {this.db.prepare("UPDATE items SET embedding=?,embedding_model=?,index_status='indexed',index_error=NULL WHERE id=?").run(JSON.stringify(embedding),model,id);}
+  indexed(id:string,embedding:number[],model:string) {this.db.prepare("UPDATE items SET embedding=?,embedding_model=?,index_status='indexed',index_error=NULL WHERE id=?").run(encodeVector(embedding),model,id);}
+  /** A pending row without high-signal text leaves the vector queue instead of
+   * starving it: body-less timing fragments and desktop noise never get a vector. */
+  skipVectorIndex(id:string) {this.db.prepare("UPDATE items SET index_status='text_ready',index_error=NULL WHERE id=? AND index_status='pending'").run(id);}
   indexFailed(id:string,error:string) {this.db.prepare("UPDATE items SET index_status='failed',index_error=?,attempts=attempts+1 WHERE id=?").run(error.slice(0,500),id);}
   retryIndex() {this.db.exec("UPDATE item_chunks SET metadata_json=json_set(metadata_json,'$.index_error',null) WHERE json_extract(metadata_json,'$.artifact_id') IS NOT NULL");return {queued:Number(this.db.prepare(`UPDATE items SET index_status='pending' WHERE ${CAPTURE_ITEM_SQL} AND mote_indexable_capture_text(payload_json)=1`).run().changes)};}
   updates(cursor:number,limit=100) {

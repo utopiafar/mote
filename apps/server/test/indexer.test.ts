@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
 import { Indexer } from '../src/indexer.js';
+import { decodeVector } from '../src/vector-codec.js';
 
 type EmbeddingRequest = { model: string; input: string };
 type ProviderCall = { path: string; method: string; authorization?: string; body: EmbeddingRequest };
@@ -87,8 +88,8 @@ test('local synthetic embedding provider moves pending observations to indexed a
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].authorization, `Bearer ${config.apiKey}`);
   assert.deepEqual(calls[0].body, { model: config.model, input: `Generated Application\n\n${event.ocrText}` });
-  const row = store.db.prepare('SELECT embedding,embedding_model FROM captures WHERE id=?').get(event.id) as { embedding: string; embedding_model: string };
-  assert.deepEqual(JSON.parse(row.embedding), [0.25, 0.5, 0.75]);
+  const row = store.db.prepare('SELECT embedding,embedding_model FROM captures WHERE id=?').get(event.id) as { embedding: Uint8Array; embedding_model: string };
+  assert.deepEqual([...decodeVector(row.embedding)!], [0.25, 0.5, 0.75]);
   assert.equal(row.embedding_model, config.model);
 });
 

@@ -62,6 +62,9 @@ export interface ContextReader {
   timeline(args: ContextRange): Promise<ContextPage>;
   evidence(args: ContextRange & { ids: string[] }): Promise<ContextRecord[]>;
   activity(args: ContextRange): Promise<unknown>;
+  /** Deterministic structured topic projection. Returns evidenceIds as discovery
+   * anchors only; original text still requires an `evidence` expansion. */
+  facts?(args: ContextRange & {domain: 'spending' | 'commitments' | 'activity'; topN?: number}): Promise<unknown>;
   mediaActivity?(args: MediaContextRange): Promise<unknown>;
   devices(): Promise<unknown>;
   readFileEvidence?(args:ContextRange & {id:string;offset:number;length:number}):Promise<{status:string;record?:ContextRecord;reason?:string}>;

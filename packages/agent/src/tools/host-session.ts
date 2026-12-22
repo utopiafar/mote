@@ -9,7 +9,7 @@ export type HostReadOperation=
   | 'materialCatalog'|'materialRead'|'segments'|'memories'
   | 'sources'|'sourceItems'|'sourceHistory'|'sourceContext'
   | 'readFileEvidence'|'fileChunks'
-  | 'activity'|'mediaActivity'|'devices'|'readImage';
+  | 'activity'|'mediaActivity'|'devices'|'readImage'|'facts';
 export type HostReadArguments<K extends HostReadOperation>=Parameters<NonNullable<ContextReader[K]>>;
 export type HostReadResult<K extends HostReadOperation>=Awaited<ReturnType<NonNullable<ContextReader[K]>>>;
 

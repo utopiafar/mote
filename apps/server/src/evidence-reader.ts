@@ -28,6 +28,39 @@ import {createHash} from 'node:crypto';
 import {ArchivedFileStore} from './archived-files.js';
 import {readEvidenceImage} from './evidence-image.js';
 import {memoryImageOriginal,type MemoryImageGrant} from './memory-image-grants.js';
+import {queryActivitySummaryReadModel,queryCommitmentReadModel,querySpendingAndComparisonReadModel,type FactReadOptions,type FactReadRange,type FactReadStore} from './fact-read-models.js';
+
+const FACTS_DOMAINS=['spending','commitments','activity'] as const;
+export type FactsDomain=(typeof FACTS_DOMAINS)[number];
+export interface FactsReadArgs extends FactReadRange{
+  readonly domain:FactsDomain;
+  readonly sourceIds?:readonly string[];
+}
+const FACTS_DEFAULT_WINDOW_MS=7*24*3600_000;
+const FACTS_CITATION_NOTE='Deterministic structured projection over the scanned range. To quote original text, expand the returned evidenceIds with the evidence tool; only those IDs are valid discovery anchors.';
+
+/** Read-only topic projections. An omitted window defaults to the last 7 days so
+ * a bare call never scans the whole archive. */
+function readFactsModel(store:FactReadStore,args:FactsReadArgs){
+  if(!FACTS_DOMAINS.includes(args.domain))throw new StoreError('Unknown facts domain',400);
+  const before=args.before??new Date().toISOString();
+  const after=args.after??new Date(Date.parse(before)-FACTS_DEFAULT_WINDOW_MS).toISOString();
+  // The Host grant travels beside the range; the strict range schema takes only
+  // its own fields.
+  const range:FactReadRange={
+    after,before,
+    ...(args.timeZone===undefined?{}:{timeZone:args.timeZone}),
+    ...(args.deviceId===undefined?{}:{deviceId:args.deviceId}),
+    ...(args.appId===undefined?{}:{appId:args.appId}),
+    ...(args.limit===undefined?{}:{limit:args.limit}),
+    ...(args.topN===undefined?{}:{topN:args.topN}),
+  };
+  const options:FactReadOptions=args.sourceIds===undefined?{}:{sourceIds:args.sourceIds};
+  const model=args.domain==='spending'?querySpendingAndComparisonReadModel(store,range,options)
+    :args.domain==='commitments'?queryCommitmentReadModel(store,range,options)
+    :queryActivitySummaryReadModel(store,range,options);
+  return {...model,domain:args.domain,projection:'deterministic_structured_read_model' as const,note:FACTS_CITATION_NOTE};
+}
 import {fileAttachmentAvailable,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
 import {materialSourcePin,materialSourceCurrent,type MaterialSourcePin} from './material-source-pin.js';
 import {authoredRecordProjection,SOURCE_ITEM_ORGANIZER_VERSION} from './material-organizers.js';
@@ -1820,6 +1853,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         return this.materials?this.materials.withReadMetadata(read):read();
       },rows=>({count:rows.length})),
       activity:async args=>diagnostics.measure('source','activity',()=>{const ids=new Set<string>(),result=store.activity(args,id=>ids.add(id));options.assertEvidence?.([...ids]);return {...result,disclosureDependencies:{version:1 as const,complete:true,ids:[...ids]}};},result=>({count:result.captures})),
+      facts:async args=>diagnostics.measure('source','facts',()=>{
+        const result=readFactsModel(store,args as FactsReadArgs),ids=[...new Set(result.evidenceIds)];
+        options.assertEvidence?.(ids);
+        return {...result,disclosureDependencies:{version:1 as const,complete:true,ids}};
+      },result=>({count:result.scannedFacts})),
       devices:async(args:Range={})=>diagnostics.measure('source','devices',()=>{
         // A device's latest name/health can come from any of its sources. A
         // source-list grant conveys no authority over that global directory.

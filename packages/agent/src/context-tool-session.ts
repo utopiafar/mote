@@ -1,4 +1,5 @@
 import {HOST_READ_OPERATIONS} from './tools/descriptor.js';
+import {FACTS_MAX_LIMIT,FACTS_MAX_TOP_N} from './tools/packs/facts.js';
 import {isDeepStrictEqual} from 'node:util';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import type {ImagePayload} from './tools/image-result.js';
@@ -568,6 +569,15 @@ export async function createContextToolSession(
             const normalized=range(requested,{...bounds,after:scope.after,before:scope.before,deviceId:scope.deviceId});
             const actual:Record<string,unknown>={...requested,...normalized,limit:Math.min(normalized.limit??CONTEXT_RANGE_DEFAULT_LIMIT,scope.limit??normalized.limit??CONTEXT_RANGE_DEFAULT_LIMIT),
               ...(scope.source?{source:scope.source}:{}),...(scope.appId?{appId:scope.appId}:{}),...(scope.collection?{collection:scope.collection}:{})};
+            if(operation==='facts'){
+              // `facts` bounds a deterministic scan, not a page of records, so it
+              // keeps its own documented ceiling instead of the per-page clamp.
+              const requestedLimit=requested.limit,requestedTopN=requested.topN;
+              if(requestedLimit!==undefined&&(!Number.isInteger(requestedLimit)||Number(requestedLimit)<1||Number(requestedLimit)>FACTS_MAX_LIMIT))throw hostError(`limit must be an integer from 1 to ${FACTS_MAX_LIMIT}`);
+              if(requestedTopN!==undefined&&(!Number.isInteger(requestedTopN)||Number(requestedTopN)<1||Number(requestedTopN)>FACTS_MAX_TOP_N))throw hostError(`topN must be an integer from 1 to ${FACTS_MAX_TOP_N}`);
+              if(requestedLimit===undefined)delete actual.limit;else actual.limit=Number(requestedLimit);
+              if(requestedTopN!==undefined)actual.topN=Number(requestedTopN);
+            }
             if(['sourceHistory','readFileEvidence','fileChunks'].includes(operation)&&
               (typeof requested.id!=='string'||!state().records.has(requested.id)))throw hostError('Discover the original before requesting this read');
             if(operation==='search'&&requested.query!==undefined&&(typeof requested.query!=='string'||requested.query.length>2000))throw hostError('query must be at most 2000 characters');
@@ -712,7 +722,7 @@ export async function createContextToolSession(
         assertLive();
         for(const {operation,value}of produced){
           rememberSourceContexts(value,()=>false);
-          if(['catalog','sources','activity','mediaActivity','devices'].includes(operation)){
+          if(['catalog','sources','activity','mediaActivity','devices','facts'].includes(operation)){
             const raw=value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};
             rememberDisclosureDependencies(raw.disclosureDependencies);
             // A directory without its producer's observation time cannot
@@ -743,6 +753,9 @@ export async function createContextToolSession(
 
           }
           if(operation==='materialCatalog'||operation==='materialRead')rememberDisclosureDependencies(raw.disclosureDependencies);
+          // A structured projection carries no original text: its evidenceIds are
+          // discovery anchors only, and only the ones this result actually shows.
+          if(operation==='facts'&&Array.isArray(raw.evidenceIds))for(const id of raw.evidenceIds as unknown[])if(typeof id==='string'&&visibleIds.has(id)){state().discovered.add(id);disclose(id);}
           if(operation==='materialRead'&&raw.sourceContextDependencies!==undefined){
             const pins=sourceContextDeclarationSchema.array().safeParse(raw.sourceContextDependencies);
             if(pins.success)for(const pin of pins.data)rememberSourcePin(pin);else state().completeLineage=false;

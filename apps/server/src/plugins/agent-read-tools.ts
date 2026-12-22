@@ -5,7 +5,7 @@ import {StoreError} from '../evidence-store.js';
 import type {HostContributionDescriptor} from '../feature-inventory.js';
 
 const groups:Record<string,(keyof ContextReader)[]>={
-  context:['catalog','search','timeline','evidence'],materials:['materialCatalog','materialRead'],
+  context:['catalog','search','timeline','evidence','facts'],materials:['materialCatalog','materialRead'],
   capture:['readImage','segments','activity'],files:['readFileEvidence','fileChunks'],media:['mediaActivity'],
   sources:['sourceHistory','sources','sourceContext','sourceItems'],memory:['memories'],devices:['devices'],
 };

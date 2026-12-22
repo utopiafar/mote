@@ -6,6 +6,7 @@ import {createDerivedNavigationPack} from './packs/derived-navigation.js';
 import {createSourceReadPack} from './packs/sources.js';
 import {createFileReadPack} from './packs/files.js';
 import {createMeasurementReadPack} from './packs/measurements.js';
+import {createFactsReadPack} from './packs/facts.js';
 import {createOwnerMetadataPack} from './packs/owner-metadata.js';
 import {createImageReadPack} from './packs/images.js';
 import {createConversationHistoryPack} from './packs/conversation-history.js';
@@ -35,7 +36,7 @@ export function createOfficialReadPacks(input:DerivedNavigationInputs={}):readon
     ...createOriginalReadPack(facts),...createAttributionPack(facts),
     ...createMaterialReadPack(facts),...createMemoryReadPack(facts),...createDerivedNavigationPack(facts),
     ...createSourceReadPack(facts),...createFileReadPack(facts),
-    ...createMeasurementReadPack(facts),...createOwnerMetadataPack(facts),...createImageReadPack(),...createConversationHistoryPack(),
+    ...createMeasurementReadPack(facts),...createFactsReadPack(),...createOwnerMetadataPack(facts),...createImageReadPack(),...createConversationHistoryPack(),
   ]);
 }
 
