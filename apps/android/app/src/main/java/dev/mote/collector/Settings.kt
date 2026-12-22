@@ -117,7 +117,13 @@ class Settings(private val context: Context) {
         }
         // SharedPreferences already keeps values in memory. Compare only configuration keys,
         // so status/counter writes never rebuild a snapshot or decrypt credentials.
-        val values = prefs.all.filterKeys { it in configurationKeys || it in optionalConfigurationKeys }
+        val stored = prefs.all
+        if (retiredModelControls.any(stored::containsKey)) {
+            val editor = prefs.edit()
+            retiredModelControls.forEach(editor::remove)
+            if (!editor.commit()) throw SettingsWriteFailure()
+        }
+        val values = stored.filterKeys { it in configurationKeys || it in optionalConfigurationKeys }
         if (cachedPrefs === prefs && cachedValues == values) return@synchronized requireNotNull(cachedConfig)
         val hasMigration = prefs.contains("policyMigrationVersion")
         val rawConfig = CollectorConfig(
@@ -285,7 +291,7 @@ class Settings(private val context: Context) {
         next.validateConnection(); save(next, confirmCentralEndpoint = true)
     }
     /** Sticky while records or prepared submissions exist, including after disconnecting. */
-    fun dataOrigin(): String = requireNotNull(prefs.getString("dataOrigin", null)) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
+    fun dataOrigin(): String = dataOrigin(context)
     fun hasPendingData(): Boolean = context.captureContexts().hasPendingConnectionWork() || context.localSources().sources().any { it.binaryFiles() && context.fileArchives().needsPreparation(it.id) } || context.queue().hasPendingConnectionWork() || BulkDedupeStore(context).quarantine().hasUnboundRecords() || BulkDedupeStore(context).quarantine().hasPendingConnectionWork() || QuickNotes.draft(context).read().prepared != null || context.recordDraftStore().pendingSubmission { context.queue().capture(it) != null } ||
         context.localSources().pendingSync().count > 0 || dev.mote.collector.meeting.MeetingRecordingService.runningSession != null || dev.mote.collector.meeting.MeetingRecordingUploader.active.get() || context.meetingRecordings().hasPendingConnectionWork()
     internal fun connectionGeneration(): String = synchronized(Settings::class.java) {
@@ -323,6 +329,12 @@ class Settings(private val context: Context) {
             prefs.edit().putString("syncState", state).putString("uploadStatus", message).apply()
     }
     companion object {
+        /** Queue access needs only the committed origin, even while the configuration monitor is held. */
+        internal fun dataOrigin(context: Context): String = requireNotNull(
+            context.getSharedPreferences("mote", Context.MODE_PRIVATE).getString("dataOrigin", null)
+        ) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
+
+        private val retiredModelControls = setOf("nsfwEnabled", "qwenPolicy", "localReview")
         const val LEGACY_CONFIGURATION_FORMAT_VERSION = LocalDataFormat.VERSION
         /** Configuration format 5 prevents downgraded pre-A1 builds from ignoring decoupled whitelist/content restrictions. */
         const val CONFIGURATION_FORMAT_VERSION = 5

@@ -34,6 +34,20 @@ class ConnectionLeaseTest {
     @After fun closeStores() { if (::transport.isInitialized) transport.close(); app.pluginHost.quit() }
     private fun connection(settings: Settings, origin: String) = settings.read().copy(server = origin, token = "generated-${"x".repeat(40)}", networkPolicy = SyncNetworkPolicy.ANY_NETWORK, syncMode = "manual")
 
+    @Test fun queueReadsTheCommittedOriginAfterSettingsSavesAndDirectPreferenceChanges() {
+        val settings = Settings(app)
+        val prefs = app.getSharedPreferences("mote", 0)
+        assertEquals("", app.queue().archiveOrigin)
+        val origin = "https://generated-a.invalid"
+        settings.save(connection(settings, origin))
+        assertEquals(origin, app.queue().archiveOrigin)
+        val restored = "https://generated-b.invalid"
+        assertTrue(prefs.edit().putString("dataOrigin", restored).commit())
+        assertEquals(restored, app.queue().archiveOrigin)
+        assertTrue(prefs.edit().putString("dataOrigin", "").commit())
+        assertEquals("", app.queue().archiveOrigin)
+    }
+
     @Test fun returningToTheSameNodeDoesNotReviveOldCallbacksAndDelayedSummaryKeepsTheActualAckOrigin() {
         val settings = Settings(app); val a = "https://generated-a.invalid"; val b = "https://generated-b.invalid"
         settings.save(connection(settings, a)); val config = settings.read(); val lease = ConnectionLease(app, config)
