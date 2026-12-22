@@ -13,7 +13,7 @@ for(const transition of ['heartbeat','delete-before-followup','delete-during-que
  const directory=mkdtempSync(join(tmpdir(),'mote-aggregate-query-')),token='generated-aggregate-owner',headers={authorization:'Bearer '+token},id=randomUUID();let node!:Awaited<ReturnType<typeof buildApp>>,calls=0,fixtureFailure:unknown;
  const cfg:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  node=await buildApp(cfg,{backgroundWorker:false,agent:{configured:true,close:async()=>{},query:async input=>{
-  calls++;const bridge=await startBridge(node.featureServices.archiveReader,input);
+  calls++;const bridge=await startBridge(node.featureServices.archiveReader,{...input,hostContextToolMode:'catalog'});
   try{
    const call=async(tool:string,args:unknown)=>{const response=await fetch(bridge.url+'/'+tool,{method:'POST',headers:{authorization:'Bearer '+bridge.token},body:JSON.stringify(args)});const body=await response.json();assert.equal(response.status,200,JSON.stringify(body));return body;};
    const capability=async(name:string)=>{const found=await call('capability_discover',{name});return call('capability_execute',{name,version:found.data.version,argumentsJson:'{}'});};

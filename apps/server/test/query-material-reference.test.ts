@@ -66,8 +66,11 @@ test('a readable partial Material preserves its existing coverage instead of imp
 test('a revision change after an admitted read fences publication and retains a failed question instead of returning the new body',{timeout:15000},async t=>{
  let entered!:()=>void,release!:()=>void;const reading=new Promise<void>(resolve=>entered=resolve),gate=new Promise<void>(resolve=>release=resolve);
  const f=await fixture(t,async()=>{entered();await gate;},release);t.after(()=>release());const selected=await f.publish();
- const response=await f.request({question:'Generated revision race',anchorMaterialRef:selected.material.ref});assert.equal(response.statusCode,202,response.body);await reading;
+ // A foreground request retains its failed question even when evidence is revoked.
+ const response=f.node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated revision race',anchorMaterialRef:selected.material.ref}}).then(result=>result);
+ await reading;
  const next=await f.publish(31,'complete','Changed while running');assert.notEqual(next.material.ref,selected.material.ref);release();
- const run=await f.finish(response.json().id);assert.equal(run.status,'failed',JSON.stringify(run));assert.deepEqual(f.readRefs,[selected.material.ref]);assert.equal(f.seen.length,1);
+ const rejected=await response;assert.equal(rejected.statusCode,409,rejected.body);
+ const run=(await f.node.app.inject({url:'/api/query-runs',headers})).json().items[0];assert.equal(run.status,'failed',JSON.stringify(run));assert.deepEqual(f.readRefs,[selected.material.ref]);assert.equal(f.seen.length,1);
  const conversation=f.node.conversations.get(run.conversationId);assert.equal(conversation.turns[0].question,'Generated revision race');assert.equal(conversation.turns[0].scope.anchorMaterialRef,selected.material.ref);assert.equal(conversation.turns[0].result,undefined);
 });

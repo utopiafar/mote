@@ -30,7 +30,7 @@ test('owner correction is atomic, independently attributed original evidence; st
  assert.equal(corrected.status,'published');assert.equal(corrected.admission?.attribution,'user');assert.equal(corrected.model,'owner');assert.equal(corrected.evidenceIds.length,1);
  const note=f.store.evidence(corrected.evidenceIds)[0];assert.equal(note.source,'note');assert.equal(note.provenance,undefined);assert.equal(note.ocrText,'My preference concerns the generated project only.');assert.equal(f.memories.get(old.id).supersededBy,corrected.id);
  await assert.rejects(f.memories.correct(old.id,{version:old.version,title:'Late correction',statement:'Must not overwrite.'}),{statusCode:409});assert.throws(()=>f.memories.publish(proposal.id,proposal.version),{statusCode:409});
- const notes=Number(f.store.db.prepare("SELECT count(*) n FROM captures WHERE json_extract(json,'$.source')='note'").get()!.n);assert.equal(notes,1);
+ const notes=Number(f.store.db.prepare("SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.source')='note'").get()!.n);assert.equal(notes,1);
  assert.deepEqual(f.memories.page({status:'published',asOf:'2026-02-01T00:00:00Z'}).items.map(m=>m.id),[corrected.id]);
  assert.deepEqual(f.memories.page({status:'published',asOf:'2026-01-31T23:59:59Z'}).items.map(m=>m.id),[old.id]);
  await assert.rejects(f.memories.correct(corrected.id,{version:corrected.version,title:'Bad validity',statement:'Cannot save expired range.',validUntil:'2000-01-01T00:00:00Z'}),{statusCode:400});
@@ -47,7 +47,7 @@ test('coding correction retains owner attribution and exact project/session scop
 
 test('concurrent owner corrections bind one version and roll back the losing note',async t=>{
  const f=await fixture(t),old=save(f,[f.ids[0]]),input={version:old.version,title:'Concurrent owner correction',statement:'Only one explicit replacement may win.'};
- const results=await Promise.allSettled([f.memories.correct(old.id,input),f.memories.correct(old.id,input)]);assert.equal(results.filter(r=>r.status==='fulfilled').length,1);assert.equal(results.filter(r=>r.status==='rejected'&&r.reason.statusCode===409).length,1);assert.equal(Number(f.store.db.prepare("SELECT count(*) n FROM captures WHERE json_extract(json,'$.source')='note'").get()!.n),1);assert.equal(f.memories.list().length,1);
+ const results=await Promise.allSettled([f.memories.correct(old.id,input),f.memories.correct(old.id,input)]);assert.equal(results.filter(r=>r.status==='fulfilled').length,1);assert.equal(results.filter(r=>r.status==='rejected'&&r.reason.statusCode===409).length,1);assert.equal(Number(f.store.db.prepare("SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.source')='note'").get()!.n),1);assert.equal(f.memories.list().length,1);
 });
 
 test('validation works on a read-only database and a cached claim cannot commit after evidence deletion',async t=>{

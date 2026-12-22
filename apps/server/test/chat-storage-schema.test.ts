@@ -22,10 +22,10 @@ test('chat storage stages check real parents before DDL and roll back a native l
  assert.throws(()=>installSchemaPlan(db,[assistantTaskStorageSchemaInstallation]),/assistant-task-storage schema requires conversation-turn-storage object\(s\): table:conversation_turns/);
  assert.deepEqual(f.schema(),before,'missing owners cannot leave the first child table');
  const {engine,conversations}=f.parents(),conversation=conversations.create(),message=conversations.receive({conversationId:conversation.id,question:'Generated stored owner text'});
- db.exec('CREATE TABLE generated_chat_schema_probe(id TEXT); CREATE INDEX assistant_task_turns ON generated_chat_schema_probe(id)');const parents=f.schema();
- assert.throws(()=>installSchemaPlan(db,[assistantTaskStorageSchemaInstallation]),error=>error instanceof Error&&!(error instanceof AggregateError)&&error.message.includes('assistant_task_turns'));
- assert.deepEqual(f.schema(),parents,'both child tables roll back while the real parent owners remain intact');assert.equal(engine.closed,false);assert.equal(db.isTransaction,false);
- db.exec('DROP INDEX assistant_task_turns');installSchemaPlan(db,[assistantTaskStorageSchemaInstallation,queryRunSchemaInstallation]);
+ db.exec('CREATE TABLE assistant_task_scopes(id TEXT); CREATE TABLE assistant_control_state_att_uniq(id TEXT)');const parents=f.schema();
+ assert.throws(()=>installSchemaPlan(db,[assistantTaskStorageSchemaInstallation]),error=>error instanceof Error&&!(error instanceof AggregateError)&&error.message.includes('assistant_control_state_att_uniq'));
+ assert.deepEqual(f.schema(),parents,'legacy cleanup rolls back while the real parent owners remain intact');assert.equal(engine.closed,false);assert.equal(db.isTransaction,false);
+ db.exec('DROP TABLE assistant_control_state_att_uniq');installSchemaPlan(db,[assistantTaskStorageSchemaInstallation,queryRunSchemaInstallation]);
  const installed=f.schema();installSchemaPlan(db,[assistantTaskStorageSchemaInstallation,queryRunSchemaInstallation,conversationTurnsSchemaInstallation]);assert.deepEqual(f.schema(),installed);
  assert.equal(conversations.message(message.id).question,'Generated stored owner text');assert.equal(conversations.message(message.id).status,'accepted');assert.equal(engine.closed,false);
 });

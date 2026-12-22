@@ -97,7 +97,7 @@ test('five stub calls share frozen generation/review/Ask times and preserve real
   semantic=later;
   await queueIntegration(node,{recipe:defaultMemoryIntegrationRecipe,inputs:[{id:oldId,version:node.memories.get(oldId).version,fingerprint:node.memories.get(oldId).fingerprint}]});
   assert.equal(samples,1);
-  const state=JSON.parse(String(node.store.db.prepare("SELECT json FROM memory_lifecycle_state WHERE id='consolidation'").get()!.json));
+  const state=JSON.parse(String(node.store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE id='mls:consolidation'").get()!.json));
   assert.equal(state.active.contextTime,later);assert.ok(state.active.startedAt>=start);
   semantic='2002-01-01T00:00:00Z';await node.lifecycle.tick();assert.equal(samples,1,'queued window cannot resample');
   const view=node.lifecycle.view().extensions.find(e=>e.id==='consolidation')!;assert.equal(view.error,undefined);assert.equal(view.active,undefined);
@@ -192,7 +192,7 @@ test('integration windows missing their frozen clock are refused without samplin
   let samples=0;const calls:QueryInput[]=[];
   const {node}=await appFixture(t,async input=>{calls.push(input);return empty('{"memories":[]}');},()=>{samples++;return later;});
   const card=await timedCard(node);await queueIntegration(node,{recipe:defaultMemoryIntegrationRecipe,inputs:[{id:card.id,version:card.version,fingerprint:card.fingerprint}]});assert.equal(samples,1);
-  node.store.db.prepare("UPDATE memory_lifecycle_state SET json=json_set(json_remove(json,'$.active.contextTime'),'$.active.startedAt',?) WHERE id='consolidation'").run(Date.parse(early));
+  node.store.db.prepare("UPDATE memory_control_state SET metadata_json=json_set(json_remove(metadata_json,'$.active.contextTime'),'$.active.startedAt',?) WHERE id='mls:consolidation'").run(Date.parse(early));
   await assert.rejects(node.lifecycle.tick(),/Unsupported lifecycle window/);assert.equal(samples,1);assert.equal(calls.length,0);
 });
 

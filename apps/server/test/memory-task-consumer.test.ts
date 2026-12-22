@@ -71,7 +71,8 @@ test('owner operation progress recovers real Memory jobs, preserves recipe decis
  const done=f.jobs().find(job=>job.status==='completed')!,failed=f.jobs().find(job=>job.status==='failed')!;
  assert.equal(done.batches[0].reviewReceipt!.decision,'not_required');assert.equal(done.batches[0].strategy!.review,null);assert.equal(f.count('planning'),0);assert.equal(f.count('extract'),2);assert.equal(f.count('review'),1);
  const progress=await f.detail('memory:'+failed.id);assert.equal(progress.operation.state,'failed');assert.equal(progress.steps.filter(step=>step.kind==='memory.batch').length,1);
- const saved={batch:f.node.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(done.batches[0].id)!.json,phases:f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(done.batches[0].id),membership:f.membership('memory:'+done.id)};
+ const saved={batch:f.node.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(done.batches[0].id)!.json,phases:f.node.store.db.prepare("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? ORDER BY revision").all(done.batches[0].id),membership:f.membership('memory:'+done.id)};
+ assert.deepEqual(saved.phases,[],'completed batches retire private phase drafts');
  const publication=f.node.memories.get(done.memoryIds[0]);assert.equal(publication.contextPriority,'standing');assert.equal(publication.uncertainty,'Generated claim remains limited to this source and time.');
  await f.restart();await f.tick();assert.deepEqual(f.membership('memory:'+done.id),saved.membership);assert.equal((await f.detail('memory:'+failed.id)).operation.total,progress.operation.total);
  f.control.failReview=false;await f.post('/api/memory-jobs/'+failed.id+'/retry',{},202);
@@ -79,7 +80,7 @@ test('owner operation progress recovers real Memory jobs, preserves recipe decis
  let complete=await f.detail('memory:'+failed.id);
  await until(()=>complete.operation.state==='succeeded',async()=>{complete=await f.detail('memory:'+failed.id);});
  assert.equal(complete.operation.state,'succeeded');assert.equal(f.count('extract'),2);assert.equal(f.count('review'),2,'the valid failed-job extraction is reused too');
- assert.deepEqual(f.node.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(done.batches[0].id)!.json,saved.batch);assert.deepEqual(f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(done.batches[0].id),saved.phases);
+ assert.deepEqual(f.node.store.db.prepare('SELECT json FROM memory_batches WHERE id=?').get(done.batches[0].id)!.json,saved.batch);assert.deepEqual(f.node.store.db.prepare("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? ORDER BY revision").all(done.batches[0].id),saved.phases);
  assert.deepEqual(f.node.memories.get(publication.id),publication);assert.equal(f.node.memories.list().length,2);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,2);
  await f.restart();await f.tick();assert.equal((await f.detail('memory:'+failed.id)).operation.total,complete.operation.total);assert.equal(f.node.memories.list().length,2);assert.equal(f.count('extract'),2);assert.equal(f.count('review'),2);
 });

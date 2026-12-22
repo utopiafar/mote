@@ -271,7 +271,7 @@ test('failed conversation validation retains the final safe field and run throug
  assert.equal(runtime.engine.get(id)?.state,'failed');assert.equal(receipt.code,'invalid_model_output');assert.equal(receipt.causeCode,'schema');assert.equal(receipt.runId,'generated-understanding');
  assert.equal(receipt.errorName,'ZodError');assert.match(receipt.errorDetail!,/workRecords\[0\]\.results\[0\]\.status/);assert.match(receipt.errorDetail!,/missing_required_field/);
  assert.doesNotMatch(JSON.stringify(receipt),/private|provider feedback|bearer|credential/);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM context_artifacts').get()!.n,0);assert.equal(f.memories.list().length,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n,0);assert.equal(f.memories.list().length,0);
 });
 
 test('conversation failure context keeps the final rejection and excludes model-authored keys, quotes and provider prose',async t=>{

@@ -1,3 +1,4 @@
+import {seedFileChunk} from './fixtures/file-chunk.js';
 import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,9 +28,9 @@ async function fixture(t:TestContext){
  node.sources.register({id:'generated-context-files',name:'Generated files',kind:'local-files',deviceId:'generated',platform:'import',retention:'archive'});
  const bytes=Buffer.from('Generated recording bytes'),upload=node.files.begin({sourceId:'generated-context-files',item:{externalId:'recording',revision:'1',observedAt:'2026-09-27T00:00:00Z',title:'Generated recording',kind:'file',layer:'original',text:'',mimeType:'audio/wav'},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
  node.files.part(upload.uploadId,0,bytes,()=>{});const parent=await node.files.commit(upload.uploadId,()=>{}),chunk=randomUUID(),artifact=randomUUID(),text='GENERATED_CONTEXT original fixture evidence';
- node.store.db.prepare('INSERT INTO file_artifacts VALUES(?,?,?,?,?,?,1)').run(artifact,parent.id,'transcript','2026-09-27T00:00:00Z','fixture',JSON.stringify({complete:true,coverage:'full'}));
- node.store.db.prepare('INSERT INTO file_chunks(id,artifact_id,capture_id,start_ms,end_ms,text,metadata) VALUES(?,?,?,?,?,?,?)').run(chunk,artifact,parent.id,0,1000,text,'{}');
- node.store.db.prepare("UPDATE file_jobs SET state='succeeded' WHERE capture_id=?").run(parent.id);
+ const at='2026-09-27T00:00:00Z';
+ seedFileChunk(node.store.db,parent.id,artifact,chunk,text,'transcript',at);
+ node.store.db.prepare("UPDATE pipeline_work_queue SET revision='succeeded' WHERE kind='file_job' AND item_id=?").run(parent.id);
  const conversations=new Conversations(node.store);
  const save=(answer='GENERATED_CONTEXT prior answer',complete=true)=>conversations.append(undefined,{question:'Generated earlier question'}, {...reply(answer),evidenceDependencies:{version:1,complete,ids:[chunk]}}).conversationId;
  return {node,calls,parent,chunk,text,conversations,save,set respond(value:typeof respond){respond=value;}};
@@ -60,7 +61,7 @@ test('incomplete history fails closed and queued derived dialogue rechecks sourc
  // Preparation now yields while checking lineage; revoke only once this
  // generated query has actually reached the occupied admission queue.
  for(let attempt=0;attempt<100&&gate.snapshot().waiting===0;attempt++)await new Promise<void>(resolve=>setImmediate(resolve));
- assert.equal(gate.snapshot().waiting,1);f.node.store.db.prepare('UPDATE source_heads SET deleted=1 WHERE source_id=? AND external_id=?').run('generated-context-files','recording');release();await Promise.all(occupying);
+ assert.equal(gate.snapshot().waiting,1);f.node.store.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND item_id=? AND revision=?").run('generated-context-files','recording');release();await Promise.all(occupying);
  await assert.rejects(queued,/context_evidence_restricted/);assert.equal(f.calls.length,0,'queued history was never sent after its source was revoked');
 });
 
