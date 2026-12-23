@@ -35,7 +35,7 @@ export async function memoryImageIntakeBoundary(directory:string,ocr:'text'|'emp
  const local=createLocalImageProcessing({desired:()=>plugins?.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,
   modelStatus:():MediaModelStatus=>({role:'local-image',state:installed?'ready':'not_installed',version:'generated-memory-image',bytes:0,totalBytes:0,source:'generated',runtimeReady:running}),
   createWorker:()=>({prepare(){},start(){running=true;},quiesce(){},stop(){running=false;},dispose(){running=false;}})});
- const control=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(store).controlForScope},[local.build]);
+ const control=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
  const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-image-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:control.factory});
  plugins=control.assembly;await control.startBuilds();
  return {image,worker,responses,local,counts:()=>({local:worker.requests.length,configured:configuredCalls}),
@@ -49,7 +49,7 @@ export async function memoryImageIntakeBoundary(directory:string,ocr:'text'|'emp
    const port=local.selection();
    if(!port){configuredCalls++;return image.interpretation;}
    return port.run(async signal=>{
-    const stored=node.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(direct.id),document=record.provenance?.document;
+    const stored=node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(direct.id),document=record.provenance?.document;
     const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,
      ...(stored?{ocr:JSON.parse(String(stored.json)).payload}:{}),
      context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId:record.provenance?.sourceId,sourceRevision:record.provenance?.revision,title:record.windowTitle,

@@ -78,7 +78,7 @@ async function fixture(t:TestContext){
   modelStatus:()=>({role:'local-image',state:'ready',version:'generated-image-assets',bytes:1,totalBytes:1,source:'generated',runtimeReady:Boolean(worker)}),
   createWorker:()=>({prepare(){},async start(){worker=await startLocalImageFixtureWorker(images);worker.setFault(fault);},quiesce(){},async stop(){const owned=worker;worker=undefined;await owned?.close();},dispose(){}}),
  });
- const control=createPluginControlPlatform({store:controlStore,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(controlStore).controlForScope},[local.build]);
+ const control=createPluginControlPlatform({store:controlStore,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(controlStore).controlForScope},[local.registration]);
  const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-query-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:control.factory});
  plugins=control.assembly;await control.startBuilds();
  t.after(async()=>{
@@ -96,7 +96,7 @@ async function fixture(t:TestContext){
    if(selected){
     const response=await selected.run(async signal=>{
      assert.ok(worker);counts.local++;
-     const record=node!.store.evidence([direct.id])[0],ocr=JSON.parse(String(node!.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(direct.id)!.json)).payload;
+     const record=node!.store.evidence([direct.id])[0],ocr=JSON.parse(String(node!.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(direct.id)!.json)).payload;
      const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,ocr,context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId,sourceRevision:record.provenance?.revision,document:{contentRole:'reference',timeBasis:'unknown'},attributionContext:unknownAttributionContext()}});
      const bytes=Buffer.from(JSON.stringify(request)),raw=await requestLocalJson(worker.url,{method:LOCAL_IMAGE_PROTOCOL.method,headers:{Authorization:'Bearer '+worker.token,'Content-Type':'application/json','Content-Length':String(bytes.length)},body:(async function*(){yield bytes;})(),signal,limit:LOCAL_IMAGE_PROTOCOL.maxResponseBytes,requireOfflineExecution:true});
      return parseLocalImageResponse(raw,request);
@@ -175,7 +175,7 @@ test('local intake on and off preserve model-selected search, original pixels, c
   const followup=await f.ask('Check that same detail once more.',(body,step)=>step===0?{tool:'search_context',args:{query:'rising blue line'}}:step===1?{tool:'evidence',args:{ids:[id]}}:step===2?{tool:'read_image',args:{id,expectedImageSha256:hash,region:cropRegion}}:{answer:`The same exhibit remains available. [${id}]`,citationIds:[id]},{conversationId:result.conversationId});
   assert.equal(followup.result.citations[0].id,id,'toggling the intake plugin does not rewrite the existing image citation');assert.equal(pixelPayloads(followup.requests.at(-1)!).length,1,'a new turn sends its pixels again');
   const tools=requests[0].tools.map(tool=>tool.function.name).sort();assert.ok(tools.includes('read_image'));assert.ok(tools.includes('search_context'));
-  runs.push({enabled,result,tools,originalId:captureId,originalHash:hash,cropHash:sha256(crop),product:JSON.parse(String(f.node.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(captureId)!.json)),modelRequests:[requests[0],requests[4],requests[5]]});
+  runs.push({enabled,result,tools,originalId:captureId,originalHash:hash,cropHash:sha256(crop),product:JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(captureId)!.json)),modelRequests:[requests[0],requests[4],requests[5]]});
   assert.deepEqual(f.node.modelSettings.view(),before);
   // Retire the first generated source before the next arm, so discovery cannot
   // accidentally pass by finding the previous arm's still-readable result.

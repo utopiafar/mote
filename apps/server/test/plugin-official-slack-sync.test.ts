@@ -49,7 +49,7 @@ async function fixture(t:TestContext,transport=fakeSlack()){
  await request('/api/plugin-instances/'+instance.id+'/enable',{expectedRevision:node.pluginCenter.instanceView(instance.id).revision,operationId:randomUUID()});await wait(()=>node.pluginCenter.instanceView(instance.id).desired&&node.pluginCenter.instanceView(instance.id).observed==='ready');
  const connect=async()=>{const start=await request('/api/connectors/slack/start',{}),state=new URL(start.authorizationUrl).searchParams.get('state');const result=await node.app.inject({url:'/oauth/slack/callback?state='+encodeURIComponent(state!)+'&code=generated-read'});assert.equal(result.statusCode,200,result.body);};
  await connect();
- const scan=()=>{const row=node.store.db.prepare("SELECT json FROM plugin_instance_state WHERE key='slack.scan.0'").get();return row?JSON.parse(String(row.json)):undefined;};
+ const scan=()=>{const row=node.store.db.prepare("SELECT metadata_json AS json FROM plugin_control_state WHERE kind='plugin_instance_state' AND content_text='slack.scan.0'").get();return row?JSON.parse(String(row.json)):undefined;};
  const select=()=>request('/api/connectors/slack/select',{selected:[{id:'C1',type:'channel'}]});await select();
  return {get node(){return node;},transport,headers,request,scan,select,connect,
   source:()=>node.sources.listSources().find(value=>value.kind==='mote.official.slack'&&value.enabled)!,
@@ -67,8 +67,8 @@ test('installed Slack persists the full 20-page history budget and resumes beyon
  assert.equal(f.node.sources.getItem(source.id,ts(1)),undefined,'the oldest page has not been read yet');
  const later=String(Date.parse(first.window.to)/1000+1);f.transport.setMessages([...entries,{ts:later,user:'U1',text:'Generated after the fixed window'}]);
  await f.restart();await f.sync();assert.equal(f.node.sources.getItem(source.id,later),undefined,'new arrivals cannot leak into or move the unfinished fixed window');assert.equal(f.scan().processed,4200);assert.equal(f.scan().complete,true);assert.deepEqual(f.scan().window,first.window);assert.equal(f.scan().completeThrough,first.window.to);assert.equal(f.node.sources.getSource(source.id).status?.coverage?.state,'complete');assert.match(f.node.sources.getItem(source.id,ts(1))!.text,/historical message 0/);
- const records=f.node.store.db.prepare('SELECT COUNT(*) n FROM source_heads WHERE source_id=?').get(source.id)!;assert.equal(records.n,4200);assert.equal(f.node.sources.history(source.id,ts(1)).length,1);
- const sizes=f.node.store.db.prepare('SELECT COUNT(*) n,MAX(bytes) maximum,SUM(bytes) total FROM plugin_instance_state').get()!;assert.equal(sizes.n,2);assert.ok(Number(sizes.maximum)<65536);assert.ok(Number(sizes.total)<1024*1024);
+ const records=f.node.store.db.prepare("SELECT COUNT(*) n FROM connector_sync_state WHERE kind='source_head' AND item_id=?").get(source.id)!;assert.equal(records.n,4200);assert.equal(f.node.sources.history(source.id,ts(1)).length,1);
+ const sizes=f.node.store.db.prepare("SELECT COUNT(*) n,MAX(current) maximum,SUM(current) total FROM plugin_control_state WHERE kind='plugin_instance_state'").get()!;assert.equal(sizes.n,2);assert.ok(Number(sizes.maximum)<65536);assert.ok(Number(sizes.total)<1024*1024);
 });
 
 test('Slack resumes unfinished 100-message reply pages, retains full tails and replays failed checkpoints once',async t=>{
@@ -76,7 +76,7 @@ test('Slack resumes unfinished 100-message reply pages, retains full tails and r
  f.transport.setMessages([{ts:root,user:'U1',text:'Generated root',reply_count:2005}]);f.transport.replies.set(root,Array.from({length:2005},(_,i)=>({ts:ts(i+2),user:'U2',thread_ts:root,text:i===2004?body:'Generated reply '+i})));
  // Existing aggregates in the current source retain their original revision.
  await f.node.sources.upsert(f.source().id,{externalId:root,revision:'generated-old-merged',observedAt:new Date().toISOString(),kind:'message',layer:'snapshot',title:'Generated former aggregate',text:'Generated root\nGenerated first reply'});
- f.node.store.db.exec("CREATE TRIGGER generated_slack_checkpoint BEFORE UPDATE ON plugin_instance_state WHEN new.key='slack.scan.0' AND json_extract(new.json,'$.processed')=100 BEGIN SELECT RAISE(ABORT,'generated checkpoint failure'); END");
+ f.node.store.db.exec("CREATE TRIGGER generated_slack_checkpoint BEFORE UPDATE ON plugin_control_state WHEN new.kind='plugin_instance_state' AND new.content_text='slack.scan.0' AND json_extract(new.metadata_json,'$.processed')=100 BEGIN SELECT RAISE(ABORT,'generated checkpoint failure'); END");
  await f.sync(502);assert.equal(f.scan().processed,0);assert.equal(f.scan().thread.cursor,'');assert.equal(f.node.sources.getSource(f.source().id).status?.coverage?.failed,1);assert.equal(f.node.sources.history(f.source().id,root).length,2);
  f.node.store.db.exec('DROP TRIGGER generated_slack_checkpoint');await f.restart();const resumed=await f.sync();assert.equal(resumed.duplicates,100);assert.equal(f.scan().processed,2000);assert.equal(f.scan().complete,false);assert.equal(f.scan().thread.cursor,'offset-2000');const fixed=f.scan().window;
  f.transport.setReplyFailure(true);await f.sync(503);assert.equal(f.scan().thread.cursor,'offset-2000');assert.equal(f.scan().failed,1);assert.equal(f.node.sources.getSource(f.source().id).status?.coverage?.state,'partial');f.transport.setReplyFailure(false);
@@ -175,7 +175,7 @@ test('Slack multiple roots and broadcasts resume ownership and reply phases unde
  await f.sync();assert.equal(f.scan().processed,23);assert.equal(f.scan().thread.phase,'owner');assert.equal(f.scan().thread.cursor,'offset-19');assert.equal(f.scan().completeThrough,undefined);const window=f.scan().window;
  let rounds=1;while(!f.scan().complete&&rounds<20){await f.restart();await f.sync();assert.deepEqual(f.scan().window,window);rounds++;}
  assert.ok(rounds>2&&rounds<20,'all bounded continuations must advance to completion');assert.equal(f.scan().complete,true);assert.equal(f.scan().processed,29);assert.equal(f.scan().completeThrough,window.to);
- const id=f.source().id;assert.equal(f.node.store.db.prepare('SELECT COUNT(*) n FROM source_heads WHERE source_id=?').get(id)!.n,29);
+ const id=f.source().id;assert.equal(f.node.store.db.prepare("SELECT COUNT(*) n FROM connector_sync_state WHERE kind='source_head' AND item_id=?").get(id)!.n,29);
  for(const externalId of [a,b,ts(29),ts(30),ts(39),ts(40)])assert.equal(f.node.sources.history(id,externalId).length,1);
  assert.match(f.node.sources.getItem(id,ts(40))!.text,/second A complete reply/);assert.match(f.node.sources.getItem(id,ts(30))!.text,/second B complete reply/);
  assert.ok(f.transport.calls.filter(url=>url.pathname.endsWith('.history')).every(url=>url.searchParams.get('limit')==='200'),'short provider pages do not shrink the requested history page size');

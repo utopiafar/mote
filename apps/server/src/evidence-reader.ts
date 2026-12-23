@@ -90,8 +90,10 @@ function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:
   if(empty(a)&&empty(b))return true;
   return JSON.stringify(a)===JSON.stringify(b);
 }
-function memoryEvidenceProofMatches(anchor:CaptureRecord&{fileEvidence?:unknown},proof:Pick<Memory['evidence'][number],'id'|'contentHash'|'attributionContext'>):boolean {
-  if(memoryEvidenceFingerprint(anchor)===proof.contentHash)return true;
+function memoryEvidenceProofMatches(anchor:CaptureRecord&{fileEvidence?:unknown},proof:Pick<Memory['evidence'][number],'id'|'contentHash'|'attributionContext'>,fingerprints?:Map<CaptureRecord,string>):boolean {
+  let hash=fingerprints?.get(anchor);
+  if(hash===undefined){hash=memoryEvidenceFingerprint(anchor);fingerprints?.set(anchor,hash);}
+  if(hash===proof.contentHash)return true;
   if(!sameNonSourceAttribution(anchor.attributionContext,proof.attributionContext))return false;
   return memoryEvidenceFingerprint({...anchor,attributionContext:proof.attributionContext})===proof.contentHash;
 }
@@ -114,11 +116,26 @@ function rangeCaptureAdmission(store:Store){
   return {capture,material};
 }
 
-type EvidenceBatchViews={scoped:Map<string,boolean>;heads:Map<string,CaptureRecord|undefined>};
+// Bound to one scope in a synchronous read. Preloaded originals and access
+// decisions are populated only by the topic snapshot, never by a caller.
+type EvidenceBatchViews={
+  scoped:Map<string,MaterialMember[]|undefined>;heads:Map<string,CaptureRecord|undefined>;
+  parts?:ReturnType<MemoryStore['lineageEvidence']>['parts'];
+  currentMaterials?:ReadonlySet<string>;
+  nonFiles?:ReadonlySet<string>;
+  sourceKinds?:Map<string,string>;
+  captures?:ReadonlyMap<string,CaptureRecord>;
+  membersAllowed?:Map<string,boolean>;
+};
 type MemoryLineageBatch={
   materialAccess:Map<string,boolean>;batchViews:EvidenceBatchViews;paused?:ReadonlySet<string>;
   declarations:{sources:Map<string,boolean>;intact:Map<string,boolean>};
   current:Map<string,boolean>;ancestors:Map<string,string[]>;
+  proofs?:ReturnType<MemoryStore['lineageEvidence']>;
+  metadata?:Map<string,CaptureRecord>;
+  receipts?:Set<string>;
+  allowed?:Map<CaptureRecord,Map<EvidenceOperation,boolean>>;
+  fingerprints?:Map<CaptureRecord,string>;
 };
 function memoryLineageBatch():MemoryLineageBatch {
   return {materialAccess:new Map(),batchViews:{scoped:new Map(),heads:new Map()},
@@ -214,31 +231,34 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     // Lineage also needs privacy and provenance for paused, unbounded sources.
     const metadataOnly=mode!=='full';
     const fastOwnerMembership=mode==='membership'&&includeHistorical&&EvidenceReader.isEmptyRange(scope);
-    const rawMaterialRecords=this.materials?.evidence(ids,false,metadataOnly)??[];
-    const currentMaterialIds=rawMaterialRecords.length?this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined;
+    const parts=metadataOnly?batchViews?.parts:undefined,selectedIds=parts&&new Set(ids);
+    const rawMaterialRecords=parts?parts.materials.filter(record=>selectedIds!.has(record.id)):this.materials?.evidence(ids,false,metadataOnly)??[];
+    const currentMaterialIds=batchViews?.currentMaterials??(rawMaterialRecords.length?this.materials?.currentEvidenceIds(rawMaterialRecords.map(record=>record.id)):undefined);
     const materialRecords=rawMaterialRecords.flatMap(record=>{
       const ref=record.provenance?.uri?.split('#')[0];if(!ref)return [];
       const prior=this.materials?.get(ref),current=prior&&this.materials?.get(prior.id);
       const active=current&&(fastOwnerMembership&&prior?.ref===current.ref?(currentMaterialIds?.has(record.id)?record:undefined):this.currentMaterialAnchor(record,current,metadataOnly,currentMaterialIds));
       const material=active?current:includeHistorical?prior:undefined;
       if(!material)return [];
-      if(batchViews&&!batchViews.scoped.has(material.ref))batchViews.scoped.set(material.ref,Boolean(this.scopedMaterial(material.ref,scope)));
-      if(!(batchViews?batchViews.scoped.get(material.ref):this.scopedMaterial(material.ref,scope)))return [];
+      if(batchViews&&!batchViews.scoped.has(material.ref))batchViews.scoped.set(material.ref,this.scopedMaterial(material.ref,scope,batchViews.captures)?.members);
+      const members=batchViews?batchViews.scoped.get(material.ref):this.scopedMaterial(material.ref,scope)?.members;
+      if(!members)return [];
       const selected=active??record;
       if(fastOwnerMembership)return [selected];
-      if(batchViews&&!batchViews.heads.has(material.ref))batchViews.heads.set(material.ref,this.materialHead(material,scope));
+      if(batchViews&&!batchViews.heads.has(material.ref))batchViews.heads.set(material.ref,this.materialHead(material,scope,members));
       const head=batchViews?batchViews.heads.get(material.ref):this.materialHead(material,scope);
       return [head?this.materialCard(material,head,undefined,selected)??selected:selected];
     });
     const captureRecords=fastOwnerMembership
       ?(ids.length?(this.store.db.prepare('SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?)) AND fingerprint IS NOT NULL AND deleted_at IS NULL').all(JSON.stringify(ids)) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
       :metadataOnly?scopeRecords(this.store,ids):this.store.evidence(ids);
-    const records=[...captureRecords,...materialRecords,...(this.files?.evidence(ids,metadataOnly)??[])];
+    const chunks=parts?parts.files.filter(record=>selectedIds!.has(record.id)):this.files?.evidence(ids,metadataOnly)??[];
+    const records=[...captureRecords,...materialRecords,...chunks];
     if(fastOwnerMembership)return records;
     const contexts=metadataOnly?undefined:this.materials?.contextsForEvidence(records);
     return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})})).filter(record=>{
       if(!withinEvidenceScope(record,scope))return false;if(includeHistorical)return true;
-      const file=this.files?.fileForRead(record.id);if(file)return Boolean(this.files!.readableFile(record.id));
+      const file=!batchViews?.nonFiles?.has(record.id)&&this.files?.fileForRead(record.id);if(file)return Boolean(this.files!.readableFile(record.id));
       const p=record.provenance;return !this.isSourceTombstoned(p?.sourceId,p?.externalId);
     });
   }
@@ -307,6 +327,73 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     this.assertOpen();
     this.assertMemoryDisclosure(cards,policy);
   }
+  /** The topic directory intersects three independent reads: live expansion,
+   * strict Memory disclosure, and (for navigation) owner archive membership.
+   * There is no await or reuse of authority outside this synchronous pass. */
+  topicInputs(groups:readonly string[][],scope?:Range):ReadonlyMap<string,Memory>{
+    this.assertOpen();
+    const result=new Map<string,Memory>();
+    if(!groups.length)return result;
+    // An omitted scope is a direct host read. An empty scope still needs the
+    // archive's current validity window and exactly one original for each link.
+    const cards=this.memories.getMany(groups.flat(),{...scope,status:'published',excludeWithdrawn:true,includeHistory:scope===undefined});
+    const eligible=groups.filter(group=>group.every(id=>{
+      const card=cards.get(id);
+      return card?.status==='published'&&!card.supersededBy;
+    }));
+    const revoked=this.memorySourceRevokedIds([...new Set(eligible.flat())]);
+    const ids=[...new Set(eligible.filter(group=>group.every(id=>!revoked.has(id))).flat())];
+    if(!ids.length)return result;
+    return this.withReadMetadata(()=>{
+      const links=this.memoryDependencyIds(ids);
+      const originals=[...new Set([...links.values()].flat())];
+      const batch=this.topicLineageBatch(ids.map(id=>cards.get(id)!),originals);
+      // Scoped archive membership must not borrow the unscoped live view.
+      const views=scope&&EvidenceReader.isEmptyRange(scope)?batch.batchViews:undefined;
+      const membership=scope&&this.memoryOriginalsInScope(originals,scope,true,views);
+      const policy=defaultEvidenceExposurePolicy;
+      for(const id of ids){
+        const card=cards.get(id)!,dependencies=links.get(id);
+        if(!dependencies?.length||membership&&!dependencies.every(id=>membership.get(id)===1))continue;
+        const lineage=this.memoryLineage(card,dependencies);
+        try{
+          if(!this.memoryLineageVisible(card,lineage,{},false,{policy,operation:'expand'},false,batch)||
+             !this.memoryLineageVisible(card,lineage,{},false,{policy,operation:'memory'},true,batch))continue;
+          // Expansion normally returns the canonical proof unchanged. A
+          // release projection must never pass as the original pinned body.
+          if(card.evidence.some(e=>e.originalAvailable===false||batch.receipts.has(e.id))&&
+            !isDeepStrictEqual(card,memoryWithOriginalAvailability(this.store,card)))continue;
+          result.set(id,card);
+        }catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
+      }
+      return result;
+    });
+  }
+
+  private topicLineageBatch(cards:Memory[],dependencies:string[]){
+    const anchors=[...new Set(cards.flatMap(card=>card.evidenceIds))];
+    const proofs=this.memories.lineageEvidence(anchors,dependencies);
+    const ids=new Set([...dependencies,...anchors]);
+    for(const card of cards)for(const reference of card.evidence)ids.add(reference.id);
+    const receipts=new Set(this.store.db.prepare('SELECT id FROM memory_provider_evidence_revocations WHERE id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify([...ids])).map(row=>String(row.id)));
+    const captures=new Map(scopeRecords(this.store,dependencies).map(record=>[record.id,record]));
+    const batchViews:EvidenceBatchViews={
+      parts:proofs.parts,captures,scoped:new Map(),heads:new Map(),sourceKinds:new Map(),membersAllowed:new Map(),
+      nonFiles:this.files?.nonFileEvidenceIds([...ids]),
+      currentMaterials:this.materials?.currentEvidenceIds(proofs.parts.materials.map(m=>m.id)),
+    };
+    // Keep scopeRecord's precedence over Material and file representations.
+    // The archive still counts *all* representations to reject ambiguity.
+    const metadata=new Map(captures);
+    const refs=dependencies.filter(id=>!captures.has(id)).map(id=>formatEvidenceRef('capture',id));
+    for(const record of this.readEvidence(refs,{},false,batchViews,'metadata')){
+      if(!metadata.has(record.id))metadata.set(record.id,record);
+    }
+    return {...memoryLineageBatch(),batchViews,proofs,metadata,receipts,current:proofs.current,ancestors:proofs.ancestors,
+      allowed:new Map<CaptureRecord,Map<EvidenceOperation,boolean>>(),fingerprints:new Map<CaptureRecord,string>()};
+  }
+
   private hasMaterialSource(record:CaptureRecord,scope:Range,authored:ReadonlySet<string>){
     if(authored.has(record.id)||this.sourceItemMaterial(record,scope)||record.provenance?.document?.coding)return true;
     const sourceId=record.provenance?.sourceId;
@@ -429,6 +516,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   }
   private memorySourceRevokedIds(ids:readonly string[]){
     if(!ids.length)return new Set<string>();
+    // Avoid walking every evidence link if no registered source can revoke
+    // a card. This is a live read, in the same snapshot as the bulk check.
+    if(ids.length>100&&this.store.db.isTransaction&&!this.store.db.prepare(`SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL
+      AND (json_extract(config_json,'$.enabled')=0 OR json_extract(config_json,'$.retention')='reference') LIMIT 1`).get())return new Set<string>();
     // A source's saved grant is itself a write-time mark. Archive reads stay
     // available to the owner when a source is paused.
     return new Set(this.store.db.prepare(`SELECT DISTINCT d.owner_id AS memory_id FROM json_each(?) wanted
@@ -479,7 +570,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         ?(this.memoryCategoryMembers?.()??{personIds:new Set<string>(),matterEvidenceIds:new Set<string>()})
         :undefined;
       if(category==='people'&&members!.personIds.size===0||category==='matters'&&members!.matterEvidenceIds.size===0)return empty();
-      const batchViews={scoped:new Map<string,boolean>(),heads:new Map<string,CaptureRecord|undefined>()};
+      const batchViews={scoped:new Map<string,MaterialMember[]|undefined>(),heads:new Map<string,CaptureRecord|undefined>()};
       const originalsCache=new Map<string,number>();
       const declarationCache={sources:new Map<string,boolean>(),intact:new Map<string,boolean>()};
       const items:Memory[]=[];
@@ -665,13 +756,26 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       batch?.current.set(id,current);
       return current||allowPausedSource&&Boolean(readableFile(id));
     };
-    const captureAllowed=(record:CaptureRecord,operation=exposure.operation,metadataOnly=false)=>
-      this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
-    const anchors=allowPausedSource?this.memories.readEvidence(lineage.evidenceIds):this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
+    const captureAllowed=(record:CaptureRecord,operation=exposure.operation,metadataOnly=false)=>{
+      if(!batch?.allowed||metadataOnly)return this.captureExposure(record,operation,exposure.policy,'capture',metadataOnly,materialAccess,allowPausedSource);
+      let checks=batch.allowed.get(record);
+      if(!checks)batch.allowed.set(record,checks=new Map());
+      if(!checks.has(operation))checks.set(operation,this.captureExposure(record,operation,exposure.policy,'capture',false,materialAccess,allowPausedSource,batch.batchViews));
+      return checks.get(operation)!;
+    };
+    const proofs=batch?.proofs;
+    let anchors:ReturnType<MemoryStore['readEvidenceIfCurrent']>;
+    if(allowPausedSource)anchors=this.memories.readEvidence(lineage.evidenceIds);
+    else if(proofs&&!lineage.evidenceIds.some(id=>proofs.ambiguous.has(id))){
+      // A missing record may have a release receipt. A returned stale record
+      // must be rejected, exactly as in readEvidenceIfCurrent.
+      if(lineage.evidenceIds.some(id=>proofs.current.get(id)===false))return false;
+      anchors=lineage.evidenceIds.flatMap(id=>proofs.byId.get(id)??[]);
+    }else anchors=this.memories.readEvidenceIfCurrent(lineage.evidenceIds);
     if(!anchors||lineage.evidenceIds.some(id=>!anchors.some(anchor=>anchor.id===id)&&!retained(id))||anchors.some(anchor=>anchor.privacy.excluded))return false;
-    if(lineage.evidence.some(proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof):!retained(proof.id);}))return false;
+    if(lineage.evidence.some(proof=>{const anchor=anchors.find(value=>value.id===proof.id);return anchor?(strictProof||allowPausedSource||anchor.provenance?.uri?.startsWith('material:'))&&!memoryEvidenceProofMatches(anchor,proof,batch?.fingerprints):!retained(proof.id);}))return false;
     const materialAncestors=new Set<string>();
-    for(const id of lineage.evidenceIds){const release=releasedMemoryOriginal(this.store,id);if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);}
+    for(const id of lineage.evidenceIds){if(batch?.receipts&&!batch.receipts.has(id))continue;const release=releasedMemoryOriginal(this.store,id);if(release?.materialId)for(const original of release.identity.origins)materialAncestors.add(original);}
     for(const anchor of anchors){
       if(allowPausedSource&&!currentEvidence(anchor.id)||!captureAllowed(anchor))return false;
       // readEvidenceIfCurrent checked this exact canonical record already.
@@ -685,9 +789,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const direct=new Set(lineage.evidenceIds);
     for(const id of ids){
       // Raw lineage checks do not load the archived JSON/text/image payload.
-      const record=scopeRecord(this.store,id)??this.readEvidence([formatEvidenceRef('capture',id)],scope,allowPausedSource,batch?.batchViews,'metadata')[0];
+      const record=batch?.metadata?batch.metadata.get(id):scopeRecord(this.store,id)??this.readEvidence([formatEvidenceRef('capture',id)],scope,allowPausedSource,batch?.batchViews,'metadata')[0];
       if(!record){if(retained(id,!direct.has(id)&&materialAncestors.has(id)?'material':undefined))continue;return false;}
-      if(record.privacy.excluded||!withinEvidenceScope(record,scope)||!currentEvidence(id)||!fileAttachmentAvailable(this.store,id,true))return false;
+      if(record.privacy.excluded||!withinEvidenceScope(record,scope)||!currentEvidence(id))return false;
+      if(!batch?.batchViews.nonFiles?.has(id)&&!fileAttachmentAvailable(this.store,id,true))return false;
       const p=record.provenance;
       if(this.isSourceTombstoned(p?.sourceId,p?.externalId)&&!readableFile(id))return false;
       if(direct.has(id)||!materialAncestors.has(id)){
@@ -697,7 +802,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       }else{
         // Source-wide policy still applies to every ancestor; raw-representation
         // denials do not revoke its separately permitted canonical Material.
-        const sourceKind=p?.document?.coding?'coding-agent':this.sourceKind(p?.sourceId,record.source);
+        const sourceKind=p?.document?.coding?'coding-agent':this.sourceKind(p?.sourceId,record.source,batch?.batchViews.sourceKinds);
         if(!exposure.policy.allows({sourceKind,sourceId:p?.sourceId,deviceId:record.deviceId,representation:'material',operation:exposure.operation,phase:'complete'}))return false;
       }
     }
@@ -986,13 +1091,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     return this.context(this.evidenceById(this.sources.history(sourceId,externalId).map(i=>i.captureId),args));
   }
   /** A formal material is visible only when every original member remains in scope. */
-  private scopedMaterial(ref:string,scope:Range):{material:MaterialRecord;members:MaterialMember[]}|undefined {
+  private scopedMaterial(ref:string,scope:Range,captures?:ReadonlyMap<string,CaptureRecord>):{material:MaterialRecord;members:MaterialMember[]}|undefined {
     const material=this.materials?.get(ref);if(!material)return;
     if(scope.sourceId&&material.origin.sourceId!==scope.sourceId)return;
     if(scope.sourceIds!==undefined&&!scope.sourceIds.includes(material.origin.sourceId))return;
     // Material source IDs are logical identities. Screen/state/authored records
     // need not carry the same ID in capture provenance.
-    const archiveMember=this.materials!.members(material.ref,{limit:1}).items[0];
+    const firstPage=this.materials!.members(material.ref,{limit:200});
+    const archiveMember=firstPage.items[0];
     if(material.memberCount===1&&archiveMember?.kind==='archive'){
       if(scope.deviceId&&scope.deviceId!==material.origin.deviceId||scope.after&&(!material.origin.firstAt||Date.parse(material.origin.firstAt)<Date.parse(scope.after))||scope.before&&(!material.origin.lastAt||Date.parse(material.origin.lastAt)>=Date.parse(scope.before))||scope.collection==='activity'||scope.appId&&scope.appId!=='mote.material'||scope.source&&scope.source!=='message'||scope.ocrStatus)return;
       for(const key of ['provider','projectKey','repositoryKey','sessionId'] as const)if(scope[key]&&material.origin[key]!==scope[key])return;
@@ -1001,11 +1107,11 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const memberScope={...scope,sourceId:undefined,sourceIds:undefined};
     const members:MaterialMember[]=[];
     for(let offset=0;offset<material.memberCount;offset+=200){
-      const page=this.materials!.members(material.ref,{offset,limit:200});
+      const page=offset?this.materials!.members(material.ref,{offset,limit:200}):firstPage;
       for(const member of page.items){
         if(member.kind!=='capture')return;
         const id=evidenceRefId(member.ref,'capture');if(!id)return;
-        const record=scopeRecord(this.store,id);
+        const record=captures?.get(id)??scopeRecord(this.store,id);
         if(!record||!withinEvidenceScope(record,memberScope)||this.files?.fileForRead(id)&&!this.files.readableFile(id))return;
         const first=sourceContentTime(record),last=record.stateSeries?.samples.at(-1)?.at??first;
         if(scope.after&&Date.parse(first)<Date.parse(scope.after)||scope.before&&Date.parse(last)>=Date.parse(scope.before))return;
@@ -1060,9 +1166,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const originals=scoped.members.filter(member=>relevant.has(member.id)).map(member=>evidenceRefId(member.ref,'capture')).filter((id):id is string=>Boolean(id));
     return {...page,originalRefs:originals.slice(0,30).map(id=>formatEvidenceRef('capture',id)),originalRefsTotal:originals.length,originalRefsTruncated:originals.length>30};
   }
-  private sourceKind(sourceId:string|undefined,fallback:string){
+  private sourceKind(sourceId:string|undefined,fallback:string,kinds?:Map<string,string>){
     if(!sourceId)return fallback;
-    try{return this.sources.getSource(sourceId).kind;}catch{return fallback;}
+    const known=kinds?.get(sourceId);if(known)return known;
+    try{const kind=this.sources.getSource(sourceId).kind;kinds?.set(sourceId,kind);return kind;}catch{return fallback;}
   }
   private materialKind(material:MaterialRecord){
     const builtin=material.kind==='mote.screen-segment'?'screen':material.kind==='mote.coding-session'?'coding-agent':'material';
@@ -1316,12 +1423,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const currentContexts=new Map(ids.map((id,index)=>[id,contexts?.[index]&&attributionMetadata(attributionContextSchema.parse(contexts[index]))]));
     return receipt.members.every(member=>member.attribution===undefined||member.attribution===currentContexts.get(member.id));
   }
-  private materialMembersAvailable(material:MaterialRecord,metadataOnly=false,allowPausedSource=false):boolean {
+  private materialMembersAvailable(material:MaterialRecord,metadataOnly=false,allowPausedSource=false,members?:MaterialMember[]):boolean {
     if(!this.materials)return false;
     for(let offset=0;offset<material.memberCount;offset+=200){
-      const page=this.materials.members(material.ref,{offset,limit:200});
-      if(!page.items.length)return false;
-      for(const member of page.items){
+      const items=members?.length===material.memberCount?members.slice(offset,offset+200):this.materials.members(material.ref,{offset,limit:200}).items;
+      if(!items.length)return false;
+      for(const member of items){
         if(member.kind==='capture'){
           const id=evidenceRefId(member.ref,'capture');if(!id||!fileAttachmentAvailable(this.store,id,metadataOnly))return false;
           if(this.files?.fileForRead(id)&&!(allowPausedSource?this.files.retainedMemoryFile(id):this.files.readableFile(id)))return false;
@@ -1330,9 +1437,10 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     }
     return true;
   }
-  private captureExposure(record:CaptureRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,representation:EvidenceRepresentation='capture',metadataOnly=false,materialAccess?:Map<string,boolean>,allowPausedSource=false){
-    if(!fileAttachmentAvailable(this.store,record.id,metadataOnly))return false;
-    const fileId=this.files?.fileForRead(record.id);
+  private captureExposure(record:CaptureRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,representation:EvidenceRepresentation='capture',metadataOnly=false,materialAccess?:Map<string,boolean>,allowPausedSource=false,batch?:EvidenceBatchViews){
+    const nonFile=batch?.nonFiles?.has(record.id);
+    if(!nonFile&&!fileAttachmentAvailable(this.store,record.id,metadataOnly))return false;
+    const fileId=nonFile?undefined:this.files?.fileForRead(record.id);
     // An exact image id can name a retained immutable historical original.
     // This does not admit historical files into discovery or redirect to the
     // latest version; the existing source/retention authority still decides.
@@ -1345,12 +1453,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       // Coding append keeps unchanged prefix anchors active across revisions.
       if(!material)return false;
       const current=this.materials?.get(material.id);
-      if(!current||!this.materials?.isCurrentEvidence(record.id))return false;
+      if(!current||!batch?.currentMaterials?.has(record.id)&&!this.materials?.isCurrentEvidence(record.id))return false;
       // A single synchronous evidence read can share the current Material's
       // policy result. Each anchor still proves its own currentness.
       const key=JSON.stringify([current.ref,operation,metadataOnly,allowPausedSource]);
       const cached=materialAccess?.get(key);if(cached!==undefined)return cached;
-      const allowed=this.materialExposure(current,operation,policy,undefined,false,undefined,metadataOnly,allowPausedSource);
+      const allowed=this.materialExposure(current,operation,policy,undefined,false,undefined,metadataOnly,allowPausedSource,batch);
       materialAccess?.set(key,allowed);return allowed;
     }
     // A tombstone revokes model access to every historical revision of that
@@ -1380,12 +1488,14 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       original.provenance||material.kind!==`mote.${original.source}`)return;
     return original;
   }
-  private materialExposure(material:MaterialRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,required?:readonly string[],planning=false,selectionReady?:boolean,metadataOnly=false,allowPausedSource=false){
+  private materialExposure(material:MaterialRecord,operation:EvidenceOperation,policy:EvidenceExposurePolicy,required?:readonly string[],planning=false,selectionReady?:boolean,metadataOnly=false,allowPausedSource=false,batch?:EvidenceBatchViews){
     if(!this.derivedMaterialAllowed(material,policy))return false;
     // Reject a Coding projection that does not declare the current clean
     // dialogue contract before any model exposure.
     if(material.kind==='mote.coding-session'&&material.schemaVersion<CODING_DIALOGUE_SCHEMA_VERSION)return false;
-    if(!this.materialMembersAvailable(material,metadataOnly,allowPausedSource))return false;
+    const available=batch?.membersAllowed?.get(material.ref)??this.materialMembersAvailable(material,metadataOnly,allowPausedSource,batch?.scoped.get(material.ref));
+    batch?.membersAllowed?.set(material.ref,available);
+    if(!available)return false;
     if(!planning&&required&&!(selectionReady??this.materials?.input(material.ref,required)?.ready))return false;
     if(operation==='memory'&&this.sourceItemRecipes){
       const original=this.authoredMaterialOriginal(material,metadataOnly);
@@ -1458,16 +1568,19 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     if(anchor){const material=this.materials!.get(String(anchor.material_id));return material&&this.materials!.isCurrentEvidence(record.id)?material.ref:undefined;}
     return this.sourceItemMaterial(record,{})?.ref;
   }
-  private materialHead(material:MaterialRecord,scope:Range):CaptureRecord|undefined {
-    if(!this.materials||material.memberCount>101||!this.scopedMaterial(material.ref,scope))return;
+  private materialHead(material:MaterialRecord,scope:Range,scopedMembers?:MaterialMember[]):CaptureRecord|undefined {
+    if(!this.materials||material.memberCount>101)return;
+    const members=scopedMembers??this.scopedMaterial(material.ref,scope)?.members;
+    if(!members)return;
     try{
-      const head=this.sources.getItem(material.origin.sourceId,material.origin.externalId);
-      if(!head||head.deleted)return;
-      const members=this.materials.members(material.ref,{limit:200}).items;
+      // Only the current source identity is needed. Scope and provenance
+      // still come from the live capture, without opening its body or OCR.
+      const head=this.store.db.prepare("SELECT content_text AS captureId FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=? AND current=1").get(material.origin.sourceId,material.origin.externalId) as {captureId:string}|undefined;
+      if(!head)return;
       if(members.length!==material.memberCount||!members.some(member=>member.kind==='capture'&&evidenceRefId(member.ref,'capture')===head.captureId))return;
       for(const member of members){const id=member.kind==='capture'&&evidenceRefId(member.ref,'capture');if(!id||id!==head.captureId&&fileAttachmentParent(this.store,id)?.record.id!==head.captureId)return;}
       const record=scopeRecord(this.store,head.captureId,true);
-      return record&&withinEvidenceScope(record,scope)?record:undefined;
+      return record?.provenance&&withinEvidenceScope(record,scope)?record:undefined;
     }catch{return;}
   }
   private pickMaterialAnchor(material:MaterialRecord,query?:string,selected?:CaptureRecord):CaptureRecord|undefined {

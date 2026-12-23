@@ -68,4 +68,7 @@ export type Memory=z.infer<typeof memorySchema>;
 export type MemoryEvidence=z.infer<typeof memoryEvidenceSchema>;
 export type EvidenceRange={id:string;offset:number;length:number};
 /** Host validity and its update time can change without advancing a body revision. */
-export function memoryBodyDigest(memory:Memory):string{const {status:_,staleReason:__,updatedAt:___,...body}=memorySchema.parse(memory);return createHash('sha256').update(JSON.stringify(body)).digest('hex');}
+export function memoryBodyDigest(memory:Memory):string{return parsedMemoryBodyDigest(memorySchema.parse(memory));}
+/** For canonical records just returned by MemoryStore.getMany. Field order
+ * must come from memorySchema, never from the order of stored JSON keys. */
+export function parsedMemoryBodyDigest(memory:Memory):string{const {status:_,staleReason:__,updatedAt:___,...body}=memory;return createHash('sha256').update(JSON.stringify(body)).digest('hex');}

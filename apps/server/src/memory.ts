@@ -68,6 +68,8 @@ export const MEMORY_ADMISSION_PROMPT=PERSONAL_CONTEXT_POLICY+CODING_MEMORY_CONTR
 export const MEMORY_EXTRACTION_PROMPT=MEMORY_ADMISSION_PROMPT+'Inspect every supplied original segment and propose at most 8 useful, distinct memories (or return {"memories":[]}). Follow the host output contract with this shape: {"memories":[{"title":"concise title","statement":"contextual statement with inline [S01] or [record-uuid] citation","uncertainty":"limits or unknown outcomes","admission":{"layer":"memory","reason":"specific future use","scope":"context and limits","attribution":"user"},"evidence":[{"anchor":"S01"}]}]}. Omit evidenceIds so the host derives it from evidence. Prefer host segment anchors {"anchor":"S01"} when untrustedEvidence[*].anchoredText is supplied, or separate short exact {id,quote} substrings (omit offset/length so the host resolves them; preserve literal Unicode punctuation). For consolidation, also include relatedMemoryIds.';
 
 type MemoryRecord=CaptureRecord&{fileEvidence?:unknown};
+type EvidenceParts={materials:CaptureRecord[];files:CaptureRecord[]};
+type EvidenceReadOptions={metadataOnly?:boolean;collect?:(parts:EvidenceParts)=>void};
 export function memoryEvidenceFingerprint(record:MemoryRecord):string {
   // A processing container can change while the exact versioned chunk remains identical.
   // Dynamic read-time ambient context lives outside AttributionContext and never enters fingerprints.
@@ -107,7 +109,7 @@ export class MemoryStore {
   // Retain compiled handles only. Each guard still reads the current transaction.
   private materialEvidenceTableStatement?:StatementSync;
   private findMaterialEvidenceUris?:ReturnType<typeof prepareMaterialEvidenceUriLookup>;
-  constructor(public store:Store,public readEvidence:(ids:string[])=>MemoryRecord[]=ids=>store.evidence(ids),
+  constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>MemoryRecord[]=ids=>store.evidence(ids),
     private currentEvidence:(id:string)=>boolean=id=>store.isCurrentEvidence(id),
     private currentEvidenceBatch?:(ids:readonly string[])=>ReadonlySet<string>){
     let deletions:MemoryDeletions|undefined;
@@ -142,6 +144,33 @@ export class MemoryStore {
     const current=this.currentEvidenceBatch?.(records.map(record=>record.id)),materialUris=this.materialEvidenceUris(records);
     return records.every(record=>this.recordIsCurrent(record,current,materialUris))?records:undefined;
   }
+  /** Resolve independent proofs in one synchronous read. Only the cited anchors
+   * need bodies and attribution. Ancestors carry revocation, never a body grant. */
+  lineageEvidence(anchorIds:readonly string[],dependencyIds:readonly string[]){
+    const wanted=new Set(anchorIds);
+    const parts:EvidenceParts={materials:[],files:[]};
+    const collect=(rows:EvidenceParts)=>{
+      for(const record of rows.materials)parts.materials.push(record);
+      for(const record of rows.files)parts.files.push(record);
+    };
+    const anchors=this.readEvidence([...wanted],{collect});
+    const others=[...new Set(dependencyIds)].filter(id=>!wanted.has(id));
+    const records=others.length?[...anchors,...this.readEvidence(others,{metadataOnly:true,collect})]:anchors;
+    const live=this.currentEvidenceBatch?.(records.map(record=>record.id)),uris=this.materialEvidenceUris(records);
+    const current=new Map<string,boolean>(),byId=new Map<string,MemoryRecord>(),ambiguous=new Set<string>();
+    for(const record of records){
+      // isCurrentEvidence uses the first record. On overlapping identities
+      // keep readEvidenceIfCurrent's stricter all-representations check.
+      if(current.has(record.id)){ambiguous.add(record.id);continue;}
+      const ok=this.recordIsCurrent(record,live,uris);
+      current.set(record.id,ok);
+      if(ok&&wanted.has(record.id))byId.set(record.id,record);
+    }
+    for(const id of others)if(!current.has(id))current.set(id,false);
+    const formal=anchors.filter(record=>formalMaterialUri(record)!==undefined);
+    const ancestors=this.evidenceParents(formal.map(record=>record.id),anchors);
+    return {byId,ambiguous,current,ancestors,parts};
+  }
   private materialEvidenceUris(records:readonly MemoryRecord[]):ReadonlyMap<string,string> {
     const ids=records.filter(record=>formalMaterialUri(record)!==undefined).map(record=>record.id);
     if(!ids.length||!(this.materialEvidenceTableStatement??=this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'")).get())return new Map();
@@ -163,12 +192,16 @@ export class MemoryStore {
   }
   dependencyIds(id:string):string[]{return this.dependenciesByEvidence([id]).get(id)!;}
   dependenciesByEvidence(ids:readonly string[]):Map<string,string[]> {
-    const selected=[...new Set(ids)],parents=new Map(selected.map(id=>[id,new Set([id])]));
+    const selected=[...new Set(ids)];
+    return selected.length?this.evidenceParents(selected,this.readEvidence(selected)):new Map();
+  }
+  private evidenceParents(selected:string[],records:MemoryRecord[]):Map<string,string[]> {
+    const parents=new Map(selected.map(id=>[id,new Set([id])]));
     if(!selected.length)return new Map();
     // The canonical reader batches Material metadata within one read. Use the
     // same first record as a single-ID lookup when representations overlap.
     const seen=new Set<string>();
-    for(const record of this.readEvidence(selected)){
+    for(const record of records){
       const values=parents.get(record.id);
       if(!values||seen.has(record.id))continue;
       seen.add(record.id);
@@ -337,11 +370,11 @@ export class MemoryStore {
     const cards=new Map<string,Memory>();
     if(!ids.length)return cards;
     const {conditions,values}=filter?this.buildPageQuery(filter):{conditions:[],values:[]};
-    const rows=this.store.db.prepare(`SELECT memories.json FROM json_each(?) wanted CROSS JOIN memories ON memories.id=wanted.value
-      ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).all(JSON.stringify([...new Set(ids)]),...values);
+    const rows=this.store.db.prepare(`SELECT memories.id,memories.json FROM json_each(?) wanted CROSS JOIN memories ON memories.id=wanted.value
+      ${conditions.length?'WHERE '+conditions.join(' AND '):''}`).iterate(JSON.stringify([...new Set(ids)]),...values);
     for(const row of rows){
       const card=memorySchema.parse(JSON.parse(String(row.json)));
-      cards.set(card.id,card);
+      if(card.id===row.id)cards.set(card.id,card);
     }
     return cards;
   }
@@ -627,9 +660,14 @@ export function openMemoryRecords(store:Store,readEvidence?:ConstructorParameter
  * projections can attach context, but do not replace an anchor's identity. */
 export function openEvidenceMemoryRecords(store:Store,materials?:MaterialStore,files?:FileStore){
   const currentCapture=(id:string)=>files?.readableFile(id)===id||store.isCurrentEvidence(id);
-  return openMemoryRecords(store,ids=>{
+  return openMemoryRecords(store,(ids,{metadataOnly=false,collect}={})=>{
     const read=()=>{
-      const records=[...store.evidence(ids),...(materials?.evidence(ids)??[]),...(files?.evidence(ids)??[])],contexts=materials?.contextsForEvidence(records);
+      const captures=metadataOnly?store.evidenceMetadata(ids):store.evidence(ids);
+      const formal=materials?.evidence(ids,false,metadataOnly)??[],chunks=files?.evidence(ids,metadataOnly)??[];
+      collect?.({materials:formal,files:chunks});
+      const records=[...captures,...formal,...chunks];
+      if(metadataOnly)return records;
+      const contexts=materials?.contextsForEvidence(records);
       return records.map((record,index)=>({...record,...(contexts?{attributionContext:contexts[index]}:{})}));
     };
     return materials?materials.withReadMetadata(read):read();

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { hasMaterialsSchema, MATERIAL_ANCHOR_OWNER, MATERIAL_ANCHOR_ROLE } from '../unified-storage.js';
 
 export interface AssistantCardSummary {
   id: string;
@@ -8,6 +9,7 @@ export interface AssistantCardSummary {
   excerpt: string;
   createdAt: string;
   resolvedAt: string | null;
+  evidenceIds?: string[];
 }
 
 interface EvidenceBody {
@@ -29,6 +31,7 @@ export function hiddenDependencies(
   owners: Array<{ id: string; version?: string; body: EvidenceBody }>,
   excluded: ReadonlySet<string>,
   visibleClauses: string[],
+  lineage?: Map<string, Set<string>>,
 ): Set<string> {
   const hidden = new Set<string>();
   if (!owners.length) return hidden;
@@ -36,8 +39,13 @@ export function hiddenDependencies(
     id, version, refs: [...(body.evidenceIds ?? []), ...(body.evidence ?? []).flatMap(e => e.id ? [e.id] : [])],
     sources: body.sourceContextDependencies?.map(pin => pin.sourceId) ?? [],
   }));
+  // Drive each indexed lookup from the small set of roots or recursive frontier.
+  // Otherwise SQLite can scan every memory link for every dependency.
+  const materials = hasMaterialsSchema(db);
+  const chunks = db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('item_chunks','item_outputs')").get()?.n === 2;
+  const member = materials ? 'coalesce(link.target_id, d.target)' : 'd.target';
   const rows = db.prepare(`
-    WITH RECURSIVE roots AS (
+    WITH RECURSIVE roots AS MATERIALIZED (
       SELECT value->>'id' AS id, value->>'version' AS version, value->'refs' AS refs, value->'sources' AS sources
       FROM json_each(?)
     ), deps(owner, type, target) AS (
@@ -46,14 +54,12 @@ export function hiddenDependencies(
       SELECT r.id, 'source', j.value FROM roots r, json_each(r.sources) j
       UNION
       SELECT r.id, e.target_type, e.target_id FROM roots r
-      JOIN evidence_links e ON e.owner_id=r.id AND (
-        (r.version IS NULL AND e.owner_type='memory') OR
-        (r.version IS NOT NULL AND e.owner_type='assistant_card'
-          AND e.role IN ('evidence:'||r.version,'context:'||r.version,'evidence','context'))
-      )
+      CROSS JOIN evidence_links e ON e.owner_id=r.id
+        AND e.owner_type=CASE WHEN r.version IS NULL THEN 'memory' ELSE 'assistant_card' END
+        AND (r.version IS NULL OR e.role IN ('evidence:'||r.version,'context:'||r.version,'evidence','context'))
       UNION
       SELECT d.owner, e.target_type, e.target_id FROM deps d
-      JOIN evidence_links e ON e.owner_type='memory' AND e.owner_id=d.target
+      CROSS JOIN evidence_links e ON e.owner_type='memory' AND e.owner_id=d.target
       WHERE d.type IN ('item','memory')
       UNION
       SELECT d.owner, 'item', j.value FROM deps d JOIN memories m ON m.id=d.target
@@ -68,7 +74,14 @@ export function hiddenDependencies(
       CASE WHEN items.id IS NOT NULL AND ${visibleClauses.join(' AND ')} THEN 1 ELSE 0 END AS visible,
       m.json AS memory
     FROM deps d
-    LEFT JOIN items ON items.id=d.target
+    ${materials ? `LEFT JOIN material_state anchor ON d.type='item' AND anchor.id='me:'||d.target
+      AND anchor.kind='material_evidence' AND anchor.current=1
+    LEFT JOIN evidence_links link ON link.owner_type='${MATERIAL_ANCHOR_OWNER}' AND link.owner_id=anchor.content_text
+      AND link.target_type='item' AND link.role='${MATERIAL_ANCHOR_ROLE}'` : ''}
+    ${chunks ? `LEFT JOIN item_chunks chunk ON d.type='item' AND chunk.id=${member}
+    LEFT JOIN item_outputs artifact ON artifact.id=json_extract(chunk.metadata_json,'$.artifact_id')
+      AND artifact.kind='file_artifact' AND artifact.item_id=chunk.item_id AND artifact.current=1` : ''}
+    LEFT JOIN items ON items.id=${chunks ? `CASE WHEN chunk.id IS NOT NULL THEN artifact.item_id ELSE ${member} END` : member}
     LEFT JOIN memories m ON m.id=d.target
   `).all(JSON.stringify(roots)) as Array<{
     owner: string; target: string; type: string; source_id: string; device_id: string;
@@ -83,6 +96,11 @@ export function hiddenDependencies(
     for (const source of sources) allowed.add(String(source.id));
   }
   for (const row of rows) {
+    if (lineage && row.type !== 'source') {
+      let ids = lineage.get(row.owner);
+      if (!ids) lineage.set(row.owner, ids = new Set());
+      ids.add(row.target);
+    }
     if (row.type === 'source') {
       if (excluded.has(row.target) || !allowed.has(row.target)) hidden.add(row.owner);
     } else if (row.memory) {
@@ -116,7 +134,7 @@ export function readAssistantCards(
     )
     SELECT * FROM current WHERE (createdAt>=? AND createdAt<?) OR (resolvedAt>=? AND resolvedAt<?)
     ORDER BY createdAt,id
-  `).all(after, before, after, before) as Array<Omit<AssistantCardSummary, 'title' | 'excerpt'> & { version: string; json: string }>;
+  `).all(after, before, after, before) as Array<Omit<AssistantCardSummary, 'title' | 'excerpt' | 'evidenceIds'> & { version: string; json: string }>;
   const candidates = rows.flatMap(({ json, version, ...card }) => {
     try {
       const body = JSON.parse(json);
@@ -127,6 +145,9 @@ export function readAssistantCards(
       } }];
     } catch { return []; }
   });
-  const hidden = hiddenDependencies(db, candidates, excluded, visibleClauses);
-  return candidates.flatMap(({ card }) => hidden.has(card.id) ? [] : [card]);
+  const lineage = new Map<string, Set<string>>();
+  const hidden = hiddenDependencies(db, candidates, excluded, visibleClauses, lineage);
+  return candidates.flatMap(({ card }) => hidden.has(card.id) ? [] : [{
+    ...card, evidenceIds: [...(lineage.get(card.id) ?? [])],
+  }]);
 }

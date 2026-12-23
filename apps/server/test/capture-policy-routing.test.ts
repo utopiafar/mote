@@ -390,9 +390,9 @@ test('installImageSchema drops legacy image_inputs table and records app_id/plat
   installImageSchema(store);
   assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_inputs'").get(), undefined);
   const now = new Date().toISOString();
-  store.db.prepare(`INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-    'cap-image-upgrade-1', 'dev-upgrade-1', now, now,
+  store.db.prepare(`INSERT INTO items(id, device_id, kind, modality, occurred_at, created_at, updated_at, payload_json, fingerprint, asset_hash, mime, index_status)
+    VALUES(?, ?, 'capture', 'blob', ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    'cap-image-upgrade-1', 'dev-upgrade-1', now, now, now,
     JSON.stringify({ appId: 'com.example.App', platform: 'macos' }),
     'fp-image-upgrade-1', 'hash-image-upgrade-1', 'image/png', 'pending',
   );

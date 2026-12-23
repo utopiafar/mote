@@ -75,7 +75,11 @@ test('app.close preserves 180 model waits, queues, retry deadlines and explicit 
  const f=await fixture(t,[{id:'fixture.audio',name:'Generated model wait',version:'1',stage:'extract',serviceKind:'asr',localOnly:true,managedModel:'dialogue',mediaTypes:['audio/'],async process(){calls++;return transcript;}}]);
  const node=await f.start();node.featureRoutes.stop();await configure(node,{audioProcessor:'fixture.audio'});const missing:string[]=[];
  for(let i=0;i<180;i++)missing.push(await upload(node,`missing-${i}.wav`));
- while(node.processing.prepare().length)await node.executor.tick();
+ // Admission is asynchronous. Polling tick in a microtask loop starves the
+ // file workers and timers. Finish each admission batch before selecting more.
+ for(let batch=node.processing.prepare();batch.length;batch=node.processing.prepare()){
+  await node.executor.drain(batch);
+ }
  assert.equal(calls,0);for(const id of missing){assert.equal(fileStep(node,id).state,'blocked');assert.equal(fileStep(node,id).error,'model_missing');assert.equal(fileStep(node,id).attempts,0);}
  const queued=await upload(node,'queued.txt','text/plain'),backoff=await upload(node,'backoff.wav'),failed=await upload(node,'failed.wav'),cancelled=await upload(node,'cancelled.wav');node.processing.prepare();
  const retry=fileStep(node,backoff),deadline=Date.now()+3600000;

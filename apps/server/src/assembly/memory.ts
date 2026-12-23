@@ -28,7 +28,7 @@ import type {MaterialStore} from '../materials.js';
 import type {FileStore} from '../files.js';
 import type {MaterialMemoryWork} from '../material-memory-work.js';
 import type {SourcePipelineRuntime} from '../source-pipelines.js';
-import type {MemoryInputAccess,MemoryRead} from '../evidence-read-ports.js';
+import type {MemoryInputAccess} from '../evidence-read-ports.js';
 import type {ContextTreeRegistry} from '../context-trees.js';
 import {openEvidenceMemoryRecords,queryWithMemoryValidationFeedback,type MemoryStore} from '../memory.js';
 import type {ConversationRepository as Conversations,OwnerQuestionsPort} from '../plugins/central-contracts.js';
@@ -50,7 +50,7 @@ import {createMemoryPhasePipeline,type MemoryPhasePipelineOptions,type MemoryPha
 import {projectMemoryLifecycleSettings,storedMemoryLifecycleSettings,type LifecycleExtension} from '../memory-lifecycle.js';
 import {createMemoryLifecycleService} from '../plugins/memory-lifecycle-service.js';
 import type {InsightRuns} from '../insight-runs.js';
-import {AutomaticTopics} from '../automatic-topics.js';
+import {AutomaticTopics,type TopicMemoryRead} from '../automatic-topics.js';
 import {MemoryTopicsHost} from '../memory-topics-host.js';
 import {createMemoryBindingControl,type MemoryBindingControlPlatform} from '../plugins/memory-binding-control.js';
 import type {MemoryTopics} from '../plugins/central-contracts.js';
@@ -115,7 +115,7 @@ export interface MemoryRuntimeDependencies {
   readonly materialMemoryWork:MaterialMemoryWork;
   readonly sourcePipelines:SourcePipelineRuntime;
   readonly inputReader:MemoryInputAccess;
-  readonly memoryRead:Pick<MemoryRead,'memoryAsync'|'assertMemoryReadable'>;
+  readonly memoryRead:TopicMemoryRead;
   readonly contextTrees:ContextTreeRegistry;
   readonly memoryStrategies:MemoryStrategies;
   readonly memoryRecipeSettings:MemoryRecipeSettings;
@@ -245,11 +245,7 @@ export function memoryRuntime(dependencies:MemoryRuntimeDependencies){
   const lifecycle=memoryLifecycleService.lifecycle,working=memoryLifecycleService.working;
   memoryBindingControl.start();
   const memoryControl=memoryBindingControl.control;
-  const automaticTopics=new AutomaticTopics(store,{
-    memories:{get:id=>memories.get(id)},
-    memoryAsync:(...args)=>memoryRead.memoryAsync(...args),
-    assertMemoryReadable:(...args)=>memoryRead.assertMemoryReadable(...args),
-  });
+  const automaticTopics=new AutomaticTopics(store,memoryRead);
   contextTrees.attachAutomatic(automaticTopics,{store,canPublish:dependencies.topicsCanPublish});
   let memoryTopics!:MemoryTopicsHost;
   try{

@@ -1,3 +1,4 @@
+import {installTopicProbes} from './fixtures/topic-storage.js';
 import {rejectSqliteWrites} from './fixtures/sqlite-writer.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,7 +14,7 @@ const at='2026-10-01T10:00:00.000Z';
 async function fixture(t:TestContext){
  const dataDir=mkdtempSync(join(tmpdir(),'mote-auto-topics-'));
  const config:ConfigurationPlatformOptions={path:(dataDir)+'/mote.yaml',privateCredential:{token:'generated-topics-owner-token-1234567890',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}};
- const start=async()=>{const n=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No real model');},close:async()=>{}}});await n.app.ready();return n;};
+ const start=async()=>{const n=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No real model');},close:async()=>{}}});await n.app.ready();installTopicProbes(n.store);return n;};
  let n=await start();const headers={authorization:'Bearer '+config.privateCredential!.token};
  t.after(async()=>{await n.app.close();rmSync(dataDir,{recursive:true,force:true});});
  const seed=async(text:string)=>{const id=randomUUID();assert.equal((await n.app.inject({method:'POST',url:'/api/notes',headers,payload:{id,deviceId:'fixture',deviceName:'Generated',platform:'android',capturedAt:at,text}})).statusCode,201);
@@ -152,14 +153,140 @@ test('classifier removal during asynchronous directory read cannot publish its o
 test('topic payloads have exact byte accounting and a failed replacement preserves the previous visible head',async t=>{
  const f=await fixture(t),a=await f.seed('Synthetic quota input');
  const classifier={id:'fixture',version:'1',classify:async()=>output([a.id])};f.n.featureServices.contextTrees.automatic!.register(classifier);
- const input={operationId:'quota-original',classifierId:'fixture',memoryIds:[a.id]};await f.n.featureServices.contextTrees.automatic!.classify(input,authority());
+ const input={operationId:'quota-original',classifierId:'fixture',memoryIds:[a.id]};
+ const beforeQueue=f.n.store.tableBytes('pipeline_work_queue'),beforeHeads=f.n.store.tableBytes('memory_control_state');
+ await f.n.featureServices.contextTrees.automatic!.classify(input,authority());
  const original=await f.n.featureServices.contextTrees.automatic!.trees(),row=f.n.store.db.prepare('SELECT json FROM context_topic_batches').get()!;
  f.n.store.stats();
- assert.equal(f.n.store.tableBytes('context_topic_batches'),Buffer.byteLength(String(row.json))+Buffer.byteLength(input.operationId)+128);
+ // The unified queue meters the payload. Its head meters the operation ID and empty metadata object.
+ assert.equal(f.n.store.tableBytes('pipeline_work_queue')-beforeQueue,Buffer.byteLength(String(row.json))+128);
+ assert.equal(f.n.store.tableBytes('memory_control_state')-beforeHeads,Buffer.byteLength(input.operationId)+Buffer.byteLength('{}')+128);
  for(let index=0;index<12;index++){const response=await f.n.app.inject({method:'POST',url:'/api/notes',headers:f.headers,payload:{id:randomUUID(),deviceId:'fixture-padding',deviceName:'Generated quota filler',platform:'android',capturedAt:at,text:'Synthetic quota padding '.repeat(4000)}});assert.equal(response.statusCode,201,response.body);}
- await f.restart();const recover=rejectSqliteWrites(f.n.store,'context_topic_batches');f.n.featureServices.contextTrees.automatic!.register(classifier);
+ await f.restart();const recover=rejectSqliteWrites(f.n.store,'pipeline_work_queue');f.n.featureServices.contextTrees.automatic!.register(classifier);
  await assert.rejects(f.n.featureServices.contextTrees.automatic!.classify({...input,operationId:'quota-replacement'},authority()),/Generated SQLite write failure/);recover();
  assert.deepEqual(await f.n.featureServices.contextTrees.automatic!.trees(),original);
  assert.equal(f.n.store.db.prepare('SELECT count(*) n FROM context_topic_batches').get()!.n,1);
  assert.equal(f.n.store.db.prepare('SELECT operation_id FROM context_topic_heads').get()!.operation_id,input.operationId);
+});
+
+test('catalog reads unique current dependencies in bulk, including unassigned and shared inputs',async t=>{
+ const f=await fixture(t),topics=f.n.contextTrees.automatic!,db=f.n.store.db;
+ const shared=await f.seed('Generated shared background'),members=[];
+ for(let i=0;i<12;i++)members.push(await f.seed('Generated member '+i));
+ const expired=members[0]!,stale=members[1]!,changed=members[2]!;
+ // This input was already outside the owner archive's validity window when
+ // classified. Its digest still matches, so a body-only check would leak it.
+ db.prepare("UPDATE memories SET valid_until=?,json=json_set(json,'$.validUntil',?) WHERE id=?").run('2000-01-01T00:00:00Z','2000-01-01T00:00:00Z',expired.id);
+ topics.register({id:'bulk',version:'1',classify:async({memories})=>{
+  const member=memories.find(m=>m.id!==shared.id)!;
+  return {trees:output([member.id]).trees.map(tree=>({...tree,label:member.title}))};
+ }});
+ for(const member of members)await topics.classify({operationId:randomUUID(),classifierId:'bulk',memoryIds:[shared.id,member.id]},authority());
+ db.prepare("UPDATE memories SET status='stale',json=json_set(json,'$.status','stale') WHERE id=?").run(stale.id);
+ db.prepare("UPDATE memories SET json=json_set(json,'$.statement','Generated replacement without version bump') WHERE id=?").run(changed.id);
+ const pages=t.mock.method(f.n.evidenceReader,'memoryPageAsync'),singles=t.mock.method(f.n.evidenceReader,'memoryAsync');
+ const cards=t.mock.method(f.n.memories,'getMany'),proofs=t.mock.method(f.n.memories,'lineageEvidence');
+ const statements:string[]=[],prepare=db.prepare.bind(db);
+ t.mock.method(db,'prepare',(sql:string)=>{
+  const statement=prepare(sql);
+  if(sql.includes("kind='topic_head'")||/FROM memories WHERE id=\?/.test(sql)){
+   for(const method of ['get','all','iterate'] as const){
+    const execute=statement[method].bind(statement);
+    Object.defineProperty(statement,method,{value:(...args:Parameters<typeof execute>)=>{statements.push(sql);return execute(...args);}});
+   }
+  }
+  return statement;
+ });
+ const directory=async(query='')=>(await f.api('/api/context-trees'+query)).items.filter((item:{id:string})=>item.id.startsWith('auto.'));
+ const trees=await directory(),labels=trees.map((tree:{label:string})=>tree.label).sort();
+ assert.deepEqual(labels,members.slice(3).flatMap(m=>[m.title,m.title]).sort());
+ assert.equal(cards.mock.callCount(),1);
+ assert.equal(proofs.mock.callCount(),1);
+ const [anchors]=proofs.mock.calls[0]!.arguments;
+ assert.equal(anchors.filter(id=>id===shared.evidenceIds[0]).length,1);
+ for(const hidden of [expired,stale])assert.ok(!anchors.includes(hidden.evidenceIds[0]!));
+ assert.equal(pages.mock.callCount(),0);
+ assert.equal(singles.mock.callCount(),0);
+ assert.equal(statements.filter(sql=>sql.includes("kind='topic_head'")).length,2,'one ordered read and one bulk head fence');
+ assert.equal(statements.filter(sql=>/FROM memories WHERE id=\?/.test(sql)).length,0);
+ assert.deepEqual(await directory('?deviceId=fixture'),trees);
+ assert.deepEqual(await directory('?deviceId=outside'),[]);
+ assert.equal(pages.mock.callCount(),0,'navigation also uses the bulk owner filter');
+ db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('true')),privacy_excluded=1 WHERE id=?").run(shared.evidenceIds[0]);
+ assert.deepEqual(await directory(),[],'a newly excluded unassigned input revokes every dependent label');
+ assert.equal((await f.n.app.inject({headers:f.headers,url:'/api/context-trees/'+trees[0].id+'/nodes/planning'})).statusCode,404);
+});
+
+test('a late permission change in a different batch invalidates earlier labels before return',async t=>{
+ const f=await fixture(t),topics=f.n.contextTrees.automatic!;
+ const a=await f.seed('Generated first input'),b=await f.seed('Generated second input');
+ topics.register({id:'fence',version:'1',classify:async({memories:[m]})=>({trees:output([m!.id]).trees.map(tree=>({...tree,label:m!.title}))})});
+ for(const memory of [a,b])await topics.classify({operationId:randomUUID(),classifierId:'fence',memoryIds:[memory.id]},authority());
+ const original=await topics.trees();assert.equal(original.length,4);
+ const first=original[0]!.label===a.title?a:b;
+ let calls=0;
+ const result=await topics.trees(async()=>{
+  if(++calls===4){
+   await Promise.resolve();
+   f.n.store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('true')),privacy_excluded=1 WHERE id=?").run(first.evidenceIds[0]);
+  }
+  return true;
+ });
+ assert.equal(calls,4,'two visibility passes per batch, independent of tree count');
+ assert.deepEqual(result,original.slice(2),'all batches are revalidated after the last asynchronous provider');
+ assert.deepEqual(await topics.trees(),result);
+});
+
+test('directory publication rechecks head replacement and exact original proof after asynchronous reads',async t=>{
+ const f=await fixture(t),topics=f.n.contextTrees.automatic!,db=f.n.store.db;
+ const a=await f.seed('Generated concurrent source'),b=await f.seed('Generated second original');
+ topics.register({id:'changes',version:'1',classify:async({memories:[m]})=>output([m!.id])});
+ for(const item of [a,b])await topics.classify({operationId:item.id,classifierId:'changes',memoryIds:[item.id]},authority());
+ assert.equal((await topics.trees()).length,4);
+ const reading=topics.trees();
+ db.prepare("UPDATE memory_control_state SET content_text='replaced' WHERE kind='topic_head' AND content_text=?").run(a.id);
+ db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.ocrText','Generated modified source') WHERE id=?").run(b.evidenceIds[0]);
+ assert.deepEqual(await reading,[],'an unchanged Memory fingerprint cannot authorize modified underlying evidence');
+ assert.deepEqual(await topics.trees(),[]);
+});
+
+test('shared IDs do not share dependency versions or external visibility across passes',async t=>{
+ const f=await fixture(t),registry=f.n.contextTrees,topics=registry.automatic!,reader=f.n.evidenceReader;
+ const shared=await f.seed('Generated shared versions'),a=await f.seed('Generated left member'),b=await f.seed('Generated right member');
+ topics.register({id:'versions',version:'1',classify:async({memories})=>output(memories.filter(m=>m.id!==shared.id).map(m=>m.id))});
+ const classify=(id:string)=>topics.classify({operationId:randomUUID(),classifierId:'versions',memoryIds:[shared.id,id]},authority());
+ await classify(a.id);
+ const old=await topics.trees();assert.equal(old.length,2);
+ f.n.store.db.prepare("UPDATE memories SET json=json_set(json,'$.version',?) WHERE id=?").run(shared.version+1,shared.id);
+ await classify(a.id);await classify(b.id);
+ const current=await topics.trees();assert.equal(current.length,4);
+ assert.ok(current.every(tree=>!old.some(previous=>previous.id===tree.id)));
+ const calls=new Map<string,number>();
+ const external=await registry.catalog({
+  memoryListStillPresent:(items,owner)=>reader.memoryListStillPresent(items,owner),
+  async memoryPageAsync(args,owner){
+   const id=args!.id!,n=(calls.get(id)??0)+1;calls.set(id,n);
+   assert.equal(owner,true);
+   if(id==='memory:'+shared.id&&n===2)return {items:[],nextCursor:null};
+   return reader.memoryPageAsync(args,owner);
+  },
+ });
+ assert.equal(calls.get('memory:'+shared.id),2,'a separate provider gets one check per ID in each pass');
+ assert.equal(external.items.some(tree=>tree.id.startsWith('auto.')),false);
+ assert.equal((await topics.trees()).length,4,'a provider decision must not affect another read');
+});
+
+test('removing an unassigned dependency from a stored batch cannot narrow its proof',async t=>{
+ const f=await fixture(t),topics=f.n.contextTrees.automatic!,db=f.n.store.db;
+ const member=await f.seed('Generated assigned input'),other=await f.seed('Generated unassigned input');
+ topics.register({id:'integrity',version:'1',classify:async()=>output([member.id])});
+ await topics.classify({operationId:'intact',classifierId:'integrity',memoryIds:[member.id]},authority());
+ const intact=await topics.trees();assert.equal(intact.length,2);
+ await topics.classify({operationId:'damaged',classifierId:'integrity',memoryIds:[member.id,other.id]},authority());
+ assert.equal((await topics.trees()).length,4);
+ const index=[member.id,other.id].sort().indexOf(other.id);
+ const changed=db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_remove(metadata_json,?) WHERE kind='topic_batch' AND item_id='damaged'")
+  .run('$.dependencies['+index+']');
+ assert.equal(changed.changes,1);
+ assert.deepEqual(await topics.trees(),intact);
 });

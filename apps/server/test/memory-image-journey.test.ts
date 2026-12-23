@@ -143,7 +143,7 @@ async function fixture(t:import('node:test').TestContext,scenario:Scenario){
  const startMemory=async()=>{const response=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers:{authorization:'Bearer '+token},payload:{evidenceIds:pin.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(response.statusCode,202,response.body);return String(response.json().id);};
  let jobId='';
  if(!scenario.deferJob){
-  if(scenario.automatic){node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);jobId=node.memoryPipeline.list()[0]?.id;assert.ok(jobId,'a fresh accepted image grants one automatic job');}
+  if(scenario.automatic){node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);jobId=node.memoryPipeline.list()[0]?.id;assert.ok(jobId,'a fresh accepted image grants one automatic job');}
   else jobId=await startMemory();
  }
  return {get node(){return node;},jobId,receipts,inputs,rawId,material,pin,grants,intake,startMemory,async restart(){await node.app.close();node=await buildApp(config,{backgroundWorker:false,createModelAgent});}};
@@ -194,7 +194,7 @@ test('open integration reads only its selected current visual Memory original th
  const memory=f.node.memories.get(done.memoryIds[0]);assert.equal(memory.admission.layer,'memory');assert.ok(memory.evidence[0].image);
  // The generated intake has already been explicitly assessed above; this case
  // drives only the separate integration stage, not a second automatic intake.
- f.node.lifecycle.retirePending('extraction',Number(f.node.store.db.prepare('SELECT coalesce(max(seq),0) n FROM artifact_events').get()!.n));
+ f.node.lifecycle.retirePending('extraction',Number(f.node.store.db.prepare("SELECT coalesce(max(rowid),0) n FROM memory_events WHERE kind='ctx_artifact_event'").get()!.n));
  const requested=await f.node.app.inject({method:'POST',url:'/api/memory-integrations',headers:{authorization:'Bearer generated-memory-image-owner'},payload:{recipe:{id:'mote.memory-integration',version:'2'},inputs:[{id:memory.id,version:memory.version,fingerprint:memory.fingerprint}]}});assert.equal(requested.statusCode,202,requested.body);
  await f.node.lifecycle.tick();const state=f.node.lifecycle.view().extensions.find(extension=>extension.id==='consolidation')!;assert.equal(state.error,undefined);assert.equal(state.active,undefined);
  const attempts=f.receipts.filter(receipt=>receipt.phase.startsWith('integration:'));
@@ -202,7 +202,7 @@ test('open integration reads only its selected current visual Memory original th
  assert.deepEqual(attempts.map(receipt=>receipt.phase),['integration:extract','integration:review']);
  assert.deepEqual(attempts.map(receipt=>receipt.ids),[[memory.evidence[0].id],[memory.evidence[0].id]]);
  assert.deepEqual(attempts[0].views,attempts[1].views);assert.notEqual(attempts[0].runId,attempts[1].runId);
- const receipt=JSON.parse(String(f.node.store.db.prepare('SELECT json FROM memory_integration_deliveries').get()!.json));assert.deepEqual(receipt.memoryIds,[memory.id]);
+ const receipt=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM memory_control_state WHERE kind='mem_int_delivery'").get()!.json));assert.deepEqual(receipt.memoryIds,[memory.id]);
 });
 test('an available original image does not wait for the fallible interpretation service',async t=>{
  const f=await fixture(t,{ocr:'empty',pendingUnderstanding:true}),done=await f.node.memoryPipeline.run(f.jobId);assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.memoryIds.length,1);
@@ -324,7 +324,7 @@ test('explicit OCR-only reselection leaves the waiting image job and its frozen 
  assert.equal(retried.status,'waiting_for_input');assert.equal(retried.errorCode,'image_disclosure_disabled');assert.deepEqual(retried.materialInputs,failed.materialInputs,'retry cannot add OCR to a frozen original-only input');
  assert.ok(f.inputs.slice(before).every(input=>input.processingMaterialInputs?.every(pin=>!pin.required.includes('extracted-text'))));const afterRetry=f.inputs.length;
  const frozen=f.node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(failedId)!.json;
- const phases=f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(retried.batches[0].id);
+ const phases=f.node.store.db.prepare("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? ORDER BY revision").all(retried.batches[0].id);
  const selected=f.node.materials.input(f.material.id,['extracted-text'])!;assert.equal(selected.ready,true);
  const recovery=await f.node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:selected.evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});
  assert.equal(recovery.statusCode,202,recovery.body);const recoveryId=String(recovery.json().id);assert.notEqual(recoveryId,failedId);
@@ -334,7 +334,7 @@ test('explicit OCR-only reselection leaves the waiting image job and its frozen 
  assert.equal(f.node.memories.get(done.memoryIds[0]).evidence[0].quote,'GENERATED_OCR_TEXT: the article author resigned.');
  assert.equal(f.node.perception.settings().allowQueryImages,false);assert.equal(f.inputs.length,afterRetry+2,'the new current selection gets a fresh extraction and independent review');
  assert.equal(f.node.store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(failedId)!.json,frozen);
- assert.deepEqual(f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(retried.batches[0].id),phases);
+ assert.deepEqual(f.node.store.db.prepare("SELECT * FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? ORDER BY revision").all(retried.batches[0].id),phases);
 });
 
 test('revoking image disclosure during extraction blocks the official task without publication or automatic replay',async t=>{
@@ -359,7 +359,7 @@ for(const intake of ['local','configured'] as const)test(`${intake} intake keeps
  assert.deepEqual(f.receipts.map(receipt=>[receipt.phase,receipt.ids]),[['extract',[f.grants[0].id]],['review',[f.grants[0].id]]]);
  assert.notEqual(f.receipts[0].runId,f.receipts[1].runId,'two independently controlled bridge sessions deliver their own pixels');
  const saved=f.node.memories.get(done.memoryIds[0]);assert.equal(saved.evidence[0].image!.original.sha256,sha256(f.intake!.image.bytes));assert.deepEqual(saved.evidence[0].image!.region,{x:0,y:0,width:f.intake!.image.width,height:f.intake!.image.height});
- const stored=JSON.parse(String(f.node.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(f.rawId)!.json));
+ const stored=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(f.rawId)!.json));
  assert.equal(stored.payload.text,f.intake!.image.interpretation.text);
  assert.equal(stored.evidence.original.sha256,saved.evidence[0].image!.original.sha256,'the real intake serializer and Memory consumer refer to the same archived original');
  const interpretation=f.node.materials.input(f.node.materials.get(f.material.id)!.ref,['image-understanding'])!.evidenceIds;

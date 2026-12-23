@@ -37,7 +37,12 @@ test('locateMemoryQuote handles lossless CRLF, curly quotes and NBSP while persi
  assert.equal(match.length,original.length);
  assert.equal(match.quote,original,'persisted quote must be the exact verbatim original slice');
  assert.equal(locateMemoryQuote(original,'Line two',0,8,range).code,'quote_offset_mismatch','explicit wrong offset on verbatim quote stays rejected');
- assert.equal(locateMemoryQuote(original,'Line one "quoted" text.',0,23,range).code,'quote_not_found','explicit offset does not run canonical fallback');
+ const drift='Line one "quoted" text.';
+ assert.deepEqual(locateMemoryQuote(original,drift,0,drift.length,range),{
+  offset:0,length:23,quote:original.slice(0,23),
+ },'the exact declared offset can recover canonical drift while preserving original punctuation and spaces');
+ assert.equal(locateMemoryQuote(original,drift,1,drift.length,range).code,'quote_not_found','a declared offset cannot search for a match elsewhere');
+ assert.equal(locateMemoryQuote(original,drift,0,drift.length,[{offset:0,length:22}]).code,'quote_not_found','canonical matches must stay inside the authorized span');
  const repeated='“hi” and "hi"';
  assert.equal(locateMemoryQuote(repeated,'"hi"',undefined,4,[{offset:0,length:repeated.length}]).offset,9,'exact match fast-path wins when unique');
  const ambig='“hi” and “hi”';
