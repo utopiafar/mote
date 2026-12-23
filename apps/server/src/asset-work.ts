@@ -1,6 +1,29 @@
 import {fork} from 'node:child_process';
 import {createRequire} from 'node:module';
+import sharp from 'sharp';
 import {StoreError} from './evidence-store.js';
+
+/** Header inspection only. No pixel decoding, re-encoding or worker process.
+ * A generic sync blob may be an archive, including an animated image. The
+ * capture wire contract is narrower and requires a single bounded frame. */
+export async function inspectImageHeader(bytes:Buffer,declared?:string,capture=false){
+ const signature=bytes.toString('latin1',0,12);
+ const known=signature.startsWith('\x89PNG\r\n\x1a\n')||signature.startsWith('\xff\xd8\xff')||
+  signature.startsWith('RIFF')&&signature.endsWith('WEBP')||/^GIF8[79]a/.test(signature)||
+  /^....ftyp(?:avif|avis|heic|heix|hevc|hevx|mif1|msf1)$/s.test(signature);
+ const expected=declared?.split(';')[0]?.trim().toLowerCase().replace('image/jpg','image/jpeg').replace('image/heif','image/heic');
+ const supported=['image/jpeg','image/png','image/webp','image/gif','image/avif','image/heic'];
+ if(!capture&&!known&&!supported.includes(expected??''))return;
+ if(!known)throw new StoreError('Unreadable or oversized image');
+ const meta=await sharp(bytes,{limitInputPixels:capture?24_000_000:undefined}).metadata()
+  .catch(()=>{throw new StoreError('Unreadable or oversized image');});
+ const mime=meta.format==='heif'?(meta.compression==='av1'?'image/avif':'image/heic'):'image/'+meta.format;
+ if(!meta.width||!meta.height||!supported.includes(mime)||
+    (capture||supported.includes(expected??''))&&expected!==mime||
+    capture&&((meta.pages??1)>1||meta.width*meta.height>24_000_000))
+  throw new StoreError('Image content does not match supported single-frame MIME');
+ return {mime,width:meta.width,height:meta.height};
+}
 export type AssetPreparation={directory:string;staging:string;destinationRoot:string;hash?:string;bytes:number;partBytes:number};
 export type PreparedAsset={hash:string;parts:number;metadataHash:string;destination?:{dev:number;ino:number;mtimeMs:number}};
 // Hashing, encryption and durable writes cover an entire supported original.

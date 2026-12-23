@@ -39,7 +39,7 @@ export function installCaptureMemoryIntake(store:Store,work:MaterialMemoryWork,o
   const receive=(input:CaptureInput)=>{
     onOriginal?.(input);
     if(!funnel.evaluate(captureMemoryFunnelInput(input)).admit)return;
-    const directSourceId=(input.imageBase64||(input.source==='screen'&&Boolean(input.ocrText.trim())))?screenImageSource(input.deviceId,sha256):
+    const directSourceId=(input.imageMime||(input.source==='screen'&&Boolean(input.ocrText.trim())))?screenImageSource(input.deviceId,sha256):
       input.source==='ui_page'&&input.metadata?.uiPage?.version===3?uiPageCaptureSource(input.deviceId):
       input.source==='note'&&!input.provenance?noteCaptureSource(input.deviceId):undefined;
     if(directSourceId){

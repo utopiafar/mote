@@ -63,25 +63,29 @@ function hasColumn(db:DatabaseSync,table:string,column:string):boolean{
 }
 
 function projectionRevision(db:DatabaseSync):string{
-  const parts:string[]=[];
+  const parts:Record<string,unknown>={};
   if(hasColumn(db,'items','capture_source')){
     const canonical=hasColumn(db,'items','canonical_item_id')?' WHERE canonical_item_id IS NULL':'';
-    const row=db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(privacy_excluded),0) AS excluded,COALESCE(SUM(deleted_at IS NOT NULL),0) AS deleted,COALESCE(SUM(unixepoch(COALESCE(context_at,occurred_at),'subsec')),0) AS event_ms FROM items"+canonical).get()!;
-    parts.push(`items:${row.n}:${row.excluded}:${row.deleted}:${row.event_ms}`);
+    // Keep both sums integral: adding one chunk must give the same revision
+    // as scanning the entire vault, even after years of millisecond timestamps.
+    parts.items=db.prepare(`SELECT COUNT(*) AS n,COALESCE(SUM(privacy_excluded),0) AS excluded,
+      COALESCE(SUM(deleted_at IS NOT NULL),0) AS deleted,
+      COALESCE(SUM(unixepoch(COALESCE(context_at,occurred_at))),0) AS seconds,
+      COALESCE(SUM(round(unixepoch(COALESCE(context_at,occurred_at),'subsec')*1000)%1000),0) AS millis
+      FROM items`+canonical).get();
   }
   if(hasTable(db,'connector_sync_state')){
-    const row=db.prepare('SELECT COUNT(*) AS n,COALESCE(SUM(current),0) AS current FROM connector_sync_state').get()!;
-    parts.push(`sync:${row.n}:${row.current}`);
+    parts.sync=db.prepare('SELECT COUNT(*) AS n,COALESCE(SUM(current),0) AS current FROM connector_sync_state').get();
   }
   if(hasTable(db,'file_control_state')){
-    const row=db.prepare('SELECT COUNT(*) AS n,COALESCE(SUM(current),0) AS current FROM file_control_state').get()!;
-    parts.push(`files:${row.n}:${row.current}`);
+    // Only visibility and attachment lineage participate. Pins, processing
+    // receipts, policies and temporary inputs do not change evidence counts.
+    parts.files=db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(current),0) AS current FROM file_control_state WHERE kind IN ('file_head','file_version','capture_file')").get();
   }
   if(hasColumn(db,'memories','status')){
-    const row=db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(status='published'),0) AS published,COALESCE(SUM(superseded_by IS NOT NULL),0) AS superseded FROM memories").get()!;
-    parts.push(`memories:${row.n}:${row.published}:${row.superseded}`);
+    parts.memories=db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(status='published'),0) AS published,COALESCE(SUM(superseded_by IS NOT NULL),0) AS superseded FROM memories").get();
   }
-  return parts.join('|');
+  return JSON.stringify(parts);
 }
 
 function timeZones(db:DatabaseSync):string[]{
@@ -159,7 +163,7 @@ function applyDelta(db:DatabaseSync,timeZone:string,row:ProjectionRow,delta:numb
       timeZone,row.dateKey,row.recordKind,row.sourceKind,row.sourceId,row.contentRole,row.mime,row.basis,delta,
     );
   }
-  db.prepare('DELETE FROM daily_evidence_stats WHERE time_zone=? AND evidence_count<=0').run(timeZone);
+  if(delta<0)db.prepare('DELETE FROM daily_evidence_stats WHERE time_zone=? AND evidence_count<=0').run(timeZone);
 }
 
 function finishIncremental(db:DatabaseSync,timeZone:string):void{
@@ -198,32 +202,47 @@ function readMemory(db:DatabaseSync,id:string):MemoryRow|undefined{
     WHERE id=? AND status='published' AND superseded_by IS NULL AND (valid_until IS NULL OR julianday(valid_until)>julianday(?))`).get(id,new Date().toISOString()) as MemoryRow|undefined;
 }
 
-export function recordDailyCaptureInserted(db:DatabaseSync,id:string):void{
-  changeCapture(db,undefined,readCapture(db,id));
-}
-
-/** Batch insert path: one finishIncremental per time zone instead of one per item,
- * so projectionRevision (four full-table aggregates) runs once instead of N times. */
+/** Fresh captures start visible to the owner, undeleted and canonical. Count
+ * every inserted row in the revision, including activity-only observations,
+ * but project only eligible evidence. Never certify unrelated changes by
+ * replacing the whole source revision. Old or stale states heal on read. */
 export function recordDailyCapturesInserted(db:DatabaseSync,ids:Iterable<string>):void{
   const zones=timeZones(db);
-  if(zones.length===0)return;
-  const rows:CaptureRow[]=[];
-  for(const id of new Set(ids)){
-    const row=readCapture(db,id);
-    if(row)rows.push(row);
+  if(!zones.length)return;
+  const rows=db.prepare(`SELECT id,COALESCE(context_at,occurred_at) AS at,capture_source,provenance_source_id,
+    content_role,mime,device_id,event_time_basis,(${captureSelection(db)}) AS eligible
+    FROM items WHERE id IN (SELECT value FROM json_each(?)) AND canonical_item_id IS NULL`)
+    .all(JSON.stringify([...ids])) as (CaptureRow&{eligible:number})[];
+  if(!rows.length)return;
+  let seconds=0,millis=0;
+  for(const row of rows){
+    const ms=Date.parse(row.at!);
+    if(Number.isFinite(ms)){seconds+=Math.floor(ms/1000);millis+=ms%1000;}
   }
-  if(rows.length===0)return;
   for(const timeZone of zones){
+    const deltas=new Map<string,{row:ProjectionRow;count:number}>();
     for(const row of rows){
+      if(!row.eligible)continue;
       const projection=captureProjection(row,timeZone);
-      if(projection)applyDelta(db,timeZone,projection,1);
+      if(!projection)continue;
+      const key=JSON.stringify(projection),prior=deltas.get(key);
+      if(prior)prior.count++;
+      else deltas.set(key,{row:projection,count:1});
     }
-    finishIncremental(db,timeZone);
+    for(const {row,count} of deltas.values())applyDelta(db,timeZone,row,count);
   }
+  db.prepare(`UPDATE daily_evidence_stats_state SET source_revision=json_set(source_revision,
+    '$.items.n',json_extract(source_revision,'$.items.n')+?,
+    '$.items.seconds',json_extract(source_revision,'$.items.seconds')+?,
+    '$.items.millis',json_extract(source_revision,'$.items.millis')+?)
+    WHERE projection_version=? AND json_valid(source_revision)`).run(BigInt(rows.length),BigInt(seconds),BigInt(millis),PROJECTION_VERSION);
 }
 
 export function recordDailyCaptureUpdated(db:DatabaseSync,id:string,before:CaptureRow|undefined):void{
-  changeCapture(db,before,readCapture(db,id));
+  const after=readCapture(db,id);
+  // Extending an activity-only state series affects neither daily counts
+  // nor the original event time. Leave unrelated stale revisions intact.
+  if(before||after)changeCapture(db,before,after);
 }
 
 export function captureDailyProjectionSnapshot(db:DatabaseSync,id:string):CaptureRow|undefined{

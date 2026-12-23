@@ -8,7 +8,7 @@ import {PrivateFile} from './connectors/private-file.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {ConnectorConfig} from './connectors/types.js';
-import {SOURCE_REGISTERED_SQL} from './unified-storage.js';
+import {CAPTURE_ITEM_SQL,SOURCE_REGISTERED_SQL} from './unified-storage.js';
 
 const deviceId=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
 const label=z.string().trim().min(1).max(120);
@@ -283,7 +283,11 @@ export class Connections {
     const input=body as {id?:unknown;provenance?:unknown;platform?:unknown;source?:unknown};
     this.assertPlatform(c,input.platform);if(input.provenance!==undefined||!['screen','ui_page','note','activity','media','notification','device_event'].includes(String(input.source)))throw denied();
     if(typeof input.id==='string'){
-      const prior=this.store.evidence([input.id])[0];
+      // Check the same immutable fields as the original record. A replay
+      // needs no OCR, file snapshots or other derived evidence hydration.
+      const prior=this.store.db.prepare(`SELECT json_extract(payload_json,'$.deviceId') AS deviceId,
+        json_extract(payload_json,'$.platform') AS platform,json_type(payload_json,'$.provenance') AS provenance
+        FROM items WHERE id=? AND ${CAPTURE_ITEM_SQL}`).get(input.id);
       if(prior&&(prior.deviceId!==c.deviceId||prior.platform!==input.platform||prior.provenance))throw denied();
     }
   }

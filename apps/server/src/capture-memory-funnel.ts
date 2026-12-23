@@ -21,7 +21,8 @@ export interface CaptureMemoryFunnelInput {
   objectType?: string;
 }
 
-/** Intake has inline images. Stored captures have a blob reference and may
+/** Intake has validated image MIME for both inline and referenced images.
+ * Stored captures have a blob reference and may
  * already have a rendered notification body in place of the original empty OCR. */
 export function captureMemoryFunnelInput(input: CaptureInput | CaptureRecord): CaptureMemoryFunnelInput {
   const notification = input.metadata?.notification;
@@ -37,7 +38,7 @@ export function captureMemoryFunnelInput(input: CaptureInput | CaptureRecord): C
     durationMs: page ? Math.max(0, Date.parse(page.observations.lastAt) - Date.parse(page.observations.firstAt)) : input.durationMs,
     text, title: input.windowTitle, ocrText,
     isSystemMaintenance: isMarketUpdateSurface(input.appId, input.metadata?.activityName, input.metadata?.rawUiTree),
-    ...('blobHash' in input ? { hasStoredImage: Boolean(input.blobHash) } : { imageBase64: input.imageBase64 }),
+    ...('blobHash' in input ? { hasStoredImage: Boolean(input.blobHash) } : { imageBase64: input.imageBase64, hasStoredImage: Boolean(input.imageMime) }),
     stateSeries: input.stateSeries?.samples, objectType: page?.objects[0]?.kind,
   };
 }

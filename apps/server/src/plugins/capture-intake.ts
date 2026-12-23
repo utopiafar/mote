@@ -87,7 +87,6 @@ export function createCaptureIntake(options:CaptureIntakeOptions,dependencies:Ca
   const captureIntake:CaptureIntake=Object.freeze({
     capture:(input:CaptureInput,authority:CommitAuthority)=>{current();return bound().captureIntake.capture(input,authority);},
     captureSettled:(inputs:CaptureInput[],authority:CommitAuthority)=>{current();return bound().captureIntake.captureSettled(inputs,authority);},
-    captureSettledBlobs:(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority)=>{current();return bound().captureIntake.captureSettledBlobs(inputs,blobHashes,authority);},
   });
   const sourceIntake:SourceIntake=Object.freeze({
     sourceItem:(sourceId:string,input:unknown,authority:CommitAuthority)=>{current();return bound().sourceIntake.sourceItem(sourceId,input,authority);},

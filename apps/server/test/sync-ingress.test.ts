@@ -1,18 +1,25 @@
 import test,{type TestContext,mock} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import fsPromises,{mkdtemp,rm} from 'node:fs/promises';
+import childProcess from 'node:child_process';
+import fs from 'node:fs';
 import os,{tmpdir} from 'node:os';
 import {syncBuiltinESMExports} from 'node:module';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
-import {gzip} from 'node:zlib';
+import {gzip,crc32} from 'node:zlib';
 import {promisify} from 'node:util';
 import {performance} from 'node:perf_hooks';
 import sharp from 'sharp';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
-import {StoreError} from '../src/evidence-store.js';
-import {syncBatchResponseSchema,type SyncCaptureItem,type SyncFileItem,type SyncSourceItem} from '@mote/shared';
+import {StoreError,EvidenceStore} from '../src/evidence-store.js';
+import {readDailyEvidenceStats} from '../src/daily-evidence-stats.js';
+import {readProjectionRevision,LIBRARY_REVISION} from '../src/projection-revisions.js';
+import {defaultAppLayoutParserRegistry} from '../src/mobile-layout-parsers/registry.js';
+import {MaintenanceWorker} from '../src/maintenance.js';
+import {structuredObject} from './fixtures/structured-page.js';
+import {FILE_PART_BYTES,captureSchema,syncBatchItemSchema,uiPageText,type UiPageV3,syncBatchResponseSchema,type SyncCaptureItem,type SyncFileItem,type SyncSourceItem} from '@mote/shared';
 
 const gzipAsync=promisify(gzip);
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -144,8 +151,9 @@ test('every collector item is authorized before dedup, blob probes, inline stagi
   assert.deepEqual((await app.inject({url:'/api/sources',headers:scoped.headers})).json().items.map((s:{id:string})=>s.id),['sync-notes']);
 });
 
-test('collector revocation during blob preparation cancels publication and leaves no reusable asset',async t=>{
-  const node=await fixture(t),{app,store,image}=node;
+test('collector revocation during multipart preparation cancels publication and leaves no reusable asset',async t=>{
+  const node=await fixture(t),{app,store}=node;
+  const image=Buffer.alloc(FILE_PART_BYTES+1,7);
   const {headers,id}=await pairCollector(node);
   const hash=sha256(image),url='/api/sync/blobs/'+hash;
   const upload=store.assets.putUpload.bind(store.assets);
@@ -162,6 +170,30 @@ test('collector revocation during blob preparation cancels publication and leave
   assert.equal((await app.inject({method:'HEAD',url,headers})).statusCode,401);
   assert.equal((await app.inject({method:'HEAD',url,headers:auth()})).statusCode,404);
   assert.throws(()=>store.assets.get(hash),{statusCode:404});
+});
+
+test('a collector revoked during a small atomic install cannot publish a blob or retain a lease',async t=>{
+  const node=await fixture(t),{app,image,store}=node;
+  const {headers,id}=await pairCollector(node);
+  const hash=sha256(image),url='/api/sync/blobs/'+hash;
+  const rename=fsPromises.rename;
+  let revoked=false;
+  t.mock.method(fsPromises,'rename',async(...args:Parameters<typeof rename>)=>{
+    await rename(...args);
+    if(String(args[1])===join(store.assets.directory,hash,'0.plain')){
+      await node.connections.revoke(id);
+      revoked=true;
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+  const response=await app.inject({method:'PUT',url,headers:{...headers,'content-type':'image/png'},payload:image});
+  assert.equal(revoked,true);
+  assert.equal(response.statusCode,401,response.body);
+  assert.equal((await app.inject({method:'HEAD',url,headers:auth()})).statusCode,404);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin' AND item_id=?").get(hash)!.n,0);
+  store.assets.sweep();
+  assert.equal(fs.existsSync(join(store.assets.directory,hash)),false);
 });
 
 test('a collector must supply verified blob bytes before HEAD or batch can see them, even after rotation',async t=>{
@@ -368,8 +400,8 @@ test('simulated internal failures log per-item diagnostics without blocking sibl
     calls.push({event,value:(value??{}) as Record<string,unknown>,level:String(level)});
     return original(event,value as never,level as never);
   });
-  const originalPrepare=store.prepare.bind(store);
-  const prepareSpy=mock.method(store,'prepare',((raw:unknown)=>String((raw as {id?:string}).id)===failing.id?Promise.reject(new StoreError('Simulated internal failure',500)):originalPrepare(raw)) as typeof store.prepare);
+  const originalPrepare=store.prepareSyncCapture.bind(store);
+  const prepareSpy=mock.method(store,'prepareSyncCapture',(...args:Parameters<typeof originalPrepare>)=>args[0].id===failing.id?Promise.reject(new StoreError('Simulated internal failure',500)):originalPrepare(...args));
   try{
     const body=await node.batchBody([good,failing,sourceItem]);
     assert.equal(body.acked.length,2,'a 5xx item never blocks the rest of the batch');
@@ -441,4 +473,334 @@ test('sync batch ingest benchmark keeps 100-item p95 under 150ms',{timeout:120_0
   }
   const p95=percentile(samples['100']!,0.95);
   assert.ok(p95<150,`100-item batch p95 must stay under 150ms (measured ${p95.toFixed(1)}ms)`);
+});
+
+/** Use valid comment segments to size generated phone images at exactly 48 KiB. */
+async function phoneImages(){
+  const screen=sharp({create:{width:720,height:1280,channels:3,background:'#4e8060'}});
+  const png=await screen.clone().png().toBuffer(),jpeg=await screen.clone().jpeg().toBuffer();
+  return Array.from({length:83},(_,i)=>{
+    if(i%2){
+      const comment=Buffer.alloc(48*1024-jpeg.length,65+i%26);
+      comment.writeUInt16BE(0xfffe);
+      comment.writeUInt16BE(comment.length-2,2);
+      comment.write(String(i),4);
+      return {imageMime:'image/jpeg',imageBase64:Buffer.concat([jpeg.subarray(0,2),comment,jpeg.subarray(2)]).toString('base64')};
+    }
+    const comment=Buffer.alloc(48*1024-png.length,65+i%26);
+    comment.writeUInt32BE(comment.length-12);
+    comment.write('tEXtComment\0'+i,4);
+    comment.writeUInt32BE(crc32(comment.subarray(4,-4)),comment.length-4);
+    return {imageMime:'image/png',imageBase64:Buffer.concat([png.subarray(0,-12),comment,png.subarray(-12)]).toString('base64')};
+  });
+}
+
+function observeSmallIngest(t:TestContext,store:EvidenceStore){
+  const {db,assets}=store;
+  const fork=t.mock.method(childProcess,'fork');
+  const putParts=t.mock.method(assets,'putParts'),putUpload=t.mock.method(assets,'putUpload');
+  const writes:string[]=[],renames:string[]=[],syncs:boolean[]=[];
+  const open=fsPromises.open,rename=fsPromises.rename,writeSync=fs.writeFileSync;
+  t.mock.method(fsPromises,'open',async(...args:Parameters<typeof open>)=>{
+    const file=await open(...args);
+    if(String(args[0]).startsWith(assets.directory)){
+      if(args[1]==='wx'){
+        assert.equal(db.isTransaction,false,'no file writes under SQLite lock');
+        writes.push(String(args[0]));
+      }
+      const sync=file.sync.bind(file);
+      file.sync=async()=>{syncs.push(db.isTransaction);await sync();};
+    }
+    return file;
+  });
+  t.mock.method(fsPromises,'rename',(...args:Parameters<typeof rename>)=>{
+    if(String(args[1]).startsWith(assets.directory)){
+      assert.equal(db.isTransaction,false);
+      renames.push(String(args[1]));
+    }
+    return rename(...args);
+  });
+  t.mock.method(fs,'writeFileSync',(...args:Parameters<typeof writeSync>)=>{
+    if(String(args[0]).startsWith(assets.directory))writes.push(String(args[0]));
+    return writeSync(...args);
+  });
+  syncBuiltinESMExports();
+  const history:string[]=[];
+  const prepare=db.prepare.bind(db);
+  db.prepare=(sql:string)=>{
+    if(/DELETE FROM daily_evidence_stats WHERE time_zone=\?$|SUM\(privacy_excluded\)|FROM items WHERE items.fingerprint IS NOT NULL AND items.deleted_at IS NULL AND items.privacy_excluded=0/.test(sql))history.push(sql);
+    return prepare(sql);
+  };
+  t.after(()=>{db.prepare=prepare;t.mock.restoreAll();syncBuiltinESMExports();});
+  return {history,assertWrites:(expected:number)=>{
+    assert.equal(fork.mock.callCount(),0,'no worker process');
+    assert.equal(putUpload.mock.callCount(),0,'no multipart upload');
+    assert.equal(putParts.mock.callCount(),0,'no duplicate writeBlob via putParts');
+    assert.equal(writes.length,expected);
+    assert.equal(renames.length,expected);
+    assert.ok(writes.every(path=>/\/0\.plain\.[a-f0-9-]+\.tmp$/.test(path)));
+    assert.ok(renames.every(path=>/\/[a-f0-9]{64}\/0\.plain$/.test(path)));
+    assert.ok(syncs.length>=expected*2&&syncs.length<=expected*3,'file, parent and at most one object-root fsync');
+    assert.ok(syncs.every(inTransaction=>!inTransaction));
+  }};
+}
+
+test('244-item collector incident batch parses once, fences only each chunk and installs each inline screenshot once',async t=>{
+  const node=await fixture(t),{store,connections}=node,{db}=store;
+  const {headers}=await pairCollector(node);
+  const common=()=>({...node.capture(),appId:'fixture.reader',appName:'Generated reader'});
+  const pages=Array.from({length:100},(_,i)=>{
+    const time=new Date(Date.parse(at)+i*1017).toISOString();
+    const page:UiPageV3={version:3,scope:'visible_window',adapterId:'fixture.fields',adapterVersion:'1',appVersion:'1.0',activity:'fixture.ReaderActivity',status:'ok',truncated:false,
+      observations:{firstAt:time,lastAt:time,count:1},objects:[structuredObject({kind:'article',title:'Generated page '+i,body:[{text:'Generated accessible text '.repeat(8).trim()}]})]};
+    return {...common(),source:'ui_page',capturedAt:time,ocrText:uiPageText(page),privacy:{collection:'content',redacted:true,mode:'masked'},
+      metadata:{version:1,observedAt:time,collector:{method:'accessibility'},uiPage:page}};
+  });
+  const activity=Array.from({length:61},()=>({...common(),source:'activity',durationMs:500,ocrText:'',privacy:{collection:'activity'}}));
+  const screens=(await phoneImages()).map(image=>({...common(),...image,source:'screen',ocrText:'',ocr:{status:'pending'}}));
+  const items=[...pages,...activity,...screens];
+  const before=readProjectionRevision(db,LIBRARY_REVISION);
+  const today=()=>readDailyEvidenceStats(db,'2026-12-22','2026-12-22','UTC').reduce((total,row)=>total+row.count,0);
+  assert.equal(today(),0);
+  const observed=observeSmallIngest(t,store);
+  const wire=t.mock.method(syncBatchItemSchema,'_parse'),reparse=t.mock.method(captureSchema,'parse');
+  const check=connections.assertCapture.bind(connections);
+  const preflight:string[]=[],chunks:string[][]=[];
+  const exec=db.exec.bind(db);
+  let newChunk=false;
+  t.mock.method(db,'exec',(sql:string)=>{
+    if(sql==='BEGIN IMMEDIATE')newChunk=true;
+    return exec(sql);
+  });
+  t.mock.method(connections,'assertCapture',(credential,body)=>{
+    const id=(body as {id:string}).id;
+    if(db.isTransaction){
+      if(newChunk){
+        assert.equal(db.prepare('PRAGMA synchronous').get()!.synchronous,2,'WAL must sync at chunk commit');
+        chunks.push([]);newChunk=false;
+      }
+      chunks.at(-1)!.push(id);
+    }else preflight.push(id);
+    return check(credential,body);
+  });
+  const started=performance.now();
+  const response=await node.batch(items,headers);
+  const elapsed=performance.now()-started;
+  assert.equal(response.statusCode,200,response.body.slice(0,500));
+  const body=syncBatchResponseSchema.parse(response.json());
+  assert.deepEqual(body.failed,[]);
+  assert.equal(body.acked.length,244);
+  assert.equal(db.prepare('PRAGMA synchronous').get()!.synchronous,1);
+  assert.equal(wire.mock.callCount(),244);
+  assert.equal(reparse.mock.callCount(),0);
+  assert.deepEqual(preflight,items.map(item=>item.id));
+  assert.deepEqual(chunks,Array.from({length:10},(_,i)=>items.slice(i*25,i*25+25).map(item=>item.id)));
+  observed.assertWrites(83);
+  assert.deepEqual(observed.history,[],'no historical aggregation or rebuild on ingest');
+  assert.equal(db.prepare('SELECT count(*) n FROM items WHERE fingerprint IS NOT NULL').get()!.n,244);
+  assert.equal(db.prepare('SELECT count(*) n FROM assets WHERE bytes=49152 AND parts=1').get()!.n,83);
+  for(const kind of ['perception_job','image_input'])assert.equal(db.prepare('SELECT count(*) n FROM pipeline_work_queue WHERE kind=?').get(kind)!.n,83);
+  assert.equal(readProjectionRevision(db,LIBRARY_REVISION),before+10);
+  assert.equal(today(),183);
+  assert.equal(observed.history.filter(sql=>sql.startsWith('DELETE FROM daily_evidence_stats')).length,0);
+  assert.equal(store.evidence([pages[0]!.id])[0]!.privacy.mode,'masked');
+  const cursor=store.changeCursor();
+  const replay=await node.batchBody(items,headers);
+  assert.equal(replay.duplicates.length,244);
+  assert.equal(store.changeCursor(),cursor);
+  assert.equal(readProjectionRevision(db,LIBRARY_REVISION),before+10);
+  observed.assertWrites(83);
+  t.diagnostic(`244 captures (100 pages, 61 activity, 83 × 48 KiB PNG/JPEG): ${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed<3000,`244-item batch took ${elapsed.toFixed(1)}ms`);
+});
+
+test('PUT grace survives sweep and restart, digest checks fail closed, and commit only links the verified original',async t=>{
+  const node=await fixture(t),{store,app,image}=node;
+  const hash=sha256(image),path=join(store.assets.directory,hash,'0.plain');
+  const observed=observeSmallIngest(t,store);
+  const before=Date.now();
+  assert.equal((await node.putBlob(image)).statusCode,201);
+  const first=fs.statSync(path,{bigint:true});
+  assert.equal((await node.putBlob(image)).json().duplicate,true);
+  store.assets.sweep(before+120_000);
+  assert.deepEqual(store.assets.read(hash),image);
+  const peer=new EvidenceStore(store.directory);
+  try{assert.deepEqual(peer.assets.read(hash),image);}finally{peer.close();}
+  const read=store.assets.read.bind(store.assets);
+  let reads=0;
+  t.mock.method(store.assets,'read',(key:string)=>{assert.equal(store.db.isTransaction,false);reads++;return read(key);});
+  const capture={...node.capture(),source:'screen',imageMime:'image/png',ocrText:'',blobSha256:hash};
+  const result=await node.batchBody([capture]);
+  assert.deepEqual(result.acked,[{id:capture.id,kind:'capture',duplicate:false}]);
+  assert.equal(reads,1);
+  assert.equal((await node.batchBody([capture])).duplicates.length,1);
+  const {kind,blobSha256,...fields}=capture;
+  const cross=await app.inject({method:'POST',url:'/api/captures',headers:auth(),payload:{...fields,imageBase64:image.toString('base64')}});
+  assert.equal(cross.statusCode,200,cross.body);
+  assert.equal(cross.json().duplicate,true);
+  observed.assertWrites(1);
+  assert.equal(fs.statSync(path,{bigint:true}).mtimeNs,first.mtimeNs);
+  assert.equal(fs.statSync(path,{bigint:true}).ino,first.ino);
+  assert.deepEqual(observed.history,[]);
+  store.assets.sweep(before+31*60_000);
+  assert.deepEqual(store.image(capture.id).bytes,image);
+  const orphan=Buffer.alloc(FILE_PART_BYTES,9);
+  assert.equal((await node.putBlob(orphan)).statusCode,201);
+  observed.assertWrites(2);
+  store.assets.sweep(Date.now()+31*60_000);
+  assert.throws(()=>store.assets.get(sha256(orphan)),{statusCode:404});
+  const corrupt=Buffer.from(image);corrupt[corrupt.length-1]^=1;
+  fs.writeFileSync(path,corrupt);
+  assert.equal((await node.putBlob(image)).statusCode,500);
+  const failed=await node.batchBody([{...capture,id:randomUUID()}]);
+  assert.equal(failed.failed[0]?.code,500);
+  assert.deepEqual(fs.readFileSync(path),corrupt,'never overwrite a corrupt object under a successful duplicate receipt');
+});
+
+test('concurrent PUTs serialize by digest and validate small image headers without forking',async t=>{
+  const node=await fixture(t),{store}=node;
+  const observed=observeSmallIngest(t,store);
+  const responses=await Promise.all(Array.from({length:4},()=>node.putBlob(node.image)));
+  assert.deepEqual(responses.map(response=>response.statusCode).sort(),[200,200,200,201]);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'").get()!.n,1);
+  const original=sharp({create:{width:20,height:15,channels:3,background:'#334455'}});
+  for(const format of ['webp','gif','avif'] as const){
+    const bytes=await original.clone().toFormat(format).toBuffer();
+    const response=await node.putBlob(bytes);
+    assert.equal(response.statusCode,201,response.body);
+    assert.equal(store.assets.get(sha256(bytes)).mime,'image/'+format);
+  }
+  const truncated=node.image.subarray(0,12);
+  assert.equal((await node.putBlob(truncated)).statusCode,400);
+  assert.throws(()=>store.assets.get(sha256(truncated)),{statusCode:404});
+  observed.assertWrites(4);
+});
+
+test('failure to commit processing intent rolls back the chunk and withholds receipts until retry',async t=>{
+  const node=await fixture(t),{store,image}=node,{db}=store;
+  const capture={...node.capture(),source:'screen',imageBase64:image.toString('base64'),imageMime:'image/png'};
+  const items=[node.capture(),capture];
+  const revision=readProjectionRevision(db,LIBRARY_REVISION),cursor=store.changeCursor();
+  db.exec(`CREATE TEMP TRIGGER reject_image_input BEFORE INSERT ON pipeline_work_queue
+    WHEN NEW.kind='image_input' BEGIN SELECT RAISE(ABORT,'generated storage error'); END`);
+  const response=await node.batch(items);
+  assert.equal(response.statusCode,500,response.body);
+  assert.equal(db.isTransaction,false);
+  assert.equal(db.prepare('PRAGMA synchronous').get()!.synchronous,1);
+  assert.equal(readProjectionRevision(db,LIBRARY_REVISION),revision);
+  assert.equal(store.changeCursor(),cursor);
+  assert.deepEqual(store.evidence(items.map(i=>i.id)),[]);
+  assert.equal(db.prepare('SELECT count(*) n FROM pipeline_work_queue WHERE item_id=?').get(capture.id)!.n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='asset_pin'").get()!.n,0);
+  db.exec('DROP TRIGGER reject_image_input');
+  const retried=await node.batchBody(items);
+  assert.equal(retried.acked.length,2);
+  assert.equal(retried.duplicates.length,0);
+  assert.deepEqual(store.image(capture.id).bytes,image);
+  assert.equal(db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE item_id=? AND kind='image_input'").get(capture.id)!.n,1);
+});
+
+test('runtime pins never invalidate daily counts and stale state repairs on read, outside the ACK',async t=>{
+  const node=await fixture(t),{store}=node;
+  const read=()=>readDailyEvidenceStats(store.db,'2026-12-22','2026-12-22','UTC');
+  assert.deepEqual(read(),[]);
+  const {history}=observeSmallIngest(t,store);
+  const release=store.assets.hold(sha256(node.image));
+  read();release();read();
+  assert.equal(history.some(sql=>sql.startsWith('DELETE FROM daily_evidence_stats')),false);
+  store.db.prepare("UPDATE daily_evidence_stats_state SET source_revision='stale'").run();
+  history.length=0;
+  assert.equal((await node.batchBody([node.capture()])).acked.length,1);
+  assert.deepEqual(history,[]);
+  assert.equal(read()[0]?.count,1);
+  assert.ok(history.some(sql=>sql.startsWith('DELETE FROM daily_evidence_stats')));
+});
+
+test('revocation after the first commit fences later chunks without undoing durable originals',async t=>{
+  const node=await fixture(t),{store,connections}=node;
+  const {headers,id}=await pairCollector(node);
+  const items=Array.from({length:51},()=>({...node.capture(),source:'screen'}));
+  const prepare=store.prepareSyncCapture.bind(store);
+  t.mock.method(store,'prepareSyncCapture',async(...args:Parameters<typeof prepare>)=>{
+    if(args[0].id===items[25]!.id){
+      assert.equal(store.evidence(items.map(item=>item.id)).length,25);
+      await connections.revoke(id);
+    }
+    return prepare(...args);
+  });
+  const response=await node.batch(items,headers);
+  assert.equal(response.statusCode,401,response.body);
+  assert.equal(store.evidence(items.map(item=>item.id)).length,25);
+  assert.deepEqual(store.evidence(items.slice(25).map(item=>item.id)),[]);
+});
+
+test('excluded captures, conflicting images, and deleted replays never publish new originals',async t=>{
+  const node=await fixture(t),{store,image}=node;
+  const observed=observeSmallIngest(t,store);
+  const capture={...node.capture(),source:'screen',imageBase64:image.toString('base64'),imageMime:'image/png'};
+  assert.equal((await node.batch([{...capture,privacy:{excluded:true}}])).statusCode,400);
+  assert.equal((await node.batchBody([{...capture,imageMime:'image/jpeg'}])).failed[0]?.code,400);
+  observed.assertWrites(0);
+  const {kind,...fields}=capture;
+  assert.equal((await node.app.inject({method:'POST',url:'/api/captures',headers:auth(),payload:fields})).statusCode,201);
+  assert.equal((await node.batchBody([capture])).duplicates.length,1);
+  assert.equal((await node.batchBody([{...capture,ocrText:'different'}])).failed[0]?.code,409);
+  assert.equal(store.delete(capture.id).deleted,1);
+  const replay=await node.batchBody([capture]);
+  assert.equal(replay.failed[0]?.code,410);
+  assert.deepEqual(store.evidence([capture.id]),[]);
+  observed.assertWrites(1);
+});
+
+test('layout intent precedes ACK, survives restart, and publishes once unless deleted',async t=>{
+  const node=await fixture(t),{store}=node;
+  const article=()=>({...node.capture(),source:'screen',appId:'com.zhihu.android',appName:'Zhihu',metadata:{
+    version:1,observedAt:at,collector:{method:'accessibility'},screenWidth:1080,screenHeight:2400,
+    rawUiTree:{children:[{viewId:'title',text:'Generated article'},{viewId:'author',text:'Generated author'},{viewId:'content',text:'Generated raw UI article body with enough detail for deterministic extraction.'}]},
+  }});
+  const parse=t.mock.method(defaultAppLayoutParserRegistry,'parse');
+  const kept=article(),deleted=article();
+  node.sources.register({id:'layout-files',name:'Generated files',kind:'local-files',deviceId:'sync-device',platform:'android'});
+  const file:SyncFileItem={kind:'file',sourceId:'layout-files',id:'inline.txt',revision:'1',mime:'text/plain',
+    size:3,modifiedAt:at,inlineBase64:Buffer.from('abc').toString('base64')};
+  const body=await node.batchBody([kept,deleted,...Array.from({length:25},()=>node.capture()),file]);
+  assert.equal(body.acked.length,28);
+  assert.equal(parse.mock.callCount(),0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM runtime_state WHERE key GLOB 'mobile-layout:*'").get()!.n,2);
+  store.delete(deleted.id);
+  const peer=new EvidenceStore(store.directory);
+  try{await peer.flushLayoutOutputsAsync();}finally{peer.close();}
+  assert.equal(parse.mock.callCount(),1);
+  assert.deepEqual(store.db.prepare("SELECT item_id FROM item_outputs WHERE kind='structured_fact' AND current=1").all().map(row=>row.item_id),[kept.id]);
+  assert.equal((await node.batchBody([kept])).duplicates.length,1);
+  await store.flushLayoutOutputsAsync();
+  assert.equal(parse.mock.callCount(),1);
+  const automatic=article();
+  assert.equal((await node.batchBody([automatic])).acked.length,1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(parse.mock.callCount(),2);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM runtime_state WHERE key GLOB 'mobile-layout:*'").get()!.n,0);
+
+  // A single parser failure keeps its own marker but cannot strand siblings.
+  const retry=article(),sibling=article();
+  parse.mock.mockImplementationOnce(()=>{throw new Error('generated parser interruption');});
+  assert.equal((await node.batchBody([retry,sibling])).acked.length,2);
+  for(let attempt=0;attempt<20&&parse.mock.callCount()<4;attempt++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(parse.mock.callCount(),4);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM runtime_state WHERE key GLOB 'mobile-layout:*'").get()!.n,1);
+  await store.flushLayoutOutputsAsync();
+  assert.equal(parse.mock.callCount(),5);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='structured_fact' AND current=1").get()!.n,4);
+});
+
+test('maintenance performs one startup sweep before the five-minute cadence',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'mote-sync-maintenance-'));
+  const store=new EvidenceStore(dir,{maintenance:true});
+  const sweep=t.mock.method(store,'sweep');
+  const worker=new MaintenanceWorker(store);
+  try{
+    for(let i=0;i<100&&worker.snapshot().status==='starting';i++)await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(worker.snapshot().status,'ready');
+    assert.equal(sweep.mock.callCount(),1);
+  }finally{await worker.close();store.close();await rm(dir,{recursive:true,force:true});}
 });
