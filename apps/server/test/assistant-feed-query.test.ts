@@ -9,6 +9,7 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {AssistantCardPublication} from '../src/assistant-cards.js';
 import {StoreError} from '../src/evidence-store.js';
+import {publishMobileLayoutOutputs} from '../src/mobile-layout-parsers/outputs.js';
 
 const all:QueryScope={kind:'all'};
 const dependencies=(ids:string[]):EvidenceDependencies=>({version:1,complete:true,ids});
@@ -126,4 +127,124 @@ test('assistant feed filters, categories, discoveries and cursors use generated 
   const first=await f.feed({limit:'1'}),other=await f.node.app.inject({url:'/api/assistant-cards?'+f.query({limit:'1',window:'week',cursor:first.nextCursor}),headers:f.headers});
   assert.equal(other.statusCode,400,other.body);
  });
+});
+
+test('mobile tracks filter before counting and paging, preserve links, and apply to older versions',async t=>{
+ const f=await fixture(t),db=f.node.store.db,now=Date.now(),appName='Generated digest';
+ const capture=async(quote:string,platform='android')=>{
+  const id=randomUUID();
+  await f.node.store.ingest({id,deviceId:'generated-handset',deviceName:'Generated',source:'screen',platform,appName,appId:'test.mobile',
+   capturedAt:new Date(now-1000).toISOString(),ocrText:quote,durationMs:0});
+  return {id,quote,offset:0};
+ };
+ const proposal=(proof:Awaited<ReturnType<typeof capture>>,title:string,minutes:number,overrides:Partial<AssistantCardPublication>={})=>
+  f.item(randomUUID(),title,{evidence:[proof],evidenceDependencies:dependencies([proof.id]),category:'资讯',
+   activity:{kind:'milestone',at:new Date(now-minutes*60_000).toISOString()},...overrides});
+ const one=await capture('Generated post on wetland species'),two=await capture('Generated habitat comparison','ios');
+ const first=f.publish(proposal(one,'Generated wetland research',2,{matterId:randomUUID()}));
+ const second=f.publish(proposal(two,'Generated browsing',4,{gist:'Wetland comparison'}));
+ const chat=f.publish(proposal(await capture('Both parties agreed on a visit.'),'Chat confirmed a visit',3,{category:'生活'}));
+ const withoutTrack=db.prepare("UPDATE assistant_card_versions SET private_json=json_remove(private_json,'$.track','$.sourceApp') WHERE card_id=?");
+ // Simulate a head written before server-side classification.
+ withoutTrack.run(second.id);
+ const legacy=f.publish(proposal(await capture('Generated dashboard tabs'),'Generated navigation',1));
+ withoutTrack.run(legacy.id);
+ db.prepare("UPDATE assistant_card_versions SET private_json=json_set(private_json,'$.action','停在工作台') WHERE card_id=?").run(legacy.id);
+ const query={kinds:'activity',window:'3d',tz:'Asia/Shanghai'};
+ const page=await f.feed(query);
+ assert.deepEqual(page.items.map((row:any)=>[row.id,row.track]),[[first.id,'browsing'],[chat.id,'main'],[second.id,'browsing']]);
+ assert.equal(page.items[0].matterId,first.matterId);
+ assert.equal(page.items[2].sourceApp,appName);
+ assert.deepEqual(page.categories,[{name:'资讯',count:2},{name:'生活',count:1}]);
+ assert.equal(f.cards.get(legacy.id,all).id,legacy.id);
+ assert.equal(f.cards.history(legacy.id,{scope:all}).items.length,1);
+ assert.equal(JSON.parse(String(db.prepare('SELECT private_json FROM assistant_card_versions WHERE card_id=?').get(first.id)?.private_json)).track,'browsing');
+ const unread=await f.feed({...query,unread:'1'});
+ assert.deepEqual(unread.items.map((row:any)=>row.id),[chat.id]);
+ assert.deepEqual(unread.categories,[{name:'生活',count:1}]);
+ const search={...query,q:'wetland',category:'资讯',limit:'1'};
+ const a=await f.feed(search),b=await f.feed({...search,cursor:a.nextCursor});
+ assert.deepEqual([a.items[0].id,b.items[0].id,b.nextCursor],[first.id,second.id,null]);
+ assert.deepEqual(b.categories,[{name:'资讯',count:2}]);
+ const url='/api/assistant-cards?'+f.query(query);
+ const response=await f.node.app.inject({url,headers:f.headers});
+ const headers={...f.headers,'if-none-match':String(response.headers.etag)};
+ assert.equal((await f.node.app.inject({url,headers})).statusCode,304);
+ const matter={id:randomUUID()};
+ f.cards.followActivity(second.id,second.revision,()=>matter,()=>matter);
+ const changed=await f.node.app.inject({url,headers});
+ assert.equal(changed.statusCode,200);
+ assert.equal(changed.json().items[2].matterId,matter.id);
+ const read=f.cards.feedback(first.id,{action:'read',expectedRevision:first.revision},all);
+ const update=proposal(two,'Generated passive rewrite',0,{id:first.id,version:'second'});
+ const current=f.publish(update,read.revision);
+ assert.deepEqual([current.title,current.readAt,current.activity],[first.title,read.readAt,first.activity]);
+ assert.equal(f.cards.history(first.id,{scope:all}).items[0]?.activity?.kind,'detail');
+});
+
+test('idle UI, zero-duration settings and empty comments cannot create suggestions or feed cards',async t=>{
+ const f=await fixture(t);
+ for(const text of ['工作台 消息 通讯录 我的','Settings','Settings 0ms','工作台 待办 0 未读 0','Top comments 0 Reply','评论区 加载中','还没有评论 说点什么','0 comments Add a comment']){
+  const id=randomUUID();
+  await f.node.store.ingest({id,deviceId:'generated-handset',deviceName:'Generated',platform:'android',source:'screen',
+   capturedAt:new Date().toISOString(),ocrText:text,durationMs:0});
+  for(const kind of ['activity','suggestion'] as const){
+   const item=f.item(randomUUID(),'Generated organization offer',{kind,evidence:[{id,quote:text}],evidenceDependencies:dependencies([id])});
+   assert.equal(f.cards.publishProposal(item,undefined,all,()=>{}),undefined);
+  }
+  assert.equal(f.node.store.evidence([id])[0]?.ocrText,text);
+ }
+ assert.deepEqual(f.cards.ideaCandidates(all,Date.now()),[]);
+ assert.deepEqual((await f.feed()).items,[]);
+ assert.equal(f.node.store.db.prepare('SELECT count(*) AS n FROM assistant_card_versions').get()?.n,0);
+});
+
+test('mobile provenance separates quoted first-person posts, confirmed actions and old inbox-only suggestions',async t=>{
+ const f=await fixture(t),appId='test.generated',db=f.node.store.db;
+ const mobile=async(quote:string,title:string,body:string)=>{
+  const id=randomUUID();
+  await f.node.store.ingest({id,deviceId:'generated-mobile',deviceName:'Generated',platform:'android',source:'screen',
+   appId,appName:'Generated reader',capturedAt:new Date().toISOString(),ocrText:quote,durationMs:0});
+  return f.item(randomUUID(),title,{body,evidence:[{id,quote,offset:0}],evidenceDependencies:dependencies([id])});
+ };
+ const annotate=(item:AssistantCardPublication,fact:NonNullable<Parameters<typeof publishMobileLayoutOutputs>[3]['fact']>)=>
+  publishMobileLayoutOutputs(db,item.evidence[0]!.id,{packageName:appId,screenHeight:640,screenWidth:360},
+   {matched:true,parserId:'generated',parserVersion:'1',confidence:1,fact});
+ const article=await mobile('I booked a canoe.','Generated canoe story','I booked a canoe.');
+ annotate(article,{kind:'content_view',app:appId,title:'Generated canoe story',bodyPreview:article.body});
+ assert.equal(f.publish(article).track,'browsing');
+ const comment=await mobile('Comment: I confirmed a second date.','Generated discussion','I confirmed a second date.');
+ assert.equal(f.publish(comment).track,'browsing');
+ const chat=await mobile('双方约定明天复核样稿','私聊敲定校样时间','双方约定明天复核样稿。');
+ assert.equal(f.publish(chat).track,'main');
+ const payment=await mobile('Generated payment receipt','Generated purchase','Generated payment received.');
+ annotate(payment,{kind:'payment_receipt',app:appId,currency:'CNY',merchant:'Generated store',amount:2});
+ assert.equal(f.publish(payment).track,'main');
+ const idle=await mobile('Generated inbox tabs and counters','整理工作台消息列表','只显示未读标记和切换入口。');
+ assert.equal(f.cards.publishProposal({...idle,kind:'suggestion'},undefined,all,()=>{}),undefined);
+ const legacy=f.publish({...idle,kind:'suggestion',title:'Generated possible task',body:'Generated potential follow-up.'});
+ db.prepare("UPDATE assistant_card_versions SET private_json=json_set(json_remove(private_json,'$.track','$.sourceApp'),'$.title',?,'$.body',?) WHERE card_id=?")
+  .run(idle.title,idle.body,legacy.id);
+ assert.equal(f.cards.get(legacy.id,all).body,idle.body);
+ assert.deepEqual(f.cards.ideaCandidates(all,Date.now()),[]);
+ const shell=await mobile('12:30 Like 12:31 View replies','补齐评论正文','只看到时间和点赞按钮。');
+ assert.equal(f.cards.publishProposal({...shell,kind:'suggestion'},undefined,all,()=>{}),undefined);
+ const search=await f.feed({q:'Generated reader'});
+ assert.deepEqual(new Set(search.items.map((row:{id:string})=>row.id)),new Set([article.id,comment.id]));
+});
+
+test('publication fills missing activity metadata from the cited original without promoting a detail',async t=>{
+ const f=await fixture(t),initial=await f.capture('Generated initial decision.'),next=await f.capture('Generated new supporting context.');
+ const head=f.publish(f.item(randomUUID(),'Generated stable headline',{
+  activity:{kind:'milestone',at:'2026-09-30T13:00:00.000Z'},evidence:[{id:initial,quote:'Generated initial decision.'}],evidenceDependencies:dependencies([initial]),
+ }));
+ const read=f.cards.feedback(head.id,{action:'read',expectedRevision:head.revision},all);
+ const supplement=f.item(head.id,'Generated unsolicited rewrite',{version:'two',reminderReason:'Generated detail',
+  evidence:[{id:next,quote:'Generated new supporting context.'}],evidenceDependencies:dependencies([next])});
+ const current=f.publish(supplement,read.revision);
+ assert.deepEqual([current.title,current.activity,current.readAt],[head.title,head.activity,read.readAt]);
+ const latest=f.cards.history(head.id,{scope:all}).items[0]!;
+ assert.deepEqual(latest.activity,{kind:'detail',at:'2026-10-01T00:00:00.000Z'});
+ assert.equal(latest.reminderReason,undefined);
+ assert.equal(f.publish({...supplement,version:'three'},current.revision).revision,current.revision);
 });

@@ -398,10 +398,13 @@ test('PF2-03 a page checks at most its size plus one among ten thousand cards',a
  store.db.exec('COMMIT');
  sources.update(sourceId,{enabled:false});
  assert.equal(store.db.prepare("SELECT count(*) n FROM assistant_cards WHERE state='stale'").get()?.n,10000-live.length);
- const visibility=t.mock.method(reader,'contextDependenciesAllowed');
+ // Evidence groups are cached, and these visible rows have no dependencies.
+ // Count each candidate visibility check, including the one look-ahead row.
+ const visibility=t.mock.method(cards as unknown as {visibleVersion:(row:{card_id:string})=>unknown},'visibleVersion');
  const page=cards.page({scope:all,limit:size});
  assert.deepEqual(page.items.map(card=>card.id),live.slice(0,size));assert.ok(page.nextCursor);
  assert.equal(visibility.mock.callCount(),size+1);
+ assert.deepEqual(visibility.mock.calls.map(call=>call.arguments[0].card_id),live);
  assert.deepEqual(cards.page({scope:all,limit:size,cursor:page.nextCursor!}).items.map(card=>card.id),live.slice(size));
 });
 

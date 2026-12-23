@@ -123,7 +123,7 @@ async function fixture(t:TestContext,options:{noSuggestions?:boolean;observation
   // in flight while this test issues cancellation, rather than deadlocking the
   // polling helper before it can observe that the provider was entered.
   while(performance.now()<end){await onboarding.tick();void engine.tick().catch(error=>{modelFailure=error;});if(modelFailure)throw modelFailure;if(await check())return;await new Promise(done=>setTimeout(done,10));}
-  throw Error('Generated onboarding did not reach the expected state: '+JSON.stringify(store.db.prepare('SELECT * FROM assistant_onboarding_items').all()));
+  throw Error('Generated onboarding did not reach the expected state: '+JSON.stringify(store.db.prepare("SELECT metadata_json FROM assistant_control_state WHERE kind='assistant_onboarding_item'").all()));
  };
  return {get store(){return store;},get sources(){return sources;},get materials(){return materials;},get cards(){return cards;},get onboarding(){return onboarding;},get reader(){return reader;},get followup(){return followup;},get memory(){return memory;},get app(){return app;},get control(){return control;},
   calls,contexts,add,publish,post,read,view,until,async restart(){await close();await start();},hold(kind:'memory'|'assistant'){const hold={kind,entered:gate(),release:gate()};modelHold=hold;releaseHeldModels.push(()=>hold.release.release());return hold;}};
@@ -342,16 +342,16 @@ test('replacing or forgetting a selected original cannot widen the historical gr
  const f=await fixture(t),note=await f.add('replace','Generated pending original.','pending'),run=await f.post(['replace']);
  await f.sources.upsert('replace',{externalId:'selected',revision:'unselected-v2',observedAt:at,kind:'message',layer:'original',text:'GENERATED_UNSELECTED_REPLACEMENT'});
  await f.onboarding.tick();assert.equal(f.calls.length,0);assert.equal((await f.read(run.id)).items.length,0);
- const item=f.store.db.prepare('SELECT selection_id FROM assistant_onboarding_items WHERE onboarding_id=?').get(run.id)!;
+ const item=f.store.db.prepare("SELECT json_extract(metadata_json,'$.selection_id') AS selection_id FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=?").get(run.id)!;
  f.materials.forget(note.material.id);
  assert.equal(f.store.db.prepare('SELECT input_json FROM task_records WHERE id=?').get(item.selection_id)!.input_json,null);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM assistant_onboarding_items WHERE onboarding_id=?').get(run.id)!.n,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM assistant_control_state WHERE kind='assistant_onboarding_item' AND item_id=?").get(run.id)!.n,0);
 });
 
 test('an interrupted progress write rolls back assistant admission instead of leaving an orphan model call',async t=>{
  const f=await fixture(t);await f.add('checkpoint','Generated checkpoint input.');
- f.store.db.exec(`CREATE TRIGGER generated_onboarding_checkpoint_failure BEFORE UPDATE OF followup_id ON assistant_onboarding_items
-  WHEN new.followup_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'Generated checkpoint failure'); END;`);
+ f.store.db.exec(`CREATE TRIGGER generated_onboarding_checkpoint_failure BEFORE UPDATE OF metadata_json ON assistant_control_state
+  WHEN new.kind='assistant_onboarding_item' AND json_extract(new.metadata_json,'$.followup_id') IS NOT NULL BEGIN SELECT RAISE(ABORT,'Generated checkpoint failure'); END;`);
  const run=await f.post(['checkpoint']);
  await f.until(async()=>{const progress=await f.read(run.id);return progress.failed===1;});
  assert.equal(f.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.onboarding.analysis'").get()!.n,0);

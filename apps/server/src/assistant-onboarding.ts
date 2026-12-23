@@ -347,10 +347,11 @@ export class AssistantOnboarding {
    cancelled:items.filter(item=>item.state==='cancelled').length,items};
  }
  private update(item:Item,values:Partial<Pick<Item,'memory_job_id'|'processing_ref'|'followup_id'|'completed_ref'|'error_code'>>){
-  Object.assign(item,values);
-  const {source_id:_,...stored}=item;
+  const {source_id:_,...stored}={...item,...values};
   this.transaction(()=>this.store.db.prepare("UPDATE assistant_control_state SET metadata_json=?,updated_at=? WHERE id=? AND kind='assistant_onboarding_item'")
    .run(JSON.stringify(stored),new Date().toISOString(),`aoi:${item.onboarding_id}:${item.position}`));
+  // A failed checkpoint must leave the caller comparing the last saved ID.
+  Object.assign(item,values);
  }
  private effectiveScope(id:string,plan:Plan){
   const ids=new Set<string>(),sources=new Set<string>();
@@ -481,12 +482,12 @@ export class AssistantOnboarding {
      }
      const id=existing?.id??randomUUID(),existingCard=existing&&outputs.cards.get(existing.id,input.scope);
      const {evidence,codingNextStep}=withCodingRequestEvidence(resolvedEvidence as Original[],coding);
-     outputs.cards.publish({id,kind,matterId:existingCard?.matterId??null,version:`onboarding:${taskId}:${destination}:${index}`,
+     const published=outputs.cards.publishProposal({id,kind,matterId:existingCard?.matterId??null,version:`onboarding:${taskId}:${destination}:${index}`,
       state:proposal.action==='resolve'?'resolved':'open',title:proposal.title,body:proposal.body+'\n\n'+proposal.reason,evidence,
       ...(destination==='feed'?{activity:activityUpdate(records.get(evidence[0]!.id)!,evidence[0]!,proposal.update??'milestone')}:{}),
       ...(codingNextStep?{codingNextStep}:{}),...proposal.feed,
       evidenceDependencies,sourceContextDependencies:input.pins},existing?.revision,input.scope,this.assertCurrent,internalIds);
-     (destination==='feed'?saved.activityIds:saved.cardIds).push(id);
+     if(published)(destination==='feed'?saved.activityIds:saved.cardIds).push(id);
     }
    }
    this.tasks.saveResult(task.id,task.revision,saved,deps(input.dependencies),this.assertCurrent);

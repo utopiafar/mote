@@ -2179,3 +2179,52 @@ test('single-item recoverable 409 stops auto-retrying after the cap and recovers
  await until(()=>f.node.store.db.prepare(`SELECT t.state FROM ${assistantChangeWork} w JOIN task_records t ON t.id=w.task_id WHERE w.capture_id=?`).get(note.id)?.state==='succeeded');
  assert.equal(f.service.feedStatus().blockedCount,0);
 });
+
+test('generic activity updates retain event time and read headline and deduplicate both paths',async t=>{
+ const f=await fixture(t),cards=f.node.featureServices.assistantCards;
+ const first=await f.add('Generated project kickoff.'),next=await f.add('Generated supporting diagram.');
+ const activity=(proof:ReturnType<typeof evidence>,cardId:string|null)=>({
+  cardId,title:'Generated kickoff',body:'Generated project started.',evidence:[proof],update:'milestone',
+ });
+ const {cardIds:[id]}=await f.run([first.material.ref],context=>({...answer(),activities:[activity(evidence(context,first.text),null)]}));
+ const head=cards.feedback(id,{action:'read',expectedRevision:1},all);
+ const generic=(context:Context)=>card(evidence(context,next.text),{
+  action:'update',cardId:id,relatedCardIds:[id],title:'Generated alternate headline',reminderReason:'Generated noisy reminder',
+ });
+ await f.run([next.material.ref],context=>answer([generic(context)]));
+ const updated=cards.get(id,all),history=cards.history(id,{scope:all}).items;
+ assert.equal(updated.revision,2);
+ assert.deepEqual([updated.version,updated.title,updated.readAt,updated.activity],[head.version,head.title,head.readAt,head.activity]);
+ assert.deepEqual(history[0].activity,{kind:'detail',at});
+ assert.equal(history[0].reminderReason,undefined);
+ assert.equal(history[0].body,'The generated plan needs an owner.');
+ await f.run([next.material.ref],context=>answer([generic(context)]));
+ await f.run([next.material.ref],context=>({...answer([generic(context)]),activities:[activity(evidence(context,next.text),id)]}));
+ assert.equal(cards.history(id,{scope:all}).items.length,2);
+ assert.equal(cards.get(id,all).readAt,head.readAt);
+});
+
+test('mobile Material citations drop duration-only proposals while retaining a grounded browsing row',async t=>{
+ const f=await fixture(t),cards=f.node.featureServices.assistantCards,appName='Fixture reader';
+ const base={deviceId:'generated-handset',deviceName:'Generated',platform:'android',appName,appId:'test.reader',capturedAt:at};
+ const idle=randomUUID(),post=randomUUID(),text='Generated article on river habitats';
+ await f.node.store.ingest({...base,id:idle,source:'activity',durationMs:4000,privacy:{collection:'activity'}});
+ await f.node.store.ingest({...base,id:post,source:'screen',durationMs:0,ocrText:text,ocr:{status:'completed'}});
+ await f.node.materialOrganizer.tick(100);
+ const refs=['mote.state-series','mote.capture-event'].map(kind=>f.node.materials.list({kind}).items[0]!.ref);
+ const result=await f.run(refs,(context,input)=>{
+  assert.match(input.question,/Mobile captures/);
+  const duration=evidence(context,'durationMs'),article=evidence(context,text);
+  return {...answer([card(duration)]),activities:[
+   {title:'Generated switch',body:'Generated foreground snapshot.',evidence:[duration]},
+   {title:'Generated river reading',body:'An article about habitats.',evidence:[article]},
+  ]};
+ });
+ assert.equal(result.cardIds.length,1);
+ const saved=cards.get(result.cardIds[0],all);
+ assert.equal(saved.title,'Generated river reading');
+ assert.equal(saved.track,'browsing');
+ assert.equal(saved.sourceApp,appName);
+ assert.deepEqual(cards.ideaCandidates(all,Date.now()),[]);
+ assert.equal(f.node.store.evidence([idle,post]).length,2);
+});

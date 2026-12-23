@@ -8,12 +8,14 @@ import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {retireTaskRecords,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,cardContextRole,cardEvidenceRole,listEvidenceLinkTargets} from './evidence-links.js';
 import {onAssistantCardFeedbackInserted,onAssistantCardHeadUpdated} from './assistant-card-storage.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_STARTED_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,IDEAS_STARTED_REVISION,LIBRARY_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {assertSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {codingMessageProof} from './coding-session-context.js';
+import {activityUpdate} from './assistant-card-output.js';
+import {mobileFeedDisposition,type FeedDisposition} from './assistant-mobile-feed.js';
 import {moteText} from './i18n.js';
 
 const cardKind=z.enum(['activity','suggestion','briefing','artifact','question','topic']);
@@ -25,7 +27,7 @@ const text=z.string().min(1).max(32000).refine(value=>value.trim().length>0,'Tex
 /** Model-supplied feed annotations are optional display evidence, not identity.
  * An invalid value is dropped instead of rejecting the card around it. */
 const feedFieldLimits={category:8,subject:40,action:16,gist:120} as const;
-type FeedFields=Pick<FeedItem,'category'|'subject'|'action'|'gist'>;
+type FeedFields=Pick<FeedItem,'track'|'sourceApp'|'category'|'subject'|'action'|'gist'>;
 type FeedPosition={at:string;id:string;cardSeq?:number;insight?:{at:string;id:string}};
 type FeedEntry={at:number;position:FeedPosition;item?:FeedItem;card?:{row:CardRow;visible:VisibleVersion;fields:FeedFields}};
 const feedControl=/[\u0000-\u001f\u007f]/;
@@ -89,7 +91,7 @@ export const assistantCardFeedbackSchema=z.object({
 export type AssistantCardFeedback=z.infer<typeof assistantCardFeedbackSchema>;
 type CardRow={seq:number;id:string;cursor_key:string;kind:z.infer<typeof cardKind>;matter_id:string|null;revision:number;current_version:string;state:'open'|'resolved'|'stale';accepted_task_id:string|null;read_at:string|null;created_at:string;updated_at:string};
 type VersionRow={seq:number;card_id:string;version:string;request_hash:string;state:'open'|'resolved';stale:number;private_json:string|null;created_at:string};
-type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'activity'|'category'|'subject'|'action'|'gist'>&{historicalEvidenceIds?:string[]};
+type Body=Pick<AssistantCardPublication,'title'|'body'|'evidence'|'sourceContextDependencies'|'reminderReason'|'codingNextStep'|'recording'|'activity'|'category'|'subject'|'action'|'gist'>&Pick<FeedItem,'track'|'sourceApp'>&{historicalEvidenceIds?:string[]};
 type VisibleVersion={snapshot:VersionRow;body:Body;ids:string[]};
 type ReviewEvidence={
  current:Map<string,CaptureRecord[]>;historical:Map<string,CaptureRecord[]>;selection?:Set<string>;
@@ -100,7 +102,7 @@ type ReviewEvidence={
  };
 };
 type FeedbackRow={seq:number;version:string;action:Exclude<AssistantCardFeedback['action'],'read'>;stale:number;private_json:string|null;created_at:string};
-type NotificationCandidate={id:string;revision:number;title:string;reason:string;state:CardRow['state'];readAt:string|null;
+type NotificationCandidate={track:FeedItem['track'];id:string;revision:number;title:string;reason:string;state:CardRow['state'];readAt:string|null;
  feedback:{action:FeedbackRow['action'];until?:string;createdAt:string}[];origin:string;currentVersionAt:string};
 type IdeaCard={
  id:string;kind:'suggestion'|'question';seq:number;revision:number;title:string;body:string;
@@ -297,6 +299,10 @@ export class AssistantCards {
   if(noCodingOriginals)return true;
   return !this.reader.hasCodingOriginals(body.evidence.map(item=>item.id));
  }
+ private disposition({body,ids}:VisibleVersion):FeedDisposition{
+  if(body.track==='main'||body.track==='browsing')return {track:body.track,sourceApp:feedText(body.sourceApp,80)};
+  return mobileFeedDisposition(this.store.db,body,ids);
+ }
  private visibleVersion(row:VersionRow,scope:QueryScope,requireReminder=false,review?:ReviewEvidence,preloaded?:{body?:Body;ids?:string[]}):VisibleVersion|undefined{
   if(!row.private_json)return;
   const body=preloaded?.body??this.payload(row);
@@ -396,7 +402,14 @@ export class AssistantCards {
 
  /** Replaying the same explicitly assigned id/version and complete payload is
   * idempotent. Hashes detect conflicting retries only; no text similarity is used. */
- publish(raw:AssistantCardPublication,expectedRevision:number|undefined,rawScope:QueryScope,assertCurrent:AssertTaskCurrent,internalDependencies:readonly string[]=[],historicalDependencies:readonly string[]=[]){
+ publish(...args:Parameters<AssistantCards['publishProposal']>){
+  const saved=this.publishProposal(...args);
+  if(!saved)throw new StoreError('Unsupported mobile card evidence',409);
+  return saved;
+ }
+ /** Model batches may omit a rejected proposal without losing independent work.
+  * Use the same evidence and current-state checks as direct domain publications. */
+ publishProposal(raw:AssistantCardPublication,expectedRevision:number|undefined,rawScope:QueryScope,assertCurrent:AssertTaskCurrent,internalDependencies:readonly string[]=[],historicalDependencies:readonly string[]=[]){
   const input=publishSchema.parse(raw),scope=queryScopeSchema.parse(rawScope),publicDependencies=validateTaskDependencies(input.evidenceDependencies),pins=input.sourceContextDependencies??[];
   const extra=[...new Set(internalDependencies)].sort(),dependencies=validateTaskDependencies({...publicDependencies,ids:[...publicDependencies.ids,...extra]});
   if(input.evidence.some(entry=>!dependencies.ids.includes(entry.id)))throw new StoreError('Card evidence is outside its disclosure dependencies',409);
@@ -421,15 +434,27 @@ export class AssistantCards {
     current=this.current(existing,scope);
     this.expect(existing,expectedRevision);
    }else if(expectedRevision!==undefined)throw new StoreError('Assistant card not found',404);
-   if(input.activity&&(input.kind!=='activity'||!input.evidence.length||input.reminderReason||input.activity.kind==='detail'&&!existing))
-    throw new StoreError('Activity progress needs an existing item or supporting milestone evidence',409);
    const ids=taskEvidenceIds(this.store,dependencies),sourceIds=[...new Set(pins.map(pin=>pin.sourceId))];
    assertPublicationCurrent(assertCurrent,ids);this.assertValid(ids,scope,sourceIds,historical);assertSourceContextDependencies(this.reader.sources.contexts,pins);
    if(existing)this.expect(this.row(input.id),expectedRevision!);
+   // Use the same event clock for callers that omitted the activity envelope.
+   if(existing&&input.kind==='activity'&&!input.activity){
+    const proof=input.evidence[0];
+    const record=proof&&this.readEvidence([proof.id],historical.includes(proof.id))?.[0];
+    if(!proof||!record)throw new StoreError('Activity progress needs supporting evidence',409);
+    input.activity=activityUpdate(record,proof,'detail');
+    delete input.reminderReason;
+   }
+   if(input.activity&&(input.kind!=='activity'||!input.evidence.length||input.reminderReason||input.activity.kind==='detail'&&!existing))
+    throw new StoreError('Activity progress needs an existing item or supporting milestone evidence',409);
+   const disposition=input.kind==='topic'?{track:'main' as const}:mobileFeedDisposition(this.store.db,input,ids);
+   if(disposition.track==='noise')return;
+   const browsing=disposition.track==='browsing';
+   if(browsing&&existing&&input.activity)input.activity.kind='detail';
    if(existing&&input.activity&&this.activityProofsRecorded(input.id,input.evidence,scope))return this.view(existing,scope,current);
    const advance=input.activity?.kind==='milestone'&&(!current?.body.activity||Date.parse(input.activity.at)>=Date.parse(current.body.activity.at));
    const keepHeadline=Boolean(input.activity&&existing&&!advance);
-   const at=this.now(),body=JSON.stringify({title:input.title,body:input.body,evidence:input.evidence,...(input.reminderReason?{reminderReason:input.reminderReason}:{}),
+   const at=this.now(),body=JSON.stringify({title:input.title,body:input.body,evidence:input.evidence,...(input.kind==='topic'?{}:disposition),...(input.reminderReason&&!browsing?{reminderReason:input.reminderReason}:{}),
      ...(input.codingNextStep?{codingNextStep:input.codingNextStep}:{}),...(input.recording?{recording:input.recording}:{}),...(input.activity?{activity:input.activity}:{}),...feedFields(input),...(pins.length?{sourceContextDependencies:pins}:{}),...(historical.length?{historicalEvidenceIds:historical}:{})});
    if(existing){
     this.writeHead(input.id,input.activity?(existing.matter_id??input.matterId):input.matterId,keepHeadline?existing.current_version:input.version,keepHeadline?existing.state:input.state,at);
@@ -453,6 +478,7 @@ export class AssistantCards {
    const matter=create(this.cardContent(row,visible,[]));
    this.expect(this.row(id),expectedRevision);
    this.writeHead(row.id,matter.id,row.current_version,row.state,this.now());
+   bumpProjectionRevision(this.store.db,ASSISTANT_REVISION);
    return matter;
   });
  }
@@ -518,12 +544,14 @@ export class AssistantCards {
     const snapshot=this.versionRow(row.id,row.current_version);
     const visible=snapshot&&this.visibleVersion(snapshot,scope,true,evidence),reason=visible?.body.reminderReason;
     if(!visible||!reason||!this.feedEligible(row,visible.body))continue;
+    const {track}=this.disposition(visible);
+    if(track==='noise')continue;
     const timing=this.notificationTiming(row.id,scope,visible.snapshot,evidence);
     if(!timing)continue;
     const feedback=this.visibleFeedback(row.id,scope,evidence).map(({item})=>item).filter(({action})=>action==='later'||action==='ignore'||action==='never_remind');
     // A hidden decision cannot authorize another reminder.
     if(decisionCount.get(row.id)?.n!==feedback.length)continue;
-    candidates.push({id:row.id,revision:row.revision,title:visible.body.title,reason,state:row.state,readAt:row.read_at,feedback,...timing});
+    candidates.push({track,id:row.id,revision:row.revision,title:visible.body.title,reason,state:row.state,readAt:row.read_at,feedback,...timing});
    }
    return candidates;
   });
@@ -644,7 +672,7 @@ export class AssistantCards {
    const noCodingOriginals=codingProofIds.size>0?!this.reader.hasCodingOriginals([...codingProofIds]):true;
    for(const {row,snapshot,body,ids} of prepared){
     const visible=this.visibleVersion(snapshot,scope,false,evidence,{body,ids});
-    if(!visible||!this.feedEligible(row,visible.body,noCodingOriginals))continue;
+    if(!visible||!this.feedEligible(row,visible.body,noCodingOriginals)||!row.accepted_task_id&&this.disposition(visible).track==='noise')continue;
     const taskId=this.acceptedTask(row,scope,evidence);
     if(row.accepted_task_id){
      if(!taskId)continue;
@@ -816,7 +844,7 @@ export class AssistantCards {
    const found:{row:CardRow;visible:VisibleVersion}[]=[];
    for(const row of this.feedRows(before,selected.limit+1,scope,evidence.selection)){
     const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
-    if(visible&&this.feedEligible(row,visible.body))found.push({row,visible});
+    if(visible&&this.feedEligible(row,visible.body)&&this.disposition(visible).track!=='noise')found.push({row,visible});
     if(found.length>selected.limit)break;
    }
    const items=found.slice(0,selected.limit).map(({row,visible})=>this.view(row,scope,visible)),last=items.at(-1);
@@ -842,19 +870,21 @@ export class AssistantCards {
    return {at,id:value.id};
   }catch{throw new StoreError('Invalid assistant feed cursor');}
  }
- private feedRevision(){
-  const cards=this.store.db.prepare('SELECT coalesce(max(seq),0) AS seq,coalesce(max(revision),0) AS revision FROM assistant_cards').get() as {seq:number;revision:number};
-  const feedback=Number((this.store.db.prepare('SELECT coalesce(max(seq),0) AS n FROM assistant_card_feedback').get() as {n:number}).n);
-  let insights=0;
-  if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='insights'").get())
-   insights=Number((this.store.db.prepare('SELECT coalesce(max(rowid),0) AS n FROM insights').get() as {n:number}).n);
-  return `feed:${this.store.deletionRevision()}:${cards.seq}:${cards.revision}:${feedback}:${insights}`;
+ /** Fingerprint the ordered, visible set across all pages. Unrelated ingest
+  * invalidates the cache, but must not reset a reader's pagination or ETag. */
+ private feedRevision(entries:FeedEntry[]){
+  const versions=entries.map(({position,card})=>card?
+   [position.id,position.at,card.row.revision,card.row.read_at,card.fields.track,card.fields.sourceApp]:
+   [position.id,position.at]);
+  return 'feed:'+sha256(JSON.stringify([this.store.deletionRevision(),versions]));
  }
  /** Lightweight projection revisions key both conditional requests and hot snapshots. */
  feedCacheKey(query:FeedQuery,extra?:unknown):string{
   const timeZone=query.tz??query.scope.timeZone??'UTC';
   const bounds=feedWindow(query.window,timeZone,this.now());
-  const revision=[readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,IDEAS_BASE_REVISION)];
+  // Legacy track and app labels also depend on original capture metadata.
+  const revision=([ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION] as const)
+   .map(key=>readProjectionRevision(this.store.db,key));
   return sha256(canonicalRecipeJson({revision,bounds,query,extra:extra??null}));
  }
  /** Discoveries are saved owner reports, not evidence-bearing cards. They are
@@ -876,7 +906,7 @@ export class AssistantCards {
    const body=feedDocument(answer).slice(0,32000);
    if(!title||!body||query&&!feedMatch(query,[title,body]))continue;
    entries.push({at,position:{at:row.created_at,id:row.id,insight:{at:row.created_at,id:row.id}},item:{
-    id:row.id,kind:'discovery',matterId:null,version:row.id,state:'open',revision:0,title,body,evidence:[],
+    id:row.id,kind:'discovery',track:'main',matterId:null,version:row.id,state:'open',revision:0,title,body,evidence:[],
     evidenceDependencies:{version:1,complete:true,ids:[]},feedback:[],readAt:null,acceptedTaskId:null,taskScope:null,taskEvidence:[],
     evidenceOrigins:[],createdAt:row.created_at,updatedAt:row.created_at}});
   }
@@ -899,8 +929,8 @@ export class AssistantCards {
  feed(query:FeedQuery):FeedPage{
   return this.transaction(()=>this.reader.withReadMetadata(()=>{
    const scope=query.scope,timeZone=query.tz??scope.timeZone??'UTC',{from,to}=feedWindow(query.window,timeZone,this.now());
-   const revision=this.feedRevision(),empty:FeedPage={items:[],nextCursor:null,categories:[],revision};
-   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return empty;
+   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)
+    return {items:[],nextCursor:null,categories:[],revision:this.feedRevision([])};
    const kinds=query.kinds?new Set(query.kinds):undefined,includeDiscovery=Boolean(kinds?.has('discovery')),
     cardKinds=kinds&&new Set<string>([...kinds].filter(kind=>kind!=='discovery'));
    const evidence=this.reviewEvidence(scope);
@@ -908,12 +938,16 @@ export class AssistantCards {
    if(cardKinds===undefined||cardKinds.size>0){
     for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
      if(cardKinds&&!cardKinds.has(row.kind)||query.unread&&row.read_at!==null)continue;
-     const snapshot=this.versionRow(row.id,row.current_version),visible=snapshot&&this.visibleVersion(snapshot,scope,false,evidence);
-     if(!visible||!this.feedEligible(row,visible.body))continue;
-     const at=Date.parse(visible.body.activity?.at??row.created_at);
+     const snapshot=this.versionRow(row.id,row.current_version);
+     if(!snapshot?.private_json)continue;
+     const body=this.payload(snapshot),at=Date.parse(body.activity?.at??row.created_at);
      if(!Number.isFinite(at)||from!==undefined&&at<from||to!==undefined&&at>=to)continue;
-     const fields=feedFields(visible.body);
-     if(query.q&&!feedMatch(query.q,[visible.body.title,fields.gist]))continue;
+     const visible=this.visibleVersion(snapshot,scope,false,evidence,{body});
+     if(!visible||!this.feedEligible(row,body))continue;
+     const {track,sourceApp}=this.disposition(visible);
+     if(track==='noise'||query.unread&&track==='browsing')continue;
+     const fields={...feedFields(visible.body),track,...(sourceApp?{sourceApp}:{})};
+     if(query.q&&!feedMatch(query.q,[visible.body.title,fields.gist,fields.subject,sourceApp]))continue;
      candidates.push({row,visible,fields});
     }
    }
@@ -926,12 +960,12 @@ export class AssistantCards {
     const at=visible.body.activity?.at??row.created_at;
     return {at:Date.parse(at),position:{at,id:row.id,cardSeq:row.seq},card:{row,visible,fields}};
    });
-   if(includeDiscovery&&!query.category)entries.push(...this.feedDiscoveries(from,to,query.q));
+   if(includeDiscovery&&!query.category&&!query.unread)entries.push(...this.feedDiscoveries(from,to,query.q));
    entries.sort((a,b)=>b.at-a.at||(a.position.id<b.position.id?1:a.position.id>b.position.id?-1:0));
    const filter=this.feedFilter(query,timeZone),after=query.cursor?this.feedCursor(query.cursor,filter):undefined,
     remaining=after?entries.filter(entry=>entry.at<after.at||entry.at===after.at&&entry.position.id<after.id):entries,
     page=remaining.slice(0,query.limit);
-   return {items:page.map(entry=>entry.item??this.feedCardItem(entry.card!,scope)),nextCursor:remaining.length>query.limit&&page.length?this.feedNextCursor(page,filter):null,categories,revision};
+   return {items:page.map(entry=>entry.item??this.feedCardItem(entry.card!,scope)),nextCursor:remaining.length>query.limit&&page.length?this.feedNextCursor(page,filter):null,categories,revision:this.feedRevision(entries)};
   }));
  }
  /** Internal analysis input. Read all visible cards and feedback in one

@@ -206,3 +206,20 @@ test('invalid preferences are rejected and notifications never expose out-of-sco
  const denied=await f.node.app.inject({url:'/api/assistant-notifications?'+f.scopeQuery(),headers:{authorization:'Bearer '+collector.token}});assert.equal(denied.statusCode,403);
  const deniedSettings=await f.node.app.inject({method:'PUT',url:'/api/configuration/notifications',headers:{authorization:'Bearer '+collector.token},payload:{revision:view.revision,value:{enabled:false}}});assert.equal(deniedSettings.statusCode,403);
 });
+
+test('passive mobile reminders are quiet even on legacy heads and never reserve a slot',async t=>{
+ const f=await fixture(t,'2026-11-13T10:00:00.000Z'),id=randomUUID(),original=randomUUID();
+ await f.node.store.ingest({id:original,deviceId:'generated-mobile',deviceName:'Generated',platform:'android',source:'screen',
+  capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated evidence in a third-party post'});
+ const saved=f.publish(f.publication(id,original,'passive',{kind:'briefing',title:'Reading a post'}));
+ assert.equal(saved.track,'browsing');
+ assert.equal(saved.reminderReason,undefined);
+ const db=f.node.store.db;
+ db.prepare("UPDATE assistant_card_versions SET private_json=json_set(private_json,'$.reminderReason','Generated reason') WHERE card_id=?").run(id);
+ assert.deepEqual(await f.notifications(),[]);
+ db.prepare("UPDATE assistant_card_versions SET private_json=json_remove(private_json,'$.track') WHERE card_id=?").run(id);
+ assert.deepEqual(await f.notifications(),[]);
+ f.setTime('2026-11-13T10:01:00.000Z');
+ const main=f.publish(f.publication(randomUUID(),await f.capture('Generated evidence')));
+ assert.equal((await f.notifications())[0]?.id,main.id);
+});
