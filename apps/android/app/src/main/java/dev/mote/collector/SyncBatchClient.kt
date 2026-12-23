@@ -1,6 +1,5 @@
 package dev.mote.collector
 
-import okhttp3.Call
 import okhttp3.Response
 import okio.Buffer
 import okio.GzipSink
@@ -10,6 +9,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 data class BlobUploadResult(val sha256: String, val size: Long, val duplicate: Boolean)
 data class SyncCursors(val perception: Long, val notifications: Long)
@@ -30,33 +30,34 @@ data class SyncBatchResponse(
 internal class SyncHttpFailure(val status: Int, val code: String) : IOException("Sync HTTP $status")
 
 /** Blocking owner transport. SyncHttpClient owns routing, connection reuse and cancellation. */
-class SyncBatchClient(private val deadlineNanos: Long? = null) {
-    private fun request(
+class SyncBatchClient(private val deadlineNanos: Long? = null, private val diagnostics: Diagnostics? = null) {
+    private var firstRequest = true
+
+    private fun <T> request(
         server: String, token: String, method: String, path: String,
         bytes: ByteArray? = null, file: File? = null, contentType: String? = null, gzip: Boolean = false,
-    ): Call {
+        read: (Response) -> T,
+    ): T {
         val headers = buildMap {
             put("Authorization", "Bearer $token")
             if (gzip) put("Content-Encoding", "gzip")
         }
-        return SyncHttpClient.newCall(method, "${server.trimEnd('/')}/api/sync/$path", headers, bytes,
+        var written = 0L
+        val call = SyncHttpClient.newCall(method, "${server.trimEnd('/')}/api/sync/$path", headers, bytes,
             contentType, meterUpload = true, collectorSending = true, maxResponseBytes = RESPONSE_LIMIT,
-            bodyFile = file).also { call -> deadlineNanos?.let { call.timeout().deadlineNanoTime(it) } }
+            bodyFile = file, onUpload = { written += it })
+        deadlineNanos?.let { call.timeout().deadlineNanoTime(it) }
+        val start = System.nanoTime()
+        try {
+            return call.execute().use(read)
+        } finally {
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            runCatching { diagnostics?.syncRequest(firstRequest, written, elapsed) }
+            firstRequest = false
+        }
     }
 
     private fun Response.failure() = SyncHttpFailure(code, centralResponseFailureCode(failureBody()))
-
-    fun headBlob(server: String, token: String, sha256: String): Boolean {
-        require(sha256.matches(syncBlobHash))
-        return request(server, token, "HEAD", "blobs/$sha256").execute().use {
-            when (it.code) {
-                200 -> true
-                404 -> false
-                403 -> throw SyncHttpFailure(403, "forbidden")
-                else -> throw it.failure()
-            }
-        }
-    }
 
     fun putBlob(server: String, token: String, sha256: String, file: File, contentType: String = BINARY) =
         upload(server, token, sha256, contentType, file = file)
@@ -70,7 +71,7 @@ class SyncBatchClient(private val deadlineNanos: Long? = null) {
     ): BlobUploadResult {
         require(sha256.matches(syncBlobHash))
         val size = file?.length() ?: checkNotNull(bytes).size.toLong()
-        return request(server, token, "PUT", "blobs/$sha256", bytes, file, contentType).execute().use { response ->
+        return request(server, token, "PUT", "blobs/$sha256", bytes, file, contentType) { response ->
             if (response.code != 200 && response.code != 201) throw response.failure()
             response.decode { root ->
                 val result = BlobUploadResult(root.text("sha256", 64), root.number("size"), root.flag("duplicate"))
@@ -81,7 +82,7 @@ class SyncBatchClient(private val deadlineNanos: Long? = null) {
     }
 
     internal fun endpoints(server: String, token: String): EndpointRouter.Endpoints =
-        request(server, token, "GET", "endpoints").execute().use { response ->
+        request(server, token, "GET", "endpoints") { response ->
             if (response.code != 200) throw response.failure()
             response.decode { EndpointRouter.Endpoints(it.text("serverVersion", 100), it.lanUrls()) }
         }
@@ -97,7 +98,7 @@ class SyncBatchClient(private val deadlineNanos: Long? = null) {
             }
         }
         return request(server, token, "POST", "batch", bytes = body.readByteArray(),
-            contentType = "application/x-ndjson", gzip = gzip).execute().use { response ->
+            contentType = "application/x-ndjson", gzip = gzip) { response ->
             if (response.code != 200) throw response.failure()
             response.decode { root ->
                 val acked = root.entries("acked", ::ack)

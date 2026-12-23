@@ -51,7 +51,7 @@ class OfflineSyncInstrumentedTest {
         val settings = Settings(context)
         require(!settings.enabled && context.queue().depth() == 0 && QuickNotes.draft(context).read().text.isEmpty() && context.localSources().sources().isEmpty())
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap()
-        fun cancel() { listOf("mote-heartbeat", "mote-heartbeat-now", "mote-upload", "mote-upload-timer", "mote-upload-recovery", SyncSchedule.MEDIA_WORK, "mote-source-scan", "mote-source-periodic").forEach {
+        fun cancel() { listOf("mote-heartbeat", "mote-heartbeat-now", SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-source-scan", "mote-source-periodic").forEach {
             WorkManager.getInstance(context).cancelUniqueWork(it).result.get(5, TimeUnit.SECONDS)
         } }
         try {

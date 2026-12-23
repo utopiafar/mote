@@ -34,8 +34,13 @@ object HttpJson {
         try {
             val call = SyncHttpClient.newCall(method, url, requestHeaders, body, contentType, meterUpload = meter,
                 collectorSending = sendingContext != null, maxResponseBytes = maxResponseBytes)
+            val settings = sendingContext?.let(::Settings)
+            val policy = settings?.read()
             return TransferRequestGuard.within({
-                sendingContext?.let { SyncSchedule.requireConditions(it, Settings(it).read(), media) }
+                if (sendingContext != null && settings != null && policy != null) {
+                    if (!settings.sameTransferPolicy(policy)) throw java.io.InterruptedIOException("Send policy changed")
+                    SyncSchedule.requireConditions(sendingContext, policy, media)
+                }
                 if (ConnectionGuard.reconfiguring() && !ConnectionGuard.ownsConfiguration()) throw java.io.InterruptedIOException("Configuration changed")
             }) {
                 call.execute().use { response ->

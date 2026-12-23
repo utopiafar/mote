@@ -281,7 +281,7 @@ class FinalSelectedRiskInstrumentedTest {
                 File(context.filesDir,"final-selected-risk/calendar-enabled-local-facts.json").writeText(facts.toString())
             }
         }finally{
-            sourceId?.let{store.setEnabled(it,false)};SourceWork.schedule(context);listOf("mote-source-scan","mote-source-periodic",SyncSchedule.MEDIA_WORK).forEach{manager.cancelUniqueWork(it).result.get()};until("Only temporary source work stopped"){listOf("mote-source-scan","mote-source-periodic",SyncSchedule.MEDIA_WORK).all{name->manager.getWorkInfosForUniqueWork(name).get().all{it.state.isFinished}}};sourceId?.let{store.remove(it)};HttpJson.onRequest=previousHook;assertEquals(before,store.sources());assertEquals(calendars,calendarRows(CalendarContract.Calendars.CONTENT_URI,arrayOf("_id","account_name","account_type","calendar_displayName"),"_id=1"));assertEquals(events,calendarRows(CalendarContract.Events.CONTENT_URI,columns,"calendar_id=1"))
+            sourceId?.let{store.setEnabled(it,false)};SourceWork.schedule(context);listOf("mote-source-scan","mote-source-periodic",SyncSchedule.WORK).forEach{manager.cancelUniqueWork(it).result.get()};until("Only temporary source work stopped"){listOf("mote-source-scan","mote-source-periodic",SyncSchedule.WORK).all{name->manager.getWorkInfosForUniqueWork(name).get().all{it.state.isFinished}}};sourceId?.let{store.remove(it)};HttpJson.onRequest=previousHook;assertEquals(before,store.sources());assertEquals(calendars,calendarRows(CalendarContract.Calendars.CONTENT_URI,arrayOf("_id","account_name","account_type","calendar_displayName"),"_id=1"));assertEquals(events,calendarRows(CalendarContract.Events.CONTENT_URI,columns,"calendar_id=1"))
         }
     }
 

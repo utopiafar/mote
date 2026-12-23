@@ -145,7 +145,26 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
     private val helper = QueueDatabase(app, name)
     @VisibleForTesting internal val db: SQLiteDatabase = helper.writableDatabase
     internal val writer = Any()
-    internal val draining = AtomicBoolean()
+    internal val diagnostics = Diagnostics(app)
+    private var draining = false
+    internal val pendingRescan = AtomicBoolean()
+
+    // A producer either wakes the current owner or schedules work after its release.
+    @Synchronized internal fun requestRescan(): Boolean {
+        if (draining) pendingRescan.set(true)
+        return draining
+    }
+
+    @Synchronized internal fun beginDrain(): Boolean {
+        if (requestRescan()) return false
+        draining = true
+        return true
+    }
+
+    @Synchronized internal fun endDrain(): Boolean {
+        draining = false
+        return pendingRescan.getAndSet(false)
+    }
     @Volatile internal var sendingFiles: Set<String> = emptySet()
     val metrics = SyncQueueMetrics(initialSnapshot())
     @Volatile internal var totals: Map<String, Long> = db.rawQuery("SELECT key,n FROM sync_totals", null).use {
@@ -345,16 +364,22 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
     // and scanning the entire backlog on every ACK.
     private fun pendingIds(size: Int) = "id IN (${List(size) { "?" }.joinToString()}) AND +status='pending' AND hold IS NULL AND shelved=0"
 
-    private fun pendingDelta(where: String, args: Array<String>, delta: SyncQueueMetrics.Delta, sign: Int): Int {
+    private fun pendingDelta(where: String, args: Array<String>, delta: SyncQueueMetrics.Delta, sign: Int,
+                             wireBytes: Map<String, Int> = emptyMap()): Int {
         var count = 0
-        db.rawQuery("""SELECT has_media,count(*),sum(payload_bytes+blob_size),kind,channel,sum(payload_bytes)
-            FROM sync_items WHERE $where GROUP BY has_media,kind,channel""", args)
+        // Inline captures change the confirmed JSON size, never the stored backlog size.
+        val group = if (wireBytes.isEmpty()) "has_media,kind,channel" else "id"
+        db.rawQuery("""SELECT has_media,count(*),sum(payload_bytes+blob_size),kind,channel,sum(payload_bytes),id
+            FROM sync_items WHERE $where GROUP BY $group""", args)
             .use { rows ->
                 while (rows.moveToNext()) {
                     count += rows.getInt(1)
                     val capture = rows.getString(3) == "capture"
                     if (capture) delta.capturePending += sign * rows.getInt(1)
-                    if (sign < 0) delta.account(if (capture) rows.getString(4) else "source", true, rows.getLong(1), rows.getLong(5))
+                    if (sign < 0) {
+                        val size = wireBytes[rows.getString(6)]?.toLong() ?: rows.getLong(5)
+                        delta.account(if (capture) rows.getString(4) else "source", true, rows.getLong(1), size)
+                    }
                     delta.pending(rows.getInt(0) != 0, sign * rows.getInt(1), sign * rows.getLong(2))
                 }
             }
@@ -362,13 +387,21 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
     }
 
     fun acknowledgeBatch(ids: Collection<String>, nowMs: Long = System.currentTimeMillis(),
-                         origin: String? = null, receipts: Map<String, String> = emptyMap()): Int {
-        if (ids.isEmpty()) return 0
+                         origin: String? = null, receipts: Map<String, String> = emptyMap()): Int =
+        settleBatch(ids, origin, receipts, emptyList(), null, emptyMap(), nowMs)
+
+    /** One durable checkpoint per valid response, including tombstones, receipts and ledger totals. */
+    internal fun settleBatch(
+        ids: Collection<String>, origin: String?, receipts: Map<String, String>,
+        failures: List<SyncItemFailure>, serverVersion: String?, wireBytes: Map<String, Int>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        if (ids.isEmpty() && failures.isEmpty()) return 0
         return write { delta ->
             val batch = java.util.UUID.randomUUID().toString()
             for (slice in ids.chunked(ID_SLICE)) {
                 val where = pendingIds(slice.size)
-                val count = pendingDelta(where, slice.toTypedArray(), delta, -1)
+                val count = pendingDelta(where, slice.toTypedArray(), delta, -1, wireBytes)
                 if (count == 0) continue
                 db.execSQL("UPDATE sync_items SET status='acked',acked_at_ms=?,origin=coalesce(?,origin),batch_id=? WHERE $where",
                     arrayOf<Any?>(nowMs, origin, batch, *slice.toTypedArray()))
@@ -384,6 +417,7 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
                 }
                 resolveAttachments(db, delta)
             }
+            if (failures.isNotEmpty()) recordFailures(delta, failures, serverVersion)
             delta.acked
         }
     }
@@ -394,45 +428,50 @@ class SyncQueueStore @VisibleForTesting internal constructor(context: Context, n
         failures: List<SyncItemFailure>, serverVersion: String?, maxRetryableFailures: Int = 3,
     ): Int {
         if (failures.isEmpty()) return 0
-        val byId = failures.associateBy { it.id }
         return write { delta ->
-            db.compileStatement("""
-                UPDATE sync_items SET fail_count=fail_count+1,last_error_code=?,last_error_kind=?,
-                    status=?,quarantined_server_version=? WHERE id=? AND status='pending'
-            """.trimIndent()).use { update ->
-                for (ids in byId.keys.chunked(ID_SLICE)) {
-                    db.rawQuery("SELECT id,has_media,payload_bytes+blob_size,fail_count,kind FROM sync_items WHERE ${pendingIds(ids.size)}",
-                        ids.toTypedArray()).use { rows ->
-                        while (rows.moveToNext()) {
-                            val failure = byId.getValue(rows.getString(0))
-                            val isolate = !failure.retryable || rows.getInt(3) + 1 >= maxRetryableFailures
-                            update.bindLong(1, failure.code.toLong())
-                            update.bindString(2, failure.error)
-                            update.bindString(3, if (isolate) "quarantined" else "pending")
-                            if (isolate && !serverVersion.isNullOrBlank()) update.bindString(4, serverVersion)
-                            else update.bindNull(4)
-                            update.bindString(5, failure.id)
-                            update.executeUpdateDelete()
-                            if (isolate) {
-                                // A forgotten media asset remains a tombstone across MediaStore ID reuse.
-                                if (failure.code == 410 && rows.getString(4) == "file" && failure.error != "local_blob_missing") {
-                                    val key = arrayOf(failure.id)
-                                    db.rawQuery("SELECT facts FROM file_catalog WHERE sync_id=?", key).use { files ->
-                                        if (files.moveToFirst()) {
-                                            val facts = JSONObject(files.getString(0)).put("forgotten",true)
-                                            db.execSQL("UPDATE file_catalog SET dirty=0,facts=? WHERE sync_id=?",arrayOf(facts.toString(),failure.id))
-                                        }
+            recordFailures(delta, failures, serverVersion, maxRetryableFailures)
+            delta.quarantined
+        }
+    }
+
+    private fun recordFailures(delta: SyncQueueMetrics.Delta, failures: List<SyncItemFailure>,
+                               serverVersion: String?, maxRetryableFailures: Int = 3) {
+        val byId = failures.associateBy { it.id }
+        db.compileStatement("""
+            UPDATE sync_items SET fail_count=fail_count+1,last_error_code=?,last_error_kind=?,
+                status=?,quarantined_server_version=? WHERE id=? AND status='pending'
+        """.trimIndent()).use { update ->
+            for (ids in byId.keys.chunked(ID_SLICE)) {
+                db.rawQuery("SELECT id,has_media,payload_bytes+blob_size,fail_count,kind FROM sync_items WHERE ${pendingIds(ids.size)}",
+                    ids.toTypedArray()).use { rows ->
+                    while (rows.moveToNext()) {
+                        val failure = byId.getValue(rows.getString(0))
+                        val isolate = !failure.retryable || rows.getInt(3) + 1 >= maxRetryableFailures
+                        update.bindLong(1, failure.code.toLong())
+                        update.bindString(2, failure.error)
+                        update.bindString(3, if (isolate) "quarantined" else "pending")
+                        if (isolate && !serverVersion.isNullOrBlank()) update.bindString(4, serverVersion)
+                        else update.bindNull(4)
+                        update.bindString(5, failure.id)
+                        update.executeUpdateDelete()
+                        if (isolate) {
+                            // A forgotten media asset remains a tombstone across MediaStore ID reuse.
+                            if (failure.code == 410 && rows.getString(4) == "file" && failure.error != "local_blob_missing") {
+                                val key = arrayOf(failure.id)
+                                db.rawQuery("SELECT facts FROM file_catalog WHERE sync_id=?", key).use { files ->
+                                    if (files.moveToFirst()) {
+                                        val facts = JSONObject(files.getString(0)).put("forgotten",true)
+                                        db.execSQL("UPDATE file_catalog SET dirty=0,facts=? WHERE sync_id=?",arrayOf(facts.toString(),failure.id))
                                     }
                                 }
-                                delta.pending(rows.getInt(1) != 0, -1, -rows.getLong(2))
-                                delta.quarantined++
-                                if (rows.getString(4) == "capture") delta.capturePending--
                             }
+                            delta.pending(rows.getInt(1) != 0, -1, -rows.getLong(2))
+                            delta.quarantined++
+                            if (rows.getString(4) == "capture") delta.capturePending--
                         }
                     }
                 }
             }
-            delta.quarantined
         }
     }
 

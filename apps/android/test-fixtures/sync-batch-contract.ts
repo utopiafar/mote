@@ -86,23 +86,29 @@ try {
     'apps/android/app/build/test-results/testDebugUnitTest/TEST-dev.mote.collector.SyncCentralContractTest.xml'), 'utf8');
   assert.match(report, /<testcase name="realCentralPersistsAllKindsAndAcknowledgesTheSameFiveRevisionsTwice"/);
   for (const key of ['skipped','failures','errors']) assert.ok(report.includes(key + '="0"'), key);
-  assert.deepEqual(uploads.sort(), [hash(screen), hash(large)].sort(), 'no repeated blob PUT on a fresh queue');
+  assert.deepEqual(uploads, [hash(large)], 'only the missing large original needs a PUT');
   const batches: SyncBatchResponse[] = replies.map(reply => syncBatchResponseSchema.parse(reply));
-  assert.equal(batches.length, 2, 'exactly one batch POST per drain');
-  const [first, replay] = batches;
-  for (const batch of batches) {
-    assert.equal(batch.acked.length, 5);
+  assert.equal(batches.length, 3, 'first POST, repair POST and duplicate replay');
+  const [first, repair, replay] = batches;
+  assert.deepEqual(first.missingBlobs, [hash(large)]);
+  assert.deepEqual(first.failed, [{kind:'file', id:'large.bin', code:409, error:'missing_blob', retryable:false}]);
+  assert.deepEqual(first.acked.map(a => a.kind), ['capture','capture','file','source_item']);
+  assert.deepEqual(repair.acked.map(a => a.kind), ['file']);
+  assert.deepEqual(first.lanUrls, []);
+  for (const batch of [repair, replay]) {
     assert.deepEqual(batch.failed, []);
     assert.deepEqual(batch.missingBlobs, []);
     assert.deepEqual(batch.lanUrls, []);
   }
   assert.deepEqual(first.duplicates, []);
-  assert.deepEqual(first.acked.map(a => a.kind), ['capture','capture','file','file','source_item']);
-  assert.ok(first.acked.every(a => !a.duplicate));
-  assert.deepEqual(replay.acked, first.acked.map(a => ({...a, duplicate:true})));
+  assert.deepEqual(repair.duplicates, []);
+  const [text, image, inline, source] = first.acked;
+  const [blob] = repair.acked;
+  const all = [text, image, inline, blob, source];
+  assert.ok(all.every(a => !a.duplicate));
+  assert.deepEqual(replay.acked, all.map(a => ({...a, duplicate:true})));
   assert.deepEqual(replay.duplicates, replay.acked);
 
-  const [text, image, inline, blob, source] = first.acked;
   const {store, files, sources} = central;
   assert.equal(store.stats().captures, 5);
   assert.equal(store.evidence([text.id])[0].ocrText, 'Generated text body');
@@ -116,8 +122,8 @@ try {
   }
   assert.equal(sources.getSource('generated-sync-notes').name, 'Generated notes');
   assert.equal(store.evidence([source.id])[0].ocrText, 'Generated source body');
-  console.log('Real Central ' + first.serverVersion + ' passed: 2 gzip NDJSON POSTs, 5 stored, 5 replay duplicates, 0 failed.');
-  console.log('Verified text, PNG, inline file, ' + large.length + '-byte file and source item. 2 blob PUTs total.');
+  console.log('Real Central ' + first.serverVersion + ' passed 3 gzip NDJSON POSTs, 5 stored and 5 replay duplicates.');
+  console.log('Verified text, PNG, inline file, ' + large.length + '-byte file and source item with 1 blob PUT.');
 } finally {
   process.removeListener('SIGINT', stop);
   process.removeListener('SIGTERM', stop);

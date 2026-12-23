@@ -1,13 +1,21 @@
 package dev.mote.collector
 
+import okio.ByteString.Companion.toByteString
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /** Drained means no more eligible work on this network. Only AuthRequired warrants reconnecting. */
-enum class DrainOutcome { Drained, RetryLater, AuthRequired, Cancelled }
+enum class DrainOutcome { Drained, MorePending, Coalesced, RetryLater, AuthRequired, Cancelled }
+
+internal const val INLINE_CAPTURE_MAX_BYTES = 256 * 1024
+private const val INLINE_FILE_MAX_BYTES = 256 * 1024
+private const val MAX_BATCH_BYTES = 2 * 1024 * 1024
+private const val MAX_BATCH_ITEMS = 50
+private const val MAX_BLOB_REPAIRS = 2
 
 /** One blocking run on a worker/IO thread. No queue transaction spans a network operation. */
 class SyncDrainEngine(
@@ -23,32 +31,55 @@ class SyncDrainEngine(
         server: String, token: String,
         policy: SyncNetworkPolicy = SyncNetworkPolicy.TEXT_ANY_MEDIA_WIFI,
         isCancelled: () -> Boolean = { false },
-        maxBatches: Int = 1000, maxDurationMs: Long = 5 * 60_000L,
+        maxBatches: Int = 1000, maxDurationMs: Long = 5 * 60_000L, maxItems: Int = MAX_BATCH_ITEMS,
     ): DrainOutcome {
-        if (!queueStore.draining.compareAndSet(false, true)) return DrainOutcome.RetryLater
-        val cancelled = { isCancelled() || Thread.currentThread().isInterrupted }
-        return try {
+        if (!queueStore.beginDrain()) return DrainOutcome.Coalesced
+        val rescan: Boolean
+        val outcome = try {
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxDurationMs)
-            Run(server, token, policy, cancelled, deadline, maxBatches).drain()
-        } catch (e: SyncHttpFailure) {
-            if (credentialRejected(e.status, e.code)) DrainOutcome.AuthRequired else DrainOutcome.RetryLater
-        } catch (_: IOException) {
-            if (cancelled()) DrainOutcome.Cancelled else DrainOutcome.RetryLater
+            Run(server, token, policy, { isCancelled() || Thread.currentThread().isInterrupted },
+                deadline, maxBatches, maxItems.coerceIn(1, MAX_BATCH_ITEMS)).drain()
         } finally {
-            queueStore.draining.set(false)
+            rescan = queueStore.endDrain()
         }
+        // A producer can arrive between the last empty SELECT and releasing ownership.
+        return if (rescan && outcome == DrainOutcome.Drained) DrainOutcome.MorePending else outcome
+    }
+
+    /** Inline only in the wire copy. The retained library and the WAL keep their original hash. */
+    private fun inline(item: SyncQueueItem): SyncQueueItem {
+        val hash = item.blobSha256 ?: return item
+        val limit = when (item.kind) {
+            "capture" -> INLINE_CAPTURE_MAX_BYTES
+            "file" -> INLINE_FILE_MAX_BYTES
+            else -> return item
+        }
+        val file = blobStore.fileFor(hash)
+        val size = file.length()
+        if (size !in 1L..limit.toLong()) return item
+        val bytes = try { file.readBytes() } catch (_: IOException) { return item }
+        // A corrupt or missing local copy may still be present at Central. Ask by hash.
+        if (bytes.size.toLong() != size || bytes.toByteString().sha256().hex() != hash) return item
+        val payload = try { JSONObject(item.payloadJson) } catch (_: JSONException) { return item }
+        payload.remove("blobSha256")
+        payload.put(if (item.kind == "capture") "imageBase64" else "inlineBase64", Base64.getEncoder().encodeToString(bytes))
+        return item.copy(payloadJson = payload.toString(), blobSha256 = null, blobSize = 0)
     }
 
     private inner class Run(
         val server: String, val token: String, val policy: SyncNetworkPolicy,
-        val cancelled: () -> Boolean, val deadline: Long, var batchesLeft: Int,
+        val cancelled: () -> Boolean, val deadline: Long, var batchesLeft: Int, val maxItems: Int,
     ) {
-        val client = SyncBatchClient(deadline)
-        val knownBlobs = mutableSetOf<String>()
-        var version: String? = null
+        private val client = SyncBatchClient(deadline, queueStore.diagnostics)
+        private val origin = server.trimEnd('/')
+        private val unavailable = mutableSetOf<String>()
+        private var version: String? = null
+        private var ackedCount = 0
+        private var deferMedia = false
+        private val expired get() = System.nanoTime() - deadline >= 0
 
         private fun checkActive() {
-            if (cancelled() || System.nanoTime() - deadline >= 0) throw InterruptedIOException()
+            if (cancelled() || expired) throw InterruptedIOException()
         }
 
         private fun <T> transfer(media: Boolean, action: () -> T): T = TransferRequestGuard.within({
@@ -58,22 +89,73 @@ class SyncDrainEngine(
 
         private fun observe(router: EndpointRouter?, wifi: Long?, endpoints: EndpointRouter.Endpoints) {
             router?.learn(server, wifi, endpoints)
-            // Failures in this run are stamped with the observed version. Avoid rescanning
-            // unchanged quarantined rows between every pair of healthy batches.
             if (version != endpoints.serverVersion) {
                 version = endpoints.serverVersion
                 queueStore.replayQuarantinedOnServerUpgrade(endpoints.serverVersion)
             }
         }
 
-        fun drain(): DrainOutcome {
-            val unavailable = mutableSetOf<String>()
+        private fun peek(text: Boolean, media: Boolean, limit: Int = maxItems) =
+            queueStore.peekBatch(text, media, limit, MAX_BATCH_BYTES, excludedSources = unavailable, origin = origin)
+
+        private fun batch(text: Boolean, media: Boolean): List<SyncQueueItem> {
+            val pending = queueStore.metrics.snapshot()
+            // The text index can fill an entire POST without reading a backlog of image files.
+            if (text && media && pending.pendingMediaCount > 0 && pending.pendingTextCount >= maxItems) {
+                val ready = peek(true, false)
+                if (ready.isNotEmpty()) return ready
+            }
+            val items = mutableListOf<SyncQueueItem>()
+            val hashes = mutableSetOf<String>()
+            var size = 0
+            for (row in peek(text, media)) {
+                checkActive()
+                val item = inline(row)
+                size += item.payloadBytes + if (items.isEmpty()) 0 else 1
+                // Retain support for a single pre-existing, valid inline envelope larger than the target.
+                if (items.isNotEmpty() && size > MAX_BATCH_BYTES) break
+                // Even if every reference misses, a repair phase has at most two sequential PUTs.
+                if (item.blobSha256 != null && hashes.add(item.blobSha256) && hashes.size > MAX_BLOB_REPAIRS) break
+                items += item
+            }
+            // A long prefix of images or slow originals must not hide the ready text lane.
+            if (text && media && (hashes.isNotEmpty() || items.all { it.hasMedia }) &&
+                pending.pendingTextCount > items.count { !it.hasMedia }) {
+                val ready = peek(true, false)
+                if (ready.isNotEmpty()) return ready
+            }
+            return items
+        }
+
+        fun drain(): DrainOutcome = try {
+            loop()
+        } catch (e: SyncHttpFailure) {
+            if (credentialRejected(e.status, e.code)) DrainOutcome.AuthRequired else DrainOutcome.RetryLater
+        } catch (_: IOException) {
+            when {
+                cancelled() -> DrainOutcome.Cancelled
+                expired || batchesLeft <= 0 -> budgetOutcome()
+                else -> DrainOutcome.RetryLater
+            }
+        }
+
+        private fun budgetOutcome(): DrainOutcome {
+            val current = network()
+            if (peek(policy.canUploadText(current), !deferMedia && policy.canUploadMediaOrFile(current), 1).isNotEmpty())
+                return if (ackedCount > 0) DrainOutcome.MorePending else DrainOutcome.RetryLater
+            return completion()
+        }
+
+        private fun completion() = if (deferMedia || unavailable.isNotEmpty()) DrainOutcome.RetryLater else DrainOutcome.Drained
+
+        private fun loop(): DrainOutcome {
             var first = true
             while (true) {
                 checkActive()
+                if (batchesLeft <= 0) return budgetOutcome()
                 val current = network()
                 val text = policy.canUploadText(current)
-                val items = queueStore.peekBatch(text, policy.canUploadMediaOrFile(current), excludedSources = unavailable, origin = server.trimEnd('/'))
+                val items = batch(text, !deferMedia && policy.canUploadMediaOrFile(current))
                 if (items.isEmpty()) {
                     // With only quarantined rows there is no batch reply to reveal an upgrade.
                     if (first && text && queueStore.metrics.snapshot().quarantinedCount > 0) {
@@ -83,7 +165,8 @@ class SyncDrainEngine(
                         observe(router, wifi, transfer(false) { client.endpoints(server, token) })
                         continue
                     }
-                    return if (unavailable.isEmpty()) DrainOutcome.Drained else DrainOutcome.RetryLater
+                    if (queueStore.pendingRescan.getAndSet(false)) continue
+                    return completion()
                 }
                 first = false
                 val blocked = unavailableSources(items)
@@ -92,78 +175,82 @@ class SyncDrainEngine(
                     continue
                 }
                 queueStore.sendingFiles = items.filter { it.kind == "file" }.mapTo(mutableSetOf()) { it.id }
-                try { send(items) } finally { queueStore.sendingFiles = emptySet() }
+                try {
+                    send(items)
+                } catch (e: InterruptedIOException) {
+                    // A change to a text-only network can interrupt a mixed request mid-stream.
+                    checkActive()
+                    if (items.none { it.hasMedia } || policy.canUploadMediaOrFile(network())) throw e
+                } finally {
+                    queueStore.sendingFiles = emptySet()
+                }
             }
         }
 
-        private fun ensureBlob(hash: String, force: Boolean) {
-            if (!force && hash in knownBlobs) return
-            transfer(true) {
-                if (force || !client.headBlob(server, token, hash)) {
+        private fun repair(missing: List<SyncQueueItem>) {
+            if (batchesLeft <= 0) throw InterruptedIOException()
+            val uploaded = mutableSetOf<String>()
+            for ((hash, rows) in missing.groupBy { checkNotNull(it.blobSha256) }) {
+                checkActive()
+                if (!policy.canUploadMediaOrFile(network())) break
+                try {
                     val file = blobStore.fileFor(hash)
                     if (!file.isFile) throw SyncHttpFailure(410, "local_blob_missing")
-                    client.putBlob(server, token, hash, file)
+                    transfer(true) { client.putBlob(server, token, hash, file) }
+                    uploaded += hash
+                } catch (e: IOException) {
+                    checkActive()
+                    if (e is SyncHttpFailure && credentialRejected(e.status, e.code)) throw e
+                    if (!policy.canUploadMediaOrFile(network())) break
+                    if (e is SyncHttpFailure && e.status in itemErrors) {
+                        queueStore.recordBatchFailures(rows.map { e.forItem(it) }, version)
+                    } else {
+                        // Keep transport failures pending. Do not keep selecting a stalled blob ahead of text.
+                        deferMedia = true
+                    }
                 }
             }
-            knownBlobs += hash
+            val retry = missing.filter { it.blobSha256 in uploaded }
+            if (retry.isNotEmpty() && policy.canUploadMediaOrFile(network())) send(retry, repaired = true)
         }
 
-        private fun prepare(items: List<SyncQueueItem>, repair: Boolean): List<SyncQueueItem> {
-            val rejected = mutableMapOf<String, SyncHttpFailure>()
-            for (hash in items.mapNotNull { it.blobSha256 }.distinct()) {
-                try {
-                    ensureBlob(hash, repair)
-                } catch (e: SyncHttpFailure) {
-                    if (e.status !in itemErrors) throw e
-                    rejected[hash] = e
-                }
-            }
-            if (rejected.isEmpty()) return items
-            queueStore.recordBatchFailures(items.mapNotNull { item ->
-                rejected[item.blobSha256]?.let { it.forItem(item) }
-            }, version)
-            return items.filter { it.blobSha256 !in rejected }
-        }
-
-        private fun send(batch: List<SyncQueueItem>, repair: Boolean = false) {
+        private fun send(items: List<SyncQueueItem>, repaired: Boolean = false) {
             checkActive()
             if (batchesLeft-- <= 0) throw InterruptedIOException()
-            val items = prepare(batch, repair)
-            if (items.isEmpty()) return
             val router = EndpointRouter.instance
             val wifi = router?.currentWifi()
             val response = try {
                 transfer(items.any { it.hasMedia }) { client.postBatch(server, token, items) }
             } catch (e: SyncHttpFailure) {
                 if (e.status !in itemErrors) throw e
-                // Structural validation can reject a whole NDJSON request before any item settles.
-                // Bisect to isolate the bad envelope without condemning its healthy siblings.
+                // Structural rejection happens before any item settles. Isolate the bad envelope.
                 if (items.size == 1) queueStore.recordBatchFailures(listOf(e.forItem(items.single())), version)
                 else {
                     val half = items.size / 2
-                    send(items.subList(0, half))
-                    send(items.subList(half, items.size))
+                    send(items.subList(0, half), repaired)
+                    send(items.subList(half, items.size), repaired)
                 }
                 return
             }
             val settled = reconcile(items, response)
-            observe(router, wifi, EndpointRouter.Endpoints(response.serverVersion, response.lanUrls))
-            queueStore.acknowledgeBatch(settled.acked, origin = server.trimEnd('/'),
-                receipts = settled.acked.zip(response.acked).filter { it.second.kind != "capture" }.associate { it.first to it.second.id })
+            // Duplicates are a validated subset of acked. Checkpoint once, before any other I/O.
             val (auth, failures) = settled.failed.partition { credentialRejected(it.code, it.error) }
-            queueStore.recordBatchFailures(failures, response.serverVersion)
+            val receipts = settled.acked.zip(response.acked).filter { it.second.kind != "capture" }
+                .associate { it.first to it.second.id }
+            val wireBytes = items.filter { it.kind == "capture" && it.hasMedia && it.blobSha256 == null }
+                .associate { it.id to it.payloadBytes }
+            ackedCount += queueStore.settleBatch(settled.acked, origin, receipts, failures, response.serverVersion, wireBytes)
+            observe(router, wifi, EndpointRouter.Endpoints(response.serverVersion, response.lanUrls))
             onCursors(response.cursors)
             if (auth.isNotEmpty()) throw SyncHttpFailure(auth.first().code, auth.first().error)
             if (settled.missing.isEmpty()) return
-
-            // Central pairs missingBlobs with non-retryable 409 missing_blob entries.
-            // Bypass stale HEAD results and resend only those entries. Bound repeated GC races.
-            if (!repair) send(settled.missing, repair = true)
+            if (!repaired) repair(settled.missing)
             else {
-                knownBlobs.removeAll(response.missingBlobs.toSet())
-                queueStore.recordBatchFailures(settled.missing.map {
+                // One repair per batch. Persist repeated GC races across runs, never spin on one hash.
+                val isolated = queueStore.recordBatchFailures(settled.missing.map {
                     SyncItemFailure(it.id, it.kind, 409, "missing_blob", true)
                 }, version)
+                if (isolated < settled.missing.size) deferMedia = true
             }
         }
     }
@@ -205,7 +292,7 @@ class SyncDrainEngine(
             if (!failures.hasNext()) throw IOException("Incomplete sync settlement")
             val failure = failures.next()
             if (failure.kind != item.kind || failure.id != identities[i].externalId) throw IOException("Unexpected sync failure")
-            if (failure.error == "missing_blob" && item.blobSha256 in missingHashes) missing += item
+            if (failure.code == 409 && failure.error == "missing_blob" && item.blobSha256 in missingHashes) missing += item
             else failed += failure.copy(id = item.id)
         }
         if (failures.hasNext() || missing.mapNotNull { it.blobSha256 }.toSet() != missingHashes) {

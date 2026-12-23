@@ -3,6 +3,7 @@ package dev.mote.collector
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.os.BatteryManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,20 +12,35 @@ import java.io.File
 /** Numeric allowlist only. No screen text, notes, prompts, decisions, tokens or identifiers. */
 class Diagnostics(private val context: Context) {
     private val prefs = context.getSharedPreferences("numeric_diagnostics", Context.MODE_PRIVATE)
+    private val settings = context.getSharedPreferences("mote", Context.MODE_PRIVATE)
+    private val enabled get() = settings.getBoolean("diagnosticsEnabled", RuntimeProfile.current.detailedDiagnostics)
     private val file = File(context.noBackupFilesDir, "diagnostics.json")
     fun add(name: String, value: Long = 1) = synchronized(lock) {
-        if (!Settings(context).read().diagnosticsEnabled) return@synchronized
+        if (!enabled) return@synchronized
         require(name in counters && value >= 0)
         if (!prefs.contains("startedAtMs")) prefs.edit().putLong("startedAtMs", System.currentTimeMillis()).apply()
         prefs.edit().putLong(name, prefs.getLong(name, 0) + value).apply()
     }
     fun timing(name: String, milliseconds: Long) = synchronized(lock) {
-        if (!Settings(context).read().diagnosticsEnabled) return@synchronized
+        if (!enabled) return@synchronized
+        prefs.edit().recordTiming(name, milliseconds).apply()
+    }
+    private fun SharedPreferences.Editor.recordTiming(name: String, milliseconds: Long): SharedPreferences.Editor {
         require(name in timings && milliseconds >= 0)
         val count = prefs.getLong(name + "Count", 0) + 1
-        prefs.edit().putLong(name, milliseconds).putLong(name + "Count", count)
+        return putLong(name, milliseconds).putLong(name + "Count", count)
             .putLong(name + "Total", prefs.getLong(name + "Total", 0) + milliseconds)
-            .putLong(name + "Max", maxOf(prefs.getLong(name + "Max", 0), milliseconds)).apply()
+            .putLong(name + "Max", maxOf(prefs.getLong(name + "Max", 0), milliseconds))
+    }
+    /** One sample per logical WAL call, including compressed writes and any LAN fallback. */
+    internal fun syncRequest(first: Boolean, bytes: Long, elapsedMs: Long) = synchronized(lock) {
+        if (!enabled) return@synchronized
+        val edit = prefs.edit()
+        if (!prefs.contains("startedAtMs")) edit.putLong("startedAtMs", System.currentTimeMillis())
+        if (first) edit.putLong("uploadSessions", prefs.getLong("uploadSessions", 0) + 1)
+        edit.putLong("httpRequests", prefs.getLong("httpRequests", 0) + 1)
+            .putLong("uploadBytes", prefs.getLong("uploadBytes", 0) + bytes)
+            .recordTiming("httpMs", elapsedMs).apply()
     }
     fun sample(config: CollectorConfig, force: Boolean = false) = synchronized(lock) {
         if (!config.diagnosticsEnabled) return@synchronized

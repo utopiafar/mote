@@ -46,7 +46,7 @@ class SettingsSummaryInstrumentedTest {
         val original = prefs.all.toMap()
         val originalLanguage = MoteI18n.preference()
         val manager = WorkManager.getInstance(context)
-        val work = listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-heartbeat", "mote-heartbeat-now", SyncSchedule.MEDIA_WORK)
+        val work = listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-heartbeat", "mote-heartbeat-now")
         fun cancel() = work.forEach { manager.cancelUniqueWork(it).result.get(10, TimeUnit.SECONDS) }
         val old = "https://old.generated.invalid"
         val oldHost = "old.generated.invalid"
@@ -170,7 +170,7 @@ class SettingsSummaryInstrumentedTest {
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap()
         val originalLanguage = MoteI18n.preference()
         val manager = WorkManager.getInstance(context)
-        val work = listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-heartbeat", "mote-heartbeat-now", SyncSchedule.MEDIA_WORK)
+        val work = listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-heartbeat", "mote-heartbeat-now")
         fun cancel() = work.forEach { manager.cancelUniqueWork(it).result.get(10, TimeUnit.SECONDS) }
         val releaseMain = CountDownLatch(1); val releaseLatestRead = CountDownLatch(1)
         try {

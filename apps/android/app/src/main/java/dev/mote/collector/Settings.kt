@@ -118,9 +118,9 @@ class Settings(private val context: Context) {
         // SharedPreferences already keeps values in memory. Compare only configuration keys,
         // so status/counter writes never rebuild a snapshot or decrypt credentials.
         val stored = prefs.all
-        if (retiredModelControls.any(stored::containsKey)) {
+        if (retiredControls.any(stored::containsKey)) {
             val editor = prefs.edit()
-            retiredModelControls.forEach(editor::remove)
+            retiredControls.forEach(editor::remove)
             if (!editor.commit()) throw SettingsWriteFailure()
         }
         val values = stored.filterKeys { it in configurationKeys || it in optionalConfigurationKeys }
@@ -299,6 +299,13 @@ class Settings(private val context: Context) {
             if (!prefs.edit().putString("connectionGeneration", it).commit()) throw SettingsWriteFailure()
         }
     }
+    // Only the admission fields can invalidate an in-flight transfer. Do not copy prefs.all,
+    // rebuild policy objects or decrypt credentials at each request-body or response chunk.
+    internal fun sameTransferPolicy(config: CollectorConfig): Boolean =
+        prefs.getBoolean("syncPaused", false) == config.syncPaused &&
+            prefs.getString("networkPolicy", null) == config.networkPolicy.wire &&
+            prefs.getBoolean("syncChargingOnly", false) == config.syncChargingOnly &&
+            prefs.getBoolean("syncBatteryNotLow", false) == config.syncBatteryNotLow
     private fun originAfterChange(next: CollectorConfig): String {
         val previous = dataOrigin()
         val current = read()
@@ -334,7 +341,7 @@ class Settings(private val context: Context) {
             context.getSharedPreferences("mote", Context.MODE_PRIVATE).getString("dataOrigin", null)
         ) { MoteI18n.text(LocalDataFormat.RESET_MESSAGE) }
 
-        private val retiredModelControls = setOf("nsfwEnabled", "qwenPolicy", "localReview")
+        private val retiredControls = setOf("nsfwEnabled", "qwenPolicy", "localReview", "packedUpload")
         const val LEGACY_CONFIGURATION_FORMAT_VERSION = LocalDataFormat.VERSION
         /** Configuration format 5 prevents downgraded pre-A1 builds from ignoring decoupled whitelist/content restrictions. */
         const val CONFIGURATION_FORMAT_VERSION = 5

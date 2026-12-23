@@ -194,7 +194,7 @@ class AppPolicyInstrumentedTest {
                 .put("globalActivityNoProjectionAuthorization", true).put("excludedActivityNotSaved", true).put("contentAcknowledged", true).put("fileMetadataRoundTrip", true).put("actualModel", false).toString())
         } finally {
             stop(); WorkManager.getInstance(context).cancelUniqueWork("mote-upload").result.get(5, TimeUnit.SECONDS)
-            WorkManager.getInstance(context).cancelUniqueWork("mote-upload-recovery").result.get(5, TimeUnit.SECONDS)
+            WorkManager.getInstance(context).cancelUniqueWork(SyncSchedule.SAFETY_WORK).result.get(5, TimeUnit.SECONDS)
             shell("settings put secure enabled_accessibility_services ${if (services == "null") "''" else services}")
             shell("settings put secure accessibility_enabled ${if (accessibility == "null") "0" else accessibility}")
             restore(prefs, original); context.getSharedPreferences("source-fixture", 0).edit().clear().commit()
@@ -292,7 +292,7 @@ class AppPolicyInstrumentedTest {
                 .put("activityScreenshotRequests", activityRequests).put("contentScreenshotRequests", contentRequests).put("displayReuseWithTwoAcknowledgements", true).put("actualModel", false).toString())
         } finally {
             stop(); WorkManager.getInstance(context).cancelUniqueWork("mote-upload").result.get(5, TimeUnit.SECONDS)
-            WorkManager.getInstance(context).cancelUniqueWork("mote-upload-recovery").result.get(5, TimeUnit.SECONDS)
+            WorkManager.getInstance(context).cancelUniqueWork(SyncSchedule.SAFETY_WORK).result.get(5, TimeUnit.SECONDS)
             shell("settings put secure enabled_accessibility_services ${if (services == "null") "''" else services}")
             shell("settings put secure accessibility_enabled ${if (accessibility == "null") "0" else accessibility}")
             restore(prefs, original)

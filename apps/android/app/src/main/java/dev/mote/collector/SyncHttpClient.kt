@@ -32,10 +32,35 @@ import java.util.concurrent.TimeUnit
 object SyncHttpClient {
     private data class Options(val sending: Boolean, val maxResponseBytes: Int?)
     private val active = ConcurrentHashMap.newKeySet<Call>()
+    private val owner = ThreadLocal<CallScope>()
+
+    /** Tag only calls created by this blocking worker, including source registration. */
+    internal class CallScope {
+        @Volatile var stopped = false
+            private set
+
+        fun <T> within(action: () -> T): T {
+            val previous = owner.get()
+            owner.set(this)
+            try { return action() } finally {
+                if (previous == null) owner.remove() else owner.set(previous)
+            }
+        }
+
+        fun cancel() {
+            stopped = true
+            active.forEach { if (it.request().tag(CallScope::class.java) === this) it.cancel() }
+        }
+    }
+
     private val lanSockets = ConcurrentHashMap<Call, Socket>()
     private val listener = object : EventListener() {
         override fun connectionReleased(call: Call, connection: okhttp3.Connection) { lanSockets.remove(call) }
-        override fun callStart(call: Call) { active.add(call) }
+        override fun callStart(call: Call) {
+            active.add(call)
+            // Cover a stop between newCall and execute, before the call entered active.
+            if (call.request().tag(CallScope::class.java)?.stopped == true) call.cancel()
+        }
         override fun callEnd(call: Call) { active.remove(call) }
         override fun callFailed(call: Call, ioe: IOException) { active.remove(call) }
     }
@@ -97,17 +122,23 @@ object SyncHttpClient {
         collectorSending: Boolean = false,
         maxResponseBytes: Int? = null,
         bodyFile: File? = null,
+        onUpload: ((Long) -> Unit)? = null,
     ): Call {
         require(bodyFile == null || body == null)
+        val meter: ((Long) -> Unit)? = if (meterUpload) { count ->
+            UploadMeter.add(count)
+            onUpload?.invoke(count)
+        } else null
         val requestBody = when {
-            bodyFile != null -> MeteredFileBody(bodyFile, contentType, meterUpload)
+            bodyFile != null -> MeteredFileBody(bodyFile, contentType, meter)
             body != null || method in setOf("POST", "PUT", "PATCH") ->
-                MeteredRequestBody(body ?: ByteArray(0), contentType, meterUpload)
+                MeteredRequestBody(body ?: ByteArray(0), contentType, meter)
             else -> null
         }
         val request = Request.Builder().url(url)
             .method(method, requestBody)
             .tag(Options::class.java, Options(collectorSending, maxResponseBytes))
+            .tag(CallScope::class.java, owner.get())
             .apply { headers.forEach { (name, value) -> header(name, value) } }
             .build()
         val executor = if (connectTimeoutMs == null && readTimeoutMs == null && callTimeoutMs == null) client
@@ -211,7 +242,7 @@ object SyncHttpClient {
 
 /** Reopen the immutable blob for each LAN/origin attempt. Never buffer an entire file. */
 private class MeteredFileBody(
-    private val file: File, contentType: String?, private val meter: Boolean,
+    private val file: File, contentType: String?, private val meter: ((Long) -> Unit)?,
 ) : RequestBody() {
     private val mediaType = contentType?.toMediaTypeOrNull()
     override fun contentType() = mediaType
@@ -224,7 +255,7 @@ private class MeteredFileBody(
                 val count = input.read(buffer)
                 if (count < 0) break
                 sink.write(buffer, 0, count)
-                if (meter) UploadMeter.add(count.toLong())
+                meter?.invoke(count.toLong())
             }
         }
     }
@@ -250,7 +281,7 @@ private class LanProxySelector(private val system: ProxySelector?) : ProxySelect
 private class MeteredRequestBody(
     private val bytes: ByteArray,
     contentType: String?,
-    private val meter: Boolean,
+    private val meter: ((Long) -> Unit)?,
 ) : RequestBody() {
     private val mediaType = contentType?.toMediaTypeOrNull()
     override fun contentType() = mediaType
@@ -262,7 +293,7 @@ private class MeteredRequestBody(
             val count = minOf(64 * 1024, bytes.size - offset)
             sink.write(bytes, offset, count)
             offset += count
-            if (meter) UploadMeter.add(count.toLong())
+            meter?.invoke(count.toLong())
         }
     }
 }

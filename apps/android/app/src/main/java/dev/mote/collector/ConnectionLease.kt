@@ -14,5 +14,12 @@ internal class ConnectionLease(private val context: Context, private val config:
         check(current()) { MoteI18n.text("目标或原件已变化，已保留上传确认，稍后重试") }
         SyncSchedule.requireConditions(context, settings.read(), media)
     }
+    /** After validating the target once, the generation fences credential and origin changes. */
+    fun requireTransfer() {
+        if (ConnectionGuard.reconfiguring() || !config.hasSyncConnection() ||
+            settings.connectionGeneration() != generation || !settings.sameTransferPolicy(config))
+            throw java.io.InterruptedIOException()
+        SyncSchedule.requireConditions(context, config, media)
+    }
     fun commit(action: () -> Unit) = synchronized(Settings::class.java) { requireCurrent(); action() }
 }

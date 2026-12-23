@@ -123,9 +123,10 @@ class CentralProducerContractTest : GeneratedSyncStores() {
             HttpJson.onUnauthorized = { _, _ -> rejected = true }
             assertNull(EndpointRouter.discoverEndpoints(origin, collector))
             val sync = SyncBatchClient()
-            val head = assertThrows(SyncHttpFailure::class.java) { sync.headBlob(origin, collector, "0".repeat(64)) }
-            assertEquals(403, head.status)
-            assertFalse(credentialRejected(head.status,head.code))
+            val head = SyncHttpClient.head("$origin/api/sync/blobs/${"0".repeat(64)}",
+                mapOf("Authorization" to "Bearer $collector"))
+            assertEquals(403, head.first)
+            assertFalse("A HEAD scope denial without a response body must not sign out", rejected)
             val id = UUID.randomUUID().toString()
             val data = JSONObject().put("id", id).put("kind", "capture").put("source", "note")
                 .put("deviceId", device).put("capturedAt", java.time.Instant.now().toString())
