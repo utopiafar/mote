@@ -1,0 +1,107 @@
+import {randomUUID} from 'node:crypto';
+import {existsSync, mkdtempSync, rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {after} from 'node:test';
+import {escapeIdentifier} from 'pg';
+import {PgDatabase} from '../../src/pg-database.js';
+import {ManagedPostgresRuntime} from '../../src/pg-runtime.js';
+import {installPgEpoch8Schema} from '../../src/pg-schema.js';
+
+const template = 'mote_epoch8_template';
+const clusters = new Set<ManagedPostgresRuntime>();
+const openDatabases = new Set<PgDatabase>();
+let shared: Promise<{runtime: ManagedPostgresRuntime; admin: PgDatabase}> | undefined;
+
+function removeStoppedCluster(runtime: ManagedPostgresRuntime) {
+  if (existsSync(join(runtime.pgdata, 'postmaster.pid'))) throw new Error('Test PostgreSQL cluster still running');
+  rmSync(runtime.dataDir, {recursive: true, force: true});
+  clusters.delete(runtime);
+}
+
+async function dispose(runtime: ManagedPostgresRuntime) {
+  await runtime.stop();
+  removeStoppedCluster(runtime);
+}
+
+// node:test normally uses the async hook. process.exit() cannot await it.
+function cleanupSync() {
+  for (const runtime of clusters) {
+    runtime.stopSync();
+    removeStoppedCluster(runtime);
+  }
+}
+const interrupt = () => process.exit(130);
+const terminate = () => process.exit(143);
+process.once('exit', cleanupSync);
+process.once('SIGINT', interrupt);
+process.once('SIGTERM', terminate);
+after(async () => {
+  try {
+    await Promise.all(Array.from(openDatabases, db => db.close()));
+    await Promise.all(Array.from(clusters, dispose));
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', terminate);
+    if (!clusters.size) process.off('exit', cleanupSync);
+  }
+});
+
+async function cluster(databaseName: string, fastTestMode: boolean) {
+  // Explicitly mask any developer/CI MOTE_DATABASE_URL. Fixtures only ever
+  // connect to their own local sockets, including for CREATE/DROP DATABASE.
+  const runtime = new ManagedPostgresRuntime({
+    dataDir: mkdtempSync('/tmp/mote-pg-test-'), databaseUrl: '', databaseName, fastTestMode,
+  });
+  clusters.add(runtime);
+  try {
+    await runtime.start();
+    const db = new PgDatabase(runtime.poolConfig);
+    try {
+      await installPgEpoch8Schema(db, {hasPgVector: runtime.hasPgVector});
+    } catch (error) {
+      await db.close();
+      throw error;
+    }
+    return {runtime, db};
+  } catch (error) {
+    await dispose(runtime);
+    throw error;
+  }
+}
+
+async function initializeSharedCluster() {
+  const {runtime, db} = await cluster(template, true);
+  await db.close(); // A template cannot have active sessions while cloning.
+  const admin = new PgDatabase({...runtime.poolConfig, database: 'postgres', allowExitOnIdle: true});
+  openDatabases.add(admin);
+  return {runtime, admin};
+}
+
+export async function createTestPgDatabase({max = 10} = {}) {
+  const {runtime, admin} = await (shared ??= initializeSharedCluster());
+  const databaseName = 'mote_test_' + randomUUID().replaceAll('-', '');
+  const identifier = escapeIdentifier(databaseName);
+  await admin.exec(`CREATE DATABASE ${identifier} TEMPLATE ${template} STRATEGY FILE_COPY`);
+  const db = new PgDatabase({
+    ...runtime.poolConfig, database: databaseName, max, connectionTimeoutMillis: 5000, allowExitOnIdle: true,
+  });
+  openDatabases.add(db);
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= db.close().then(async () => {
+    openDatabases.delete(db);
+    await admin.exec(`DROP DATABASE ${identifier} WITH (FORCE)`);
+  });
+  return {db, databaseName, close};
+}
+
+/** A separate, durable cluster for destructive restore and restart tests. */
+export async function createTestPgVaultDir() {
+  const {runtime, db} = await cluster('mote', false);
+  openDatabases.add(db);
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= db.close().then(async () => {
+    openDatabases.delete(db);
+    await dispose(runtime);
+  });
+  return {dir: runtime.dataDir, db, runtime, close};
+}

@@ -1,0 +1,377 @@
+import {execFile, execFileSync} from 'node:child_process';
+import {createHash, randomUUID} from 'node:crypto';
+import {
+  accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync,
+  realpathSync, renameSync, rmdirSync, rmSync, writeFileSync,
+} from 'node:fs';
+import {userInfo} from 'node:os';
+import {delimiter, join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
+import {Client, escapeIdentifier} from 'pg';
+import {normalizePgError, type PgPoolConfig} from './pg-database.js';
+import {StoreError} from './store-error.js';
+
+const run = promisify(execFile);
+const port = 5432;
+const serverRoot = fileURLToPath(new URL('../', import.meta.url));
+
+export function resolvePostgresBinaries(explicitBinDir?: string) {
+  const dirs = [
+    explicitBinDir, process.env.MOTE_PG_BIN_DIR,
+    resolve(serverRoot, '../../vendor/postgres/bin'), join(serverRoot, 'vendor/postgres/bin'),
+    '/opt/homebrew/opt/postgresql@18/bin', '/opt/homebrew/opt/postgresql@17/bin',
+    '/usr/local/opt/postgresql@18/bin', '/usr/local/opt/postgresql@17/bin',
+    '/usr/lib/postgresql/18/bin', '/usr/lib/postgresql/17/bin',
+    ...(process.env.PATH ?? '').split(delimiter),
+  ];
+  for (const dir of new Set(dirs)) {
+    if (!dir) continue;
+    const binDir = resolve(dir);
+    const tools = {
+      postgres: join(binDir, 'postgres'), initdb: join(binDir, 'initdb'),
+      pgCtl: join(binDir, 'pg_ctl'), pgIsReady: join(binDir, 'pg_isready'),
+      pgDump: join(binDir, 'pg_dump'), pgRestore: join(binDir, 'pg_restore'), psql: join(binDir, 'psql'),
+    };
+    try {
+      for (const path of Object.values(tools)) accessSync(path, constants.X_OK);
+      const output = execFileSync(tools.postgres, ['--version'], {encoding: 'utf8', timeout: 5000});
+      const version = output.match(/PostgreSQL\)\s+(\d+(?:\.\d+)*)/)?.[1];
+      if (version && parseInt(version, 10) >= 17) return {binDir, ...tools, version};
+    } catch { /* Try the next complete distribution. */ }
+  }
+  throw new StoreError('PostgreSQL binaries unavailable. Install PostgreSQL 18 or set MOTE_PG_BIN_DIR.', 503);
+}
+
+export type ManagedPostgresOptions = {
+  dataDir: string;
+  databaseName?: string;
+  databaseUrl?: string;
+  binDir?: string;
+  fastTestMode?: boolean;
+  sharedBuffers?: string;
+  maxConnections?: number;
+};
+
+function hasCode(error: unknown, code: string) {
+  return error instanceof Error && 'code' in error && error.code === code;
+}
+
+function privateDirectory(path: string) {
+  try { mkdirSync(path, {mode: 0o700}); } catch (error) {
+    if (!hasCode(error, 'EEXIST')) throw error;
+  }
+  // A predictable name under /tmp must never follow a pre-planted symlink.
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) {
+    throw new StoreError('Managed PostgreSQL requires a private, owner-only directory (0700)', 409);
+  }
+}
+
+function removeEmptySocketDir(path: string) {
+  try { rmdirSync(path); } catch (error) {
+    if (!hasCode(error, 'ENOENT') && !hasCode(error, 'ENOTEMPTY')) throw error;
+  }
+}
+
+// PGHOSTADDR, PGSERVICE, etc. must not redirect private libpq commands to TCP.
+function localEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PG')));
+}
+
+async function withClient<T>(config: PgPoolConfig, fn: (client: Client) => Promise<T>) {
+  const client = new Client({connectionTimeoutMillis: 5000, ...config});
+  try {
+    await client.connect();
+    return await fn(client);
+  } finally {
+    await client.end();
+  }
+}
+
+async function createDatabase(config: PgPoolConfig, name: string) {
+  await withClient(config, async client => {
+    if ((await client.query('SELECT 1 FROM pg_database WHERE datname=$1', [name])).rowCount) return;
+    try {
+      await client.query(`CREATE DATABASE ${escapeIdentifier(name)}`);
+    } catch (error) {
+      if (!hasCode(error, '42P04')) throw error;
+    }
+  });
+}
+
+async function installExtensions(client: Client) {
+  await client.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+  try {
+    await client.query('CREATE EXTENSION IF NOT EXISTS vector');
+    return true;
+  } catch (error) {
+    // Missing extension files or insufficient extension privileges are optional.
+    if (['0A000', '58P01', '42501'].some(code => hasCode(error, code))) return false;
+    throw error;
+  }
+}
+
+type Postmaster = {pid: number; started: string};
+
+export class ManagedPostgresRuntime {
+  readonly dataDir: string;
+  readonly databaseName: string;
+  readonly databaseUrl?: string;
+  hasPgVector = false;
+  private tools?: ReturnType<typeof resolvePostgresBinaries>;
+  private master?: Postmaster;
+  private socketCreated = false;
+  private monitor?: NodeJS.Timeout;
+  private lifecycle = Promise.resolve();
+
+  constructor(private readonly options: ManagedPostgresOptions) {
+    this.dataDir = resolve(options.dataDir);
+    this.databaseUrl = (options.databaseUrl ?? process.env.MOTE_DATABASE_URL)?.trim() || undefined;
+    this.databaseName = this.databaseUrl
+      ? new Client(this.databaseUrl).database!
+      : options.databaseName ?? 'mote';
+    // libpq treats a -d argument containing '=' or a URI as a new connection.
+    if (!this.databaseName || this.databaseName.includes('\0') || Buffer.byteLength(this.databaseName) > 63 ||
+        (!this.databaseUrl && /^(postgres|postgresql):\/\/|=/.test(this.databaseName))) {
+      throw new TypeError('Invalid PostgreSQL database name');
+    }
+  }
+
+  get binaries() { return this.tools ??= resolvePostgresBinaries(this.options.binDir); }
+  get pgdata() { return join(this.dataDir, 'pgdata'); }
+
+  get socketDir() {
+    const hash = createHash('sha256').update(realpathSync(this.dataDir)).digest('hex').slice(0, 16);
+    const path = `/tmp/mote-pg-${hash}`;
+    if (Buffer.byteLength(join(path, `.s.PGSQL.${port}`)) >= 80) throw new RangeError('PostgreSQL socket path too long');
+    return path;
+  }
+
+  get poolConfig(): PgPoolConfig {
+    return this.databaseUrl ? {connectionString: this.databaseUrl} : {
+      host: this.socketDir, port, database: this.databaseName, user: userInfo().username, ssl: false,
+    };
+  }
+
+  private settings() {
+    const {fastTestMode, sharedBuffers = fastTestMode ? '16MB' : '64MB', maxConnections = 48} = this.options;
+    if (!/^[1-9]\d*(?:kB|MB|GB)$/.test(sharedBuffers)) throw new TypeError('Invalid shared_buffers');
+    if (!Number.isSafeInteger(maxConnections) || maxConnections < 1) throw new TypeError('Invalid max_connections');
+    return [
+      '# Managed by Mote',
+      "listen_addresses = ''",
+      `port = ${port}`,
+      `unix_socket_directories = '${this.socketDir}'`,
+      'unix_socket_permissions = 0700',
+      `max_connections = ${maxConnections}`,
+      ...(maxConnections <= 3 ? ['superuser_reserved_connections = 0'] : []),
+      `shared_buffers = '${sharedBuffers}'`,
+      "timezone = 'UTC'",
+      'log_min_messages = warning',
+      ...(fastTestMode ? ['fsync = off', 'synchronous_commit = off', 'full_page_writes = off'] : []),
+    ].join('\n') + '\n';
+  }
+
+  private postmaster(): Postmaster | undefined {
+    const file = join(this.pgdata, 'postmaster.pid');
+    if (!existsSync(file)) return;
+    const [raw, dir, started, serverPort, socket] = readFileSync(file, 'utf8').split('\n');
+    const pid = Number(raw);
+    if (!Number.isSafeInteger(pid) || pid <= 1) throw new StoreError('Invalid PostgreSQL PID file', 409);
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (hasCode(error, 'ESRCH')) return; // PostgreSQL verifies and recovers stale locks itself.
+      throw error;
+    }
+    if (!started || realpathSync(dir) !== realpathSync(this.pgdata) || serverPort !== String(port) || socket !== this.socketDir) {
+      throw new StoreError('PostgreSQL PID file belongs to another process or cluster', 409);
+    }
+    const lock = readFileSync(join(socket, `.s.PGSQL.${port}.lock`), 'utf8').split('\n');
+    if (lock[0] !== raw || lock[1] !== dir || lock[2] !== started) {
+      throw new StoreError('PostgreSQL socket and data directory have different owners', 409);
+    }
+    return {pid, started};
+  }
+
+  private async readyOnSocket() {
+    try {
+      await run(this.binaries.pgIsReady, [
+        '-h', this.socketDir, '-p', String(port), '-U', userInfo().username, '-d', 'postgres', '-t', '3',
+      ], {env: localEnv(), timeout: 5000});
+      return true;
+    } catch { return false; }
+  }
+
+  async isReady(): Promise<boolean> {
+    try {
+      if (this.databaseUrl) return await withClient(this.poolConfig, async client => {
+        await client.query('SELECT 1');
+        return true;
+      });
+      return this.ownsPostmaster() && await this.readyOnSocket();
+    } catch { return false; }
+  }
+
+  private ownsPostmaster() {
+    if (!this.master) return false;
+    const current = this.postmaster();
+    return current?.pid === this.master.pid && current.started === this.master.started;
+  }
+
+  private async initialize() {
+    // pg_trgm needs a Unicode LC_CTYPE to recognize Chinese word characters.
+    // Keep bytewise ordering and diagnostics stable across host locales.
+    for (const locale of ['en_US.UTF-8', 'C.UTF-8', 'C']) {
+      try {
+        await run(this.binaries.initdb, [
+          '-D', this.pgdata, '-E', 'UTF8', '--locale=C', '--lc-ctype=' + locale,
+          '--auth-local=trust', '--auth-host=reject', '-U', userInfo().username,
+          ...(this.options.fastTestMode ? ['--no-sync'] : []),
+        ], {env: {...localEnv(), LC_ALL: 'C'}});
+        chmodSync(this.pgdata, 0o700);
+        return;
+      } catch (error) {
+        if (locale === 'C' || !/invalid locale/i.test(String(error))) throw error;
+      }
+    }
+  }
+
+  private async startLocal() {
+    if (existsSync(join(this.dataDir, 'mote.sqlite')) && !existsSync(this.pgdata)) {
+      throw Object.assign(new StoreError(
+        'Mote Epoch 8 uses PostgreSQL with a clean start. Existing SQLite data in this directory was preserved untouched; use a new data directory or archive old SQLite files first.', 409,
+      ), {code: 'MOTE_EPOCH8_SQLITE_ARCHIVE_REQUIRED'});
+    }
+    const {pgCtl} = this.binaries;
+    mkdirSync(this.dataDir, {recursive: true, mode: 0o700});
+    const settings = this.settings();
+    privateDirectory(this.pgdata);
+    privateDirectory(this.socketDir);
+    this.socketCreated = true;
+    const existing = this.postmaster();
+    if (existing) {
+      if (!await this.readyOnSocket()) throw new StoreError('Managed PostgreSQL is running but unavailable', 503);
+      this.master = existing;
+    } else {
+      if (!existsSync(join(this.pgdata, 'PG_VERSION'))) await this.initialize();
+      const config = join(this.pgdata, 'postgresql.auto.conf');
+      const temp = `${config}.${randomUUID()}`;
+      writeFileSync(temp, settings, {flag: 'wx', mode: 0o600});
+      renameSync(temp, config);
+      await run(pgCtl, [
+        '-D', this.pgdata, '-l', join(this.pgdata, 'postgres.log'), '-w', '-t', '30', 'start',
+      ], {env: localEnv()});
+      this.master = this.postmaster();
+      if (!this.master || !await this.readyOnSocket()) throw new StoreError('Managed PostgreSQL did not become ready', 503);
+    }
+    const admin = {...this.poolConfig, database: 'postgres'};
+    await withClient(admin, async client => {
+      const {rows: [config]} = await client.query(`SELECT current_setting('data_directory') AS dir,
+        current_setting('listen_addresses') AS addresses, current_setting('unix_socket_permissions') AS permissions`);
+      if (realpathSync(config.dir) !== realpathSync(this.pgdata) || config.addresses !== '' || config.permissions !== '0700') {
+        throw new StoreError('Managed PostgreSQL must use only its private socket', 409);
+      }
+    });
+    await createDatabase(admin, this.databaseName);
+    if (!this.monitor) {
+      this.monitor = setInterval(async () => {
+        if (!await this.isReady() && this.monitor) process.emitWarning('Managed PostgreSQL health check failed');
+      }, 15_000).unref();
+    }
+  }
+
+  private async boot() {
+    try {
+      if (!this.databaseUrl) await this.startLocal();
+      try {
+        this.hasPgVector = await withClient(this.poolConfig, installExtensions);
+      } catch (error) {
+        if (!this.databaseUrl || !hasCode(error, '3D000')) throw error;
+        const admin = new URL(this.databaseUrl);
+        admin.pathname = '/postgres';
+        await createDatabase({connectionString: admin.href}, this.databaseName);
+        this.hasPgVector = await withClient(this.poolConfig, installExtensions);
+      }
+    } catch (error) {
+      if (this.master) await this.shutdown();
+      else if (this.socketCreated) removeEmptySocketDir(this.socketDir);
+      throw normalizePgError(error);
+    }
+  }
+
+  start(): Promise<this> {
+    const started = this.lifecycle.then(() => this.boot());
+    this.lifecycle = started.catch(() => {});
+    return started.then(() => this);
+  }
+
+  private get stopArgs() { return ['-D', this.pgdata, '-m', 'fast', '-w', 'stop']; }
+
+  private async shutdown() {
+    clearInterval(this.monitor);
+    this.monitor = undefined;
+    if (!this.master) return;
+    if (this.ownsPostmaster()) await run(this.binaries.pgCtl, this.stopArgs, {env: localEnv()});
+    this.master = undefined;
+    this.socketCreated = false;
+    removeEmptySocketDir(this.socketDir);
+  }
+
+  stop(): Promise<void> {
+    const stopped = this.lifecycle.then(() => this.shutdown());
+    this.lifecycle = stopped.catch(() => {});
+    return stopped;
+  }
+
+  /** Last resort for Node's synchronous exit event. */
+  stopSync() {
+    clearInterval(this.monitor);
+    this.monitor = undefined;
+    if (!this.master) return;
+    if (this.ownsPostmaster()) execFileSync(this.binaries.pgCtl, this.stopArgs, {env: localEnv()});
+    this.master = undefined;
+    this.socketCreated = false;
+    removeEmptySocketDir(this.socketDir);
+  }
+
+  private connectionArgs() {
+    if (!this.databaseUrl) return {
+      args: ['-h', this.socketDir, '-p', String(port), '-U', userInfo().username, '-d', this.databaseName],
+      env: localEnv(),
+    };
+    // Avoid credentials in process listings and execFile error messages.
+    const url = new URL(this.databaseUrl);
+    const password = url.searchParams.get('password') ?? decodeURIComponent(url.password);
+    url.password = '';
+    url.searchParams.delete('password');
+    return {args: ['-d', url.href], env: {...process.env, ...(password && {PGPASSWORD: password})}};
+  }
+
+  async dumpDatabase(outFile: string) {
+    const {args, env} = this.connectionArgs();
+    // Keep private contents owner-only even in a shared destination directory.
+    // A failed dump must also leave the previous backup intact.
+    const output = resolve(outFile);
+    const temp = `${output}.${randomUUID()}.tmp`;
+    writeFileSync(temp, '', {flag: 'wx', mode: 0o600});
+    try {
+      await run(this.binaries.pgDump, [...args, '--no-password', '-Fc', '--no-owner', '--no-privileges', '-f', temp], {env});
+      renameSync(temp, output);
+    } finally {
+      rmSync(temp, {force: true});
+    }
+  }
+
+  async restoreDatabase(dumpFile: string) {
+    const {args, env} = this.connectionArgs();
+    await run(this.binaries.pgRestore, [
+      ...args, '--no-password', '--clean', '--if-exists', '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
+    ], {env});
+  }
+}
+
+export function openManagedPostgres(options: ManagedPostgresOptions) {
+  return new ManagedPostgresRuntime(options).start();
+}

@@ -1,0 +1,266 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {setTimeout as delay} from 'node:timers/promises';
+import {Client, Pool, TypeOverrides, escapeIdentifier, types, type PoolClient, type PoolConfig} from 'pg';
+import {StoreError} from './store-error.js';
+
+export type PgPoolConfig = PoolConfig;
+export type PgWriteResult = {changes: number};
+export type PgTransactionOptions = {
+  isolation?: 'read committed' | 'repeatable read' | 'serializable';
+  maxRetries?: number;
+};
+type Row = Record<string, unknown>;
+type Result<T> = {rows: T[]; rowCount: number};
+type Hook = () => void | Promise<void>;
+
+function code(error: unknown) {
+  return error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+}
+export function isUniqueViolation(error: unknown) { return code(error) === '23505'; }
+export function isForeignKeyViolation(error: unknown) { return code(error) === '23503'; }
+export function isSerializationOrDeadlock(error: unknown) {
+  return code(error) === '40001' || code(error) === '40P01';
+}
+export function normalizePgError(cause: unknown) {
+  return code(cause) === '53100' ? new StoreError('PostgreSQL storage is full', 507, {cause}) : cause;
+}
+
+// Overrides are local to this pool. Preserve pg's Date and parsed JSON values.
+function poolConfig(input: PgPoolConfig | string): PgPoolConfig {
+  const config = typeof input === 'string' ? {connectionString: input} : input;
+  const parsers = new TypeOverrides(config.types ?? types);
+  parsers.setTypeParser(types.builtins.INT8, text => {
+    const n = Number(text);
+    return Number.isSafeInteger(n) ? n : BigInt(text);
+  });
+  parsers.setTypeParser(types.builtins.TIMESTAMPTZ, types.getTypeParser(types.builtins.TIMESTAMPTZ));
+  parsers.setTypeParser(types.builtins.JSONB, JSON.parse);
+  return {...config, types: parsers};
+}
+
+async function execute<T>(target: Pool | PoolClient, sql: string, params?: readonly unknown[]): Promise<Result<T>> {
+  try {
+    const result = await target.query(sql, params && [...params]);
+    // Simple protocol scripts (schema installation) return one result per command.
+    const last = Array.isArray(result) ? result.at(-1) : result;
+    return {rows: last?.rows ?? [], rowCount: last?.rowCount ?? 0};
+  } catch (error) {
+    throw normalizePgError(error);
+  }
+}
+
+export abstract class PgExecutor {
+  abstract query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>>;
+
+  async get<T = Row>(sql: string, params?: readonly unknown[]): Promise<T | undefined> {
+    return (await this.query<T>(sql, params)).rows[0];
+  }
+  async all<T = Row>(sql: string, params?: readonly unknown[]): Promise<T[]> {
+    return (await this.query<T>(sql, params)).rows;
+  }
+  async run(sql: string, params?: readonly unknown[]): Promise<PgWriteResult> {
+    return {changes: (await this.query(sql, params)).rowCount};
+  }
+  async exec(sql: string): Promise<void> { await this.query(sql); }
+}
+
+// A savepoint owns a whole interval of the connection, including any awaits in
+// its callback. Queue siblings on their parent so Promise.all cannot interleave
+// a sibling write with ROLLBACK TO. Children have their own independent queue.
+class Frame {
+  readonly hooks: Hook[] = [];
+  private tail = Promise.resolve();
+  private active = true;
+
+  constructor(readonly client: PoolClient, readonly depth: number) {}
+
+  assertActive() {
+    if (!this.active) throw new Error('PostgreSQL transaction has ended');
+  }
+
+  enqueue<T>(work: () => Promise<T>): Promise<T> {
+    this.assertActive();
+    const result = this.tail.then(work);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  async finish() {
+    this.active = false;
+    await this.tail;
+  }
+}
+
+export class PgTransaction extends PgExecutor {
+  constructor(private readonly current: () => Frame) { super(); }
+
+  async query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>> {
+    const frame = this.current();
+    return frame.enqueue(() => execute<T>(frame.client, sql, params));
+  }
+
+  afterCommit(hook: Hook): void { this.current().hooks.push(hook); }
+}
+
+function checkChannel(channel: string) {
+  if (!channel || channel.includes('\0') || Buffer.byteLength(channel) > 63) {
+    throw new TypeError('Invalid PostgreSQL channel name');
+  }
+}
+
+export class PgDatabase extends PgExecutor {
+  private readonly config: PgPoolConfig;
+  private readonly pool: Pool;
+  private readonly context = new AsyncLocalStorage<Frame>();
+  private readonly listeners = new Set<() => Promise<void>>();
+  private closing?: Promise<void>;
+
+  constructor(config: PgPoolConfig | string) {
+    super();
+    this.config = poolConfig(config);
+    this.pool = new Pool(this.config);
+    // pg removes a failed idle connection before emitting this event.
+    this.pool.on('error', error => process.emitWarning(error));
+  }
+
+  async query<T = Row>(sql: string, params?: readonly unknown[]): Promise<Result<T>> {
+    const frame = this.context.getStore();
+    return frame ? frame.enqueue(() => execute<T>(frame.client, sql, params)) : execute<T>(this.pool, sql, params);
+  }
+
+  private async invoke<T>(frame: Frame, fn: (tx: PgTransaction) => Promise<T>) {
+    const tx = new PgTransaction(() => {
+      frame.assertActive();
+      // An outer handle used inside a child must respect the child's savepoint.
+      const current = this.context.getStore();
+      if (!current || current.client !== frame.client) throw new Error('Outside PostgreSQL transaction');
+      current.assertActive();
+      return current;
+    });
+    try {
+      return await this.context.run(frame, fn, tx);
+    } finally {
+      await frame.finish();
+    }
+  }
+
+  private async savepoint<T>(parent: Frame, fn: (tx: PgTransaction) => Promise<T>): Promise<T> {
+    const child = new Frame(parent.client, parent.depth + 1);
+    const name = `sp_${child.depth}`;
+    await execute(parent.client, `SAVEPOINT ${name}`);
+    try {
+      const value = await this.invoke(child, fn);
+      await execute(parent.client, `RELEASE SAVEPOINT ${name}`);
+      parent.hooks.push(...child.hooks);
+      return value;
+    } catch (error) {
+      await execute(parent.client, `ROLLBACK TO SAVEPOINT ${name}`);
+      await execute(parent.client, `RELEASE SAVEPOINT ${name}`);
+      throw error;
+    }
+  }
+
+  private async attempt<T>(fn: (tx: PgTransaction) => Promise<T>, isolation: string) {
+    const client = await this.pool.connect();
+    const frame = new Frame(client, 0);
+    let broken = false;
+    const disconnected = () => { broken = true; };
+    client.on('error', disconnected);
+    try {
+      await client.query(`BEGIN ISOLATION LEVEL ${isolation}`);
+      const value = await this.invoke(frame, fn);
+      // A caught statement error leaves a failed transaction. PostgreSQL then
+      // acknowledges COMMIT with ROLLBACK, which must never publish hooks.
+      const result = await client.query('COMMIT');
+      if (result.command !== 'COMMIT') throw new Error('PostgreSQL rolled back the transaction');
+      return {value, hooks: frame.hooks};
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch { broken = true; }
+      throw error;
+    } finally {
+      client.off('error', disconnected);
+      client.release(broken);
+    }
+  }
+
+  async transaction<T>(fn: (tx: PgTransaction) => Promise<T>, options: PgTransactionOptions = {}): Promise<T> {
+    const parent = this.context.getStore();
+    if (parent) return parent.enqueue(() => this.savepoint(parent, fn));
+    const {isolation = 'read committed', maxRetries = 3} = options;
+    if (!['read committed', 'repeatable read', 'serializable'].includes(isolation)) {
+      throw new TypeError('Invalid PostgreSQL isolation level');
+    }
+    if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) throw new RangeError('Invalid retry count');
+    for (let retry = 0; ; retry++) {
+      let committed;
+      try {
+        committed = await this.attempt(fn, isolation);
+      } catch (error) {
+        if (!isSerializationOrDeadlock(error) || retry >= maxRetries) throw normalizePgError(error);
+        await delay(Math.min(250, 5 * 2 ** retry) * (0.5 + Math.random() / 2));
+        continue;
+      }
+      // Release before callbacks (even a one-connection pool can serve them).
+      // A hook failure must never cause a committed transaction to run again.
+      const failures: unknown[] = [];
+      for (const hook of committed.hooks) {
+        try { await hook(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length) throw new AggregateError(failures, 'PostgreSQL afterCommit hook failed');
+      return committed.value;
+    }
+  }
+
+  async listen(channel: string, onPayload: (payload: string) => void): Promise<() => Promise<void>> {
+    checkChannel(channel);
+    if (this.closing) throw new Error('PostgreSQL database is closed');
+    const client = new Client(this.config);
+    let ending: Promise<void> | undefined;
+    const stop = () => {
+      this.listeners.delete(stop);
+      return ending ??= client.end();
+    };
+    this.listeners.add(stop);
+    client.on('notification', message => {
+      // A listener created inside a transaction can outlive that connection.
+      if (!ending && message.channel === channel) this.context.exit(() => onPayload(message.payload ?? ''));
+    });
+    client.on('error', error => {
+      if (!ending) process.emitWarning(error);
+      void stop();
+    });
+    try {
+      await client.connect();
+      await client.query(`LISTEN ${escapeIdentifier(channel)}`);
+      return stop;
+    } catch (error) {
+      await stop();
+      throw normalizePgError(error);
+    }
+  }
+
+  close(): Promise<void> {
+    return this.closing ??= Promise.all([this.pool.end(), ...Array.from(this.listeners, stop => stop())]).then(() => {});
+  }
+}
+
+/** Returns the inclusive high end of the allocated range. Unlike nextval(),
+ * the row lock orders commits and a rollback returns the whole range. */
+export async function allocateSequence(tx: PgTransaction, stream: string, count = 1): Promise<number> {
+  if (!Number.isSafeInteger(count) || count < 1) throw new RangeError('Invalid sequence count');
+  const increment = () => tx.get<{value: number}>(
+    'UPDATE change_sequences SET value = value + $2 WHERE name = $1 RETURNING value', [stream, count],
+  );
+  let row = await increment();
+  if (!row) {
+    await tx.run('INSERT INTO change_sequences(name) VALUES ($1) ON CONFLICT DO NOTHING', [stream]);
+    row = await increment();
+  }
+  if (!row || !Number.isSafeInteger(row.value)) throw new RangeError('Invalid PostgreSQL sequence value');
+  return row.value;
+}
+
+export async function notify(txOrDb: PgExecutor, channel: string, payload: string): Promise<void> {
+  checkChannel(channel);
+  await txOrDb.query('SELECT pg_notify($1, $2)', [channel, payload]);
+}
