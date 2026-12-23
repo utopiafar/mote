@@ -67,14 +67,16 @@ export function captureLayoutInput(record:Pick<CaptureInput,'appId'|'metadata'|'
   const fromTranscript=transcript?ocrBoxesFromTranscript(transcript):undefined;
   const screenWidth=metadata?.screenWidth??metadata?.capture?.width??fromTranscript?.screenWidth;
   const screenHeight=metadata?.screenHeight??metadata?.capture?.height??fromTranscript?.screenHeight;
-  if(!record.appId||!screenWidth||!screenHeight||!metadata?.rawUiTree&&!fromTranscript?.boxes.length)return undefined;
+  if(!record.appId||!screenWidth||!screenHeight)return undefined;
+  const rawUiTree=metadata?.rawUiTree;
+  if(!rawUiTree&&!fromTranscript?.boxes.length)return undefined;
   return {
     packageName:record.appId,screenWidth,screenHeight,
     ...(metadata?.activityName?{activityName:metadata.activityName}:{}),
     ...(metadata?.appVersionName?{appVersionName:metadata.appVersionName}:{}),
     ...(metadata?.appVersionCode!==undefined?{appVersionCode:metadata.appVersionCode}:{}),
     ...(record.capturedAt?{capturedAt:record.capturedAt}:{}),
-    ...(metadata?.rawUiTree?{rawUiTree:metadata.rawUiTree}:{}),
+    ...(rawUiTree?{rawUiTree}:{}),
     ...(fromTranscript?.boxes.length?{ocrBoxes:fromTranscript.boxes}:{}),
   };
 }

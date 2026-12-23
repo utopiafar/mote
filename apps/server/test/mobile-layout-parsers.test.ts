@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Fastify from 'fastify';
 import sharp from 'sharp';
-import type {AppLayoutParseInput,CaptureInput,OcrBox,Transcript} from '@mote/shared';
+import {captureSchema,type AppLayoutParseInput,type CaptureInput,type OcrBox,type Transcript} from '@mote/shared';
 import {buildApp} from '../src/app.js';
 import {FeatureScope} from '../src/features/index.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
@@ -19,6 +19,7 @@ import {createQueryAgentSpendingRunner,deterministicSpendingDraft} from '../src/
 import {createSpendingLedgerPlugin} from '../src/plugins/spending-ledger/index.js';
 import {createMoteContextPort} from '../src/plugins/plugin-context-service.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
+import {evaluateScreenshotOcrPolicy} from '../src/screenshot-ocr-policy.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
 import {FileProcessing} from '../src/file-processing.js';
@@ -577,6 +578,66 @@ test('raw UI tree ingress publishes structured output without bypassing unified 
   assert.equal(fact.url,'https://example.com/raw-tree');
   assert.equal(fact.appVersion,'10.0');
   assert.equal(fact.fields?.title?.[0],'Generated raw tree article');
+});
+
+test('restarted layout queue publishes identical Clean v2 outputs from legacy inline and cold trees',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-layout-legacy-'));
+  let store=new Store(directory);
+  t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
+  const examples=[
+    {kind:'chat_session',page:pixelInput(lark,'fixture.ChatWindowActivity',[larkTitle,chatList([
+      {children:[chatSlot(520,'Generated message')]},
+    ])])},
+    {kind:'chat_session',page:pixelInput(lark,'fixture.main.app.MainActivity',[
+      {viewId:'rv_inbox',bounds:{x:0,y:600,w:1200,h:1753},children:[
+        {bounds:{x:0,y:600,w:1200,h:180},children:[pixelNode('合成会话甲',180,620,300),pixelNode('合成消息预览甲',180,690,700)]},
+        {bounds:{x:0,y:800,w:1200,h:180},children:[pixelNode('合成会话乙',180,820,300),pixelNode('合成消息预览乙',180,890,700)]},
+      ]},
+    ])},
+    {kind:'content_feed',page:pixelInput(lark,webContainer,[webHeader,webBody([webCard('测试卡片一',540),webCard('测试卡片二',990)])])},
+    {kind:'content_view',page:pixelInput('com.android.chrome','fixture.ArticleActivity',[
+      {viewId:'title',text:'Generated article headline'},{viewId:'content',text:'A generated article body with a complete paragraph.'},
+      {viewId:'url',text:'https://example.com/generated'},
+    ])},
+    {kind:undefined,page:pixelInput('com.xiaomi.market','fixture.MarketTabActivity',[{viewId:'auto_update_via_wifi_checkbox'}])},
+  ];
+  const capturedAt='2026-12-19T04:00:00.000Z';
+  const inline=examples.map(({page:{packageName,screenWidth,screenHeight,activityName,appVersionName,rawUiTree}})=>captureSchema.parse({
+    id:randomUUID(),deviceId:'generated-android',deviceName:'Generated Phone',platform:'android',source:'screen',
+    capturedAt,durationMs:0,appId:packageName,appName:'Generated',ocrText:'Generated screen',
+    metadata:{version:1,observedAt:capturedAt,screenWidth,screenHeight,activityName,appVersionName,rawUiTree},
+  }));
+  store.deferLayoutOutputs();
+  await store.ingestBatch(inline);
+  // Recreate a pre-split epoch 7 vault with its unprocessed jobs intact.
+  for(const input of inline)store.db.prepare('UPDATE items SET payload_json=? WHERE id=?').run(JSON.stringify(input),input.id);
+  store.db.exec('DROP TABLE item_cold_payloads');
+  store.close();
+  store=new Store(directory);
+  store.deferLayoutOutputs();
+  const split=inline.map(input=>({...input,id:randomUUID()}));
+  await store.ingestBatch(split);
+  const parse=t.mock.method(defaultAppLayoutParserRegistry,'parse');
+  await store.flushLayoutOutputsAsync();
+  assert.equal(parse.mock.callCount(),2*examples.length);
+  const outputs=(id:string)=>store.db.prepare(`SELECT kind,revision,content_text,metadata_json FROM item_outputs
+    WHERE item_id=? AND kind IN ('ocr_layout','structured_fact') AND current=1 ORDER BY kind`).all(id);
+  for(const [index,{kind,page}] of examples.entries()){
+    const a=inline[index]!,b=split[index]!;
+    assert.equal(store.db.prepare('SELECT 1 FROM item_cold_payloads WHERE item_id=?').get(a.id),undefined);
+    assert.ok(store.db.prepare('SELECT 1 FROM item_cold_payloads WHERE item_id=?').get(b.id));
+    const expected=outputs(a.id);
+    assert.deepEqual(outputs(b.id),expected,page.activityName);
+    if(kind)assert.equal(JSON.parse(String(expected[0]!.metadata_json)).fact.kind,kind);
+    else assert.deepEqual(expected,[]);
+    const decisions=store.evidence([a.id,b.id]).map(record=>{
+      const {rawUiTree,screenWidth,screenHeight,activityName}=record.metadata!;
+      assert.deepEqual(rawUiTree,page.rawUiTree);
+      return evaluateScreenshotOcrPolicy({platform:record.platform,appId:record.appId,activityName,screenWidth,screenHeight,rawUiTree});
+    });
+    assert.deepEqual(decisions[0],decisions[1]);
+    if(!kind)assert.equal(decisions[0]!.reason,'system_surface');
+  }
 });
 
 test('Owner calibration routes persist isolated samples without touching items or memories',async t=>{

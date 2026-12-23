@@ -230,4 +230,25 @@ test('automatic image processing forwards the current tree, runs OCR over a stal
   const row=node.store.db.prepare("SELECT metadata_json FROM item_outputs WHERE item_id=? AND kind='structured_fact' AND current=1").get(id);
   assert.ok(row);
   assert.deepEqual(JSON.parse(String(row.metadata_json)).fact.messages,[{text:'Generated body',isOwner:false}]);
+  // Re-run the same geometry with legacy inline metadata and distinct pixels
+  // so the second screenshot cannot reuse the first OCR product.
+  const db=node.store.db,legacyId=randomUUID();
+  assert.ok(db.prepare("SELECT 1 FROM item_cold_payloads WHERE item_id=? AND kind='raw_ui_tree'").get(id));
+  const legacyImage=await sharp({create:{width:20,height:40,channels:3,background:'#765432'}}).png().toBuffer();
+  await node.store.ingest({...common,id:legacyId,source:'screen',capturedAt,ocrText:'',ocr:{status:'disabled'},
+    imageBase64:legacyImage.toString('base64'),imageMime:'image/png',
+    metadata:{version:1,observedAt:capturedAt,screenWidth:1000,screenHeight:2000,rawUiTree:syntheticChat()}});
+  db.prepare(`UPDATE items SET payload_json=json_set(json_remove(payload_json,'$.metadata.rawUiTreeCold'),
+    '$.metadata.rawUiTree',json(?)) WHERE id=?`).run(JSON.stringify(syntheticChat()),legacyId);
+  db.prepare('DELETE FROM item_cold_payloads WHERE item_id=?').run(legacyId);
+  await node.perception.tick();
+  assert.equal(calls,2);
+  const outputs=(itemId:string)=>db.prepare(`SELECT kind,revision,content_text,metadata_json FROM item_outputs
+    WHERE item_id=? AND kind IN ('structured_fact','ocr_layout') AND current=1 ORDER BY kind`).all(itemId);
+  assert.deepEqual(outputs(id).map(output=>output.kind),['ocr_layout','structured_fact']);
+  assert.deepEqual(outputs(id),outputs(legacyId));
+  for(const itemId of [id,legacyId]){
+    const policy=db.prepare("SELECT json_extract(metadata_json,'$.ocr_policy') AS priority FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(itemId);
+    assert.equal(policy?.priority,'blindspot');
+  }
 });

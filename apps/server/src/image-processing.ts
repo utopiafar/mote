@@ -2,7 +2,7 @@ import {EXECUTION_POLICIES} from './execution-policy.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {AgentNotConfiguredError,AgentResponseError,AgentTimeoutError} from '@mote/agent';
-import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,resolveScreenImageProcessing,sourceContextPins,transcriptSchema,unknownAttributionContext,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
+import {ProviderFailure,captureOcrState,capturePolicySchema,defaultCapturePolicy,fileProcessingSchema,resolveScreenImageProcessing,sourceContextPins,transcriptSchema,unknownAttributionContext,type CaptureInput,type CapturePolicy,type CaptureRecord,type SourceContextDeclaration,type Transcript,type ProcessingService} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {liveSourceContextPins} from './source-context-lineage.js';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
@@ -32,6 +32,7 @@ import type {MaterialStore} from './materials.js';
 import {APPLEDOUBLE_REASON,isAppleDouble} from './appledouble.js';
 import type {ModelConnection} from './background-model-authorization.js';
 import {captureLayoutInput,defaultAppLayoutParserRegistry} from './mobile-layout-parsers/registry.js';
+import {hydrateRawUiTree} from './cold-payloads.js';
 import {MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,publishMobileLayoutOutputs} from './mobile-layout-parsers/outputs.js';
 import {evaluateScreenshotOcrPolicy,findScreenshotTextCompanion,type ScreenshotOcrPolicyDecision} from './screenshot-ocr-policy.js';
 
@@ -290,11 +291,9 @@ export class ImageProcessing {
  private semanticWithdrawn(id:string){return Boolean(this.row(id)?.semantic_withdrawn);}
  /** Automatic screen OCR routing: system/sensitive surfaces, client OCR and
  * dense accessibility text already covering the page keep the image cold. */
- private screenshotOcrPolicy(row:ImageInputRow):ScreenshotOcrPolicyDecision{
-  const capture=this.store.db.prepare('SELECT device_id,occurred_at,payload_json FROM items WHERE id=?').get(row.capture_id) as {device_id:string|null;occurred_at:string;payload_json:string}|undefined;
-  let payload:Partial<CaptureRecord>={};
-  try{payload=capture?JSON.parse(capture.payload_json):{};}catch{/* An unreadable payload keeps the default OCR path. */}
-  const companion=capture?.device_id?findScreenshotTextCompanion(this.store.db,{deviceId:capture.device_id,appId:row.app_id||payload.appId||'',capturedAt:capture.occurred_at,excludeId:row.capture_id}):null;
+ private screenshotOcrPolicy(row:ImageInputRow,original:CaptureInput):ScreenshotOcrPolicyDecision{
+  const payload=hydrateRawUiTree(this.store.db,original);
+  const companion=findScreenshotTextCompanion(this.store.db,{deviceId:payload.deviceId,appId:row.app_id||payload.appId,capturedAt:payload.capturedAt,excludeId:row.capture_id});
   const {activityName,rawUiTree,screenWidth,screenHeight}=payload.metadata??{};
   return evaluateScreenshotOcrPolicy({platform:row.platform||payload.platform,appId:row.app_id||payload.appId,appName:payload.appName,windowTitle:payload.windowTitle,
    activityName,rawUiTree,screenWidth,screenHeight,clientOcrText:payload.ocrText,companion});
@@ -399,9 +398,10 @@ export class ImageProcessing {
     for(const obsolete of db.prepare("SELECT revision AS kind FROM pipeline_work_queue WHERE item_id=? AND kind='perception_job'").all(row.capture_id))if(!plan.steps.some(s=>s.name===obsolete.kind))db.prepare("UPDATE pipeline_work_queue SET content_text='cancelled',metadata_json=json_set(metadata_json,'$.error','not_scheduled') WHERE id=? AND kind='perception_job'").run(`pjob:${row.capture_id}:${String(obsolete.kind)}`);
     for(const stage of plan.steps){
      if(stage.kind==='ocr'&&row.adapter==='mote.capture-image'&&row.generation===0){
-      const captureRow=db.prepare('SELECT payload_json AS json FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(row.capture_id);
-      const captureJson=captureRow?JSON.parse(String(captureRow.json)):undefined;
-      if(captureJson&&captureOcrState(captureJson).status==='completed'){
+      const captureRow=db.prepare('SELECT payload_json AS json FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL AND privacy_excluded=0').get(row.capture_id);
+      if(!captureRow)continue;
+      const captureJson=JSON.parse(String(captureRow.json)) as CaptureInput;
+      if(captureOcrState(captureJson).status==='completed'){
        const rawText=typeof captureJson.ocrText==='string'?captureJson.ocrText.trim().slice(0,100000):'';
        const segments:Transcript['segments']=[];
        if(rawText){
@@ -446,7 +446,7 @@ export class ImageProcessing {
        continue;
       }
       if(stage.kind==='ocr'&&row.adapter==='mote.capture-image'&&row.screen_mode!=='ocr_and_vlm'&&row.ocr_policy!=='explicit'){
-       const decision=row.ocr_policy?null:this.screenshotOcrPolicy(row);
+       const decision=row.ocr_policy?null:this.screenshotOcrPolicy(row,captureJson);
        if(decision)this.updateInput(row.capture_id,{ocr_policy:decision.priority});
        if(row.ocr_policy==='cold_store'||decision?.shouldRunOcr===false){
         for(const planned of plan.steps)this.upsertJob(row.capture_id,planned.name,'cancelled',SCREENSHOT_OCR_COLD_STORE);
