@@ -10,6 +10,7 @@ import {randomUUID} from 'node:crypto';
 import type {QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {configureLocale} from '@mote/shared/i18n';
+import {CAPTURE_ITEM_SQL} from '../../server/src/unified-storage';
 import {buildApp} from '../../server/src/app';
 import type {Config} from '../../server/src/config';
 import {AssistantDraftActions} from '../src/plugins/ask/AssistantDraftActions';
@@ -98,5 +99,5 @@ test('a real current-owner instruction response shows its automatic Task result 
  await act(async()=>root.render(React.createElement(AssistantDraftActions,{api,conversationId:f.conversationId,turnId:message.id,draft:message.result!.draft!,onOpen:()=>{},renderAnswer:(answer,open)=>React.createElement(AnswerView,{answer,onOpen:open,compact:true})})));
  assert.ok(paths.some(path=>path.includes(`/messages/${message.id}/assistant-tasks?`)));assert.match(dom.window.document.body.textContent!,/Generated current-input task result/);assert.match(dom.window.document.body.textContent!,/已完成/);
  assert.equal(dom.window.document.querySelector('.assistant-draft-actions'),null);assert.equal(dom.window.document.querySelector('textarea'),null);assert.doesNotMatch(dom.window.document.body.textContent!,/任务服务尚未接通|这份草稿可以修改后再开始/);
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,1);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM captures').get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,1);assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM items WHERE '+CAPTURE_ITEM_SQL).get()!.n,0);
 });

@@ -347,10 +347,11 @@ export class AssistantOnboarding {
    cancelled:items.filter(item=>item.state==='cancelled').length,items};
  }
  private update(item:Item,values:Partial<Pick<Item,'memory_job_id'|'processing_ref'|'followup_id'|'completed_ref'|'error_code'>>){
-  Object.assign(item,values);
-  const {source_id:_,...stored}=item;
+  const {source_id:_,...stored}={...item,...values};
   this.transaction(()=>this.store.db.prepare("UPDATE assistant_control_state SET metadata_json=?,updated_at=? WHERE id=? AND kind='assistant_onboarding_item'")
    .run(JSON.stringify(stored),new Date().toISOString(),`aoi:${item.onboarding_id}:${item.position}`));
+  // A failed checkpoint must leave the caller comparing the last saved ID.
+  Object.assign(item,values);
  }
  private effectiveScope(id:string,plan:Plan){
   const ids=new Set<string>(),sources=new Set<string>();

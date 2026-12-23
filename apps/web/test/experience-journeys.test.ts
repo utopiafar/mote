@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import React from 'react';
+import React, {act} from 'react';
 import {randomUUID} from 'node:crypto';
 import {pageHash} from '@mote/shared';
 import type {QueryInput} from '@mote/agent';
@@ -265,7 +265,7 @@ test('QA1-05 J5 correct an understanding in chat, see the Memory update, and use
     // conversation instead of inheriting a stale evidence lineage.
     node.store.db.prepare('DELETE FROM conversation_turns').run();
     node.store.db.prepare('DELETE FROM conversations').run();
-    node.store.db.prepare("DELETE FROM settings WHERE key='main-conversation-id'").run();
+    node.store.db.prepare("DELETE FROM runtime_state WHERE key='main-conversation-id'").run();
     resources(api).invalidate(key => key.startsWith('/api/conversations'));
     await ui.click(ui.d.querySelector('[data-nav-item="chat"]')!);
     await ui.until(() => Boolean(ui.d.querySelector('textarea[aria-label="向 Mote 提问"]')), 'chat after memory correction');
@@ -305,7 +305,7 @@ test('QA1-06 J6 record one note, find it in the library, then ask for it in chat
 
 test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then the Connections overview gains one service card while the sidebar stays the same', {timeout: 180000}, async t => {
     const notion = generatedNotion(t);
-    const {api} = await experienceApp(t, {
+    const {node, api} = await experienceApp(t, {
         connectorTesting: {fetch: notion.fetch},
         query: input => isDisposition(input) ? answer(JSON.stringify({kind: 'independent'})) : answer('Generated answer'),
     });
@@ -336,6 +336,13 @@ test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then 
     await ui.click(ui.button('预览并安装', notionEntry));
     await ui.until(() => Boolean(ui.d.querySelector('[role=dialog] button.primary:not([disabled])')), 'Notion install preview');
     await ui.click(ui.button('安装此版本', ui.d.querySelector('[role=dialog]')!));
+    await ui.until(() => !ui.d.querySelector('[role=dialog]'), 'installation confirmed');
+    await ui.click(ui.button('已安装插件'));
+    // The injected API has no event stream. Refresh on the real worker's
+    // acknowledgement, as the mounted application would on a plugin event.
+    const refreshPlugins = () => act(async () => {resources(api).invalidate(key => key === '/api/plugins');});
+    await ui.until(() => node.pluginCenter.view().packages.some(pkg => pkg.name.includes('Notion') && pkg.state === 'installed'), 'package installation');
+    await refreshPlugins();
     await ui.until(() => [...ui.d.querySelectorAll('.provider-card')].some(card => card.textContent?.includes('Notion') && card.textContent?.includes('已安装')), 'installed Notion package in the plugin center', 20000);
 
     const sidebarAfter = [...ui.d.querySelectorAll('[data-nav-item]')].map(item => [item.getAttribute('data-nav-item'), item.getAttribute('aria-label')]);
@@ -360,6 +367,8 @@ test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then 
     await ui.until(() => Boolean(ui.d.querySelector('.plugin-center')), 'plugin center from the Notion setup');
 
     // Configure the generated Notion instance through the plugin center form.
+    await ui.click(ui.button('已安装插件'));
+    await ui.until(() => Boolean(ui.d.querySelector('.provider-card')), 'installed plugin list');
     const notionProvider = [...ui.d.querySelectorAll<HTMLElement>('.provider-card')]
         .find(card => card.textContent?.includes('Notion'));
     assert.ok(notionProvider, 'the installed Notion package is listed');
@@ -387,8 +396,12 @@ test('QA1-07 J7 add Notion: install from Skills, configure and connect it, then 
         .find(button => button.textContent?.trim() === label);
     await ui.until(() => Boolean(instanceAction('核验能力')), 'Notion instance check action', 30000);
     await ui.click(instanceAction('核验能力')!);
+    await ui.until(() => node.pluginCenter.view().instances.some(item => item.observed === 'ready'), 'instance capability check');
+    await refreshPlugins();
     await ui.until(() => {const action = instanceAction('启用'); return Boolean(action && !action.disabled);}, 'Notion instance checked and ready to enable', 30000);
     await ui.click(instanceAction('启用')!);
+    await ui.until(() => node.pluginCenter.view().instances.some(item => item.desired && item.observed === 'ready'), 'instance enablement');
+    await refreshPlugins();
     await ui.until(() => Boolean(instanceAction('停用')), 'Notion instance enabled', 30000);
 
     // Back on the connection page, authorize the generated Notion account,

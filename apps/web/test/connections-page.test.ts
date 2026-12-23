@@ -179,8 +179,9 @@ test('CN3-01 an installed external connector keeps its card and reauthorization 
   const at = new Date().toISOString();
   node.sources.reportStatus(sourceId, {state: 'idle', lastSyncAt: at,
     coverage: {state: 'complete', window: {to: at}, processed: 2, remaining: 0, failed: 0, limitations: [], updatedAt: at}});
-  const putBuild = node.store.db.prepare('INSERT INTO plugin_build_instances VALUES(?, ?)');
-  putBuild.run(packageId, JSON.stringify({
+  const build = node.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'plugin_build_instance','1','',?,1,?,?)");
+  const putBuild = (id: string, json: string) => build.run('pbi:'+id,id,json,at,at);
+  putBuild(packageId, JSON.stringify({
     id: packageId, packageId, kind: 'package', desired: null, observed: 'stopped', blockers: [],
     package: {view: {state: 'installed'}, manifest: {
       name: 'Generated research connector',
@@ -188,7 +189,7 @@ test('CN3-01 an installed external connector keeps its card and reauthorization 
       actionCapabilities: [{id: 'fixture.research.tool'}],
     }},
   }));
-  putBuild.run('fixture-research-instance', JSON.stringify({
+  putBuild('fixture-research-instance', JSON.stringify({
     id: 'fixture-research-instance', packageId, kind: 'instance',
     desired: {packageId, version: '1', configurationRevision: 1}, observed: 'active', blockers: [],
     instance: {view: {packageId, desired: true, observed: 'ready', issues: [],

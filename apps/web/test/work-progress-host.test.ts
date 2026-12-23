@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import React,{act} from 'react';
 import {JSDOM} from 'jsdom';
-import {AgentYieldError,type QueryInput} from '@mote/agent';
+import {type QueryInput} from '@mote/agent';
 import {ProviderFailure,type WorkActivity} from '@mote/shared';
 import {configureLocale} from '@mote/shared/i18n';
 import {buildApp} from '../../server/src/app.js';
@@ -36,10 +36,16 @@ async function fixture(t:TestContext){
    if(input.traceContext?.phase==='review'&&record.ocrText.includes('preference 1')){if(control.holdReview)await review.promise;if(control.failReview)throw new ProviderFailure({category:'permanent',code:'generated_review_failure'});}
    return fixtureMemoryWorkResult(input,{...answer(),answer:JSON.stringify({memories:[{title:'Generated durable preference',statement:'The generated owner keeps scoped written decisions ['+record.id+']',uncertainty:'Generated example only',admission:{layer:'memory',reason:'Generated explicit preference',scope:'This generated project',attribution:'user'},evidenceIds:[record.id],evidence:[{id:record.id,quote:record.ocrText.trim()}]}]}),citations:[{id:record.id,capturedAt:record.capturedAt,appName:record.appName,excerpt:record.ocrText}]});
   }
-  if(!input.hostControlChannel){if(input.question==='Generated slow research'&&control.holdResearch)await new Promise<void>((resolve,reject)=>{const abort=()=>reject(input.signal!.reason);input.signal!.addEventListener('abort',abort,{once:true});research.promise.then(()=>{input.signal!.removeEventListener('abort',abort);resolve();});});return answer('Generated private research product');}
-  const units=(input.taskContext!.delegation as {units:unknown[]}).units;
-  if(!units.length){await input.hostControlChannel.execute('delegation_submit',{units:['fast','slow'].map(id=>({id,capabilityId:'context.research',title:'Generated '+id+' question',goal:'Inspect this generated question',input:{question:'Generated '+id+' research'}}))});await input.hostControlChannel.execute('delegation_yield',{mode:'all'});throw new AgentYieldError();}
-  return answer('Generated final research answer');
+  // Query progress is persisted from tool receipts. Hold the second search
+  // open so cancellation, restart and completion exercise real host state.
+  input.onProgress?.({stage:'tool',tool:'search_context',phase:'completed',count:1});
+  input.onProgress?.({stage:'tool',tool:'search_context',phase:'started'});
+  if(control.holdResearch)await new Promise<void>((resolve,reject)=>{
+   const abort=()=>reject(input.signal!.reason);input.signal!.addEventListener('abort',abort,{once:true});
+   research.promise.then(()=>{input.signal!.removeEventListener('abort',abort);resolve();});
+  });
+  input.onProgress?.({stage:'tool',tool:'search_context',phase:'completed',count:1});
+  return answer('Generated private research product');
  }}});
  node=await boot();await authorizeFixtureModels(node);
  t.after(async()=>{research.release();review.release();await node.app.close();rmSync(directory,{recursive:true,force:true});});
@@ -52,7 +58,7 @@ async function fixture(t:TestContext){
  const activity=(id:string)=>api.request<WorkActivity>('/api/work-activity/'+encodeURIComponent(id)+'?limit=20');
  return {api,writes,control,calls,research,review,get node(){return node;},get queryId(){return queryId;},activity,
   async restart(){await node.app.close();node=await boot();},
-  async researchStart(){queryId=randomUUID();const response=await node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:queryId,input:{question:'Generated two-question research'}}});assert.equal(response.statusCode,202,response.body);await until(()=>node.delegation.get('query:'+queryId).units.some(unit=>unit.status==='succeeded')&&node.delegation.get('query:'+queryId).units.some(unit=>unit.status==='running'));return 'query:'+queryId;},
+  async researchStart(){queryId=randomUUID();const response=await node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:queryId,input:{question:'Generated two-question research'}}});assert.equal(response.statusCode,202,response.body);await until(()=>node.queryRuns.get(queryId).events.some(event=>event.phase==='completed'&&event.count===1));return 'query:'+queryId;},
   async memoryStart(){
    const sourceId='generated-progress-memory';assert.equal((await node.app.inject({method:'POST',url:'/api/sources',headers,payload:{id:sourceId,name:'Generated Memory input',kind:'custom',deviceId:'generated-device',platform:'import'}})).statusCode,200);node.sourcePipelines.configure(sourceId,{settleSeconds:0});
    const selected=await node.app.inject({method:'PUT',url:'/api/memory-recipe-settings',headers,payload:{sourceId,recipes:[{id:'mote.personal-memory',version:'5'}]}});assert.equal(selected.statusCode,200,selected.body);
@@ -74,31 +80,45 @@ async function domFixture(t:TestContext){
  return {root,d:dom.window.document,async activity(api:Api,id?:string){dom.window.history.replaceState(null,'',id?'#/activity?work='+encodeURIComponent(id):'#/activity');await act(async()=>root.render(null));await act(async()=>root.render(React.createElement(Activity,{api,onNavigate:()=>{},onOpen:()=>{}})));},async refresh(api:Api,id:string){await act(async()=>resources(api).get('/api/work-activity/'+encodeURIComponent(id)+'?limit=20').refresh());}};
 }
 
-test('real research activity keeps branch progress in cards and terminal details across owner cancel and restart',async t=>{
+test('real research activity keeps tool progress in cards and terminal details across owner cancel and restart',async t=>{
  const f=await fixture(t),ui=await domFixture(t),id=await f.researchStart(),work=await f.activity(id);
- assert.equal(work.state,'running');assert.equal(work.progress.mode,'semantic');assert.equal(work.progress.mode==='semantic'&&work.progress.completedBranches,1);assert.equal(work.progress.mode==='semantic'&&work.progress.totalBranches,2);
- await ui.activity(f.api);assert.match(ui.d.querySelector('.activity-card')!.textContent!,/1 \/ 2 个工作分支已完成/);assert.doesNotMatch(ui.d.querySelector('.activity-card')!.textContent!,/条资料|\d+%/);
- await ui.activity(f.api,id);assert.match(ui.d.body.textContent!,/1 \/ 2 个工作分支已完成/);assert.match(ui.d.body.textContent!,new RegExp(id));
+ assert.equal(work.state,'running');assert.equal(work.progress.mode,'semantic');assert.equal(work.progress.mode==='semantic'&&work.progress.returnedItems,1);assert.equal(work.progress.mode==='semantic'&&work.progress.stage,'searching');
+ await ui.activity(f.api);assert.match(ui.d.querySelector('.activity-card')!.textContent!,/查找资料/);assert.doesNotMatch(ui.d.querySelector('.activity-card')!.textContent!,/条资料|\d+%/);
+ await ui.activity(f.api,id);assert.match(ui.d.body.textContent!,/检索已返回 1 项资料/);assert.match(ui.d.body.textContent!,new RegExp(id));
  const cancelled=await f.api.request('/api/query-runs/'+f.queryId+'/cancel',{method:'POST',body:'{}'});assert.ok(cancelled);f.control.holdResearch=false;await f.restart();await ui.refresh(f.api,id);
- assert.equal((await f.activity(id)).state,'cancelled');assert.match(ui.d.body.textContent!,/1 \/ 2 个工作分支已完成/);assert.match(ui.d.body.textContent!,/已停止/);assert.doesNotMatch(ui.d.body.textContent!,/Generated private research product/);
+ assert.equal((await f.activity(id)).state,'cancelled');assert.match(ui.d.body.textContent!,/检索已返回 1 项资料/);assert.match(ui.d.body.textContent!,/已停止/);assert.doesNotMatch(ui.d.body.textContent!,/Generated private research product/);
 });
 
-test('completed research retains its branch counts after restart while a direct answer has no invented item or branch total',async t=>{
+test('completed research retains its tool counts after restart while a direct answer has no invented item or branch total',async t=>{
  const f=await fixture(t),ui=await domFixture(t),id=await f.researchStart();f.control.holdResearch=false;f.research.release();await until(()=>f.node.queryRuns.get(f.queryId).status==='completed');await f.restart();await ui.activity(f.api,id);
- assert.match(ui.d.body.textContent!,/2 \/ 2 个工作分支已完成/);assert.match(ui.d.body.textContent!,/已完成/);assert.doesNotMatch(ui.d.body.textContent!,/Generated private research product/);
+ assert.match(ui.d.body.textContent!,/检索已返回 2 项资料/);assert.match(ui.d.body.textContent!,/已完成/);assert.doesNotMatch(ui.d.body.textContent!,/Generated private research product/);
  const directId=randomUUID();await f.api.request('/api/query-runs',{method:'POST',body:JSON.stringify({id:directId,input:{question:'Generated direct progress'}})});await until(()=>f.node.queryRuns.get(directId).status==='completed');await ui.activity(f.api,'query:'+directId);
  assert.equal((await f.activity('query:'+directId)).branches.length,0);assert.doesNotMatch(ui.d.body.textContent!,/0 \/ 0|0 条资料|\d+%/);assert.equal(ui.d.querySelector('progress'),null);
+});
+
+test('explicit semantic branch counts remain visible in list and detail for running, cancelled and completed work',async t=>{
+ const ui=await domFixture(t);
+ for(const state of ['running','cancelled','completed'] as const){
+  const completed=state==='completed',id='query:'+randomUUID(),now=new Date().toISOString();
+  const work:WorkActivity={id,kind:'query',goal:'Generated branch progress',state,createdAt:now,updatedAt:now,
+   progress:{mode:'semantic',stage:completed?'finished':'searching',completedBranches:completed?2:1,totalBranches:2},
+   branches:[],artifacts:[],events:[],evidence:{count:0,refs:[]},destination:'ask',technical:{operationIds:[id]}};
+  const api={request:async(path:string)=>path.startsWith('/api/work-activity?')?{items:[work],nextCursor:null}:work} as unknown as Api;
+  const count=completed?/2 \/ 2 个工作分支已完成/:/1 \/ 2 个工作分支已完成/;
+  await ui.activity(api);assert.match(ui.d.querySelector('.activity-card')!.textContent!,count);
+  await ui.activity(api,id);assert.match(ui.d.body.textContent!,count);
+ }
 });
 
 test('real Memory activity retains record progress and successful checkpoints through failure, owner retry and restart',async t=>{
  const f=await fixture(t),ui=await domFixture(t),ids=await f.memoryStart(),running=await f.activity(ids.id);
  assert.equal(running.progress.mode,'determinate');assert.equal(running.progress.mode==='determinate'&&running.progress.total,2);assert.equal(running.progress.mode==='determinate'&&running.progress.completed,1);
  await ui.activity(f.api,ids.id);assert.match(ui.d.body.textContent!,/已处理 1 \/ 2 条资料/);assert.equal(ui.d.querySelector('progress')!.value,1);
- f.control.holdReview=false;f.review.release();await until(()=>f.node.memoryPipeline.list().some(job=>job.status==='failed'));await f.node.delegation.tick();await ui.refresh(f.api,ids.id);assert.equal((await f.activity(ids.id)).state,'failed');assert.match(ui.d.body.textContent!,/已处理 1 \/ 2 条资料/);
- const completed=f.node.memoryPipeline.get(f.node.memoryPipeline.list().find(job=>job.status==='completed')!.id),failed=f.node.memoryPipeline.list().find(job=>job.status==='failed')!,checkpoint=f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(completed.batches[0].id);assert.ok(checkpoint.length);
+ f.control.holdReview=false;f.review.release();await until(()=>f.node.memoryPipeline.list().some(job=>job.status==='failed'));await ui.refresh(f.api,ids.id);assert.equal((await f.activity(ids.id)).state,'failed');assert.match(ui.d.body.textContent!,/已处理 1 \/ 2 条资料/);
+ const completed=f.node.memoryPipeline.get(f.node.memoryPipeline.list().find(job=>job.status==='completed')!.id),failed=f.node.memoryPipeline.list().find(job=>job.status==='failed')!,checkpoint=f.node.store.db.prepare('SELECT * FROM memory_batches WHERE id=? AND json_extract(json,\'$.status\')=\'completed\'').all(completed.batches[0].id);assert.ok(checkpoint.length);
  await f.restart();assert.equal((await f.activity(ids.id)).progress.mode==='determinate'&&(await f.activity(ids.id)).progress.completed,1);f.control.failReview=false;await f.api.request('/api/memory-jobs/'+failed.id+'/retry',{method:'POST',body:'{}'});
  await until(()=>f.node.memoryPipeline.list().every(job=>job.status==='completed'));await ui.refresh(f.api,ids.id);assert.match(ui.d.body.textContent!,/已处理 2 \/ 2 条资料/);assert.equal(ui.d.querySelector('progress')!.value,2);
- assert.deepEqual(f.node.store.db.prepare('SELECT * FROM memory_phase_outputs WHERE batch_id=? ORDER BY phase').all(completed.batches[0].id),checkpoint);assert.equal(f.calls.filter(call=>call.phase==='extract').length,2);assert.equal(f.calls.filter(call=>call.phase==='review').length,3);
+ assert.deepEqual(f.node.store.db.prepare('SELECT * FROM memory_batches WHERE id=? AND json_extract(json,\'$.status\')=\'completed\'').all(completed.batches[0].id),checkpoint);assert.equal(f.calls.filter(call=>call.phase==='extract').length,2);assert.equal(f.calls.filter(call=>call.phase==='review').length,3);
  let operation=await f.api.request<{operation:{state:string}}>('/api/operations/'+encodeURIComponent('memory:'+failed.id));
  await until(()=>operation.operation.state==='succeeded',()=>operation,async()=>{operation=await f.api.request<{operation:{state:string}}>('/api/operations/'+encodeURIComponent('memory:'+failed.id));});
  assert.equal(operation.operation.state,'succeeded');const current=await f.activity(ids.id);assert.deepEqual((await f.activity(ids.id)).progress,current.progress);
@@ -106,7 +126,7 @@ test('real Memory activity retains record progress and successful checkpoints th
 
 test('partially stopped Memory remains stopped in the real list and detail without counting the cancelled input as completed',async t=>{
  const f=await fixture(t),ui=await domFixture(t),ids=await f.memoryStart(),binding=await f.api.request<{revision:number}>('/api/memory-spaces/default/binding');f.control.failReview=false;
- await f.api.request('/api/memory-spaces/default/binding/stop',{method:'POST',body:JSON.stringify({expectedRevision:binding.revision,operationId:randomUUID()})});f.review.release();await f.node.delegation.tick();
+ await f.api.request('/api/memory-spaces/default/binding/stop',{method:'POST',body:JSON.stringify({expectedRevision:binding.revision,operationId:randomUUID()})});f.review.release();
  const work=await f.activity(ids.id);assert.equal(work.state,'cancelled',JSON.stringify({state:work.state,progress:work.progress,jobs:f.node.memoryPipeline.list().map(job=>({id:job.id,status:job.status}))}));assert.equal(work.progress.mode==='determinate'&&work.progress.completed,1);assert.equal(work.progress.mode==='determinate'&&work.progress.total,2);assert.ok(work.branches.every(branch=>['completed','cancelled'].includes(branch.state)));
  const page=await f.api.request<{items:WorkActivity[]}>('/api/work-activity?state=completed');assert.equal(page.items.find(item=>item.id===ids.id)!.state,'cancelled');
  await ui.activity(f.api,ids.id);assert.match(ui.d.body.textContent!,/已停止/);assert.match(ui.d.body.textContent!,/已处理 1 \/ 2 条资料/);await f.restart();assert.equal((await f.activity(ids.id)).state,'cancelled');

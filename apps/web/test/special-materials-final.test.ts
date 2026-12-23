@@ -20,7 +20,7 @@ test('a current screenshot that loses image availability withdraws its decoded t
  const {root,d}=await fixture(t),originalCreate=URL.createObjectURL,originalRevoke=URL.revokeObjectURL;
  URL.createObjectURL=()=> 'blob:generated-allowed-thumbnail';URL.revokeObjectURL=()=>{};
  t.after(()=>{URL.createObjectURL=originalCreate;URL.revokeObjectURL=originalRevoke;});
- const item={id:'generated-image',capturedAt:at,hasImage:true,appName:'Generated app'},owner={raw:async()=>({blob:async()=>new Blob(['generated pixels'],{type:'image/png'})})} as Api;
+ const item={id:'generated-image',capturedAt:at,hasImage:true,appName:'Generated app'},owner={raw:async()=>new Response('generated pixels',{headers:{'Content-Type':'image/png'}})} as Api;
  await act(async()=>root.render(React.createElement(SessionImage,{api:owner,item,onOpen:()=>{}})));
  assert.ok(d.querySelector('.session-image img'),'Initial allowed image is actually rendered');
  await act(async()=>root.render(React.createElement(SessionImage,{api:owner,item:{...item,hasImage:false},onOpen:()=>{}})));
