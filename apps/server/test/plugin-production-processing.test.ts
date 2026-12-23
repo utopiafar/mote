@@ -69,7 +69,10 @@ test('a verified service archive reaches the real processing registry, commits p
  f.node.files.part(upload.uploadId,0,bytes,()=>{});const receipt=await f.node.files.commit(upload.uploadId,()=>{});
  for(let n=0;n<20&&f.node.files.detail(receipt.id).job?.state!=='succeeded';n++)await f.node.processingServices.tick();
  const detail=f.node.files.detail(receipt.id);assert.equal(detail.job?.state,'succeeded',JSON.stringify(detail.job));const transcript=detail.artifacts.find(value=>value.kind==='text');assert.ok(transcript);assert.match(JSON.stringify(f.node.processing.artifact(transcript.id).transcript),/first:Generated file original/);
- const job=await f.submit('generated.installed');await f.node.processingServices.tick();assert.equal(f.node.workflows.engine.get(job)?.state,'succeeded');
+ const job=await f.submit('generated.installed');await f.node.processingServices.tick();
+ // A tick can coalesce with file processing already in progress. Wait for this job's admission and completion.
+ await f.node.workflows.engine.drain([job]);
+ assert.equal(f.node.workflows.engine.get(job)?.state,'succeeded');
  const output=f.node.workflows.view().jobs.find(value=>value.id===job)!.outputs[0]!;assert.equal(f.node.store.archive.get(output)?.text,'first:Generated\noriginal');assert.deepEqual(f.node.modelAuthorization.view(),before);
  await f.restart();await until(()=>f.node.pluginCenter.instanceView(one.id).observed==='ready','persisted processing instance restores');assert.ok(f.node.workflows.registry.get('generated.installed'));
  await f.control({process:true});const slow=await f.submit('generated.installed'),running=f.node.processingServices.tick();await f.entered('process');
