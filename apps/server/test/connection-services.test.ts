@@ -176,6 +176,7 @@ test('connected Mac and paired Android devices project with attached local sourc
   assert.notEqual(view.revision,initialRevision);
   assert.equal(view.devices?.length,2);
   const [mac,phone]=view.devices!;
+  assert.equal(view.nextRefreshAt,Date.parse(mac!.lastSeenAt!)+30*60_000+1);
   assert.equal(mac!.id,'generated-mac-studio');
   assert.equal(mac!.platform,'macos');
   assert.equal(mac!.state,'online');

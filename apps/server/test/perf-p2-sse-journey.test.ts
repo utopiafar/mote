@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import Fastify from 'fastify';
 import {CLIMATE_MAP_BUILD_ID} from '@mote/shared/climate-map';
 import {buildApp,type QueryAgent} from '../src/app.js';
+import {publishOperationChange} from '../src/operation-projection.js';
 import {registerNavStateRoutes} from '../src/nav-state.js';
 import {ALL_SCOPES,projectionRevisionSubscriberCount} from '../src/projection-revisions.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
@@ -160,6 +161,34 @@ test('other chat clients see both admission and settlement through the query cur
  }
 });
 
+test('foreground device, action and operation updates wake readers without changing plugin pages',async t=>{
+ const server=await start(profile(t));
+ try{
+  const {node,request}=server,stream=await server.connect();
+  const device={deviceId:'generated-phone',deviceName:'Generated phone'};
+  await request('POST','/api/devices/heartbeat',{...device,platform:'android',status:'capturing',queueDepth:0});
+  await stream.revision('connections','nav');
+  await request('POST','/api/actions/targets',{...device,calendars:[]});
+  await stream.revision('actions');
+  publishOperationChange(node.store,'file:generated');
+  await stream.revision('operations');
+  assert.equal(server.persisted()['plugin-builds'],stream.ready['plugin-builds']);
+ }finally{await server.close();}
+});
+
+test('pinned pages advance the plugin snapshot and navigation without a build command',async t=>{
+ const server=await start(profile(t));
+ try{
+  const {request}=server,stream=await server.connect();
+  const before=await request('GET','/api/nav-state');
+  const {revision}=await request('GET','/api/ui/plugin-pages');
+  await request('PUT','/api/configuration/ui',{revision,value:{pinnedPages:['climate-map']}});
+  await stream.revision('plugin-builds','nav');
+  assert.notEqual((await request('GET','/api/nav-state')).revisions.plugins,before.revisions.plugins);
+  assert.deepEqual((await request('GET','/api/ui/plugin-pages')).pinnedPages,['climate-map']);
+ }finally{await server.close();}
+});
+
 test('owner SSE coalesces real HTTP writes and releases its listener on disconnect',async t=>{
  const before=projectionRevisionSubscriberCount();
  const server=await start(profile(t));
@@ -193,7 +222,7 @@ test('owner SSE coalesces real HTTP writes and releases its listener on disconne
   const build=await request('GET',path);
   const command={expectedRevision:build.revision,operationId:randomUUID(),selection:null};
   assert.equal((await request('PATCH',path,command)).observed,'stopped');
-  const disabled=await revision('plugin-builds');
+  const disabled=await revision('plugin-builds','nav');
   await request('PATCH',path,command);
   assert.equal(server.persisted()['plugin-builds'],disabled['plugin-builds'],'replaying a command is a no-op');
 

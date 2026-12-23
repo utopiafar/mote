@@ -60,7 +60,7 @@ export function readNavAggregates(db:DatabaseSync){
       ['matters',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters'))],
       ['memory',composite(db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"))],
       ['sources',sourced(db.prepare("SELECT COUNT(*) AS count,MAX(json_extract(config_json,'$.updatedAt')) AS latest FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL"))],
-      ['plugins',scalar(db.prepare("SELECT COALESCE(CAST(value AS INTEGER),0) AS value FROM runtime_state WHERE key='plugin-center-revision'"))],
+      ['plugins',scalar(db.prepare("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM runtime_state WHERE key='plugin-center-revision'),0)+COALESCE((SELECT value FROM projection_revisions WHERE name='plugin-builds'),0) AS value"))],
     ];
     const connections=db.prepare("SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value");
     const revisions={} as Record<NavRevisionKey,string>;
@@ -107,7 +107,7 @@ export class NavStateReader {
       }
       badges.connections=value.connections;
       if(count!==undefined)badges.ideas=count;
-      const body=JSON.stringify({revisions:value.revisions,badges});
+      const body=JSON.stringify({revisions:value.revisions,badges,...(Number.isFinite(expires)?{nextRefreshAt:expires}:{})});
       const snapshot={body,etag:`"${createHash('sha256').update(body).digest('base64url')}"`};
       this.cached={key:before,expires,snapshot};
       return snapshot;

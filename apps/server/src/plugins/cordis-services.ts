@@ -317,7 +317,7 @@ export class MotePluginJobsService extends Service {
 export class MotePluginPagesService extends Service {
   private readonly activePages = new Map<string, CordisPluginPageEntry>();
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, private readonly changed?: () => void) {
     super(ctx, 'motePluginPages');
   }
 
@@ -328,9 +328,11 @@ export class MotePluginPagesService extends Service {
     });
     return this.ctx.effect(() => {
       this.activePages.set(normalized.pageId, normalized);
+      this.changed?.();
       return () => {
         if (this.activePages.get(normalized.pageId) === normalized) {
           this.activePages.delete(normalized.pageId);
+          this.changed?.();
         }
       };
     }, `motePluginPages:${normalized.pageId}`);
@@ -462,6 +464,7 @@ export async function installEarlyCordisHostServices(ctx: Context, deps: EarlyCo
 }
 
 export interface InsightCordisServiceDeps {
+  readonly pagesChanged?: () => void;
   readonly factStream: CordisFactStreamDeps;
   readonly model: CordisHostModelDeps;
   readonly autoAnalyzer?: InsightAutoAnalyzer;
@@ -487,7 +490,7 @@ export async function installInsightCordisHostServices(ctx: Context, deps: Insig
       ingest = new MotePluginIngestService(child, deps.ingest);
       model = new MotePluginModelService(child, deps.model);
       jobs = new MotePluginJobsService(child, deps.autoAnalyzer, deps.circuitBreaker);
-      pages = new MotePluginPagesService(child);
+      pages = new MotePluginPagesService(child, deps.pagesChanged);
       routes = new MotePluginRoutesService(child, { ...deps.routes, circuitBreaker: deps.circuitBreaker ?? deps.routes.circuitBreaker });
     },
   });

@@ -1,3 +1,4 @@
+import {ACTIONS_REVISION,bumpProjectionRevision} from '../projection-revisions.js';
 import {installSchemaPlan} from '../schema-installation.js';
 import {actionCapabilitiesSchemaInstallation} from '../action-capabilities-schema.js';
 import {ActionInputScope} from '../action-input-scope.js';
@@ -14,7 +15,7 @@ export class ActionCapabilities {
  private active(connectionId:string){return this.connections.inventory().items.some(item=>item.id===connectionId&&!item.revokedAt&&(!item.expiresAt||Date.parse(item.expiresAt)>Date.now()));}
  private kindKey(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants'){return table==='action_device_capabilities'?{kind:'action_dev_cap',prefix:'adc:'}:table==='action_capability_drafts'?{kind:'action_cap_draft',prefix:'acd:'}:{kind:'action_cap_grant',prefix:'acg:'};}
  private read<T>(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string):T|undefined{const {kind,prefix}=this.kindKey(table);const row=this.store.db.prepare('SELECT metadata_json AS json FROM plugin_control_state WHERE id=? AND kind=?').get(prefix+key,kind);return row?JSON.parse(String(row.json)):undefined;}
- private upsertArtifact(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string,json:string){const {kind,prefix}=this.kindKey(table),now=new Date().toISOString();this.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,'1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(prefix+key,key,kind,json,now,now);}
+ private upsertArtifact(table:'action_device_capabilities'|'action_capability_drafts'|'action_capability_grants',key:string,json:string){const {kind,prefix}=this.kindKey(table),now=new Date().toISOString();this.store.db.prepare("INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,?,'1','',?,1,?,?) ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at").run(prefix+key,key,kind,json,now,now);bumpProjectionRevision(this.store.db,ACTIONS_REVISION);}
  private command<T>(kind:string,input:{operationId:string;expectedRevision:number},work:()=>T):T{
   const db=this.store.db,fingerprint=sha256(JSON.stringify([kind,input]));db.exec('BEGIN IMMEDIATE');
   try{const prior=db.prepare("SELECT revision AS fingerprint,content_text AS receipt FROM plugin_control_state WHERE id=? AND kind='action_cap_cmd'").get('acc:'+input.operationId);

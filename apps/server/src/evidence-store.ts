@@ -1,3 +1,4 @@
+import {StoreError} from './store-error.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {retainConversationRoots,retainedConversationResult} from './conversation-retention.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
@@ -79,14 +80,14 @@ import {installAssistantCommitments,invalidateAssistantCommitmentEvidence} from 
 import {memoryWithOriginalAvailability,prepareMemoryOriginalRelease,releasedOriginalIdsForScope,releasedMemoryOriginal,releasedMemoryOriginalsSchema,type ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
 import {InvalidationCoordinator} from './invalidation-coordinator.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,CONNECTIONS_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,hasEvidenceLinksTable} from './evidence-links.js';
 import {insertMemoryRow} from './memory-storage-schema.js';
 import {recordConversationLifecycleEvent,recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import {retireOwnerQuestionsForEvidence} from './owner-questions-schema.js';
 import {deleteMemoryDeletionsByIds,markDependentMemoriesStale,type CaptureInsert,onCapturesInserted,onCaptureJsonUpdated,onSourceHeadMarkedDeleted,recordSupersedeChange,recordUpsertChange} from './retirement-hooks.js';
 
-export class StoreError extends Error { constructor(message:string, public statusCode=400, options?:ErrorOptions) {super(message,options);} }
+export {StoreError};
 // Activity-only observations can carry timing, app identity and telemetry.
 // The shared capture schema separately validates media and notification fields.
 const activityMetadata=new Set([
@@ -1080,11 +1081,14 @@ export class EvidenceStore {
   private readBlob(hash:string) {return this.assets.read(hash);}
   heartbeat(beat:Heartbeat) {
     const record:DeviceRecord={...beat,lastSeenAt:new Date().toISOString()};
-    this.db.prepare('INSERT INTO devices(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(beat.deviceId,JSON.stringify(record));return {ok:true};
+    this.db.prepare('INSERT INTO devices(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(beat.deviceId,JSON.stringify(record));
+    this.invalidation.bumpProjection(CONNECTIONS_REVISION);
+    return {ok:true};
   }
   captureReceived(deviceId:string) {
     // Receipt proves contact now, not that the screen is currently being captured.
-    this.db.prepare("UPDATE devices SET json=json_set(json,'$.lastSeenAt',?) WHERE id=?").run(new Date().toISOString(),deviceId);
+    const result=this.db.prepare("UPDATE devices SET json=json_set(json,'$.lastSeenAt',?) WHERE id=?").run(new Date().toISOString(),deviceId);
+    if(result.changes)this.invalidation.bumpProjection(CONNECTIONS_REVISION);
   }
   devices():DeviceRecord[] {return (this.db.prepare('SELECT json FROM devices').all() as {json:string}[]).map(r=>JSON.parse(r.json));}
   activity(range:Range={},onContributor?:(id:string)=>void):Activity {

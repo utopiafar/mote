@@ -3,7 +3,7 @@ import type {EvidenceStore as Store} from './evidence-store.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {databaseSavepoints,observeDatabaseTransactions} from './sqlite-database.js';
-import {IDEAS_STARTED_REVISION,QUERY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {IDEAS_STARTED_REVISION,OPERATIONS_REVISION,QUERY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {MEMORY_CHANGE_TABLE,ensureMemoryOperationChangeHook,isMemoryOperationChangeHookInstalled} from './memory-storage-schema.js';
 
 export const operationProjectionSchemaInstallation={
@@ -151,13 +151,17 @@ function isDescendant(db:DatabaseSync,candidateDescendant:string,ancestor:string
 
 export function publishOperationChangeDb(db:DatabaseSync,operationId:string){
  changeLogFor(db).publish(db,operationId);
+ // The cursor carries IDs (including ancestors). SSE only needs to wake its
+ // readers. Query publications already have their own durable wake-up.
+ bumpProjectionRevision(db,OPERATIONS_REVISION);
 }
 export function publishOperationChange(store:Store,operationId:string){
  if(store.db.isOpen)publishOperationChangeDb(store.db,operationId);
 }
 /** Keep the polling cursor and the SSE revision in the same write transaction. */
 export function publishQueryChange(store:Store,id:string){
- publishOperationChange(store,'query:'+id);
+ if(!store.db.isOpen)return;
+ changeLogFor(store.db).publish(store.db,'query:'+id);
  bumpProjectionRevision(store.db,QUERY_REVISION);
 }
 type AncestorEntry={op:string;opt?:number};
@@ -244,6 +248,13 @@ export function readOperationProgress(store:Store,id:string):OperationProgressRo
 }
 
 function operationProjectionSchema(db:DatabaseSync){
+ // Retired epoch-7 projection tables can still own triggers. Remove empty
+ // remnants under the schema install transaction, preserving populated tables.
+ const retired=['operation_progress','operation_generations','operation_changes','execution_sequence','execution_fairness','run_execution_owners'];
+ const existing=db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name IN (${retired.map(()=>'?').join(',')})`).all(...retired);
+ for(const name of retired){
+  if(existing.some(row=>row.name===name)&&!db.prepare(`SELECT 1 FROM ${name} LIMIT 1`).get())db.exec(`DROP TABLE ${name}`);
+ }
  changeLogFor(db);
 }
 

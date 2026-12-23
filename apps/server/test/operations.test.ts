@@ -8,6 +8,9 @@ import Fastify from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {ExecutionEngine,type ExecutionHandler} from '../src/execution-engine.js';
+import {addEvidenceLinks} from '../src/evidence-links.js';
+import {deleteContextArtifacts} from '../src/retirement-hooks.js';
+import {OPERATIONS_REVISION,readProjectionRevision} from '../src/projection-revisions.js';
 import {Operations,registerOperations} from '../src/operations.js';
 import {MemoryStore,memoryEvidenceFingerprint} from '../src/memory.js';
 import {memorySchema} from '../src/memory-schema.js';
@@ -182,8 +185,11 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
  // Exercise savepoint rollback on a brand-new Store BEFORE any OperationChangeLog observer has attached.
  const {publishOperationChange}=await import('../src/operation-projection.js');
  store.db.exec('BEGIN; SAVEPOINT lazy_sp');
+ const baseline=readProjectionRevision(store.db,OPERATIONS_REVISION);
  publishOperationChange(store,'file:lazy-rolled-back');
+ assert.ok(readProjectionRevision(store.db,OPERATIONS_REVISION)>baseline);
  store.db.exec('ROLLBACK TO lazy_sp; RELEASE lazy_sp; COMMIT');
+ assert.equal(readProjectionRevision(store.db,OPERATIONS_REVISION),baseline,'the stream revision must roll back with the cursor');
  const operations=new Operations(store);
  assert.deepEqual(operations.changes(0).ids,[],'lazy savepoint rollback before first observer attach must not leak phantom changes');
 
@@ -203,35 +209,36 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
  store.archive.save(artifactId,'group-1','rev-1',{kind:'semantic',text:'Generated v1',metadata:{complete:true}},[{id:evidenceId,fingerprint:fp}],'fixture','1','cfg');
  const memory=memorySchema.parse({id:randomUUID(),version:1,title:'Generated artifact memory',statement:'Derived from artifact.',uncertainty:'Generated',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(store.evidence([evidenceId])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated',attribution:'observed'}});
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(memory.id,at,JSON.stringify(memory));
- store.db.prepare('INSERT INTO memory_artifact_dependencies(memory_id,artifact_id) VALUES(?,?)').run(memory.id,artifactId);
+ addEvidenceLinks(store.db,'memory',memory.id,'ctx_artifact',[artifactId],'artifact_dep');
  const beforeReplace=operations.page().changeCursor;
  store.archive.save(artifactId,'group-1','rev-2',{kind:'semantic',text:'Generated v2',metadata:{complete:true}},[{id:evidenceId,fingerprint:fp}],'fixture','1','cfg');
  assert.equal(memories.get(memory.id).status,'stale');
  assert.ok(operations.changes(beforeReplace).ids.includes('memory:'+memory.id),'artifact replacement emits memory change id');
 
- // Trigger-driven capture insertion in the same observation group invalidates
+ // Capture insertion in the same observation group invalidates
  // the group's artifact and emits memory:<id>, while a rolled-back savepoint does not.
  const screenA=randomUUID(),screenB=randomUUID(),screenBTime='2026-10-12T00:01:00Z';
  await store.ingest({id:screenA,deviceId:'generated-device',deviceName:'Generated',platform:'macos',source:'screen',capturedAt:at,durationMs:0,appId:'generated-app',appName:'Generated',windowTitle:'Generated Window',ocrText:'Generated screen A.'});
- const groupKey=String(store.db.prepare('SELECT group_key FROM context_observations WHERE id=?').get(screenA)!.group_key);
+ const groupKey=String(store.db.prepare('SELECT observation_key AS group_key FROM items WHERE id=?').get(screenA)!.group_key);
  const screenArtifact='b'.repeat(64);
  store.archive.save(screenArtifact,groupKey,'rev-1',{kind:'segment',text:'Generated screen A.',metadata:{complete:true}},[{id:screenA,fingerprint:store.archive.fingerprint(screenA)!}],'fixture','1','cfg');
  const screenMemory=memorySchema.parse({id:randomUUID(),version:1,title:'Generated screen memory',statement:'Derived from screen artifact.',uncertainty:'Generated',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[screenA],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(store.evidence([screenA])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated',attribution:'observed'}});
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(screenMemory.id,at,JSON.stringify(screenMemory));
- store.db.prepare('INSERT INTO memory_artifact_dependencies(memory_id,artifact_id) VALUES(?,?)').run(screenMemory.id,screenArtifact);
- const beforeRollbackTrigger=operations.page().changeCursor;
- store.db.exec('BEGIN; SAVEPOINT trigger_sp');
- store.db.prepare('DELETE FROM context_artifacts WHERE id=?').run(screenArtifact);
- store.db.exec('ROLLBACK TO trigger_sp; RELEASE trigger_sp; COMMIT');
+ addEvidenceLinks(store.db,'memory',screenMemory.id,'ctx_artifact',[screenArtifact],'artifact_dep');
+ const beforeRollbackHook=operations.page().changeCursor;
+ store.db.exec('BEGIN; SAVEPOINT hook_sp');
+ deleteContextArtifacts(store.db,[screenArtifact]);
+ assert.equal(memories.get(screenMemory.id).status,'stale');
+ store.db.exec('ROLLBACK TO hook_sp; RELEASE hook_sp; COMMIT');
  assert.equal(memories.get(screenMemory.id).status,'published');
- assert.ok(!operations.changes(beforeRollbackTrigger).ids.includes('memory:'+screenMemory.id),'rolled-back trigger invalidation must not emit memory change id');
+ assert.ok(!operations.changes(beforeRollbackHook).ids.includes('memory:'+screenMemory.id),'rolled-back invalidation must not emit memory change id');
 
  const beforeSameGroupIngest=operations.page().changeCursor;
  await store.ingest({id:screenB,deviceId:'generated-device',deviceName:'Generated',platform:'macos',source:'screen',capturedAt:screenBTime,durationMs:0,appId:'generated-app',appName:'Generated',windowTitle:'Generated Window',ocrText:'Generated screen B.'});
  assert.equal(memories.get(screenMemory.id).status,'stale');
- assert.ok(operations.changes(beforeSameGroupIngest).ids.includes('memory:'+screenMemory.id),'context_observation_insert trigger invalidation emits memory change id');
+ assert.ok(operations.changes(beforeSameGroupIngest).ids.includes('memory:'+screenMemory.id),'same group ingest invalidation emits memory change id');
 
- // Trigger-driven Material revision change and removal emit memory:<id>.
+ // Material revision change and removal emit memory:<id>.
  const {MaterialStore,materialId}=await import('../src/materials.js');
  const materials=new MaterialStore(store);
  store.archive.enableMaterialLineage();
@@ -246,7 +253,7 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
  store.archive.save(matArtifact1,'mat-group-1','rev-1',{kind:'semantic',text:'Generated mat v1',metadata:{complete:true}},[{id:evidenceId,fingerprint:fp}],'fixture','1','cfg',undefined,undefined,[{ref:published.ref,offset:0,length:12}]);
  const matMemory1=memorySchema.parse({id:randomUUID(),version:1,title:'Generated material rev memory',statement:'Derived from material artifact.',uncertainty:'Generated',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(store.evidence([evidenceId])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated',attribution:'observed'}});
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(matMemory1.id,at,JSON.stringify(matMemory1));
- store.db.prepare('INSERT INTO memory_artifact_dependencies(memory_id,artifact_id) VALUES(?,?)').run(matMemory1.id,matArtifact1);
+ addEvidenceLinks(store.db,'memory',matMemory1.id,'ctx_artifact',[matArtifact1],'artifact_dep');
  const beforeMatUpdate=operations.page().changeCursor;
  const updated=materials.publish({
   id:matId,origin:{sourceId:'generated-source',externalId:'generated-doc'},title:'Generated doc v2',kind:'mote.note',schemaVersion:1,
@@ -255,17 +262,17 @@ test('savepoint rollback on a fresh store never publishes phantom changes, while
   artifacts:[],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'},
  },{expectedRevision:published.revision});
  assert.equal(memories.get(matMemory1.id).status,'stale');
- assert.ok(operations.changes(beforeMatUpdate).ids.includes('memory:'+matMemory1.id),'artifact_material_revision_change trigger invalidation emits memory change id');
+ assert.ok(operations.changes(beforeMatUpdate).ids.includes('memory:'+matMemory1.id),'material revision change invalidation emits memory change id');
 
  const matArtifact2='d'.repeat(64);
  store.archive.save(matArtifact2,'mat-group-2','rev-2',{kind:'semantic',text:'Generated mat v2',metadata:{complete:true}},[{id:evidenceId,fingerprint:fp}],'fixture','1','cfg',undefined,undefined,[{ref:updated.ref,offset:0,length:12}]);
  const matMemory2=memorySchema.parse({id:randomUUID(),version:1,title:'Generated material remove memory',statement:'Derived from material v2 artifact.',uncertainty:'Generated',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[evidenceId],evidence:[],model:'fixture',runId:'fixture',fingerprint:memoryEvidenceFingerprint(store.evidence([evidenceId])[0]),admission:{layer:'memory',reason:'Generated',scope:'Generated',attribution:'observed'}});
  store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(matMemory2.id,at,JSON.stringify(matMemory2));
- store.db.prepare('INSERT INTO memory_artifact_dependencies(memory_id,artifact_id) VALUES(?,?)').run(matMemory2.id,matArtifact2);
+ addEvidenceLinks(store.db,'memory',matMemory2.id,'ctx_artifact',[matArtifact2],'artifact_dep');
  const beforeMatRemove=operations.page().changeCursor;
  materials.forget(matId);
  assert.equal(memories.get(matMemory2.id).status,'stale');
- assert.ok(operations.changes(beforeMatRemove).ids.includes('memory:'+matMemory2.id),'artifact_material_removed trigger invalidation emits memory change id');
+ assert.ok(operations.changes(beforeMatRemove).ids.includes('memory:'+matMemory2.id),'material removal invalidation emits memory change id');
 
  // Deleting an import publishes its import:<id> operation invalidation.
  const {ArchivedFileStore}=await import('../src/archived-files.js');

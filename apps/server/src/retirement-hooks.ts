@@ -41,7 +41,7 @@ import {
   reconcileRetiredTaskRecords,
   retireTaskRecordsByIds,
 } from './task-evidence.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {ACTIONS_REVISION,ASSISTANT_REVISION,IDEAS_BASE_REVISION,MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 
 function hasTable(db:DatabaseSync,name:string):boolean{
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
@@ -510,12 +510,13 @@ export function onActionEvidenceDeleted(db:DatabaseSync,evidenceIds:readonly str
        WHERE json_type(json,'$.related')='object' AND json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale')
          AND EXISTS(SELECT 1 FROM json_each(action_proposals.json,'$.evidence') e JOIN json_each(?) removed ON removed.value=json_extract(e.value,'$.id'))`,
     ).run(encoded);
-    db.prepare(
+    const retired=db.prepare(
       `UPDATE action_proposals SET json=json_set(json,'$.evidence',json('[]'),'$.version',json_extract(json,'$.version')+1,
         '$.event',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale') THEN json('{"title":"来源已删除的日程建议","start":null,"end":null,"timeZone":null,"allDay":false,"location":"","description":""}') ELSE json_extract(json,'$.event') END,
         '$.uncertainty','','$.status',CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale') THEN 'stale' ELSE json_extract(json,'$.status') END)
        WHERE EXISTS(SELECT 1 FROM json_each(action_proposals.json,'$.evidence') e JOIN json_each(?) removed ON removed.value=json_extract(e.value,'$.id'))`,
     ).run(encoded);
+    if(retired.changes)bumpProjectionRevision(db,ACTIONS_REVISION);
   }
   if(hasTable(db,'pipeline_work_queue')){
     db.prepare("DELETE FROM pipeline_work_queue WHERE kind='action_job' AND item_id IN (SELECT value FROM json_each(?))").run(encoded);

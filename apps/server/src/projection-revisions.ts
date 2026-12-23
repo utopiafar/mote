@@ -9,6 +9,9 @@ export const LIBRARY_REVISION='library';
 export const ASSISTANT_REVISION='assistant';
 export const FOLLOWUP_REVISION='assistant-followup';
 export const NAV_REVISION='nav';
+export const OPERATIONS_REVISION='operations';
+export const ACTIONS_REVISION='actions';
+export const CONNECTIONS_REVISION='connections';
 export const QUERY_REVISION='query';
 export const CLIMATE_MAP_REVISION='climate-map';
 export const MEMORY_RESULTS_REVISION='memory-results';
@@ -23,6 +26,9 @@ export const ALL_SCOPES=[
   ASSISTANT_REVISION,
   FOLLOWUP_REVISION,
   NAV_REVISION,
+  OPERATIONS_REVISION,
+  ACTIONS_REVISION,
+  CONNECTIONS_REVISION,
   QUERY_REVISION,
   CLIMATE_MAP_REVISION,
   MEMORY_RESULTS_REVISION,
@@ -131,7 +137,7 @@ export function bumpProjectionRevision(db:DatabaseSync,...scopes:readonly Projec
   if(affected.has(IDEAS_STARTED_REVISION)||affected.has(IDEAS_BASE_REVISION)||affected.has(LIBRARY_REVISION))
     affected.add(FOLLOWUP_REVISION);
   if(affected.has(ASSISTANT_REVISION)||affected.has(IDEAS_BASE_REVISION)||affected.has(LIBRARY_REVISION)||
-     affected.has(OWNER_QUESTIONS_REVISION)||affected.has(MEMORY_RESULTS_REVISION)||affected.has(PLUGIN_BUILDS_REVISION))
+     affected.has(CONNECTIONS_REVISION)||affected.has(OWNER_QUESTIONS_REVISION)||affected.has(MEMORY_RESULTS_REVISION)||affected.has(PLUGIN_BUILDS_REVISION))
     affected.add(NAV_REVISION);
   for(const scope of affected){
     const row=stmt.get(scope)!;

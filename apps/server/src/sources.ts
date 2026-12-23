@@ -1,7 +1,7 @@
 import type {SourcePipelineRuntime} from './source-pipelines.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
-import {IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {CONNECTIONS_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {ownerRelationSchema,sourceOwnerAccountSchema,type OwnerRelation,type SourceOwnerAccount,sourceCapabilities,sourceConnectionSchema,sourceStatusSchema,sourceItemSchema,type SourceConnection,type SourceItem,type SourceItemRecord,type CaptureRecord} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import type {MemoryInputAuthorization} from './memory-input-authorization.js';
@@ -102,7 +102,7 @@ export class SourceStore {
   deleteSource(id:string):boolean{
     return this.control(()=>{
       const deleted=deleteSourceConnectionInTransaction(this.store.db,id)>0;
-      if(deleted)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+      if(deleted)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,CONNECTIONS_REVISION);
       return deleted;
     });
   }
@@ -110,7 +110,7 @@ export class SourceStore {
     const {capabilities,...persisted}=value;
     upsertRegisteredSource(this.store.db,persisted as unknown as Record<string,unknown>);
     if(previous)onSourceConnectionChanged(this.store.db,value.id,previous,persisted);
-    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION,CONNECTIONS_REVISION);
     if(previous&&(previous.enabled!==value.enabled||previous.retention!==value.retention||previous.syncScopeVersion!==value.syncScopeVersion||
       (previous.status?.state==='permission_required')!==(value.status?.state==='permission_required'))){
       for(const listener of this.authorizationListeners)listener(value.id);

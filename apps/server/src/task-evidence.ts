@@ -3,6 +3,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {StoreError} from './evidence-store.js';
+import {ACTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {resolveDependencies} from './conversation-lineage.js';
 import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,deleteEvidenceLinksByOwner,hasEvidenceLinksTable} from './evidence-links.js';
@@ -53,7 +54,7 @@ export interface RetiredTaskRow {
 
 function retireActionProposalsForTasks(db:DatabaseSync,encodedTaskIds:string):void{
   if(!hasTable(db,'action_proposals')||!hasTable(db,'assistant_control_state'))return;
-  db.prepare(`UPDATE action_proposals SET json=CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale')
+  const retired=db.prepare(`UPDATE action_proposals SET json=CASE WHEN json_extract(json,'$.status') IN ('proposed','approved','dismissed','stale')
      THEN json_remove(json_set(json,'$.evidence',json('[]'),'$.uncertainty','',
        '$.event',json('{"title":"来源已删除的日程建议","start":null,"end":null,"timeZone":null,"allDay":false,"location":"","description":""}'),
        '$.version',json_extract(json,'$.version')+1,
@@ -61,6 +62,7 @@ function retireActionProposalsForTasks(db:DatabaseSync,encodedTaskIds:string):vo
      ELSE json_set(json,'$.evidence',json('[]'),'$.uncertainty','','$.version',json_extract(json,'$.version')+1)
      END
     WHERE id IN (SELECT content_text FROM assistant_control_state WHERE kind='assistant_action_link' AND item_id IN (SELECT value FROM json_each(?)) AND json_extract(metadata_json,'$.kind')!='todo.create')`).run(encodedTaskIds);
+  if(retired.changes)bumpProjectionRevision(db,ACTIONS_REVISION);
 }
 
 /** Explicit application-layer handler invoked whenever `task_records` rows transition

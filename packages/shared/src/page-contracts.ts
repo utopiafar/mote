@@ -409,6 +409,7 @@ export const connectedDeviceSchema=z.object({
 export type ConnectedDeviceItem=z.infer<typeof connectedDeviceSchema>;
 
 export const servicesViewSchema=z.object({
+  nextRefreshAt:z.number().int().nonnegative().optional(),
   revision:pageRevision,
   services:z.array(serviceItemSchema).max(200),
   devices:z.array(connectedDeviceSchema).max(100).optional(),
@@ -537,6 +538,8 @@ export type NavRevisionKey='library'|'cards'|'commitments'|'matters'|'memory'|'s
 /** One navigation revision per owner-visible resource collection. Values are
  * opaque strings: callers compare them for equality, never parse or order them. */
 export type NavState={
+  /** Earliest time-dependent badge change, in epoch milliseconds. */
+  nextRefreshAt?:number;
   revisions:Record<NavRevisionKey,string>;
   badges:{ideas?:number;connections?:boolean;[id:string]:number|boolean|undefined};
 };
