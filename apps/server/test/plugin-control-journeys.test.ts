@@ -528,7 +528,7 @@ test('upgrade activation fault isolation: failed activation keeps predecessor co
   await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'ready', 'v2 re-check completes');
   // Trigger aborts bump() ONLY after retireSupersededPackages has marked v1 retired inside the transaction.
   // Because ROLLBACK un-retires v1, the catch block's subsequent blocked-state bump succeeds cleanly.
-  f.store.db.exec(`CREATE TEMP TRIGGER fail_plugin_bump BEFORE UPDATE ON settings WHEN NEW.key='plugin-center-revision' AND EXISTS (SELECT 1 FROM plugin_control_state WHERE id='pbi:${v1PkgId}' AND kind='plugin_build_instance' AND json_extract(metadata_json,'$.retired')=1) BEGIN SELECT RAISE(ABORT, 'injected_commit_failure'); END;`);
+  f.store.db.exec(`CREATE TEMP TRIGGER fail_plugin_bump BEFORE UPDATE ON runtime_state WHEN NEW.key='plugin-center-revision' AND EXISTS (SELECT 1 FROM plugin_control_state WHERE id='pbi:${v1PkgId}' AND kind='plugin_build_instance' AND json_extract(metadata_json,'$.retired')=1) BEGIN SELECT RAISE(ABORT, 'injected_commit_failure'); END;`);
   f.plugins.action(v2InstId, 'enable', instanceCommand(f, v2InstId));
   await waitFor(() => f.plugins.instanceView(v2InstId).observed === 'blocked' && f.plugins.instanceView(v2InstId).issues.includes('injected_commit_failure'), 'v2 rolls back commit failure to blocked');
   f.store.db.exec(`DROP TRIGGER fail_plugin_bump;`);

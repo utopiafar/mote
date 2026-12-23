@@ -254,6 +254,67 @@ test('climate-map analyzer uses model for days with evidence, keeps empty days h
   assert.equal(unconf.statusCode, 409);
 });
 
+test('late climate analysis skips edited and confirmed days, including forced refreshes', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-climate-race-'));
+  const store = new EvidenceStore(directory), app = Fastify(), root = new Context();
+  const routes = new FeatureRoutes(root, app);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let calls = 0;
+  const plugin = createClimateMapPlugin({
+    store, owner: () => {}, isModelConfigured: () => true,
+    analyzeDayModel: async () => {
+      calls++;
+      entered.resolve();
+      await release.promise;
+      return {
+        weather: 'bright', keyword: 'Generated', energy: 10, pressure: 90, summary: 'Late analysis', highlight: null,
+        activityMix: { create: 70, collab: 10, life: 20, chores: 0 }, activities: [],
+      };
+    },
+  });
+  t.after(async () => {
+    release.resolve();
+    plugin.close();
+    await routes.close();
+    await app.close();
+    await root.fiber.dispose();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await routes.install(plugin.route);
+  await app.ready();
+  await plugin.build.enable();
+  const date = '2026-12-11', timeZone = 'UTC';
+  await store.ingest({
+    id: randomUUID(), deviceId: 'fixture', deviceName: 'Generated', platform: 'macos', source: 'note',
+    capturedAt: date + 'T12:00:00Z', durationMs: 0, ocrText: 'Generated climate context',
+  });
+  const analyze = () => app.inject({ method: 'POST', url: '/api/climate-map/analyze', payload: { date, timeZone, force: true } });
+  const pending = analyze().then(response => response.json());
+  await entered.promise;
+  const patch = { weather: 'flow', energy: 95, pressure: 5, ownerNote: 'Keep this edit', timeZone };
+  const edited = await app.inject({ method: 'PUT', url: '/api/climate-map/day/' + date, payload: patch });
+  assert.equal(edited.statusCode, 200);
+  const confirmed = await app.inject({ method: 'POST', url: '/api/climate-map/day/' + date + '/confirm?tz=UTC' });
+  assert.equal(confirmed.json().source, 'owner');
+  const before = await plugin.store.getStoredDay(date);
+  release.resolve();
+  assert.deepEqual(await pending, { analyzed: [], skipped: [date], failed: [] });
+  assert.deepEqual((await analyze()).json().skipped, [date]);
+  assert.equal(calls, 1);
+  assert.deepEqual(await plugin.store.getStoredDay(date), before);
+  assert.equal(before?.weather, 'flow');
+
+  const other = '2026-12-12';
+  const inferred = { weather: 'bright' as const, keyword: '', energy: 12, pressure: 30, summary: '', highlight: null,
+    activityMix: { create: 100, collab: 0, life: 0, chores: 0 }, activities: [] };
+  await plugin.store.saveInferredDay(other, inferred, timeZone);
+  const mixed = await plugin.store.upsertOwnerDay(other, { weather: 'calm', ownerNote: 'Unconfirmed edit' }, timeZone);
+  assert.equal(mixed.source, 'mixed');
+  assert.equal(await plugin.store.saveInferredDay(other, inferred, timeZone), null);
+  assert.equal((await plugin.store.getStoredDay(other))?.weather, 'calm');
+});
+
 test('climate-map store enforces privacy/currentness, recording transcripts, context_at window, memories toggle, chat dedupe and ownerNote retention', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-climate-rules-'));
   const store = new EvidenceStore(directory);

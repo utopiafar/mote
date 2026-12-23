@@ -194,6 +194,10 @@ test('an unstarted restart selection does not prevent hot activation while a liv
   const path=directory(t),restart=build({replacement:'restart'}),hot:MotePluginRegistration=build({version:'1.1.0'});
   let f=await platform(path,[restart,hot]);t.after(()=>f.close());
   const pending=await f.plugins.selectBuild('foundation',{...command(f.plugins.revision()),selection});assert.equal(pending.active,null);
+  const control=testPluginControl(f.store),before=control.build('foundation'),invalid=command(pending.revision);
+  await assert.rejects(f.plugins.selectBuild('foundation',{...invalid,selection:{...selection,version:'999.0.0'}}),{statusCode:409});
+  assert.deepEqual(control.build('foundation'),before);
+  assert.equal(control.receipt(invalid.operationId),undefined);
   const active=await f.plugins.selectBuild('foundation',{...command(pending.revision),selection:{...selection,version:'1.1.0'}});
   assert.equal(active.observed,'active');assert.equal(active.restartRequired,false);assert.equal(active.active!.version,'1.1.0');assert.equal(active.installationId,pending.installationId);
   const next=await f.plugins.selectBuild('foundation',{...command(active.revision),selection});assert.equal(next.restartRequired,true);assert.equal(next.active!.version,'1.1.0');

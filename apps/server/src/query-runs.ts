@@ -11,6 +11,7 @@ import type {RunDeadline} from './run-execution.js';
 import {ExecutionFailure} from './execution-engine.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
 import {combineSourceContextDependencies} from './source-context-lineage.js';
+import {publishQueryChange} from './operation-projection.js';
 
 type Receipt={conversationId:string;turnId:string};
 type SavedInput=QueryInput&{hostRequest:unknown;executionTimeoutMs?:number;configurationFingerprint?:string;historyBeforeSeq?:number;steeringPreparedFor?:string[];continuationPrepared?:boolean;prepared?:QueryInput;queryCapabilitySnapshot?:QueryInput['contextCapabilitySnapshot']};
@@ -149,7 +150,11 @@ export class QueryRuns {
 
   private exists(id:string){return Boolean(this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(id));}
   private raw(id:string):QueryRun{const row=this.store.db.prepare('SELECT json FROM query_runs WHERE id=?').get(id);if(!row)throw new StoreError('Query run not found',404);return JSON.parse(String(row.json));}
-  private save(run:QueryRun){this.store.db.prepare('UPDATE query_runs SET json=? WHERE id=?').run(JSON.stringify(run),run.id);}
+  private save(run:QueryRun){
+    this.store.db.prepare('UPDATE query_runs SET json=? WHERE id=?').run(JSON.stringify(run),run.id);
+    // Streaming progress has its own channel. Other windows only need lifecycle changes.
+    if(run.status!=='running')publishQueryChange(this.store,run.id);
+  }
   private rawId(workOrRunId:string){return workOrRunId.startsWith('query:')?workOrRunId.slice(6):workOrRunId;}
 
   payload<T=SavedInput>(workId:string):T{
@@ -370,6 +375,7 @@ export class QueryRuns {
       if(own)db.exec('BEGIN IMMEDIATE');
       try{
         db.prepare('INSERT INTO query_runs VALUES(?,?,?)').run(id,requestHash,JSON.stringify(run));
+        publishQueryChange(this.store,id);
         if(own)db.exec('COMMIT');
       }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
     }

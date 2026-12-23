@@ -12,12 +12,16 @@ import type {ModelAgentFactory} from '../src/model-agent.js';
 const owner='generated-assistant-draft-owner',headers={authorization:'Bearer '+owner};
 const config=(dataDir:string):ConfigurationPlatformOptions=>({path:(dataDir)+'/mote.yaml',privateCredential:{token:owner,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dataDir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://model.example.invalid/v1',apiKey:'generated-key',provider:'custom',protocol:'openai-completions',reasoningEffort:'auto',allowUnauthenticatedLocal:false},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false}}});
 
-async function fixture(t:TestContext,options:{draft?:boolean}={}){
+async function fixture(t:TestContext,options:{draft?:boolean;readIds?:string[]}={}){
   const directory=await mkdtemp(join(tmpdir(),'mote-assistant-drafts-')),seen:{assistantDraft?:true;evidenceIds?:string[]}[]=[];
   const factory:ModelAgentFactory=async()=>({configured:true,query:async args=>{
     seen.push({...(args.assistantDraft?{assistantDraft:true}:{}),...(args.evidenceIds?{evidenceIds:[...args.evidenceIds]}:{})});
     const id=args.evidenceIds?.[0];
+    if(options.readIds)args.onEvidence?.(options.readIds.map(id=>({
+      id,capturedAt:'2026-11-01T00:00:00Z',appName:'Generated source',ocrText:'Generated retired note',
+    })));
     return {answer:'Generated answer',citations:id?[{id,capturedAt:'2026-11-01T00:00:00Z',appName:'Generated source',excerpt:'Generated excerpt'}]:[],
+      ...(options.readIds?{evidenceDependencies:{version:1,complete:true,ids:[...options.readIds]}}:{}),
       trace:[],runId:'generated-'+randomUUID(),...(options.draft===false?{}:{draftProposal:{goal:'Generated follow-up'}})} as QueryResult;
   },close:async()=>{}});
   const node=await buildApp(config(directory),{createModelAgent:factory,backgroundWorker:false});
@@ -115,4 +119,55 @@ test('selected-evidence drafts keep their exact source scope and fail after evid
   assert.equal(f.seen.at(-1)?.assistantDraft,undefined);
   const deleted=await f.app.inject({method:'DELETE',url:'/api/captures/'+id,headers});assert.equal(deleted.statusCode,200,deleted.body);
   const after=(await f.post(command)).statusCode;assert.ok([404,409].includes(after),'deleted evidence invalidates the draft');
+  assert.equal((await f.post({...command,capability:'assistant.task.start'})).statusCode,409);
+});
+
+test('a retired note stays in dialogue lineage but never becomes a read grant for a later task',async t=>{
+  const id=randomUUID(),readIds=[id],f=await fixture(t,{readIds}),conversationId=f.conversations.main().id;
+  await f.store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',
+    capturedAt:'2026-11-01T00:00:00Z',durationMs:0,ocrText:'Generated retired note'});
+  const ask=async(question:string)=>{
+    const accepted=await f.app.inject({method:'POST',url:'/api/conversations/messages',headers,
+      payload:{conversationId,clientRequestId:randomUUID(),question,scope:{kind:'all'}}});
+    assert.equal(accepted.statusCode,202,accepted.body);
+    const turnId=accepted.json().id,deadline=Date.now()+10000;
+    let turn=f.conversations.message(turnId);
+    while(!['completed','failed'].includes(turn.status)&&Date.now()<deadline){
+      await new Promise(resolve=>setTimeout(resolve,10));
+      turn=f.conversations.message(turnId);
+    }
+    assert.equal(turn.status,'completed',JSON.stringify(turn.error));
+    assert.ok(turn.result?.evidenceDependencies?.ids.includes(id));
+    assert.ok(turn.result?.originalEvidenceDependencies?.ids.includes(id));
+    assert.ok(turn.historyEvidenceDependencies?.ids.includes(id));
+    const draft=turn.result!.draft!;
+    return {conversationId,turnId,requestId:draft.requestId,expectedRevision:draft.revision,
+      capability:'assistant.task.start',goal:draft.goal,scope:draft.scope};
+  };
+  const original=await ask('Read the note without citing it');
+  const removed=await f.app.inject({method:'DELETE',url:'/api/notes/'+id,headers});
+  assert.equal(removed.statusCode,200,removed.body);
+  assert.equal((await f.post(original)).statusCode,409,'the current result depended on the deleted note');
+  readIds.length=0;
+  const liveId=randomUUID();
+  await f.store.ingest({id:liveId,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',
+    capturedAt:'2026-11-02T00:00:00Z',durationMs:0,ocrText:'Generated current note'});
+  const ambiguous=await ask('No proof that the deletion preceded this run');
+  const unproven=await ask('Prepare another independent checklist');
+  const fresh=await ask('Prepare an unrelated checklist');
+  f.store.db.prepare("UPDATE query_runs SET json=json_set(json,'$.evidenceRevision',0) WHERE id=?").run(ambiguous.turnId);
+  assert.equal((await f.post(ambiguous)).statusCode,409,'overlap alone cannot prove a history-only read');
+  f.store.db.prepare('DELETE FROM conversation_retired_turn_roots WHERE turn_id=? AND evidence_id=?').run(unproven.turnId,id);
+  assert.equal((await f.post(unproven)).statusCode,409,'a global retired root alone is insufficient');
+  const started=await f.post(fresh);
+  assert.equal(started.statusCode,200,started.body);
+  const taskId=started.json().taskId;
+  assert.equal((await f.post(fresh)).json().taskId,taskId);
+  const link=f.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=?");
+  assert.equal(link.get(taskId,id),undefined);
+  assert.ok(link.get(taskId,liveId),'the live evidence is still pinned to the task');
+  assert.equal(f.conversations.referenceAvailability(conversationId,id).available,false);
+  f.store.invalidateConversationAnswers([id],true);
+  assert.ok(f.conversations.message(fresh.turnId).evidenceDeleted);
+  assert.ok([404,409].includes((await f.post(fresh)).statusCode));
 });

@@ -9,7 +9,7 @@ import {z} from 'zod';
 import {actionPluginCapabilitySchema} from '@mote/shared';
 import type {ActionPluginCapability,PluginConfigurationField,PluginReleasePreview} from '@mote/shared';
 import {
-  packageManifestSchema, PluginContractError,
+  packageManifestSchema, PluginContractError, supportsCentralService,
   type ManifestDependency, type PackageManifest,
 } from '@mote/shared/plugin-contracts';
 import {StoreError} from './evidence-store.js';
@@ -66,13 +66,9 @@ const publicTransport:PluginReleaseTransport=async url=>{
 };
 const parseJson=(bytes:Uint8Array)=>JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 
-const supportedServiceSurfaces=new Set(['ingress','processing','agent','page','command','action','panel','settings']);
 function assertSupportedManifest(manifest:PluginManifest){
   if(manifest.runtime==='service'){
-    const contributions=manifest.contributions??[];
-    // Central activates unified Cordis service packages across supported surfaces.
-    // Retired `data` (domainService), `runtime: 'host'` (webPresentation), and `runtime: 'native'` remain rejected.
-    if(!contributions.length||contributions.some(declaration=>!supportedServiceSurfaces.has(declaration.surface)||declaration.runtime!=='service'))throw new StoreError('This release requires a service runtime that this host does not provide',422);
+    if(!supportsCentralService(manifest.contributions))throw new StoreError('This release requires a service runtime that this host does not provide',422);
     return;
   }
   if(!manifest.capabilities.length||!manifest.capabilities.every(value=>value==='calendar.manage'))throw new StoreError('This release requires a Memory worker runtime that this host does not provide',422);
@@ -199,7 +195,17 @@ export class GitHubPluginReleases {
       const source=readFileSync(join(directory,'mote-source.zip'));if(hash(source)!==digest)throw Error('archive_hash');
       const entries=validatePluginArchive(source,manifest),expected=new Set(Object.keys(entries).filter(path=>!path.endsWith('/')));
       expected.add('mote-install-lock.json');expected.add('mote-source.zip');
-      const walk=(relative='')=>{for(const file of readdirSync(join(directory,relative))){const path=relative?relative+'/'+file:file,stat=lstatSync(join(directory,path));if(stat.isSymbolicLink())throw Error('link');if(stat.isDirectory())walk(path);else if(!stat.isFile()||!expected.has(path))throw Error('unexpected_file');}};walk();
+      const walk=(relative='')=>{
+        for(const file of readdirSync(join(directory,relative))){
+          const path=relative?relative+'/'+file:file,stat=lstatSync(join(directory,path));
+          if(stat.isSymbolicLink())throw Error('link');
+          if(stat.isDirectory()){walk(path);continue;}
+          if(!stat.isFile())throw Error('unexpected_file');
+          if(expected.has(path))continue; // All archive entries are hashed below, including declared dotfiles.
+          if(file!=='.DS_Store'&&!file.startsWith('._'))throw Error('unexpected_file');
+        }
+      };
+      walk();
       for(const [path,data] of Object.entries(entries))if(!path.endsWith('/')&&hash(readFileSync(join(directory,path)))!==hash(data))throw Error('entry_hash');
       this.verifiedCache.add(cacheKey);
     }catch{this.verifiedCache.delete(cacheKey);throw new StoreError('Installed adapter integrity mismatch; remove the cached artifact and resolve it again',409);}

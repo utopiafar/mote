@@ -409,6 +409,7 @@ export class AssistantGoals {
   const input=z.object({id:uuid,kind:z.enum(['commitment','todo','event']),action,expectedRevision:revision.positive(),scope:queryScopeSchema.optional()}).strict().parse(raw);
   if(input.kind==='commitment')return this.correctCommitment(input);
   if(input.kind==='todo'){
+   if(input.action==='reject')throw new StoreError('Only an inferred goal can be rejected',409);
    const todo=this.todos.update(input.id,{version:input.expectedRevision,status:input.action==='complete'?'completed':'cancelled'});
    return {id:todo.id,kind:'todo',revision:todo.version,status:todo.status};
   }

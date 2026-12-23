@@ -12,6 +12,7 @@ import {SourceContextStore} from './source-context.js';
 import {assertSourceContextDependencies,combineSourceContextDependencies,sourceContextDependenciesCurrent} from './source-context-lineage.js';
 import {fileAttachmentAvailable} from './file-attachments.js';
 import {recordConversationLifecycleEvent} from './memory-lifecycle-events.js';
+import {publishQueryChange} from './operation-projection.js';
 import {onConversationTurnsDeleted} from './task-evidence.js';
 import {deleteWorkingMemoryForConversation} from './retirement-hooks.js';
 
@@ -210,6 +211,7 @@ export class Conversations {
       else this.store.db.prepare('INSERT INTO conversations(id,title,created_at,updated_at,json) VALUES(?,?,?,?,?)').run(conversationId,Array.from(question).slice(0,80).join(''),now,now,JSON.stringify({scope,turnCount:0,status:'accepted',bytes:size,revision:0,nextSeq:message.seq+1}));
       recordConversationLifecycleEvent(this.store.db,conversationId,now);
       this.store.db.prepare('INSERT INTO conversation_turns VALUES(?,?,?,?)').run(conversationId,message.seq,message.id,json);
+      publishQueryChange(this.store,message.id);
       return {conversationId,...message};
     });
   }
@@ -317,6 +319,7 @@ export class Conversations {
       if(applied){
         this.store.db.prepare("UPDATE conversations SET json=json_set(json,'$.revision',coalesce(json_extract(json,'$.revision'),0)+1) WHERE id=?").run(row.conversation_id);
         recordConversationLifecycleEvent(this.store.db,String(row.conversation_id));
+        publishQueryChange(this.store,id);
         return {conversationId:row.conversation_id,...this.rewrite(row.conversation_id,cancelled,row.json)};
       }
       return {conversationId:row.conversation_id,...this.rewriteTerminal(row.conversation_id,cancelled,row.json)};
@@ -410,6 +413,7 @@ export class Conversations {
     recordConversationLifecycleEvent(this.store.db,conversationId,now);
     inheritRetiredConversationRoots(this.store,conversationId,message);
     if(message.status!=='cancelled')this.onTurnReceived?.(message.id,conversationId);
+    publishQueryChange(this.store,message.id);
     return message;
   }
   private newestIndependentScope(conversationId:string){
@@ -438,6 +442,7 @@ export class Conversations {
       this.store.db.prepare('INSERT INTO conversation_turns VALUES(?,?,?,?)').run(id,seq,stored.id,json);
       inheritRetiredConversationRoots(this.store,id,stored);
       this.onTurnReceived?.(stored.id,id);
+      publishQueryChange(this.store,stored.id);
       return {conversationId:id,turnId:stored.id};
     });
   }
