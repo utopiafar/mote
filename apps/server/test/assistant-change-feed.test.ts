@@ -218,8 +218,14 @@ test('background selection crosses metadata pages in retry order while leaving t
 test('withdrawal during background selection rejects submission without consuming its original',async t=>{
  const f=await fixture(t);await f.createSource();f.command('on');
  const id=await f.upsert('withdraw-during-selection','1');f.feed.tick();f.advance(11);
- const turn=new Promise<void>(resolve=>setImmediate(()=>{f.node.store.delete(id);resolve();}));
- const selected=await f.feed.selectReady(1,()=>true);await turn;assert.equal(selected.length,1);
+ // Discovery may now yield before the first candidate. Withdraw the
+ // original after selection, while selectReady yields before submission.
+ let turn:Promise<void>|undefined;
+ const selected=await f.feed.selectReady(1,()=>{
+  turn=new Promise<void>(resolve=>setImmediate(()=>{f.node.store.delete(id);resolve();}));
+  return true;
+ });
+ await turn;assert.equal(selected.length,1);
  assert.throws(()=>f.feed.submit(selected[0].task.id,{operationId:'generated-withdrawn-selection',requestId:'generated-withdrawn-selection',items:[{question:'Read withdrawn generated original',evidenceIds:[id]}]},f.node.batchProcessing),{statusCode:409});
  assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch'").get()!.n,0);
 });

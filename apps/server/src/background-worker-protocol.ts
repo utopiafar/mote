@@ -1,3 +1,14 @@
+import type {QuestionFilter} from './assistant-ideas.js';
+import type {ReadyQuery,ReadyRow,pendingFollowups,RetryQuery,retryCandidates} from './assistant-discovery.js';
+import type {CandidateQuery,organizerRepairs} from './job-discovery.js';
+import type {StorageStatistics} from '@mote/shared/storage-statistics';
+import type {MeterGroups,StorageMeterBreakdown} from './storage-ledger.js';
+import type {EvidenceStore} from './evidence-store.js';
+import type {FeedQuery,FeedFollowupStatus} from '@mote/shared';
+import type {Locale} from '@mote/shared/i18n';
+import type {ReadExposureSnapshot} from './evidence-reader.js';
+import type {FollowupPolicy} from './assistant-followup-status.js';
+import type {readNavAggregates} from './nav-state.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { NormalizedFact } from './fact-stream.js';
 import type { VectorQuery, VectorScan } from './vector-work.js';
@@ -19,7 +30,21 @@ export interface SpendingDayBatchPlanWire {
 }
 
 export type BackgroundWorkerRequest =
-  | { readonly type: 'ping' }
+  | {type:'maintenance.discover';dbPath:string;directory:string;now:number}
+  | {type:'assistant.pending';dbPath:string;after:[string,string]}
+  | {type:'assistant.retryPage';dbPath:string;query:RetryQuery}
+  | {type:'assistant.ready';dbPath:string;query:ReadyQuery}
+  | {type:'jobs.candidates';dbPath:string;query:CandidateQuery}
+  | {type:'organizer.repairs';dbPath:string;kind:string;previous:string}
+  | {type:'index.pending';dbPath:string;model?:string}
+  | {type:'index.counts';dbPath:string}
+  | {type:'storage.summary'|'storage.meters'|'storage.breakdown';dbPath:string;meters:MeterGroups}
+  | {type:'storage.statistics';dbPath:string;directory:string;objects:string}
+  | {type:'assistant.feed';dbPath:string;query:FeedQuery;locale:Locale;exposure:ReadExposureSnapshot;status?:FeedFollowupStatus}
+  | {type:'assistant.followupStatus';dbPath:string;policy:FollowupPolicy}
+  | {type:'nav.questions';dbPath:string;exposure:ReadExposureSnapshot;filter:QuestionFilter}
+  | {type:'nav.read';dbPath:string;now:number;exposure?:ReadExposureSnapshot}
+  | { readonly type: 'ping'; readonly preload?: boolean }
   | {
       readonly type: 'vector.scan';
       readonly dbPath: string;
@@ -65,12 +90,29 @@ export type BackgroundWorkerRequest =
     };
 
 export interface BackgroundWorkerResponseMap {
+  'maintenance.discover':{threadId:number;needsSweep:boolean};
+  'assistant.pending':{threadId:number;rows:ReturnType<typeof pendingFollowups>};
+  'assistant.retryPage':{threadId:number;rows:ReturnType<typeof retryCandidates>};
+  'assistant.ready':{threadId:number;rows:ReadyRow[]};
+  'jobs.candidates':{threadId:number;ids:string[]};
+  'organizer.repairs':{threadId:number;repairs:ReturnType<typeof organizerRepairs>};
+  'index.pending':{threadId:number;captures:string[];files:string[]};
+  'index.counts':{threadId:number;counts:ReturnType<EvidenceStore['indexCounts']>};
+  'storage.summary':{threadId:number;storage:ReturnType<EvidenceStore['stats']>};
+  'storage.breakdown':{threadId:number;breakdown:StorageMeterBreakdown};
+  'storage.meters':{threadId:number;totals:[string,number][]};
+  'storage.statistics':{threadId:number;report:StorageStatistics};
+  'assistant.feed':{threadId:number;snapshot:{body:string;etag:string}};
+  'assistant.followupStatus':{threadId:number;status:FeedFollowupStatus};
+  'nav.questions':{threadId:number;visible:number[]};
+  'nav.read':ReturnType<typeof readNavAggregates>&{threadId:number;ideas?:{count:number;nextSnoozeAt:number}};
   'ping': {
     readonly ok: true;
     readonly threadId: number;
     readonly uptimeMs: number;
     readonly sqliteConnections: number;
     readonly journalMode: string | null;
+    readonly queryOnly: boolean;
   };
   'vector.scan': {
     readonly threadId: number;
@@ -109,7 +151,7 @@ export type WorkerToMainMessage =
       readonly kind: 'error';
       readonly id: number;
       readonly threadId: number;
-      readonly error: { readonly name: string; readonly message: string; readonly code?: string };
+      readonly error: { readonly name: string; readonly message: string; readonly code?: string; readonly statusCode?: number };
     };
 
 /** Returns false when `MOTE_BG_WORKER=0` disables off-thread SQLite offloading. */
@@ -133,12 +175,9 @@ export function resolveDiskSqlitePath(db: DatabaseSync, explicitPath?: string): 
   if (explicitPath !== undefined) {
     return isDiskSqlitePath(explicitPath) ? explicitPath : undefined;
   }
-  try {
-    const rows = db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown; file?: unknown }>;
-    const main = rows.find(row => row.name === 'main');
-    const file = typeof main?.file === 'string' ? main.file : undefined;
-    return isDiskSqlitePath(file) ? file : undefined;
-  } catch {
-    return undefined;
-  }
+  const rows = db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown; file?: unknown }>;
+  const main = rows.find(row => row.name === 'main');
+  if (!main) throw new Error('Missing main SQLite connection');
+  const file = typeof main.file === 'string' ? main.file : undefined;
+  return isDiskSqlitePath(file) ? file : undefined;
 }

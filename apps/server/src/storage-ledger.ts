@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
-import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {readLanes} from './read-lanes.js';
+import {isQueryOnly,installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {yieldTurn} from './event-loop-yield.js';
 
 /** Lightweight in-memory storage meter registry (no SQLite meter table or triggers). */
@@ -18,6 +19,14 @@ export interface StorageMeterGroup {readonly plugin:string;readonly bytes:number
 export interface StorageMeterBreakdown {readonly bytes:number;readonly plugins:readonly StorageMeterGroup[]}
 export type StorageMeters=Readonly<Record<string,string>>;
 
+export type MeterGroups=Readonly<Record<string,StorageMeters>>;
+const vaultLedgers=new WeakMap<DatabaseSync,StorageLedger>();
+export function registeredMeters(db:DatabaseSync):MeterGroups{
+  const ledger=vaultLedgers.get(db);
+  if(!ledger)throw new Error('Missing storage ledger');
+  return ledger.definitions();
+}
+
 const identifier=/^[a-z_][a-z0-9_]*$/;
 
 /** On-demand logical payload accounting backed by an in-memory registry (zero SQLite overhead). */
@@ -32,8 +41,16 @@ export class StorageLedger {
   private cachedRows:{plugin:string;name:string;expression:string}[]=[];
 
   constructor(private db:DatabaseSync,private excluded:readonly string[]=[],plan:readonly SchemaInstallation[]=[storageLedgerSchemaInstallation]) {
+    if(isQueryOnly(db))return;
     installSchemaPlan(db,plan);
+    vaultLedgers.set(db,this);
   }
+  definitions():MeterGroups{
+    const groups:Record<string,Record<string,string>>=Object.create(null);
+    for(const [name,{plugin,expression}] of this.meters)(groups[plugin]??=Object.create(null))[name]=expression;
+    return groups;
+  }
+  totals(){return [...this.measureAll().totals];}
   register(plugin:string,meters:StorageMeters){this.registerAll({[plugin]:meters});}
   registerAll(groups:Readonly<Record<string,StorageMeters>>){
     let changed=false;
@@ -104,6 +121,14 @@ export class StorageLedger {
       const keyBefore=this.versionKey();
       if(this.hasSnapshot&&keyBefore===this.cachedVersion){this.cachedAt=Date.now();return;}
       const rows=[...this.meters.entries()].map(([name,{plugin,expression}])=>({plugin,name,expression})).sort((a,b)=>a.plugin.localeCompare(b.plugin)||a.name.localeCompare(b.name));
+      const pool=readLanes(this.db);
+      if(pool){
+        const {totals}=await pool.background.run({type:'storage.meters',dbPath:pool.dbPath,meters:this.definitions()});
+        if(this.db.isOpen&&this.registerSeq===seq){
+          this.cachedRows=rows;this.cachedTotals=new Map(totals);this.cachedVersion=keyBefore;this.cachedAt=Date.now();this.hasSnapshot=true;
+        }
+        return;
+      }
       const tables=new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
       const totals=new Map<string,number>();
       for(const row of rows){

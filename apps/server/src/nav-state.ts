@@ -1,10 +1,13 @@
 import {createHash} from 'node:crypto';
 import type {Context} from '@deepseek-ai/cordis';
 import type {FastifyInstance} from 'fastify';
-import type {StatementSync} from 'node:sqlite';
+import type {DatabaseSync,StatementSync} from 'node:sqlite';
 import type {NavRevisionKey,NavState} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
-import {projectionRevisionSource} from './projection-revisions.js';
+import {readLanes} from './read-lanes.js';
+import {StoreError} from './evidence-store.js';
+import type {ReadExposureSnapshot} from './evidence-reader.js';
+import {NAV_REVISION,projectionFence,readProjectionRevision,projectionRevisionSource} from './projection-revisions.js';
 import {registerEventsSseRoute} from './events-sse.js';
 
 type NavBadgeRead=()=>number|boolean;
@@ -36,16 +39,21 @@ export interface NavStateDependencies {
   readonly onError?:(error:unknown)=>void;
 }
 
-/** All revision reads are constant-cost aggregates. They never enumerate or
- * validate individual resource rows; the SQLite planner owns that cost. */
-export class NavStateReader {
-  readonly projections;
-  private readonly revisions:readonly (readonly [NavRevisionKey,RevisionReader])[];
-  private readonly connections:StatementSync;
-  constructor(private readonly dependencies:NavStateDependencies){
-    const db=dependencies.store.db;
-    this.projections=projectionRevisionSource(db);
-    this.revisions=Object.freeze([
+type IdeasBadge={
+  authority:()=>unknown;
+  exposure:()=>ReadExposureSnapshot;
+  cards:(now:number)=>{count:number;nextSnoozeAt:number};
+  cached:(now:number)=>{count:number;nextSnoozeAt:number}|undefined;
+  questions:()=>Promise<number>;
+};
+const ideasBadges=new WeakMap<DatabaseSync,IdeasBadge>();
+export function registerNavIdeas(db:DatabaseSync,badge:IdeasBadge){
+  ideasBadges.set(db,badge);
+  return ()=>{if(ideasBadges.get(db)===badge)ideasBadges.delete(db);};
+}
+
+export function readNavAggregates(db:DatabaseSync){
+    const statements:readonly (readonly [NavRevisionKey,RevisionReader])[]=[
       ['library',scalar(db.prepare('SELECT COALESCE(MAX(seq),0) AS value FROM changes'))],
       ['cards',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_cards'))],
       ['commitments',composite(db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_commitments'))],
@@ -53,8 +61,19 @@ export class NavStateReader {
       ['memory',composite(db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories"))],
       ['sources',sourced(db.prepare("SELECT COUNT(*) AS count,MAX(json_extract(config_json,'$.updatedAt')) AS latest FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL"))],
       ['plugins',scalar(db.prepare("SELECT COALESCE(CAST(value AS INTEGER),0) AS value FROM runtime_state WHERE key='plugin-center-revision'"))],
-    ]);
-    this.connections=db.prepare("SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value");
+    ];
+    const connections=db.prepare("SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value");
+    const revisions={} as Record<NavRevisionKey,string>;
+    for(const [key,read] of statements)revisions[key]=read();
+    return {revisions,connections:Boolean(Number(connections.get()!.value))};
+}
+
+type Snapshot={body:string;etag:string};
+export class NavStateReader {
+  readonly projections;
+  private cached?:{key:string;expires:number;snapshot:Snapshot};
+  constructor(private readonly dependencies:NavStateDependencies){
+    this.projections=projectionRevisionSource(dependencies.store.db);
   }
   private report(error:unknown){try{this.dependencies.onError?.(error);}catch{/* A diagnostic observer cannot suppress the remaining badges. */}}
   private assign(badges:NavState['badges'],id:string,value:number|boolean){
@@ -63,21 +82,37 @@ export class NavStateReader {
     if(typeof value==='boolean'||typeof value==='number'&&Number.isSafeInteger(value)&&value>=0){badges[id]=value;return;}
     throw new TypeError(`Invalid navigation badge value: ${id}`);
   }
-  /** Read once per poll. A failing feature badge is omitted; the others stay
-   * available so one plugin cannot blank the whole navigation. */
-  read():{body:string;etag:string}{
-    const revisions={} as Record<NavRevisionKey,string>;
-    for(const [key,read] of this.revisions)revisions[key]=read();
-    const badges=Object.create(null) as NavState['badges'];
-    try{badges.connections=Boolean(Number((this.connections.get() as {value:number|bigint}).value));}
-    catch(error){this.report(error);}
-    for(const [id,read] of [...navBadges].sort(([left],[right])=>left.localeCompare(right))){
-      if(id==='connections')continue;
-      try{this.assign(badges,id,read());}
-      catch(error){this.report(error);}
+  async read():Promise<Snapshot>{
+    const db=this.dependencies.store.db,pool=readLanes(db);
+    for(let attempt=0;attempt<4;attempt++){
+      const ideas=ideasBadges.get(db);
+      const badges=Object.create(null) as NavState['badges'];
+      // Third-party badges are live callbacks with no revision contract.
+      for(const [id,read] of [...navBadges].sort(([a],[b])=>a.localeCompare(b))){
+        if(id==='connections')continue;
+        try{this.assign(badges,id,read());}catch(error){this.report(error);}
+      }
+      const key=()=>JSON.stringify([readProjectionRevision(db,NAV_REVISION),projectionFence(db),ideas?.authority(),badges]);
+      const before=key(),now=Date.now();
+      if(this.cached?.key===before&&now<this.cached.expires)return this.cached.snapshot;
+      const cachedCount=ideas?.cached(now);
+      const value=pool?await pool.interactive.run({type:'nav.read',dbPath:pool.dbPath,now,exposure:cachedCount?undefined:ideas?.exposure()}):
+        {...readNavAggregates(db),ideas:cachedCount?undefined:ideas?.cards(now)};
+      const expires=cachedCount?.nextSnoozeAt??value.ideas?.nextSnoozeAt??Infinity;
+      if(before!==key()||Date.now()>=expires||ideasBadges.get(db)!==ideas)continue;
+      let count=cachedCount?.count;
+      if(ideas&&value.ideas){
+        count=await ideas.questions()+value.ideas.count;
+        if(before!==key()||Date.now()>=expires||ideasBadges.get(db)!==ideas)continue;
+      }
+      badges.connections=value.connections;
+      if(count!==undefined)badges.ideas=count;
+      const body=JSON.stringify({revisions:value.revisions,badges});
+      const snapshot={body,etag:`"${createHash('sha256').update(body).digest('base64url')}"`};
+      this.cached={key:before,expires,snapshot};
+      return snapshot;
     }
-    const body=JSON.stringify({revisions,badges});
-    return {body,etag:`"${createHash('sha256').update(body).digest('base64url')}"`};
+    throw new StoreError('Navigation changed during read',503);
   }
 }
 
@@ -117,9 +152,9 @@ function ifNoneMatch(header:string|string[]|undefined,etag:string){
 
 /** Owner-only by construction: the Central owner hook authenticates every
  * `/api` route and rejects scoped Agent credentials before this handler. */
-export function registerNavStateRoutes(app:FastifyInstance,navState:Pick<NavStateReader,'read'>&Partial<Pick<NavStateReader,'projections'>>){
+export function registerNavStateRoutes(app:FastifyInstance,navState:{read:()=>Snapshot|Promise<Snapshot>}&Partial<Pick<NavStateReader,'projections'>>){
   app.get('/api/nav-state',async(request,reply)=>{
-    const value=navState.read();
+    const value=await navState.read();
     reply.header('Cache-Control','no-store').header('ETag',value.etag);
     if(ifNoneMatch(request.headers['if-none-match'],value.etag))return reply.code(304).send();
     return reply.type('application/json; charset=utf-8').send(value.body);

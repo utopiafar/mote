@@ -19,7 +19,7 @@ import {
   type ResolvedContextAnnotation,
 } from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {isQueryOnly,installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 import {installUnifiedStorageSchema} from './unified-storage.js';
 
 const materialIdPattern=/^mat_[a-f0-9]{64}$/;
@@ -98,7 +98,7 @@ function toItemEntry(annotation:ContextAnnotation,open:boolean):ItemAnnotationEn
  * 5 legacy declaration stores (source/record/material/import/capture-import). */
 export class ContextAnnotationStore {
   constructor(readonly store:Store){
-    installSchemaPlan(store.db,[contextAnnotationsSchemaInstallation]);
+    if(!isQueryOnly(store.db))installSchemaPlan(store.db,[contextAnnotationsSchemaInstallation]);
   }
   get(targetType:AnnotationTargetType,targetId:string):ContextAnnotation|undefined {
     annotationTargetTypeSchema.parse(targetType);

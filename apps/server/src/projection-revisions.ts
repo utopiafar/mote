@@ -1,4 +1,5 @@
 import type {DatabaseSync,StatementSync} from 'node:sqlite';
+import {projectionWriteGeneration} from './sqlite-database.js';
 import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
 
 export const IDEAS_BASE_REVISION='ideas-base';
@@ -6,6 +7,8 @@ export const IDEAS_CONTENT_REVISION='ideas-content';
 export const IDEAS_STARTED_REVISION='ideas-started';
 export const LIBRARY_REVISION='library';
 export const ASSISTANT_REVISION='assistant';
+export const FOLLOWUP_REVISION='assistant-followup';
+export const NAV_REVISION='nav';
 export const QUERY_REVISION='query';
 export const CLIMATE_MAP_REVISION='climate-map';
 export const MEMORY_RESULTS_REVISION='memory-results';
@@ -18,6 +21,8 @@ export const ALL_SCOPES=[
   IDEAS_STARTED_REVISION,
   LIBRARY_REVISION,
   ASSISTANT_REVISION,
+  FOLLOWUP_REVISION,
+  NAV_REVISION,
   QUERY_REVISION,
   CLIMATE_MAP_REVISION,
   MEMORY_RESULTS_REVISION,
@@ -120,7 +125,15 @@ export function bumpProjectionRevision(db:DatabaseSync,...scopes:readonly Projec
     stmt=db.prepare('INSERT INTO projection_revisions(name,value) VALUES(?,1) ON CONFLICT(name) DO UPDATE SET value=value+1 RETURNING value');
     bumpStatements.set(db,stmt);
   }
-  for(const scope of scopes.length===1?scopes:new Set(scopes)){
+  // Derived domains share the caller's transaction and SSE notification.
+  // A rollback therefore also undoes every dependent revision.
+  const affected=new Set(scopes);
+  if(affected.has(IDEAS_STARTED_REVISION)||affected.has(IDEAS_BASE_REVISION)||affected.has(LIBRARY_REVISION))
+    affected.add(FOLLOWUP_REVISION);
+  if(affected.has(ASSISTANT_REVISION)||affected.has(IDEAS_BASE_REVISION)||affected.has(LIBRARY_REVISION)||
+     affected.has(OWNER_QUESTIONS_REVISION)||affected.has(MEMORY_RESULTS_REVISION)||affected.has(PLUGIN_BUILDS_REVISION))
+    affected.add(NAV_REVISION);
+  for(const scope of affected){
     const row=stmt.get(scope)!;
     notifyProjection(scope,Number(row.value),db);
   }
@@ -136,6 +149,13 @@ export function readProjectionRevision(db:DatabaseSync,scope:ProjectionScope):nu
   }
   const row=stmt.get(scope) as {value:number}|undefined;
   return Number(row?.value??0);
+}
+
+// A separate connection's transaction (including restore) bypasses local
+// subscribers. This fence also guards raw SQL repairs outside domain writers.
+export function projectionFence(db:DatabaseSync){
+  const generation=projectionWriteGeneration(db);
+  return [db.prepare('PRAGMA data_version').get()!.data_version,generation??db.prepare('SELECT total_changes() AS n').get()!.n];
 }
 
 export type IdeasRevisionSnapshot={

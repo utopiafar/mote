@@ -1,3 +1,5 @@
+import {organizerRepairs} from './job-discovery.js';
+import {readLanes} from './read-lanes.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {codingProjectContext} from './coding-project.js';
 import {activityWindowBucket,activityWindowCaptureSource,uiPageCaptureSource} from './capture-memory-source.js';
@@ -946,22 +948,16 @@ export class MaterialOrganizerRuntime {
    * a new generation revalidates them before anything can publish. */
   private readonly repairedGenerations=new Set<string>();
   private lastRepairStaleSignature='';
-  private repairStale(){
+  private hasBacklog(){
     const db=this.store.db;
-    if((db.prepare('SELECT COUNT(*) n FROM changes WHERE seq>?').get(this.cursor()) as {n:number}).n)return;
-    if(db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='mo_backfill' AND current=0 LIMIT 1").get())return;
-    const staleStat=db.prepare("SELECT COUNT(*) n,COALESCE(MAX(rowid),0) max_rowid FROM jobs WHERE kind=? AND state='superseded'").get(ORGANIZER_STEP) as {n:number;max_rowid:number};
-    if(!staleStat.n){this.lastRepairStaleSignature='0:0:';return;}
-    const groupLatest=String((db.prepare("SELECT updated_at FROM pipeline_work_queue WHERE kind='mo_group' ORDER BY updated_at DESC LIMIT 1").get() as {updated_at?:string}|undefined)?.updated_at??'');
-    const signature=`${staleStat.n}:${staleStat.max_rowid}:${groupLatest}`;
-    if(signature===this.lastRepairStaleSignature)return;
-    // Drive from indexed stale organizer jobs and seek each group row by its
-    // primary key instead of scanning mo_group against a concatenated join key.
-    const rows=(db.prepare(`SELECT g.metadata_json FROM jobs e
-      JOIN pipeline_work_queue g ON g.id='mo_grp:'||substr(e.operation_id,20)
-      WHERE e.kind=? AND e.state='superseded' AND g.kind='mo_group' AND g.current=1
-        AND json_extract(e.input,'$.generation')=CAST(json_extract(g.metadata_json,'$.generation') AS INTEGER)
-      ORDER BY e.rowid DESC LIMIT 500`).all(ORGANIZER_STEP) as {metadata_json:string}[]).map(r=>JSON.parse(r.metadata_json) as OrganizerGroupRow);
+    return db.prepare('SELECT 1 FROM changes WHERE seq>? LIMIT 1').get(this.cursor())||
+      db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='mo_backfill' AND current=0 LIMIT 1").get();
+  }
+  private repairStale({signature,ids}:ReturnType<typeof organizerRepairs>){
+    const db=this.store.db;
+    const rows=ids.length?db.prepare(`SELECT metadata_json FROM pipeline_work_queue
+      WHERE id IN (SELECT value FROM json_each(?)) AND kind='mo_group' AND current=1 LIMIT 500`)
+      .all(JSON.stringify(ids)).map(r=>JSON.parse(String(r.metadata_json)) as OrganizerGroupRow):[];
     if(!rows.length){this.lastRepairStaleSignature=signature;return;}
     const candidates=rows.filter(prior=>!this.repairedGenerations.has(`${prior.group_key}:${prior.generation}`));
     if(!candidates.length){this.lastRepairStaleSignature=signature;return;}
@@ -1023,7 +1019,7 @@ export class MaterialOrganizerRuntime {
     const ids:string[]=[];
     for(const row of this.store.db.prepare(`SELECT e.id FROM jobs e WHERE e.kind=? AND e.state='blocked' AND e.error='dependency_failed'
       AND NOT EXISTS(SELECT 1 FROM json_each(e.depends_on) d JOIN jobs parent ON parent.id=d.value
-        WHERE parent.state!='succeeded')`).all(ORGANIZER_STEP) as {id:string}[]){
+        WHERE parent.state!='succeeded') AND NOT json_extract(e.input,'$.active') LIMIT 500`).all(ORGANIZER_STEP) as {id:string}[]){
       const step=this.executor.get(row.id),input=step?.input as OrganizerJobInput|undefined;
       if(step&&input&&!input.active&&this.valid(step)){this.failures.delete(row.id);this.executor.retry(row.id);ids.push(row.id);}
     }
@@ -1196,9 +1192,16 @@ export class MaterialOrganizerRuntime {
   async tick(limit=100){
     if(this.closed||this.running||!this.accepting)return 0;this.running=true;
     try{
-      this.repairStale();
+      if(!this.hasBacklog()&&this.store.db.prepare("SELECT 1 FROM jobs WHERE kind=? AND state='superseded' LIMIT 1").get(ORGANIZER_STEP)){
+        const pool=readLanes(this.store.db);
+        const previous=this.lastRepairStaleSignature;
+        const repairs=pool?(await pool.background.run({type:'organizer.repairs',dbPath:pool.dbPath,kind:ORGANIZER_STEP,previous})).repairs:
+          organizerRepairs(this.store.db,ORGANIZER_STEP,previous);
+        if(this.closed||!this.accepting)return 0;
+        if(!pool||!this.hasBacklog())this.repairStale(repairs);
+      }
       const {count,stepIds}=this.discover(limit);
-      const waiting=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state='waiting' AND available_at<=?").all(ORGANIZER_STEP,Date.now()) as {id:string}[];
+      const waiting=this.store.db.prepare("SELECT id FROM jobs WHERE kind=? AND state='waiting' AND available_at<=? ORDER BY available_at LIMIT 500").all(ORGANIZER_STEP,Date.now()) as {id:string}[];
       await this.executor.drain([...new Set([...stepIds,...waiting.map(row=>row.id)])]);
       await this.executor.drain(this.retryReadyRetirements());
       for(const id of stepIds){const failure=this.failures.get(id);if(failure)throw failure;}

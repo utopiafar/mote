@@ -96,6 +96,7 @@ export class SourcePipelineRegistry {
   accepting(id: string) {
     return this.admissions.get(id) === true;
   }
+  declaredSourceKinds(){return [...this.declaredKinds];}
   declared(kind: string) {
     return this.declaredKinds.has(kind);
   }

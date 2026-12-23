@@ -56,7 +56,7 @@ function profile(t:test.TestContext){
  return directory;
 }
 
-async function start(directory:string,query?:QueryAgent['query']){
+async function start(directory:string,query?:QueryAgent['query'],deferBackgroundStart=false){
  const node=await buildApp({
   path:join(directory,'mote.yaml'),privateCredential:{token:owner,tokenPath:'fixture'},
   initialDocument:{
@@ -65,7 +65,7 @@ async function start(directory:string,query?:QueryAgent['query']){
    models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},
    diagnostics:{level:'silent'},
   },
- },{backgroundWorker:false,agent:{configured:Boolean(query),query:query??(async()=>{throw Error('Unexpected model call');}),close:async()=>{}}});
+ },{backgroundWorker:false,deferBackgroundStart,agent:{configured:Boolean(query),query:query??(async()=>{throw Error('Unexpected model call');}),close:async()=>{}}});
  const origin=await node.app.listen({host:'127.0.0.1',port:0});
  const controller=new AbortController();
  const persisted=():Revisions=>Object.fromEntries(node.store.db.prepare('SELECT name,value FROM projection_revisions').all().map(row=>[String(row.name),Number(row.value)]));
@@ -203,12 +203,12 @@ test('owner SSE coalesces real HTTP writes and releases its listener on disconne
 
   const id=randomUUID(),capturedAt='2026-12-19T12:00:00Z',text='Generated afternoon meetings only';
   await request('POST','/api/notes',{id,deviceId:'generated-device',deviceName:'Generated',platform:'import',capturedAt,text},201);
-  await revision('ideas-content','library','assistant');
+  await revision('ideas-content','library','assistant','nav','assistant-followup');
   const card=node.featureServices.assistantCards.publish({
    id:randomUUID(),kind:'suggestion',matterId:null,version:'v1',state:'open',title:'Generated suggestion',body:'Check the generated schedule',
    evidence:[{id,quote:text,offset:0}],evidenceDependencies:{version:1,complete:true,ids:[id]},
   },undefined,{kind:'all'},()=>{});
-  await revision('assistant');
+  await revision('assistant','nav');
   const task=await request('POST','/api/assistant/tasks',{requestId:randomUUID(),goal:card.title,scope:card.taskScope,cardId:card.id,expectedRevision:card.revision});
   assert.ok(task.taskId);
   await revision('ideas-started','assistant');
@@ -249,7 +249,9 @@ test('SSE resumes persisted revisions after restart and isolates separate live v
   saved=first.persisted();
  }finally{await first.close();}
 
- const restarted=await start(directory);
+ // Keep the isolation probe independent of when the asynchronous
+ // organizer catches up with the note committed before restart.
+ const restarted=await start(directory,undefined,true);
  try{
   const stream=await restarted.connect();
   assert.equal(stream.ready['climate-map'],saved['climate-map']);

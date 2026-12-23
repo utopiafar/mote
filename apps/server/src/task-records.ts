@@ -17,6 +17,9 @@ function taskRecordsSchema(db:DatabaseSync){
     id TEXT PRIMARY KEY,operation_id TEXT NOT NULL,kind TEXT NOT NULL,state TEXT NOT NULL,
     revision INTEGER NOT NULL,request_id TEXT NOT NULL UNIQUE,request_hash TEXT NOT NULL,
     input_json TEXT,result_json TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS task_records_followup ON task_records(operation_id,created_at DESC,id DESC,state) WHERE kind='assistant.followup';
+    CREATE INDEX IF NOT EXISTS task_records_active_changes ON task_records(id,state)
+      WHERE kind='assistant.change' AND state IN ('waiting','running','blocked');
     CREATE INDEX IF NOT EXISTS task_records_operation ON task_records(operation_id,created_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS task_records_recent ON task_records(created_at DESC,id DESC);`);
 }

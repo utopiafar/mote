@@ -11,6 +11,7 @@ import {
 export interface BackgroundWorkerRunnerOptions {
   readonly name?: string;
   readonly maxWorkers?: number;
+  readonly maxQueued?: number;
   readonly idleTimeoutMs?: number;
   readonly defaultTimeoutMs?: number;
   readonly baseRestartBackoffMs?: number;
@@ -32,6 +33,7 @@ export interface BackgroundWorkerHealth {
   readonly uptimeMs: number;
   readonly sqliteConnections: number;
   readonly journalMode: string | null;
+  readonly queryOnly: boolean;
   readonly restartCount: number;
   readonly consecutiveCrashes: number;
 }
@@ -60,6 +62,7 @@ type PendingTask = {
   abortListener?: () => void;
   timeoutTimer?: ReturnType<typeof setTimeout>;
   cancelTimer?: ReturnType<typeof setTimeout>;
+  cancelled?: Error;
   backoffTimer?: ReturnType<typeof setTimeout>;
 };
 
@@ -115,6 +118,7 @@ function resolveWorkerLaunch(): { url: URL; execArgv: string[] } {
 export class BackgroundWorkerRunner {
   readonly name: string;
   private readonly maxWorkers: number;
+  private readonly maxQueued: number;
   private readonly idleTimeoutMs: number;
   private readonly defaultTimeoutMs: number;
   private readonly baseRestartBackoffMs: number;
@@ -136,6 +140,7 @@ export class BackgroundWorkerRunner {
 
   constructor(options: BackgroundWorkerRunnerOptions = {}) {
     this.name = options.name ?? 'mote-background-worker';
+    this.maxQueued = Math.max(1, Math.floor(options.maxQueued ?? 64));
     this.maxWorkers = Math.max(1, Math.min(4, Math.floor(options.maxWorkers ?? 1)));
     this.idleTimeoutMs = Math.max(1_000, options.idleTimeoutMs ?? 60_000);
     this.defaultTimeoutMs = Math.max(100, options.defaultTimeoutMs ?? 60_000);
@@ -157,7 +162,7 @@ export class BackgroundWorkerRunner {
       name: this.name,
       activeWorkers: this.slots.size,
       inFlight,
-      queued: this.queue.length,
+      queued: this.queue.length + this.waitingBackoff.size,
       restartCount: this.restartCount,
       consecutiveCrashes: this.consecutiveCrashes,
       lastThreadId: this.lastThreadId,
@@ -186,6 +191,9 @@ export class BackgroundWorkerRunner {
     }
     if (this.consecutiveCrashes >= this.maxConsecutiveCrashes && this.slots.size === 0) {
       return Promise.reject(new Error('background_worker_unavailable'));
+    }
+    if (this.queue.length + this.waitingBackoff.size >= this.maxQueued) {
+      return Promise.reject(new Error('background_worker_queue_full'));
     }
     const timeoutMs = Math.max(1, options.timeoutMs ?? this.defaultTimeoutMs);
     const terminateOnAbort = options.terminateOnAbort ?? this.terminateOnAbortDefault;
@@ -346,6 +354,8 @@ export class BackgroundWorkerRunner {
       return;
     }
 
+    if (task.cancelTimer) return;
+    task.cancelled = reason;
     task.cancelTimer = setTimeout(() => {
       if (task.settled) return;
       slot.tasks.delete(task.id);
@@ -434,12 +444,15 @@ export class BackgroundWorkerRunner {
       this.consecutiveCrashes = 0;
       this.nextRestartAt = 0;
 
-      if (message.kind === 'result') {
+      if (task.cancelled) {
+        this.rejectTask(task, task.cancelled);
+      } else if (message.kind === 'result') {
         this.resolveTask(task, message.result);
       } else {
         const err = new Error(message.error.message);
         err.name = message.error.name || 'Error';
         if (message.error.code) (err as Error & { code?: string }).code = message.error.code;
+        if (message.error.statusCode) Object.assign(err, { statusCode: message.error.statusCode });
         this.rejectTask(task, err);
       }
       this.afterSlotTaskSettled(slot);

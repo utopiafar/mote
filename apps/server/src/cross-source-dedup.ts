@@ -66,7 +66,7 @@ export function findCanonicalDuplicateCapture(store:Store,captureId:string):Cano
 /** Return the complete set of active file capture IDs shadowed by a higher-
  * precedence byte-identical copy in another source. Runs one bounded SQL pass
  * so hot read projections (like Ideas) can check duplicates in O(1). */
-export function listShadowedCaptureIds(store:Store):Set<string> {
+export function listShadowedCaptureIds(store:Store,restrictTo?:readonly string[]):Set<string> {
   const shadowed=new Set<string>();
   const db=store.db;
   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_control_state'").get())return shadowed;
@@ -81,10 +81,14 @@ export function listShadowedCaptureIds(store:Store):Set<string> {
       FROM file_control_state fv
       JOIN file_control_state fh ON fh.item_id=fv.item_id AND fh.kind='file_head'
       WHERE fv.kind='file_version' AND fv.content_text!=''
+      ${restrictTo?`AND fv.content_text IN (
+        SELECT content_text FROM file_control_state WHERE kind='file_version'
+          AND id IN (SELECT 'fv:'||value FROM json_each(?))
+      )`:''}
       GROUP BY fv.content_text
       HAVING COUNT(DISTINCT json_extract(fv.metadata_json,'$.source_id'))>1
     )
-  `).all() as SiblingRow[];
+  `).all(...(restrictTo?[JSON.stringify(restrictTo)]:[])) as SiblingRow[];
   const byHash=new Map<string,SiblingRow[]>();
   for(const row of rows){
     let group=byHash.get(row.object_hash);

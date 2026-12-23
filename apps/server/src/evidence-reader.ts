@@ -73,6 +73,7 @@ import type {MemoryRecipeBinding} from './memory-strategy-contract.js';
 import type {ManualMemoryInputPlanRequest} from './memory-input-plans.js';
 import {releasedMemoryOriginal,memoryWithOriginalAvailability} from './memory-original-retention.js';
 import {combineSourceContextDependencies,sourceContextDeclarationsIntact,sourceContextDependenciesCurrent} from './source-context-lineage.js';
+import {isQueryOnly} from './schema-installation.js';
 import {installAssistantCardMaterialVisibility} from './assistant-card-storage.js';
 import type {projectWorkPage} from './assistant-understanding.js';
 import type {CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryReadQuery,MemoryReadExposure,MemoryCategoryFilter,MemoryInputAccess,MemoryCatalogMetadataReceipt} from './evidence-read-ports.js';
@@ -167,6 +168,11 @@ export interface EvidenceReaderAgentOptions {
   materialWorkPage?:(material:MaterialRecord,scope:QueryScope,ranges:{id:string;offset:number;length:number}[])=>ReturnType<typeof projectWorkPage>|undefined;
 }
 
+export type ReadExposureSnapshot={
+  declared:string[];
+  sources:Array<[string,readonly RecipeExposureRoute[]|undefined]>;
+};
+
 /** Long-lived read-only service. Never stores credentials or a previous request's scope. */
 export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFileCatalogRead,MaterialRead,MemoryRead,MemoryInputAccess {
   readonly memories:MemoryStore;
@@ -183,7 +189,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private readonly ownerMemoryTotalCache=new Map<string,{total:number;expiresAt:number}>();
   constructor(readonly store:Store,readonly sources:SourceStore,readonly files?:FileStore,private readonly indexer?:Pick<Indexer,'search'>,private readonly fileEvidence?:FileEvidence,private readonly materials?:MaterialStore,private readonly sourcePipelines?:SourcePipelineRuntime,private readonly sourceItemRecipes?:SourceItemRecipeCatalog,private readonly materialMemoryReady?:(ref:string)=>boolean,private readonly sourceContexts:SourceContextStore=new SourceContextStore(store),memory?:{records?:MemoryStore}){
     this.archivedFiles=new ArchivedFileStore(store);
-    if(materials)installAssistantCardMaterialVisibility(store.db);
+    if(materials&&!isQueryOnly(store.db))installAssistantCardMaterialVisibility(store.db);
     this.memories=memory?.records??openEvidenceMemoryRecords(store,materials,files);
   }
   private assertOpen(){if(this.lifecycleDisposed)throw new StoreError('Evidence context reader is unavailable',503);}
@@ -1175,7 +1181,22 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const builtin=material.kind==='mote.screen-segment'?'screen':material.kind==='mote.coding-session'?'coding-agent':'material';
     return this.sourceKind(material.origin.sourceId,builtin);
   }
+  private workerRoutes?:{declared:Set<string>;sources:Map<string,readonly RecipeExposureRoute[]|undefined>};
+  // Only trusted policy declarations cross the worker boundary. A missing or
+  // stopped provider must retain its deny-by-default semantics on disk reads.
+  readExposureSnapshot():ReadExposureSnapshot{
+    return {declared:this.sourcePipelines?.registry.declaredSourceKinds()??[],
+      sources:this.sources.listSources().map(source=>[source.id,this.recipeRoutes(source.kind,source.id)])};
+  }
+  bindReadExposure(snapshot:ReadExposureSnapshot){
+    if(!isQueryOnly(this.store.db))throw new Error('Expected read-only SQLite');
+    this.workerRoutes={declared:new Set(snapshot.declared),sources:new Map(snapshot.sources)};
+  }
   private recipeRoutes(sourceKind:string,sourceId:string|undefined):readonly RecipeExposureRoute[]|undefined {
+    if(this.workerRoutes){
+      if(sourceId&&this.workerRoutes.sources.has(sourceId))return this.workerRoutes.sources.get(sourceId);
+      return this.workerRoutes.declared.has(sourceKind)?[]:undefined;
+    }
     const runtime=this.sourcePipelines;
     if(!sourceId)return runtime?.registry.declared(sourceKind)?[]:undefined;
     let source;

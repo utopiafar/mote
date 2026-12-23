@@ -474,8 +474,7 @@ export class InsightAutoAnalyzer {
 
   private getWorker(): BackgroundWorkerRunner | undefined {
     if (this.closed || !this.dbPath) return undefined;
-    if (this.injectedWorker && !this.injectedWorker.isClosed) return this.injectedWorker;
-    if (this.injectedWorker) return undefined;
+    if (this.injectedWorker) return this.injectedWorker;
     if (!this.ownedWorker || this.ownedWorker.isClosed) {
       this.ownedWorker = new BackgroundWorkerRunner({
         name: 'insight-auto-worker',
@@ -650,21 +649,17 @@ export class InsightAutoAnalyzer {
 
   async getDateStatesAsync(pluginId: string, dates: readonly string[]): Promise<ReadonlyMap<string, InsightAutoDateState>> {
     if (!dates.length) return new Map();
-    if (this.injectedWorker || dates.length > 2) {
+    if (this.dbPath) {
       const worker = this.getWorker();
       if (worker && this.dbPath) {
-        try {
-          const res = await worker.run({
-            type: 'insight.getDateStates',
-            dbPath: this.dbPath,
-            pluginId,
-            dates: [...dates],
-            maxAutomaticRetries: MAX_AUTOMATIC_RETRIES,
-          });
-          return new Map(res.states);
-        } catch {
-          // Fall back smoothly to inline query if the worker is shutting down or unavailable.
-        }
+        const res = await worker.run({
+          type: 'insight.getDateStates',
+          dbPath: this.dbPath,
+          pluginId,
+          dates: [...dates],
+          maxAutomaticRetries: MAX_AUTOMATIC_RETRIES,
+        });
+        return new Map(res.states);
       }
     }
     return this.getDateStates(pluginId, dates);

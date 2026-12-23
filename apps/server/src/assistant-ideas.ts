@@ -16,11 +16,12 @@ import {yieldTurn} from './event-loop-yield.js';
 import {etagMatches} from './file-thumbnails.js';
 import {computeJsonEtag} from './http-etag.js';
 import {moteText,requestLocale} from './i18n.js';
-import {registerNavBadge} from './nav-state.js';
+import {readLanes} from './read-lanes.js';
+import {registerNavIdeas} from './nav-state.js';
 import {readOperationProgress} from './operation-projection.js';
 import type {OwnerIdentityService} from './owner-identity.js';
 import type {OwnerQuestions} from './owner-questions.js';
-import {IdeasProjectionRevisions} from './projection-revisions.js';
+import {IdeasProjectionRevisions,projectionFence} from './projection-revisions.js';
 import type {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {taskEvidenceIds} from './task-evidence.js';
@@ -29,6 +30,7 @@ import {TaskRecords} from './task-records.js';
 type IdeaCard=ReturnType<AssistantCards['ideaCandidates']>[number];
 type QuestionSeen={watermark:number;items:Array<{id:string;revision:number}>;operationIds:Set<string>};
 type BaseCacheEntry={
+ visibilityFence:string;
  baseKey:string;
  contentRevision:number;
  mine:IdeaItem[];
@@ -82,6 +84,87 @@ const taskStatus={
  skipped:()=>moteText('已跳过'),
  superseded:()=>moteText('已更新至新版本'),
 } satisfies Record<Exclude<OperationState,'stale'>,()=>string>;
+
+export type QuestionFilter={
+ active:{id:string;materialId?:string;evidenceIds:string[]}[];
+ maxBackfillMs:number;
+ timeZone?:string;
+ deduplicate:boolean;
+};
+/** Apply exactly the same evidence and visibility rules to Ideas and the
+ * navigation count. No prompts or raw originals are needed by this RPC. */
+export function visibleQuestionIndexes(store:EvidenceStore,reader:EvidenceReader,
+ {active,maxBackfillMs,timeZone,deduplicate}:QuestionFilter,scope:QueryScope=all){
+ const visible:number[]=[];
+ const db=store.db;
+ const batchDepsStmt=db.prepare("SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?))");
+ const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
+ const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
+ const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get())&&Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get());
+ const materialCapturesBatchStmt=hasMaterialMembers?db.prepare(`SELECT h.item_id AS material_id,SUBSTR(m.target_id,9) AS capture_id FROM material_state h
+  JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
+  WHERE h.kind='material_head' AND h.item_id IN (SELECT value FROM json_each(?)) AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'`):undefined;
+ const scoped=!unfiltered(scope);
+ const selected=scope.evidenceIds&&new Set(taskEvidenceIds(store,{version:1,complete:true,ids:scope.evidenceIds}));
+ const depsByQuestion=new Map<string,string[]>();
+ for(const row of batchDepsStmt.all(JSON.stringify(active.map(question=>question.id))) as {question_id:string;evidence_id:string}[]){
+  let list=depsByQuestion.get(row.question_id);
+  if(!list){list=[];depsByQuestion.set(row.question_id,list);}
+  list.push(row.evidence_id);
+ }
+ const idsByQuestion=active.map(question=>[...new Set([...(depsByQuestion.get(question.id)??[]),...question.evidenceIds])]);
+ const allIds=[...new Set(idsByQuestion.flat())];
+ // Batch-resolve backing capture IDs & metadata once per page for O(1) dedup/backfill checks.
+ const capturesByMaterial=new Map<string,string[]>();
+ const materialIds=[...new Set(active.map(q=>q.materialId).filter((id):id is string=>Boolean(id)))];
+ if(materialIds.length&&materialCapturesBatchStmt){
+  for(const row of materialCapturesBatchStmt.all(JSON.stringify(materialIds)) as {material_id:string;capture_id:string}[]){
+   if(!row.capture_id)continue;
+   let list=capturesByMaterial.get(row.material_id);
+   if(!list){list=[];capturesByMaterial.set(row.material_id,list);}
+   list.push(row.capture_id);
+  }
+ }
+ const candidateCaptureIds=[...new Set([...allIds,...[...capturesByMaterial.values()].flat()])];
+ const shadowedCaptureIds=deduplicate&&candidateCaptureIds.length?listShadowedCaptureIds(store,candidateCaptureIds):new Set<string>();
+ const metaByCaptureId=new Map(
+  candidateCaptureIds.length?store.evidenceMetadata(candidateCaptureIds).map(rec=>[rec.id,rec]):[],
+ );
+ // When no dependency is a Memory ID, contextDependenciesAllowed has no cross-ID
+ // retainedClaims/pausedClaims coupling, so a passing union proves every subset passes.
+ const allAllowed=allIds.length===0
+  ||(Boolean(!anyMemoryStmt?.get(JSON.stringify(allIds)))&&reader.contextDependenciesAllowed(allIds));
+ for(let i=0;i<active.length;i++){
+  const question=active[i]!,ids=idsByQuestion[i]!;
+  if(!allAllowed&&!reader.contextDependenciesAllowed(ids))continue;
+  if(scoped){
+   if(!ids.length||selected&&ids.some(id=>!selected.has(id)))continue;
+   const records=reader.memories.readEvidenceIfCurrent(ids);
+   if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
+  }
+  const captureIds=(question.materialId?capturesByMaterial.get(question.materialId):undefined)
+   ??ids.filter(id=>metaByCaptureId.has(id));
+  if(captureIds.length){
+   if(shadowedCaptureIds.size>0&&captureIds.every(id=>shadowedCaptureIds.has(id)))continue;
+   const metas=captureIds.map(id=>metaByCaptureId.get(id)).filter((rec):rec is NonNullable<typeof rec>=>Boolean(rec));
+   if(metas.length>0&&metas.every(rec=>isHistoricalContentBackfill({
+    contentAt:sourceContentTime(rec),
+    ingestedAt:rec.capturedAt,
+    title:rec.windowTitle,
+    modifiedAt:rec.provenance?.modifiedAt,
+    timeZone,
+   },maxBackfillMs)))continue;
+  }
+  visible.push(i);
+ }
+ return visible;
+}
+
+type QuestionPage=ReturnType<OwnerQuestions['page']>['items'];
+function questionLabel(question:QuestionPage[number]){
+ const detail=displayText(question.prompt,200);
+ return {detail,title:displayText(question.title,80)||displayText(detail,80)};
+}
 
 /** The owner projection reads existing card, question and task state. Card
  * feedback is also the sole writer for a bulk dismissal. */
@@ -157,92 +240,60 @@ export class AssistantIdeas{
   }
  }
 
+ private questionFilter(questions:QuestionPage):QuestionFilter{
+  const settings=this.extras?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
+  return {active:questions.map(q=>({id:q.id,materialId:q.materialId??undefined,evidenceIds:q.evidence.map(span=>span.id)})),
+    deduplicate:settings.dedupCrossSourceContent,maxBackfillMs:settings.backfillDays*86_400_000,timeZone:this.extras?.defaultTimeZone?.()};
+ }
+
+ private async countNavQuestions(){
+  const pool=readLanes(this.store.db);
+  if(!pool)return this.questionIdeas(all,{watermark:0,items:[],operationIds:new Set()}).length;
+  const seen=new Set<string>();
+  let exposure:ReturnType<EvidenceReader['readExposureSnapshot']>|undefined;
+  let count=0,cursor:string|undefined;
+  // Provider validators are process-local. Validate a bounded page here,
+  // then offload its evidence, deduplication and historical checks.
+  do{
+   const page=this.questions.page({state:['open','deferred'],limit:64,cursor});
+   if(!page.items.length)break;
+   const {visible}=await pool.interactive.run({type:'nav.questions',dbPath:pool.dbPath,
+    exposure:exposure??=this.reader.readExposureSnapshot(),filter:this.questionFilter(page.items)});
+   for(const index of visible){
+    const question=page.items[index]!;
+    if(!questionLabel(question).title||question.materialId&&seen.has(question.materialId))continue;
+    if(question.materialId)seen.add(question.materialId);
+    count++;
+   }
+   cursor=page.nextCursor??undefined;
+  }while(cursor);
+  return count;
+ }
+
  private questionIdeas(scope:QueryScope,seen:QuestionSeen):IdeaItem[]{
   const items:IdeaItem[]=[];
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return items;
   return this.reader.withReadMetadata(()=>{
-   const db=this.store.db;
-   const settings=this.extras?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
-   const maxBackfillMs=settings.backfillDays*86_400_000;
-   const timeZone=this.extras?.defaultTimeZone?.();
-   const batchDepsStmt=db.prepare("SELECT owner_id AS question_id,target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND target_type IN ('item','capture') AND role='evidence' AND owner_id IN (SELECT value FROM json_each(?))");
-   const hasMemoriesTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").get());
-   const anyMemoryStmt=hasMemoriesTable?db.prepare('SELECT 1 FROM memories WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1'):undefined;
-   const hasMaterialMembers=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get())&&Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get());
-   const materialCapturesBatchStmt=hasMaterialMembers?db.prepare(`SELECT h.item_id AS material_id,SUBSTR(m.target_id,9) AS capture_id FROM material_state h
-    JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision
-    WHERE h.kind='material_head' AND h.item_id IN (SELECT value FROM json_each(?)) AND m.target_type='capture' AND SUBSTR(m.target_id,1,8)='capture:'`):undefined;
-   const shadowedCaptureIds=settings.dedupCrossSourceContent?listShadowedCaptureIds(this.store):new Set<string>();
    const seenMaterialIds=new Set<string>();
-   const scoped=!unfiltered(scope);
-   const selected=scope.evidenceIds&&new Set(taskEvidenceIds(this.store,{version:1,complete:true,ids:scope.evidenceIds}));
    let cursor:string|undefined;
    do{
     const page=this.questions.page({state:['open','deferred'],limit:100,cursor});
     const active=page.items;
-    if(active.length){
-     const depsByQuestion=new Map<string,string[]>();
-     for(const row of batchDepsStmt.all(JSON.stringify(active.map(question=>question.id))) as {question_id:string;evidence_id:string}[]){
-      let list=depsByQuestion.get(row.question_id);
-      if(!list){list=[];depsByQuestion.set(row.question_id,list);}
-      list.push(row.evidence_id);
+    if(!active.length)break;
+    for(const index of visibleQuestionIndexes(this.store,this.reader,this.questionFilter(active),scope)){
+     const question=active[index]!,{detail,title}=questionLabel(question);
+     if(!title)continue;
+     const updated=Date.parse(question.updatedAt);
+     if(Number.isFinite(updated))seen.watermark=Math.max(seen.watermark,updated);
+     seen.items.push({id:question.id,revision:question.revision});
+     seen.operationIds.add(question.operationId);
+     // Collapse legacy multi-chunk questions down to at most 1 displayed entry per Material.
+     if(question.materialId){
+      if(seenMaterialIds.has(question.materialId))continue;
+      seenMaterialIds.add(question.materialId);
      }
-     const idsByQuestion=active.map(question=>[...new Set([...(depsByQuestion.get(question.id)??[]),...question.evidence.map(span=>span.id)])]);
-     const allIds=[...new Set(idsByQuestion.flat())];
-     // Batch-resolve backing capture IDs & metadata once per page for O(1) dedup/backfill checks.
-     const capturesByMaterial=new Map<string,string[]>();
-     const materialIds=[...new Set(active.map(q=>q.materialId).filter((id):id is string=>Boolean(id)))];
-     if(materialIds.length&&materialCapturesBatchStmt){
-      for(const row of materialCapturesBatchStmt.all(JSON.stringify(materialIds)) as {material_id:string;capture_id:string}[]){
-       if(!row.capture_id)continue;
-       let list=capturesByMaterial.get(row.material_id);
-       if(!list){list=[];capturesByMaterial.set(row.material_id,list);}
-       list.push(row.capture_id);
-      }
-     }
-     const candidateCaptureIds=[...new Set([...allIds,...[...capturesByMaterial.values()].flat()])];
-     const metaByCaptureId=new Map(
-      candidateCaptureIds.length?this.store.evidenceMetadata(candidateCaptureIds).map(rec=>[rec.id,rec]):[],
-     );
-     // When no dependency is a Memory ID, contextDependenciesAllowed has no cross-ID
-     // retainedClaims/pausedClaims coupling, so a passing union proves every subset passes.
-     const allAllowed=allIds.length===0
-      ||(Boolean(!anyMemoryStmt?.get(JSON.stringify(allIds)))&&this.reader.contextDependenciesAllowed(allIds));
-     for(let i=0;i<active.length;i++){
-      const question=active[i]!,ids=idsByQuestion[i]!;
-      if(!allAllowed&&!this.reader.contextDependenciesAllowed(ids))continue;
-      if(scoped){
-       if(!ids.length||selected&&ids.some(id=>!selected.has(id)))continue;
-       const records=this.reader.memories.readEvidenceIfCurrent(ids);
-       if(!records||records.length!==ids.length||records.some(record=>record.privacy.excluded||!withinEvidenceScope(record,scope)))continue;
-      }
-      const captureIds=(question.materialId?capturesByMaterial.get(question.materialId):undefined)
-       ??ids.filter(id=>metaByCaptureId.has(id));
-      if(captureIds.length){
-       if(shadowedCaptureIds.size>0&&captureIds.every(id=>shadowedCaptureIds.has(id)))continue;
-       const metas=captureIds.map(id=>metaByCaptureId.get(id)).filter((rec):rec is NonNullable<typeof rec>=>Boolean(rec));
-       if(metas.length>0&&metas.every(rec=>isHistoricalContentBackfill({
-        contentAt:sourceContentTime(rec),
-        ingestedAt:rec.capturedAt,
-        title:rec.windowTitle,
-        modifiedAt:rec.provenance?.modifiedAt,
-        timeZone,
-       },maxBackfillMs)))continue;
-      }
-      const detail=displayText(question.prompt,200),title=displayText(question.title,80)||displayText(detail,80);
-      if(!title)continue;
-      const updated=Date.parse(question.updatedAt);
-      if(Number.isFinite(updated))seen.watermark=Math.max(seen.watermark,updated);
-      seen.items.push({id:question.id,revision:question.revision});
-      seen.operationIds.add(question.operationId);
-      // Collapse legacy multi-chunk questions down to at most 1 displayed entry per Material.
-      if(question.materialId){
-       if(seenMaterialIds.has(question.materialId))continue;
-       seenMaterialIds.add(question.materialId);
-      }
-      items.push({id:question.id,source:'owner-question',kind:'needs-info',title,detail:detail||undefined,
-       revision:question.revision,seq:0,actions:['answer']});
-     }
+     items.push({id:question.id,source:'owner-question',kind:'needs-info',title,detail:detail||undefined,
+      revision:question.revision,seq:0,actions:['answer']});
     }
     cursor=page.nextCursor??undefined;
    }while(cursor);
@@ -411,6 +462,7 @@ export class AssistantIdeas{
    if(after.rev.ready){
     if(isUnfiltered){
      this.baseCache={
+      visibilityFence:JSON.stringify(projectionFence(db)),
       baseKey:after.baseKey,
       contentRevision:after.rev.contentRevision,
       mine:computed.view.mine,
@@ -482,6 +534,20 @@ export class AssistantIdeas{
   return {...this.computeCachedView(scope,locale),stale:false};
  }
 
+ registerBadge(){
+  return registerNavIdeas(this.store.db,{
+   authority:()=>[this.reader.authorityEpoch(),this.invalidation?.authorityVersion(),this.questions.invalidation?.authorityVersion()],
+   exposure:()=>this.reader.readExposureSnapshot(),
+   cards:now=>countIdeaCards(this.cards,now),
+   cached:now=>{
+    const cached=this.baseCache;
+    if(!cached||now>=cached.nextSnoozeAt||cached.visibilityFence!==JSON.stringify(projectionFence(this.store.db))||
+       cached.baseKey!==this.revisionState().baseKey)return;
+    return {count:cached.mine.length+cached.yoursCards.length+cached.clarifications.length,nextSnoozeAt:cached.nextSnoozeAt};
+   },
+   questions:()=>this.countNavQuestions(),
+  });
+ }
  count():number{
   const db=this.store.db,now=Date.now(),canCache=!db.isTransaction;
   if(canCache){
@@ -504,6 +570,7 @@ export class AssistantIdeas{
    }
    if(after.rev.ready){
     this.baseCache={
+     visibilityFence:JSON.stringify(projectionFence(db)),
      baseKey:after.baseKey,
      contentRevision:after.rev.contentRevision,
      mine:data.mine,
@@ -536,9 +603,17 @@ export class AssistantIdeas{
  }
 }
 
+export function countIdeaCards(cards:Pick<AssistantCards,'ideaCandidates'>,now:number){
+ let count=0,nextSnoozeAt=Infinity;
+ cards.ideaCandidates(all,now,{includeStartable:false,
+  onSnoozedUntil:at=>{nextSnoozeAt=Math.min(nextSnoozeAt,at);},
+  onBatch:items=>{for(const item of items)if(cardIdea(item))count++;}});
+ return {count,nextSnoozeAt};
+}
+
 export function registerAssistantIdeaRoutes(app:FastifyInstance,ideas:AssistantIdeas,owner:(request:FastifyRequest)=>void,scope?:PluginResourceScope){
  app.addHook('onReady',async()=>{ideas.ensureProjectionRevisions();});
- scope?.defer(registerNavBadge('ideas',()=>ideas.count()));
+ scope?.defer(ideas.registerBadge());
  app.get('/api/assistant/ideas',async(request,reply)=>{
   owner(request);
   const {scope:queryScope,refresh}=ideasQuerySchema.parse(request.query);

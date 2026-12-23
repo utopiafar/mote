@@ -9,7 +9,7 @@ import {
 } from '@mote/shared';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 import {ContextAnnotationStore,sourceAnnotationFingerprint} from './context-annotations.js';
-import {installSchemaPlan} from './schema-installation.js';
+import {isQueryOnly,installSchemaPlan} from './schema-installation.js';
 import {sourceContextSchemaInstallation} from './source-state-schema.js';
 import {onSourceConnectionChanged} from './retirement-hooks.js';
 import {sourceContextArchiveDeclarationSchema as declarationSchema,portableSourceContextSchema,type PortableSourceContext} from './source-context-contract.js';
@@ -20,7 +20,7 @@ export {portableSourceContextSchema,type PortableSourceContext} from './source-c
 export class SourceContextStore {
   readonly annotations:ContextAnnotationStore;
   constructor(private readonly store:Store,annotations?:ContextAnnotationStore){
-    installSchemaPlan(store.db,[sourceContextSchemaInstallation]);
+    if(!isQueryOnly(store.db))installSchemaPlan(store.db,[sourceContextSchemaInstallation]);
     this.annotations=annotations??new ContextAnnotationStore(store);
   }
   private source(sourceId:string):Record<string,unknown>{

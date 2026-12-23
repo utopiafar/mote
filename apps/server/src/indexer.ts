@@ -1,3 +1,4 @@
+import {readLanes} from './read-lanes.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ProviderFailure,providerHttpFailure,type CaptureRecord,type TokenUsage} from '@mote/shared';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep} from './execution-engine.js';
@@ -144,13 +145,22 @@ export class Indexer {
   }
   private lastSnapshotKey?:string;
   private async run() {
-    for(const item of this.store.pending(8)){
+    const pool=readLanes(this.store.db);
+    const pending=pool?await pool.background.run({type:'index.pending',dbPath:pool.dbPath,model:this.files?this.embedding.model:undefined},
+      {signal:this.abort.signal}):undefined;
+    if(this.closing)return;
+    // Discovery only returns eight IDs per kind. Recheck current membership
+    // on the owner before skipping or scheduling a provider operation.
+    const captures=pending?this.store.evidence(pending.captures).filter(item=>
+      item.indexingStatus==='pending'&&item.source!=='activity'&&
+      !this.store.db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get('fv:'+item.id)):this.store.pending(8);
+    for(const item of captures){
       // Body-less timing fragments and bare desktop labels never reach the vector
       // index; they leave the queue instead of starving substantive captures.
       if(!hasHighSignalVectorText(this.captureBodyText(item))){this.store.skipVectorIndex(item.id);continue;}
       const fingerprint=this.store.archive.fingerprint(item.id);if(fingerprint)this.enqueue('capture',item.id,item.id,fingerprint);
     }
-    for(const item of this.files?.pendingIndex(this.embedding.model)??[]){
+    for(const item of this.files?.pendingIndex(this.embedding.model,pending?.files)??[]){
       if(!hasHighSignalVectorText(item.text)){this.files!.skipIndex(item.id);continue;}
       const current=this.fileInput(item.id);if(current)this.enqueue('file',item.id,current.captureId,current.fingerprint);
     }
@@ -164,7 +174,7 @@ export class Indexer {
       finally{this.draining=undefined;}
       for(const id of ids)this.engine.project(id);
     }
-    const counts=this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
+    const counts=pool?(await pool.background.run({type:'index.counts',dbPath:pool.dbPath})).counts:this.store.indexCounts(),snapshotKey=`${counts.pending}:${counts.failed}`;
     if(ids.length||snapshotKey!==this.lastSnapshotKey){this.lastSnapshotKey=snapshotKey;this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});}
   }
   close() {return this.closePromise??=(async()=>{this.closing=true;if(this.files?.embeddingConfiguration===this.fileEmbeddingConfiguration)this.files.embeddingConfiguration=undefined;this.abort.abort();const results=await Promise.allSettled(this.unregister.splice(0).map(stop=>stop()));if(this.owned)await this.engine.close();await Promise.allSettled([this.current,...this.requests]);const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);if(errors.length)throw new AggregateError(errors,'Indexer disposal failed');})();}
