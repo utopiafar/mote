@@ -68,8 +68,11 @@ class SettingsStorageInstrumentedTest {
             assertEquals(AppCollectionRules.DEFAULT, config.appCollectionRules)
             assertEquals(AppCollectionRules.DEFAULT, prefs.getString("appCollectionRules", null))
             assertEquals("", settings.dataOrigin()); assertTrue(prefs.contains("dataOrigin"))
-            assertTrue(!prefs.contains("uploadedRetentionDays") && !prefs.contains("maxQueue") && prefs.contains("packedUpload") && prefs.contains("uploadGateEnabled"))
+            assertTrue(!prefs.contains("uploadedRetentionDays") && !prefs.contains("maxQueue") && !prefs.contains("packedUpload") && prefs.contains("uploadGateEnabled"))
             assertFalse(prefs.contains("contentEncryptionEnabled") || prefs.contains("ocrChargingOnly"))
+            prefs.edit().putBoolean("packedUpload", true).commit()
+            assertEquals(config, Settings(generated).read())
+            assertFalse(prefs.contains("packedUpload"))
             prefs.edit().remove("dataOrigin").commit()
             assertThrows(IllegalStateException::class.java) { settings.read() }
             prefs.edit().putString("dataOrigin", "").remove("appCollectionRules").commit()

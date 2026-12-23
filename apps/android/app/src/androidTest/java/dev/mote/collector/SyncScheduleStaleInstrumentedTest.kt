@@ -30,7 +30,7 @@ class SyncScheduleStaleInstrumentedTest {
         require(!settings.enabled && context.queue().depth() == 0 && context.localSources().sources().isEmpty())
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap()
         val manager = WorkManager.getInstance(context)
-        val names = listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-heartbeat", "mote-heartbeat-now", SyncSchedule.MEDIA_WORK)
+        val names = listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-heartbeat", "mote-heartbeat-now")
         fun cancel() = names.forEach { manager.cancelUniqueWork(it).result.get(10, TimeUnit.SECONDS) }
         try {
             cancel()
@@ -40,7 +40,7 @@ class SyncScheduleStaleInstrumentedTest {
                 authSignedOut = false, authExpiresAt = 0, authProcess = "")
             settings.save(current, confirmCentralEndpoint = true)
             val marker = OneTimeWorkRequestBuilder<UploadWorker>().setInitialDelay(1, TimeUnit.HOURS).build()
-            manager.enqueueUniqueWork("mote-upload-timer", ExistingWorkPolicy.REPLACE, marker).result.get(10, TimeUnit.SECONDS)
+            manager.enqueueUniqueWork(SyncSchedule.WORK, ExistingWorkPolicy.KEEP, marker).result.get(10, TimeUnit.SECONDS)
             settings.syncStatus("waiting", "Generated current task")
 
             // The old snapshot is deliberately delivered only after the new timer exists.

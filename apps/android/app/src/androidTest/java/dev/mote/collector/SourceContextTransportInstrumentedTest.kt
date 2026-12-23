@@ -87,14 +87,11 @@ class SourceContextTransportInstrumentedTest {
                                     assertEquals(version.get(), request.body!!.getInt("expectedVersion")); remoteDescription = request.body.getString("description"); version.incrementAndGet(); respond(socket, 200, snapshot())
                                 }
                             }
-                            request.path.startsWith("/api/sync/blobs/") && request.method == "HEAD" -> {
-                                assertEquals(manifest.getString("sha256"),request.path.substringAfterLast('/'))
-                                socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                            }
                             request.path == "/api/sync/batch" -> {
                                 assertEquals("file",request.body!!.getString("kind"))
                                 assertEquals(fileItem.getString("revision"),request.body.getString("revision"))
-                                assertEquals(manifest.getString("sha256"),request.body.getString("blobSha256"))
+                                assertFalse(request.body.has("blobSha256"))
+                                assertArrayEquals(bytes, java.util.Base64.getDecoder().decode(request.body.getString("inlineBase64")))
                                 respond(socket,200,result)
                             }
                             request.path == "/api/devices/heartbeat" -> respond(socket, 200, JSONObject().put("ok", true))
@@ -107,6 +104,7 @@ class SourceContextTransportInstrumentedTest {
             SyncSchedule.schedule(context, config, explicit = true)
             waitFor("Pausing between metadata GET and PATCH must defer sending", { settings.syncState() == "waiting" && settings.read().syncPaused })
             assertTrue(store.sources().single().contextDirty); assertEquals(0, queue.pendingCount(source.id)); assertEquals(id,queue.row(source.id, source.uri!!).getString("captureId"))
+            assertFalse(requests.any { it.path.startsWith("/api/sync/blobs/") })
             assertFalse(requests.any { it.method == "PATCH" && it.path.endsWith("/context") }); assertEquals(1,requests.count { it.path == "/api/sync/batch" })
             manager.cancelUniqueWork("mote-upload").result.get()
             settings.save(config, confirmCentralEndpoint = true)

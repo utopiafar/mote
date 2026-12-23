@@ -33,7 +33,7 @@ class SyncSourceScanPauseInstrumentedTest {
         require(!settings.enabled && context.queue().depth() == 0 && context.localSources().sources().isEmpty())
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap()
         val manager = WorkManager.getInstance(context)
-        val names = listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-heartbeat", "mote-heartbeat-now", SyncSchedule.MEDIA_WORK, "mote-source-scan")
+        val names = listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-heartbeat", "mote-heartbeat-now", "mote-source-scan")
         fun cancel() = names.forEach { manager.cancelUniqueWork(it).result.get(10, TimeUnit.SECONDS) }
         val started = CountDownLatch(1); val release = CountDownLatch(1)
         val testKind = "generated.scan" + UUID.randomUUID().toString().replace("-", "").take(12)

@@ -62,7 +62,7 @@ class SyncCentralContractTest {
                     assertEquals(DrainOutcome.Drained, engine.drain(server, token))
                     assertEquals(emptyList<QuarantinedSyncItem>(), queue.listQuarantined())
                     assertEquals(5, queue.metrics.snapshot().ackedCount)
-                    assertEquals(pass + 1, cursors.size)
+                    assertEquals(2 + pass, cursors.size) // first drain repairs the missing large file
                     assertTrue(cursors.last().perception > 0)
                     assertEquals(cursors.last().perception, cursors.last().notifications)
                 }

@@ -211,7 +211,7 @@ class ConnectionInstrumentedTest {
         require(!settings.enabled && context.queue().depth() == 0 && QuickNotes.draft(context).read().text.isEmpty())
         val original = context.getSharedPreferences("mote", 0).all.toMap(); val deviceId = settings.deviceId
         val manager = WorkManager.getInstance(context)
-        fun stopUploads() { manager.cancelUniqueWork("mote-upload").result.get(5, TimeUnit.SECONDS); manager.cancelUniqueWork("mote-upload-recovery").result.get(5, TimeUnit.SECONDS) }
+        fun stopUploads() { manager.cancelUniqueWork("mote-upload").result.get(5, TimeUnit.SECONDS); manager.cancelUniqueWork(SyncSchedule.SAFETY_WORK).result.get(5, TimeUnit.SECONDS) }
         fun waitUntil(test: () -> Boolean) { val deadline = android.os.SystemClock.elapsedRealtime() + 45000; while (!test()) { check(android.os.SystemClock.elapsedRealtime() < deadline) { "Generated fixture deadline" }; Thread.sleep(100) } }
         fun mint(): ConnectionInvitation {
             val (code, body) = HttpJson.post("$server/api/connections/invitations", JSONObject().put("serverUrl", server).put("label", "合成 Android 连接验证").put("deviceId", deviceId), owner)
@@ -223,7 +223,7 @@ class ConnectionInstrumentedTest {
                 RuntimeSettings.apply(context, settings.read(), bindLocal = true, nextServer = invitation.serverUrl, change = {
                     client.connect(invitation, "合成连接设备", true, bindLocal = true)
                     // New workers must not start behind the reconfiguration gate and enter backoff.
-                    for (name in listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", SyncSchedule.MEDIA_WORK)) {
+                    for (name in listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK)) {
                         assertTrue("No upload enqueued before reconfiguration resumes: $name", manager.getWorkInfosForUniqueWork(name).get(5, TimeUnit.SECONDS).all { it.state.isFinished })
                     }
                 }) { result = it; done.countDown() }

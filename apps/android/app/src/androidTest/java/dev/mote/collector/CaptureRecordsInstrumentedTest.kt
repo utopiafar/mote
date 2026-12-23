@@ -57,7 +57,7 @@ class CaptureRecordsInstrumentedTest {
             (avd == "mote_fixture_api37" && Build.VERSION.SDK_INT == 37))
         require(!settings.enabled && context.queue().depth() == 0)
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap(); val ids = mutableListOf<String>()
-        fun cancel() { listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", SyncSchedule.MEDIA_WORK, "mote-capture-ocr", "mote-capture-ocr-recovery").forEach {
+        fun cancel() { listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-capture-ocr", "mote-capture-ocr-recovery").forEach {
             WorkManager.getInstance(context).cancelUniqueWork(it).result.get(5, TimeUnit.SECONDS)
         } }
         try {

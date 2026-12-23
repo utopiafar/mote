@@ -47,6 +47,7 @@ object SyncSchedule {
     fun stamp(config: CollectorConfig) = SourceRules.hash(listOf("sync-batch", config.server, config.connectionToken(), config.syncPaused, config.syncMode, config.syncIntervalMinutes, config.syncBatchSize, config.networkPolicy.wire, config.syncChargingOnly, config.syncBatteryNotLow).joinToString("\u0000"))
     fun delay(context: Context, config: CollectorConfig, explicit: Boolean = false): Long? {
         if (!config.hasSyncConnection() || config.syncPaused) return null
+        if (explicit) return 0L
         val pending = pending(context)
         return config.syncPolicy().delayMillis(System.currentTimeMillis(), pending.count, pending.oldestAt, Settings(context).lastSyncDispatch(), explicit, pending.pendingUpdates)
     }
@@ -54,7 +55,8 @@ object SyncSchedule {
         .setRequiredNetworkType(config.networkPolicy.requiredNetworkType(config.server, explicit, media))
         .setRequiresCharging(config.syncChargingOnly).setRequiresBatteryNotLow(config.syncBatteryNotLow).build()
     fun waitingReason(context: Context, config: CollectorConfig, media: Boolean = false, network: SyncNetwork = network(context, config)): String? {
-        if (config.syncPaused || Settings(context).read().syncPaused) return MoteI18n.text("已暂停全部发送 · 本机继续保存")
+        if (config.syncPaused || context.getSharedPreferences("mote", Context.MODE_PRIVATE).getBoolean("syncPaused", false))
+            return MoteI18n.text("已暂停全部发送 · 本机继续保存")
         val battery = if (config.syncChargingOnly || config.syncBatteryNotLow)
             context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)) else null
         val status = battery?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
@@ -90,84 +92,131 @@ object SyncSchedule {
         scheduleNow(context, stamp(config), explicit, afterScan = true)
     }
     fun invalidate() { synchronized(this) { registeredStamp = null }; HeartbeatWorker.invalidate() }
-    // A media-only backlog must never put the normal text work chain into backoff.
-    internal const val MEDIA_WORK = "mote-upload-media"
-    internal fun waitForMedia(context: Context, config: CollectorConfig, explicit: Boolean) {
-        val request = OneTimeWorkRequestBuilder<UploadWorker>()
-            .setConstraints(constraints(config, media = true))
-            .setInputData(workDataOf("manual" to explicit, "syncStamp" to stamp(config), "mediaWake" to true))
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-        WorkManager.getInstance(context).enqueueUniqueWork(MEDIA_WORK, ExistingWorkPolicy.REPLACE, request)
-    }
-    /** Keep one successor when an upload is already finishing. KEEP alone loses
-     * a new record between the worker's final empty check and its terminal state. */
-    @Synchronized private fun enqueueImmediate(context: Context, request: OneTimeWorkRequest, replace: Boolean) {
-        check(Looper.myLooper() != Looper.getMainLooper())
+    internal const val WORK = "mote-upload"
+    internal const val SAFETY_WORK = "mote-upload-safety"
+    private val workNames = listOf(WORK, SAFETY_WORK)
+    internal const val MEDIA_WAIT = "wait-for-unmetered"
+    internal const val MANUAL = "manual"
+    internal const val RESUME = "resume"
+    private var registeredStamp: String? = null
+
+    private fun configure(context: Context, config: CollectorConfig, current: String) {
+        if (registeredStamp == current) return
         val manager = WorkManager.getInstance(context)
-        val policy = if (replace) ExistingWorkPolicy.REPLACE else {
-            val active = manager.getWorkInfosForUniqueWork("mote-upload").get().filter { !it.state.isFinished }
-            // Fresh work may replace a delayed retry, never an in-flight drain.
-            when {
-                active.any { it.state == WorkInfo.State.RUNNING } ->
-                    if (active.size == 1) ExistingWorkPolicy.APPEND_OR_REPLACE else return
-                active.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 } -> ExistingWorkPolicy.REPLACE
-                else -> ExistingWorkPolicy.KEEP
+        // Remove independent workers persisted by earlier versions, including the old periodic drain.
+        if (registeredStamp == null) {
+            listOf("mote-upload-media", "mote-upload-timer", "mote-upload-recovery").forEach(manager::cancelUniqueWork)
+        }
+        HeartbeatWorker.configure(context, config)
+        when {
+            config.syncPaused || !config.hasSyncConnection() -> workNames.forEach(manager::cancelUniqueWork)
+            config.syncMode == "manual" -> manager.cancelUniqueWork(SAFETY_WORK)
+            else -> {
+                // The periodic worker only asks the coordinator to check current policy and pending rows.
+                val safety = PeriodicWorkRequestBuilder<UploadSafetyWorker>(15, TimeUnit.MINUTES)
+                    .setInitialDelay(15, TimeUnit.MINUTES).build()
+                manager.enqueueUniquePeriodicWork(SAFETY_WORK, ExistingPeriodicWorkPolicy.KEEP, safety)
             }
         }
-        // Publish before releasing this lock so concurrent producers observe the
-        // successor. This helper only runs on background/worker threads.
-        manager.enqueueUniqueWork("mote-upload", policy, request).result.get()
+        registeredStamp = current
     }
-    private var registeredStamp: String? = null
-    @Synchronized private fun scheduleNow(context: Context, requestedStamp: String, explicit: Boolean, afterScan: Boolean = false) {
-        val settings = Settings(context); val config = settings.read()
+
+    internal fun safetyCheck(context: Context) {
+        val config = Settings(context).read()
+        scheduleNow(context, stamp(config), explicit = false, safety = true)
+    }
+
+    @Synchronized internal fun resume(context: Context, config: CollectorConfig, explicit: Boolean,
+                                      mediaOnly: Boolean = false, delayMs: Long = 0) {
+        if (stamp(Settings(context).read()) != stamp(config) || !config.hasSyncConnection() || config.syncPaused) return
+        enqueue(context, config, explicit, delayMs, resume = true, mediaOnly = mediaOnly)
+    }
+
+    /** One named chain. Update a waiting timer/constraint in place. Only the narrow handoff
+     * after the final SELECT (or a productive time slice) needs a successor behind RUNNING. */
+    private fun enqueue(context: Context, config: CollectorConfig, explicit: Boolean, wait: Long,
+                        resume: Boolean = false, mediaOnly: Boolean = false) {
+        check(Looper.myLooper() != Looper.getMainLooper())
+        val manager = WorkManager.getInstance(context)
+        val active = manager.getWorkInfosForUniqueWork(WORK).get().filterNot { it.state.isFinished }
+        val waiting = active.firstOrNull { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }
+        val current = stamp(config)
+        val tags = waiting?.tags.orEmpty()
+        val same = current in tags
+        val manual = explicit || (same && MANUAL in tags)
+        if (same && waiting != null) {
+            val promote = !mediaOnly && (MEDIA_WAIT in tags || explicit && MANUAL !in tags ||
+                resume && RESUME !in tags || wait == 0L && waiting.initialDelayMillis > 0 ||
+                explicit && waiting.runAttemptCount > 0)
+            if (!promote) return
+        }
+        val request = OneTimeWorkRequestBuilder<UploadWorker>()
+            .setConstraints(if (mediaOnly) Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED)
+                .setRequiresCharging(config.syncChargingOnly).setRequiresBatteryNotLow(config.syncBatteryNotLow).build()
+                else constraints(config, manual))
+            .setInputData(workDataOf(MANUAL to manual, "syncStamp" to current, RESUME to resume, MEDIA_WAIT to mediaOnly))
+            .setInitialDelay(wait, TimeUnit.MILLISECONDS)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
+            .addTag(current)
+            .apply {
+                if (manual) addTag(MANUAL)
+                if (mediaOnly) addTag(MEDIA_WAIT)
+                if (resume) addTag(RESUME)
+            }
+        if (waiting != null) {
+            // updateWork cannot interrupt a running worker. If it raced the start or finish,
+            // preserve the wake-up with a successor instead of cancelling the owner.
+            val updated = manager.updateWork(request.setId(waiting.id).build()).get()
+            if (updated == WorkManager.UpdateResult.APPLIED_IMMEDIATELY) return
+        }
+        val policy = if (active.isEmpty()) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE
+        manager.enqueueUniqueWork(WORK, policy, request.build()).result.get()
+    }
+
+    @Synchronized private fun scheduleNow(context: Context, requestedStamp: String, explicit: Boolean,
+                                           afterScan: Boolean = false, safety: Boolean = false) {
+        val settings = Settings(context)
+        val config = settings.read()
         if (stamp(config) != requestedStamp || (explicit && (config.syncPaused || !config.hasSyncConnection()))) {
             if (explicit && !afterScan) { reportChanged(context); throw SettingsChangedFailure() }
             if (explicit && afterScan && !config.syncPaused && config.hasSyncConnection()) reportChanged(context)
             return
         }
-        val manager = WorkManager.getInstance(context)
+        configure(context, config, requestedStamp)
         if (config.syncPaused) {
-            HeartbeatWorker.configure(context, config)
-            listOf("mote-upload", MEDIA_WORK, "mote-upload-timer", "mote-upload-recovery").forEach(manager::cancelUniqueWork)
-            registeredStamp = stamp(config)
             settings.syncStatus("paused", MoteI18n.text("已暂停全部发送 · 本机继续保存"))
             return
         }
         if (!config.hasSyncConnection()) {
-            HeartbeatWorker.configure(context, config)
-            if (registeredStamp != stamp(config)) {
-                listOf("mote-upload", MEDIA_WORK, "mote-upload-timer", "mote-upload-recovery").forEach(manager::cancelUniqueWork)
-                registeredStamp = stamp(config)
-            }
             settings.syncStatus("unconfigured", MoteI18n.text("仅保存在本机 · 连接节点后可同步"))
             return
         }
-        HeartbeatWorker.configure(context, config)
-        if (config.syncMode == "manual") {
-            if (registeredStamp != stamp(config)) {
-                manager.cancelUniqueWork("mote-upload-timer"); manager.cancelUniqueWork("mote-upload-recovery")
-                registeredStamp = stamp(config)
-            }
-            if (!explicit) { if (settings.syncState() !in setOf("uploading", "error", "waiting")) settings.syncStatus("manual", MoteI18n.text("手动同步 · 记录持续保存在本机")); return }
-        } else if (registeredStamp != stamp(config)) {
-            val periodic = PeriodicWorkRequestBuilder<UploadWorker>(15, TimeUnit.MINUTES).setConstraints(constraints(config))
-                .setInputData(workDataOf("syncStamp" to stamp(config)))
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-            manager.enqueueUniquePeriodicWork("mote-upload-recovery", ExistingPeriodicWorkPolicy.UPDATE, periodic)
-            registeredStamp = stamp(config)
-        }
-        val wait = delay(context, config, explicit) ?: return
-        val request = OneTimeWorkRequestBuilder<UploadWorker>().setConstraints(constraints(config, explicit))
-            .setInputData(workDataOf("manual" to explicit, "syncStamp" to stamp(config)))
-            .setInitialDelay(wait, TimeUnit.MILLISECONDS).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
-        if (wait == 0L) {
-            manager.cancelUniqueWork("mote-upload-timer")
-            enqueueImmediate(context, request, replace = explicit)
+        val queue = SyncQueueStore.get(context)
+        if (queue.requestRescan()) {
             if (explicit) settings.syncRequestRejected(false)
-        } else {
-            if (settings.syncState() != "uploading") settings.syncStatus("waiting", MoteI18n.text("等待约定同步时间 · 系统省电可能推迟后台运行"))
-            manager.enqueueUniqueWork("mote-upload-timer", ExistingWorkPolicy.KEEP, request)
+            return
         }
+        if (config.syncMode == "manual" && !explicit) {
+            if (settings.syncState() !in setOf("uploading", "error", "waiting"))
+                settings.syncStatus("manual", MoteI18n.text("手动同步 · 记录持续保存在本机"))
+            return
+        }
+        val wait = delay(context, config, explicit)
+            ?: if (safety && queue.metrics.snapshot().quarantinedCount > 0) 0L else return
+        if (wait > 0 && settings.syncState() != "uploading")
+            settings.syncStatus("waiting", MoteI18n.text("等待约定同步时间 · 系统省电可能推迟后台运行"))
+        enqueue(context, config, explicit, wait)
+        if (explicit) settings.syncRequestRejected(false)
+    }
+}
+
+class UploadSafetyWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        try {
+            ConnectionGuard.sync { SyncSchedule.safetyCheck(applicationContext) }
+        } catch (error: Exception) {
+            SyncSchedule.handleDispatchFailure(applicationContext, error)
+        }
+        return Result.success()
     }
 }

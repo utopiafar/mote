@@ -26,7 +26,7 @@ class SyncSourceResumeInstrumentedTest {
         val prefs = context.getSharedPreferences("mote", 0); val original = prefs.all.toMap()
         val originalLanguage = MoteI18n.preference()
         val manager = WorkManager.getInstance(context)
-        val names = listOf("mote-upload", "mote-upload-timer", "mote-upload-recovery", "mote-heartbeat", "mote-heartbeat-now", SyncSchedule.MEDIA_WORK, "mote-source-scan", "mote-source-periodic")
+        val names = listOf(SyncSchedule.WORK, SyncSchedule.SAFETY_WORK, "mote-heartbeat", "mote-heartbeat-now", "mote-source-scan", "mote-source-periodic")
         fun cancel() = names.forEach { manager.cancelUniqueWork(it).result.get(10, TimeUnit.SECONDS) }
         val source = LocalSource(name = "Generated pending source", kind = "local-files", uri = "content://fixture/document/root", retention = "snapshot")
         try {

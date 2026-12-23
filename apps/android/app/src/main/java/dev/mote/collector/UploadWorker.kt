@@ -8,7 +8,17 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 class UploadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    override fun doWork(): Result = UploadRun(applicationContext, inputData, runAttemptCount) { isStopped }.execute()
+    private val calls = SyncHttpClient.CallScope()
+
+    override fun doWork(): Result = calls.within {
+        UploadRun(applicationContext, inputData, runAttemptCount) { isStopped || calls.stopped }.execute()
+    }
+
+    override fun onStopped() {
+        calls.cancel()
+        super.onStopped()
+    }
+
     companion object {
         fun heartbeat(context: Context, config: CollectorConfig) = HeartbeatWorker.stateChanged(context, config)
         fun schedule(context: Context, config: CollectorConfig, manual: Boolean = false) = SyncSchedule.schedule(context,config,manual)
@@ -17,6 +27,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : Worker(context,
 
 internal class UploadRun(
     private val app: Context, private val inputData: androidx.work.Data, private val runAttemptCount: Int,
+    private val maxBatches: Int = 1000,
     private val stopped: () -> Boolean,
 ) {
     private val isStopped get() = stopped()
@@ -32,7 +43,7 @@ internal class UploadRun(
 
     private fun work(settings: Settings): Result {
         val config = settings.read()
-        val explicit = inputData.getBoolean("manual", false)
+        val explicit = inputData.getBoolean(SyncSchedule.MANUAL, false)
         if (config.syncPaused || !config.hasSyncConnection() || config.syncMode == "manual" && !explicit) return Result.success()
         if (inputData.getString("syncStamp")?.let { it != SyncSchedule.stamp(config) } == true) {
             SyncSchedule.schedule(app, config)
@@ -41,8 +52,8 @@ internal class UploadRun(
         config.validate()
         config.validateConnection()
         val queue = SyncQueueStore.get(app)
-        val mediaWake = inputData.getBoolean("mediaWake", false)
-        if (runAttemptCount == 0 && !mediaWake) {
+        if (queue.requestRescan()) return Result.success()
+        if (runAttemptCount == 0 && !inputData.getBoolean(SyncSchedule.RESUME, false)) {
             val wait = SyncSchedule.delay(app, config, explicit)
             if (wait == null && queue.metrics.snapshot().quarantinedCount == 0) return Result.success()
             if (wait != null && wait > 0) {
@@ -51,11 +62,12 @@ internal class UploadRun(
             }
             settings.syncDispatched(System.currentTimeMillis())
         }
-        SyncSchedule.waitingReason(app, config, media = mediaWake)?.let {
+        SyncSchedule.waitingReason(app, config)?.let {
             settings.syncStatus("waiting", it)
             return Result.retry()
         }
         val lease = ConnectionLease(app, config)
+        lease.requireCurrent()
         val token = config.connectionToken()
         val sources = SourceRegistration(app, config)
         var latest: SyncCursors? = null
@@ -64,14 +76,20 @@ internal class UploadRun(
         settings.syncStatus("uploading", MoteI18n.text("正在同步本机记录"))
         val outcome = TransferRequestGuard.within({
             if (isStopped || ConnectionGuard.reconfiguring()) throw java.io.InterruptedIOException()
-            lease.requireCurrent()
+            lease.requireTransfer()
             sources.requireCurrent()
         }) {
-            engine.drain(config.server, token, config.networkPolicy, isCancelled = { isStopped })
+            engine.drain(config.server, token, config.networkPolicy, isCancelled = { isStopped },
+                maxBatches = maxBatches, maxItems = config.syncBatchSize)
         }
+        if (isStopped) return Result.success()
         latest?.let { refresh.submit(Refresh(app, config, it)) }
         return when (outcome) {
-            DrainOutcome.Cancelled -> Result.success()
+            DrainOutcome.Cancelled, DrainOutcome.Coalesced -> Result.success()
+            DrainOutcome.MorePending -> {
+                SyncSchedule.resume(app, config, explicit)
+                Result.success()
+            }
             DrainOutcome.AuthRequired -> {
                 settings.rejectCredential(config.server.trimEnd('/') + "/api/sync/batch", token)
                 settings.syncStatus("unconfigured", MoteI18n.text("访问凭据已失效，重新连接"))
@@ -82,7 +100,6 @@ internal class UploadRun(
                 Result.retry()
             }
             DrainOutcome.Drained -> {
-                if (isStopped) return Result.success()
                 lease.requireCurrent()
                 if (!sources.syncDescriptions() || !CaptureContextSync.syncPending(app, config)) {
                     settings.syncStatus("error", MoteI18n.text("采集来源说明有版本冲突，保留或更新说明后重试"))
@@ -91,8 +108,9 @@ internal class UploadRun(
                 if (queue.metrics.snapshot().pendingMediaCount > 0 &&
                     !config.networkPolicy.canUploadMediaOrFile(SyncSchedule.network(app, config))) {
                     settings.syncStatus("waiting", MoteI18n.text("媒体和文件等待 Wi-Fi"))
-                    if (mediaWake) return Result.retry()
-                    SyncSchedule.waitForMedia(app, config, explicit)
+                    // WorkManager may classify a cellular network as unmetered. Avoid a hot loop.
+                    val delay = if (inputData.getBoolean(SyncSchedule.MEDIA_WAIT, false)) 15 * 60_000L else 0L
+                    SyncSchedule.resume(app, config, explicit, mediaOnly = true, delayMs = delay)
                 } else SyncHealth.finish(app)
                 Result.success()
             }
