@@ -151,3 +151,11 @@ test('CT1-06 idea, goal and onboarding inputs keep their bounds',()=>{
   assert.deepEqual(goalCreateInputSchema.parse({title:'Generated goal',due:{text:'下周'}}),{title:'Generated goal',due:{text:'下周'}});
   assert.equal(goalCreateInputSchema.safeParse({title:'Generated goal',due:{text:'下周',direction:'mine'}}).success,false);
 });
+
+test('feed tracks and single-line app labels round-trip alongside older unclassified rows',()=>{
+  const browsing={...feedItem,id:randomUUID(),kind:'activity',track:'browsing',sourceApp:'Generated reader'};
+  const page={...feedPage,items:[feedItem,browsing,{...feedItem,id:randomUUID(),track:'main'}]};
+  assert.deepEqual(roundTrip(feedPageSchema,page),page);
+  for(const change of [{track:'idle'},{sourceApp:'two\nlines'},{sourceApp:generatedText(81)}])
+    assert.equal(feedItemSchema.safeParse({...browsing,...change}).success,false);
+});

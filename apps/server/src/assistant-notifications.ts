@@ -31,6 +31,8 @@ export class AssistantNotifications {
   if(!settings.enabled||quietEnd(now,settings)!==undefined)return {items:[]};
   const candidates:{card:Card;at:number;proposedAt:number;blocked:boolean}[]=[];
   for(const card of this.cards.notificationCandidates(scope)){
+   // Passive reading never reserves a reminder slot, including legacy cards.
+   if(card.track==='browsing')continue;
    const origin=Date.parse(card.origin),laters=card.feedback.filter(value=>value.action==='later');
    const stop=card.feedback.filter(value=>value.action==='ignore'||value.action==='never_remind');
    const episodes=[{at:origin,next:laters[0]?.createdAt,active:laters.length===0},...laters.flatMap((later,index)=>later.until?[{

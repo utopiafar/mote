@@ -267,11 +267,15 @@ const RECORDING_ITEMS=`Return recordingItems for meaningful personal next steps 
 UI shows time/source separately and renders caveat only when non-null: title <=30 Chinese chars; body: ONE natural context sentence (<=70 Chinese chars, no date/source/jargon/bookkeeping); caveat: short plain-language risk note (<=22 Chinese chars) ONLY for material ambiguity (multi-speaker confusion, garbled ASR name, unverified claim, or non-medical health self-report), otherwise null; dueText: verbatim timing only when stated and still future/relevant (omit stale "今天"/"明天"), otherwise null (never string "null"); set dueText:null on update only to clear a due date. Put audit rationale in reason.
 Cite activityOriginals or readable transcript {id,quote}; update needs concrete change, resolve needs settled/completed/dropped (check recalled memories & subsequent materials first). Match offered topicMatters matterId only. Progress summary <=120 chars.`;
 
+const MOBILE_CAPTURE=`Mobile captures: omit foreground durations, brief switches, unread counters, idle launcher/workbench/entry screens, empty or zero-duration status snapshots and comment shells without text. Never turn them into cards, questions or suggestions.
+Use activities[] for substantive mobile events. Main events require an evidenced owner action or a concrete outcome in a real exchange. Preserve speaker direction, keeping uncertain speakers neutral. Passive posts, comments, casual feeds, exploration and research are browsing: describe what was seen, keep third-party claims in third person, never infer owner action, purchase, intent or a reminder. Consolidate by subject and link a relevant offered matterId. Only offer a task on clear owner intent and actual content.
+Use an existing activity cardId for related evidence, detail for supporting context, milestone only for a new decision or outcome. Skip scrolling, loading, repeated views and unchanged evidence. Cite exact supplied originals by {id,offset,quote}.`;
+
 const ACTIVITIES=`Return activities:[{cardId:null,update:"milestone|detail",matterId:null,title,body,feed:{category,subject,action,gist},evidence:[{evidenceIndex:0,quote:"exact substring"}]}] for a quiet, theme-clustered owner feed.
 Coding: skip routine checks, usage logs, defect-free reviews, worker dispatches and rework loops; consolidate shipped outcomes, major decisions or P0/P1 blockers per repository workstream into ONE ongoing theme card (reuse activity cardId: "milestone" or "detail").
 Recordings/notes: consolidate into 1-3 concise theme cards, reusing open activity cardId for follow-ups and omitting routine logistics or passing remarks.
 Match offered matterId only. Core categories: 工作, 生活, 资讯, 回顾. Short project/area feed.subject (never branch/ticket IDs); crisp headline (gist <=45 Chinese chars); clean natural body without session/source IDs, timezone tags, or audit disclaimers.
-Cite activityOriginals or workEvidence ({evidenceIndex|workEvidenceIndex,quote?} or {id,quote} for changed recordings), strongest proof first.`;
+Cite activityOriginals or workEvidence ({evidenceIndex|workEvidenceIndex,quote?} or {id,quote} for changed recordings or mobile originals), strongest proof first.`;
 
 /** One bounded interpreter for understanding, Memory, cards and commitments.
  * Owner commands and the change feed supply the existing batch admission. No schedule or
@@ -605,8 +609,9 @@ export class AssistantFollowup {
   // the batch context bound and complete provider budget still apply to them.
   const recordingInstructions=recordingCaptures.length?[RECORDING_ITEMS]:cards.some(card=>card.kind==='topic')?
    ['Cards with kind "topic" are existing entries in Goals. Leave them unchanged in this review and avoid duplicating them as ordinary cards.']:[];
-  const question=[buildPrompt(settings.backfillDays),...(hasCodingMaterial?[buildCodingFollowupPrompt(settings)]:[]),...recordingInstructions,
-   ...(activityOriginals.length||workEvidence.length||recordingCaptures.length?[ACTIVITIES]:[])].join('\n\n');
+  const hasMobile=currentRecords.some(record=>record.platform==='android'||record.platform==='ios');
+  const question=[buildPrompt(settings.backfillDays),...(hasMobile?[MOBILE_CAPTURE]:[]),...(hasCodingMaterial?[buildCodingFollowupPrompt(settings)]:[]),...recordingInstructions,
+   ...(hasMobile||activityOriginals.length||workEvidence.length||recordingCaptures.length?[ACTIVITIES]:[])].join('\n\n');
   const limit=selectedAdmission.kind==='automatic'?automaticContextBytes:BATCH_CONTEXT_MAX_BYTES;
   const capacity=this.requestCapacity?.();
   const {context,bytes}=assistantBatchContext(fullContext,limit,()=>Boolean(capacity));
@@ -1776,15 +1781,20 @@ export class AssistantFollowup {
    };
    const activeSettings=this.settings();
    const newCodingPublishedByRepo=new Map<string,number>();
+   // Prefer the dedicated proposal if a review used both paths for one card.
+   const activityIds=new Set(output.activities.map(item=>item.cardId));
    for(const [index,item] of output.cards.entries()){
-    const {records,resolved:resolvedEvidence}=this.resolveProof(item.evidence,snapshot,readRanges),coding=this.codingCardStep(item,resolvedEvidence,records,snapshot);
-    if(!coding.eligible)continue;
+    const {records,resolved:resolvedEvidence}=this.resolveProof(item.evidence,snapshot,readRanges);
     const identity=followupCardIdentity(item,snapshot.cards);
     if(identity.kind==='invalid')throw new StoreError(identity.reason,409);
     // A saved answer can explicitly identify a duplicate under the earlier prompt.
     // Leave that issue alone and publish independently supported proposals.
     if(identity.kind==='suppressed'||identity.kind==='duplicate')continue;
     const existing=identity.existing;
+    if(existing?.kind==='activity'&&(existing.state!=='open'||activityIds.has(existing.id)))continue;
+    // A Coding activity records progress. Only a proposed task needs a verified next step.
+    const coding=existing?.kind==='activity'?{eligible:true}:this.codingCardStep(item,resolvedEvidence,records,snapshot);
+    if(!coding.eligible)continue;
     // Enforce Feed vs Ideas separation even on saved answers that slip past repair.
     if(!existing&&assistantCardActionabilityIssue([item]))continue;
     // Enforce Coding Ideas gating & per-repo open cap for newly proposed Coding cards.
@@ -1808,13 +1818,20 @@ export class AssistantFollowup {
      matterId:item.matterId,
      includeAllMaterials:snapshot.input.mode.kind==='briefing'||snapshot.admission.kind==='manual',
     });
+    const primary=cardEvidence[0]!;
+    const activity=kind==='activity'?activityUpdate(records.get(primary.id)!,primary,item.action==='resolve'?'milestone':'detail'):undefined;
     const publication:AssistantCardPublication={id,kind,matterId:item.matterId,version:`followup:${task.id}:${index}`,state:item.action==='resolve'?'resolved':'open',title:item.title,
-     body:item.body+'\n\n'+item.reason,...(item.reminderReason?{reminderReason:item.reminderReason}:{}),
+     body:activity?recordingDisplayText(item.body,cardEvidence):item.body+'\n\n'+item.reason,
+     ...(activity?{activity}:item.reminderReason?{reminderReason:item.reminderReason}:{}),
      ...(item.feed?.category!==undefined?{category:item.feed.category}:{}),...(item.feed?.subject!==undefined?{subject:item.feed.subject}:{}),
      ...(item.feed?.action!==undefined?{action:item.feed.action}:{}),...(item.feed?.gist!==undefined?{gist:item.feed.gist}:{}),
      evidence:cardEvidence,
      ...(coding.step?{codingNextStep:coding.step}:{}),evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})};
-    this.cards.publish(publication,existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);cardIds.push(id);
+    const saved=this.cards.publishProposal(publication,existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);
+    if(saved){
+     cardIds.push(id);
+     if(activity)activityIds.add(id);
+    }
    }
    phase='recording_items';
    for(const [index,item] of output.recordingItems.entries()){
@@ -1840,11 +1857,11 @@ export class AssistantFollowup {
      cardIds:existing?[existing.id]:[],
      matterId,
     });
-    this.cards.publish({id,kind:'activity',matterId,version:`followup:${task.id}:activity:${index}`,state:'open',
+    const saved=this.cards.publishProposal({id,kind:'activity',matterId,version:`followup:${task.id}:activity:${index}`,state:'open',
      title:recordingDisplayText(item.title,evidence),body:recordingDisplayText(item.body,evidence),...item.feed,evidence,
      activity:activityUpdate(main.record,main.original,item.update),
      evidenceDependencies:lineage.publicDependencies,...(lineage.pins.length?{sourceContextDependencies:lineage.pins}:{})},existing?(cardById.get(existing.id)?.revision??existing.revision):undefined,scope,check,lineage.internalDependencies,lineage.historicalIds);
-    cardIds.push(id);
+    if(saved)cardIds.push(id);
    }
    phase='commitments';
    for(const [index,item] of output.commitments.entries()){

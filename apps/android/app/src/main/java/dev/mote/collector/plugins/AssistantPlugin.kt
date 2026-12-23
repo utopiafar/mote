@@ -61,6 +61,8 @@ import dev.mote.collector.ui.MoteGlyph
 import org.json.JSONObject
 import java.io.IOException
 import java.lang.ref.WeakReference
+import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZonedDateTime
 import java.time.ZoneId
@@ -238,13 +240,18 @@ internal data class AssistantFeedRow(
     val readAt: String?,
     val subject: String? = null,
     val hasActivity: Boolean = false,
+    val track: String = "main",
+    val sourceApp: String? = null,
+    val matterId: String? = null,
+    val headline: String? = title,
 ) {
     val stale get() = title == null
     val discovery get() = kind == "discovery"
-    val unread get() = !stale && !discovery && readAt == null
+    val browsing get() = track == "browsing"
+    val unread get() = !stale && !discovery && !browsing && readAt == null
 
     companion object {
-        fun read(row: JSONObject): AssistantFeedRow {
+        fun read(row: JSONObject, search: String = ""): AssistantFeedRow {
             val id = AssistantJson.id(row)
             val kind = AssistantJson.state(row, "kind", setOf("activity", "briefing", "artifact", "discovery"))
             if (row.getString("state") == "stale" || row.optBoolean("evidenceStale")) {
@@ -254,7 +261,8 @@ internal data class AssistantFeedRow(
             val subject = AssistantJson.optional(row, "subject")?.trim()?.takeIf(String::isNotEmpty)
             val heading = listOfNotNull(subject, AssistantJson.optional(row, "action"))
                 .joinToString(" ").ifEmpty { title }
-            val summary = AssistantJson.optional(row, "gist") ?: title.takeIf { heading != it }
+            val gist = AssistantJson.optional(row, "gist")
+            val summary = gist ?: title.takeIf { heading != it }
                 ?: AssistantJson.string(row, "body").take(120).replace('\n', ' ').replace('\r', ' ')
             val activity = row.optJSONObject("activity")
             val at = activity?.let { AssistantJson.optional(it, "at") } ?: AssistantJson.time(row, "createdAt")
@@ -264,6 +272,15 @@ internal data class AssistantFeedRow(
                 AssistantJson.nullable(row, "readAt"),
                 subject = subject,
                 hasActivity = activity != null,
+                track = if (row.opt("track") == "browsing") "browsing" else "main",
+                sourceApp = (row.opt("sourceApp") as? String)?.trim()?.takeIf(String::isNotEmpty),
+                matterId = AssistantJson.optional(row, "matterId")?.let { AssistantJson.id(row, "matterId") },
+                headline = when {
+                    search.isBlank() || gist?.contains(search, ignoreCase = true) == true -> gist ?: title
+                    title.contains(search, ignoreCase = true) -> title
+                    subject?.contains(search, ignoreCase = true) == true -> subject + " · " + (gist ?: title)
+                    else -> gist ?: title
+                },
             )
         }
     }
@@ -315,6 +332,18 @@ internal data class AssistantActivityHistoryPage(
     val nextCursor: String?,
 )
 
+/** The first browsing row holds the digest's position in server order.
+ * Rebuild days from the whole loaded snapshot so an appended page shares it. */
+internal class AssistantFeedDay(val date: LocalDate?, rows: List<AssistantFeedRow>) {
+    val browsing = rows.filter { it.browsing }
+    val entries = rows.filter { !it.browsing || it === browsing.firstOrNull() }
+    val preview = browsing.mapNotNull { it.subject ?: it.headline }.distinct().take(3)
+        .joinToString(" · ") { if (it.length > 18) it.take(18) + "…" else it }
+
+    fun expanded(search: String, overrides: Map<LocalDate, Boolean>) =
+        browsing.isNotEmpty() && (overrides[date] ?: search.isNotBlank())
+}
+
 internal data class AssistantFeedData(
     val revision: String,
     val items: List<AssistantFeedRow>,
@@ -334,6 +363,10 @@ internal data class AssistantFeedData(
             else -> row
         }
     })
+
+    fun timeline(zone: ZoneId): List<AssistantFeedDay> = items
+        .groupBy { it.at?.let { at -> Instant.parse(at).atZone(zone).toLocalDate() } }
+        .map { (date, group) -> AssistantFeedDay(date, group) }
 
     fun groupedBySubject(): List<Pair<String?, List<AssistantFeedRow>>> {
         if (items.isEmpty()) return emptyList()
@@ -364,7 +397,7 @@ internal class AssistantFeed(private val api: CentralAssistant) {
         val page = api.client.get(path)
         return AssistantFeedData(
             AssistantJson.string(page, "revision"),
-            AssistantJson.rows(page, "items", AssistantFeedRow::read),
+            AssistantJson.rows(page, "items") { AssistantFeedRow.read(it, query.search.trim()) },
             AssistantJson.cursor(page),
             AssistantJson.rows(page, "categories") { AssistantJson.string(it, "name") to it.getInt("count") },
             page.optJSONObject("followupStatus")?.let(AssistantFollowupStatus::read),
@@ -807,6 +840,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     AssistantTabPage(screen, parent, AssistantPlugin.FEED_ROUTE, owner) {
     private val feed = AssistantFeed(api)
     private var query = AssistantFeedQuery()
+    private val expansion = mutableMapOf<LocalDate, Boolean>()
     private var snapshot: AssistantFeedData? = null
     override val hasSnapshot get() = snapshot != null
     private var error: Throwable? = null
@@ -869,7 +903,11 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         if (previous == null) render()
         work({
             val received = feed.read(selected, cursor)
-            if (cursor != null) requireNotNull(previous).append(received) else received
+            when {
+                cursor == null -> received
+                previous?.revision != received.revision -> feed.read(selected)
+                else -> previous.append(received)
+            }
         }) { result ->
             var fallback = false
             result.onSuccess { received ->
@@ -905,6 +943,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         if (explicitWindow) initialWindow = false
         if (query == next) return
         query = next
+        expansion.clear()
         cache.feed = null
         snapshot = null
         refresh()
@@ -990,21 +1029,79 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
         rows.removeAllViews()
         if (grouped && view != null && items.isNotEmpty()) {
             for ((subject, groupItems) in view.groupedBySubject()) {
-                val header = TextView(ui).apply {
-                    text = subject ?: MoteI18n.text("其他")
-                    tag = "feed-group:${subject ?: "other"}"
-                    MoteUi.type(this, NativeFontRole.SECTION, medium = true)
-                    MoteUi.textColor(this, NativeColorRole.MUTED)
-                    setPadding(0, ui.moteDp(12), 0, ui.moteDp(4))
-                }
-                rows.addView(header)
+                addHeading(subject ?: MoteI18n.text("其他"), "feed-group:${subject ?: "other"}")
                 for (item in groupItems) addFeedRow(item)
             }
-        } else {
-            for (item in items) addFeedRow(item)
+        } else if (view != null) {
+            val zone = ZoneId.systemDefault()
+            val today = LocalDate.now(zone)
+            val monthDay = DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(MoteI18n.locale(), "MMMd"), MoteI18n.locale())
+            val clock = DateTimeFormatter.ofPattern("HH:mm").withZone(zone)
+            for (day in view.timeline(zone)) {
+                day.date?.let { date ->
+                    val label = when (date) {
+                        today -> MoteI18n.text("今天")
+                        today.minusDays(1) -> MoteI18n.text("昨天")
+                        else -> date.format(monthDay)
+                    }
+                    addHeading(label, "feed-day:$date")
+                }
+                for (item in day.entries) {
+                    if (item.browsing) addDigest(day, clock) else addFeedRow(item)
+                }
+            }
         }
         if (view?.nextCursor != null && error == null) {
             rows.addView(MoteComponents.button(ui, MoteI18n.text("加载更多")) { refresh(more = true) })
+        }
+    }
+
+    private fun addHeading(label: String, key: String) {
+        rows.addView(TextView(ui).apply {
+            text = label
+            tag = key
+            isAccessibilityHeading = true
+            MoteUi.type(this, NativeFontRole.SECTION, medium = true)
+            MoteUi.textColor(this, NativeColorRole.MUTED)
+            setPadding(0, ui.moteDp(12), 0, ui.moteDp(4))
+        })
+    }
+
+    private fun addDigest(day: AssistantFeedDay, clock: DateTimeFormatter) {
+        val date = day.date ?: return
+        val expanded = day.expanded(query.search, expansion)
+        val title = buildList {
+            add(MoteI18n.text("手机见闻"))
+            add(MoteI18n.text("{0} 条", day.browsing.size))
+            if (day.browsing.any { it.matterId != null }) add(MoteI18n.text("有关联事项"))
+        }.joinToString(" · ")
+        val indicator = MoteComponents.icon(ui, MoteGlyph.DOWN).apply {
+            rotation = if (expanded) 180f else 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        addRow(row(title, day.preview, MoteGlyph.PHONE, trailing = indicator) {
+            expansion[date] = !expanded
+            render()
+        }.apply {
+            tag = "feed-digest:$date"
+            contentDescription = listOf(contentDescription, if (expanded) MoteI18n.text("收起") else MoteI18n.text("展开")).joinToString(" · ")
+        })
+        if (!expanded) return
+        for (item in day.browsing) {
+            val time = item.at?.let { clock.format(Instant.parse(it)) }
+            val link = item.matterId?.let { matterLink(it) }
+            val target: (() -> Unit)? = if (item.hasActivity || item.evidenceRef != null) ({ open(item) }) else null
+            addRow(row(item.headline.orEmpty(), item.sourceApp, MoteGlyph.GLOBE, trailing = link, time = time, onClick = target).apply {
+                tag = "feed-row:${item.id}"
+                setPaddingRelative(ui.moteDp(22), paddingTop, paddingEnd, paddingBottom)
+            })
+        }
+    }
+
+    private fun matterLink(id: String) = MoteComponents.smallButton(ui, MoteI18n.text("查看事项")) {
+        if (valid()) {
+            screen.assistantWorkbench().selectMatter(id, WorkspaceTemplate.PROJECT)
+            ui.navigate(AssistantPlugin.WORKBENCH_ROUTE)
         }
     }
 
@@ -1140,12 +1237,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             setPadding(0, ui.moteDp(8), 0, 0)
         }
         if (card.matterId != null) {
-            actionsBar.addView(MoteComponents.smallButton(ui, "查看事项") {
-                if (valid()) {
-                    screen.assistantWorkbench().selectMatter(card.matterId, WorkspaceTemplate.PROJECT)
-                    ui.navigate(AssistantPlugin.WORKBENCH_ROUTE)
-                }
-            }.apply { tag = "feed-activity-matter" })
+            actionsBar.addView(matterLink(card.matterId).apply { tag = "feed-activity-matter" })
         } else if (card.state == "open") {
             actionsBar.addView(MoteComponents.button(ui, MoteI18n.text("跟进"), MoteUi.ButtonRole.PRIMARY) {
                 followCurrentActivity(card)

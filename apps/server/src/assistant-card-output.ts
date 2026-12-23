@@ -2,6 +2,7 @@ import {codingNextStepSchema,sourceContentTime,type CaptureRecord,type FeedItem}
 import type {AgentAnswer,QueryInput} from '@mote/agent';
 import {z} from 'zod';
 import {StoreError} from './evidence-store.js';
+import {mobileStatusOnly} from './assistant-mobile-feed.js';
 import {codingMessageProof} from './coding-session-context.js';
 import {HOST_AUTHORITY_KEYS,validationLocation,validationProblem} from './memory-validation.js';
 
@@ -171,7 +172,7 @@ export function withAssistantCardOutput<T>(
 }
 
 type Original={id:string;quote:string;offset:number};
-export function activityUpdate(record:CaptureRecord,proof:Original,kind:NonNullable<FeedItem['activity']>['kind']){
+export function activityUpdate(record:CaptureRecord,proof:Pick<Original,'quote'>&{offset?:number},kind:NonNullable<FeedItem['activity']>['kind']){
  const at=codingMessageProof(record,proof)?.recordedAt??sourceContentTime(record);
  return {kind,at:new Date(at).toISOString()};
 }
@@ -245,12 +246,15 @@ const ACTIONABLE_OFFER_HINT=/(?:我可以|我来|帮你|为您|为你|起草|整
  * suggestions (feed.category="回顾", feed.action="无"/"none", or recap-prefixed
  * titles with no concrete deliverable offer) and instruct moving them to activities[]. */
 export function assistantCardActionabilityIssue(
- cards:readonly (Pick<ProposedCard,'action'|'title'|'body'>&{feed?:{category?:string;action?:string}})[],
+ cards:readonly (Pick<ProposedCard,'action'|'title'|'body'>&{feed?:{category?:string;action?:string;gist?:string}})[],
 ){
  for(const [index,card] of cards.entries()){
   if(card.action!=='new')continue;
   const category=card.feed?.category?.trim()??'';
   const feedAction=card.feed?.action?.trim().toLocaleLowerCase()??'';
+  if(mobileStatusOnly([card.title,feedAction,card.feed?.gist].join(' '),card.body)){
+   return `Card ${index+1} describes an idle screen or empty comments. Omit it unless a concrete owner request and supporting content are available.`;
+  }
   if(RECAP_CATEGORY.test(category)||feedAction==='无'||feedAction==='none'){
    return `Card ${index+1} is a non-actionable recap (feed.category="回顾" or feed.action="无"). Move event recaps to activities[] and emit action:"new" in cards[] only for a concrete task Mote can execute.`;
   }

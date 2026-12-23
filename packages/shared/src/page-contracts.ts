@@ -89,11 +89,17 @@ export const activityUpdateSchema=z.object({
   at:timestamp,
 }).strict();
 
+export const feedTrackSchema=z.enum(['main','browsing']);
+export type FeedTrack=z.infer<typeof feedTrackSchema>;
+
 /** The existing card projection plus the four model-supplied feed fields.
  * A discovery is projected into the same shape so one list can mix both. */
 export const feedItemSchema=z.object({
   id:z.string().uuid(),
   kind:feedItemKindSchema,
+  // Older servers omit track. Group browsing rows by local activity time after paging.
+  track:feedTrackSchema.optional(),
+  sourceApp:pageText(80).optional(),
   matterId:z.string().uuid().nullable(),
   version:z.string().min(1).max(200),
   state:z.enum(['open','resolved','stale']),

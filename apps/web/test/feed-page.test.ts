@@ -202,3 +202,83 @@ test('feed displays honest followup status and triggers owner retry for blocked 
   assert.match(d.querySelector('.feed-followup-status')!.textContent!,/正在整理 2 条近期资料/);
   assert.equal(button(d,'重试未生成项'),undefined);
 });
+
+test('timeline weaves one digest at the newest browsing time and omits it on a main-only day',async t=>{
+  const {root,d,w}=await fixture(t),requests:string[]=[],opened:string[]=[];
+  const now=new Date();
+  const local=(daysAgo:number,hour:number)=>new Date(now.getFullYear(),now.getMonth(),now.getDate()-daysAgo,hour,15).toISOString();
+  const matterId=randomUUID();
+  const morning=item({title:'Generated habitat study',subject:'湿地',sourceApp:'Generated reader',track:'browsing',matterId,createdAt:local(0,9)});
+  const latest=item({title:'Generated calendar',createdAt:local(0,17)});
+  const noon=item({title:'Generated article',subject:'河流',track:'browsing',createdAt:local(0,12)});
+  const middle=item({title:'Generated meeting',createdAt:local(0,11)});
+  const previous=item({title:'Generated note',createdAt:local(0,20),activity:{at:local(1,14),kind:'milestone'}});
+  const api=fakeApi({items:[latest,noon,middle,morning,previous]},requests);
+  await act(async()=>root.render(tree(api,ref=>opened.push(ref))));
+  await settle(w);
+  const days=d.querySelectorAll('.feed-day');
+  assert.deepEqual([...days].map(day=>day.querySelector('h2')?.textContent),['今天','昨天']);
+  assert.deepEqual([...days[0].querySelectorAll('.feed-list > li')].map(li=>li.getAttribute('data-card-id')),[latest.id,null,middle.id]);
+  assert.equal(days[1].querySelector('.feed-digest'),null);
+  const digest=d.querySelector<HTMLButtonElement>('.feed-digest-toggle')!;
+  assert.equal(d.querySelectorAll('.feed-digest').length,1);
+  assert.match(digest.textContent!,/手机见闻2 条有关联事项.*河流 · 湿地/);
+  assert.equal(digest.getAttribute('aria-expanded'),'false');
+  assert.equal(d.querySelector('.feed-browsing'),null);
+  await act(async()=>digest.click());
+  assert.equal(digest.getAttribute('aria-expanded'),'true');
+  assert.deepEqual([...d.querySelectorAll('.feed-browsing li')].map(li=>li.getAttribute('data-card-id')),[noon.id,morning.id]);
+  assert.equal(d.querySelector('.feed-app')?.textContent,'Generated reader');
+  assert.equal(d.querySelector('.feed-browsing a')?.getAttribute('href')?.includes(matterId),true);
+  await act(async()=>d.querySelectorAll<HTMLButtonElement>('.feed-browsing button')[1].click());
+  assert.deepEqual(opened,['capture:'+morning.evidence[0].id]);
+  assert.equal(requests.some(path=>path.includes('/feedback?')),false);
+  await act(async()=>digest.click());
+  assert.equal(d.querySelector('.feed-browsing'),null);
+  await act(async()=>button(d,'按主题')!.click());
+  assert.equal(d.querySelectorAll('.feed-row').length,5);
+  assert.equal(d.querySelectorAll('.feed-row[data-unread=true]').length,3);
+});
+
+test('search expands matching browsing rows, including another page of the same local day',async t=>{
+  const {root,d,w}=await fixture(t),requests:string[]=[];
+  const first=item({title:'Generated river article',track:'browsing'}),second=item({title:'Generated river map',gist:'Generated short summary',track:'browsing'});
+  const api={request:async(path:string)=>{
+    requests.push(path);
+    if(path==='/api/features')return inventory;
+    const query=queryOf(path);
+    return {items:query.has('cursor')?[second]:[first],categories:[],revision:'generated',nextCursor:query.has('cursor')?null:'more'};
+  }} as unknown as Api;
+  await act(async()=>root.render(tree(api,()=>{})));
+  await settle(w);
+  const input=d.querySelector<HTMLInputElement>('.feed-search input')!;
+  Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value')!.set!.call(input,'river');
+  await act(async()=>{input.focus();input.dispatchEvent(new w.Event('input',{bubbles:true}));input.dispatchEvent(new w.KeyboardEvent('keyup',{bubbles:true,key:'r'}));});
+  await act(async()=>{await new Promise(resolve=>w.setTimeout(resolve,320));});
+  assert.equal(queryOf(feedReads(requests).at(-1)!).get('q'),'river');
+  assert.equal(d.querySelector('.feed-digest-toggle')?.getAttribute('aria-expanded'),'true');
+  assert.match(d.querySelector('.feed-browsing')!.textContent!,/Generated river article/);
+  await act(async()=>button(d,'继续展开')!.click());
+  await settle(w);
+  assert.equal(d.querySelectorAll('.feed-digest').length,1);
+  assert.equal(d.querySelectorAll('.feed-browsing li').length,2);
+  assert.match(d.querySelector('.feed-browsing')!.textContent!,/Generated river map/);
+});
+
+test('a changed snapshot on page two drops prior browsing rows and refreshes the first page',async t=>{
+  const {root,d,w}=await fixture(t);
+  const old=item({title:'Generated old snapshot',track:'browsing'}),fresh=item({title:'Generated current snapshot'});
+  let revision=1;
+  const api={request:async(path:string)=>{
+    if(path==='/api/features')return inventory;
+    if(queryOf(path).has('cursor'))revision=2;
+    return {items:[revision===1?old:fresh],categories:[],revision:String(revision),nextCursor:revision===1?'more':null};
+  }} as unknown as Api;
+  await act(async()=>root.render(tree(api,()=>{})));
+  await settle(w);
+  assert.ok(d.querySelector('.feed-digest'));
+  await act(async()=>button(d,'继续展开')!.click());
+  await settle(w);
+  assert.equal(d.querySelector('.feed-digest'),null);
+  assert.match(d.querySelector('.feed-list')!.textContent!,/Generated current snapshot/);
+});
