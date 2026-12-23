@@ -38,3 +38,29 @@ test('owner Agent inspector reads long segments page by page through the scoped 
  const runs=await node.app.inject({url:'/api/agent-view/runs',headers});assert.equal(runs.statusCode,200,runs.body);
  assert.ok(runs.json().items.some((run:{runId:string})=>run.runId==='generated-retained-run'),'an older retained run is still selectable after600ordinary diagnostics');
 });
+
+for(const endpoint of ['context/read','agent-view/evidence'] as const)test(endpoint+' returns resumable UTF-16 ranges without widening the request',async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'mote-utf16-')),token='generated-unicode-owner',id=randomUUID(),deviceId='generated-utf16';
+ const node=await buildApp({path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory},server:{host:'127.0.0.1',port:0},models:{embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false});
+ t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+ const value='😀a🌱';
+ await node.store.ingest({id,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-12T00:00:00.000Z',durationMs:0,ocrText:value});
+ const headers={authorization:'Bearer '+token};
+ const read=(offset:number,length:number,device=deviceId)=>endpoint==='context/read'
+  ?node.app.inject({method:'POST',url:'/api/context/read',headers,payload:{refs:['capture:'+id],deviceId:device,offset,length}})
+  :node.app.inject({url:'/api/agent-view/evidence?'+new URLSearchParams({id,deviceId:device,offset:String(offset),length:String(length)}),headers});
+ for(const [start,length] of [[0,1],[1,1],[3,1],[4,1],[6,1]]){
+  const invalid=await read(start,length);assert.equal(invalid.statusCode,416,invalid.body);
+ }
+ const hidden=await read(1,1,'other');assert.equal(hidden.statusCode,200,hidden.body);assert.deepEqual(hidden.json().items,[]);
+ if(endpoint==='context/read')assert.deepEqual(hidden.json().missingRefs,['capture:'+id]);
+ let combined='';
+ for(const [offset,length,next] of [[0,2,2],[2,2,3],[3,2,null],[5,1,null]] as const){
+  const page=await read(offset,length);assert.equal(page.statusCode,200,page.body);
+  const item=page.json().items[0],text=item.text??item.ocrText;
+  assert.deepEqual(item.textRange,{offset,total:value.length,nextOffset:next});
+  assert.ok(text.isWellFormed()&&text.length<=length);
+  combined+=text;
+ }
+ assert.equal(combined,value);
+});

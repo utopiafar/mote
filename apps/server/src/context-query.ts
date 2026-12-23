@@ -1,5 +1,6 @@
 import {navigationScope,navigationRef,parseNavigationRef,intersectNavigationScope,type NavigationExpansion} from './context-navigation.js';
 import {createHash} from 'node:crypto';
+import {readUtf16Range} from './unicode-slice.js';
 import {sourceContentTime,formatEvidenceRef,parseArtifactRef,parseEvidenceRef,fileViewSchema,type FileView,type CaptureRecord,type SourceConnection} from '@mote/shared';
 import type {Memory} from './memory-schema.js';
 import type {CaptureContextRead,MemoryRead} from './evidence-read-ports.js';
@@ -282,6 +283,12 @@ export class ContextQuery {
     offset=Math.max(0,Math.floor(offset));length=Math.max(1,Math.min(4000,Math.floor(length)));
     for(const ref of refs.slice(0,5)){
       const take=Math.min(length,Math.floor(remaining/(Math.min(refs.length,5)-result.length-missing.length)));
+      const readText=(value:string)=>{
+        const range=readUtf16Range(value,offset,take);
+        if(!range)throw new StoreError('Invalid UTF-16 text range',416);
+        remaining-=range.text.length;
+        return range;
+      };
       const navigation=parseNavigationRef(ref);
       if(navigation){
         const narrowed=intersectNavigationScope(navigation.scope,scope),record=narrowed?this.captures.evidence([navigation.anchor],narrowed)[0]:undefined;
@@ -291,23 +298,30 @@ export class ContextQuery {
       }
       if(parseArtifactRef(ref)){
         const artifact=this.captures.artifact(ref,scope);if(!artifact){missing.push(ref);continue;}
-        const text=artifact.text.slice(offset,offset+take);remaining-=text.length;
-        result.push({ref:artifact.ref,id:artifact.id,kind:'artifact',text,textRange:{offset,total:artifact.text.length,nextOffset:offset+text.length<artifact.text.length?offset+text.length:null},evidenceRefs:artifact.members.slice(0,30).map(id=>formatEvidenceRef('capture',id)),evidenceCount:artifact.members.length,evidenceRefsTruncated:artifact.members.length>30});
+        result.push({ref:artifact.ref,id:artifact.id,kind:'artifact',...readText(artifact.text),evidenceRefs:artifact.members.slice(0,30).map(id=>formatEvidenceRef('capture',id)),evidenceCount:artifact.members.length,evidenceRefsTruncated:artifact.members.length>30});
         continue;
       }
-      const parsed=parseEvidenceRef(ref);if(!parsed){missing.push(ref);continue;}const raw=parsed.id;
+      const parsed=parseEvidenceRef(ref);if(!parsed){missing.push(ref);continue;}
       if(parsed.kind==='memory'){
-        const memory=memories?memories.get(ref):this.memory.memory(ref,scope);if(!memory){missing.push(ref);continue;}const text=`${memory.title}\n\n${memory.statement}\n\nUncertainty: ${memory.uncertainty}`;const bounded=text.slice(offset,offset+take);remaining-=bounded.length;result.push({ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',text:bounded,textRange:{offset,total:text.length,nextOffset:offset+bounded.length<text.length?offset+bounded.length:null},title:memory.title,evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope});continue;
+        const memory=memories?memories.get(ref):this.memory.memory(ref,scope);if(!memory){missing.push(ref);continue;}const text=`${memory.title}\n\n${memory.statement}\n\nUncertainty: ${memory.uncertainty}`;
+        result.push({ref:formatEvidenceRef('memory',memory.id),id:memory.id,kind:'memory',...readText(text),title:memory.title,evidenceRefs:(memory.evidenceIds as string[]).map(id=>formatEvidenceRef('capture',id)),status:memory.status,applicability:memory.coding?.applicability??memory.admission?.scope});continue;
       }
       const record=this.captures.evidence([ref],scope)[0];if(!record){missing.push(ref);continue;}
-      const text=record.ocrText||record.windowTitle||'';const bounded=text.slice(offset,offset+take);remaining-=bounded.length;result.push({ref:formatEvidenceRef('capture',record.id),id:record.id,kind:kind(record),text:bounded,textRange:{offset,total:text.length,nextOffset:offset+bounded.length<text.length?offset+bounded.length:null},title:record.windowTitle||record.appName,origin:recordOrigin(record),evidenceRefs:[formatEvidenceRef('capture',record.id)]});
+      const text=record.ocrText||record.windowTitle||'';
+      result.push({ref:formatEvidenceRef('capture',record.id),id:record.id,kind:kind(record),...readText(text),title:record.windowTitle||record.appName,origin:recordOrigin(record),evidenceRefs:[formatEvidenceRef('capture',record.id)]});
     }
     const page={items:result,missingRefs:missing,truncated:refs.length>5};
     // Metadata counts too. Preserve a resumable text offset for every shortened item.
     for(const item of [...result].reverse()){
       const excess=Math.max(JSON.stringify(page).length-MAX_RESPONSE_CHARACTERS,Math.ceil((Buffer.byteLength(JSON.stringify(page))-65536)/2));
       if(excess<=0)break;
-      item.text=item.text.slice(0,Math.max(0,item.text.length-excess-64));item.textRange.nextOffset=item.textRange.offset+item.text.length<item.textRange.total?item.textRange.offset+item.text.length:null;page.truncated=true;
+      // Leave at least one complete scalar per nonempty result. If even that
+      // cannot fit, the final budget check rejects this page.
+      const shorter=readUtf16Range(item.text,0,Math.max(2,item.text.length-excess-64));
+      if(!shorter||shorter.text.length===item.text.length)continue;
+      item.text=shorter.text;
+      item.textRange.nextOffset=item.textRange.offset+item.text.length;
+      page.truncated=true;
     }
     if(JSON.stringify(page).length>MAX_RESPONSE_CHARACTERS||Buffer.byteLength(JSON.stringify(page))>65536)throw new StoreError('Context metadata exceeds response budget; read fewer references',413);
     return page;

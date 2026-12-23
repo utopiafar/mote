@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {Temporal} from '@js-temporal/polyfill';
 import type {MemoryRepairScope} from '@mote/agent';
 import {CODING_MEMORY_CONTRACT} from './memory-schema.js';
+import {isUtf16Boundary,isWellFormedUtf16} from './unicode-slice.js';
 
 /** Host-owned authority/envelope keys retained for strict assistant-card schemas.
  * Memory and semantic schemas strip extra host keys silently and overwrite them with host authority. */
@@ -161,7 +162,7 @@ export const validationFeedback={
   quote_offset_mismatch:'The quote does not match at the declared absolute UTF-16 offset. Omit offset for unique exact matching, or use the correct absolute UTF-16 offset. Never paraphrase the quote.',
   quote_not_found:'The quote is not an exact substring of the original evidence. Copy from the supplied original, not from your previous answer. Preserve whitespace, newlines and the exact Unicode punctuation: curly double quotation marks U+201C/U+201D, curly single quotation marks U+2018/U+2019 and ASCII U+0022/U+0027 are different characters. JSON escaping must decode back to the original characters; it must not replace them. Use separate short exact evidence entries for disjoint supporting passages, even from one ID, rather than retyping a long intervening passage. Keep every substantive claim supported.',
   quote_ambiguous:'The quote matches multiple authorized positions. Use a host segment anchor ({"anchor":"S01"}) or a longer unique exact quote.',
-  quote_range:'A quote was outside its supplied evidence segment. Keep the entire quote within one supplied range and use an absolute UTF-16 offset in the full original text.',
+  quote_range:'Keep the entire quote within one supplied range and use an absolute UTF-16 offset in the full original text. Copy whole Unicode characters, including both units of each surrogate pair.',
   missing_quote:'When supplying evidence spans, include an exact matching quote for every ID in evidenceIds.',
   image_evidence:'Visual evidence requires this run\'s successfully delivered original-image pixels. Use the exact authorized original-image anchor id and image:{originalSha256,viewId} from that delivery, without a quote or text offsets. A locator, interpretation, metadata-only response, draft, or another run\'s view is not pixel proof. Read the necessary authorized image, retain exact OCR quotes for text targets, or report incomplete when required original proof is unavailable.',
 } as const;
@@ -224,6 +225,13 @@ function canonicalizeWithUtf16Map(value:string):{text:string;starts:number[];end
 export function locateMemoryQuote(text:string,quote:string,offset:number|undefined,length:number,ranges:readonly {offset:number;length:number}[]):
   {offset:number;length:number;quote:string}|{code:QuoteIssueCode;message:string;authorizedMatches?:number;matchOffsets?:number[]} {
   if(length!==quote.length)return {code:'quote_length_mismatch',message:'Memory quote length differs from its UTF-16 length'};
+  const invalidBoundary={code:'quote_range' as const,message:'Memory quote must contain complete Unicode characters'};
+  if(!quote.length||!isWellFormedUtf16(quote))return invalidBoundary;
+  const verified=(start:number,end:number)=>{
+    if(!isUtf16Boundary(text,start)||!isUtf16Boundary(text,end))return invalidBoundary;
+    const original=text.slice(start,end);
+    return isWellFormedUtf16(original)?{offset:start,length:end-start,quote:original}:invalidBoundary;
+  };
   if(offset===undefined){
     const positions=new Set<number>();
     for(const range of ranges){
@@ -239,7 +247,7 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
     }
     if(positions.size===1){
       const matched=[...positions][0];
-      return {offset:matched,length,quote};
+      return verified(matched,matched+length);
     }
     // Lossless canonical fallback for curly/straight quotes, CRLF, whitespace
     // runs and full-width/ASCII punctuation drift strictly inside authorized
@@ -267,11 +275,12 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
       }
       if(canonicalMatches.size===1){
         const match=[...canonicalMatches.values()][0];
-        return {offset:match.offset,length:match.length,quote:text.slice(match.offset,match.offset+match.length)};
+        return verified(match.offset,match.offset+match.length);
       }
     }
     return {code:text.includes(quote)?'quote_range':'quote_not_found',message:'Memory quote has no exact match within the supplied segment',authorizedMatches:0};
   }
+  if(!isUtf16Boundary(text,offset))return invalidBoundary;
   if(text.slice(offset,offset+length)!==quote){
     if(text.includes(quote))return {code:'quote_offset_mismatch',message:'Memory quote does not match original evidence at the declared offset'};
     // When an explicit offset points at the start of a canonical-drift match inside
@@ -284,15 +293,14 @@ export function locateMemoryQuote(text:string,quote:string,offset:number|undefin
         const mapped=canonicalizeWithUtf16Map(tail);
         if(mapped.text.startsWith(canonicalQuote)){
           const origEnd=offset+mapped.ends[canonicalQuote.length-1];
-          const origLen=origEnd-offset;
-          return {offset,length:origLen,quote:text.slice(offset,origEnd)};
+          return verified(offset,origEnd);
         }
       }
     }
     return {code:'quote_not_found',message:'Memory quote is not an exact substring of original evidence'};
   }
   if(!ranges.some(range=>range.offset<=offset&&offset+length<=range.offset+range.length))return {code:'quote_range',message:'Memory quote is outside the supplied segment'};
-  return {offset,length,quote};
+  return verified(offset,offset+length);
 }
 
 /** Schema-owned locations only; never echo arbitrary keys, bad values or model text. */

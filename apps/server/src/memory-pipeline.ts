@@ -384,7 +384,27 @@ export class MemoryPipeline {
   private queuePosition(id:string){const row=this.store.db.prepare("SELECT count(*) n FROM memory_jobs INDEXED BY memory_jobs_queue_status WHERE json_extract(json,'$.status') IN ('queued','running') AND rowid<=(SELECT rowid FROM memory_jobs WHERE id=?)").get(id);return Number(row?.n)||undefined;}
   private steps(id:string){return this.store.db.prepare("SELECT id FROM jobs WHERE operation_id=? AND (kind IN ('memory.batch','memory.input') OR kind LIKE 'memory.phase.%')").all('memory:'+id).map(row=>String(row.id));}
   pause(id:string){const job=this.storedJob(id);if(['queued','running','waiting_for_input'].includes(job.status)){job.status=Number(this.counts(id).running)>0?'pausing':'paused';job.waitReason='paused_auth';this.saveJob(job);this.wake();}return this.get(id);}
-  resume(id:string){const job=this.storedJob(id);if(!['paused','pausing'].includes(job.status))return;job.status='queued';delete job.waitReason;this.saveJob(job);for(const plan of this.inputPlans.list(id)){const step=this.engine.get(plan.id);if(step?.state==='waiting'||step?.state==='blocked'&&['paused','pausing'].includes(step.error??''))this.engine.retry(plan.id,false);}this.prepareJob(id,this.storedJob(id));void this.run(id).catch(()=>{});this.wake();}
+  resume(id:string){
+    const db=this.store.db,own=!db.isTransaction;
+    if(own)db.exec('BEGIN IMMEDIATE');
+    let resumed=false;
+    try{
+      const job=this.storedJob(id);
+      if(job.status==='cancelled')throw new StoreError('Cancelled memory jobs cannot be resumed',409);
+      if(job.status==='paused'||job.status==='pausing'){
+        job.status='queued';delete job.waitReason;this.saveJob(job);resumed=true;
+      }
+      if(own)db.exec('COMMIT');
+    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
+    if(resumed){
+      for(const plan of this.inputPlans.list(id)){
+        const step=this.engine.get(plan.id);
+        if(step?.state==='waiting'||step?.state==='blocked'&&['paused','pausing'].includes(step.error??''))this.engine.retry(plan.id,false);
+      }
+      this.prepareJob(id,this.storedJob(id));void this.run(id).catch(()=>{});this.wake();
+    }
+    return this.get(id);
+  }
   cancel(id:string,options?:{cause:'authority'}){
     const cause=options?.cause??'owner',pending=[id],seen=new Set<string>(),stopped:string[]=[],db=this.store.db,own=!db.isTransaction;
     if(own)db.exec('BEGIN IMMEDIATE');

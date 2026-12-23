@@ -202,3 +202,18 @@ test('post-filtered memory pages advance without a false response-budget error',
  }
  assert.equal(finished,true);
 });
+
+test('budget trimming keeps complete, advancing UTF-16 pages for every original',async t=>{
+ const {store,query}=await fixture(t);
+ const ids=[randomUUID(),randomUUID(),randomUUID()],text='😀"'.repeat(1600);
+ for(const id of ids)await store.ingest({id,deviceId:'fixture',deviceName:'Generated',platform:'import',source:'note',capturedAt:captured(2),durationMs:0,ocrText:text});
+ const page=query.read(ids.map(id=>'capture:'+id),0,4000);
+ assert.ok(page.truncated);assert.equal(page.items.length,3);assert.ok(JSON.stringify(page).length<=16000);
+ for(const item of page.items){
+  const next=item.textRange.nextOffset;
+  assert.ok(next&&next===item.text.length);assert.equal(item.text,text.slice(0,next));
+  assert.equal(/[\uD800-\uDFFF]/u.test(item.text),false);
+  const tail=query.read([item.ref],next,4000).items[0];
+  assert.equal(tail.textRange.nextOffset,null);assert.equal(item.text+tail.text,text);
+ }
+});

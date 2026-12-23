@@ -985,3 +985,42 @@ test('MCP projection separates read tools and scoped writes without global Store
  ctx.config.connectors!.mcpEnabled=false;assert.equal(local.configuration().mcpEnabled,false,'selected configuration remains live for transport admission');
  assert.equal(remote.sources.getItem('allowed','synthetic-item')?.captureId,record.id);
 });
+
+test('mote_sources budgets the complete directory page and resumes by source ID after deletion or loss of access',async t=>{
+  const {ctx,sources}=await fixture(t),context=mcpContext(ctx),app=Fastify();
+  const template=sources.listSources()[0];
+  const all=Array.from({length:90},(_,i)=>({...template,id:'fixture:'+String(i).padStart(3,'0'),name:'多语言😀'.repeat(35)+i}));
+  let visible=all.slice().reverse();
+  context.read.sources.listSources=()=>visible;
+  const connector=registerMcp(app,context);t.after(async()=>{await connector.close();await app.close();});
+  const call=async(args:Record<string,unknown>,token=readToken)=>{
+    const response=await app.inject({method:'POST',url:'/mcp',headers:{authorization:'Bearer '+token,accept:'application/json, text/event-stream'},
+      payload:{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'mote_sources',arguments:args}}});
+    if(token!==readToken){assert.equal(response.statusCode,401);return;}
+    assert.equal(response.statusCode,200,response.body);
+    const {result}=response.json(),text=result.content[0].text;
+    assert.ok(text.length<=24000&&Buffer.byteLength(text)<=96000);
+    if(!result.isError)assert.deepEqual(result.structuredContent,JSON.parse(text));
+    return JSON.parse(text);
+  };
+  const first=await call({});
+  assert.ok(first.items.length>0&&first.items.length<all.length&&first.nextCursor);
+  assert.deepEqual(first.items,all.slice(0,first.items.length));
+  const page=await call({view:'sources',limit:8});assert.deepEqual(page.items,all.slice(0,8));assert.ok(page.nextCursor);
+  const seen=page.items.slice();
+  visible=visible.filter(source=>source.id!==all[7].id&&source.id!==all[10].id);
+  await call({cursor:page.nextCursor},'revoked-generated-token');
+  let cursor=page.nextCursor;
+  for(let i=0;cursor&&i<all.length;i++){
+    const next=await call({cursor,limit:8});
+    assert.ok(next.items.length>0&&next.items.length<=8);assert.notEqual(next.nextCursor,cursor);
+    seen.push(...next.items);cursor=next.nextCursor;
+  }
+  assert.equal(cursor,null);
+  assert.deepEqual(seen,all.filter(item=>item.id!==all[10].id));
+  assert.equal((await call({cursor:'not-a-directory-cursor'})).error,'invalid_sources_cursor');
+  assert.equal((await call({sourceId:all[0].id,limit:1})).error,'invalid_sources_filter');
+  visible=[{...all[0],name:'超'.repeat(24000)}];
+  assert.equal((await call({limit:1})).error,'source_entry_too_large');
+  visible=[];assert.deepEqual(await call({cursor:page.nextCursor}),{items:[],nextCursor:null});
+});

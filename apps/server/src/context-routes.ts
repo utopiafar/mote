@@ -3,6 +3,7 @@ import type {FastifyInstance} from 'fastify';
 import {parseEvidenceRef} from '@mote/shared';
 import {z} from 'zod';
 import type {ContextQuery} from './context-query.js';
+import {forOwnerRetrieval} from './indexer.js';
 import {StoreError} from './evidence-store.js';
 
 const scope=navigationScopeSchema.shape;
@@ -11,7 +12,7 @@ const read=z.object({...scope,refs:z.array(z.string().min(1).max(MAX_CONTEXT_REF
 /** Mounted behind the application's owner authorization hook, never a public API. */
 export function registerContextRoutes(app:FastifyInstance,context:ContextQuery){
   app.get('/api/context/browse',async req=>context.browse(query.parse(req.query)));
-  app.get('/api/context/retrieve',async req=>context.retrieve(query.parse(req.query)));
+  app.get('/api/context/retrieve',async req=>context.retrieve(forOwnerRetrieval(query.parse(req.query))));
   app.get('/api/context/search',async req=>context.search(query.parse(req.query)));
   app.get('/api/context/bundle',async req=>context.contextAsync(query.parse(req.query)));
   app.post('/api/context/read',{bodyLimit:32768},async req=>{

@@ -45,5 +45,10 @@ for(const transition of ['create-only','activated-restart','cancelled-restart','
   const done=await node.memoryPipeline.run(job.id);assert.equal(done.status,'completed');assert.equal(done.activationRequired,false);assert.equal(calls.length,before+2);assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);return;
  }
  await delay(30);assert.equal(calls.length,before,'prior activation never overrides current cancellation or original deletion');
- const read=await api('GET','/api/memory-jobs/'+job.id);if(transition==='cancelled-restart')assert.equal(read.json().status,'cancelled');
+ const read=await api('GET','/api/memory-jobs/'+job.id);if(transition==='cancelled-restart'){
+  assert.equal(read.json().status,'cancelled');
+  const resume=await api('POST','/api/memory-jobs/'+job.id+'/resume');assert.equal(resume.statusCode,409,resume.body);
+  const current=(await api('GET','/api/memory-jobs/'+job.id)).json();
+  assert.equal(current.status,'cancelled');assert.equal(current.memoryCount,0);assert.equal(calls.length,before);
+ }
 });

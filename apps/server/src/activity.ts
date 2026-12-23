@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {decodeMemoryJob,decodeMemoryBatch} from './memory-pipeline.js';
 import {pageHash,queryWorkProgress,type WorkActivity,type WorkActivityCounts,type WorkActivityPage,type WorkArtifact,type WorkBranch,type WorkEvent,type WorkProgress,type WorkState,type WorkQueryEvent,type OperationSummary} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
@@ -13,6 +14,7 @@ type ActivityJob=MemoryJob;
 type JobMeta={id:string;createdAt:string;updatedAt:string;status:string;importId:string|null;continuationOf:string|null;directSources:string[];rootId:string;effectiveImportId:string|null;effectiveSources:string[];ancestors:Array<[string,number]>};
 type MemoryGroupEntry={id:string;sources:string[];jobIds:string[];ancestors:Array<[string,string,number]>;createdAt:string;updatedAt:string};
 
+const legacySourceGroup=/^memory-sources:[\w-]+$/;
 const state=(value:string):WorkState=>({succeeded:'completed',completed:'completed',running:'running',importing:'running',preparing:'running',pausing:'running',waiting:'waiting',queued:'waiting',pending:'waiting',waiting_for_model:'needs_input',waiting_for_input:'needs_input',awaiting_confirmation:'needs_input',needs_configuration:'needs_input',blocked:'needs_input',paused:'needs_input',superseded:'superseded',stale:'stale',failed:'failed',unsupported:'failed',cancelled:'cancelled',skipped:'excluded'} as Record<string,WorkState>)[value]??'waiting';
 const terminal=new Set<WorkState>(['completed','excluded','cancelled','superseded']);
 const rankSql=(value:string)=>`CASE ${value} WHEN 'running' THEN 6 WHEN 'pausing' THEN 6 WHEN 'waiting_for_model' THEN 5 WHEN 'waiting_for_input' THEN 5 WHEN 'blocked' THEN 5 WHEN 'paused' THEN 5 WHEN 'stale' THEN 4 WHEN 'failed' THEN 3 WHEN 'succeeded' THEN 0 WHEN 'completed' THEN 0 WHEN 'cancelled' THEN -1 WHEN 'skipped' THEN -2 WHEN 'superseded' THEN -3 ELSE 2 END`;
@@ -212,7 +214,7 @@ export class ActivityProjection {
   const sourceToGroup=new Map<string,{id:string;members:string[]}>();
   for(const members of components.values()){
    members.sort();
-   const id=members.length===1?'memory-source:'+members[0]:'memory-sources:'+Buffer.from(JSON.stringify(members)).toString('base64url');
+   const id=members.length===1?'memory-source:'+members[0]:'memory-sources:v1.'+createHash('sha256').update(JSON.stringify(members)).digest('base64url');
    for(const source of members)sourceToGroup.set(source,{id,members});
   }
 
@@ -562,8 +564,31 @@ export class ActivityProjection {
   return {createdAt:String(row.created_at),updatedAt:String(row.updated_at),rank:Number(row.rank??2),total:Number(row.total),completed:Number(row.completed),failed:Number(row.failed),needsInput:Number(row.needs_input),excluded:Number(row.excluded),evidence:Number(row.evidence),memories:Number(row.memories),branches:Number(row.branches),runningBranches:Number(row.running_branches),completedBranches:Number(row.completed_branches),operations:JSON.parse(String(row.operations)) as string[]};
  }
 
+ /** Resolve links against the current owner projection. Never take membership
+  * from a caller-supplied list of sources or expand a question to its whole source. */
+ private resolveMemoryGroup(id:string):Pick<MemoryGroupEntry,'jobIds'|'sources'>|undefined{
+  const groups=this.memoryGroups();
+  if(legacySourceGroup.test(id)){
+   // Previously issued links embedded the complete sorted component.
+   return [...groups.values()].find(group=>group.sources.length>1&&
+    'memory-sources:'+Buffer.from(JSON.stringify(group.sources)).toString('base64url')===id);
+  }
+  // Older questions used the operation ID itself. Both forms designate
+  // the asking job and its continuations, which can span multiple groups.
+  const root=/^memory(?:-family)?:(.+)$/.exec(id)?.[1];
+  if(root){
+   const jobIds:string[]=[];
+   for(const group of groups.values()){
+    if(group.jobIds.includes(root))jobIds.push(root);
+    for(const [child,ancestor] of group.ancestors)if(ancestor===root)jobIds.push(child);
+   }
+   if(jobIds.includes(root))return {jobIds,sources:[]};
+  }
+  return groups.get(id);
+ }
+
  private memoryGroupData(id:string){
-  const group=this.memoryGroups().get(id);if(!group)return;
+  const group=this.resolveMemoryGroup(id);if(!group)return;
   const jobs=this.store.db.prepare('SELECT json FROM memory_jobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(JSON.stringify(group.jobIds)).map(row=>decodeMemoryJob(String(row.json)));
   return {jobs,sources:group.sources};
  }
@@ -781,7 +806,7 @@ export class ActivityProjection {
   * batch does not erase an already-saved result. Content still requires its
   * own authorized Memory reader. */
  memoryResults(id:string,cursor:string|undefined,limit:number){
-  const group=this.memoryGroups().get(id);if(!group)throw new StoreError('Work activity not found',404);
+  const group=this.resolveMemoryGroup(id);if(!group)throw new StoreError('Work activity not found',404);
   const jobs=JSON.stringify(group.jobIds);
   const from=`WITH selected(id) AS (SELECT value FROM json_each(?)), raw_outputs(memory_id) AS (
    SELECT CAST(o.value AS TEXT) FROM selected s JOIN memory_jobs j ON j.id=s.id,json_each(j.json,'$.memoryIds') o
@@ -795,7 +820,20 @@ export class ActivityProjection {
   const ids=rows.slice(0,limit);return {ids,total,nextCursor:rows.length>limit?ids[ids.length-1]:null};
  }
 
- detail(id:string,cursor=0,limit=50):WorkActivity {let work:WorkActivity;const rawQueryId=id.startsWith('query:')?id.slice(6):undefined;if(rawQueryId&&this.has('query_runs')&&this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(rawQueryId))work=this.queryRun(rawQueryId);else {const group=/^memory(?::|-import:|-sources?:)/.test(id)?this.memoryGroupData(id):undefined;work=group?this.memoryGroup(id,group.jobs,group.sources):this.operation(this.operations.detail(id,0,1).operation);}return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};}
+ detail(id:string,cursor=0,limit=50):WorkActivity {
+  let work:WorkActivity;
+  const rawQueryId=id.startsWith('query:')?id.slice(6):undefined;
+  if(rawQueryId&&this.has('query_runs')&&this.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(rawQueryId)){
+   work=this.queryRun(rawQueryId);
+  }else{
+   const group=/^memory(?::|-family:|-import:|-sources?:)/.test(id)?this.memoryGroupData(id):undefined;
+   if(group)work=this.memoryGroup(id,group.jobs,group.sources);
+   else if(id.startsWith('memory-family:')||id.startsWith('memory-sources:'))throw new StoreError('Work activity not found',404);
+   else work=this.operation(this.operations.detail(id,0,1).operation);
+  }
+  return {...work,branchCounts:{total:work.branches.length,running:work.branches.filter(branch=>branch.state==='running').length,completed:work.branches.filter(branch=>branch.state==='completed').length},
+   branches:work.branches.slice(cursor,cursor+limit),branchesNextCursor:cursor+limit<work.branches.length?cursor+limit:null,events:work.events.slice(-30)};
+ }
 
  /** Trace a single subject item across the 5 canonical pipeline stages
   * (`transcribe -> index -> memory -> followup -> insight`), aggregating `jobs`
@@ -885,6 +923,8 @@ export interface SubjectPipelineTrace {
 
 export function registerActivity(app:FastifyInstance,activity:ActivityProjection,isCollector:(request:FastifyRequest)=>boolean){
  const owner=(request:FastifyRequest)=>{if(isCollector(request))throw new StoreError('Owner access required',403);};
+ // Only legacy multi-source links may use the host's full parameter allowance.
+ const workParams=z.object({id:z.string().min(1).max(1024).refine(id=>id.length<=512||legacySourceGroup.test(id))});
  app.get('/api/work-activity',async request=>{
   owner(request);
   const q=z.object({state:z.enum(['active','running','waiting','attention','completed']).optional(),kind:z.enum(['image','capture','file','workflow','memory','import','query','insight','embedding','material-index','recording-sync','material-organizer']).optional(),cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),materialId:z.string().regex(/^mat_[a-f0-9]{64}$/).optional(),sourceId:z.string().min(1).max(128).optional(),subjectItemId:z.string().min(1).max(256).optional()}).strict().refine(value=>!value.materialId||!value.sourceId,'Choose one exact relationship scope').parse(request.query);
@@ -892,6 +932,6 @@ export function registerActivity(app:FastifyInstance,activity:ActivityProjection
   return activity.page(q);
  });
  app.get('/api/work-activity/subject/:subjectItemId',async request=>{owner(request);const {subjectItemId}=z.object({subjectItemId:z.string().min(1).max(256)}).parse(request.params);return activity.traceSubjectItem(subjectItemId);});
- app.get('/api/work-activity/:id/memory-results',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(20)}).strict().parse(request.query);return activity.memoryResults(z.object({id:z.string().min(1).max(512)}).parse(request.params).id,cursor,limit);});
- app.get('/api/work-activity/:id',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),limit:z.coerce.number().int().min(1).max(100).default(50)}).strict().parse(request.query);return activity.detail(z.object({id:z.string().min(1).max(512)}).parse(request.params).id,cursor,limit);});
+ app.get('/api/work-activity/:id/memory-results',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.string().uuid().optional(),limit:z.coerce.number().int().min(1).max(100).default(20)}).strict().parse(request.query);return activity.memoryResults(workParams.parse(request.params).id,cursor,limit);});
+ app.get('/api/work-activity/:id',async request=>{owner(request);const {cursor,limit}=z.object({cursor:z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),limit:z.coerce.number().int().min(1).max(100).default(50)}).strict().parse(request.query);return activity.detail(workParams.parse(request.params).id,cursor,limit);});
 }

@@ -8,7 +8,7 @@ import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/st
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {z} from 'zod';
-import {sourceItemSchema,sourceSchema,evidenceRefId,formatEvidenceRef,parseArtifactRef,type SourceItem} from '@mote/shared';
+import {sourceIdSchema,sourceItemSchema,sourceSchema,evidenceRefId,formatEvidenceRef,parseArtifactRef,type SourceItem} from '@mote/shared';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {McpContext,McpReadContext,McpWriteContext,RemoteMcpContext} from './mcp-context.js';
 import {ConnectorError} from './types.js';
@@ -28,7 +28,8 @@ export const equalToken=(header:string|undefined,token:string|undefined)=>{
   if(!token||token.length<24||!header)return false;const a=Buffer.from(header),b=Buffer.from(`Bearer ${token}`);return a.length===b.length&&timingSafeEqual(a,b);
 };
 const readonly={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false};
-const boundedJson=(value:unknown)=>{const text=JSON.stringify(value);if(text.length>24000||Buffer.byteLength(text)>96000)throw new ConnectorError('response_budget_exceeded_reduce_limit',413);return text;};
+const withinBudget=(text:string)=>text.length<=24000&&Buffer.byteLength(text)<=96000;
+const boundedJson=(value:unknown)=>{const text=JSON.stringify(value);if(!withinBudget(text))throw new ConnectorError('response_budget_exceeded_reduce_limit',413);return text;};
 const json=(value:unknown)=>({content:[{type:'text' as const,text:boundedJson(value)}]});
 const safeResult=async(operation:()=>unknown)=>{try{return json(await operation());}catch(error){return {...json({error:error instanceof ConnectorError?error.code:'source_operation_failed'}),isError:true};}};
 const structuredResult=async(operation:()=>unknown)=>{try{const value=await operation();const text=boundedJson(value);return {content:[{type:'text' as const,text}],structuredContent:value as Record<string,unknown>};}catch(error){return {...json({error:error instanceof ConnectorError?error.code:'source_operation_failed'}),isError:true};}};
@@ -36,6 +37,28 @@ const contextCardShape={ref:z.string(),id:z.string(),kind:z.string(),title:z.str
 const searchPageShape={items:z.array(z.record(z.unknown())),coverage:z.record(z.unknown()).optional(),retrieval:z.record(z.unknown()).optional(),nextCursor:z.string().nullable(),truncated:z.boolean().optional()};
 const readPageShape={items:z.array(z.record(z.unknown())),missingRefs:z.array(z.string()),truncated:z.boolean()};
 const materialRefRegex=/^(?:material:)?mat_[a-f0-9]{64}(?:@[a-f0-9]{64})?$/;
+
+function sourcePage(sources:McpReadContext['sources'],cursor?:string,limit=100){
+  const prefix='sources:v1:',after=cursor?.slice(prefix.length)??'';
+  if(cursor!==undefined&&(!cursor.startsWith(prefix)||!sourceIdSchema.safeParse(after).success))throw new ConnectorError('invalid_sources_cursor');
+  // A cursor is only a position. Re-read the authorized catalog even if the
+  // previous page's last entry was deleted or is no longer visible.
+  const available=sources.listSources().filter(source=>source.id>after).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  const items:typeof available=[];
+  let nextCursor:string|null=null;
+  for(const source of available){
+    const next=items.length+1<available.length?prefix+source.id:null;
+    items.push(source);
+    if(!withinBudget(JSON.stringify({items,nextCursor:next}))){
+      items.pop();
+      if(!items.length)throw new ConnectorError('source_entry_too_large',413);
+      break;
+    }
+    nextCursor=next;
+    if(items.length===limit)break;
+  }
+  return {items,nextCursor};
+}
 
 export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Promise<T>,authorize?:()=>void) {
   const memoryContexts=new AsyncLocalStorage<object>();
@@ -213,11 +236,11 @@ export function createMoteMcp(ctx:McpReadContext,track?:<T>(work:Promise<T>)=>Pr
     if(activityRange.after&&activityRange.before&&Date.parse(activityRange.after)>=Date.parse(activityRange.before))throw new ConnectorError('invalid_time_range');
     return ctx.activity.mediaActivity({...activityRange,appVisibility,screenLocked,playbackType});
   }));
-  server.registerTool('mote_sources',{description:'Inspect connected sources (view="sources"), current query-visible source items (view="items"), immutable item revision history (view="history"), or file catalog metadata without reading remote files (view="files"). Formal materials replace assembled raw source items; Coding raw events remain hidden.',inputSchema:{view:z.enum(['sources','items','history','files']).default('sources'),deviceId:z.string().max(128).optional(),includeDeleted:z.boolean().optional(),sourceId:z.string().max(128).optional(),kind:z.enum(['calendar','file','event','message','metric','memory']).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),cursor:z.string().max(8192).optional(),limit:z.number().int().min(1).max(100).optional(),externalId:z.string().max(1000).optional(),parent:z.string().max(2048).optional()},annotations:readonly},async args=>structuredSafe(async()=>{
+  server.registerTool('mote_sources',{description:'Inspect connected sources (view="sources", use limit and pass nextCursor as cursor until null), current query-visible source items (view="items"), immutable item revision history (view="history"), or file catalog metadata without reading remote files (view="files"). Formal materials replace assembled raw source items; Coding raw events remain hidden.',inputSchema:{view:z.enum(['sources','items','history','files']).default('sources'),deviceId:z.string().max(128).optional(),includeDeleted:z.boolean().optional(),sourceId:z.string().max(128).optional(),kind:z.enum(['calendar','file','event','message','metric','memory']).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),cursor:z.string().max(8192).optional(),limit:z.number().int().min(1).max(100).optional(),externalId:z.string().max(1000).optional(),parent:z.string().max(2048).optional()},annotations:readonly},async args=>structuredSafe(async()=>{
     const {view}=args;
     if(view==='sources'){
-      if(args.deviceId!==undefined||args.includeDeleted!==undefined||args.sourceId!==undefined||args.kind!==undefined||args.after!==undefined||args.before!==undefined||args.cursor!==undefined||args.limit!==undefined||args.externalId!==undefined||args.parent!==undefined)throw new ConnectorError('invalid_sources_filter');
-      return {items:ctx.sources.listSources()};
+      if(args.deviceId!==undefined||args.includeDeleted!==undefined||args.sourceId!==undefined||args.kind!==undefined||args.after!==undefined||args.before!==undefined||args.externalId!==undefined||args.parent!==undefined)throw new ConnectorError('invalid_sources_filter');
+      return sourcePage(ctx.sources,args.cursor,args.limit);
     }
     if(view==='items'){
       if(args.externalId!==undefined||args.parent!==undefined)throw new ConnectorError('invalid_sources_filter');

@@ -130,7 +130,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       return create(ids,undefined,selection?{waiting:selection.waiting,unavailable:selection.unavailable}:undefined);
     });
     child.post('/api/memory-jobs/:id/pause',async req=>dependencies.pipeline().pause(jobId(req.params)));
-    child.post('/api/memory-jobs/:id/resume',async req=>{const pipeline=dependencies.pipeline(),id=jobId(req.params);pipeline.resume(id);return pipeline.get(id);});
+    child.post('/api/memory-jobs/:id/resume',async req=>dependencies.pipeline().resume(jobId(req.params)));
     child.post('/api/memory-jobs/:id/cancel',async req=>dependencies.pipeline().cancel(jobId(req.params)));
     const retryJob=(
       pipeline:MemoryPipeline,

@@ -126,7 +126,9 @@ export function installMemoryOwnerQuestions({questions,continuations,materials,s
    if(existing)return existing.id;
    const dependencyIds=continuations.dependencies([member.id]).filter(id=>!store.db.prepare("SELECT 1 FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id));
    const {draftCacheKey:_draft,ambientContext:_ambient,...persistedMember}=member;
-   const created=questions.create(provider,{key:member.anchorKey,operationId:'memory:'+job.id,workId:'memory:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
+   // The operation stays pinned to the asking job. Its work link also follows
+   // later replies without depending on a changing source component.
+   const created=questions.create(provider,{key:member.anchorKey,operationId:'memory:'+job.id,workId:'memory-family:'+job.id,materialId:material.id,materialRef:member.materialRef,title:material.title,
     prompt:question.prompt,reason:question.reason??member.reason,evidence:question.evidence.map(span=>({...span,ref:member.materialRef})),choices:question.choices,
     dependencyIds,context:{jobId:job.id,batchId,member:persistedMember}});
    return created.id;

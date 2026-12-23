@@ -1,4 +1,4 @@
-import {withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
+import {setFixtureModelProcessing,withFixtureOwnerModelWork} from './fixtures/model-authorization.js';
 import {memorySchema} from '../src/memory-schema.js';
 import {memoryEvidenceFingerprint} from '../src/memory.js';
 import {readAgentCredential} from './login-fixture.js';
@@ -17,9 +17,9 @@ import {parseEvidenceRef} from '../src/evidence-reader.js';
 const token='generated-context-owner-token-123456789',readToken='generated-context-mcp-token-123456789';
 const headers={authorization:`Bearer ${token}`};
 
-async function fixture(t:any){
+async function fixture(t:any,embedding={model:'',baseUrl:'',apiKey:''}){
  const dir=mkdtempSync(join(tmpdir(),'mote-shared-reader-'));let agentReader!:ContextReader;
- const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture-model',baseUrl:'https://synthetic.invalid',apiKey:'synthetic-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},connectors:{directory:join(dir,'connectors'),mcpEnabled:true,mcpReadToken:readToken}}};
+ const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'fixture-model',baseUrl:'https://synthetic.invalid',apiKey:'synthetic-key',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding},connectors:{directory:join(dir,'connectors'),mcpEnabled:true,mcpReadToken:readToken}}};
  const node=await buildApp(config,{createModelAgent:async(_settings,reader)=>{agentReader=reader;return {configured:true,query:async()=>({answer:'fixture',citations:[],trace:[],runId:randomUUID()}),close:async()=>{}};}});
  const client=new Client({name:'generated-reader-test',version:'1.0'});
  // Register cleanup before transport setup: a failed MCP handshake must not
@@ -351,4 +351,51 @@ test('large artifact lineages expose bounded original refs with explicit coverag
  assert.equal((await call('mote_read',{refs:[detail.items[0].ref],after:'2024-02-01T00:00:00.000Z'}) as any).items.length,0,'a partial date overlap never discloses the whole derived claim');
  store.delete(ids.at(-1)!);
  assert.equal((await call('mote_read',{refs:[detail.items[0].ref]}) as any).items.length,0,'a dependency outside the preview still fences the whole claim');
+});
+
+test('direct owner retrieval authorizes only its query embedding and rechecks scope on cold and cached reads',async t=>{
+ const embedding={model:'generated-embedding',baseUrl:'https://embedding.invalid/v1',apiKey:''};
+ const f=await fixture(t,embedding),calls:string[]=[];
+ t.mock.method(globalThis,'fetch',async(url:string,init:RequestInit)=>{
+  assert.equal(url,embedding.baseUrl+'/embeddings');
+  const body=JSON.parse(String(init.body));assert.equal(body.model,embedding.model);
+  calls.push(body.input);
+  if(body.input==='throttled')return new Response('{}',{status:429});
+  if(body.input==='timeout')return new Promise<Response>((_,reject)=>init.signal!.addEventListener('abort',()=>reject(init.signal!.reason),{once:true}));
+  return Response.json({data:[{embedding:[1,0,0]}]});
+ });
+ const id=randomUUID(),deviceId='embedding-scope',query='semantic-only';
+ await f.store.ingest({id,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated original with separate vocabulary'});
+ await f.indexer.tick();assert.equal(calls.length,1);assert.equal(f.store.evidence([id])[0].indexingStatus,'indexed');
+ const path='/api/context/retrieve?'+new URLSearchParams({deviceId,query});
+ const restricted=await readAgentCredential(f.connections);
+ assert.equal((await f.app.inject({url:path})).statusCode,401);
+ assert.equal((await f.app.inject({url:path,headers:{authorization:'Bearer '+restricted.token}})).statusCode,403);
+ assert.equal((await f.app.inject({url:path+'&ownerQueryOperation=forged',headers})).statusCode,400);
+ assert.deepEqual((await f.app.inject({url:path.replace('retrieve','search'),headers})).json().items,[]);
+ assert.equal(calls.length,1);
+ const read=async(url:string)=>{
+  const response=await f.app.inject({url,headers});assert.equal(response.statusCode,200,response.body);return response.json();
+ };
+ const cold=await read(path);assert.equal(cold.retrieval.mode,'hybrid');assert.deepEqual(cold.items.map((item:any)=>item.id),[id]);
+ assert.deepEqual(calls.slice(1),[query]);
+ const warm=await read(path.replace(deviceId,'unrelated'));assert.equal(warm.retrieval.mode,'hybrid');assert.deepEqual(warm.items,[]);
+ assert.deepEqual((await read(path+'&sourceId=outside')).items,[]);
+ assert.equal(calls.length,2,'the cached vector still runs a fresh scoped search');
+ assert.equal(f.modelAuthorization.currentId,undefined);
+ for(const term of [query,'uncached-unprivileged']){
+  const unscoped=await f.indexer.search({deviceId,query:term});
+  assert.equal(unscoped.retrieval.reason,'background_model_authorization_required');
+  assert.equal(unscoped.length,0);
+ }
+ assert.equal(calls.length,2);
+ await setFixtureModelProcessing(f,'off');
+ const manual=await read(path.replace(query,'another-owner-query'));
+ assert.equal(manual.retrieval.mode,'hybrid','the background switch controls automatic work');
+ assert.equal(calls.at(-1),'another-owner-query');
+ const fallback=await read(path.replace(query,'throttled'));
+ assert.equal(fallback.retrieval.mode,'lexical');assert.equal(fallback.retrieval.reason,'embedding_unavailable');
+ const slow=await read(path.replace(query,'timeout'));
+ assert.equal(slow.retrieval.mode,'lexical');assert.equal(slow.retrieval.reason,'retrieval_timeout');
+ assert.ok(!calls.some(value=>value.includes('uncached-unprivileged')));
 });
