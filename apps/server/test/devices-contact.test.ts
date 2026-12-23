@@ -24,7 +24,7 @@ async function fixture(t:TestContext){
   const list=async()=>{
     const response=await node.app.inject({url:'/api/devices',headers});
     assert.equal(response.statusCode,200,response.body);
-    return response.json() as {items:DeviceRecord[];disconnectedDeviceIds:string[]};
+    return response.json() as {items:DeviceRecord[];disconnectedDeviceIds:string[];nextRefreshAt?:number};
   };
   return {node,headers,post,list};
 }
@@ -47,10 +47,12 @@ test('LB1-05 Central calculates contact loss from generated heartbeats and sync 
   const lost=async()=>[...(await f.list()).disconnectedDeviceIds].sort();
 
   assert.deepEqual(await lost(),[]);
+  assert.equal((await f.list()).nextRefreshAt,start+30*minute+1);
   t.mock.timers.setTime(start+30*minute);
   assert.deepEqual(await lost(),[],'a 15-minute Android heartbeat has two full scheduling intervals');
   t.mock.timers.setTime(start+30*minute+1);
   assert.deepEqual(await lost(),['realtime'],'realtime does not use an unrelated saved upload interval');
+  assert.equal((await f.list()).nextRefreshAt,start+80*minute+1);
   t.mock.timers.setTime(start+80*minute);
   assert.deepEqual(await lost(),['realtime'],'an interval is not overdue exactly at its deadline');
   t.mock.timers.setTime(start+80*minute+1);
@@ -59,6 +61,7 @@ test('LB1-05 Central calculates contact loss from generated heartbeats and sync 
   assert.deepEqual(await lost(),['batch','interval','realtime']);
   t.mock.timers.setTime(start+365*24*60*minute);
   assert.deepEqual(await lost(),['batch','interval','realtime'],'manual and unreported policies never acquire a fabricated deadline');
+  assert.equal((await f.list()).nextRefreshAt,undefined);
   const before=(await f.list()).items;
   assert.ok(before.every(device=>device.status==='capturing'),'timeout never overwrites the last reported capture state');
   assert.ok(f.node.store.devices().every(device=>!Object.hasOwn(device,'disconnected')),'derived contact state is never persisted');

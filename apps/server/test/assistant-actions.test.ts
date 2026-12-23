@@ -82,7 +82,7 @@ test('unavailable connectors remain limited and a changed task or withdrawn depe
  assert.equal((await f.request('POST','/api/assistant/action-commands',created.payload)).statusCode,409);
  const narrowed=await f.request('GET','/api/assistant/matters/'+f.matter.id+'/actions?'+new URLSearchParams({scope:JSON.stringify({kind:'selection',evidenceIds:[]})}));
  assert.equal(narrowed.statusCode,200);assert.deepEqual(narrowed.json(),{items:[]});
- assert.ok(f.node.store.db.prepare('SELECT 1 FROM captures WHERE id=?').get(f.record.id),'version obsolescence is not physical evidence deletion');
+ assert.ok(f.node.store.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(f.record.id),'version obsolescence is not physical evidence deletion');
 });
 
 test('revoking a calendar scope before confirmation and withdrawing task evidence block the existing execution entrypoints',async t=>{
@@ -113,7 +113,7 @@ test('already-succeeded actions retain their executed receipt when the originati
 test('a failed link transaction rolls back the new proposal, and model authority fields cannot become drafts',async t=>{
  const f=await assistantActionFixture(t),taskId=await f.start(),{target}=await f.grant('message.send');
  const revision=f.node.actions.messageProposalRevision();
- f.node.store.db.exec("CREATE TRIGGER generated_link_failure BEFORE INSERT ON assistant_action_links BEGIN SELECT RAISE(ABORT,'Generated link failure'); END");
+ f.node.store.db.exec("CREATE TRIGGER generated_link_failure BEFORE INSERT ON assistant_control_state WHEN NEW.kind='assistant_action_link' BEGIN SELECT RAISE(ABORT,'Generated link failure'); END");
  const failed=await f.create(taskId,2,target);assert.equal(failed.response.statusCode,500);assert.equal(f.node.actions.list().length,0);
  assert.equal(f.node.actions.messageProposalRevision(),revision,'the existing message proposal revision rolls back with the failed link');
  f.node.store.db.exec('DROP TRIGGER generated_link_failure');const retry=await f.request('POST','/api/assistant/action-commands',failed.payload);assert.equal(retry.statusCode,200,retry.body);assert.equal(f.node.actions.list().length,1);

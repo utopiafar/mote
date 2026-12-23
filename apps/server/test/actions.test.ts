@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {buildContextEnvelope,prepareTaskContext,type QueryInput} from '@mote/agent';
 import type {QueryResult} from '@mote/shared';
 import {calendarEventSchema,calendarDescription} from '@mote/shared';
+import {ACTIONS_REVISION,readProjectionRevision} from '../src/projection-revisions.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
 import {FileStore} from '../src/files.js';
@@ -56,7 +57,13 @@ test('registered calendar descriptor carries the real action input while the hos
 });
 test('continuous captures and late OCR updates are discovered; obsolete proposals cannot be confirmed',async t=>{
  const f=fixture(t);const id=randomUUID();await f.store.ingest({id,deviceId:'capture-phone',deviceName:'合成手机',platform:'android',capturedAt:'2026-09-16T01:00:00Z',durationMs:0,source:'notification',appId:'fixture.notification',appName:'合成通知',privacy:{collection:'content',mode:'none'},metadata:{version:1,observedAt:'2026-09-16T01:00:00Z',collector:{method:'notification_listener'},observation:{sessionId:randomUUID(),elapsedRealtimeMs:1000},notification:{action:'posted',notificationKey:'ab'.repeat(32),postedAt:'2026-09-16T01:00:00Z',ongoing:false,groupSummary:false,text}}});
- await f.actions.tick();const a=f.actions.list()[0];assert.equal(a.evidence[0].id,id);f.store.delete(id);assert.equal(f.actions.get(a.id).status,'stale');assert.throws(()=>f.actions.confirm(a.id,confirm(a)),{statusCode:409});
+ const before=readProjectionRevision(f.store.db,ACTIONS_REVISION);
+ await f.actions.tick();const a=f.actions.list()[0];assert.equal(a.evidence[0].id,id);
+ const proposed=readProjectionRevision(f.store.db,ACTIONS_REVISION);
+ assert.ok(proposed>before);
+ f.store.delete(id);
+ assert.ok(readProjectionRevision(f.store.db,ACTIONS_REVISION)>proposed,'withdrawal wakes action readers without waiting for another proposal');
+ assert.equal(f.actions.get(a.id).status,'stale');assert.throws(()=>f.actions.confirm(a.id,confirm(a)),{statusCode:409});
 });
 test('semantic duplicate from another upload is reconciled by the model; dismissal is not undone',async t=>{
  let sameAs:string|undefined;const f=fixture(t,async input=>result(input.evidenceIds![0],{sameAs}));await f.sources.upsert('fixtures',record());await f.actions.tick();const a=f.actions.list()[0];sameAs=a.id;f.actions.dismiss(a.id,a.version);

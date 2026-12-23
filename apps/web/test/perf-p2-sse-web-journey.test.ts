@@ -9,6 +9,9 @@ import {ApiError,createApi,type Api} from '../src/api.js';
 import {ActivityMemoryResults} from '../src/ActivityMemoryResults.js';
 import {ClimateMapPage} from '../src/plugins/climate-map/ClimateMapPage.js';
 import {eventsStream} from '../src/lib/events-stream.js';
+import {navStateReader} from '../src/use-nav-state.js';
+import {FeedPage} from '../src/plugins/assistant/FeedPage.js';
+import {operationFeed} from '../src/plugins/work/operation-feed.js';
 import {resources} from '../src/resource-cache.js';
 
 configureLocale(()=> 'zh-CN');
@@ -20,7 +23,7 @@ function setupDom(t:import('node:test').TestContext){
  let hidden=false;
  Object.defineProperty(dom.window.document,'hidden',{get:()=>hidden,configurable:true});
  const prior=new Map<string,PropertyDescriptor|undefined>();
- for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,localStorage:dom.window.localStorage,IS_REACT_ACT_ENVIRONMENT:true})){
+ for(const [key,value] of Object.entries({window:dom.window,location:dom.window.location,document:dom.window.document,HTMLElement:dom.window.HTMLElement,localStorage:dom.window.localStorage,IS_REACT_ACT_ENVIRONMENT:true})){
   prior.set(key,Object.getOwnPropertyDescriptor(globalThis,key));
   Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
  }
@@ -51,6 +54,7 @@ class MockSseHub{
  send(index:number,event:string,data:unknown){
   this.connections[index]!.controller.enqueue(this.encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
  }
+ ping(index:number){this.connections[index]!.controller.enqueue(this.encoder.encode(': ping\n\n'));}
  fail(index:number){this.connections[index]!.controller.error(new Error('generated disconnect'));}
 }
 
@@ -115,14 +119,14 @@ test('Climate Map SSE journey: push under 500ms, offline fallback, reconnect and
  await act(async()=>{await settle();});
  assert.equal(eventsStream(api).getStatus(),'online');
  await act(async()=>{t.mock.timers.tick(15_000);await settle();});
- assert.equal(monthCalls,2,'reconnected stream suppresses high-frequency polling again');
+ assert.equal(monthCalls,3,'reconnected stream reconciles once and suppresses high-frequency polling again');
 
  days.set('2026-12-19',makeDay('2026-12-19',{weather:'bright',keyword:'转晴',energy:82,source:'inferred',analysisState:'analyzed',evidenceCount:1,updatedAt:'generated-analyzed'}));
  const pushedAt=Date.now();
  hub.send(1,'revision',{domains:['climate-map'],revisions:{'climate-map':2},ts:Date.now()});
  await act(async()=>{await settle();});
  const pushElapsed=Date.now()-pushedAt;
- assert.equal(monthCalls,3,'revision push immediately revalidates the month');
+ assert.equal(monthCalls,4,'revision push immediately revalidates the month');
  assert.equal(d.querySelector('[data-climate-day="2026-12-19"]')!.getAttribute('data-analysis-state'),'analyzed');
  assert.ok(pushElapsed<500,`pending to analyzed should take under 500ms, got ${pushElapsed}ms`);
 
@@ -173,7 +177,7 @@ test('plugin-builds revisions refresh the build list and Plugin Center inventory
  setupDom(t);
  const hub=new MockSseHub(),requests:string[]=[];
  const api={raw:hub.raw,request:async(path:string)=>{requests.push(path);return {};}} as unknown as Api;
- const inventory=['/api/plugin-builds','/api/plugin-builds/bundled%3Aclimate-map','/api/plugins','/api/plugin-instances','/api/plugin-center','/api/features','/api/library/descriptor'];
+ const inventory=['/api/plugin-builds','/api/plugin-builds/bundled%3Aclimate-map','/api/plugins','/api/plugin-instances','/api/plugin-center','/api/ui/plugin-pages','/api/features','/api/library/descriptor'];
  const paths=[...inventory,'/api/library/browse','/api/owner-questions','/api/memories'];
  const stops=paths.map(path=>resources(api).get(path).subscribe(()=>{}));
  stops.push(eventsStream(api).subscribe(()=>{}));
@@ -211,4 +215,155 @@ test('memory-results rechecks access when the activity still lists the same memo
  assert.doesNotMatch(d.body.textContent!,/Generated private result/);
  assert.equal(d.querySelector('[data-activity-memory-id]'),null);
  assert.match(d.body.textContent!,/暂不可用/);
+});
+
+test('one foreground stream replaces idle nav, feed, feature and operation polls, including a pending follow-up',async t=>{
+ const {root,setHidden}=setupDom(t);
+ t.mock.timers.enable({apis:['setTimeout','Date'],now:new Date(2026,11,21,12).getTime()});
+ const hub=new MockSseHub();
+ const calls:string[]=[];
+ const count=(prefix:string)=>calls.filter(path=>path.startsWith(prefix)).length;
+ const nav='/api/nav-state',feed='/api/assistant-cards?',pages='/api/ui/plugin-pages',ops='/api/operations/changes';
+ const totals=()=>[nav,feed,pages,ops,'/api/features'].map(count);
+ let hold:ReturnType<typeof Promise.withResolvers<void>>|undefined;
+ const api={
+  raw:async(path:string,init?:RequestInit)=>{
+   if(path==='/api/events')return hub.raw(path,init);
+   assert.equal(path,nav);
+   calls.push(path);
+   if(hold)await hold.promise;
+   if(new Headers(init?.headers).get('If-None-Match')==='"fixture"')return new Response(null,{status:304});
+   return Response.json({revisions:{cards:'1',plugins:'1'},badges:{}},{headers:{ETag:'"fixture"'}});
+  },
+  request:async(path:string)=>{
+   calls.push(path);
+   if(path.startsWith(feed))return {items:[],categories:[],revision:'1',nextCursor:null,followupStatus:{pendingCount:5,blockedCount:0,canRetry:false}};
+   if(path.startsWith(ops))return {cursor:1,ids:[],reset:false,hasMore:false};
+   return {capabilities:[],features:[]};
+  },
+ } as unknown as Api;
+ const reader=navStateReader(api);
+ const stops=[reader.subscribe(()=>{}),reader.subscribe(()=>{}),resources(api).get(pages).subscribe(()=>{}),operationFeed(api).subscribe(()=>{})];
+ t.after(()=>{for(const stop of stops)stop();});
+ const revisions:Record<string,number>={nav:1,assistant:1,'assistant-followup':1,'plugin-builds':1,library:1};
+ const ready=async(index:number)=>act(async()=>{hub.send(index,'ready',{revisions});await settle();});
+ const change=async(...domains:string[])=>act(async()=>{
+  for(const domain of domains)revisions[domain]=(revisions[domain]??0)+1;
+  hub.send(hub.connections.length-1,'revision',{domains,revisions});await settle();
+ });
+ const tick=async(ms:number)=>act(async()=>{t.mock.timers.tick(ms);await settle();});
+ await ready(0);
+ await act(async()=>{root.render(React.createElement(FeedPage,{api,onOpen:()=>{}}));await settle();});
+ assert.equal(hub.connections.length,1);
+ assert.equal(count(nav),1,'initial ready is a baseline');
+ const initial=totals();
+ assert.ok(count(feed)>0);
+ for(let i=0;i<12;i++){await tick(25_000);hub.ping(0);await act(settle);}
+ assert.deepEqual(totals(),initial,'five minutes with only heartbeats issue zero HTTP reads');
+ await change('assistant-followup');
+ assert.equal(count(feed),initial[1]+1);
+ assert.equal(count(nav),1);
+ await change('assistant','nav');
+ assert.equal(count(feed),initial[1]+2);
+ assert.equal(count(nav),2);
+ await change('library','nav');
+ assert.equal(count(pages),1,'unrelated updates leave the plugin index alone');
+ await change('plugin-builds','nav');
+ assert.equal(count(pages),2);
+ await change('operations');
+ assert.equal(count(ops),2);
+ const before=count(nav);
+ hold=Promise.withResolvers<void>();
+ await change('nav');await change('nav');await change('nav');
+ assert.equal(count(nav),before+1);
+ hold.resolve();hold=undefined;await act(settle);
+ assert.equal(count(nav),before+2,'one in-flight read and one coalesced follow-up');
+ const beforeOffline=totals();
+ await act(async()=>{hub.fail(0);await settle();});
+ await tick(1_000);await tick(29_000);
+ assert.equal(count(nav),beforeOffline[0]+1,'connecting retries do not reset the fallback clock');
+ assert.equal(count(feed),beforeOffline[1]+1);
+ const beforeReconnect=totals();
+ await ready(1);
+ assert.deepEqual(totals(),beforeReconnect.map(n=>n+1),'same counters after a network gap still reconcile once');
+ await tick(30_000);assert.deepEqual(totals(),beforeReconnect.map(n=>n+1));
+ await setHidden(true);
+ const hidden=totals();await tick(180_000);
+ assert.deepEqual(totals(),hidden);
+ assert.ok(hub.connections[1].signal?.aborted);
+ await setHidden(false);
+ assert.equal(count(nav),hidden[0]+1,'visibility resumes without waiting for ready');
+ await ready(2);
+ assert.deepEqual(totals(),hidden.map(n=>n+1),'unchanged ready reconciles exactly once per resource including visible reads');
+ await change('nav');
+ assert.equal(count(nav),hidden[0]+2);
+});
+
+test('nav schedules the exact snooze expiry, keeps it on 304 and recovers a silent stream',async t=>{
+ setupDom(t);
+ const now=Date.UTC(2026,11,21);
+ t.mock.timers.enable({apis:['setTimeout','Date'],now});
+ const hub=new MockSseHub(),expires=now+42_500;
+ let reads=0;
+ const api={raw:async(path:string,init?:RequestInit)=>{
+  if(path==='/api/events')return hub.raw(path,init);
+  reads++;
+  if(reads===2)return new Response(null,{status:304});
+  return Response.json({revisions:{cards:'same'},badges:{ideas:Date.now()<expires?0:1},...(Date.now()<expires?{nextRefreshAt:expires}:{})},{headers:{ETag:'"fixture"'}});
+ }} as Api;
+ const reader=navStateReader(api),stop=reader.subscribe(()=>{});
+ let ideasReads=0;
+ api.request=async<T>()=>{ideasReads++;return {items:[]} as T;};
+ const stopIdeas=resources(api).get('/api/assistant/ideas?scope=all').subscribe(()=>{});
+ t.after(()=>{stopIdeas();stop();});
+ hub.send(0,'ready',{revisions:{nav:4}});await settle();
+ reader.refresh();await settle();
+ t.mock.timers.tick(42_499);await settle();assert.equal(reads,2);
+ t.mock.timers.tick(1);await settle();
+ assert.equal(reads,3);assert.equal(reader.getSnapshot().value?.badges.ideas,1);
+ assert.equal(ideasReads,2,'snoozed ideas return even without a change to the cards revision');
+ t.mock.timers.tick(32_500);await settle();
+ assert.equal(eventsStream(api).getStatus(),'offline','no heartbeat for three server intervals');
+ assert.equal(hub.connections[0].signal?.aborted,true);
+ t.mock.timers.tick(1_000);await settle();
+ hub.send(1,'ready',{revisions:{nav:5}});await settle();
+ assert.equal(reads,4,'changed baseline and reconnect coalesce');
+ stop();
+ assert.equal(hub.connections[1].signal?.aborted,true);
+});
+
+test('device contact and credential expiries use one shared deadline per resource',async t=>{
+ setupDom(t);
+ const now=Date.UTC(2026,11,21);
+ t.mock.timers.enable({apis:['setTimeout','Date'],now});
+ const hub=new MockSseHub(),reads:string[]=[];
+ const api={raw:hub.raw,request:async(path:string)=>{
+  reads.push(path);
+  const at=now+(path==='/api/devices'?11_000:35_000);
+  return {nextRefreshAt:at>Date.now()?at:undefined};
+ }} as unknown as Api;
+ const devices=resources(api).get('/api/devices'),services=resources(api).get('/api/connections/services');
+ const stops=[eventsStream(api).subscribe(()=>{}),devices.subscribe(()=>{}),devices.subscribe(()=>{}),services.subscribe(()=>{})];
+ t.after(()=>stops.forEach(stop=>stop()));
+ hub.send(0,'ready',{revisions:{connections:1}});await settle();
+ t.mock.timers.tick(10_999);await settle();assert.equal(reads.length,2);
+ t.mock.timers.tick(1);await settle();assert.deepEqual(reads.slice(2),['/api/devices']);
+ t.mock.timers.tick(24_000);await settle();assert.deepEqual(reads.slice(3),['/api/connections/services']);
+ t.mock.timers.tick(30_000);await settle();assert.equal(reads.length,4);
+});
+
+test('a malformed projection cannot leave a foreground stream falsely online',async t=>{
+ setupDom(t);
+ t.mock.timers.enable({apis:['setTimeout']});
+ const hub=new MockSseHub(),api={raw:hub.raw} as Api;
+ const stream=eventsStream(api),recoveries:string[]=[];
+ t.after(stream.onRevision((_domains,recovery)=>{if(recovery)recoveries.push(recovery);}));
+ hub.send(0,'ready',{revisions:{nav:2}});await settle();
+ hub.send(0,'revision',{domains:['nav'],revisions:{}});await settle();
+ assert.equal(stream.getStatus(),'offline');
+ assert.equal(hub.connections[0].signal?.aborted,true);
+ t.mock.timers.tick(1_000);
+ hub.send(1,'ready',{revisions:{nav:2}});await settle();
+ assert.equal(stream.getStatus(),'online');
+ assert.deepEqual(recoveries,['reconnect']);
 });

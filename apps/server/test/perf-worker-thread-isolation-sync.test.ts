@@ -201,6 +201,7 @@ test('expiry of a snoozed suggestion invalidates the badge without a database wr
   featureServices.assistantCards.feedback(card.id,{action:'later',until:new Date(expires).toISOString(),expectedRevision:card.revision},all);
   const hidden=await get(nav);
   assert.equal(hidden.json().badges.ideas,0);
+  assert.equal(hidden.json().nextRefreshAt,expires);
   const rpc=t.mock.method(interactiveWorker,'run');
   now=expires-1;
   assert.equal((await get(nav,String(hidden.headers.etag))).statusCode,304);
@@ -209,6 +210,7 @@ test('expiry of a snoozed suggestion invalidates the badge without a database wr
   const due=await get(nav,String(hidden.headers.etag));
   assert.equal(due.statusCode,200);
   assert.equal(due.json().badges.ideas,1);
+  assert.equal(due.json().nextRefreshAt,undefined);
   assert.equal(rpc.mock.calls.filter(call=>call.arguments[0].type==='nav.read').length,1);
 });
 

@@ -44,7 +44,8 @@ test('Actions runtime policy reloads from YAML while historical confirmations an
   const proposal = f.actions.list()[0], confirmed = f.actions.confirm(proposal.id, { version: proposal.version, event: proposal.event, target: { deviceId: 'phone', calendarId: 'calendar' } });
   await save(f, { ...f.actions.settings(), timeZone: 'America/New_York' });
   assert.equal(f.service.revision, 1); assert.equal(f.actions.authorizationRevision(), 0);
-  assert.equal(readFileSync(f.file, 'utf8').includes('phone'), false);
+  // The unrelated identity.phoneNumbers key is part of the default document.
+  assert.doesNotMatch(readFileSync(f.file, 'utf8'), /\bphone\b|reviewDeviceIds/);
   const changed = readConfigDocument(f.file); changed.actions = { enabled: false, timeZone: 'Europe/Paris' };
   writeFileSync(f.file, serializeConfigDocument(changed)); await f.service.reload();
   assert.deepEqual(f.actions.settings(), { enabled: false, timeZone: 'Europe/Paris', reviewDeviceIds: ['phone'] });

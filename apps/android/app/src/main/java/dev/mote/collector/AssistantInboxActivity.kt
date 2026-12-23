@@ -22,8 +22,19 @@ class AssistantInboxActivity : MoteActivity() {
     private var visit = 0L
     private var resumed = false
     private var markRead = false
+    private val updates: ForegroundEvents = ForegroundEvents { update ->
+        if (update.online && update.domains.isNotEmpty() && !update.affects("assistant", "assistant-followup")) return@ForegroundEvents
+        handler.removeCallbacks(refresh)
+        if (!update.online) handler.postDelayed(refresh, 30_000)
+        else if (update.affects("assistant", "assistant-followup")) handler.post(refresh)
+    }
     private val refresh = object : Runnable {
-        override fun run() { if (resumed) { load(); handler.postDelayed(this, 15000) } }
+        override fun run() {
+            if (!resumed) return
+            if (task.busy) { handler.postDelayed(this, 250); return }
+            load()
+            if (!updates.online) handler.postDelayed(this, 30_000)
+        }
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState); window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -41,7 +52,7 @@ class AssistantInboxActivity : MoteActivity() {
     }
     override fun onResume() { super.onResume(); resumed = true; handler.post(refresh) }
     override fun onPause() {
-        resumed = false; visit++; handler.removeCallbacks(refresh); body.removeAllViews(); super.onPause()
+        resumed = false; updates.close(); visit++; handler.removeCallbacks(refresh); body.removeAllViews(); super.onPause()
     }
     override fun onDestroy() { task.close(); super.onDestroy() }
     override fun onSaveInstanceState(state: Bundle) {
@@ -56,6 +67,7 @@ class AssistantInboxActivity : MoteActivity() {
         if (!resumed || task.busy) return
         val version = visit; val selected = CentralAccess.resolve(this); val id = cardId; val after = cursor; val read = markRead
         val availability = SystemEntriesPlugin.availability(this)
+        updates.observe(selected.takeIf { availability.active && selected.server == origin })
         if (!availability.active || selected.server != origin || selected.client == null || id != null && MoteLink.uuidId(id) == null) {
             body.removeAllViews()
             SecondaryUi.text(body, when {

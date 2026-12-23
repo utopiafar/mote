@@ -130,7 +130,7 @@ test('NV2-07 a 100k item library still executes a fixed number of statements',as
     'SELECT COUNT(*) AS count,COALESCE(SUM(revision),0) AS total FROM assistant_matters',
     "SELECT COUNT(*) AS count,COALESCE(SUM(json_extract(json,'$.version')),0) AS total FROM memories",
     "SELECT COUNT(*) AS count,MAX(json_extract(config_json,'$.updatedAt')) AS latest FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL",
-    "SELECT COALESCE(CAST(value AS INTEGER),0) AS value FROM runtime_state WHERE key='plugin-center-revision'",
+    "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM runtime_state WHERE key='plugin-center-revision'),0)+COALESCE((SELECT value FROM projection_revisions WHERE name='plugin-builds'),0) AS value",
     "SELECT EXISTS(SELECT 1 FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND COALESCE(json_extract(config_json,'$.enabled'),1)=1 AND json_extract(config_json,'$.status.state') IN ('permission_required','error')) AS value",
   ]);
   executed.length=0;

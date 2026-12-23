@@ -1,3 +1,4 @@
+import {ACTIONS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {ExecutionEngine,ExecutionFailure,type ExecutionStep,type ExecutionState} from './execution-engine.js';
 import {withExecutionCancellation} from './execution-cancellation.js';
@@ -85,6 +86,7 @@ export class Actions {
       if(previous.revision===Number.MAX_SAFE_INTEGER)throw new StoreError('Action review authorization is unavailable',503);
       const json=JSON.stringify(authorizationSchema.parse({revision:previous.revision+1,reviewDeviceIds}));
       db.prepare("INSERT INTO action_meta VALUES('review-devices',?) ON CONFLICT(key) DO UPDATE SET json=excluded.json").run(json);
+      bumpProjectionRevision(db,ACTIONS_REVISION);
       if(own)db.exec('COMMIT');return previous.revision+1;
     }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
@@ -124,7 +126,7 @@ export class Actions {
   configurationView(){return {...(this.options.configService?{revision:this.options.configService.revision}:{}),authorizationRevision:this.authorizationRevision()};}
   read(ids:string[]){return this.options.readEvidence?.(ids)??[...this.store.evidence(ids),...this.files.evidence(ids)];}
   current(id:string){return this.options.currentEvidence?.(id)??(this.files.isCurrentEvidence(id)||this.store.isCurrentEvidence(id));}
-  private save(a:ActionProposal){a.updatedAt=new Date().toISOString();this.store.db.prepare('INSERT INTO action_proposals VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(a.id,JSON.stringify(a));return a;}
+  private save(a:ActionProposal){a.updatedAt=new Date().toISOString();this.store.db.prepare('INSERT INTO action_proposals VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(a.id,JSON.stringify(a));bumpProjectionRevision(this.store.db,ACTIONS_REVISION);return a;}
   private original(a:ActionProposal){if(!a.related)return;const row=this.store.db.prepare('SELECT json FROM action_proposals WHERE id=?').get(a.related.actionId) as {json:string}|undefined;return row?JSON.parse(row.json) as ActionProposal:undefined;}
   private relationValid(a:ActionProposal){if(!a.related)return true;const original=this.original(a);return !!original&&original.kind==='calendar.create'&&!original.resolution&&original.version===a.related.version&&original.status===a.related.status;}
   /** A privately authorized current request or current captured proof. */
@@ -238,7 +240,7 @@ export class Actions {
       db.exec('COMMIT');return receipt;
     }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
   }
-  registerTarget(raw:unknown){const target=z.object({deviceId:z.string().min(1).max(200),deviceName:z.string().min(1).max(200),calendars:z.array(calendarChoiceSchema).max(200)}).strict().parse(raw);const value={...target,updatedAt:new Date().toISOString()};this.store.db.prepare('INSERT INTO action_targets VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET json=excluded.json').run(value.deviceId,JSON.stringify(value));return value;}
+  registerTarget(raw:unknown){const target=z.object({deviceId:z.string().min(1).max(200),deviceName:z.string().min(1).max(200),calendars:z.array(calendarChoiceSchema).max(200)}).strict().parse(raw);const value={...target,updatedAt:new Date().toISOString()};this.store.db.prepare('INSERT INTO action_targets VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET json=excluded.json').run(value.deviceId,JSON.stringify(value));bumpProjectionRevision(this.store.db,ACTIONS_REVISION);return value;}
   /** Complete only missing schedule facts. Execution, semantic uncertainty and
    * destination authority remain with the existing confirmation/grant paths. */
   information(id:string,raw:unknown,authorize:(action:ActionProposal)=>void=()=>{}){

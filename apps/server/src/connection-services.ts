@@ -4,7 +4,7 @@ import type {ConnectedDeviceItem,ConnectedDevicePlatform,ConnectedDeviceState,Co
 import {bundledConnectors} from './bundled-connectors.js';
 import type {Connections} from './connections.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
-import {deviceContactLost} from './plugins/devices-source.js';
+import {deviceContactLost,nextDeviceContactChange} from './plugins/devices-source.js';
 
 /** Read-only projection used by the Connections page. It never starts a
  * provider, changes source state or authorizes a page action: actions name the
@@ -247,7 +247,14 @@ export function buildConnectionServices(dependencies:ConnectionServicesDependenc
     const expired=Boolean(token.expiresAt&&Date.parse(token.expiresAt)<=now);
     services.push(serviceItem({id:token.id!,name:token.label??token.scope!,state:expired?'reauth':'connected',kinds:new Set(),sources:[],enabled:true,tools:[],kind:'ai-access'}));
   }
-  const devices=buildConnectedDevices(readDevices(store),allTokens,sources,now);
+  const reports=readDevices(store);
+  const devices=buildConnectedDevices(reports,allTokens,sources,now);
+  let nextRefreshAt=nextDeviceContactChange(reports,now);
+  for(const token of allTokens){
+    if(token.revokedAt||!token.expiresAt||!token.scope||!(aiScopes.has(token.scope)||deviceScopes.has(token.scope)))continue;
+    const expiry=Date.parse(token.expiresAt);
+    if(expiry>now)nextRefreshAt=Math.min(nextRefreshAt??Infinity,expiry);
+  }
 
   const revision=createHash('sha256').update(JSON.stringify({
     control:readPluginRevision(store),
@@ -256,7 +263,7 @@ export function buildConnectionServices(dependencies:ConnectionServicesDependenc
     devices:devices.map(device=>[device.id,device.name,device.platform,device.state,device.lastSeenAt??null,device.lastCaptureAt??null,device.queueDepth??null,device.syncMode??null,device.connectionIds,device.sources]),
     sources:sources.map(source=>[source.id,source.enabled,source.status?.state??null,source.status?.lastSyncAt??null,source.status?.coverage?.processed??null,source.updatedAt]),
   })).digest('base64url');
-  return {revision,services,devices};
+  return {revision,services,devices,nextRefreshAt};
 }
 
 /** A dry run is a read of the last bounded fetch result. It never writes a

@@ -82,8 +82,24 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
   }),[window,unread,category,query]);
   const cursor=page?.filter===filter?page.cursor:undefined;
   const path=cursor?filter+'&'+new URLSearchParams({cursor}):filter;
-  const [pollPending,setPollPending]=useState(false);
-  const read=useResource<FeedPageData>(api,path,pollPending?30000:undefined,revision);
+  // The shell already invalidates shared collections when NV2 changes.
+  const read=useResource<FeedPageData>(api,path,30_000,resources(api).isNavManaged?undefined:revision);
+  useEffect(()=>{
+    // Feed windows change at local midnight, even on a day without writes.
+    let timer:ReturnType<typeof setTimeout>;
+    const schedule=()=>{
+      clearTimeout(timer);
+      if(document.hidden)return;
+      const midnight=new Date();midnight.setHours(24,0,0,0);
+      timer=setTimeout(()=>{
+        if(!document.hidden)resources(api).get(path).invalidate();
+        schedule();
+      },midnight.getTime()-Date.now());
+    };
+    schedule();
+    document.addEventListener('visibilitychange',schedule);
+    return ()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',schedule);};
+  },[api,path]);
   useForegroundResources(api,[path]);
   // Keep a day split by a cursor together. Never mix previously disclosed
   // rows with a new revision or retain them after a failed read.
@@ -97,11 +113,6 @@ function FeedContent({api,onOpen}:{api:Api;onOpen:(ref:string)=>void}){
     return [...new Map([...page.previous,...read.data.items].map(item=>[item.id,item])).values()];
   },[read.data,read.error,cursor,page,changed]);
   const followupStatus=read.error===undefined?read.data?.followupStatus:undefined;
-  useEffect(()=>{setPollPending(false);},[path]);
-  useEffect(()=>{
-    if(read.error!==undefined)return;
-    setPollPending(Boolean(read.data?.followupStatus&&read.data.followupStatus.pendingCount>0));
-  },[read.error,read.data?.followupStatus?.pendingCount]);
   const loading=changed||read.loading&&items===undefined;
   const categories=read.error===undefined?read.data?.categories??[]:[];
 

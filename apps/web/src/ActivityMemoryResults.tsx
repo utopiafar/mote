@@ -56,13 +56,13 @@ export function ActivityMemoryResults({api,workId,cursors,onCursors,onOpen,revis
  }
  const path='/api/work-activity/'+encodeURIComponent(workId)+'/memory-results?'+new URLSearchParams({limit:'20',...(cursor?{cursor}:{})});
  const visible=snapshot?.api===api&&snapshot.workId===workId&&snapshot.cursor===cursor&&snapshot.revision===revision?snapshot:undefined;
- const eventsStatus=useEventsStream(api,domains=>{
-  if(active&&!opening&&domains.some(domain=>domain==='memory'||domain==='memory-results'||domain==='assistant')){
+ const online=useEventsStream(api,(domains,recovery)=>{
+  if(active&&!opening&&(recovery||domains.some(domain=>domain==='memory'||domain==='memory-results'||domain==='assistant'))){
    // Result IDs can stay the same when the owner edits a memory or loses access to it.
-   nextModeRef.current=domains.includes('memory-results')?'full':'poll';
+   nextModeRef.current=recovery||domains.includes('memory-results')?'full':'poll';
    setRetry(value=>value+1);
   }
- });
+ })==='online';
  useEffect(()=>{
   if(!active)return;
   const mode=nextModeRef.current;nextModeRef.current='full';
@@ -133,11 +133,11 @@ export function ActivityMemoryResults({api,workId,cursors,onCursors,onOpen,revis
    if(hidden===document.hidden)return;hidden=document.hidden;
    if(!hidden&&!openingRead.current){unchangedPollsRef.current=0;nextModeRef.current='full';setRetry(value=>value+1);}
   };
-  const delay=eventsStatus==='online'?60_000:unchangedPollsRef.current>0?LIVE_POLL_BACKOFF_MS:LIVE_POLL_BASE_MS;
-  const timer=setTimeout(triggerPoll,delay);
+  const delay=unchangedPollsRef.current>0?LIVE_POLL_BACKOFF_MS:LIVE_POLL_BASE_MS;
+  const timer=online?undefined:setTimeout(triggerPoll,delay);
   document.addEventListener('visibilitychange',onVisibility);
   return()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',onVisibility);};
- },[visible,active,opening,live,eventsStatus]);
+ },[visible,active,opening,live,online]);
  const open=async(id:string)=>{
   openingRead.current?.abort();const controller=new AbortController();openingRead.current=controller;const serial=sequence.current,origin={api,workId,cursor,revision,version};setOpening(id);
   const current=()=>!controller.signal.aborted&&serial===sequence.current&&identity.current.api===origin.api&&identity.current.workId===origin.workId&&identity.current.cursor===origin.cursor&&identity.current.revision===origin.revision&&identity.current.version===origin.version;

@@ -620,6 +620,17 @@ private abstract class AssistantRoutePage(
             it.client != null && it.server == cache.origin && it.generation == cache.generation
         } == true
 
+    init {
+        ui.assistantUpdates = { update ->
+            val affected = when (routeId) {
+                AssistantPlugin.FEED_ROUTE -> update.affects("assistant", "assistant-followup")
+                AssistantPlugin.IDEAS_ROUTE -> update.affects("assistant", "ideas-base", "ideas-content", "ideas-started", "owner-questions")
+                else -> update.affects("assistant", "actions", "memory-results")
+            }
+            if (affected || !update.online) invalidate()
+        }
+    }
+
     protected fun loaded() { loadedAt = SystemClock.elapsedRealtime() }
 
     protected fun invalidate() {
@@ -637,8 +648,10 @@ private abstract class AssistantRoutePage(
     }
 
     override fun onResume() {
+        // Nearby tab switches keep their warm rows. A paused application,
+        // changed revision or stale offline snapshot needs a fresh read.
         val last = loadedAt
-        if (!hasSnapshot || dirty || last == null || SystemClock.elapsedRealtime() - last >= 30_000L) invalidate()
+        if (!hasSnapshot || dirty || last == null || !ui.eventsOnline && SystemClock.elapsedRealtime() - last >= 30_000L) invalidate()
     }
 
     override fun onRefresh(onDone: () -> Unit) {
@@ -677,6 +690,7 @@ private abstract class AssistantRoutePage(
 
     override fun dispose() {
         disposed = true
+        ui.assistantUpdates = null
         refreshDone?.invoke()
         refreshDone = null
         task.close()
@@ -718,7 +732,7 @@ private abstract class AssistantTabPage(
         ui.assistantRevisionChanged = { revision ->
             val changed = previous != null && previous != revision
             previous = revision
-            if (changed) invalidate()
+            if (changed && (!ui.eventsOnline || revision.second != null)) invalidate()
         }
     }
 
@@ -853,7 +867,8 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     private var activityError: Throwable? = null
     private val followupBanner = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
     private val pollHandler = Handler(Looper.getMainLooper())
-    private val pollTick = Runnable { if (valid() && activeActivityId == null && !task.busy) refresh() }
+    private val pollTick = Runnable { if (!ui.eventsOnline && valid() && activeActivityId == null && !task.busy) refresh() }
+    private val midnight = Runnable { if (valid()) invalidate() }
 
     init {
         root.addView(followupBanner, 1)
@@ -874,6 +889,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
     override fun onPause() {
         super.onPause()
         pollHandler.removeCallbacks(pollTick)
+        pollHandler.removeCallbacks(midnight)
         retryingFollowup = false
     }
 
@@ -889,9 +905,12 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
 
     private fun scheduleFollowupPoll(active: Boolean) {
         pollHandler.removeCallbacks(pollTick)
-        if (active && valid() && activeActivityId == null) {
-            pollHandler.postDelayed(pollTick, 5000L)
-        }
+        pollHandler.removeCallbacks(midnight)
+        if (!valid() || activeActivityId != null) return
+        val zone = java.time.ZoneId.systemDefault()
+        val nextDay = java.time.LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant()
+        pollHandler.postDelayed(midnight, (nextDay.toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(1L))
+        if (!ui.eventsOnline) pollHandler.postDelayed(pollTick, if (active) 5000L else 30_000L)
     }
 
     private fun refresh(more: Boolean = false) {
@@ -1279,6 +1298,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
 
     override fun dispose() {
         pollHandler.removeCallbacks(pollTick)
+        pollHandler.removeCallbacks(midnight)
         super.dispose()
     }
 }
@@ -1301,7 +1321,7 @@ private class AssistantIdeasPage(
     override val interactive get() = !commanding && (!reading || snapshot != null)
     private var taskDetail: AssistantTaskView? = null
     private val pollHandler = Handler(Looper.getMainLooper())
-    private val pollTick = Runnable { if (valid() && taskDetail == null && !task.busy) refresh() }
+    private val pollTick = Runnable { if (!ui.eventsOnline && valid() && taskDetail == null && !task.busy) refresh() }
 
     init {
         cache.ideas?.let {
@@ -1357,7 +1377,7 @@ private class AssistantIdeasPage(
     private fun scheduleLivePoll() {
         pollHandler.removeCallbacks(pollTick)
         val hasLive = taskDetail == null && snapshot?.started?.any { it.state in setOf("waiting", "running") } == true
-        if (hasLive && valid()) pollHandler.postDelayed(pollTick, 3000L)
+        if (!ui.eventsOnline && hasLive && valid()) pollHandler.postDelayed(pollTick, 3000L)
     }
 
     private fun <T> withAcceptance(run: AssistantFeedViewModel.() -> T): T = synchronized(acceptanceLock) {
@@ -1738,7 +1758,7 @@ private class AssistantGoalsPage(screen: CentralScreens, parent: ViewGroup, owne
         ui.goalsRevisionChanged = { revision ->
             val previous = latestRevision
             latestRevision = revision
-            if (previous != null && previous != revision) invalidate()
+            if (!ui.eventsOnline && previous != null && previous != revision) invalidate()
         }
         root.addView(tabs)
         root.addView(status)

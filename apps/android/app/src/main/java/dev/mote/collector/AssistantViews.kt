@@ -168,7 +168,10 @@ internal class AssistantTaskView(
     open: (AssistantOpen) -> Unit,
 ) : AssistantPanel(activity, current, open, api.scope) {
     private val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val pollTick = Runnable { if (allowed()) refresh() }
+    private val updates = ForegroundEvents { update ->
+        if (allowed() && (!update.online || update.affects("assistant", "ideas-started", "owner-questions", "actions"))) refresh()
+    }
+    private val pollTick = Runnable { if (!updates.online && allowed()) refresh() }
 
     private fun stopPoll() {
         pollHandler.removeCallbacks(pollTick)
@@ -176,6 +179,7 @@ internal class AssistantTaskView(
 
     override fun refresh() {
         enter()
+        if (allowed()) updates.observe(CentralAccess.resolve(activity))
         stopPoll()
         var task: AssistantTask? = null
         var questions = emptyList<AssistantQuestionLink>()
@@ -208,18 +212,20 @@ internal class AssistantTaskView(
                 label(question.title)
                 button("需要补充") { launch(AssistantOpen.Question(question.id, question.workId, api.scope)) }
             }
-            if (value.state in setOf("waiting", "running")) {
+            if (!updates.online && value.state in setOf("waiting", "running")) {
                 pollHandler.postDelayed(pollTick, 3000L)
             }
         }
     }
 
     override fun pause() {
+        updates.close()
         stopPoll()
         super.pause()
     }
 
     override fun close() {
+        updates.close()
         stopPoll()
         super.close()
     }

@@ -60,12 +60,12 @@ test('PF1 Web entry reads NV2 once, renders before configuration, and invalidate
   });
 
   await t.test('PF1-01 entry reads only the allowlisted first-screen endpoints',()=>{
-   const allowed=[/^\/api\/nav-state$/,/^\/api\/status$/,/^\/api\/devices$/,/^\/api\/features$/,/^\/api\/configuration$/,/^\/api\/plugins(\/|\?|$)/,/^\/api\/sources(\/|\?|$)/,/^\/api\/conversations(\/|\?|$)/,/^\/api\/query-runs(\/|\?|$)/,/^\/api\/operations\/changes\?/,/^\/api\/model-settings(\/|\?|$)/,/^\/api\/model-authorization(\/|\?|$)/,/^\/api\/connectors\/status$/];
+   const allowed=[/^\/api\/events$/,/^\/api\/nav-state$/,/^\/api\/status$/,/^\/api\/devices$/,/^\/api\/features$/,/^\/api\/configuration$/,/^\/api\/plugins(\/|\?|$)/,/^\/api\/sources(\/|\?|$)/,/^\/api\/conversations(\/|\?|$)/,/^\/api\/query-runs(\/|\?|$)/,/^\/api\/operations\/changes\?/,/^\/api\/model-settings(\/|\?|$)/,/^\/api\/model-authorization(\/|\?|$)/,/^\/api\/connectors\/status$/];
    for(const read of reads)assert.ok(allowed.some(pattern=>pattern.test(read.path)),'unexpected first-screen read '+read.path);
    for(const path of ['/api/memories','/api/assistant-cards','/api/assistant/commitments','/api/assistant/matters','/api/library/browse','/api/capture-browser'])assert.equal(reads.filter(read=>read.path===path||read.path.startsWith(path+'?')||read.path.startsWith(path+'/')).length,0,path+' is not a chat entry read');
   });
 
-  await t.test('PF1-02 one visible NV2 tick per 30 seconds is a bodyless 304 without reloading the page',async()=>{
+  await t.test('PF1-02 when SSE is unavailable one visible NV2 tick per 30 seconds is a bodyless 304 without reloading the page',async()=>{
    const mainDetail='/api/conversations/10000000-0000-4000-8000-000000000001';
    const firstStatus=count('/api/status'),firstDevices=count('/api/devices'),firstMain=count('/api/conversations/main'),firstDetail=count(mainDetail),firstNav=count('/api/nav-state');
    assert.ok(firstDetail>0,'chat initially reads the main conversation detail');

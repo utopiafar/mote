@@ -1,3 +1,4 @@
+import {eventsStream,whileDisconnected} from '../../lib/events-stream';
 import React,{useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import type {AssistantTaskRecord,AssistantActionDraft,QueryScope} from '@mote/shared';
 import {FileText} from 'lucide-react';
@@ -47,9 +48,12 @@ export function AssistantTaskResults({api,conversationId,turnId,scope,refresh,re
  useEffect(()=>{
   if(!viewActive)return;
   const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,hidden=typeof document!=='undefined'&&document.hidden;
-  const schedule=(delayMs:number)=>{clearTimeout(timer);timer=undefined;if(!controller.signal.aborted&&(typeof document==='undefined'||!document.hidden))timer=setTimeout(()=>{timer=undefined;void poll();},delayMs);};
+  let fallback=false,reading=false,again=false;
+  const schedule=(delayMs:number)=>{clearTimeout(timer);timer=undefined;if(fallback&&!controller.signal.aborted&&(typeof document==='undefined'||!document.hidden))timer=setTimeout(()=>{timer=undefined;void poll();},delayMs);};
   const poll=async()=>{
    if(controller.signal.aborted)return;
+   if(reading){again=true;return;}
+   reading=true;
    const version=++sequence.current;
    try{
     const next=await read(controller.signal);if(controller.signal.aborted)return;
@@ -57,8 +61,18 @@ export function AssistantTaskResults({api,conversationId,turnId,scope,refresh,re
     schedule(next.some(item=>item.task.state==='waiting'||item.task.state==='running')?2000:15_000);
    }catch{
     if(!controller.signal.aborted){if(sequence.current===version)setSnapshot({api,path,items:[],error:true});schedule(15_000);}
+   }finally{
+    reading=false;
+    if(again&&!hidden){again=false;void poll();}
    }
   };
+  const stopHints=eventsStream(api).onRevision((domains,recovery)=>{
+   if(!hidden&&(recovery||domains.some(domain=>['assistant','ideas-started','query','actions'].includes(domain))))void poll();
+  });
+  const stopFallback=whileDisconnected(api,()=>{
+   fallback=true;schedule(15_000);
+   return ()=>{fallback=false;clearTimeout(timer);};
+  });
   const onVisibility=()=>{
    if(typeof document==='undefined'||hidden===document.hidden)return;
    hidden=document.hidden;
@@ -67,7 +81,7 @@ export function AssistantTaskResults({api,conversationId,turnId,scope,refresh,re
   };
   if(typeof document!=='undefined')document.addEventListener('visibilitychange',onVisibility);
   void poll();
-  return()=>{controller.abort();openRequest.current?.abort();openRequest.current=null;clearTimeout(timer);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisibility);};
+  return()=>{stopHints();stopFallback();controller.abort();openRequest.current?.abort();openRequest.current=null;clearTimeout(timer);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisibility);};
  },[api,path,read,refresh,onFound,viewActive]);
  const open=(taskId:string,ref:string)=>{void (async()=>{
   openRequest.current?.abort();const controller=new AbortController(),version=++sequence.current;openRequest.current=controller;

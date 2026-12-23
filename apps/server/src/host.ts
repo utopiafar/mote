@@ -107,7 +107,7 @@ import {openReadLanes,responseReadFences} from './read-lanes.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
-import {CLIMATE_MAP_REVISION} from './projection-revisions.js';
+import {ACTIONS_REVISION,CLIMATE_MAP_REVISION,PLUGIN_BUILDS_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
@@ -216,7 +216,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Load the interactive read modules in parallel with host assembly. A cold
   // request still goes through the runner, including after an idle restart.
   void interactiveWorker?.run({type:'ping',preload:true}).catch(()=>{});
-  resources.defer(configService.onChange(()=>{invalidation.bumpAuthority('config');}));
+  const pagePins=()=>JSON.stringify(configService.current(uiConfigDomain).pinnedPages);
+  const actionPolicy=()=>JSON.stringify(configService.current(actionsConfigDomain));
+  let pinned=pagePins(),policy=actionPolicy();
+  resources.defer(configService.onChange(()=>{
+    const next=pagePins();
+    if(next!==pinned){pinned=next;invalidation.bumpProjection(PLUGIN_BUILDS_REVISION);}
+    const nextPolicy=actionPolicy();
+    if(nextPolicy!==policy){policy=nextPolicy;invalidation.bumpProjection(ACTIONS_REVISION);}
+    invalidation.bumpAuthority('config');
+  }));
   const config=configService.current(serverConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
   const readFeatureInventory=()=>{
     const snapshot=foundation.pluginHost.snapshot();
@@ -1025,6 +1034,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   const factStream=new FactStreamReader(store,{getExcludedSourceIds});
   const insightCordisServices=await installInsightCordisHostServices(backendContext,{
+    pagesChanged:()=>{if(!serverLifecycle.isClosing())invalidation.bumpProjection(PLUGIN_BUILDS_REVISION);},
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
     ingest:{
       submitCapture:async input=>{

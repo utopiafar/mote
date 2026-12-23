@@ -147,6 +147,21 @@ internal class CentralClient(
             }
         }
     }
+    fun streamProjections(receive: (Set<String>) -> Unit) {
+        checkActive()
+        SyncHttpClient.newCall("GET", destination("/api/events"),
+            mapOf("Authorization" to "Bearer $token", "Accept" to "text/event-stream"),
+            readTimeoutMs = 75_000, callTimeoutMs = 0).execute().use { response ->
+            checkActive()
+            if (!response.isSuccessful) fail(response.code, response.failureBody())
+            check(response.header("Content-Type")?.substringBefore(';')?.trim().equals("text/event-stream", true))
+            readProjectionStream(checkNotNull(response.body).source()) { domains ->
+                checkActive()
+                receive(domains)
+            }
+        }
+    }
+
     fun streamQueryRun(
         runId: String,
         cancelled: () -> Boolean = { false },

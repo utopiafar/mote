@@ -45,8 +45,8 @@ test('Actions keeps list/detail 15s reads, pauses hidden timers for 60s and coal
  assert.equal(remote.count('/api/actions?cursor=0'),2);assert.equal(remote.count('/api/actions/'+id),2);assert.equal(remote.feed(),feedBefore,'feed GET is counted separately and also pauses while hidden');
  await visibility(false);assert.equal(remote.count('/api/actions?cursor=0'),3,'foreground fresh list');assert.equal(remote.count('/api/actions/'+id),3,'foreground fresh exact detail');
  await act(async()=>{w.dispatchEvent(new w.Event('focus'));d.dispatchEvent(new w.Event('visibilitychange'));await turn();});assert.equal(remote.count('/api/actions?cursor=0'),3,'paired/duplicate foreground notifications do not duplicate reads');
- await advance(60000);assert.equal(remote.count('/api/actions?cursor=0'),7);assert.equal(remote.count('/api/actions/'+id),7);assert.equal(remote.feed()-feedBefore,40);
- t.diagnostic('initial list/detail 1/1; visible15s +1/+1 and feed +10; hidden60000ms timer GET 0/0 and feed0; foreground +1/+1; visible60000ms +4/+4 and feed+40');
+ await advance(60000);assert.equal(remote.count('/api/actions?cursor=0'),7);assert.equal(remote.count('/api/actions/'+id),7);assert.equal(remote.feed()-feedBefore,13,'after 30 quiet seconds the disconnected cursor backs off to 15s');
+ t.diagnostic('initial list/detail 1/1; visible15s +1/+1 and feed +10; hidden60000ms timer GET 0/0 and feed0; foreground +1/+1; visible60000ms +4/+4 and feed+13');
 });
 
 test('visible idle fallback discovers remote analysis, and workflow hints still refresh the current list',async t=>{

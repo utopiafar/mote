@@ -45,13 +45,26 @@ const unavailable=()=>new StoreError('Devices source is unavailable',503);
 // Android sends an independent heartbeat every 15 minutes, even when its
 // configured upload interval is shorter. Allow two expected intervals before
 // reporting a lack of contact; upload receipts also advance lastSeenAt.
-export function deviceContactLost(device:DeviceRecord,now:number):boolean{
+function contactDeadline(device:DeviceRecord):number{
   const sync=device.sync;
-  if(!sync||sync.mode==='manual')return false;
+  if(!sync||sync.mode==='manual')return Infinity;
   const lastSeen=Date.parse(device.lastSeenAt);
   const heartbeatMinutes=15;
   const expectedMinutes=sync.mode==='realtime'?heartbeatMinutes:Math.max(heartbeatMinutes,sync.intervalMinutes);
-  return Number.isFinite(lastSeen)&&now-lastSeen>expectedMinutes*2*60_000;
+  return Number.isFinite(lastSeen)?lastSeen+expectedMinutes*2*60_000+1:Infinity;
+}
+
+export function deviceContactLost(device:DeviceRecord,now:number):boolean{
+  return now>=contactDeadline(device);
+}
+
+export function nextDeviceContactChange(devices:readonly DeviceRecord[],now:number){
+  let next=Infinity;
+  for(const device of devices){
+    const deadline=contactDeadline(device);
+    if(deadline>now)next=Math.min(next,deadline);
+  }
+  return Number.isFinite(next)?next:undefined;
 }
 
 /** Owns the devices HTTP contribution. Heartbeats are writes and stop at quiesce;
@@ -93,7 +106,7 @@ export function createDevicesSource(options:DeviceSourceOptions,dependencies:Dev
       const requestPin=pin(request);reading();
       const items=devices.devices(),now=Date.now();
       reading();authority.requests.assertCurrent(requestPin);
-      return sendConditionalJson(request,reply,{items,disconnectedDeviceIds:items.filter(device=>deviceContactLost(device,now)).map(device=>device.deviceId)});
+      return sendConditionalJson(request,reply,{items,nextRefreshAt:nextDeviceContactChange(items,now),disconnectedDeviceIds:items.filter(device=>deviceContactLost(device,now)).map(device=>device.deviceId)});
     });
     // Owner-only through the host's default-deny collector allowlist. This module
     // never loosens it: no collector/MCP route is registered for first data.

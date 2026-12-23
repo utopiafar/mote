@@ -56,7 +56,20 @@ class CalendarActionsActivity : MoteActivity() {
     private lateinit var calendarScroll: ScrollView
     private lateinit var tabs: NativeSectionTabs
     private val handler = Handler(Looper.getMainLooper())
-    private val poll = object : Runnable { override fun run() { if (selectedTab=="calendar"&&!task.busy) refresh(); if(selectedTab=="calendar")handler.postDelayed(this, 20000) } }
+    private val updates: ForegroundEvents = ForegroundEvents { update ->
+        if (!update.online || update.affects("actions")) {
+            handler.removeCallbacks(poll)
+            handler.postDelayed(poll, if (update.online) 0L else 20_000L)
+        } else if (update.domains.isEmpty()) handler.removeCallbacks(poll)
+    }
+    private val poll = object : Runnable {
+        override fun run() {
+            if (!active || selectedTab != "calendar") return
+            if (task.busy) { handler.postDelayed(this, 250); return }
+            refresh()
+            if (!updates.online) handler.postDelayed(this, 20_000)
+        }
+    }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state); window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE); task = UiTask(this)
         restoredTodoDraft=lastNonConfigurationInstance as? NativeTodoDraft
@@ -91,6 +104,7 @@ class CalendarActionsActivity : MoteActivity() {
         selectedTab=next;tabs.select(next);handler.removeCallbacks(poll)
         calendarScroll.visibility=if(next=="calendar")View.VISIBLE else View.GONE
         if(next=="todos"){
+            updates.close()
             val access=CentralAccess.resolve(this);val identity=access.server to access.generation
             if(todoIdentity!=null&&todoIdentity!=identity){todoContent?.let { it.close();tabHost.removeView(it.root) };todoContent=null;todoState=null;restoredTodoDraft=null}
             todoIdentity=identity
@@ -98,7 +112,9 @@ class CalendarActionsActivity : MoteActivity() {
             todos.root.visibility=View.VISIBLE;if(active)todos.resume()
         }else{
             todoContent?.root?.visibility=View.GONE;todoContent?.pause()
-            if(!task.busy)refresh();if(active)handler.postDelayed(poll,20000)
+            if (active) updates.observe(CentralAccess.resolve(this))
+            if (!task.busy) refresh()
+            if (active && !updates.online) handler.postDelayed(poll, 20_000)
         }
     }
     private fun navigateBack(){if(selectedTab=="todos"&&todoContent?.backWithinPage()==true)return;finish()}
@@ -107,7 +123,7 @@ class CalendarActionsActivity : MoteActivity() {
     override fun onSaveInstanceState(state:Bundle){state.putString("actionTab",selectedTab);state.putString("focusActionId",focusActionId);state.putLong("calendarCursor",cursor);state.putBundle("todoContent",Bundle().also { todoContent?.saveState(it) ?: todoState?.let(it::putAll) });super.onSaveInstanceState(state)}
     override fun onResume(){super.onResume();active=true;selectTab(selectedTab)}
     @Deprecated("In-memory generated owner draft") override fun onRetainNonConfigurationInstance():Any?=todoContent?.retainTodoDraft() ?: restoredTodoDraft
-    override fun onPause(){active=false;handler.removeCallbacks(poll);todoContent?.pause();super.onPause()}
+    override fun onPause(){active=false;updates.close();handler.removeCallbacks(poll);todoContent?.pause();super.onPause()}
     override fun onDestroy(){calendarDialogs.toList().forEach{it.dismiss()};calendarDialogs.clear();todoContent?.close();super.onDestroy()}
     @Deprecated("Native document picker") override fun onActivityResult(request:Int,result:Int,data:Intent?){super.onActivityResult(request,result,data);todoContent?.activityResult(request,result,data)}
     private fun text(parent: LinearLayout, value: String, size: Float = MoteTheme.fontBody.toFloat()) = TextView(this).apply { text = value; MoteUi.type(this, if (size >= 20f) MoteTheme.fontSection else size.toInt(), medium = size >= 20f); MoteUi.textColor(this, NativeColorRole.INK); setPadding(0, moteDp(MoteTheme.spaceInline), 0, moteDp(MoteTheme.spaceInline)); setTextIsSelectable(true) }.also(parent::addView)

@@ -235,10 +235,10 @@ for(const change of ['last-segment','source-disabled'] as const)test(`retrying a
   const batch=f.batch.submit({operationId:'workflow:'+randomUUID(),requestId:randomUUID(),items:[{question:'Review every generated recording segment',evidenceIds:ids}]},manual(f.node));
   await until(()=>f.batch.progress(batch.id).items[0].state==='blocked');
   assert.equal(f.batch.progress(batch.id).items[0].error,'model_not_configured');
-  if(change==='last-segment')f.node.store.db.prepare('UPDATE file_chunks SET text=? WHERE id=?').run('Generated replacement of the final exact segment',ids.at(-1)!);
+  if(change==='last-segment')f.node.store.db.prepare('UPDATE item_chunks SET text=? WHERE id=?').run('Generated replacement of the final exact segment',ids.at(-1)!);
   else f.node.sources.update(sourceId,{enabled:false});
   f.batch.retry(batch.id);
-  await until(()=>f.batch.progress(batch.id).items[0].state==='stale');
+  await until(()=>f.batch.progress(batch.id).items[0].state==='superseded');
   const step=f.batch.progress(batch.id).items[0];
   assert.equal(step.error,'input_changed');assert.equal(step.attempts,0);assert.equal(calls,0);
   assert.equal(f.batch.progress(batch.id).task.state,'stale');

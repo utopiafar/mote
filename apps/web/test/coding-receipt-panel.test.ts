@@ -40,6 +40,7 @@ async function fixture(t:import('node:test').TestContext,capabilities:FeatureCap
     const path=String(input);
     reads.push(path);
     requests.push({path,headers:new Headers(init?.headers),signal:init?.signal});
+    if(path==='/api/events')return new Response(null,{status:503});
     if(path==='/api/features')return Response.json(currentInventory);
     if(path===uploadsPath)return Response.json(uploadStatus===200?uploads:{message:'Generated receipt read failed'},{status:uploadStatus});
     throw new Error('Unexpected generated fixture read '+path);
@@ -149,7 +150,7 @@ for(const locale of ['en','zh-CN'] as const)test('Coding receipts render zero, o
     assert.equal(status(),locale==='en'?scenario.en:scenario.zh);
     assert.deepEqual(f.reads.slice(before),[uploadsPath],'each refresh reads the shared summary/detail resource once');
   }
-  assert.deepEqual(f.reads,['/api/features',...scenarios.map(()=>uploadsPath)]);
+  assert.deepEqual(f.reads,['/api/events','/api/features',...scenarios.map(()=>uploadsPath)]);
   for(const request of f.requests){
     assert.equal(request.headers.get('Accept-Language'),locale);
     assert.equal(request.headers.get('Authorization'),'Bearer generated-receipt-token');
@@ -183,5 +184,5 @@ for(const locale of ['en','zh-CN'] as const)test('Coding receipt request failure
   await f.refreshUploads();
   assert.equal(status(),locale==='en'?'Current page · Sources: 2 · Received increments: 5 · Published conversations: 2':'当前页 2 个来源 · 已接收 5 条增量 · 已发布 2 份会话');
   assert.equal(f.d.querySelector('.coding-uploads [role="alert"]'),null);
-  assert.deepEqual(f.reads,['/api/features',uploadsPath,uploadsPath,uploadsPath]);
+  assert.deepEqual(f.reads,['/api/events','/api/features',uploadsPath,uploadsPath,uploadsPath]);
 });

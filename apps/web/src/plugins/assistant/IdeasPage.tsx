@@ -34,10 +34,10 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   const [busy,setBusy]=useState<string|null>(null);
   const [commandError,setCommandError]=useState('');
   const [reprocessNotice,setReprocessNotice]=useState('');
-  const [pollMs,setPollMs]=useState<number|undefined>(undefined);
+  const [pollMs,setPollMs]=useState(30_000);
   const nav=useContext(NavStateContext);
   const revision=nav?`${nav.revisions.cards}:${nav.badges.ideas??''}`:undefined;
-  const read=useResource<IdeasView>(api,ideaPath,pollMs,revision);
+  const read=useResource<IdeasView>(api,ideaPath,pollMs,resources(api).isNavManaged?undefined:revision);
   useForegroundResources(api,[ideaPath]);
   const view=read.error===undefined?read.data:undefined;
   const loading=read.loading&&read.data===undefined;
@@ -47,7 +47,7 @@ export function IdeasPage({api,refresh,onOpen=doNothing}:{api:Api;refresh:()=>vo
   const reprocessRead=useResource<OwnerIdentityReprocessCandidates>(api,view&&!identityNotice?'/api/owner-identity/reprocess-candidates':null);
   const reprocessCandidates=reprocessRead.error===undefined?reprocessRead.data:undefined;
   const hasLiveStarted=started.some(item=>item.state==='waiting'||item.state==='running');
-  useEffect(()=>{setPollMs(hasLiveStarted?3000:undefined);},[hasLiveStarted]);
+  useEffect(()=>{setPollMs(hasLiveStarted?3000:30_000);},[hasLiveStarted]);
   const counts={all:mine.length+yours.length+started.length,yours:yours.length,mine:mine.length,started:started.length};
 
   const afterCommand=()=>{

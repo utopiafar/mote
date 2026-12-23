@@ -1,5 +1,5 @@
 import {constants,DatabaseSync,type StatementSync} from 'node:sqlite';
-import {StoreError} from './evidence-store.js';
+import {StoreError} from './store-error.js';
 
 const MAX_CACHED_STATEMENTS=512;
 const MAX_CACHED_SQL_LENGTH=8192;

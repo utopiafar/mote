@@ -7,6 +7,7 @@ import type {OwnerBrowseMaterialPreview} from './plugins/library/owner-library-b
 import {materialKind} from './material-presentation';
 import {materialTextExcerpt,type MaterialExcerpt} from './material-preview-text';
 import {sourceMaterialExcerpt} from './material-source-preview';
+import {whileDisconnected} from './lib/events-stream';
 import {FEATURE_INVENTORY_POLL_MS,resources,type Resource,type ResourceSnapshot} from './resource-cache';
 import {useViewActive} from './view-activity';
 
@@ -376,7 +377,7 @@ class MaterialPreviewCache {
       try{
         this.#inventory.invalidate();
         this.#unsubscribeInventory=this.#inventory.subscribe(this.#entriesChanged);
-        this.#inventoryPoller=this.#inventory.poll(FEATURE_INVENTORY_POLL_MS);
+        this.#inventoryPoller=whileDisconnected(this.api,()=>this.#inventory!.poll(FEATURE_INVENTORY_POLL_MS));
       }finally{this.#inventoryAttaching=false;}
       this.#entriesChanged();
     }

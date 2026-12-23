@@ -66,10 +66,13 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
     }
     private fun load() {
         close(); screens.clearBack(); val control = api; val rawClient = screens.client
+        val readPages = !memoryOnly
         ui.work(MoteI18n.text("正在读取…"), {
             runCatching {
                 val inv = control.inventory()
-                val pages = runCatching { CentralPluginPagesSnapshot.parse(rawClient.get("/api/ui/plugin-pages")) }.getOrNull()
+                val pages = if (readPages) runCatching {
+                    CentralPluginPagesSnapshot.parse(rawClient.get("/api/ui/plugin-pages"))
+                }.getOrNull() else null
                 val mem = if (tab == "memory") control.binding() else null
                 Triple(inv, pages, mem)
             }
@@ -131,11 +134,12 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
     }
     private fun schedulePoll() {
         val active = inventory?.packages?.any { it.state == "installing" } == true || binding?.admission?.optString("state") in setOf("draining", "stopping") || binding?.preparation?.optString("state") in setOf("waiting", "running")
-        if (memoryOnly && !active) return
-        // Keep an idle installed list current without rebuilding unchanged controls.
+        if (memoryOnly && !active || ui.eventsOnline && !(memoryOnly && active)) return
+        // Memory preparation has no build notification for each progress step.
         val revision = ui.navigationRevision
         val next = Runnable {
             if (ui.isDestroyed || ui.isFinishing || revision != ui.navigationRevision) { close(); return@Runnable }
+            if (ui.eventsOnline && !memoryOnly) return@Runnable
             if (ui.isWorking) { schedulePoll(); return@Runnable }
             if (memoryOnly) { load(); return@Runnable }
             val control = api
@@ -148,7 +152,7 @@ internal class PluginCenterPlugin(private val screens: CentralScreens, private v
                 }.onFailure { readFailure(it) }
             }
         }
-        poll = next; handler.postDelayed(next, 3000)
+        poll = next; handler.postDelayed(next, if (active) 3000L else 30_000L)
     }
     private fun installed() {
         val data = inventory ?: return

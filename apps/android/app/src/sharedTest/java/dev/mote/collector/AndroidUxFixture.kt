@@ -29,6 +29,7 @@ internal class AndroidUxFixture : AutoCloseable {
     val failures = ConcurrentHashMap<String, Int>()
     @Volatile var revision = "first"
     @Volatile var hold: Hold? = null
+    @Volatile var onEvents: ((Socket) -> Unit)? = null
     @Volatile private var error: Throwable? = null
 
     class Hold(val path: String) : AutoCloseable {
@@ -72,6 +73,7 @@ internal class AndroidUxFixture : AutoCloseable {
         }
         input.readFully(ByteArray(size))
         requests += path
+        if (path == "/api/events") onEvents?.let { return it(socket) }
         val code = failures[path] ?: 200
         val response = if (code == 200) response(path, versions[path] ?: 1) else JSONObject().put("code", "scope_denied")
         hold?.takeIf { it.path == path }?.let {
@@ -117,8 +119,9 @@ internal class AndroidUxFixture : AutoCloseable {
             "/api/capture-browser/$ID" -> capture()
             "/api/library/source-view" -> page().put("matches", JSONArray())
             "/api/connections/self" -> JSONObject().put("credential", JSONObject().put("scope", "owner"))
+            "/api/ui/plugin-pages" -> JSONObject().put("schemaVersion", 1).put("revision", version).put("pages", JSONArray())
             "/api/nav-state" -> JSONObject().put("badges", JSONObject().put("ideas", 1))
-                .put("revisions", JSONObject().put("cards", revision).put("matters", revision).put("library", revision))
+                .put("revisions", JSONObject().put("cards", revision).put("matters", revision).put("library", revision).put("plugins", "1"))
             "/api/conversations/main" -> JSONObject().put("id", ID)
             CHAT -> JSONObject().put("id", ID).put("turns", JSONArray().put(JSONObject()
                 .put("id", ID).put("question", "Chat $version").put("createdAt", TIME).put("status", "completed")))

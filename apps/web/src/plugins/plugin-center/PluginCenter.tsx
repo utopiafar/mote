@@ -9,7 +9,6 @@ import {containDialogFocus} from '../../dialog-focus';
 import {resources} from '../../resource-cache';
 import {operationFeed} from '../work/operation-feed';
 import {useForegroundResources} from '../../useForegroundResources';
-import {useEventsStream} from '../../lib/events-stream';
 import {confirmNavigation,useUnsavedChanges} from '../../unsaved';
 import {useResource} from '../../useResource';
 import {blockerLabel,buildObservedLabel,buildSelectionLabel,capabilityLabel,hasRequiresBuild,instanceObservedLabel,memoryAdmissionLabel,moduleLabel,packageObservedLabel,packageStateLabel} from './plugin-center-presentation';
@@ -77,7 +76,6 @@ function BuildStatus({builds}:{builds:PluginBuildView[]}){
 }
 
 export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPage:(page:Page)=>void;viewScope?:string;mode?:'plugins'|'memory'}){
- const eventsStatus=useEventsStream(api);
  const [pollMs,setPollMs]=useState(PLUGIN_POLL_IDLE_MS);
  const pluginResource=useResource<PluginCenterView>(api,pluginsPath,pollMs),buildResource=useResource<PluginBuildView[]>(api,buildsPath,pollMs),bindingResource=useResource<MemoryBindingView>(api,bindingPath,pollMs);
  const authorization=useResource<{authorization:{revision:number;state:'off'|'on'}}>(api,'/api/model-authorization',pollMs);
@@ -91,9 +89,9 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
   const admission=binding?.admission;
   const activeAdmission=Boolean(admission&&(admission.queued>0||admission.running>0||admission.checkpointed>0||admission.resultUnknown>0||admission.state==='draining'||admission.state==='stopping'));
   const hasError=[pluginResource.error,buildResource.error,bindingResource.error,authorization.error].some(cause=>cause!==undefined);
-  const next=eventsStatus==='online'?60_000:busy||transitioningBuilds||activeAdmission?PLUGIN_POLL_ACTIVE_MS:hasError?PLUGIN_POLL_ERROR_MS:PLUGIN_POLL_IDLE_MS;
+  const next=busy||transitioningBuilds||activeAdmission?PLUGIN_POLL_ACTIVE_MS:hasError?PLUGIN_POLL_ERROR_MS:PLUGIN_POLL_IDLE_MS;
   setPollMs(current=>current===next?current:next);
- },[busy,builds,binding,eventsStatus,pluginResource.error,buildResource.error,bindingResource.error,authorization.error]);
+ },[busy,builds,binding,pluginResource.error,buildResource.error,bindingResource.error,authorization.error]);
  const tab=mode==='memory'?'memory':selectedTab;
  const [showInventory,setShowInventory]=useState(false),[rhythmOpened,setRhythmOpened]=useState(false),[showGithubInstall,setShowGithubInstall]=useState(false);
  const catalogGroups:readonly {id:PluginCatalogGroup;label:string}[]=[
