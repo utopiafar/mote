@@ -1,4 +1,6 @@
 import {testScope} from './fixtures/plugin-scope.js';
+import {randomUUID} from 'node:crypto';
+import {authorizeFixtureModels} from './fixtures/model-authorization.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import {readAgentCredential} from './login-fixture.js';
 import {test} from 'node:test';
@@ -35,7 +37,7 @@ async function fixture(t:any){
  let processing=new FileProcessing(testScope(t),files,provider,undefined,options);await processing.runtime.ready;
  const initial=processing.view();for(const profile of initial.policy.profiles)if(profile.processorId==='audio.local-dialogue')profile.processorId='fixture.dialogue';processing.update({revision:initial.revision,settings:initial.settings,policy:initial.policy});
  const save=(policy:any=processing.view().policy,settings:any={})=>processing.update({revision:processing.view().revision,settings:{...processing.view().settings,enabled:true,...settings},policy});
- async function upload(name:string,mime='audio/wav',sourceId='phone',layer:'original'|'reference'='original',revision='1',previousRevision:string|null=null){const bytes=Buffer.from('Generated fixture '+name),manifest:FileRevision={sourceId,previousRevision,item:{externalId:name,revision,observedAt:new Date().toISOString(),title:name,kind:'file',layer,text:'',mimeType:mime,deleted:false},relativePath:name,sizeBytes:bytes.length,...(layer==='original'?{sha256:sha256(bytes)}:{})};if(layer==='reference')return (await files.revision(manifest,()=>{})).id;const session=files.begin(manifest,()=>{});files.part(session.uploadId,0,bytes,()=>{});return (await files.commit(session.uploadId,()=>{})).id;}
+ async function upload(name:string,mime='audio/wav',sourceId='phone',layer:'original'|'reference'='original',revision='1',previousRevision:string|null=null,processingProfileId?:string){const bytes=Buffer.from('Generated fixture '+name),manifest:FileRevision={sourceId,previousRevision,processingProfileId,item:{externalId:name,revision,observedAt:new Date().toISOString(),title:name,kind:'file',layer,text:'',mimeType:mime,deleted:false},relativePath:name,sizeBytes:bytes.length,...(layer==='original'?{sha256:sha256(bytes)}:{})};if(layer==='reference')return (await files.revision(manifest,()=>{})).id;const session=files.begin(manifest,()=>{});files.part(session.uploadId,0,bytes,()=>{});return (await files.commit(session.uploadId,()=>{})).id;}
  t.after(async()=>{await processing.close();store.close();rmSync(dir,{force:true,recursive:true});});
  return {dir,store,files,calls,analyses,save,upload,holdAnalysis(wait:()=>Promise<void>){waitAnalysis=wait;},get processing(){return processing;},async restart(){const configuration=processing.configurationSnapshot();await processing.close();processing=new FileProcessing(testScope(t),files,provider,undefined,{...options,configuration});await processing.runtime.ready;}};
 }
@@ -129,6 +131,42 @@ test('local completed files use their original model service for reviews after r
  const serviceChanged=f.processing.view().policy;serviceChanged.services.find(s=>s.id==='llm')!.endpoint='http://127.0.0.1:8801/v1';f.save(serviceChanged);await assert.rejects(f.processing.analyze(id,f.files.chunks(id),'review'),{statusCode:409});
 });
 
+test('owner file reviews deliver only the selected evidence and reject excluded or revoked inputs',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'mote-owner-review-')),token='generated-owner-'+randomUUID(),headers={authorization:'Bearer '+token};
+ const calls:string[][]=[];let beforeReturn:(()=>void)|undefined;
+ const node=await buildApp({...fixtureConfig(dir),privateCredential:{token,tokenPath:'fixture'},model:'generated'},{
+  backgroundWorker:false,createModelAgent:async(_settings,reader,host)=>({configured:true,async close(){},query:input=>host!.runModel!(async()=>{
+   assert.equal(node.modelAuthorization.currentKind,'manual');
+   assert.ok(input.evidenceIds?.length);
+   const records=await reader.evidence({ids:input.evidenceIds!});
+   calls.push(records.map(record=>record.id));
+   assert.ok(records.some(record=>record.ocrText.includes('synthetic term')));
+   beforeReturn?.();
+   return {answer:JSON.stringify(records.length===1?{suggestions:[]}:{calendarId:null,confidence:'low',reason:'Uncertain',alternatives:[]}),citations:[],trace:[],runId:randomUUID()};
+  },input.signal)}),
+ });
+ t.after(async()=>{await node.app.close();rmSync(dir,{recursive:true,force:true});});
+ const sourceId='generated-file',calendarId='generated-calendar',observedAt=new Date().toISOString();
+ node.sources.register({id:sourceId,name:'Files',kind:'upload',platform:'import',deviceId:'fixture',retention:'archive'});
+ node.sources.register({id:calendarId,name:'Calendar',kind:'custom',platform:'import',deviceId:'fixture',retention:'snapshot'});
+ const event=await node.sources.upsert(calendarId,{externalId:'event',revision:'1',observedAt,title:'Synthetic interview',kind:'calendar',layer:'snapshot',text:'Synthetic event',calendar:{start:observedAt,end:new Date(Date.now()+60000).toISOString(),allDay:false,timeZone:'UTC',status:'confirmed'}});
+ const bytes=Buffer.from('A synthetic term'),{uploadId}=node.files.begin({sourceId,previousRevision:null,item:{externalId:'notes',revision:'1',observedAt,title:'notes.md',kind:'file',layer:'original',text:'',mimeType:'text/markdown',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+ node.files.part(uploadId,0,bytes,()=>{});const {id}=await node.files.commit(uploadId,()=>{});
+ await authorizeFixtureModels(node);await node.processing.tick();
+ const chunks=node.files.chunks(id),url='/api/files/'+id+'/reviews';
+ assert.equal(chunks.length,1);
+ const propose=(kind:string)=>node.app.inject({method:'POST',url,headers,payload:{kind}});
+ const terms=await propose('terms');assert.equal(terms.statusCode,200,terms.body);assert.equal(terms.json().status,'proposed');assert.deepEqual(terms.json().suggestions,[]);
+ const calendar=await propose('calendar');assert.equal(calendar.statusCode,200,calendar.body);assert.equal(calendar.json().calendarId,null);
+ assert.deepEqual(calls,[[chunks[0].id],[chunks[0].id,event.id,id]]);
+ const exclude=(excludedSourceIds:string[])=>node.modelAuthorization.command({action:'exclude',revision:node.modelAuthorization.view().revision,operationId:randomUUID(),excludedSourceIds});
+ exclude([calendarId]);assert.equal((await propose('calendar')).statusCode,403);
+ exclude([sourceId]);assert.equal((await propose('terms')).statusCode,403);assert.equal(calls.length,2);
+ exclude([]);beforeReturn=()=>{exclude([calendarId]);};
+ assert.equal((await propose('calendar')).statusCode,403);assert.equal(calls.length,3);
+ assert.equal((await node.app.inject({url,headers})).json().items.length,2,'no proposal committed after revocation');
+});
+
 test('profile-specific summary uses its chosen model and no unrelated credentials',async t=>{
  const f=await fixture(t),p=customPolicy(f);p.services.push({id:'model-api',kind:'model',name:'Profile cloud model',endpoint:'https://example.test/v1',execution:'remote',model:'generated-cloud-model',apiKey:'generated-model-key'});const profile=p.profiles.find(p=>p.id==='four')!;profile.modelServiceId='model-api';profile.summarize=true;f.save(p);
  const id=await f.upload('summary.wav');await f.processing.tick();assert.equal(f.files.detail(id).job.summary_state,'succeeded');assert.equal(f.analyses[0].settings.analysisModel.model,'generated-cloud-model');assert.equal(f.analyses[0].settings.analysisModel.apiKey,'generated-model-key');
@@ -212,4 +250,48 @@ test('local text extraction supports either model service without entering the d
  assert.ok(f.files.detail(id).artifacts.every((artifact:any)=>!['dialogue','diarization','transcript'].includes(artifact.kind)));
  const invalid=f.processing.view().policy;invalid.services.push({id:'remote-model',name:'Remote',kind:'model',execution:'remote',endpoint:'https://example.test/v1',model:'generated-remote'});invalid.profiles.find(p=>p.id==='text-analysis')!.modelServiceId='remote-model';
  f.save(invalid);const remote=await f.upload('remote.txt','text/plain');await f.processing.tick();assert.equal(f.files.detail(remote).job.summary_state,'succeeded');assert.equal(f.analyses.at(-1).settings.analysisModel.model,'generated-remote');
+});
+
+test('item profile wins over MIME and source on admission, preview, processing and retry',async t=>{
+ const f=await fixture(t);
+ f.save(customPolicy(f));
+ const explicit=(name:string,mime:string,profile:string)=>f.upload(name,mime,'phone','original','1',null,profile);
+ await assert.rejects(explicit('missing.txt','text/plain','missing'),{statusCode:409});
+ await assert.rejects(explicit('wrong.txt','text/plain','four'),{statusCode:400});
+ const archived=await explicit('private.txt','text/plain','archive'),plain=await f.upload('normal.txt','text/plain'),audio=await explicit('two.wav','audio/wav','two');
+ await f.processing.tick();
+ assert.equal(f.files.detail(archived).job.state,'skipped');
+ assert.equal(f.files.detail(archived).job.error,'archive_only');
+ assert.deepEqual(f.files.chunks(archived),[]);
+ assert.equal(Buffer.concat([...f.files.bytes(archived)]).toString(),'Generated fixture private.txt');
+ assert.ok(f.files.chunks(plain)[0].ocrText.includes('normal.txt'));
+ assert.equal(f.processing.explain(archived).applied?.profile.id,'archive');
+ const snapshots=f.processing.explain(archived).snapshots;
+ assert.ok(snapshots.length>0&&snapshots.every((s:any)=>s.processorId==='archive'&&s.profileId==='archive'));
+ assert.deepEqual(f.calls.map(call=>call.parameters?.speakerCount),[2]);
+ const preview=f.processing.preview({revision:f.processing.view().revision,scope:{kind:'selection',sourceIds:['phone']}});
+ assert.equal(preview.skipped,1);
+ assert.equal(preview.items.find(item=>item.id===audio)?.rule.profileId,'two');
+ await f.restart();
+ f.processing.retry(archived);await f.processing.tick();
+ assert.deepEqual(f.files.chunks(archived),[]);
+ assert.equal(f.processing.explain(archived).current.profile.id,'archive');
+ assert.equal(f.calls.length,1);
+});
+
+test('removing an explicit profile blocks just that queued file until the profile is restored',async t=>{
+ const f=await fixture(t),policy=customPolicy(f);
+ f.save(policy);
+ const id=await f.upload('pinned.wav','audio/wav','phone','original','1',null,'two');
+ const changed=structuredClone(policy);
+ changed.profiles=changed.profiles.filter(profile=>profile.id!=='two');
+ changed.rules.find(rule=>rule.type==='audio/*')!.profileId='four';
+ f.save(changed);
+ const text=await f.upload('independent.txt','text/plain');
+ await f.processing.tick();
+ assert.equal(f.files.detail(id).job.error,'processor_not_configured');
+ assert.equal(f.calls.length,0);
+ assert.equal(f.files.detail(text).job.state,'succeeded');
+ f.save(policy);await f.processing.tick();
+ assert.deepEqual(f.calls.map(call=>call.parameters?.speakerCount),[2]);
 });

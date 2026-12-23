@@ -1008,3 +1008,24 @@ test('per-capture OCR reads use the composite perception index and schema re-ins
  perceptionSchema(f.store.db);
  assert.equal(f.store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='item_outputs_item'").get()!.name,'item_outputs_item');
 });
+
+test('first Central screenshot OCR publishes to capture FTS and changed OCR replaces the previous text',async t=>{
+ const f=await fixture(t),id=await f.screen(),db=f.store.db;
+ let text='GeneratedFirstOCR 鲸帆';
+ f.processing.runtime.registry.get('image.http').process=async()=>({durationMs:0,segments:[{startMs:0,endMs:0,text}]});
+ const matches=(term:string)=>db.prepare("SELECT rowid FROM items_fts WHERE kind='capture' AND item_id=? AND items_fts MATCH ?").all(id,term);
+ await f.images.tick();
+ assert.equal(f.store.evidence([id])[0].ocrText,text);
+ const initial=matches('GeneratedFirstOCR');
+ assert.equal(initial.length,1);
+ assert.equal(db.prepare("SELECT COUNT(*) AS n FROM changes WHERE id=? AND operation='supersede'").get(id)?.n,0,'first publication keeps the new context segments');
+ for(const query of ['鲸帆','GeneratedFirstOCR'])assert.ok(f.store.search({query}).some(row=>row.id===id));
+ f.images.retry(id,true,true);await f.images.tick();
+ assert.deepEqual(matches('GeneratedFirstOCR'),initial);
+ text='GeneratedRevisedOCR';
+ f.images.retry(id,true,true);await f.images.tick();
+ assert.equal(matches('GeneratedFirstOCR').length,0);
+ assert.equal(matches(text).length,1);
+ f.store.forget(id);
+ assert.equal(matches(text).length,0);
+});

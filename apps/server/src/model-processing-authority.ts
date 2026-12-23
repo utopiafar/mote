@@ -4,7 +4,8 @@ import type {ModelConnection} from './background-model-authorization.js';
  * work; neither a processor nor a public request can turn them into a grant. */
 export type ModelProcessingRequest={
  operationId:string;captureId:string;ownerIntentId?:string;
- stage:'asr'|'ocr'|'diarization'|'file-summary'|'semantic-turns'|'image-understanding';
+ stage:'asr'|'ocr'|'diarization'|'file-summary'|'semantic-turns'|'image-understanding'|'file-review';
+ reviewEvidenceIds?:readonly string[];
  connection?:ModelConnection;
 };
 export type ModelProcessingAuthority={

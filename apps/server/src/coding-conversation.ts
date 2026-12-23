@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { onCodingItemsDeleted } from './retirement-hooks.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -18,6 +17,7 @@ import { codingDialogueText, codingHostEnvelope } from './coding-envelopes.js';
 import { codingProjectContext } from './coding-project.js';
 import { codingMessages, codingSessionRelations } from './coding-session-context.js';
 import { StoreError, type EvidenceStore as Store } from './evidence-store.js';
+import { onCodingItemsDeleted } from './retirement-hooks.js';
 import { moteText } from './i18n.js';
 import type { IngestPipeline } from './ingest-pipeline.js';
 import type { MaterialCatalogRegistry } from './material-catalog.js';
@@ -25,7 +25,7 @@ import type { MaterialMemoryWork } from './material-memory-work.js';
 import { materialId, type CodingAppendBase, type MaterialAppendDraft, type MaterialDraft, type MaterialStore } from './materials.js';
 import type { SchemaInstallation } from './schema-installation.js';
 import type { SourceStore } from './sources.js';
-import { installUnifiedStorageSchema } from './unified-storage.js';
+import { deleteItemFts, installUnifiedStorageSchema, isV2ExternalContentFts } from './unified-storage.js';
 
 export const hashValue = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -1240,9 +1240,12 @@ export function hasCodingConversationData(db: DatabaseSync, sourceId: string): b
 export function forgetCodingSource(db: DatabaseSync, sourceId: string, dataDir?: string): void {
   ensureCodingConversationSchema(db);
   const removed = db.prepare(
-    "SELECT source_id,external_id FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'",
-  ).all(sourceId) as Array<{ source_id: string; external_id: string }>;
+    "SELECT id,kind,source_id,external_id FROM items WHERE source_id=? AND modality='conversation' AND external_id LIKE 'coding-session:%'",
+  ).all(sourceId) as Array<{ id: string; kind: string; source_id: string; external_id: string }>;
   if (removed.length) {
+    if (!isV2ExternalContentFts(db)) {
+      for (const item of removed) deleteItemFts(db, item.id, item.kind);
+    }
     onCodingItemsDeleted(db, removed.map(r => ({ sourceId: r.source_id, externalId: r.external_id })));
   }
   db.prepare(

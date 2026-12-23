@@ -340,3 +340,20 @@ test('dedup lookup uses indexed tables without scanning sibling sessions', async
   const elapsed = performance.now() - t0;
   assert.ok(elapsed < 1000, `expected fast indexed ingest, took ${elapsed.toFixed(1)}ms`);
 });
+
+test('forget removes coding text and its FTS keys only for the erased source', async t => {
+  const { store, sources, runtime } = await setup(t);
+  sources.register({id:'other-coding',name:'Other generated source',kind:'coding-agent',deviceId:'dev-2',platform:'macos'});
+  const term='GeneratedCodingSearchToken';
+  for(const id of ['src-coding','other-coding']){
+    await sources.upsertBatch(id,[makeItem({externalId:'event',role:'user',attribution:'human',text:term})]);
+  }
+  const matches=()=>store.db.prepare("SELECT item_id FROM items_fts WHERE kind='coding-agent' AND items_fts MATCH ?").all(term).map(row=>row.item_id);
+  const removed=store.db.prepare("SELECT id FROM items WHERE source_id='src-coding' AND modality='conversation'").get()!.id;
+  assert.equal(matches().length,2);
+  const control=matches().filter(id=>id!==removed);
+  assert.equal(control.length,1);
+  runtime.forget('src-coding');
+  assert.deepEqual(matches(),control);
+  assert.equal(store.db.prepare("SELECT 1 FROM items_fts_keys WHERE item_id=? AND kind='coding-agent'").get(removed),undefined);
+});

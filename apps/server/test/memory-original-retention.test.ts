@@ -376,3 +376,29 @@ for(const release of ['archive','capture-then-archive'] as const)test(`completed
  for(const role of ['raw','image','unknown'])assert.equal(f.node.conversations.historyContext(f.node.conversations.get(conversations.get(role)!)).turns.length,0);
  f.node.files.forget(fileId);assert.equal((await f.request('/api/memories/'+fileMemory.id)).statusCode,404);assert.equal((await f.request('/api/memories/'+f.memory.id)).statusCode,410);assert.ok(f.node.conversations.get(conversations.get('memory')!).turns.every(turn=>!turn.result||turn.evidenceDeleted),'explicit file forgetting still withdraws every answer using that Memory');await f.restart();assert.equal(f.node.conversations.historyContext(f.node.conversations.get(conversations.get('memory')!)).turns.length,0);
 });
+
+test('normal hide withdraws the proof from owner history, model reads and exported cards without rewriting the card',async t=>{
+ const f=await fixture(t),path='/api/memories/'+f.memory.id;
+ const stored=()=>f.node.store.db.prepare('SELECT json FROM memories WHERE id=?').get(f.memory.id)?.json;
+ const before=stored();
+ assert.ok((await f.request(path)).body.includes(f.capture.ocrText));
+ const result=await f.request('/api/captures/'+f.id+'?mode=normal','DELETE');
+ assert.equal(result.statusCode,200,result.body);
+ assert.deepEqual(result.json().preservedMemoryIds,[f.memory.id]);
+ assert.equal(stored(),before);
+ for(const url of [path,path+'/evidence','/api/memories?level=detail&includeStale=true&includeHistory=true']){
+  const r=await f.request(url);
+  assert.ok([200,410].includes(r.statusCode),r.body);
+  assert.ok(!r.body.includes(f.capture.ocrText));
+ }
+ const reader=f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics});
+ assert.deepEqual((await reader.memories!({id:f.memory.id,includeEvidence:true})).items,[]);
+ const archive=f.node.store.exportArchive(2_000_000);
+ assert.ok(!JSON.stringify(archive.memories).includes(f.capture.ocrText));
+ assert.equal(archive.memories[0]!.evidence[0]!.originalAvailable,false);
+ assert.ok(!JSON.stringify(archive.memoryOriginalReleases).includes(f.capture.ocrText));
+ await f.restart();
+ assert.equal((await f.request(path)).statusCode,410);
+ assert.equal((await f.request(path,'DELETE')).json().deleted,1);
+ assert.equal((await f.request(path)).statusCode,404);
+});

@@ -6,7 +6,7 @@ import {sourceContentTime,sourceIdSchema,type CaptureRecord,type QueryResult} fr
 import {StoreError,sha256} from '../evidence-store.js';
 
 import {memoryRelationSchema,type Memory} from '../memory-schema.js';
-import {releasedMemoryOriginal} from '../memory-original-retention.js';
+import {hiddenMemoryOriginal,releasedMemoryOriginal} from '../memory-original-retention.js';
 import {EVIDENCE_LINKS_DDL} from '../unified-storage.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,insertEvidenceLink} from '../evidence-links.js';
 import {onMemoriesDeleted,onMemoriesUpdated} from '../retirement-hooks.js';
@@ -97,12 +97,26 @@ export class MemoryDeletions {
     }
     return [id];
   }
+  /** Pre-receipt normal hides kept the immutable row. Only the rejection
+   * ledger may use it to derive the same event/source digests as a live read. */
+  private identityRecord(id:string){
+    const live=this.read([id])[0];
+    if(live)return live;
+    const row=this.store.db.prepare(`SELECT payload_json,
+      (SELECT json_extract(metadata_json,'$.text') FROM item_outputs WHERE item_id=items.id AND kind='perception_result' AND revision='ocr' AND current=1) AS ocr
+      FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NOT NULL`).get(id);
+    if(!row)return;
+    const record=JSON.parse(String(row.payload_json)) as CaptureRecord;
+    if(typeof row.ocr==='string')record.ocrText=row.ocr;
+    return record;
+  }
   private keys(id:string){
     const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.originKeys;
     return this.origins(id).flatMap(origin=>{
       const binary=this.store.db.prepare("SELECT NULLIF(content_text,'') AS object_hash FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(origin)?.object_hash;
       if(typeof binary==='string'&&binary)return ['bytes:'+binary];
-      const record=this.read([origin])[0];if(!record)return [];
+      const retained=releasedMemoryOriginal(this.store,origin);if(retained)return retained.identity.originKeys;
+      const record=this.identityRecord(origin);if(!record)return [];
       const p=record.provenance;
       // Reprocessing and reimport timestamps are not a new observation. Original
       // event time distinguishes a genuinely repeated expression on another date.
@@ -111,13 +125,13 @@ export class MemoryDeletions {
       return keys;
     });
   }
-  private lineage(id:string){const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.lineageKeys;return this.origins(id).flatMap(origin=>{const record=this.read([origin])[0],p=record?.provenance;return p?.sourceId&&p.externalId?['source:'+sha256(JSON.stringify([p.sourceId,p.externalId]))]:[];});}
+  private lineage(id:string){const released=releasedMemoryOriginal(this.store,id);if(released)return released.identity.lineageKeys;return this.origins(id).flatMap(origin=>{const p=this.identityRecord(origin)?.provenance;return p?.sourceId&&p.externalId?['source:'+sha256(JSON.stringify([p.sourceId,p.externalId]))]:[];});}
   originalIdentity(id:string){return {origins:this.origins(id),originKeys:this.keys(id),lineageKeys:this.lineage(id),sourceIds:this.sourceIds([id])};}
   private sourceIds(ids:string[]){
     const hasMaterials=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get()),sources=new Set<string>();
     for(const id of new Set(ids.flatMap(id=>[id,...this.origins(id)]))){
       for(const source of releasedMemoryOriginal(this.store,id)?.identity.sourceIds??[])sources.add(source);
-      const raw=this.store.db.prepare("SELECT source_id FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(id)?.source_id;
+      const raw=this.store.db.prepare("SELECT source_id FROM items WHERE id=? AND fingerprint IS NOT NULL").get(id)?.source_id;
       const material=hasMaterials?this.store.db.prepare("SELECT h.content_text AS source_id FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE e.id='me:'||? AND e.kind='material_evidence'").get(id)?.source_id:undefined;
       for(const source of [raw,material])if(typeof source==='string')sources.add(source);
     }
@@ -176,7 +190,7 @@ export class MemoryDeletions {
   remember(memory:Memory){
     const routedEvidence=this.deletionEvidenceIds(memory);
     const dependencies=[...new Set(routedEvidence.flatMap(id=>this.origins(id)))];
-    const value:Rejection={id:randomUUID(),memoryId:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,deletedAt:new Date().toISOString(),originKeys:[...new Set(routedEvidence.flatMap(id=>this.keys(id)))],lineageKeys:[...new Set(routedEvidence.flatMap(id=>this.lineage(id)))],originalTexts:[...new Set((memory.evidence??[]).flatMap(e=>e.quote&&!releasedMemoryOriginal(this.store,e.id)?[e.quote]:[]))],dependencies,derivationSourceIds:this.sourceIds([...routedEvidence,...dependencies]),sourceLineageComplete:true};
+    const value:Rejection={id:randomUUID(),memoryId:memory.id,title:memory.title,statement:memory.statement,uncertainty:memory.uncertainty,deletedAt:new Date().toISOString(),originKeys:[...new Set(routedEvidence.flatMap(id=>this.keys(id)))],lineageKeys:[...new Set(routedEvidence.flatMap(id=>this.lineage(id)))],originalTexts:[...new Set((memory.evidence??[]).flatMap(e=>e.quote&&!releasedMemoryOriginal(this.store,e.id)&&!hiddenMemoryOriginal(this.store,e.id)?[e.quote]:[]))],dependencies,derivationSourceIds:this.sourceIds([...routedEvidence,...dependencies]),sourceLineageComplete:true};
     if(!value.originKeys.length)throw new StoreError('Deletion evidence identity is unavailable',409);
     memoryDeletionSchema.parse(value);
     const json=JSON.stringify(value),rows=dependencies.map(id=>[value.id,id,JSON.stringify({originKeys:this.keys(id),lineageKeys:this.lineage(id)})] as const);

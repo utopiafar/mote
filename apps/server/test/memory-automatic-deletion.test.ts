@@ -324,3 +324,21 @@ test('current deletion ledgers reopen with exact accounting and dependency ident
  f.restart();assert.equal(f.store.logicalBytes(),expected);assert.deepEqual(f.memories.deletions.export(),[intent]);assert.notEqual(f.store.db.prepare("SELECT json_extract(metadata_json,'$.originKeys') AS origin_keys FROM evidence_links WHERE owner_type='memory_deletion'").get()!.origin_keys,'[]');
  eraseOriginal(f,id);assert.equal(f.store.tableBytes('memory_deletions')+f.store.tableBytes('evidence_links'),0);
 });
+
+for(const legacy of [false,true])test(`normal hide preserves rejection identity without quotes across restart (legacy=${legacy})`,async t=>{
+ const f=await fixture(t),text='Generated evidence only '+randomUUID(),id=await f.add(text),[card]=await save(f,output(f,[id]));
+ const expected=f.memories.deletions.originalIdentity(id);
+ if(legacy)f.store.db.prepare('UPDATE items SET deleted_at=? WHERE id=?').run(new Date().toISOString(),id);
+ else assert.deepEqual(f.store.normalDelete(id).preservedMemoryIds,[card.id]);
+ f.restart();
+ assert.equal(f.memories.delete(card.id).deleted,1);
+ assert.equal(f.memories.delete(card.id).deleted,0);
+ const [rule]=f.memories.deletions.export();
+ assert.deepEqual(rule.dependencies,[id]);
+ assert.deepEqual(rule.originKeys,expected.originKeys);
+ assert.deepEqual(rule.lineageKeys,expected.lineageKeys);
+ assert.deepEqual(rule.originalTexts,[]);
+ assert.ok(!JSON.stringify(rule).includes(text));
+ const duplicate=await f.add(text);
+ assert.deepEqual(JSON.parse((await reviewed(f,output(f,[duplicate],'Restated conclusion'))).result.answer).memories,[]);
+});

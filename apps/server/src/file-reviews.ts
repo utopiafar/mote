@@ -1,7 +1,7 @@
 import {modelPrompt} from './model-prompt.js';
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {transcriptSchema,type Transcript} from '@mote/shared';
+import {transcriptSchema,type SourceItemRecord,type Transcript} from '@mote/shared';
 import type {ContextRecord,QueryInput} from '@mote/agent';
 import {FileStore} from './files.js';
 import {FileProcessing} from './file-processing.js';
@@ -34,11 +34,12 @@ function structured(answer:string,citations:{id:string}[]){
 export class FileReviews {
   constructor(readonly files:FileStore,private processing:FileProcessing){}
   list(id:string){this.files.version(id);return {items:(this.files.store.db.prepare("SELECT id,item_id AS capture_id,revision AS artifact_id,content_text AS status,metadata_json,created_at FROM item_outputs WHERE kind='file_review' AND item_id=? ORDER BY created_at DESC").all(id) as any[]).map(({metadata_json,...row})=>{const meta=JSON.parse(metadata_json);return {...row,kind:meta.kind,...JSON.parse(meta.json)};})};}
-  async propose(id:string,raw:unknown){
+  async propose(id:string,raw:unknown,assertAccess?:(ids:string[])=>void){
     const input=proposalInput.parse(raw),snapshot=latestFileTranscript(this.files,id),file=this.files.detail(id),all=this.files.chunks(id,input.offset,200);
     if(!all.length)throw new StoreError('No transcript chunks in this range',409);
-    const records:ContextRecord[]=all.map(r=>({...r,ocrText:JSON.stringify({chunkId:r.id,text:this.chunkText(r.id),fileEvidence:r.fileEvidence})}));
-    let calendar:any[]=[];let prompt:string;
+    const chunkInput=(r:typeof all[number])=>JSON.stringify({chunkId:r.id,text:this.chunkText(r.id),fileEvidence:r.fileEvidence});
+    const records:ContextRecord[]=all.map(r=>({...r,ocrText:chunkInput(r)}));
+    let calendar:SourceItemRecord[]=[];let prompt:string;
     if(input.kind==='calendar'){
       const observed=file.item.metadata?.file?.createdAt??file.item.modifiedAt??file.item.observedAt;
       const after=input.after??new Date(Date.parse(observed)-7*86400000).toISOString(),before=input.before??new Date(Date.parse(observed)+7*86400000).toISOString();
@@ -88,8 +89,22 @@ export class FileReviews {
           :`${detail}. Return answer as JSON {"suggestions":[{"chunkId":"UUID","original":"exact substring","replacement":"...","reason":"..."}]}. Omit start/end unless original repeats in that chunk, and cite every referenced chunkId in outer citationIds.`};
       }
     };
-    const result=await this.processing.analyze(id,records,prompt,{validateOutput,responseMode:'other'});
-    if(latestFileTranscript(this.files,id).artifactId!==snapshot.artifactId)throw new StoreError('Transcript changed during review',409);
+    const evidenceIds=[id,...calendar.map(e=>e.captureId)];
+    const assertInputs=()=>{
+      assertAccess?.(evidenceIds);
+      const current=this.files.store.currentEvidenceIds(evidenceIds);
+      if(this.files.readableFile(id)!==id||evidenceIds.some(key=>!current.has(key)))throw new StoreError('Review evidence changed',409);
+      for(const sourceId of new Set([file.sourceId,...calendar.map(e=>e.sourceId)])){
+        const source=this.files.sources.getSource(sourceId);
+        if(!source.enabled||source.retention==='reference')throw new StoreError('Review source is unavailable',403);
+      }
+      const chunks=this.files.chunks(id,input.offset,200);
+      if(latestFileTranscript(this.files,id).artifactId!==snapshot.artifactId||chunks.length!==all.length||
+        chunks.some((chunk,i)=>chunkInput(chunk)!==records[i].ocrText))throw new StoreError('Transcript changed during review',409);
+    };
+    assertInputs();
+    const result=await this.processing.analyze(id,records,prompt,{validateOutput,responseMode:'other',evidenceIds});
+    assertInputs();
     const payload=parseReviewPayload(result);
     const value={...payload,citations:result.citations.map(c=>c.id),scope:{offset:input.offset,count:all.length,nextOffset:all.length===200?input.offset+200:null}},reviewId=randomUUID(),json=JSON.stringify(value);
     const nowIso=new Date().toISOString();

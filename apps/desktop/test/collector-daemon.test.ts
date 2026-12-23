@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaultConfig } from '../src/config';
+import { CapturePolicyStore } from '../src/capture-policy-sync';
 import { DurableQueue } from '../src/queue';
 import { imageFeatures } from '../src/image-dedupe';
 import type { DaemonEvent, DaemonReadyInfo, DaemonWatchOptions, NativeDaemonPort } from '../src/native-daemon';
@@ -272,6 +273,35 @@ describe.skipIf(process.platform !== 'darwin')('Collector event-driven daemon & 
 
     collector.stop();
     expect(daemon.watchCalls.at(-1)).toEqual({ enabled: false, observeWindows: false });
+  });
+
+  it('honors Central exclusions at activation, at sealing and while a write is pending', async () => {
+    const daemon = new MockDaemon(), capturePolicy = new CapturePolicyStore();
+    const exclude = (macos: string[]) => {
+      const policy = capturePolicy.current();
+      capturePolicy.setPolicy({ ...policy, excludedApps: { ...policy.excludedApps, macos } });
+    };
+    exclude(['B']);
+    daemon.handlers.activity = () => ({ appId: 'B', appName: 'B', pid: 1, monotonicMs: 1000 });
+    daemon.handlers.power = () => ({ onBattery: false, charging: true, batteryPercent: 100 });
+    const cfg = { ...defaultConfig(), syncMode: 'manual' as const, defaultCollection: { duration: true, screenshots: false, structured: false } };
+    const queue = new DurableQueue(directory, cfg);
+    await queue.initialize();
+    collector = new Collector(cfg, queue, '/unused', () => true, () => undefined, undefined, undefined, undefined, undefined, { daemon, capturePolicy, eventDebounceMs: 1000 });
+    await collector.start();
+    await collector.settleCapture();
+    const activate = (id: string, ms: number) => daemon.emitAppActivated(id, id, 1, ms);
+    activate('A', 1300);
+    activate('B', 1600);
+    exclude([]);
+    activate('C', 1900);
+    activate('D', 2200);
+    exclude(['D']);
+    activate('E', 2500);
+    activate('F', 2800);
+    exclude(['E']);
+    await collector.settleCapture();
+    expect(activityDurationsByApp(await drainQueue(queue, cfg.serverUrl))).toEqual(new Map([['A', [300]], ['C', [300]]]));
   });
 
   it('caps monotonic duration at 300000ms and never backfills across sleep, disconnect, or excluded apps', async () => {

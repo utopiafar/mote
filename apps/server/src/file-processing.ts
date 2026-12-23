@@ -50,8 +50,9 @@ import {effectiveProcessorParameters} from './file-processors.js';
 import {mediaRuntimeSettings,type MediaRuntimeSettings} from './media-configuration.js';
 import {BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS,type ModelConnection} from './background-model-authorization.js';
 import type {ModelProcessingAuthority,ModelProcessingRequest} from './model-processing-authority.js';
+import {agentModelConnection} from './model-authorization-host.js';
 
-import {createDefaultFilePolicy,publicFilePolicy,parseFilePolicy,selectFilePolicy,effectiveFileSettings,type AppliedFilePolicy} from './file-policy.js';
+import {acceptsType,createDefaultFilePolicy,publicFilePolicy,parseFilePolicy,selectFilePolicy,effectiveFileSettings,type AppliedFilePolicy} from './file-policy.js';
 
 type Saved={revision:string;settings:FileProcessingSettings;policy:FilePolicy};
 type Job={capture_id:string;state:string;stage:string;attempts:number;summary_state:string;policy_json:string|null;reuse_allowed:number};
@@ -125,7 +126,7 @@ export function orderFileJobsDualLane<T extends QueuedFileJobCandidate>(
   return ordered;
 }
 export type FileRefinementOutput={transcript:Transcript;unrefinedTranscript:Transcript;edits:{segmentIndex:number;from:string;to:string;reason:string}[];gateDecision:string;auxiliaryEngine?:string;provenance?:Record<string,unknown>};
-export type FileAnalysisOptions={responseMode?:QueryInput['responseMode'];structuredAnswer?:QueryInput['structuredAnswer']};
+export type FileAnalysisOptions={responseMode?:QueryInput['responseMode'];structuredAnswer?:QueryInput['structuredAnswer'];reviewAuthority?:()=>void};
 export type FileAnalysis=(records:ContextRecord[],prompt:string,settings:FileProcessingSettings&{analysisModel?:ProcessingService;modelSnapshot?:ModelSettings;modelIdentity?:ModelAgentIdentity},signal?:AbortSignal,host?:{operationId:string;jobId:string;requestId:string},validateOutput?:QueryInput['validateOutput'],options?:FileAnalysisOptions)=>Promise<{answer:string;citations:{id:string}[]}>;
 export type SummarizeFiles=(records:ContextRecord[],signal?:AbortSignal)=>Promise<{answer:string;citations:{id:string}[]}>;
 export class FileProcessing {
@@ -161,6 +162,13 @@ export class FileProcessing {
     installSchemaPlan(files.store.db,[fileSemanticWithdrawalsSchemaInstallation]);
     slimFunasrFileArtifacts(files.store.db);
     this.engine=options.executor??new ExecutionEngine(files.store);this.owned=!options.executor;
+    files.validateProcessingProfile=input=>{
+      const mime=input.item.mimeType??'application/octet-stream';
+      const {profile}=selectFilePolicy(this.saved.policy,input.sourceId,mime,this.saved.revision,input.processingProfileId);
+      if(profile.processorId==='archive')return;
+      const processor=this.runtime.registry.get(profile.processorId);
+      if(processor.stage!=='extract'||!acceptsType(processor.mediaTypes,mime))throw new StoreError('File processing profile does not support this MIME type',400);
+    };
     files.processingReceiptCurrent=(input,phase)=>this.validInput(input,phase);
     files.snapshotInputResupplied=id=>{if(this.closing||this.stopping)return;if(this.imageControl?.owns(id))this.imageControl.prepare();else this.enqueue(id,'pipeline');};
     options.configService?.setHandler(processingConfigDomain,async next=>{
@@ -240,8 +248,7 @@ export class FileProcessing {
   private policy(){const policy=structuredClone(this.saved.policy);for(const service of policy.services)if((service.id==='asr-local'&&service.endpoint===this.media.asrEndpoint||service.kind==='image'&&service.endpoint===this.media.ocrEndpoint)&&!service.apiKey&&this.options.mediaAssets)service.apiKey=this.media.workerToken;return policy;}
   /** Shared image policy and service references; secrets never enter the receipt. */
   imageConfiguration(sourceId:string,mime:string,override?:string,prior?:AppliedFilePolicy){
-    const policy=this.policy();let applied=prior??selectFilePolicy(policy,sourceId,mime,this.saved.revision);
-    if(override&&!prior){const profile=policy.profiles.find(p=>p.id===override);if(!profile)throw new StoreError('Image profile is unavailable',409);applied={revision:this.saved.revision,rule:{sourceId,type:mime,profileId:override},profile,services:policy.services.filter(s=>s.id===profile.serviceId||s.id===profile.modelServiceId).map(({apiKey,...s})=>s)};}
+    const policy=this.policy(),applied=prior??selectFilePolicy(policy,sourceId,mime,this.saved.revision,override);
     return {applied,settings:applied.profile.processorId==='archive'?{...this.currentSettings(),analysisModel:undefined}:effectiveFileSettings(applied,policy,this.saved.settings,this.runtime.registry)};
   }
   imageDefault(){return this.imageConfiguration('', 'image/png').applied;}
@@ -269,9 +276,16 @@ export class FileProcessing {
     const policy={...this.saved.policy,services:this.saved.policy.services.map(({apiKey,...service})=>service)};
     this.files.store.db.prepare("INSERT INTO runtime_state(key,value) VALUES('image-file-policy-effective',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({revision:this.saved.revision,policy}));
   }
-  private scopedPolicy(id:string,applied:AppliedFilePolicy){
-    const row=this.files.store.db.prepare("SELECT metadata_json AS json FROM file_control_state WHERE id=? AND kind='file_diarization_override'").get(`fdo:${id}`);
-    if(!row)return applied;const options=fileDiarizationOptionsSchema.parse(JSON.parse(String(row.json))),result=structuredClone(applied);
+  private scopedPolicy(id:string,sourceId:string,mime:string,prior?:AppliedFilePolicy,revision=this.saved.revision){
+    const row=this.files.store.db.prepare(`SELECT json_extract(v.metadata_json,'$.manifest.processingProfileId') AS profile_id,d.metadata_json AS diarization
+      FROM file_control_state v LEFT JOIN file_control_state d ON d.id='fdo:'||v.item_id AND d.kind='file_diarization_override'
+      WHERE v.id=? AND v.kind='file_version'`).get(fileVersionId(id));
+    const override=typeof row?.profile_id==='string'?row.profile_id:undefined;
+    // A pre-fix extraction can be pinned to a different profile. Never use
+    // that pin to authorize a summary against an explicit archive declaration.
+    const applied=prior&&(!override||prior.profile.id===override)?prior:selectFilePolicy(this.saved.policy,sourceId,mime,revision,override);
+    if(!row?.diarization||applied.profile.processorId==='archive')return applied;
+    const options=fileDiarizationOptionsSchema.parse(JSON.parse(String(row.diarization))),result=structuredClone(applied);
     result.profile.diarizationProcessor=options.processor;
     Object.assign(result.profile.parameters,{speakerCount:options.speakerCount,speakerMin:options.range?.min??null,speakerMax:options.range?.max??null});
     return result;
@@ -295,7 +309,10 @@ export class FileProcessing {
       db.prepare("SELECT json_extract(metadata_json,'$.processor') AS id,json_extract(metadata_json,'$.version') AS version FROM pipeline_work_queue WHERE kind='file_step' AND item_id=?").all(id).some(row=>retired({id:String(row.id),version:String(row.version)}));
   }
   private configuration(id:string,phase:'pipeline'|'summary'){
-    const row=this.files.store.db.prepare("SELECT json_extract(v.metadata_json,'$.source_id') AS source_id,json_extract(v.metadata_json,'$.manifest.item.mimeType') AS mime,json_extract(j.metadata_json,'$.policy_json') AS policy_json FROM file_control_state v LEFT JOIN pipeline_work_queue j ON j.id='fj:'||v.item_id AND j.kind='file_job' WHERE v.id=? AND v.kind='file_version'").get(fileVersionId(id));
+    const row=this.files.store.db.prepare(`SELECT json_extract(v.metadata_json,'$.source_id') AS source_id,
+      json_extract(v.metadata_json,'$.manifest.item.mimeType') AS mime,json_extract(v.metadata_json,'$.manifest.processingProfileId') AS profile_id,
+      json_extract(j.metadata_json,'$.policy_json') AS policy_json FROM file_control_state v
+      LEFT JOIN pipeline_work_queue j ON j.id='fj:'||v.item_id AND j.kind='file_job' WHERE v.id=? AND v.kind='file_version'`).get(fileVersionId(id));
     if(!row)throw new StoreError('File not found',404);
     if(phase==='pipeline'&&this.retiredAudioVersion(id)){
       const frozen=this.files.store.db.prepare("SELECT s.revision AS fingerprint,s.metadata_json AS receipt FROM file_control_state s JOIN pipeline_work_queue j ON j.item_id=s.item_id AND j.kind='file_job' AND json_extract(j.metadata_json,'$.config_revision')=s.revision WHERE s.kind='file_config_snapshot' AND j.id=?").get(fileJobId(id));
@@ -303,11 +320,23 @@ export class FileProcessing {
     }
     const epoch=JSON.stringify([this.saved.revision,this.options.analysisRevision?.(),this.runtime.registry.list().map(processorContract),this.runtime.recipes.list(),this.runtime.outputs.list()]);
     if(epoch!==this.configurationEpoch){this.configurationCache.clear();this.configurationEpoch=epoch;}
-    const selected=phase==='summary'&&row.policy_json?JSON.parse(String(row.policy_json)):selectFilePolicy(this.saved.policy,String(row.source_id),String(row.mime??'application/octet-stream'),this.saved.revision);
-    const prior=JSON.stringify(this.scopedPolicy(id,selected)),key=JSON.stringify([row.source_id,row.mime,prior,phase]);
+    const sourceId=String(row.source_id),mime=String(row.mime??'application/octet-stream');
+    const profileId=typeof row.profile_id==='string'?row.profile_id:undefined;
+    // Configuration edits may remove an admitted item's profile. Keep its
+    // blocked job addressable so other files and later restoration still work.
+    if(profileId&&!this.saved.policy.profiles.some(profile=>profile.id===profileId)){
+      const receipt={owner:'file-processing',sourceId,mime,profileId,profileUnavailable:true};
+      return {fingerprint:sha256(JSON.stringify(receipt)),receipt:receipt as Record<string,unknown>};
+    }
+    const selected=this.scopedPolicy(id,sourceId,mime,phase==='summary'&&row.policy_json?JSON.parse(String(row.policy_json)):undefined);
+    const key=JSON.stringify([sourceId,mime,profileId,selected,phase]);
     const cached=this.configurationCache.get(key);if(cached)return cached;
-    const resolved=fileConfiguration(this.saved,String(row.source_id),String(row.mime??'application/octet-stream'),this.runtime.registry,prior?JSON.parse(prior):undefined);
+    const resolved=fileConfiguration(this.saved,sourceId,mime,this.runtime.registry,selected);
     const result:{fingerprint:string;receipt:Record<string,unknown>}={fingerprint:resolved.fingerprint,receipt:resolved.receipt};
+    if(profileId){
+      result.fingerprint=sha256(JSON.stringify([result.fingerprint,profileId]));
+      result.receipt.profileId=profileId;
+    }
     const descriptor=this.runtime.registry.list().find(p=>p.id===resolved.receipt.processorId);
     if(descriptor){
       try{const plan=this.runtime.recipes.resolve(defaultFileRecipe(descriptor),{semanticTurns:resolved.analysisSettings.semanticTurns,deduplicate:resolved.deduplicate});const output=defaultFileOutput(descriptor);this.runtime.outputs.get(output);result.fingerprint=sha256(JSON.stringify([result.fingerprint,plan.fingerprint,output]));result.receipt={...result.receipt,recipe:plan.recipe,stagePins:plan.pins,output};}
@@ -633,7 +662,7 @@ export class FileProcessing {
     if(summary){({sourceId,mimeType,hasOriginal}=summary);}
     else{const v=this.files.version(id),manifest=JSON.parse(v.manifest) as FileRevision;sourceId=v.source_id;mimeType=manifest.item.mimeType;hasOriginal=!!v.object_hash;}
     const job=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json,json_extract(metadata_json,'$.config_revision') AS config_revision FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));
-    const applied=job?.policy_json?JSON.parse(String(job.policy_json)) as AppliedFilePolicy:null,current=this.scopedPolicy(id,selectFilePolicy(this.policy(),sourceId,mimeType??'application/octet-stream',this.saved.revision));
+    const applied=job?.policy_json?JSON.parse(String(job.policy_json)) as AppliedFilePolicy:null,current=this.scopedPolicy(id,sourceId,mimeType??'application/octet-stream');
     const processor=this.runtime.registry.list().find(p=>p.id===(applied??current).profile.processorId);
     return {hasOriginal,capabilities:{dialogue:processor?.dialogue===true,summary:!!processor&&processor.allowSummary!==false},snapshots:this.files.store.db.prepare("SELECT revision AS fingerprint,metadata_json AS receipt FROM file_control_state WHERE kind='file_config_snapshot' AND item_id=? ORDER BY rowid DESC LIMIT 100").all(id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(String(row.receipt))})),applied,
       executionFingerprint:job?.config_revision??null,current};
@@ -782,7 +811,7 @@ export class FileProcessing {
   private optionalSummary(id:string){
     try{
       const row=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id)),file=this.files.version(id),manifest=JSON.parse(file.manifest);
-      const applied:AppliedFilePolicy=row?.policy_json?JSON.parse(String(row.policy_json)):selectFilePolicy(this.saved.policy,file.source_id,manifest.item.mimeType??'application/octet-stream',this.saved.revision);
+      const applied:AppliedFilePolicy=this.scopedPolicy(id,file.source_id,manifest.item.mimeType??'application/octet-stream',row?.policy_json?JSON.parse(String(row.policy_json)):undefined);
       if(applied.profile.processorId==='archive')return true;
       const settings=effectiveFileSettings(applied,this.policy(),this.saved.settings,this.runtime.registry);
       if(this.runtime.registry.get(applied.profile.processorId).allowSummary===false||!settings.summarize)return true;
@@ -854,7 +883,8 @@ export class FileProcessing {
       this.summaryDriftWatermark=this.readSummaryDriftWatermark();
     }
     if(this.options.mediaAssets)for(const row of this.files.store.db.prepare("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='file_job' AND current=1 AND revision='blocked' AND json_extract(metadata_json,'$.error')='model_missing'").all()){
-      const id=String(row.capture_id);if(this.imageControl?.owns(id))continue;const file=this.files.detail(id,false),applied=this.scopedPolicy(id,selectFilePolicy(this.policy(),file.sourceId,file.item.mimeType??'application/octet-stream',this.saved.revision));
+      const id=String(row.capture_id);if(this.imageControl?.owns(id)||this.configuration(id,'pipeline').receipt.profileUnavailable)continue;
+      const file=this.files.detail(id,false),applied=this.scopedPolicy(id,file.sourceId,file.item.mimeType??'application/octet-stream');
       const resolved=fileConfiguration(this.saved,file.sourceId,file.item.mimeType??'application/octet-stream',this.runtime.registry,applied);
       if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role))&&this.files.store.db.prepare("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=json_set(metadata_json,'$.error',null,'$.available_at',0),updated_at=? WHERE id=? AND kind='file_job'").run(new Date().toISOString(),fileJobId(id)).changes)recordUpsertChange(this.files.store.db,id);
     }
@@ -1003,14 +1033,15 @@ export class FileProcessing {
   }
   private executionSettings(id:string,phase:'pipeline'|'summary'){
     if(phase==='pipeline'&&this.retiredAudioVersion(id))throw new ExecutionFailure('blocked','file_processor_version_unavailable');
-    const db=this.files.store.db,base=structuredClone(this.saved.settings),revision=this.configuration(id,phase).fingerprint;
+    const db=this.files.store.db,base=structuredClone(this.saved.settings),configuration=this.configuration(id,phase),revision=configuration.fingerprint;
+    if(configuration.receipt.profileUnavailable)throw new ExecutionFailure('blocked','processor_not_configured');
     const stored=db.prepare(`SELECT ${FJ_COLS} FROM pipeline_work_queue WHERE id=? AND kind='file_job'`).get(fileJobId(id)) as Job|undefined;if(!stored)throw new StoreError('File job unavailable',404);
     const job={...stored,state:phase==='summary'?'succeeded':'waiting',attempts:Math.max(0,(this.execution.getStore()?.step.attempts??stored.attempts)-1)},file=this.files.detail(id),mime=file.item.mimeType??'application/octet-stream';
       if(!base.enabled)throw new ExecutionFailure('blocked','not_configured');
       let applied:AppliedFilePolicy,settings=base,parameters:Record<string,string|number|boolean|null>={};
       let processorId:string|undefined,effective=base;
       try{
-        applied=this.scopedPolicy(id,job.state==='succeeded'&&job.policy_json?JSON.parse(job.policy_json):selectFilePolicy(this.saved.policy,file.sourceId,mime,revision));
+        applied=this.scopedPolicy(id,file.sourceId,mime,job.state==='succeeded'&&job.policy_json?JSON.parse(job.policy_json):undefined,revision);
         processorId=applied!.profile.processorId;parameters=processorId==='archive'?applied!.profile.parameters:effectiveProcessorParameters(this.runtime.registry.get(processorId),applied!.profile.parameters);
         if(processorId!=='archive')settings=effectiveFileSettings(applied!,this.policy(),base,this.runtime.registry);
         if(!processorId||processorId==='archive'){this.log('file.blocked',id,{category:processorId==='archive'?'archive_only':'unsupported_format'},processorId==='archive'?'info':'warn');db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.policy_json',?),updated_at=? WHERE id=? AND kind='file_job'").run(applied?JSON.stringify(applied):null,new Date().toISOString(),fileJobId(id));this.membershipVersion++;throw new ExecutionFailure('blocked',processorId==='archive'?'archive_only':'unsupported_format');}
@@ -1251,7 +1282,26 @@ export class FileProcessing {
       }catch(error){this.assertOpen();if(this.cancellation(id).wait==='unknown')throw new ExecutionFailure('blocked','processor_response_unknown');throw error;}  }
   private invalidate(id:string){const db=this.files.store.db;invalidateRetiredFileEvidence(this.files.store,id);this.files.store.invalidateConversationAnswers([id]);recordSupersedeChange(db,id);}
   private analysisHost(id:string){const step=this.execution.getStore()?.step;return {operationId:step?.operationId??'file:'+id,jobId:id,requestId:randomUUID()};}
-  async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode']}){this.assertOpen();if(!this.options.analyze)throw new StoreError('Analysis model is unavailable',409);const job=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));const settings=job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings();return this.options.analyze(records,prompt,settings,undefined,this.analysisHost(id),options?.validateOutput,options?.responseMode?{responseMode:options.responseMode}:undefined);}
+  async analyze(id:string,records:ContextRecord[],prompt:string,options?:{validateOutput?:QueryInput['validateOutput'];responseMode?:QueryInput['responseMode'];evidenceIds?:readonly string[]}){
+    this.assertOpen();
+    const analyze=this.options.analyze,ownerIntentId=this.options.modelAuthority?.ownerIntent?.(id);
+    if(!analyze)throw new StoreError('Analysis model is unavailable',409);
+    if(this.options.modelAuthority&&!ownerIntentId)throw new StoreError('Owner authorization required for file review',403);
+    const job=this.files.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(fileJobId(id));
+    const revision=this.saved.revision,modelRevision=this.options.analysisRevision?.(),host=this.analysisHost(id);
+    const settings=this.snapshotAnalysisSettings(job?.policy_json?effectiveFileSettings(JSON.parse(String(job.policy_json)),this.policy(),this.saved.settings,this.runtime.registry):this.currentSettings());
+    const connection=settings.modelIdentity&&settings.modelSnapshot?agentModelConnection(settings.modelIdentity,settings.modelSnapshot):undefined;
+    try{
+      const result=await this.runModelStage({operationId:host.operationId,captureId:id,stage:'file-review',ownerIntentId,connection,reviewEvidenceIds:options?.evidenceIds},
+        AbortSignal.timeout(settings.timeoutMs),(signal,assertCurrent)=>analyze(records,prompt,settings,signal,host,options?.validateOutput,{responseMode:options?.responseMode,reviewAuthority:assertCurrent}));
+      this.assertOpen();
+      if(revision!==this.saved.revision||modelRevision!==this.options.analysisRevision?.())throw new StoreError('Review model configuration changed',409);
+      return result;
+    }catch(error){
+      if(error instanceof ProviderFailure&&error.details.code==='background_model_authorization_required')throw new StoreError('File review authorization changed',409);
+      throw error;
+    }
+  }
   close(){return this.closing??=(async()=>{
     if(this.owned)await this.engine.close();
     // Unregister stops this module's claims and interrupts its local work while

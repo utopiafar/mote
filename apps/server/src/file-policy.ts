@@ -51,8 +51,10 @@ export function parseFilePolicy(raw:unknown,previous:FilePolicy,registry:Process
 }
 export function acceptsType(types:string[],pattern:string){return types.some(t=>matchesFileType(t.endsWith('/')?t+'*':t,pattern));}
 export type AppliedFilePolicy={revision:string;rule:PolicyRule;profile:ProcessingProfile;services:Omit<ProcessingService,'apiKey'>[]};
-export function selectFilePolicy(policy:FilePolicy,sourceId:string,mime:string,revision:string):AppliedFilePolicy{
-  const rule=resolveFileRule(policy,sourceId,mime),profile=policy.profiles.find(p=>p.id===rule.profileId)!;
+export function selectFilePolicy(policy:FilePolicy,sourceId:string,mime:string,revision:string,override?:string):AppliedFilePolicy{
+  const rule=override?{sourceId,type:mime,profileId:override}:resolveFileRule(policy,sourceId,mime);
+  const profile=policy.profiles.find(p=>p.id===rule.profileId);
+  if(!profile)throw new StoreError('File processing profile is unavailable',409);
   return structuredClone({revision,rule,profile,services:policy.services.filter(s=>s.id===profile.serviceId||s.id===profile.modelServiceId).map(({apiKey,...s})=>s)});
 }
 export function effectiveFileSettings(applied:AppliedFilePolicy,policy:FilePolicy,base:FileProcessingSettings,registry:ProcessorRegistry){

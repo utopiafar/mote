@@ -34,6 +34,7 @@ import {
   onMaterialsDeleted,
   onSourceHeadMarkedDeleted,
   prepareCaptureDeletion,
+  retireBrowsingFootprints,
 } from './retirement-hooks.js';
 import { ASSISTANT_REVISION, IDEAS_BASE_REVISION, LIBRARY_REVISION, MEMORY_RESULTS_REVISION, bumpProjectionRevision } from './projection-revisions.js';
 import { recordConversationLifecycleEvent } from './memory-lifecycle-events.js';
@@ -81,6 +82,7 @@ export interface HardDeleteOptions {
 export interface DeletionServiceOptions {
   readonly now?: () => string;
   readonly invalidation?: InvalidationCoordinator;
+  readonly beforeHide?: (evidenceIds: readonly string[]) => void;
 }
 
 function runInTx<T>(db: DatabaseSync, fn: () => T): T {
@@ -139,11 +141,13 @@ export class DeletionService {
   private readonly now: () => string;
   private readonly externalFts: boolean;
   private readonly invalidation?: InvalidationCoordinator;
+  private readonly beforeHide?: DeletionServiceOptions['beforeHide'];
 
   constructor(private readonly db: DatabaseSync, options: DeletionServiceOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.externalFts = isV2ExternalContentFts(db);
     this.invalidation = options.invalidation;
+    this.beforeHide = options.beforeHide;
   }
 
   private promoteNextCanonical(deletedId: string, ts: string): string | undefined {
@@ -267,8 +271,40 @@ export class DeletionService {
       const captureIdSet = new Set(target.captureIds ?? []);
       const materialIdSet = new Set(target.materialIds ?? []);
 
-      // 1. Soft-delete all targeted items/captures in single-track `items` and promote canonical siblings.
       const allTargetIds = new Set<string>([...itemIdSet, ...captureIdSet]);
+      // Resolve dependents while the originals and their canonical identities
+      // are still readable. A later rebuild must never reopen an old pinned ref.
+      const active = allTargetIds.size && hasTable(this.db, 'items') ? this.db.prepare(
+        'SELECT id FROM items WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))',
+      ).all(JSON.stringify([...allTargetIds])).map(row => String(row.id)) : [];
+      const allEvidenceIds = new Set(active);
+      if (active.length && hasTable(this.db, 'item_chunks')) {
+        for (const row of this.db.prepare('SELECT id FROM item_chunks WHERE item_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(active))) {
+          allEvidenceIds.add(String(row.id));
+        }
+      }
+      if (active.length && hasEvidenceLinksTable(this.db) && hasTable(this.db, 'material_state')) {
+        const affected = this.db.prepare(`SELECT h.item_id,h.revision,MAX(CAST(json_extract(r.metadata_json,'$.sequence') AS INTEGER)) AS last_sequence,
+            CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER) AS head_sequence
+          FROM evidence_links m JOIN material_state h ON h.id='mh:'||json_extract(m.metadata_json,'$.material_id')
+          JOIN material_state r ON r.id='mr:'||h.item_id||'@'||json_extract(m.metadata_json,'$.revision') AND r.kind='material_revision'
+          WHERE m.owner_type='material_rev' AND m.target_type='capture'
+            AND m.target_id IN (SELECT 'capture:'||value FROM json_each(?))
+            AND h.kind='material_head' AND h.current=1 GROUP BY h.item_id`).all(JSON.stringify(active));
+        for (const row of affected) {
+          if (row.last_sequence === row.head_sequence) materialIdSet.add(String(row.item_id));
+          else this.db.prepare(`UPDATE material_state SET metadata_json=json_set(metadata_json,'$.min_visible_sequence',
+            max(coalesce(json_extract(metadata_json,'$.min_visible_sequence'),1),?)) WHERE id=?`).run(Number(row.last_sequence)+1,`mh:${row.item_id}`);
+        }
+      }
+      if (materialIdSet.size && hasTable(this.db, 'material_state')) {
+        for (const row of this.db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...materialIdSet]))) {
+          allEvidenceIds.add(String(row.id));
+        }
+      }
+      if (allEvidenceIds.size) this.beforeHide?.([...allEvidenceIds]);
+
+      // 1. Soft-delete all targeted items/captures in single-track `items` and promote canonical siblings.
       const hiddenSet = new Set<string>();
       for (const id of allTargetIds) {
         const res = this.hideItemRow(id, ts);
@@ -281,21 +317,14 @@ export class DeletionService {
         }
       }
 
-      // 2. For hidden capture/item rows, expand chunk evidence IDs and mark source_heads deleted
-      //    (never delete published memories!).
-      const allEvidenceIds = new Set<string>([...hiddenSet]);
+      // 2. Mark source heads deleted without removing retained memories.
       if (hiddenSet.size) {
+        retireBrowsingFootprints(this.db, [...hiddenSet]);
         const hasSyncState = hasTable(this.db, 'connector_sync_state');
-        const hasChunks = hasTable(this.db, 'item_chunks');
         const hasChanges = hasTable(this.db, 'changes') && hasColumn(this.db, 'changes', 'operation');
         const insChange = hasChanges ? this.db.prepare("INSERT INTO changes(id,operation,changed_at) VALUES(?,'delete',?)") : undefined;
         for (const id of hiddenSet) {
           if (captureIdSet.has(id)) hiddenCaptureIds.push(id);
-          if (hasChunks) {
-            for (const c of this.db.prepare('SELECT id FROM item_chunks WHERE item_id=?').all(id) as Array<{ id: string }>) {
-              allEvidenceIds.add(c.id);
-            }
-          }
           if (hasSyncState) {
             this.db.prepare("UPDATE connector_sync_state SET current=0 WHERE kind='source_head' AND content_text=?").run(id);
             onSourceHeadMarkedDeleted(this.db, [id]);
@@ -311,12 +340,13 @@ export class DeletionService {
         for (const id of materialIdSet) {
           const head = this.db.prepare("SELECT item_id AS id,content_text AS source_id,CAST(json_extract(metadata_json,'$.sequence') AS INTEGER) AS sequence,revision,CAST(COALESCE(json_extract(metadata_json,'$.min_visible_sequence'),1) AS INTEGER) AS min_visible_sequence FROM material_state WHERE id=? AND kind='material_head' AND current=1").get(`mh:${id}`) as { id: string; source_id: string; sequence: number; revision: string; min_visible_sequence: number } | undefined;
           if (!head) continue;
-          this.db.prepare("UPDATE material_state SET current=0,updated_at=? WHERE id=? AND kind='material_head'").run(ts, `mh:${id}`);
-          onMaterialHeadUpdated(this.db, id, head.source_id, head.sequence, head.revision, 1, head.min_visible_sequence);
+          // Implicitly affected heads can be rebuilt from surviving members.
+          const retired = Number(target.materialIds?.includes(id) === true);
+          const floor = Math.max(head.sequence + 1, head.min_visible_sequence);
+          this.db.prepare("UPDATE material_state SET current=?,metadata_json=json_set(metadata_json,'$.min_visible_sequence',?),updated_at=? WHERE id=? AND kind='material_head'").run(1-retired, floor, ts, `mh:${id}`);
+          this.db.prepare("DELETE FROM material_state WHERE id=? AND kind='material_searchable'").run(`mat_srch:${id}`);
+          onMaterialHeadUpdated(this.db, id, head.source_id, head.sequence, head.revision, retired, floor);
           if (!this.externalFts && hasTable(this.db, 'items_fts_keys')) deleteItemFts(this.db, id, 'material');
-          for (const a of this.db.prepare("SELECT content_text AS id FROM material_state WHERE kind='material_evidence' AND item_id=?").all(id) as Array<{ id: string }>) {
-            allEvidenceIds.add(a.id);
-          }
         }
       }
 

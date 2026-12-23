@@ -21,6 +21,10 @@ import {
   type TimeAllocationSummaryResponse,
 } from '@mote/shared/time-allocation';
 import { buildApp } from '../src/app.js';
+import { FactStreamReader } from '../src/fact-stream.js';
+import { BrowsingFootprintStore } from '../src/plugins/browsing-footprint/store.js';
+import { createMoteContextPort } from '../src/plugins/plugin-context-service.js';
+import { PluginStorageEngine } from '../src/plugins/plugin-storage.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import { authorizeFixtureModels } from './fixtures/model-authorization.js';
 
@@ -445,4 +449,50 @@ test('downstream insight plugins consume unified Android+macOS FactStream end-to
   assert.equal(capJson.cappedFrom, '2026-10-06');
   assert.equal(capJson.truncatedDays, 16);
   assert.ok(capJson.skippedDates.includes('2026-11-05'), 'newest day in the 47-day range is included, not dropped');
+});
+
+test('browsing forget purges the item and whole-day digest across restart and rejects a stale analysis', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'mote-footprint-withdrawal-'));
+  const config = fixtureConfig(directory), headers = { authorization: 'Bearer ' + config.privateCredential!.token };
+  let node = await buildApp(config, { backgroundWorker: false });
+  t.after(async () => { await node.app.close(); rmSync(directory, { recursive: true, force: true }); });
+  const [a,b] = [randomUUID(),randomUUID()], date = '2026-11-05', root = '/api/plugins/browsing-footprint';
+  const read = async (path:string) => {
+    const response = await node.app.inject({ url: root + '/' + path + '?from=' + date + '&to=' + date + '&tz=UTC', headers });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  for (const id of [a,b]) await node.store.ingest({ id, appId: id, appName: id, deviceId: id, deviceName: 'Generated',
+    capturedAt: date + 'T03:00:00Z', platform: 'macos', source: 'screen', durationMs: 0, ocrText: 'Generated title ' + id });
+  const analyzed = await node.app.inject({ method: 'POST', url: root + '/analyze', headers, payload: { date, timeZone:'UTC' } });
+  assert.equal(analyzed.json().itemsSaved, 2, analyzed.body);
+  assert.equal((await read('summary')).digests.length, 1);
+  const old = node.store.db.prepare('SELECT * FROM plugin_kv WHERE plugin_id=?').all(BROWSING_FOOTPRINT_PLUGIN_ID);
+  assert.ok(JSON.stringify(old).includes(a));
+  node.store.forget(a);
+  assert.ok(!JSON.stringify(node.store.db.prepare('SELECT * FROM plugin_kv WHERE plugin_id=?').all(BROWSING_FOOTPRINT_PLUGIN_ID)).includes(a));
+  const storage = new PluginStorageEngine(node.store.db).scope(BROWSING_FOOTPRINT_PLUGIN_ID);
+  const footprints = new BrowsingFootprintStore(storage, createMoteContextPort({db:node.store.db,facts:new FactStreamReader(node.store)}));
+  // An uncited input can still appear in the narrative produced by a late model.
+  await assert.rejects(footprints.replaceDayAnalysis(date, 'UTC', [], {headline:a,summary:a,topTopics:[]}, [a,b]), /evidence changed/);
+  const check = async () => {
+    const summary = await read('summary'), items = await read('items');
+    assert.equal(summary.totalItems, 1);
+    assert.deepEqual(summary.byApp.map((app:{appId:string})=>app.appId), [b]);
+    assert.deepEqual(summary.digests, []);
+    assert.deepEqual(items.items.map((item:{evidenceId:string})=>item.evidenceId), [b]);
+    assert.ok(!JSON.stringify([summary,items]).includes(a));
+  };
+  await check();
+  // Simulate a pre-fix backup containing old plugin rows with no live original.
+  for (const row of old) node.store.db.prepare('INSERT OR REPLACE INTO plugin_kv(plugin_id,namespace,key,value_json,updated_at) VALUES(?,?,?,?,?)')
+    .run(row.plugin_id,row.namespace,row.key,row.value_json,row.updated_at);
+  await node.app.close();
+  node = await buildApp(config, { backgroundWorker: false });
+  await check();
+  const fresh = await node.app.inject({ method:'POST',url:root+'/analyze',headers,payload:{date,timeZone:'UTC'} });
+  assert.equal(fresh.json().itemsSaved,1,fresh.body);
+  const rebuilt=await read('summary');
+  assert.equal(rebuilt.digests.length,1);
+  assert.ok(!JSON.stringify(rebuilt).includes(a));
 });

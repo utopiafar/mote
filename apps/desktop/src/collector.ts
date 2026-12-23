@@ -196,6 +196,9 @@ export class Collector {
     this.lastSample = undefined;
     this.sampleAnchorVersion++;
   }
+  private effectiveCollection(appId: string, cfg: Config) {
+    return this.capturePolicy.isCentralExcludedApp(appId) ? NO_COLLECTION : collectionForApp(appId, cfg);
+  }
   private syncDaemonWatch(): void {
     if (!this.daemon || this.closed) return;
     const enabled = this.running && !this.connectionHeld;
@@ -210,6 +213,7 @@ export class Collector {
     this.pendingDurationSeals++;
     const work = this.durationSealChain.then(async () => {
       if (!this.running || this.closed || this.captureConfigGeneration !== captureGeneration) return;
+      if (!this.effectiveCollection(event.appId, this.config).duration) return;
       await this.queue.enqueue(event);
       this.lastCaptureAt = event.capturedAt;
     });
@@ -300,7 +304,7 @@ export class Collector {
     const captureGeneration = this.captureConfigGeneration;
     let sealedEvent: CaptureEvent | undefined;
     if (prev && prev.monotonicMs !== undefined && prev.appId !== UNKNOWN_FOREGROUND) {
-      const prevSelected = collectionForApp(prev.appId, cfg);
+      const prevSelected = this.effectiveCollection(prev.appId, cfg);
       const rawDelta = event.monotonicMs - prev.monotonicMs;
       const maxContinuousGap = Math.max(MAX_DURATION_SEGMENT_MS, cfg.intervalMs * 3);
       if (prevSelected.duration && rawDelta > 0 && rawDelta <= maxContinuousGap) {
@@ -328,7 +332,7 @@ export class Collector {
     }
     // Atomically advance anchor BEFORE enqueueing so concurrent periodic capture cannot double-count.
     const next = event.payload;
-    if (next.appId !== UNKNOWN_FOREGROUND && collectionForApp(next.appId, cfg).duration) {
+    if (this.effectiveCollection(next.appId, cfg).duration) {
       this.lastSample = { at: Date.now(), monotonicMs: event.monotonicMs, appId: next.appId, appName: next.appName };
       this.sampleAnchorVersion++;
     } else {
@@ -414,11 +418,13 @@ export class Collector {
     if (this.running) return;
     if (this.capturing) throw new Error(moteText("正在结束上一轮采集，稍后再试"));
     if (currentPlatform !== 'macos') throw new Error(moteText("此 MVP 只支持 macOS 采集；Windows/Linux 需要接入可靠前台应用识别后才可启用"));
+    const intent = this.stopIntent;
+    await this.capturePolicy.load();
+    if (this.running || this.closed || this.connectionHeld || this.stopIntent !== intent) return;
     void this.events?.record('CAPTURE', 'STARTED');
     this.running = true; this.daemonSleeping = false; this.batteryPaused = false; this.batteryChecked = false;
     this.state = 'capturing'; this.message = moteText("已开启；按应用级别记录，完整内容先经过本地隐私过滤");
     this.invalidateAnchor();this.lastImageFeatures=undefined;this.lastImageScopeKey=undefined;this.lastImageAxTextHash=undefined;this.lastAxOnlyScopeKey=undefined;this.lastAxOnlyTextHash=undefined;this.lastUiPageScopeKey=undefined;this.lastUiPageHash=undefined;this.lastScreenshotByPage.clear();this.lastImageAt=undefined;
-    void this.capturePolicy.load();
     this.powerDegrade.reset();
     this.syncDaemonWatch();
     this.publish(); void this.capture('fallback'); void this.sendHeartbeat();
@@ -521,15 +527,13 @@ export class Collector {
       const anchorVersionBeforeForeground = this.sampleAnchorVersion;
       const foreground = await foregroundApplication(this.helperPath, abort.signal, this.daemon);
       if (!valid()) return;
-      const selected = this.capturePolicy.isCentralExcludedApp(foreground.appId)
-        ? { ...NO_COLLECTION }
-        : collectionForApp(foreground.appId, cfg);
+      const selected = this.effectiveCollection(foreground.appId, cfg);
       if (!selected.duration&&!selected.screenshots&&!selected.structured) { this.pause(moteText("当前应用设置为不记录，已跳过本次采样")); return; }
       this.state = 'capturing'; this.message = moteText("已开启；按应用级别记录，完整内容先经过本地隐私过滤"); this.publish();
       const observationId=randomUUID(),at=new Date(startedAt).toISOString();
       const observation={id:observationId,selected:{...selected}};
       const base={deviceId:cfg.deviceId,deviceName:cfg.deviceName,platform:currentPlatform,capturedAt:at,appId:foreground.appId,appName:foreground.appName};
-      const sameForeground=async()=>{const after=await foregroundApplication(this.helperPath,abort.signal,this.daemon);return valid()&&after.appId===foreground.appId&&after.pid===foreground.pid;};
+      const sameForeground=async()=>{const after=await foregroundApplication(this.helperPath,abort.signal,this.daemon);return valid()&&after.appId===foreground.appId&&after.pid===foreground.pid&&!this.capturePolicy.isCentralExcludedApp(after.appId);};
       let durationMetadata: import('@mote/shared').RecordMetadata | undefined;
       // Duration is the sole usage accumulator. It does not require window or content access.
       if(selected.duration){
@@ -1053,7 +1057,7 @@ export class Collector {
       }
       if (!valid() || !await sameForeground()) return;
       const before = await activeApplication(this.helperPath, abort.signal);
-      if (!valid()||before.appId !== foreground.appId || before.pid !== foreground.pid || !collectionForApp(before.appId,cfg).screenshots || !permitsVisibleContent(before.visibleAppIds, before.unknownVisibleWindows, cfg)) return;
+      if (!valid()||before.appId !== foreground.appId || before.pid !== foreground.pid || !this.effectiveCollection(before.appId,cfg).screenshots || !permitsVisibleContent(before.visibleAppIds, before.unknownVisibleWindows, cfg)) return;
       const display = screen.getPrimaryDisplay();
       const scale = Math.min(1, cfg.captureMaxSide / Math.max(display.size.width, display.size.height));
       const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: Math.round(display.size.width * scale), height: Math.round(display.size.height * scale) }, fetchWindowIcons: false });
@@ -1213,7 +1217,9 @@ export class Collector {
           pendingRecords: Math.min(1_000_000, sync.pendingRecords), lastUploadAt: sync.lastUploadAt, nextUploadAt: sync.nextUploadAt,
         },
       }, this.events, abort.signal);
-      void this.capturePolicy.syncIfDue(this.config, { force: explicit, signal: AbortSignal.any([abort.signal, this.shutdownAbort.signal]) }).catch(() => undefined);
+      void this.capturePolicy.syncIfDue(this.config, { force: explicit, signal: AbortSignal.any([abort.signal, this.shutdownAbort.signal]) }).then(() => {
+        if (this.lastSample && this.capturePolicy.isCentralExcludedApp(this.lastSample.appId)) this.invalidateAnchor();
+      }).catch(() => undefined);
     } catch (error) { void this.events?.record('HEARTBEAT', failureCode(error, 'HEARTBEAT'), {errorName:safeErrorName(error)}); }
     finally { this.heartbeatInFlight = false; }
   }
