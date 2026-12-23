@@ -733,13 +733,19 @@ export class FactStreamReader {
     const { after, before } = localDayUtcBounds(args.from, args.to, tz);
     for (const fact of this.durationFacts({ after, before, ...(args.sourceIds !== undefined ? { sourceIds: args.sourceIds } : {}) })) {
       const startMs = Date.parse(fact.startAt);
-      const endMs = Date.parse(fact.capturedAt);
+      const endMs = startMs + fact.durationMs;
       if (fact.durationMs <= 0 || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
         continue;
       }
+      // Carry the clipped endpoints too. Otherwise a second-day slice
+      // appears to start before midnight when compared with other intervals.
+      let cursor = startMs;
       for (const slice of splitIntervalByLocalDay(startMs, endMs, tz)) {
+        const sliceStart = cursor;
+        cursor += slice.durationMs;
         if (slice.date < args.from || slice.date > args.to) continue;
-        yield { ...fact, date: slice.date, durationMs: slice.durationMs };
+        yield { ...fact, date: slice.date, durationMs: slice.durationMs,
+          startAt: new Date(sliceStart).toISOString(), capturedAt: new Date(cursor).toISOString() };
       }
     }
   }

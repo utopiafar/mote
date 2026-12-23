@@ -27,11 +27,27 @@ test('handoff codes are single use, expire, honor the client deadline and rechec
  const f=await fixture(t);const parent=await f.connections.session(serverUrl,'Generated');
  const active=()=>{const c=f.connections.authenticate('Bearer '+parent.token);assert.ok(c);f.connections.assertActive(c);};
  const first=f.handoffs.ticket(parent.token,active);
- assert.ok(!JSON.stringify(first).includes(parent.token));assert.equal(f.handoffs.exchange(first).token,parent.token);
+ assert.ok(!JSON.stringify(first).includes(parent.token));assert.equal((await f.handoffs.exchange(first)).token,parent.token);
  assert.throws(()=>f.handoffs.exchange(first));
  const expired=f.handoffs.ticket(parent.token,active);f.advance(60000);assert.throws(()=>f.handoffs.exchange(expired));
  const bounded=f.handoffs.ticket(parent.token,active,1);assert.throws(()=>f.handoffs.exchange(bounded));
  const revoked=f.handoffs.ticket(parent.token,active);await f.connections.revoke(parent.credentialId);assert.throws(()=>f.handoffs.exchange(revoked));
+});
+test('root exchange never issues on ticket creation, caps server lifetime and revokes a grant that misses its deadline',async t=>{
+ const f=await fixture(t);
+ const ticket=f.handoffs.ticket({serverUrl},()=>{});
+ assert.equal(f.connections.inventory().items.length,0);
+ const session=await f.handoffs.exchange(ticket);
+ assert.equal(session.expiresAt,undefined,'preserve browser session storage when no client deadline was supplied');
+ assert.ok(f.connections.authenticate('Bearer '+session.token));
+ f.advance(30*86400000);
+ assert.equal(f.connections.authenticate('Bearer '+session.token),undefined);
+ const late=f.handoffs.ticket({serverUrl},()=>{});
+ const pending=f.handoffs.exchange(late);
+ assert.throws(()=>f.handoffs.exchange(late),{code:'login_expired'});
+ f.advance(60000);
+ await assert.rejects(Promise.resolve(pending),{code:'login_expired'});
+ assert.ok(f.connections.inventory().items.at(-1)?.revokedAt);
 });
 test('browser approval issues one full client grant and only the generating client can poll or acknowledge it',async t=>{
  const f=await fixture(t),{id}=f.handoffs.create(input);

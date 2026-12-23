@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,writeFile,rm,mkdir,stat,rename} from 'node:fs/promises';
+import {chmod,mkdtemp,readFile,writeFile,rm,mkdir,stat,rename} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {spawnSync} from 'node:child_process';
@@ -10,6 +10,47 @@ const composeAvailable = spawnSync('docker', ['compose', 'version'], { stdio: 'i
 import {profilePaths,initialize,loadProfile,effectiveConfiguration,isolatedEnvironment,setPublicUrl,compose,composeEnvironment,dockerConfigurationUser,health,withProfileLock} from '../profile-lib.mjs';
 import {parseConfigDocument,serializeConfigDocument} from '../../packages/shared/src/config-file.ts';
 async function fixture(t) {const directory=await mkdtemp(join(tmpdir(),'mote-yaml-profile-'));t.after(()=>rm(directory,{recursive:true,force:true}));return directory;}
+test('native init and config share a private profile without allowing new literal credentials',async t=>{
+ const home=await fixture(t),paths=profilePaths('r2test',home),profile=['--profile',paths.profile,'--home',home];
+ const run=(args,status=0)=>{
+  const result=spawnSync(process.execPath,['scripts/mote.mjs',...args],{cwd:new URL('../../',import.meta.url),encoding:'utf8',timeout:30000});
+  assert.equal(result.status,status,result.stderr);
+  if(status){assert.match(result.stderr,/literal secret/i);return result.stderr;}
+  return JSON.parse(result.stdout);
+ };
+ run(['init',...profile,'--port','48934']);
+ const config=(...args)=>run(['config',...args,...profile]);
+ assert.equal(config('validate').revision,0);
+ assert.equal(config('get','server.port'),48934);
+ const before=await readFile(paths.configFile,'utf8'),initial=parseConfigDocument(before).savedDocument;
+ assert.equal(config('get','server.token'),'[redacted]');
+ assert.equal(config('get','media').workerToken,'[redacted]');
+ assert.equal(config('set','execution.interactiveConcurrency','3').revision,1);
+ assert.equal(config('get','execution.interactiveConcurrency'),3);
+ assert.equal(run(['config','validate','--file',paths.configFile]).revision,1);
+ const after=await readFile(paths.configFile,'utf8'),saved=parseConfigDocument(after).savedDocument;
+ assert.match(after,/# Private isolated profile/);
+ assert.equal((await stat(paths.configFile)).mode&0o777,0o600);
+ assert.equal(saved.server.token,initial.server.token);
+ assert.equal(saved.media.workerToken,initial.media.workerToken);
+ for(const [key,value] of [['models.deployment.apiKey','generated-private-value'],['models.deployment','{"apiKey":"generated-private-value"}'],['server.token','generated-private-value'],['media','{"workerToken":"generated-private-value"}']]){
+  const error=run(['config','set',key,value,...profile],1);
+  assert.ok(!error.includes('generated-private-value'));
+ }
+ assert.equal(await readFile(paths.configFile,'utf8'),after);
+ const copy=join(home,'copy.yaml');
+ await writeFile(copy,after,{mode:0o600});
+ run(['config','validate','--file',copy],1);
+ await chmod(paths.configFile,0o644);
+ run(['config','validate',...profile],1);
+ run(['config','set','execution.interactiveConcurrency','2',...profile],1);
+ assert.equal(await readFile(paths.configFile,'utf8'),after);
+ await chmod(paths.configFile,0o600);
+ saved.models={deployment:{apiKey:'generated-private-value'}};
+ await writeFile(paths.configFile,serializeConfigDocument(saved));
+ run(['config','validate',...profile],1);
+ run(['config','set','execution.interactiveConcurrency','2',...profile],1);
+});
 test('interrupted lifecycle recovery fails closed and ordinary stale PID recovery leaves no claim',async t=>{
  const directory=await fixture(t),p={directory},path=join(directory,'lifecycle.lock'),recovery=path+'.recovery';let entered=false;
  await writeFile(recovery,'generated-interrupted-recovery',{mode:0o600});

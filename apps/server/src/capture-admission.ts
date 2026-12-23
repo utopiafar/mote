@@ -1,7 +1,7 @@
 import type {CaptureInput} from '@mote/shared';
 import {assertActivityMetadata,StoreError} from './evidence-store.js';
 import type {FileStore} from './files.js';
-import type {ConnectionCredential} from './connections.js';
+import {collectorAllowsSource,type ConnectionCredential} from './connections.js';
 
 /** Correction provenance is minted only by the owner's reviewed Memory service. */
 export function assertExternalCaptures(inputs:CaptureInput[],owner=false){
@@ -16,6 +16,9 @@ export function assertExternalCaptures(inputs:CaptureInput[],owner=false){
 export function assertCaptureAttachments(inputs:CaptureInput[],files:FileStore,credential?:ConnectionCredential){
  for(const input of inputs)for(const id of input.metadata?.attachments??[]){
   const attachment=files.detail(id);
-  if(credential?.scope==='collector'&&files.sources.getSource(attachment.sourceId).deviceId!==credential.deviceId)throw new StoreError('Attachment belongs to another device',403);
+  if(credential?.scope==='collector'){
+    const source=files.sources.getSource(attachment.sourceId);
+    if(source.deviceId!==credential.deviceId||source.platform!==(credential.platform==='other'?'import':credential.platform)||!collectorAllowsSource(credential,source.id))throw new StoreError('Attachment outside collector scope',403);
+  }
  }
 }

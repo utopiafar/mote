@@ -1,6 +1,6 @@
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, readdir, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -58,12 +58,13 @@ test('former per-route quotas never replace validation or model configuration er
 
 test('more than 64 pending browser uploads survive restart, and more than 600 part replays preserve exact original bytes',async t=>{
   const {app,store,config,headers}=await fixture(t),bytes=Buffer.from('Generated durable original');
+  const pending=async()=> (await readdir(join(store.directory,'import-uploads'))).filter(name=>name.endsWith('.session.json')).length;
   let selected:{id:string}|undefined;
   for(let i=0;i<70;i++){
     const begun=await app.inject({method:'POST',url:'/api/import-uploads',headers,payload:{name:`generated-${i}.txt`,sizeBytes:bytes.length}});
     assert.equal(begun.statusCode,200,begun.body);selected=begun.json();
   }
-  assert.equal(store.db.prepare('SELECT count(*) n FROM import_uploads').get()!.n,70);
+  assert.equal(await pending(),70);
   for(let i=0;i<620;i++){
     const part=await app.inject({method:'PUT',url:`/api/import-uploads/${selected!.id}/parts/0`,headers:{...headers,'content-type':'application/octet-stream'},payload:bytes});
     assert.equal(part.statusCode,200,part.body);assert.equal(part.json().hash,sha256(bytes));
@@ -73,7 +74,7 @@ test('more than 64 pending browser uploads survive restart, and more than 600 pa
   try{
     const replay=await restarted.app.inject({method:'POST',url:'/api/import-uploads',headers,payload:{id:selected!.id,name:'generated-69.txt',sizeBytes:bytes.length}});
     assert.equal(replay.statusCode,200,replay.body);assert.equal(replay.json().parts.length,1);
-    assert.equal(restarted.store.db.prepare('SELECT count(*) n FROM import_uploads').get()!.n,70);
+    assert.equal(await pending(),70);
     const committed=await restarted.app.inject({method:'POST',url:`/api/import-uploads/${selected!.id}/commit`,headers});assert.equal(committed.statusCode,200,committed.body);
     const read=await restarted.app.inject({url:`/api/archived-files/${committed.json().id}/content`,headers});assert.equal(read.statusCode,200);assert.deepEqual(read.rawPayload,bytes);
   }finally{await restarted.app.close();}

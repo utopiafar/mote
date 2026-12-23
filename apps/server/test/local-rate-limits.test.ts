@@ -1,7 +1,7 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {request as httpRequest,type ClientRequest} from 'node:http';
@@ -117,9 +117,11 @@ test('129 durable tail ACK replays and paged receipt consumers stay outside admi
     for(let i=0;i<129;i++){
       const put=await f.call(route+'/'+id+'/parts/300','PUT',tail);assert.equal(put.status,200,put.text);assert.equal(put.body.hash,sha256(tail));
     }
-    const table=domain==='file'?'file_parts':'import_upload_parts';
-    const insert=f.node.store.db.prepare('INSERT INTO '+table+'(upload_id,part,hash,bytes) VALUES(?,?,?,?)');
-    for(let part=0;part<300;part++)insert.run(id,part,'a'.repeat(64),PART);
+    const path=join(f.directory,domain==='file'?'files/uploads':'import-uploads',id+'.session.json');
+    const session=JSON.parse(await readFile(path,'utf8'));
+    assert.equal(session.parts['300'].hash,sha256(tail));
+    for(let part=0;part<300;part++)session.parts[part]={part,hash:'a'.repeat(64),bytes:PART};
+    await writeFile(path,JSON.stringify(session));
     const response=await f.call(route+'/'+id);assert.equal(response.status,200);const page=response.body as FilePartPage;
     assert.equal(page.parts.length,FILE_PART_RECEIPTS);assert.equal(page.nextPart,255);
     let count=0,reads=0;

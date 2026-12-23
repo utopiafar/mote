@@ -6,7 +6,7 @@ import {
   type TimeAllocationDayRecord,
   type TimeAllocationOverride,
 } from '@mote/shared/time-allocation';
-import type { NormalizedFact } from '../../fact-stream.js';
+import type { DurationFact, NormalizedFact } from '../../fact-stream.js';
 import { expandDateRange, localDateKey, localDayUtcBounds, normalizeTimeZone } from '../insight-dates.js';
 import type { MoteContextPort } from '../plugin-context-service.js';
 import type { PluginStorageScope } from '../plugin-storage.js';
@@ -45,6 +45,71 @@ export function classifyAppHeuristic(appId: string, appName: string): TimeAlloca
     return 'life';
   }
   return 'other';
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+type Measurement = Pick<MeasuredDayData, 'apps' | 'totalMeasuredMs' | 'mediaPlaybackMs'>;
+
+function categoriesFor(apps: readonly TimeAllocationAppEntry[]) {
+  const categories = emptyTimeCategories();
+  for (const app of apps) categories[app.category] += app.durationMs;
+  return categories;
+}
+
+/** Union already day-clipped [start, end) intervals. Earlier starts take
+ * precedence, then longer intervals and stable device/app IDs. Only uncovered
+ * tails are charged to apps, so category totals match the activity union.
+ * Playback has an independent frontier and can overlap foreground activity. */
+function measureIntervals(facts: readonly DurationFact[]): Measurement {
+  const intervals = facts.map(fact => {
+    const start = Date.parse(fact.startAt);
+    return { fact, start, end: start + fact.durationMs };
+  }).filter(({ start, end }) => Number.isFinite(start) && Number.isFinite(end) && end > start);
+  intervals.sort((a, b) => a.start - b.start || b.end - a.end ||
+    a.fact.deviceId.localeCompare(b.fact.deviceId) || a.fact.platform.localeCompare(b.fact.platform) ||
+    a.fact.appId.localeCompare(b.fact.appId) || a.fact.appName.localeCompare(b.fact.appName));
+
+  const covered = { activity: -Infinity, media: -Infinity };
+  const totals = { activity: 0, media: 0 };
+  const apps = new Map<string, TimeAllocationAppEntry>();
+  for (const { fact, start, end } of intervals) {
+    const source = fact.source;
+    // A fall-back civil day can contain 25 hours. Apply the reporting cap
+    // before attribution so the last app never exceeds the remaining budget.
+    const added = Math.min(end - Math.max(start, covered[source]), DAY_MS - totals[source]);
+    if (added <= 0) continue;
+    covered[source] = end;
+    totals[source] += added;
+    if (source === 'media') continue;
+
+    const appId = fact.appId || fact.appName || 'unknown';
+    const key = `${fact.platform}:${appId}`;
+    const existing = apps.get(key);
+    if (existing) existing.durationMs += added;
+    else apps.set(key, {
+      appId, appName: fact.appName || appId, platform: fact.platform,
+      durationMs: added, category: classifyAppHeuristic(appId, fact.appName),
+    });
+  }
+  return {
+    totalMeasuredMs: totals.activity,
+    mediaPlaybackMs: totals.media,
+    apps: [...apps.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId) || a.platform.localeCompare(b.platform)),
+  };
+}
+
+export function sameMeasurement(stored: TimeAllocationDayRecord, current: Measurement, timeZone: string): boolean {
+  return stored.timeZone === timeZone && stored.totalMeasuredMs === current.totalMeasuredMs &&
+    stored.mediaPlaybackMs === current.mediaPlaybackMs && stored.apps.length === current.apps.length &&
+    stored.apps.every((app, index) => {
+      const other = current.apps[index]!;
+      return app.appId === other.appId && app.platform === other.platform && app.durationMs === other.durationMs;
+    });
+}
+
+function applyOverrides<T extends Measurement>(measurement: T, overrides: ReadonlyMap<string, TimeAllocationCategory>) {
+  const apps = measurement.apps.map(app => ({ ...app, category: overrides.get(app.appId) ?? app.category }));
+  return { ...measurement, apps, categories: categoriesFor(apps) };
 }
 
 function normalizeDay(raw: TimeAllocationDayRecord): TimeAllocationDayRecord {
@@ -115,35 +180,8 @@ export class TimeAllocationStore {
     const deviceFilter = options?.deviceFilter?.trim().toLowerCase() ?? '';
     const matchesDevice = (deviceId: string) => !deviceFilter || deviceId.toLowerCase().includes(deviceFilter);
     const overrides = new Map((await this.listOverrides()).map(o => [o.appId, o.category]));
-    const appMap = new Map<string, TimeAllocationAppEntry>();
-    let totalMeasuredMs = 0;
-    let mediaPlaybackMs = 0;
-
-    // Use the exact same midnight-clipped duration stream as getSummary so
-    // single-day analysis and range summaries always agree to the millisecond.
-    for (const fact of await this.context.durationFacts({ after, before })) {
-      if (!matchesDevice(fact.deviceId)) continue;
-      if (fact.source === 'activity' && fact.durationMs > 0) {
-        totalMeasuredMs += fact.durationMs;
-        const appId = fact.appId || fact.appName || 'unknown';
-        const key = `${fact.platform}:${appId}`;
-        const existing = appMap.get(key);
-        if (existing) {
-          existing.durationMs += fact.durationMs;
-        } else {
-          const category = overrides.get(appId) ?? classifyAppHeuristic(appId, fact.appName);
-          appMap.set(key, {
-            appId,
-            appName: fact.appName || appId,
-            platform: fact.platform,
-            durationMs: fact.durationMs,
-            category,
-          });
-        }
-      } else if (fact.source === 'media') {
-        mediaPlaybackMs += fact.durationMs;
-      }
-    }
+    const facts = await this.context.durationFacts({ after, before });
+    const measured = measureIntervals(facts.filter(fact => matchesDevice(fact.deviceId)));
 
     const { dated: contextFacts } = await this.context.queryDayFacts({
       date,
@@ -155,19 +193,10 @@ export class TimeAllocationStore {
     });
     const filteredContext = contextFacts.filter(fact => matchesDevice(fact.deviceId) && (fact.source === 'media' || Boolean(fact.text.trim() || fact.url)));
 
-    const apps = [...appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId));
-    const categories = emptyTimeCategories();
-    for (const app of apps) {
-      categories[app.category] = (categories[app.category] ?? 0) + app.durationMs;
-    }
-
     return {
       date,
       timeZone: tz,
-      totalMeasuredMs,
-      mediaPlaybackMs,
-      apps,
-      categories,
+      ...applyOverrides(measured, overrides),
       contextFacts: filteredContext.slice(0, 80),
     };
   }
@@ -185,20 +214,18 @@ export class TimeAllocationStore {
   ): Promise<TimeAllocationDayRecord> {
     const now = new Date().toISOString();
     const overrides = new Map((await this.listOverrides()).map(o => [o.appId, o.category]));
-    const categories = emptyTimeCategories();
-    const apps: TimeAllocationAppEntry[] = measured.apps.map(app => {
-      // Owner explicit overrides ALWAYS win over LLM guesses
-      const category = overrides.get(app.appId) ?? refinedCategories.get(app.appId) ?? app.category;
-      categories[category] = (categories[category] ?? 0) + app.durationMs;
-      return { ...app, category };
-    });
+    // Store the underlying inference separately from the current override,
+    // so removing an override works even if analysis ran while it was active.
+    const apps = measured.apps.map(app => ({
+      ...app, category: refinedCategories.get(app.appId) ?? classifyAppHeuristic(app.appId, app.appName),
+    }));
 
     const record: TimeAllocationDayRecord = {
       date: measured.date,
       timeZone: measured.timeZone,
       totalMeasuredMs: measured.totalMeasuredMs,
       mediaPlaybackMs: measured.mediaPlaybackMs,
-      categories,
+      categories: categoriesFor(apps),
       apps,
       summary,
       focusInsight,
@@ -207,7 +234,7 @@ export class TimeAllocationStore {
       updatedAt: now,
     };
     await this.storage.set(measured.date, record, NS_DAYS);
-    return record;
+    return applyOverrides(record, overrides);
   }
 
   async getSummary(from: string, to: string, timeZone?: string, options?: { deviceFilter?: string }) {
@@ -232,42 +259,13 @@ export class TimeAllocationStore {
       }
     }
 
-    const measuredByDate = new Map<string, {
-      totalMeasuredMs: number;
-      mediaPlaybackMs: number;
-      appMap: Map<string, TimeAllocationAppEntry>;
-    }>();
-    const dateSet = new Set(dates);
+    const factsByDate = new Map<string, DurationFact[]>();
     if (dates.length) {
       for (const fact of await this.context.durationFactsByDay({ from: dates[0], to: dates.at(-1)!, timeZone: tz })) {
         if (!matchesDevice(fact.deviceId)) continue;
-        const date = fact.date;
-        if (!dateSet.has(date)) continue;
-        let bucket = measuredByDate.get(date);
-        if (!bucket) {
-          bucket = { totalMeasuredMs: 0, mediaPlaybackMs: 0, appMap: new Map() };
-          measuredByDate.set(date, bucket);
-        }
-        if (fact.source === 'activity' && fact.durationMs > 0) {
-          bucket.totalMeasuredMs += fact.durationMs;
-          const appId = fact.appId || fact.appName || 'unknown';
-          const key = `${fact.platform}:${appId}`;
-          const existing = bucket.appMap.get(key);
-          if (existing) {
-            existing.durationMs += fact.durationMs;
-          } else {
-            const category = overrideMap.get(appId) ?? classifyAppHeuristic(appId, fact.appName);
-            bucket.appMap.set(key, {
-              appId,
-              appName: fact.appName || appId,
-              platform: fact.platform,
-              durationMs: fact.durationMs,
-              category,
-            });
-          }
-        } else if (fact.source === 'media') {
-          bucket.mediaPlaybackMs += fact.durationMs;
-        }
+        const bucket = factsByDate.get(fact.date) ?? [];
+        bucket.push(fact);
+        factsByDate.set(fact.date, bucket);
       }
     }
 
@@ -279,42 +277,19 @@ export class TimeAllocationStore {
 
     for (const date of dates) {
       const stored = storedByDate.get(date) ?? null;
-      const bucket = measuredByDate.get(date);
-      const measuredApps = bucket
-        ? [...bucket.appMap.values()].sort((a, b) => b.durationMs - a.durationMs || a.appId.localeCompare(b.appId))
-        : [];
-      const measuredCategories = emptyTimeCategories();
-      for (const app of measuredApps) {
-        measuredCategories[app.category] = (measuredCategories[app.category] ?? 0) + app.durationMs;
-      }
-      const measuredTotalMs = bucket?.totalMeasuredMs ?? 0;
-      const measuredMediaMs = bucket?.mediaPlaybackMs ?? 0;
-      let day: TimeAllocationDayRecord;
-
-      if (stored && stored.totalMeasuredMs === measuredTotalMs && stored.mediaPlaybackMs === measuredMediaMs) {
-        // Re-apply latest owner overrides cleanly on read
-        const cats = emptyTimeCategories();
-        const apps = stored.apps.map(app => {
-          const category = overrideMap.get(app.appId) ?? app.category;
-          cats[category] = (cats[category] ?? 0) + app.durationMs;
-          return { ...app, category };
-        });
-        day = { ...stored, categories: cats, apps };
-      } else {
-        day = {
-          date,
-          timeZone: tz,
-          totalMeasuredMs: measuredTotalMs,
-          mediaPlaybackMs: measuredMediaMs,
-          categories: measuredCategories,
-          apps: measuredApps,
-          summary: stored?.summary ?? '',
-          focusInsight: stored?.focusInsight ?? '',
-          source: stored ? stored.source : 'measured',
-          analyzedAt: stored?.analyzedAt ?? null,
-          updatedAt: stored?.updatedAt ?? '',
-        };
-      }
+      const measured = measureIntervals(factsByDate.get(date) ?? []);
+      const day: TimeAllocationDayRecord = stored && sameMeasurement(stored, measured, tz)
+        ? applyOverrides(stored, overrideMap)
+        : {
+            date,
+            timeZone: tz,
+            ...applyOverrides(measured, overrideMap),
+            summary: stored?.summary ?? '',
+            focusInsight: stored?.focusInsight ?? '',
+            source: stored?.source ?? 'measured',
+            analyzedAt: stored?.analyzedAt ?? null,
+            updatedAt: stored?.updatedAt ?? '',
+          };
 
       if (day.totalMeasuredMs > 0 || day.mediaPlaybackMs > 0 || day.summary) {
         days.push(day);

@@ -335,7 +335,15 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // onResponse, and its request pin is a strong entry. Release idempotently from
   // response completion and from a premature socket close.
   const releaseRequestPin=(req:FastifyRequest)=>{const pin=pins.get(req);if(!pin)return;pins.delete(req);liveRequestPins--;authorizationPlatform.releaseRequest(pin);};
-  const assignRequestPin=(req:FastifyRequest,reply:FastifyReply)=>{pins.set(req,bindRequestPin(req));liveRequestPins++;reply.raw.once('close',()=>releaseRequestPin(req));};
+  const assignRequestPin=(req:FastifyRequest,reply:FastifyReply)=>{
+    const pin=bindRequestPin(req);
+    pins.set(req,pin);liveRequestPins++;reply.raw.once('close',()=>releaseRequestPin(req));
+    // The revision stream hijacks the response. End it when this particular
+    // session expires or is revoked, so no later events reach the old client.
+    if(req.routeOptions.url==='/api/events')authorizationPlatform.requestSignal(pin).addEventListener('abort',()=>{
+      if(!reply.raw.destroyed&&!reply.raw.writableEnded)reply.raw.end();
+    },{once:true});
+  };
   const identities=new WeakMap<FastifyRequest,ConnectionCredential>();
   const connectionIdentity=(req:FastifyRequest)=>identities.get(req);
   // Device metadata does not narrow a human client's owner permissions.
@@ -677,6 +685,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       return;
     }
     const c=connections.authenticate(req.headers.authorization);
+    if(!c&&req.routeOptions.url?.startsWith('/api/sync/')&&authorizationPlatform.validStaticMcpBearer(req.headers.authorization))
+      throw new StoreError('Sync requires owner or collector access',403);
     if(!c)return reply.code(401).send({error:'unauthorized',message:moteText("提供有效访问令牌。管理网页重新登录。"),requestId:req.id});
     identities.set(req,c);connections.assertCollectorRoute(c,req.method,req.routeOptions.url??'');assignRequestPin(req,reply);
     if(!connections.isOwner(c)&&collectorIngressWrite(req.method,req.routeOptions.url??'')&&req.headers['x-mote-ingress-version']!==INGRESS_PROTOCOL_VERSION)
@@ -1138,7 +1148,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   routes.add('mote.sync',(app:FastifyInstance)=>syncIngress.routes(app,{
     request:(request:FastifyRequest)=>pins.get(request),
-    requireOwner:(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner access required',403);},
+    requestSignal:authorizationPlatform.requestSignal,
+    collector:request=>{
+      const c=credential(request);
+      if(!c)return;
+      if(c.scope!=='collector'||!c.deviceId||!c.platform)throw new StoreError('Sync requires owner or collector access',403);
+      return {id:c.id,assertSource:(id,registration)=>connections.assertSyncSource(c,id,registration)};
+    },
   }));
   routes.add('mote.developer-access',developerAccessFeature({host:developerAccess,credential,connectionIdentity}));
   await installFeatureRoutes(featureRoutes,routes.routes(DEFAULT_FEATURE_ORDER,id=>agentFeatures.dispose(id)));

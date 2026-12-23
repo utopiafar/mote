@@ -25,16 +25,16 @@ const location={width:8,height:8,polygon:[[1,1],[7,1],[7,5],[1,5]]};
 
 test('bulk attachment lookup follows the single lookup when a file ID also names a chunk',t=>{
  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
- db.exec(`CREATE TABLE file_versions(capture_id TEXT PRIMARY KEY,manifest TEXT NOT NULL);
-  CREATE TABLE file_chunks(id TEXT PRIMARY KEY,capture_id TEXT NOT NULL);`);
+ db.exec(`CREATE TABLE file_control_state(id TEXT PRIMARY KEY,item_id TEXT NOT NULL,kind TEXT NOT NULL,metadata_json TEXT NOT NULL);
+  CREATE TABLE item_chunks(id TEXT PRIMARY KEY,item_id TEXT NOT NULL,metadata_json TEXT NOT NULL);`);
  const store={db} as Parameters<typeof fileAttachmentVersions>[0];
  const parent='10000000-0000-4000-8000-000000000000',collision='20000000-0000-4000-8000-000000000000';
- const insert=db.prepare('INSERT INTO file_versions VALUES (?,?)');
- insert.run(parent,JSON.stringify({item:{document:{attachmentOf:{captureId:randomUUID(),fileId:randomUUID()}}}}));
- insert.run(collision,'{}');
- db.prepare('INSERT INTO file_chunks VALUES (?,?)').run(collision,parent);
- const single=db.prepare(`SELECT v.capture_id,json_extract(v.manifest,'$.item.document.attachmentOf') parent
-  FROM file_versions v WHERE v.capture_id=? OR v.capture_id=(SELECT capture_id FROM file_chunks WHERE id=?) LIMIT 1`).get(collision,collision);
+ const insert=db.prepare(`INSERT INTO file_control_state VALUES (?,?,'file_version',json_object('manifest',json(?)))`);
+ insert.run('fv:'+parent,parent,JSON.stringify({item:{document:{attachmentOf:{captureId:randomUUID(),fileId:randomUUID()}}}}));
+ insert.run('fv:'+collision,collision,'{}');
+ db.prepare('INSERT INTO item_chunks VALUES (?,?,?)').run(collision,parent,JSON.stringify({artifact_id:'generated'}));
+ const single=db.prepare(`SELECT v.item_id AS capture_id,json_extract(v.metadata_json,'$.manifest.item.document.attachmentOf') parent
+  FROM file_control_state v WHERE v.kind='file_version' AND v.id IN ('fv:'||?,(SELECT 'fv:'||item_id FROM item_chunks WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IS NOT NULL)) LIMIT 1`).get(collision,collision);
  assert.equal(fileAttachmentVersions(store,[parent,collision,collision]).get(collision),single?.parent?single.capture_id:undefined);
  assert.equal(fileAttachmentVersions(store,[parent]).get(parent),parent);
 });
@@ -139,7 +139,7 @@ test('attachment admission requires owner authorization and exact retained paren
  assert.equal((await f.request(authored.id,other.originals[0].id)).statusCode,404);
  assert.equal((await f.request(authored.id,authored.originals[0].id,{})).statusCode,400);
  const child=await f.prepare(authored.id,authored.originals[0].id);assert.equal(fileAttachmentParent(f.node.store,child)?.record.id,authored.id);
- f.node.store.db.prepare('DELETE FROM capture_files WHERE capture_id=? AND file_id=?').run(authored.id,authored.originals[0].id);
+ assert.equal(f.node.store.db.prepare("DELETE FROM file_control_state WHERE kind='capture_file' AND item_id=? AND content_text=?").run(authored.id,authored.originals[0].id).changes,1);
  assert.equal(fileAttachmentParent(f.node.store,child),undefined);assert.equal((await f.request(authored.id,authored.originals[0].id)).statusCode,404);
  await assert.rejects(f.node.featureServices.archiveReader.readImage!({id:child}));await f.node.processing.tick();assert.equal(f.ocrCalls(),0);
  await f.organize();assert.equal(f.node.materials.get(materialId('generated-notes',f.node.files.detail(child).item.externalId)),undefined);
@@ -165,7 +165,7 @@ test('a Central file image cache still requires current background authorization
  assert.equal(f.node.files.detail(target).job?.error,'background_model_authorization_required');
  await authorizeFixtureModels(f.node);
  f.node.store.db.prepare('UPDATE jobs SET available_at=0 WHERE operation_id=?').run('image:'+target);
- f.node.store.db.prepare('UPDATE perception_jobs SET available_at=0 WHERE capture_id=?').run(target);
+ f.node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.available_at',0) WHERE kind='perception_job' AND item_id=?").run(target);
  await f.node.processing.tick();assert.equal(f.ocrCalls(),1);assert.match(f.node.files.chunks(target)[0].ocrText,/Generated participant/);
 });
 
@@ -183,10 +183,10 @@ test('Central file image reuse preserves independent retention and exposes only 
 
 test('Central file image cache rejects a changed privacy transform and corrupt machine output',async t=>{
  const f=await fixture(t),donor=await f.upload('donor');await f.node.processing.tick();
- f.node.store.db.prepare("UPDATE image_products SET json=json_set(json,'$.payload.durationMs','invalid') WHERE capture_id=? AND kind='ocr'").run(donor);
+ assert.equal(f.node.store.db.prepare("UPDATE item_outputs SET metadata_json=json_set(metadata_json,'$.payload.durationMs','invalid') WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr'").run(donor).changes,1);
  const fresh=await f.upload('corrupt-cache-fallback');await f.node.processing.tick();assert.equal(f.ocrCalls(),2);assert.ok(f.node.files.chunks(fresh).length);
  const masked=await f.upload('privacy-transformed');
- f.node.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.mode','masked','$.privacy.redacted',json('true')) WHERE id=?").run(masked);
+ assert.equal(f.node.store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.mode','masked','$.privacy.redacted',json('true')) WHERE id=?").run(masked).changes,1);
  await f.node.processing.tick();assert.equal(f.ocrCalls(),3);assert.ok(f.node.files.chunks(masked).length);
  assert.equal(f.node.files.detail(masked).artifacts.find((a:any)=>a.kind==='image-text')?.reuse,undefined);
 });
@@ -194,7 +194,7 @@ test('Central file image cache rejects a changed privacy transform and corrupt m
 test('retaining attachments and restarting never admits historical extraction automatically',async t=>{
  const f=await fixture(t),authored=await f.author('unrequested');await f.organize();await f.node.processing.tick();
  await f.restart();await f.organize();await f.node.processing.tick();assert.equal(f.ocrCalls(),0);
- assert.equal(f.node.store.db.prepare('SELECT COUNT(*) n FROM file_versions').get()!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT COUNT(*) n FROM file_control_state WHERE kind='file_version'").get()!.n,0);
  assert.equal(f.node.materials.input(authored.materialId,['source-body'])!.ready,true);
 });
 
@@ -214,7 +214,7 @@ test('deleting a parent while OCR is running prevents late attachment evidence f
  const running=f.node.processing.tick();await entered;
  try{f.node.store.delete(authored.id);}finally{release();}
  await running;await f.organize();assert.equal(fileAttachmentParent(f.node.store,child),undefined);
- assert.equal(f.node.store.db.prepare('SELECT COUNT(*) n FROM file_artifacts WHERE capture_id=?').get(child)!.n,0);
+ assert.equal(f.node.store.db.prepare("SELECT COUNT(*) n FROM item_outputs WHERE kind='file_artifact' AND item_id=?").get(child)!.n,0);
  await assert.rejects(f.node.featureServices.archiveReader.readImage!({id:child}));
 });
 
@@ -226,7 +226,7 @@ test('an empty parent keeps its metadata card while attachment content stays exp
  const child=await f.prepare(parent.id,original.id);
  await f.node.processing.tick();await f.organize();
  const material=f.node.materials.get(materialId('generated-notes','empty-parent'))!,anchors=f.node.materials.evidenceIds(material.ref);
- const blocks=anchors.map(anchor=>String((f.node.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(anchor) as {block_id:string}).block_id));
+ const blocks=anchors.map(anchor=>String((f.node.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE kind='material_evidence' AND id='me:'||?").get(anchor) as {block_id:string}).block_id));
  assert.ok(blocks.includes('source-metadata'),'the empty parent keeps its metadata projection');
  assert.ok(blocks.some(id=>id.startsWith('attachment:')),'attachment text is anchored on the parent material');
  assert.ok(blocks.some(id=>id.startsWith('attachment/')),'the attachment image locator is anchored too');
@@ -251,7 +251,7 @@ test('an attachment-only note keeps its metadata card instead of attachment text
  assert.ok(material,'the attachment-only note has its authored Material');
  const reader=new EvidenceReader(f.node.store,f.node.sources,f.node.files,undefined,undefined,f.node.materials);
  const anchors=f.node.materials.evidenceIds(material.ref);
- const blocks=anchors.map(anchor=>String((f.node.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(anchor) as {block_id:string}).block_id));
+ const blocks=anchors.map(anchor=>String((f.node.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE kind='material_evidence' AND id='me:'||?").get(anchor) as {block_id:string}).block_id));
  assert.ok(blocks.includes('record-metadata'),'the attachment-only note keeps its metadata anchor');
  const attachment=blocks.findIndex(blockId=>blockId.startsWith('record-attachment:')&&blockId.split(':').length===3);
  assert.ok(attachment>=0,'processed attachment text is anchored on the note');

@@ -174,7 +174,11 @@ it('cannot exchange a desktop ticket at another Central origin or send that orig
     // The unrelated node did not consume the issuing node's one-time ticket.
     browser(url); stubGlobal('fetch', f.fetcher);
     await consumeLoginTicket();
-    assert.equal(readStoredSession(origin)?.token, owner);
+    const session = readStoredSession(origin)?.token;
+    assert.ok(session);
+    assert.notEqual(session, owner);
+    assert.equal(f.connections.authenticate('Bearer ' + session)?.scope, 'owner');
+    assert.equal(other.connections.authenticate('Bearer ' + session), undefined);
   } finally { await other.close(); await f.close(); }
 });
 

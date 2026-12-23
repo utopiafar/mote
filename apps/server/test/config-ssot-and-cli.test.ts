@@ -47,7 +47,7 @@ test('T5-2-01 legacy audio config tables and owner identity migrate once into Co
   t.after(() => store.close());
   installHotwordSchema(store);
 
-  // Seed legacy 3 dedicated audio tables and owner identity in settings
+  // Seed legacy 3 dedicated audio tables and owner identity in runtime_state
   store.db.exec(`
     CREATE TABLE audio_auxiliary_asr_config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO audio_auxiliary_asr_config VALUES('enabled','true'),('endpoint','http://127.0.0.1:9199/asr'),('engine','Custom-ASR');
@@ -57,7 +57,7 @@ test('T5-2-01 legacy audio config tables and owner identity migrate once into Co
     INSERT INTO voiceprint_settings VALUES('enabled','false');
   `);
   store.db
-    .prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('owner-identity-profile-v1',?)")
+    .prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('owner-identity-profile-v1',?)")
     .run(JSON.stringify({ version: 2, canonicalName: 'Alex', aliases: ['Al'], phoneNumbers: [], knownPeople: [], rules: {}, confirmed: true, updatedAt: '2026-10-01T00:00:00.000Z', fingerprint: 'a'.repeat(64) }));
   store.db
     .prepare("INSERT INTO hotword_entries(id,term,normalized_term,phonetic_key,source,created_at,updated_at) VALUES('hw1','Mote','mote','mt','manual','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')")

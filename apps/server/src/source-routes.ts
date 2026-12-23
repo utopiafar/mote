@@ -2,7 +2,7 @@ import {ownerRelationSchema,sourceContextUpdateSchema,type SourceConnection} fro
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {moteText} from './i18n.js';
-import {ConnectionError,type ConnectionCredential} from './connections.js';
+import {collectorAllowsSource,ConnectionError,type ConnectionCredential} from './connections.js';
 import type {LayersReadModel} from './layers-read-model.js';
 import type {SourceRegistration} from './sources.js';
 import type {IngressService} from './ingress.js';
@@ -36,9 +36,10 @@ export function registerSourceRoutes(app:FastifyInstance,{layers,sources,fileCat
     const {ownerRelation,ownerRelationVersion,ownerAccount,sourceContext,...intake}=source;
     return intake;
   };
-  app.get('/api/sources',async(req,reply)=>{const c=credential(req);if(c)connections.assertActive(c);return sendConditionalJson(req,reply,{items:sources.listSources().filter(s=>!c||s.deviceId===c.deviceId).map(s=>present(req,s))});});
+  app.get('/api/sources',async(req,reply)=>{const c=credential(req);if(c)connections.assertActive(c);return sendConditionalJson(req,reply,{items:sources.listSources().filter(s=>!c||s.deviceId===c.deviceId&&collectorAllowsSource(c,s.id)&&s.platform===(c.platform==='other'?'import':c.platform)).map(s=>present(req,s))});});
   app.post('/api/sources',async req=>{
     const check=(input:SourceRegistration)=>{admission?.assertWritable(req);const c=credential(req);
+      if(c&&!collectorAllowsSource(c,input.id))throw new ConnectionError('connection_scope_denied',403,'Source outside collector scope');
       if(c&&('ownerRelation' in input||'ownerRelationVersion' in input))throw new ConnectionError('connection_scope_denied',403,'Only the owner may declare material attribution.');
       if(c){connections.assertOwnDevice(c,input);connections.assertPlatform(c,input.platform);if(sources.listSources().some(source=>source.id===input.id))connections.assertOwnSource(c,input.id);}};
     return present(req,sources.register(req.body,check));

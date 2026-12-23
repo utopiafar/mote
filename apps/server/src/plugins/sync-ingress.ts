@@ -38,8 +38,13 @@ export interface SyncIngressDependencies {
 export interface SyncRouteContext {
   /** Request pin bound by the host's authorization hook; never caller-supplied. */
   readonly request:(request:FastifyRequest)=>RequestAuthority|undefined;
-  /** Owner-only guard: connection credentials are rejected even with a valid pin. */
-  readonly requireOwner:(request:FastifyRequest)=>void;
+  readonly requestSignal:(request:RequestAuthority)=>AbortSignal;
+  /** Undefined only for owners. The host rejects every other non-collector. */
+  readonly collector:(request:FastifyRequest)=>CollectorSync|undefined;
+}
+interface CollectorSync {
+  readonly id:string;
+  assertSource(id:string,registration?:SyncSourceItem['source']):void;
 }
 
 const sha256Hex=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -93,6 +98,19 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
   let routesInstalled=false,closing:Promise<void>|undefined;
   const unavailable=()=>new StoreError('Sync ingress is unavailable',503);
   const current=()=>{if(phase!=='active')throw unavailable();};
+  // Proof of upload is credential-local. Eviction or restart only costs a
+  // re-upload via the protocol's existing 404 / missingBlobs repair path.
+  const uploaded=new Set<string>();
+  function remember(key:string){
+    uploaded.delete(key);
+    uploaded.add(key);
+    if(uploaded.size>8192)uploaded.delete(uploaded.values().next().value!);
+  }
+  function visibleBlob(hash:string,collector?:CollectorSync):Asset|undefined{
+    if(collector&&!uploaded.has(collector.id+':'+hash))return;
+    try{return assets.get(hash);}
+    catch(error){if(error instanceof StoreError&&error.statusCode===404)return;throw error;}
+  }
   const measure=async <T>(task:()=>Promise<T>|T,metrics?:(result:T)=>Record<string,unknown>):Promise<T>=>{
     const diagnostics=options.diagnostics;
     if(!diagnostics)return task();
@@ -129,8 +147,21 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
 
   /** One zod parse per item plus one policy pass over the whole batch; every
    * per-item write below reuses the parsed item and never re-parses the wire. */
-  function settleBatch(request:RequestAuthority,items:SyncBatchItem[],signal:AbortSignal|undefined,ownerGuard:()=>void){
+  function settleBatch(request:RequestAuthority,items:SyncBatchItem[],signal:AbortSignal,collector?:CollectorSync){
     return measure(async()=>{
+      const checks=bound().requests;
+      checks.assertCurrent(request);
+      // Check even duplicates, failed blobs and inline files before the first
+      // lookup or write. The normal intake rechecks authority at commit.
+      if(collector){
+        const registrations=new Map<string,NonNullable<SyncSourceItem['source']>>();
+        for(const item of items){
+          if(item.kind==='capture'){checks.assertCapture(request,item);continue;}
+          const declared=item.kind==='source_item'?item.source:undefined;
+          collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
+          if(declared)registrations.set(item.sourceId,declared);
+        }
+      }
       const results=new Map<number,{ack:SyncAck}|{fail:SyncFailedItem}>();
       const captures:{input:CaptureInput;index:number}[]=[];
       const fileJobs:{index:number;item:SyncFileItem;input:FileRevision;inline?:Buffer}[]=[];
@@ -149,8 +180,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           if(item.kind==='capture'){
             const {kind,blobSha256,...rest}=item;
             if(blobSha256){
-              let existing:Asset|undefined;
-              try{existing=assets.get(blobSha256);}catch{}
+              const existing=visibleBlob(blobSha256,collector);
               if(!existing){missing.add(blobSha256);fail(index,item,409,'missing_blob');continue;}
               releases.push(assets.hold(blobSha256));blobHashes.set(item.id,blobSha256);
               // Shared policy sentinel: preparation resolves the referenced blob,
@@ -164,8 +194,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
               if(bytes.length!==item.size){fail(index,item,422,'size_mismatch');continue;}
               inline=bytes;
             }else{
-              let existing:Asset|undefined;
-              try{existing=assets.get(item.blobSha256!);}catch{}
+              const existing=visibleBlob(item.blobSha256!,collector);
               if(!existing){missing.add(item.blobSha256!);fail(index,item,409,'missing_blob');continue;}
               releases.push(assets.hold(item.blobSha256!));
               if(existing.bytes!==item.size){fail(index,item,409,'size_mismatch');continue;}
@@ -194,7 +223,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         for(const job of sourceJobs){
           const {index,item}=job;
           try{
-            if(item.source)sources.register({id:item.sourceId,...item.source},ownerGuard);
+            if(item.source)sources.register({id:item.sourceId,...item.source},()=>{
+              checks.assertCurrent(request);
+              collector?.assertSource(item.sourceId,item.source);
+            });
             const ack=await bound().withSource(request,item.sourceId,item.item,()=>bound().sourceIntake.sourceItem(item.sourceId,item.item,bound().captureCommit()));
             results.set(index,{ack:{id:ack.id,kind:'source_item',sourceId:ack.sourceId,externalId:ack.externalId,revision:ack.revision,duplicate:ack.duplicate}});
           }catch(error){
@@ -208,8 +240,8 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           let staging:string|undefined;
           try{
             const fileAck=(captureId:string)=>({id:captureId,captureId,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:input.sha256,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:false});
-            let release:(()=>void)|undefined;
             if(job.inline){
+              checks.assertOwnSource(request,input.sourceId);
               const bytes=job.inline;
               staging=stagingDirectory(assets);
               await mkdir(staging,{recursive:true,mode:0o700});
@@ -221,12 +253,11 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
                 parts.push({part,hash:sha256Hex(chunk),bytes:chunk.length});
                 offset+=chunk.length;part++;
               }
-              const admitted=await assets.putUpload(staging,parts,bytes.length,undefined,signal);
-              release=admitted.release;
+              const admitted=await assets.putUpload(staging,parts,bytes.length,undefined,signal,{preserveExisting:!!collector});
+              releases.push(admitted.release);
               input.sha256=admitted.hash;
             }
             const ack=await bound().withFileRevision(request,input,()=>bound().fileRevisions.revision(input,bound().captureCommit(),fileAck));
-            if(release)release();
             results.set(index,{ack:{id:ack.id,kind:'file',sourceId:ack.sourceId,externalId:ack.externalId,revision:ack.revision,duplicate:ack.duplicate}});
           }catch(error){
             const failure=safeError(error);
@@ -246,7 +277,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         if('ack' in result){acked.push(result.ack);if(result.ack.duplicate)duplicates.push(result.ack);}
         else failed.push(result.fail);
       }
-      const cursor=changeCursor();
+      const cursor=collector?0:changeCursor();
       return {serverVersion:options.serverVersion,acked,duplicates,missingBlobs:[...missing],failed,cursors:{perception:cursor,notifications:cursor},lanUrls:lanUrls(hostApp!)};
     },result=>({acked:result.acked.length,failed:result.failed.length,items:result.acked.length+result.failed.length}));
   }
@@ -257,9 +288,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
     if(phase!=='prepared'&&phase!=='bound'&&phase!=='active')throw unavailable();
     routesInstalled=true;hostApp=app;
     const pin=(request:FastifyRequest)=>{
+      current();
       const value=context.request(request);
-      if(!value)throw new StoreError('Owner authorization is required',401);
-      return value;
+      if(!value)throw new StoreError('Authorization is required',401);
+      return {request:value,signal:context.requestSignal(value),collector:context.collector(request)};
     };
     const ensureParser=(type:string|RegExp,limit:number)=>{
       if(app.hasContentTypeParser(type))return;
@@ -271,21 +303,22 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
     ensureParser(/^image\//i,SYNC_BLOB_MAX_BYTES);
     ensureParser(/^audio\//i,SYNC_BLOB_MAX_BYTES);
     app.get('/api/sync/endpoints',async req=>{
-      current();pin(req);context.requireOwner(req);
+      pin(req);
       return {serverVersion:options.serverVersion,lanUrls:lanUrls(app)};
     });
     app.head('/api/sync/blobs/:sha256',async(req,reply)=>{
       const sha256=blobSha256Schema.parse((req.params as {sha256:string}).sha256);
-      pin(req);context.requireOwner(req);
-      const existing=assets.get(sha256);
+      const {collector}=pin(req);
+      const existing=visibleBlob(sha256,collector);
+      if(!existing)return reply.code(404).send();
+      if(collector)return reply.code(200).send();
       return reply.header('Content-Length',existing.bytes).header('X-Mote-Blob-Sha256',existing.hash).code(200).send();
     });
     app.put('/api/sync/blobs/:sha256',{bodyLimit:SYNC_BLOB_MAX_BYTES},async(req,reply)=>{
       const sha256=blobSha256Schema.parse((req.params as {sha256:string}).sha256);
-      const request=pin(req);context.requireOwner(req);
+      const {request,signal,collector}=pin(req);
       if(!Buffer.isBuffer(req.body))throw new StoreError('Blob upload requires a binary body',415);
-      let existing:Asset|undefined;
-      try{existing=assets.get(sha256);}catch{}
+      const existing=visibleBlob(sha256,collector);
       if(existing){
         if(req.body.length!==existing.bytes||sha256Hex(req.body)!==sha256)throw new StoreError('Blob checksum does not match the URL digest',400);
         return reply.code(200).send({sha256,size:existing.bytes,duplicate:true});
@@ -304,8 +337,12 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           parts.push({part,hash:sha256Hex(chunk),bytes:chunk.length});
           offset+=chunk.length;part++;
         }
-        const admitted=await assets.putUpload(staging,parts,bytes.length,sha256,controller.signal);
-        try{return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});}
+        const admitted=await assets.putUpload(staging,parts,bytes.length,sha256,AbortSignal.any([signal,controller.signal]),{preserveExisting:!!collector});
+        try{
+          bound().requests.assertCurrent(request);
+          if(collector)remember(collector.id+':'+sha256);
+          return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});
+        }
         finally{admitted.release();}
       }catch(error){
         if(error instanceof StoreError&&error.statusCode===409&&/checksum/i.test(error.message))throw new StoreError('Blob checksum does not match the URL digest',400);
@@ -316,20 +353,20 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       }
     });
     app.post('/api/sync/batch',{bodyLimit:SYNC_BATCH_MAX_BYTES},async(req,reply)=>{
-      const request=pin(req);context.requireOwner(req);
+      const {request,signal,collector}=pin(req);
       const items=await readBatchBody(req);
       const controller=new AbortController();
       const abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
       req.raw.once('aborted',abort);reply.raw.once('close',abort);
       try{
-        return await settleBatch(request,items,controller.signal,()=>context.requireOwner(req));
+        return await settleBatch(request,items,AbortSignal.any([signal,controller.signal]),collector);
       }finally{
         req.raw.off('aborted',abort);reply.raw.off('close',abort);
       }
     });
   }
 
-  const close=()=>closing??=(async()=>{phase='disposed';})();
+  const close=()=>closing??=(async()=>{phase='disposed';uploaded.clear();})();
   return Object.freeze({
     async prepare(){
       if(phase!=='created')throw unavailable();
