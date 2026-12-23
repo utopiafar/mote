@@ -42,7 +42,7 @@ async function fixture(t:import('node:test').TestContext,options:{authorize?:boo
   const pixels=await reader.readImage!({id:direct.id,...(image.region?{expectedImageSha256:direct.hash,region:image.region}:{})});
   let result=image.interpretation;
   if(enabled){
-   const ocr=JSON.parse(String(node!.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(direct.id)!.json)).payload;
+   const ocr=JSON.parse(String(node!.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(direct.id)!.json)).payload;
    const document=record.provenance?.document,attributionContext=(input.taskContext?.imageEvidence as {attributionContext?:AttributionContext}|undefined)?.attributionContext;
    const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,ocr,context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId:record.provenance?.sourceId,sourceRevision:record.provenance?.revision,title:record.windowTitle,appName:record.appName,attributionContext,document:document?{contentRole:document.contentRole,timeBasis:document.timeBasis,recordedAt:document.recordedAt,occurredAt:document.occurredAt,attachmentOf:document.attachmentOf}:undefined}});
    const bytes=Buffer.from(JSON.stringify(request));let raw:unknown;
@@ -95,7 +95,7 @@ function imageMaterial(node:Node,id:string){
 }
 function originalAnchor(node:Node,material:ReturnType<typeof imageMaterial>['material']){
  const original=material.artifacts!.find(artifact=>artifact.key==='image-original');assert.equal(original?.state,'ready');
- const anchors=node.materials.evidenceIds(material.ref),anchor=anchors.find(id=>node.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(id)?.block_id===original!.blockIds[0]);assert.ok(anchor);return anchor;
+ const anchors=node.materials.evidenceIds(material.ref),anchor=anchors.find(id=>node.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id)?.block_id===original!.blockIds[0]);assert.ok(anchor);return anchor;
 }
 async function readArchivedImage(node:Node,id:string,image:LocalImageFixture){
  const {material}=imageMaterial(node,id),anchor=originalAnchor(node,material),pin=node.materials.input(material.ref,['image-original']);assert.equal(pin?.ready,true);
@@ -130,9 +130,9 @@ test('generated local and configured-model results reach real archive products, 
    assert.equal(material.artifacts!.find(artifact=>artifact.key==='extracted-text')?.state,'ready','successful empty OCR is ready too');
    assert.equal(material.artifacts!.find(artifact=>artifact.key==='image-understanding')?.state,'ready');
    const interpretation=f.node.materials.read(material.ref).text;assert.match(interpretation,/model_interpretation/);assert.ok(interpretation.includes(image.interpretation.text));
-   const stored=JSON.parse(String(f.node.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(id)!.json));
+   const stored=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(id)!.json));
    assert.equal(stored.evidence.original.sha256,sha256(image.bytes));assert.equal(stored.evidence.coordinateSpace,'encoded-raster-pixels-v1');
-   const ocr=JSON.parse(String(f.node.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id)!.json));assert.deepEqual(ocr.payload,image.ocr);
+   const ocr=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id)!.json));assert.deepEqual(ocr.payload,image.ocr);
    await readArchivedImage(f.node,id,image);
   }
   assert.deepEqual(f.node.modelSettings.view(),before,'the generated intake route switch preserves all selected models');

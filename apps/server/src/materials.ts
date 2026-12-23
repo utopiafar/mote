@@ -361,8 +361,10 @@ export class MaterialStore {
   }
   private withAnnotations(context:AttributionContext,targetMaterialId:string|undefined,captureIds:string[],open=false,liveCaptureChannels=true):AttributionContext {
     const {sourceContexts:_sc,itemAnnotations:_ia,...base}=context;
-    const channelMembers=captureContextMembers(this.store,captureIds);
     const existingPins=sourceContextPins(context);
+    // A pinned read only consults channel membership for existing channel pins.
+    const channelMembers=liveCaptureChannels||existingPins.some(pin=>isCaptureContextSourceId(pin.sourceId))
+      ?captureContextMembers(this.store,captureIds):new Map<string,string[]>();
     const pins=liveCaptureChannels
       ?[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)),...[...channelMembers.keys()].sort().flatMap(id=>{const pin=this.sourceContexts.identity(id);return pin?[pin]:[];})]
       :[...existingPins.filter(pin=>!isCaptureContextSourceId(pin.sourceId)||channelMembers.has(pin.sourceId))];

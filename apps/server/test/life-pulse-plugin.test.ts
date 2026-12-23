@@ -10,6 +10,8 @@ import {
   LIFE_PULSE_BUILD_ID, LIFE_PULSE_PLUGIN_ID, type LifePulseSummaryResponse,
 } from '@mote/shared/life-pulse';
 import { buildApp } from '../src/app.js';
+import { memoryEvidenceFingerprint } from '../src/memory.js';
+import { memorySchema } from '../src/memory-schema.js';
 import { localDateKey } from '../src/plugins/insight-dates.js';
 import { authorizeFixtureModels } from './fixtures/model-authorization.js';
 
@@ -79,10 +81,17 @@ async function note(node: Runtime, capturedAt = at, deviceId = 'fixture', text =
   return id;
 }
 
-function memory(node: Runtime, ref: string) {
+function memory(node: Runtime, ref: string, originalId = ref) {
   const id = randomUUID();
-  const body = { id, title: 'Generated memory', statement: 'Generated observation', status: 'published',
-    tier: 'consolidated', evidence: [{ id: ref }], evidenceIds: [ref], createdAt: at };
+  const original = node.store.evidence([originalId])[0]!;
+  const contentHash = memoryEvidenceFingerprint(original);
+  const body = memorySchema.parse({
+    id, version: 1, domain: 'personal', kind: 'episodic', title: 'Generated memory', statement: 'Generated observation',
+    status: 'published', tier: 'consolidated', uncertainty: 'Generated fixture', model: 'fixture', runId: randomUUID(),
+    admission: { layer: 'memory', reason: 'Generated fixture', scope: 'Generated fixture only', attribution: 'observed' },
+    evidence: [{ id: ref, capturedAt: original.capturedAt, receivedAt: original.receivedAt, contentHash }],
+    fingerprint: contentHash, evidenceIds: [ref], createdAt: at,
+  });
   node.store.db.prepare(`INSERT INTO memories(id,created_at,json,sort_at,status,tier)
     VALUES(?,?,?,?,'published','consolidated')`).run(id, at, JSON.stringify(body), Date.parse(at));
   node.store.db.prepare(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
@@ -407,4 +416,97 @@ test('authorized automatic analysis runs in the background lane only for a day w
   const data = await f.summary(localDateKey(ts, tz), 'none', tz);
   assert.equal(data.brief?.headline, 'Automatic recap');
   assert.equal(calls.filter(c => c.question.includes('Life Pulse') && c.executionLane === 'background').length, 1);
+});
+
+test('file chunks behind material anchors keep the day chart and evidence in sync and respect withdrawal', async t => {
+  const f = await fixture(t);
+  const { db } = f.node.store;
+  const original = await note(f.node, at, 'file-device');
+  const artifact = randomUUID(), chunk = randomUUID(), anchor = randomUUID();
+  db.prepare(`INSERT INTO item_outputs(id,item_id,kind,created_at,updated_at)
+    VALUES(?,?,'file_artifact',?,?)`).run(artifact, original, at, at);
+  db.prepare(`INSERT INTO item_chunks(id,item_id,seq,text,metadata_json,created_at)
+    VALUES(?,?,0,'Generated chunk',?,?)`).run(chunk, original, JSON.stringify({ artifact_id: artifact }), at);
+  db.prepare(`INSERT INTO material_state(id,item_id,kind,content_text,created_at,updated_at)
+    VALUES(?,?,'material_evidence',?,?,?)`).run('me:' + anchor, randomUUID(), anchor, at, at);
+  db.prepare(`INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,created_at)
+    VALUES('material_anchor',?,'item',?,'evidence',?)`).run(anchor, chunk, at);
+  const mem = memory(f.node, anchor, original);
+  const linked = card(f.node, mem);
+  const result = await f.summary(day);
+  assert.equal(result.kpis.records.value, 2);
+  assert.equal(result.hourlyPulse[0].records, 2);
+  assert.equal(result.hourlyPulse[0].memories, 1);
+  assert.ok(result.evidenceIndex['memory:' + mem]);
+  assert.ok(result.evidenceIndex['card:' + linked]);
+  const checkHidden = async () => {
+    const items = (await f.evidence()).items;
+    assert.ok(!items.some((item: { id: string }) => item.id === 'memory:' + mem || item.id === 'card:' + linked));
+  };
+  db.prepare('UPDATE item_outputs SET current=0 WHERE id=?').run(artifact);
+  await checkHidden();
+  db.prepare('UPDATE item_outputs SET current=1 WHERE id=?').run(artifact);
+  db.prepare('UPDATE material_state SET current=0 WHERE id=?').run('me:' + anchor);
+  await checkHidden();
+  db.prepare('UPDATE material_state SET current=1 WHERE id=?').run('me:' + anchor);
+  f.node.modelAuthorization.command({ revision: f.node.modelAuthorization.view().revision, operationId: randomUUID(),
+    action: 'exclude', excludedSourceIds: ['device:file-device'] });
+  await checkHidden();
+});
+
+test('a mixed brief selects only original captures and authorizes derived citations through their current proofs', async t => {
+  const queries: QueryInput[] = [];
+  const f = await fixture(t, async input => {
+    queries.push(input);
+    const ref = input.question.match(/memory:[a-f0-9-]{36}/)?.[0];
+    return JSON.stringify({
+      headline: 'Generated headline', summary: 'Generated summary', milestones: [],
+      insights: [{ title: 'Pattern', detail: 'Observed', tag: 'Sample', evidenceIds: [ref] }],
+    });
+  });
+  const id = await note(f.node);
+  const derived = memory(f.node, id);
+  const insight = card(f.node, id);
+  chat(f.node, id);
+  const result = await f.analyze({ granularity: 'day', period: day, timeZone: zone });
+  assert.equal(result.analyzed, true, JSON.stringify(result));
+  assert.equal(queries.length, 1);
+  const [query] = queries;
+  assert.deepEqual(query.evidenceIds, [id]);
+  assert.deepEqual(new Set(query.contextEvidenceDependencies?.ids), new Set([derived, id]));
+  assert.ok(query.question.includes(`card:${insight}`));
+  assert.match(query.question, /turn:[a-f0-9-]{36}/);
+  assert.deepEqual(result.brief.insights[0].evidenceIds, [`memory:${derived}`]);
+});
+
+test('an owner correction counts its note once in both daily and hourly totals, even after restart', async t => {
+  const f = await fixture(t);
+  const ref = await note(f.node);
+  const id = memory(f.node, ref);
+  const before = await f.summary(day);
+  assert.equal(before.kpis.records.value, 2);
+  const identity = { noteId: randomUUID(), memoryId: randomUUID(), at: '2025-03-01T02:00:00.000Z' };
+  const change = { version: 1, title: 'Generated correction', statement: 'Corrected by the owner' };
+  await assert.rejects(f.node.memories.correct(id, change, undefined, identity, () => {
+    throw new Error('generated correction failure');
+  }), /generated correction failure/);
+  assert.equal(f.node.store.evidence([identity.noteId]).length, 0);
+  assert.equal((await f.summary(day)).kpis.records.value, 2, 'a failed correction rolls back its daily count');
+  await f.node.memories.correct(id, change, undefined, identity);
+  const verify = async () => {
+    const summary = await f.summary(day);
+    assert.equal(summary.kpis.memories.value, 1);
+    assert.equal(summary.hourlyPulse.reduce((n, point) => n + point.records, 0), 3);
+    assert.equal(summary.kpis.records.value, 3);
+    assert.equal(summary.sourceBreakdown.reduce((n, point) => n + point.count, 0), 3);
+  };
+  await verify();
+  // An old projection may already double-count an owner note while the
+  // source revision matches. Opening the vault must repair it once.
+  const db = f.node.store.db;
+  db.prepare("UPDATE daily_evidence_stats SET evidence_count=evidence_count+1 WHERE time_zone=? AND date_key=? AND provenance_source_id='device:mote-owner-review'").run(zone, day);
+  db.prepare('UPDATE daily_evidence_stats_state SET projection_version=1 WHERE time_zone=?').run(zone);
+  assert.equal(db.prepare('SELECT sum(evidence_count) n FROM daily_evidence_stats WHERE time_zone=? AND date_key=?').get(zone, day)?.n, 4);
+  await f.restart();
+  await verify();
 });

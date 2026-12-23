@@ -671,6 +671,16 @@ export class FileStore {
     return {sql:`SELECT c.id,c.embedding FROM item_chunks c,item_outputs a,file_control_state h,items r WHERE ${clauses.join(' AND ')}`,values};
   }
 
+  /** Negative prefilter for a synchronous lineage pass. All possible versions,
+   * chunks and excerpts still go through fileForRead and attachment checks. */
+  nonFileEvidenceIds(ids:readonly string[]):Set<string>{
+    const rows=this.store.db.prepare(`SELECT wanted.value AS id FROM json_each(?) wanted WHERE
+      NOT EXISTS(SELECT 1 FROM file_control_state WHERE id='fv:'||wanted.value AND kind='file_version')
+      AND NOT EXISTS(SELECT 1 FROM item_chunks WHERE id=wanted.value)
+      AND NOT EXISTS(SELECT 1 FROM evidence_links WHERE owner_type='file' AND target_type='item' AND target_id=wanted.value AND role='file_evidence')`)
+      .all(JSON.stringify(ids));
+    return new Set(rows.map(row=>String(row.id)));
+  }
   /** Resolve only file-owned evidence identities; ordinary capture IDs stay with their owner. */
   captureForEvidence(id:string):string|undefined {
     const row=this.store.db.prepare("SELECT item_id AS capture_id FROM file_control_state WHERE id=? AND kind='file_version' UNION SELECT item_id AS capture_id FROM item_chunks WHERE id=? LIMIT 1").get(fileVersionId(id),id);

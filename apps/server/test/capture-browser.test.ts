@@ -31,9 +31,10 @@ async function fixture(t:TestContext){
 }
 
 test('capture details declare native file storage for import sources without exposing foreign records',async t=>{
-  const {app,files,sources,capture,paired}=await fixture(t);
+  const {app,files,sources,capture,paired,materialOrganizer}=await fixture(t);
   sources.register({id:'generated-import',name:'Generated import',kind:'local-files',deviceId:'importer',platform:'import',retention:'archive'});
   const ack=await files.revision({sourceId:'generated-import',previousRevision:null,item:{externalId:'generated.wav',revision:'1',observedAt:'2026-09-13T12:00:00.000Z',title:'Generated recording',kind:'file',layer:'reference',text:'',mimeType:'audio/wav',deleted:false},relativePath:'generated.wav',sizeBytes:10},()=>{});
+  await materialOrganizer.tick();
   const url=`/api/capture-browser/${ack.id}`;
   const detail=await app.inject({url,headers:auth()});assert.equal(detail.statusCode,200,detail.body);
   assert.equal(detail.json().platform,'import');assert.deepEqual(detail.json().fileArchive,{captureId:ack.id});

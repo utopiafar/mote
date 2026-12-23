@@ -65,6 +65,7 @@ export async function aggregate(
   const hours = Array.from({ length: detail === 'day' ? 24 : 0 }, (_, hour) => ({ hour, ...empty() }));
   const sources: Record<Source, number> = { conversation: 0, capture: 0, document: 0, memory: 0, other: 0 };
   const items: LifePulseEvidenceItem[] = [];
+  const cardEvidence = new Map(cards.map(card => [card.id, card.evidenceIds ?? []]));
   function event(at: string, key: keyof LifePulseCounts, projected = false) {
     const day = byDay.get(localDateKey(at, timeZone));
     if (!day) return false;
@@ -127,7 +128,7 @@ export async function aggregate(
       streakDays = Math.max(streakDays, ++run);
     } else run = 0;
   }
-  return { period, counts, days, hours, months, sources, activeDays, streakDays, items };
+  return { period, counts, days, hours, months, sources, activeDays, streakDays, items, cardEvidence };
 }
 
 export function statistics(data: PulseData, mode: LifePulseCompareMode, base: PulseData | null) {

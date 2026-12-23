@@ -3,6 +3,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomBytes} from 'node:crypto';
+import {importJobKey} from '../apps/server/dist/unified-storage.js';
 import {buildApp} from '../apps/server/dist/app.js';
 const path=process.argv[2];if(!path)throw Error('Private connection output path required');
 const directory=await mkdtemp(join(tmpdir(),'mote-operation-fixture-')),token=randomBytes(32).toString('hex');
@@ -28,7 +29,7 @@ if(process.argv.includes('--activity')){
   store.db.exec('COMMIT');
  }catch(error){store.db.exec('ROLLBACK');throw error;}
  for(let index=0;index<2;index++){const selected=index===0?pins.slice(0,1):pins.slice(1,3),batch={id:'generated-activity-branch-'+index,index,status:index===0?'completed':'running',evidenceRanges:selected.flatMap(pin=>pin.evidenceIds.map(id=>({id,offset:0,length:50}))),memoryIds:[],coverage:selected.flatMap(pin=>pin.evidenceIds.map(id=>({id,key:id,offset:0,length:50,fingerprint:pin.fingerprint,state:index===0?'no_candidates':'pending',memoryIds:[]})))};store.db.prepare('INSERT INTO memory_batches VALUES(?,?,?,?)').run(batch.id,jobId,index,JSON.stringify(batch));}
- const importId='generated-activity-import',importJob={id:importId,name:'合成资料包',sourceId:'generated-activity-diaries',status:'importing',processingStatus:'saving',createdAt:at,updatedAt:at,progress:{total:5,processed:2,imported:2,duplicates:0},captureIds:[],files:[],archive:{files:1,bytes:100,expandedFiles:1}};store.db.prepare('INSERT INTO import_jobs VALUES(?,?,?,?)').run(importId,at,at,JSON.stringify(importJob));executor.enqueue('import:'+importId,'fixture',{}, {initial:{state:'waiting',attempts:0,availableAt:Number.MAX_SAFE_INTEGER}});
+ const importId='generated-activity-import',importJob={id:importId,name:'合成资料包',sourceId:'generated-activity-diaries',status:'importing',processingStatus:'saving',createdAt:at,updatedAt:at,progress:{total:5,processed:2,imported:2,duplicates:0},captureIds:[],files:[],archive:{files:1,bytes:100,expandedFiles:1}};store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run(importJobKey(importId),JSON.stringify(importJob),at);executor.enqueue('import:'+importId,'fixture',{}, {initial:{state:'waiting',attempts:0,availableAt:Number.MAX_SAFE_INTEGER}});
  const queryId='generated-activity-query';store.db.prepare('INSERT INTO query_runs VALUES(?,?,?)').run(queryId,'generated',JSON.stringify({id:queryId,status:'running',createdAt:at,updatedAt:at,events:[{stage:'tool',tool:'search_context',phase:'completed',count:7,at},{stage:'validating',at}]}));executor.enqueue('query:'+queryId,'fixture',{}, {initial:{state:'waiting',attempts:0,availableAt:Number.MAX_SAFE_INTEGER}});
  app.post('/api/fixture/activity-complete',async()=>{store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed','$.coverage',json(?)) WHERE id=?").run(JSON.stringify(pins.slice(1,3).flatMap(pin=>pin.evidenceIds.map(id=>({id,key:id,offset:0,length:50,fingerprint:pin.fingerprint,state:'no_candidates',memoryIds:[]})))),'generated-activity-branch-1');store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','completed') WHERE id=?").run(jobId);return {ok:true};});
 }

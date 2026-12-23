@@ -66,13 +66,13 @@ test('explicit image completion renews a historical failed budget and preserves 
  assert.equal(step.state,'failed');assert.equal(step.error,'image_processing_failed');
  f.store.db.prepare("UPDATE jobs SET attempts=4,recovery_deadline=? WHERE id=?").run(Date.now()-1,step.id);
  const beforeTick=f.calls();await f.engine.tick();assert.equal(f.engine.get(step.id)!.state,'failed');assert.deepEqual(f.calls(),beforeTick,'upgrading scheduling policy never reopens a historical failure');
- const original=f.images.detail(id).original,ocr=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id),before=f.calls();
+ const original=f.images.detail(id).original,ocr=f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id),before=f.calls();
  f.failVisual(false);f.images.retry(id,false);
  const retry=f.store.db.prepare('SELECT attempts,recovery_deadline FROM jobs WHERE id=?').get(step.id)!;
  assert.equal(retry.attempts,0);assert.equal(retry.recovery_deadline,0);
  await f.images.tick();await f.organize();
  assert.equal(f.engine.get(step.id)!.state,'succeeded');assert.equal(f.calls().ocr,before.ocr);assert.equal(f.calls().visual,before.visual+1);
- assert.deepEqual(f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id),ocr);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id),ocr);
  assert.equal(f.images.detail(id).original.hash,original.hash);assert.equal(f.files.detail(id).job!.state,'succeeded');
  await f.images.tick();assert.equal(f.calls().visual,before.visual+1,'refresh never repeats successful understanding');
 });
@@ -93,13 +93,13 @@ test('file image OCR shares a managed worker cooldown and preserves every origin
 test('screenshots, imports, synchronization and accepted attachments share OCR and retain independent visual context',async t=>{
  const f=await fixture(t),screen=await f.screen(),imported=await f.upload(),synced=await f.upload('generated-sync');
  // Reuse requires the same declared privacy transform as well as equal bytes.
- f.store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.mode','none') WHERE id=?").run(screen);
+ f.store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.mode','none') WHERE id=?").run(screen);
  const attachment=f.archived.put({name:'generated.png',mimeType:'application/octet-stream',bytes:f.bytes});
  const parent=await f.sources.upsert('generated-parent',{externalId:'caption',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',title:'Generated caption',text:'An article I retained',document:{contentRole:'authored',timeBasis:'unknown',attachments:[{id:attachment.id,mimeType:'image/png'}]}});f.archived.attach(parent.id,[attachment.id]);
  await f.images.tick();assert.deepEqual(f.calls(),{ocr:1,visual:4});
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM image_inputs').get()!.n,4);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_evidence_links WHERE parent_id=?').get(parent.id)!.n,1);
- for(const id of [screen,imported,synced])assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='understanding'").get(id)!.state,'succeeded');
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='image_input'").get()!.n,4);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM evidence_links WHERE owner_type='file' AND owner_id=? AND role='file_evidence'").get(parent.id)!.n,1);
+ for(const id of [screen,imported,synced])assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='understanding'").get(id)!.state,'succeeded');
  await f.organize();const material=f.materials.get(materialId('generated-import',f.files.detail(imported).item.externalId))!;
  assert.equal(material.artifacts!.find(a=>a.key==='image-understanding')!.state,'ready');
  assert.ok(f.materials.read(material.ref).text.includes('third-party'));
@@ -112,7 +112,7 @@ test('successful empty OCR still runs vision; failed vision preserves searchable
  const first=f.materials.get(materialId('generated-import',f.files.detail(empty).item.externalId))!;
  assert.equal(first.artifacts!.find(a=>a.key==='extracted-text')!.state,'ready');assert.equal(first.artifacts!.find(a=>a.key==='image-understanding')!.state,'ready');
  assert.equal(f.calls().visual,1);
- const raw=JSON.parse(String(f.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='ocr'").get(empty)!.json));assert.equal(raw.payload.segments.length,0);
+ const raw=JSON.parse(String(f.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr'").get(empty)!.json));assert.equal(raw.payload.segments.length,0);
  // Different bytes force a new OCR computation while the fixture provider now returns text.
  f.processing.runtime.registry.get('image.http').process=async()=>({durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated retained searchable text'}]});
  f.processing.configureImageDefault({endpoint:'http://127.0.0.1:9011/ocr'});f.failVisual();const failed=await f.upload();await f.images.tick();await f.organize();
@@ -127,19 +127,19 @@ test('policy is pinned at intake; source and item overrides precede future defau
  policy.rules.unshift({sourceId:'generated-sync',type:'image/*',profileId:'central-image'});
  f.processing.update({revision:view.revision,settings:view.settings,policy});f.processing.configureImageDefault({profileId:'alternate-image'});
  const inherited=await f.upload(),overridden=await f.upload('generated-sync'),archive=await f.upload('generated-import','archive');await f.images.tick();
- const profile=(id:string)=>JSON.parse(String(f.store.db.prepare('SELECT policy_json FROM image_inputs WHERE capture_id=?').get(id)!.policy_json)).profile.id;
+ const profile=(id:string)=>JSON.parse(String(f.store.db.prepare("SELECT json_extract(metadata_json,'$.policy_json') AS policy_json FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.policy_json)).profile.id;
  assert.equal(profile(old),'central-image');assert.equal(profile(inherited),'alternate-image');assert.equal(profile(overridden),'central-image');assert.equal(profile(archive),'archive');
  await f.organize();assert.equal(f.materials.get(materialId('generated-import',f.files.detail(archive).item.externalId))!.artifacts!.find(a=>a.key==='extracted-text')!.state,'unavailable');
- assert.equal(f.files.detail(archive).job!.stage,'archive');assert.equal(f.store.db.prepare('SELECT count(*) n FROM image_products WHERE capture_id=?').get(archive)!.n,0);
+ assert.equal(f.files.detail(archive).job!.stage,'archive');assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=?").get(archive)!.n,0);
 });
 
 test('references report missing originals and deletion fences a late visual result',async t=>{
  const f=await fixture(t);const ref=await f.files.revision({sourceId:'generated-sync',item:{externalId:'shadow',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'reference',mimeType:'image/png',text:''},sizeBytes:10},()=>{});await f.images.tick();
- assert.equal(f.store.db.prepare("SELECT error FROM perception_jobs WHERE capture_id=? AND kind='ocr'").get(ref.id)!.error,'original_missing');assert.equal(f.store.db.prepare('SELECT count(*) n FROM image_products WHERE capture_id=?').get(ref.id)!.n,0);
+ assert.equal(f.store.db.prepare("SELECT json_extract(metadata_json,'$.error') AS error FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='ocr'").get(ref.id)!.error,'original_missing');assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=?").get(ref.id)!.n,0);
  let began!:()=>void,release!:()=>void;const started=new Promise<void>(r=>began=r),held=new Promise<void>(r=>release=r);
  f.processing.runtime.imageRecipes.get({id:'mote.image-understanding',version:'1'}).run=async()=>{began();await held;return {text:'Generated obsolete visual result',regions:[]};};
  const id=await f.upload();const running=f.images.tick();await started;f.files.forget(id);release();await running;
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM image_products WHERE capture_id=?').get(id)!.n,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=?").get(id)!.n,0);
 });
 
 test('released snapshot images request transport recovery and release recovered pixels after OCR and vision',async t=>{
@@ -149,9 +149,9 @@ test('released snapshot images request transport recovery and release recovered 
  f.files.releaseSnapshotInput(ack.id);await f.images.tick();
  assert.deepEqual(f.calls(),{ocr:0,visual:0});assert.equal(f.files.detail(ack.id).job.error,'snapshot_input_expired');
  assert.equal(f.files.snapshotRecovery('generated-snapshot').items[0].captureId,ack.id);
- const recovery=f.files.beginSnapshotRecovery(ack.id,()=>{});f.files.part(recovery.uploadId,0,f.bytes,()=>{});const restored=await f.files.commit(recovery.uploadId,()=>{});assert.equal(restored.id,ack.id);assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='files.pipeline'").get('file:'+ack.id)!.n,0,'image resupply remains owned by the image pipeline');assert.equal(f.store.db.prepare('SELECT count(*) n FROM file_versions WHERE source_id=?').get('generated-snapshot')!.n,1);
+ const recovery=f.files.beginSnapshotRecovery(ack.id,()=>{});f.files.part(recovery.uploadId,0,f.bytes,()=>{});const restored=await f.files.commit(recovery.uploadId,()=>{});assert.equal(restored.id,ack.id);assert.equal(f.store.db.prepare("SELECT count(*) n FROM jobs WHERE operation_id=? AND kind='files.pipeline'").get('file:'+ack.id)!.n,0,'image resupply remains owned by the image pipeline');assert.equal(f.store.db.prepare("SELECT count(*) n FROM file_control_state WHERE kind='file_version' AND json_extract(metadata_json,'$.manifest.sourceId')=?").get('generated-snapshot')!.n,1);
  await f.images.tick();await f.organize();assert.deepEqual(f.calls(),{ocr:1,visual:1});assert.equal(f.files.detail(ack.id).job.state,'succeeded');
- assert.equal(f.files.snapshotRecovery('generated-snapshot').items.length,0);assert.equal(f.store.db.prepare('SELECT 1 FROM file_snapshot_inputs WHERE capture_id=?').get(ack.id),undefined);
+ assert.equal(f.files.snapshotRecovery('generated-snapshot').items.length,0);assert.equal(f.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_snapshot_input' AND item_id=?").get(ack.id),undefined);
  assert.equal(f.files.detail(ack.id).hasOriginal,false);assert.throws(()=>[...f.files.bytes(ack.id)],{statusCode:404});assert.throws(()=>f.store.assets.get(hash),{statusCode:404});
  assert.ok(f.files.search({query:'third-party article'}).length);const material=f.materials.get(materialId('generated-snapshot','generated-snapshot-image'))!;
  assert.equal(material.artifacts!.find(a=>a.key==='image-understanding')!.state,'ready');assert.equal(f.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE capture_id=?').get(ack.id)!.n,1);await f.images.tick();assert.deepEqual(f.calls(),{ocr:1,visual:1});
@@ -161,7 +161,7 @@ test('file maintenance reacquires a released snapshot image before running its e
  const f=await fixture(t);f.sources.register({id:'generated-maintenance-image',name:'Generated image source',kind:'local-files',deviceId:'fixture',platform:'macos',retention:'snapshot'});
  const hash=sha256(f.bytes),begun=f.files.begin({sourceId:'generated-maintenance-image',relativePath:'generated.png',sha256:hash,sizeBytes:f.bytes.length,item:{externalId:'generated-image',revision:hash,observedAt:'2026-10-01T00:00:00Z',title:'Generated image',kind:'file',layer:'snapshot',mimeType:'image/png',text:'',document:{fileIndex:{version:1,fileId:'generated-image',contentVersion:hash,mode:'index',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,maxIndexCharacters:8000,allowRead:true}}}},()=>{});
  f.files.part(begun.uploadId,0,f.bytes,()=>{});const id=String((await f.files.commit(begun.uploadId,()=>{})).id);await f.images.tick();
- assert.equal(f.files.detail(id).job.state,'succeeded');assert.equal(f.store.db.prepare('SELECT 1 FROM file_snapshot_inputs WHERE capture_id=?').get(id),undefined);
+ assert.equal(f.files.detail(id).job.state,'succeeded');assert.equal(f.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_snapshot_input' AND item_id=?").get(id),undefined);
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js'),app=Fastify();t.after(()=>app.close());
  const reader=new EvidenceReader(f.store,f.sources,f.files,undefined,undefined,f.materials);
  registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},()=>undefined,reader,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
@@ -186,9 +186,9 @@ for(const retention of ['archive','snapshot'] as const)test(`file-owned ${retent
   f.sources.register({id:'generated-owner-snapshot',name:'Generated snapshot',kind:'local-files',deviceId:'fixture',platform:'macos',retention:'snapshot'});
   const begun=f.files.begin({sourceId:'generated-owner-snapshot',relativePath:'generated.png',sha256:hash,sizeBytes:f.bytes.length,item:{externalId:'generated-image',revision:hash,observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'snapshot',mimeType:'image/png',text:'',document:{fileIndex:{version:1,fileId:'generated-image',contentVersion:hash,mode:'index',coverage:'none',parser:'central-pending',status:'pending',totalCharacters:0,offset:0,length:0,maxIndexCharacters:8000,allowRead:true}}}},()=>{});
   f.files.part(begun.uploadId,0,f.bytes,()=>{});id=String((await f.files.commit(begun.uploadId,()=>{})).id);
-  assert.equal(f.store.db.prepare('SELECT expires FROM file_snapshot_inputs WHERE capture_id=?').get(id)!.expires,0,'retained processing input has no time-based availability gate');
+  assert.equal(f.store.db.prepare("SELECT CAST(revision AS INTEGER) AS expires FROM file_control_state WHERE kind='file_snapshot_input' AND item_id=?").get(id)!.expires,0,'retained processing input has no time-based availability gate');
  }
- const row=()=>f.store.db.prepare('SELECT * FROM image_inputs WHERE capture_id=?').get(id) as ImageInputRow;
+ const row=()=>JSON.parse(String(f.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.metadata_json)) as ImageInputRow;
  const adapter=f.images.inputs.get('mote.file-image')!,projection=()=>imageMaterialProjection(f.store,id);
  assert.equal(fileProcessingObjectHash(f.store,id),hash);
  const original=adapter.resolve(row());assert.ok(original);
@@ -198,20 +198,18 @@ for(const retention of ['archive','snapshot'] as const)test(`file-owned ${retent
 
  f.store.db.exec('BEGIN');
  try{
-  if(retention==='archive'){
-   assert.throws(()=>f.store.db.prepare('UPDATE file_versions SET object_hash=? WHERE capture_id=?').run(Buffer.from(hash),id),{errcode:787},'archived hashes retain their real file-object foreign key');
-   assert.equal(fileProcessingObjectHash(f.store,id),hash);assert.equal(adapter.resolve(row())?.hash,hash);assert.deepEqual(projection()?.original,{captureId:id,sha256:hash});
-  }else{
-   f.store.db.prepare('UPDATE file_snapshot_inputs SET object_hash=? WHERE capture_id=?').run(Buffer.from(hash),id);
-   assert.equal(fileProcessingObjectHash(f.store,id),undefined,'a BLOB cannot be coerced into a usable hash');
-   assert.equal(adapter.resolve(row()),undefined);assert.equal(projection()?.original,undefined);
-  }
+  // Both retained and snapshot versions now resolve through file_control_state.
+  // An invalid storage type must fail closed in both readers, even if its bytes match the hash.
+  const kind=retention==='archive'?'file_version':'file_snapshot_input';
+  assert.equal(f.store.db.prepare('UPDATE file_control_state SET content_text=? WHERE kind=? AND item_id=?').run(Buffer.from(hash),kind,id).changes,1);
+  assert.equal(fileProcessingObjectHash(f.store,id),undefined,'a BLOB cannot be coerced into a usable hash');
+  assert.equal(adapter.resolve(row()),undefined);assert.equal(projection()?.original,undefined);
  }finally{f.store.db.exec('ROLLBACK');}
  assert.equal(fileProcessingObjectHash(f.store,id),hash);
 
  f.store.db.exec('BEGIN');
  try{
-  if(retention==='archive')f.store.db.prepare('UPDATE file_versions SET object_hash=NULL WHERE capture_id=?').run(id);
+  if(retention==='archive')f.store.db.prepare("UPDATE file_control_state SET content_text='' WHERE kind='file_version' AND item_id=?").run(id);
   else f.files.releaseSnapshotInput(id);
   assert.equal(fileProcessingObjectHash(f.store,id),undefined);assert.equal(adapter.resolve(row()),undefined);assert.equal(projection()?.original,undefined);
  }finally{f.store.db.exec('ROLLBACK');}
@@ -219,7 +217,7 @@ for(const retention of ['archive','snapshot'] as const)test(`file-owned ${retent
 
  f.store.db.exec('BEGIN');
  try{
-  f.store.db.prepare('UPDATE image_inputs SET hash=? WHERE capture_id=?').run('0'.repeat(64),id);
+  f.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.hash',?) WHERE kind='image_input' AND item_id=?").run('0'.repeat(64),id);
   assert.equal(adapter.resolve(row()),undefined);assert.equal(projection()?.original,undefined,'Material retains the exact accepted original hash check');
  }finally{f.store.db.exec('ROLLBACK');}
  const acceptedRow=row();assert.equal(f.store.delete(id).deleted,1);assert.equal(adapter.resolve(acceptedRow),undefined);assert.equal(projection(),undefined,'deleted evidence cannot become an available original');
@@ -227,11 +225,11 @@ for(const retention of ['archive','snapshot'] as const)test(`file-owned ${retent
 
 test('one historical request drains more than 100 images and installing a plugin adds no historical work',async t=>{
  const f=await fixture(t);f.images.configure({...f.images.settings(),understandingEnabled:false});
- const ids=[];for(let i=0;i<205;i++)ids.push(await f.upload());f.store.db.exec('UPDATE image_inputs SET auto_eligible=0');
+ const ids=[];for(let i=0;i<205;i++)ids.push(await f.upload());f.store.db.exec("UPDATE pipeline_work_queue SET current=0,metadata_json=json_set(metadata_json,'$.auto_eligible',0) WHERE kind='image_input'");
  await f.images.tick();assert.equal(f.calls().ocr,0);
  const preview=f.images.previewHistoricalOcr({sourceId:'generated-import'});assert.equal(preview.count,205);assert.equal(preview.bounded,false);
  f.images.processHistoricalOcr({token:preview.token});for(let i=0;i<5;i++)await f.images.tick();
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM perception_jobs WHERE kind='ocr' AND state='succeeded'").get()!.n,205);assert.equal(f.calls().ocr,1);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='perception_job' AND revision='ocr' AND content_text='succeeded'").get()!.n,205);assert.equal(f.calls().ocr,1);
 });
 
 test('a declared non-screen source and recipe stage extend processing without core branches',async t=>{
@@ -244,7 +242,7 @@ test('a declared non-screen source and recipe stage extend processing without co
  t.after(()=>{dropRecipe();dropStage();});
  const view=f.processing.view(),policy=structuredClone(view.policy);policy.profiles.push({...policy.profiles.find(p=>p.id==='central-image')!,id:'generated-receipts',name:'Generated receipts',imageRecipe:{id:'generated.receipts',version:'1'}});policy.rules.unshift({sourceId:'generated-scanner',type:'image/*',profileId:'generated-receipts'});f.processing.update({revision:view.revision,settings:view.settings,policy});
  const id=await f.upload('generated-scanner');await f.images.tick();await f.organize();
- assert.equal(f.store.db.prepare("SELECT kind FROM image_products WHERE capture_id=? AND name='receipt'").get(id)!.kind,'derived');
+ assert.equal(f.store.db.prepare("SELECT json_extract(metadata_json,'$.kind') AS kind FROM item_outputs WHERE kind='image_product' AND item_id=? AND revision='receipt'").get(id)!.kind,'derived');
  assert.equal(f.materials.get(materialId('generated-scanner',f.files.detail(id).item.externalId))!.artifacts!.find(a=>a.key==='image-receipt')!.state,'ready');
 });
 
@@ -272,10 +270,10 @@ test('a named successful OCR stays ready after visual failure and withdrawal',as
  const read=()=>f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!;
  const material=read(),text=material.artifacts!.find(a=>a.key==='extracted-text')!;assert.equal(text.state,'ready');assert.deepEqual(text.blockIds,[]);assert.equal(material.artifacts!.find(a=>a.key==='image-interpretation')!.state,'failed');
  assert.equal(material.artifacts!.some(a=>a.key==='image-recognize-text'),false,'OCR is not an interpretation even under a custom step name');
- const ocr=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id);
+ const ocr=f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id);
  f.materials.correctContext(material.id,material.revision,'third_party');await f.organize();
  assert.equal(read().artifacts!.find(a=>a.key==='extracted-text')!.state,'ready');assert.equal(read().artifacts!.find(a=>a.key==='image-interpretation')!.state,'unavailable');
- assert.deepEqual(f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id),ocr);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id),ocr);
 });
 
 for(const kind of ['understanding','derived'] as const)for(const failed of [false,true])test(`a ${kind}-only recipe keeps extracted text unavailable when interpretation ${failed?'fails':'succeeds'}`,async t=>{
@@ -290,7 +288,7 @@ for(const kind of ['understanding','derived'] as const)for(const failed of [fals
  const material=f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!,text=material.artifacts!.find(a=>a.key==='extracted-text')!;
  assert.equal(text.state,'unavailable','a recipe with no OCR cannot fail text extraction');assert.deepEqual(text.blockIds,[]);assert.equal(text.reason,undefined,'visual errors do not belong to text extraction');
  assert.equal(material.artifacts!.find(a=>a.key==='image-ocr')!.state,failed?'failed':'ready');
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr'").get(id)!.n,0);assert.equal(f.calls().ocr,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr'").get(id)!.n,0);assert.equal(f.calls().ocr,0);
 });
 
 for(const named of [false,true])test(`OCR failure stays visible while pixel understanding runs${named?' with named steps':''}`,async t=>{
@@ -313,7 +311,7 @@ for(const named of [false,true])test(`OCR failure stays visible while pixel unde
   assert.equal(pending.artifacts!.find(a=>a.key==='image-'+visual)!.state,'pending');
  }finally{release();await running;}
  await f.organize();
- const jobs=f.store.db.prepare('SELECT kind,state FROM perception_jobs WHERE capture_id=?').all(id);
+ const jobs=f.store.db.prepare("SELECT revision AS kind,content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=?").all(id);
  assert.equal(jobs.find(j=>j.kind===ocr)!.state,'failed');assert.equal(jobs.find(j=>j.kind===visual)!.state,'succeeded');
  const material=f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!;
  assert.equal(material.artifacts!.find(a=>a.key==='image-'+visual)!.state,'ready');assert.equal(material.artifacts!.find(a=>a.key==='extracted-text')!.state,'failed');
@@ -586,22 +584,22 @@ test('production image intake enters the existing automatic Memory pipeline once
  const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#ddeeff'}}).png().toBuffer(),id=randomUUID();
  await node.store.ingest({id,deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',source:'screen',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64')});
  await node.perception.tick();for(let i=0;i<20;i++)if(await node.materialOrganizer.tick(100)===0)break;
- node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
+ node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);
  const job=node.memoryPipeline.list()[0];assert.ok(job,'image Material should admit an automatic Memory job');const result=await node.memoryPipeline.run(job.id);assert.equal(result.status,'completed',JSON.stringify(result));assert.equal(result.memoryCount,0);
  const detail=node.perception.detail(id);assert.equal(detail.memory[0].state,'completed');assert.equal(detail.memory[0].count,0);assert.equal(visual,1);assert.equal(extractions,1);
  await withFixtureOwnerModelWork(node,async()=>node.perception.retry(id,true),{identities:['capture:'+id]});await node.perception.tick();for(let i=0;i<20;i++)if(await node.materialOrganizer.tick(100)===0)break;
- node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);assert.equal(node.memoryPipeline.list().length,1);assert.equal(extractions,1);
+ node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();await node.sourcePipelines.drainMemory(node.memoryPipeline,true,10);assert.equal(node.memoryPipeline.list().length,1);assert.equal(extractions,1);
 });
 
 test('attribution correction retires image interpretation immediately, preserves OCR, and awaits explicit historical retry',async t=>{
  const f=await fixture(t),id=await f.upload();await f.images.tick();await f.organize();
  const material=f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!,before=f.calls();
- const ocr=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id);
+ const ocr=f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id);
  const receipts=f.store.db.prepare('SELECT * FROM memory_input_authorizations WHERE capture_id=?').all(id);
  const corrected=f.materials.correctContext(material.id,material.revision,'third_party');
- assert.notEqual(corrected.revision,material.revision);assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").get(id)!.n,0);
+ assert.notEqual(corrected.revision,material.revision);assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')!='ocr' AND current=1").get(id)!.n,0);
  assert.ok(!f.materials.read(corrected.ref).text.includes('The owner is not identified as that author.'));
- assert.deepEqual(f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id),ocr);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id),ocr);
  assert.deepEqual(f.store.db.prepare('SELECT * FROM memory_input_authorizations WHERE capture_id=?').all(id),receipts);
  await f.images.tick();await f.organize();assert.deepEqual(f.calls(),before,'refresh and deterministic publication cannot bill corrected history');
  f.images.retry(id,false);await f.images.tick();await f.organize();assert.equal(f.calls().ocr,before.ocr);assert.equal(f.calls().visual,before.visual+1,'explicit retry grants current-context understanding');
@@ -614,23 +612,23 @@ test('attribution correction fences a late image interpretation and a cancelled 
  const running=f.images.tick();await entered;
  const material=f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!;f.materials.correctContext(material.id,material.revision,'owner');
  release();await running;await f.images.tick();await f.organize();
- assert.equal(calls,1);assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").get(id)!.n,0);
- assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='understanding'").get(id)!.state,'cancelled');
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id)!.n,1);
+ assert.equal(calls,1);assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')!='ocr' AND current=1").get(id)!.n,0);
+ assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='understanding'").get(id)!.state,'cancelled');
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id)!.n,1);
 });
 
 test('truly default attribution preserves the prior image interpretation fingerprint',async t=>{
  const f=await fixture(t),id=await f.upload();await f.images.tick();
- const row=f.store.db.prepare('SELECT * FROM image_inputs WHERE capture_id=?').get(id)!,record=f.store.evidence([id])[0];
+ const row=JSON.parse(String(f.store.db.prepare("SELECT metadata_json FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.metadata_json))!,record=f.store.evidence([id])[0];
  assert.deepEqual(f.materials.contextForEvidence(record),{version:1,ownerRelation:'unknown',basis:'default'});
  const binding=f.processing.imageConfiguration(String(row.source_id),String(row.mime),row.override_id?String(row.override_id):undefined,JSON.parse(String(row.policy_json))),processor=f.processing.runtime.registry.get(binding.applied.profile.processorId),settings=f.images.settings();
  const recipe=f.processing.runtime.imageRecipes.resolve(binding.applied.profile.imageRecipe??DEFAULT_IMAGE_RECIPE,true),stage=recipe.steps.find(step=>step.kind==='understanding')!;
  // Frozen pre-attribution identity. Host metadata with no declaration or
  // correction must not turn a cached default-context interpretation into work.
  const legacyContext={id:record.id,source:record.source,capturedAt:record.capturedAt,appName:record.appName,title:record.windowTitle,sourceVersion:record.provenance?{sourceId:record.provenance.sourceId,revision:record.provenance.revision,document:{contentRole:record.provenance.document?.contentRole,timeBasis:record.provenance.document?.timeBasis,recordedAt:record.provenance.document?.recordedAt,attachmentOf:record.provenance.document?.attachmentOf}}:undefined};
- const dependencies=stage.dependsOn.map(name=>f.store.db.prepare('SELECT fingerprint FROM image_products WHERE capture_id=? AND name=? AND current=1').get(id,name)?.fingerprint??null);
+ const dependencies=stage.dependsOn.map(name=>f.store.db.prepare("SELECT content_text AS fingerprint FROM item_outputs WHERE kind='image_product' AND item_id=? AND revision=? AND current=1").get(id,name)?.fingerprint??null);
  const expected=sha256(JSON.stringify([row.hash,row.mime,processorContract(processor),processor.output?f.processing.runtime.outputs.list():null,processorSettingsFingerprint(processor,binding.settings,binding.applied.profile.parameters),settings.providerRevision,binding.settings.imageEndpoint===DEFAULT_MEDIA_OCR_ENDPOINT?MEDIA_CATALOG.ocr.version:'',stage.stage,recipe.fingerprint,dependencies,'fixture-model-1',legacyContext]));
- assert.equal(f.store.db.prepare("SELECT fingerprint FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(id)!.fingerprint,expected);
+ assert.equal(f.store.db.prepare("SELECT content_text AS fingerprint FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(id)!.fingerprint,expected);
 });
 
 
@@ -644,11 +642,11 @@ test('failed attribution publication preserves the running image grant without a
  f.materials.publish=()=>{throw new StoreError('Generated publication quota failure',507);};
  try{assert.throws(()=>f.materials.correctContext(material.id,material.revision,'owner'),{statusCode:507});}finally{f.materials.publish=publish;}
  assert.equal(signal.aborted,false,'rolled-back cancellation must not abort the provider');
- assert.equal(f.store.db.prepare('SELECT semantic_withdrawn FROM image_inputs WHERE capture_id=?').get(id)!.semantic_withdrawn,0);
+ assert.equal(f.store.db.prepare("SELECT json_extract(metadata_json,'$.semantic_withdrawn') AS semantic_withdrawn FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.semantic_withdrawn,0);
  assert.equal(f.materials.get(material.id)!.revision,material.revision);
  release();await running;await f.images.tick();await f.organize();
- assert.equal(calls,1);assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='understanding'").get(id)!.state,'succeeded');
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(id)!.n,1);
+ assert.equal(calls,1);assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='understanding'").get(id)!.state,'succeeded');
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(id)!.n,1);
 });
 
 for(const outcome of ['rollback','commit'] as const)test(`snapshot image correction ${outcome} releases pixels only after committed completion`,async t=>{
@@ -668,11 +666,11 @@ for(const outcome of ['rollback','commit'] as const)test(`snapshot image correct
  assert.deepEqual(Buffer.concat([...f.files.processingBytes(id)]),f.bytes,'transactional publication never physically deletes rollback-capable pixels');
  f.images.prepare();
  if(outcome==='rollback')assert.deepEqual(Buffer.concat([...f.files.processingBytes(id)]),f.bytes,'preparation preserves the restored running input');
- else{assert.equal(f.store.db.prepare('SELECT 1 FROM file_snapshot_inputs WHERE capture_id=?').get(id),undefined);assert.throws(()=>f.store.assets.get(hash),{statusCode:404});}
+ else{assert.equal(f.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_snapshot_input' AND item_id=?").get(id),undefined);assert.throws(()=>f.store.assets.get(hash),{statusCode:404});}
  release();await running;await f.images.tick();await f.organize();
  assert.equal(calls,1);assert.equal(f.calls().ocr,1);
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(id)!.n,outcome==='rollback'?1:0);
- assert.equal(f.store.db.prepare('SELECT 1 FROM file_snapshot_inputs WHERE capture_id=?').get(id),undefined,'completed snapshot input retention stays unchanged');
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(id)!.n,outcome==='rollback'?1:0);
+ assert.equal(f.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='file_snapshot_input' AND item_id=?").get(id),undefined,'completed snapshot input retention stays unchanged');
  assert.throws(()=>f.store.assets.get(hash),{statusCode:404});
 });
 
@@ -691,12 +689,12 @@ for(const timing of ['before preparation','while OCR runs'] as const)test('corre
  const material=f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!;
  f.materials.correctContext(material.id,material.revision,'third_party');
  if(signal)assert.equal(signal.aborted,false);
- assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='text-recognition'").get(id)!.state,timing==='while OCR runs'?'running':'waiting');
+ assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='text-recognition'").get(id)!.state,timing==='while OCR runs'?'running':'waiting');
  release();if(running)await running;else await f.images.tick();await f.organize();
  assert.equal(f.calls().ocr,1);assert.equal(f.calls().visual,0);
- assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='text-recognition'").get(id)!.state,'succeeded');
- assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='interpretation'").get(id)!.state,'cancelled');
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id)!.n,1);
+ assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='text-recognition'").get(id)!.state,'succeeded');
+ assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='interpretation'").get(id)!.state,'cancelled');
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id)!.n,1);
  const completed=f.materials.get(material.id)!;
  assert.equal(completed.artifacts!.find(artifact=>artifact.key==='extracted-text')!.state,'ready','OCR readiness follows its product kind, independently of the recipe step name or withdrawn interpretation');
  assert.equal(f.materials.input(material.id,['extracted-text'])!.ready,true,'Memory can select the completed named OCR output');
@@ -710,7 +708,7 @@ test('corrected input with missing pinned recipe remains semantically withdrawn 
  const id=await f.upload('generated-import','unavailable-image');await f.organize();uninstall();
  const material=f.materials.get(materialId('generated-import',f.files.detail(id).item.externalId))!;f.materials.correctContext(material.id,material.revision,'owner');
  await f.images.tick();registry.registerRecipe(recipe);await f.images.tick();await f.organize();
- assert.equal(f.calls().ocr,1);assert.equal(f.calls().visual,0);assert.equal(f.store.db.prepare("SELECT state FROM perception_jobs WHERE capture_id=? AND kind='semantic'").get(id)!.state,'cancelled');
+ assert.equal(f.calls().ocr,1);assert.equal(f.calls().visual,0);assert.equal(f.store.db.prepare("SELECT content_text AS state FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='semantic'").get(id)!.state,'cancelled');
  f.images.retry(id,false);await f.images.tick();assert.equal(f.calls().visual,1);
 });
 
@@ -724,10 +722,10 @@ test('owner source ownerRelation update preserves completed image understanding 
  const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#ddeeff'}}).png().toBuffer(),id=randomUUID();
  await node.store.ingest({id,deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',source:'screen',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64')});
  await node.perception.tick();assert.equal(visual,1);assert.equal(seenRelations[0],'unknown');assert.equal(node.materials.list().items.length,0);
- const sourceId=String(node.store.db.prepare('SELECT source_id FROM image_inputs WHERE capture_id=?').get(id)!.source_id);
+ const sourceId=String(node.store.db.prepare("SELECT json_extract(metadata_json,'$.source_id') AS source_id FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.source_id);
  const result=await node.app.inject({method:'PATCH',url:'/api/sources/'+encodeURIComponent(sourceId),headers:{authorization:'Bearer '+config.privateCredential!.token},payload:{ownerRelation:'third_party'}});assert.equal(result.statusCode,200,result.body);
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind!='ocr' AND current=1").get(id)!.n,1,'completed image interpretation is preserved forward-only');
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id)!.n,1);
+ assert.equal(node.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')!='ocr' AND current=1").get(id)!.n,1,'completed image interpretation is preserved forward-only');
+ assert.equal(node.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id)!.n,1);
  await node.perception.tick();assert.equal(visual,1,'source declaration grants no historical rerun');
  await withFixtureOwnerModelWork(node,async()=>node.perception.retry(id,false),{identities:['capture:'+id]});await node.perception.tick();assert.equal(visual,2,'owner explicit retry remains available');assert.equal(seenRelations[1],'third_party');
 });
@@ -737,9 +735,9 @@ test('shared image interpretation retires from every Material without withdrawin
  f.processing.runtime.imageRecipes.get({id:'mote.image-understanding',version:'1'}).run=async input=>{calls++;return {text:'Generated image interpretation '+input.record.id,regions:[]};};
  const shared=await f.upload(),unrelated=await f.upload();await f.images.tick();await f.organize();
  const original=f.materials.get(materialId('generated-import',f.files.detail(shared).item.externalId))!;
- const sharedProduct=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(shared)!;
- const unrelatedProduct=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(unrelated)!;
- const ocr=f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(shared)!;
+ const sharedProduct=f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(shared)!;
+ const unrelatedProduct=f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(unrelated)!;
+ const ocr=f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(shared)!;
  const bundle=f.materials.publish({id:materialId('generated-import','generated-image-bundle'),kind:'mote.message',schemaVersion:1,title:'Generated image bundle',origin:{sourceId:'generated-import',externalId:'generated-image-bundle'},
   members:[{id:shared,kind:'capture',ref:'capture:'+shared},{id:unrelated,kind:'capture',ref:'capture:'+unrelated}],
   blocks:[{id:'shared-interpretation',kind:'text',format:'plain',text:'Generated image interpretation '+shared,memberIds:[shared]},{id:'unrelated-interpretation',kind:'text',format:'plain',text:'Generated image interpretation '+unrelated,memberIds:[unrelated]},{id:'original-ocr',kind:'text',format:'plain',text:'Generated third-party article: I resigned.',memberIds:[shared]}],
@@ -747,9 +745,9 @@ test('shared image interpretation retires from every Material without withdrawin
  f.materials.correctContext(original.id,original.revision,'owner');
  const next=f.materials.get(bundle.id)!;assert.notEqual(next.revision,bundle.revision);assert.deepEqual(next.attributionContext,bundle.attributionContext);
  assert.ok(!f.materials.read(next.ref).text.includes(shared));assert.ok(f.materials.read(next.ref).text.includes(unrelated));assert.ok(f.materials.read(next.ref).text.includes('Generated third-party article: I resigned.'));
- assert.deepEqual(f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='understanding' AND current=1").get(unrelated),unrelatedProduct);
- assert.deepEqual(f.store.db.prepare("SELECT * FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(shared),ocr);
- assert.equal(f.store.db.prepare('SELECT semantic_withdrawn FROM image_inputs WHERE capture_id=?').get(unrelated)!.semantic_withdrawn,0);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(unrelated),unrelatedProduct);
+ assert.deepEqual(f.store.db.prepare("SELECT * FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(shared),ocr);
+ assert.equal(f.store.db.prepare("SELECT json_extract(metadata_json,'$.semantic_withdrawn') AS semantic_withdrawn FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(unrelated)!.semantic_withdrawn,0);
  await f.images.tick();await f.organize();assert.equal(calls,2);
 });
 
@@ -757,7 +755,7 @@ test('shared image interpretation retires from every Material without withdrawin
 test('AppleDouble admission skips new and legacy failed images, preserves history and originals across restart and explicit retry',async t=>{
  const f=await fixture(t),metadata=generatedAppleDouble(),legacy=await f.upload('generated-import',undefined,'image/jpeg',metadata);
  const old=f.engine.enqueue('image:'+legacy,'images.ocr',{captureId:legacy,generation:0,name:'ocr',hash:sha256(metadata),fingerprint:'generated-legacy'},{generation:{slot:'ocr',version:'legacy'},initial:{state:'failed',attempts:1,availableAt:0,error:'provider_request_invalid'}});
- f.store.db.prepare("INSERT INTO perception_jobs(capture_id,kind,state,created_at,error,attempts) VALUES(?,'ocr','failed',?,'provider_request_invalid',1)").run(legacy,Date.now());
+ f.store.db.prepare("INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES('pjob:'||?1||':ocr',?1,'perception_job','ocr','failed',json_object('error','provider_request_invalid','attempts',1,'created_at',?2),1,?2,?2)").run(legacy,Date.now());
  const fresh=await f.upload('generated-sync',undefined,'image/jpeg',metadata);await f.images.tick();
  assert.deepEqual(f.calls(),{ocr:0,visual:0});const operations=new Operations(f.store);
  for(const id of [legacy,fresh]){
@@ -767,7 +765,7 @@ test('AppleDouble admission skips new and legacy failed images, preserves histor
   assert.deepEqual(f.images.retry(id),{queued:false});assert.deepEqual(f.images.cancel(id),{state:'skipped'});
  }
  assert.equal(f.engine.get(old)!.state,'failed');assert.equal(f.engine.get(old)!.attempts,1);assert.equal(operations.detail('image:'+legacy).steps.find(s=>s.id===old)!.current,false);
- await f.organize();for(const id of [legacy,fresh])assert.equal(f.store.db.prepare('SELECT understanding_enabled FROM image_inputs WHERE capture_id=?').get(id)!.understanding_enabled,0);
+ await f.organize();for(const id of [legacy,fresh])assert.equal(f.store.db.prepare("SELECT json_extract(metadata_json,'$.understanding_enabled') AS understanding_enabled FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.understanding_enabled,0);
  const total=f.store.db.prepare('SELECT count(*) n FROM jobs').get()!.n;await f.images.tick();assert.equal(f.store.db.prepare('SELECT count(*) n FROM jobs').get()!.n,total);
  await f.images.close();const restarted=new ImageProcessing(f.store,f.processing,f.engine);try{await restarted.tick();assert.deepEqual(restarted.retry(legacy),{queued:false});assert.equal(operations.detail('file:'+legacy).operation.state,'skipped');assert.deepEqual(f.calls(),{ocr:0,visual:0});}finally{await restarted.close();}
 });
@@ -796,7 +794,7 @@ for(const withdrawal of ['delete','source-context'] as const)test(`queued image 
  const blocker=withFixtureOwnerModelWork(node,()=>node.agent.query({question:'Generated gate holder',executionLane:'background'}));await occupied;
  const imageWork=node.perception.tick();await waiting;
  assert.equal(imageCalls,0);assert.equal(node.store.db.prepare("SELECT count(*) n FROM model_usage WHERE json_extract(json,'$.operation')='image-understanding'").get()!.n,0);
- const sourceId=String(node.store.db.prepare('SELECT source_id FROM image_inputs WHERE capture_id=?').get(id)!.source_id);
+ const sourceId=String(node.store.db.prepare("SELECT json_extract(metadata_json,'$.source_id') AS source_id FROM pipeline_work_queue WHERE kind='image_input' AND item_id=?").get(id)!.source_id);
  const response=await node.app.inject(withdrawal==='delete'?{method:'DELETE',url:'/api/captures/'+id,headers:{authorization:'Bearer '+config.privateCredential!.token}}:{method:'PATCH',url:'/api/sources/'+encodeURIComponent(sourceId),headers:{authorization:'Bearer '+config.privateCredential!.token},payload:{ownerRelation:'third_party'}});
  assert.equal(response.statusCode,200,response.body);release();await blocker;await imageWork;
  assert.equal(imageCalls,0);assert.equal(node.store.db.prepare("SELECT count(*) n FROM model_usage WHERE json_extract(json,'$.operation')='image-understanding'").get()!.n,0);
@@ -806,7 +804,7 @@ test('source-item card for an interpreted image shows the interpretation instead
  const f=await fixture(t),id=await f.upload();
  f.empty();await f.images.tick();await f.organize();
  const record=f.store.evidence([id])[0],externalId=record.provenance!.externalId,material=f.materials.get(materialId('generated-import',externalId))!;
- const blocks=f.materials.evidenceIds(material.ref).map(anchor=>String((f.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(anchor) as {block_id:string}).block_id));
+ const blocks=f.materials.evidenceIds(material.ref).map(anchor=>String((f.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE kind='material_evidence' AND content_text=?").get(anchor) as {block_id:string}).block_id));
  assert.ok(blocks.includes('image:original'),'the original image locator is a navigation anchor');
  assert.ok(blocks.includes('image:understanding'),'the ready visual interpretation is an anchor');
  const agent=new EvidenceReader(f.store,f.sources,f.files,undefined,undefined,f.materials).agent({diagnostics:{measure:async(_source:string,_operation:string,run:()=>Promise<unknown>)=>run()} as never});
@@ -824,7 +822,7 @@ test('an image with empty OCR and no interpretation falls back to its metadata, 
  const id=await f.upload();
  f.empty();await f.images.tick();await f.organize();
  const record=f.store.evidence([id])[0],externalId=record.provenance!.externalId,material=f.materials.get(materialId('generated-import',externalId))!;
- const anchors=f.materials.evidenceIds(material.ref),blocks=anchors.map(anchor=>String((f.store.db.prepare('SELECT block_id FROM material_evidence WHERE id=?').get(anchor) as {block_id:string}).block_id));
+ const anchors=f.materials.evidenceIds(material.ref),blocks=anchors.map(anchor=>String((f.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE kind='material_evidence' AND content_text=?").get(anchor) as {block_id:string}).block_id));
  assert.ok(blocks.includes('image:original'),'the original image locator stays an anchor for read_image navigation');
  assert.ok(!blocks.includes('image:understanding'),'no interpretation product was requested');
  const agent=new EvidenceReader(f.store,f.sources,f.files,undefined,undefined,f.materials).agent({diagnostics:{measure:async(_source:string,_operation:string,run:()=>Promise<unknown>)=>run()} as never});
@@ -847,7 +845,7 @@ async function screenshotOcrFixture(t:import('node:test').TestContext,options:{m
  const images=new ImageProcessing(store,processing,engine,{mediaAssets:assets,probeOcr:options.probeOcr??(async()=>true)});
  const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#aabbcc'}}).png().toBuffer();
  const screen=async(changes:Record<string,unknown>={})=>{const id=randomUUID();await store.ingest({id,deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',source:'screen',capturedAt:'2026-10-01T00:00:00Z',durationMs:0,ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64'),...changes});return id;};
- const job=(id:string)=>store.db.prepare("SELECT state,error,attempts FROM perception_jobs WHERE capture_id=? AND kind='ocr'").get(id) as {state:string;error:string|null;attempts:number};
+ const job=(id:string)=>store.db.prepare("SELECT content_text AS state,json_extract(metadata_json,'$.error') AS error,json_extract(metadata_json,'$.attempts') AS attempts FROM pipeline_work_queue WHERE kind='perception_job' AND item_id=? AND revision='ocr'").get(id) as {state:string;error:string|null;attempts:number};
  t.after(async()=>{await images.close();await processing.close();await engine.close();store.close();if(assets)MEDIA_CATALOG.ocr=previousCatalog;rmSync(directory,{recursive:true,force:true});});
  return {directory,store,files,processing,engine,images,assets,bytes,screen,job,installOcr};
 }
@@ -882,7 +880,7 @@ test('managed screenshot OCR waits for its model, processes new captures and req
  f.images.configure({...f.images.settings(),understandingEnabled:false});
  f.processing.runtime.registry.get('image.http').process=async()=>{calls++;return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated managed OCR'}]};};
  assert.equal(f.images.settings().ocrEndpoint,DEFAULT_MEDIA_OCR_ENDPOINT);
- const historical=await f.screen();f.store.db.prepare("UPDATE image_inputs SET auto_eligible=0 WHERE capture_id=?").run(historical);
+ const historical=await f.screen();f.store.db.prepare("UPDATE pipeline_work_queue SET current=0,metadata_json=json_set(metadata_json,'$.auto_eligible',0) WHERE kind='image_input' AND item_id=?").run(historical);
  const newer=await f.screen();await f.images.tick();assert.equal(calls,0);
  assert.equal(f.job(newer).error,'model_missing');
  await f.installOcr();await f.images.tick();
@@ -910,34 +908,34 @@ test('external screenshot forwarding defaults off and a deleted input cannot be 
  f.images.configure({...f.images.settings(),ocrEndpoint:'http://localhost/ocr'});f.images.retry(id);
  f.processing.runtime.registry.get('image.http').process=async()=>{f.store.delete(id);return {durationMs:0,segments:[]};};
  await f.images.tick();assert.equal(f.store.evidence([id]).length,0);
- assert.equal(f.store.db.prepare('SELECT count(*) n FROM image_products').get()!.n,0);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product'").get()!.n,0);
 });
 
 test('screenshot OCR status distinguishes disabled, queued, cancelled, blocked and failed jobs without changing originals',async t=>{
  const f=await screenshotOcrFixture(t);const id=await f.screen();
- const original=f.store.db.prepare('SELECT json,fingerprint FROM captures WHERE id=?').get(id);
+ const original=f.store.db.prepare('SELECT payload_json AS json,fingerprint FROM items WHERE id=?').get(id);
  f.images.configure({...f.images.settings(),enabled:true});
  for(const [state,error,expected] of [['waiting',null,'pending'],['running',null,'pending'],['cancelled',null,'disabled'],['blocked','model_missing','failed'],['blocked','processing_disabled','disabled'],['failed','processor_failed','failed'],['succeeded',null,'failed']] as const){
-  f.store.db.prepare("UPDATE perception_jobs SET state=?,error=? WHERE capture_id=? AND kind='ocr'").run(state,error,id);
+  f.store.db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.error',?) WHERE kind='perception_job' AND item_id=? AND revision='ocr'").run(state,error,id);
   assert.equal(f.store.evidence([id])[0].ocr?.status,expected,state);
   assert.equal(f.store.previews({ocrStatus:expected}).items[0]?.id,id,state);
  }
- f.images.configure({...f.images.settings(),enabled:false});f.store.db.prepare("UPDATE perception_jobs SET state='waiting',error=NULL WHERE capture_id=?").run(id);
+ f.images.configure({...f.images.settings(),enabled:false});f.store.db.prepare("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=json_set(metadata_json,'$.error',null) WHERE kind='perception_job' AND item_id=?").run(id);
  assert.equal(f.store.evidence([id])[0].ocr?.status,'disabled');assert.equal(f.store.previews({ocrStatus:'disabled'}).items.length,1);
- assert.deepEqual(f.store.db.prepare('SELECT json,fingerprint FROM captures WHERE id=?').get(id),original);
+ assert.deepEqual(f.store.db.prepare('SELECT payload_json AS json,fingerprint FROM items WHERE id=?').get(id),original);
 });
 
 test('missing screenshot OCR metadata stays unknown without deriving status from queued work',async t=>{
  const f=await screenshotOcrFixture(t);
  const id=await f.screen({ocr:undefined,metadata:{version:1,observedAt:'2026-10-01T00:00:00Z',capture:{ocrEnabled:false}}});
- const original=f.store.db.prepare('SELECT json,fingerprint FROM captures WHERE id=?').get(id);
+ const original=f.store.db.prepare('SELECT payload_json AS json,fingerprint FROM items WHERE id=?').get(id);
  for(const state of ['running','cancelled']){
-  f.store.db.prepare("UPDATE perception_jobs SET state=?,error=NULL WHERE capture_id=? AND kind='ocr'").run(state,id);
+  f.store.db.prepare("UPDATE pipeline_work_queue SET content_text=?,metadata_json=json_set(metadata_json,'$.error',null) WHERE kind='perception_job' AND item_id=? AND revision='ocr'").run(state,id);
   assert.equal(f.store.evidence([id])[0].ocr,undefined);
   assert.equal(f.store.previews({ocrStatus:'unknown'}).items[0]?.id,id);
   assert.equal(f.store.previews({ocrStatus:'disabled'}).items.length,0);
  }
- assert.deepEqual(f.store.db.prepare('SELECT json,fingerprint FROM captures WHERE id=?').get(id),original);
+ assert.deepEqual(f.store.db.prepare('SELECT payload_json AS json,fingerprint FROM items WHERE id=?').get(id),original);
 });
 
 test('a free screenshot OCR slot takes the next distinct image while an earlier image remains slow',async t=>{
@@ -950,7 +948,7 @@ test('a free screenshot OCR slot takes the next distinct image while an earlier 
  const running=f.images.tick();
  try{await Promise.race([thirdStarted,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(Error('Free OCR slot stayed idle')),3000);timer.unref();})]);assert.equal(f.job(ids[0]).state,'running');}
  finally{release();await running;}
- assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM perception_jobs WHERE kind='ocr' AND state='succeeded'").get()!.n,3);
+ assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM pipeline_work_queue WHERE kind='perception_job' AND revision='ocr' AND content_text='succeeded'").get()!.n,3);
 });
 
 test('a screenshot configuration change cancels the in-flight OCR and fences its late result',async t=>{
@@ -962,7 +960,7 @@ test('a screenshot configuration change cancels the in-flight OCR and fences its
  f.images.configure({...f.images.settings(),ocrEndpoint:'http://localhost/new'});
  await Promise.race([running,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(Error('Cancelled provider held its slot')),3000);timer.unref();})]);
  release();await new Promise(resolve=>setImmediate(resolve));
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(id)!.n,0,'a cancelled configuration cannot publish its late result');
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id)!.n,0,'a cancelled configuration cannot publish its late result');
  f.images.retry(id,true,true);
  f.processing.runtime.registry.get('image.http').process=async()=>({durationMs:0,segments:[{startMs:0,endMs:0,text:'Current provider result'}]});
  await f.images.tick();
@@ -976,10 +974,10 @@ test('identical screenshot bytes reuse the current OCR product without another p
  const first=await f.screen();await f.images.tick();
  const second=await f.screen();await f.images.tick();
  assert.equal(calls,1,'identical bytes must not send the same OCR request twice');
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM perception_jobs WHERE kind='ocr' AND state='succeeded'").get()!.n,2);
+ assert.equal(f.store.db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE kind='perception_job' AND revision='ocr' AND content_text='succeeded'").get()!.n,2);
  assert.equal(f.store.evidence([first])[0].ocrText,'Generated reused OCR');
  assert.equal(f.store.evidence([second])[0].ocrText,'Generated reused OCR');
- const product=JSON.parse(String(f.store.db.prepare("SELECT json FROM image_products WHERE capture_id=? AND kind='ocr' AND current=1").get(second)!.json));
+ const product=JSON.parse(String(f.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE kind='image_product' AND item_id=? AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(second)!.json));
  assert.equal(product.input.captureId,second,'the reused product is bound to the independent source observation');
  assert.equal(product.reuse.kind,'same-original-extraction');
  assert.equal(product.reuse.captureId,undefined,'the computation receipt cannot disclose another source observation');
@@ -998,15 +996,15 @@ test('worker readiness does not consume OCR attempts and resumes queued screensh
 
 test('per-capture OCR reads use the composite perception index and schema re-install is idempotent',async t=>{
  const f=await screenshotOcrFixture(t);
- for(let i=0;i<200;i++){const id=await f.screen();f.store.db.prepare('INSERT INTO perception_results VALUES(?,?,?,?,?,1)').run(randomUUID(),id,'ocr',createHash('sha256').update('result-'+id).digest('hex'),JSON.stringify({id:randomUUID(),fingerprint:createHash('sha256').update('json-'+id).digest('hex'),text:'Generated OCR text',inputHash:'',engine:'fixture',engineVersion:'1',configRevision:'1',generatedAt:'2026-10-01T00:00:01Z'}));}
- const captureId=String(f.store.db.prepare("SELECT capture_id FROM perception_results WHERE kind='ocr' AND current=1 LIMIT 1").get()!.capture_id);
- for(const sql of ["SELECT fingerprint FROM perception_results p WHERE p.capture_id=? AND p.kind='ocr' AND p.current=1","SELECT json FROM perception_results WHERE capture_id=? AND kind='ocr' AND current=1"]){
+ for(let i=0;i<200;i++){const id=await f.screen();f.store.db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'perception_result',?,?,?,1,datetime('now'),datetime('now'))").run(randomUUID(),id,'ocr',createHash('sha256').update('result-'+id).digest('hex'),JSON.stringify({id:randomUUID(),fingerprint:createHash('sha256').update('json-'+id).digest('hex'),text:'Generated OCR text',inputHash:'',engine:'fixture',engineVersion:'1',configRevision:'1',generatedAt:'2026-10-01T00:00:01Z'}));}
+ const captureId=String(f.store.db.prepare("SELECT item_id AS capture_id FROM item_outputs WHERE kind='perception_result' AND revision='ocr' AND current=1 LIMIT 1").get()!.capture_id);
+ for(const sql of ["SELECT content_text AS fingerprint FROM item_outputs WHERE item_id=? AND kind='perception_result' AND revision='ocr' AND current=1","SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='perception_result' AND revision='ocr' AND current=1"]){
   const plan=f.store.db.prepare('EXPLAIN QUERY PLAN '+sql).all(captureId).map(row=>String(row.detail));
-  assert.ok(plan.some(row=>row.includes('perception_current')),`plan must use perception_current: ${plan.join('; ')}`);
-  assert.ok(!plan.some(row=>/\bSCAN\b/.test(row)),`plan must not scan perception_results: ${plan.join('; ')}`);
+  assert.ok(plan.some(row=>row.includes('item_outputs_item')),`plan must use item_outputs_item: ${plan.join('; ')}`);
+  assert.ok(!plan.some(row=>/\bSCAN\b/.test(row)),`plan must not scan item_outputs: ${plan.join('; ')}`);
  }
- f.store.db.exec('DROP INDEX perception_current');
- assert.equal(f.store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='perception_current'").get(),undefined);
+ f.store.db.exec('DROP INDEX item_outputs_item');
+ assert.equal(f.store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='item_outputs_item'").get(),undefined);
  perceptionSchema(f.store.db);
- assert.equal(f.store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='perception_current'").get()!.name,'perception_current');
+ assert.equal(f.store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='item_outputs_item'").get()!.name,'item_outputs_item');
 });

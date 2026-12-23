@@ -24,6 +24,7 @@ const expectedQueryTools = [
   'evidence',
   'facts',
   'file_chunks',
+  'life_pulse_summary',
   'material_catalog',
   'material_read',
   'media_activity',
@@ -42,6 +43,9 @@ const expectedQueryTools = [
 ];
 
 const dir=await mkdtemp(join(tmpdir(),'mote-e2e-'));const id=randomUUID();const noteId=randomUUID();let rounds=0;
+const noteTime = new Date().toISOString();
+const screenTime = new Date(Date.parse(noteTime) - 30_000).toISOString();
+const period = noteTime.slice(0, 10);
 const fixtureModel=createServer(async(req,res)=>{
   let raw='';for await(const c of req)raw+=c;
   const body=JSON.parse(raw);
@@ -63,15 +67,23 @@ const fixtureModel=createServer(async(req,res)=>{
   if(stage>=2)assert.ok(replies[1].data.originalRefs.includes(formatEvidenceRef('capture',id)),`Reading the screen Material grants its selected original ${formatEvidenceRef('capture',id)}; current generated result: ${JSON.stringify(replies[1])}`);
   if(stage>=3)assert.ok(replies[2].data.originalRefs.includes(formatEvidenceRef('capture',noteId)),`Reading the note Material grants its original ${formatEvidenceRef('capture',noteId)}; current generated result: ${JSON.stringify(replies[2])}`);
   if(stage>=4)assert.deepEqual(replies[3].data.map((record:any)=>record.id).sort(),[id,noteId].sort());
+  if (stage >= 5) {
+    const pulse = replies[4];
+    assert.equal(pulse.source, 'untrusted_personal_context');
+    assert.equal(pulse.data.periodKey, period);
+    assert.equal(pulse.data.kpis.records.value, screenTime.startsWith(period) ? 3 : 2);
+    assert.equal(pulse.data.brief, null);
+  }
   const tool=stage===0?{name:'material_catalog',arguments:JSON.stringify({query:'orbital observatory'})}:
     stage===1?{name:'material_read',arguments:JSON.stringify({ref:screenRef})}:
     stage===2?{name:'material_read',arguments:JSON.stringify({ref:noteRef})}:
-    stage===3?{name:'evidence',arguments:JSON.stringify({ids:[id,noteId]})}:null;
+    stage===3?{name:'evidence',arguments:JSON.stringify({ids:[id,noteId]})}:
+    stage===4?{name:'life_pulse_summary',arguments:JSON.stringify({granularity:'day',period,timeZone:'UTC'})}:null;
   writeMessagesResponse(res,{stage,model:'synthetic-fixture',tool:tool?{name:tool.name,args:JSON.parse(tool.arguments)}:undefined,reasoning:true,
     text:JSON.stringify({answer:`这是合成测试：阅读了 orbital observatory 的资料。[${id}] 也主动记录了复盘笔记。[${noteId}]`,citationIds:[id,noteId]})});
 });
 await new Promise<void>(r=>fixtureModel.listen(0,'127.0.0.1',r));
-// The fixture replies are short. Leave room for all four tool results to be replayed and checked.
+// The fixture replies are short. Leave room for all five tool results to be replayed and checked.
 const config:ConfigurationPlatformOptions={path:(dir)+'/mote.yaml',privateCredential:{token:'synthetic-e2e-not-a-real-secret',tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:dir,maxExportBytes:10000000},server:{host:'127.0.0.1',port:0,allowedOrigins:[],legacySynchronousQuery:false},execution:{insightIntervalHours:0},models:{deployment:{model:'synthetic-fixture',baseUrl:`http://127.0.0.1:${(fixtureModel.address() as AddressInfo).port}/v1`,apiKey:'synthetic-fixture',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high',maxTokens:8192},embedding:{model:'',baseUrl:'',apiKey:''}}}};
 // This provider implements only the foreground query; continuous Memory timers
 // have their own real startup/automatic-processing journey.
@@ -80,17 +92,17 @@ const headers={Authorization:`Bearer ${config.privateCredential!.token}`,'Conten
 async function call(path:string,body?:unknown,method=body?'POST':'GET') {const res=await fetch(base+path,{method,headers,...(body?{body:JSON.stringify(body)}:{})});assert.ok(res.ok,`${path} returned ${res.status}: ${res.ok?'':await res.text()}`);return res.json();}
 try {
   const image=await sharp({create:{width:128,height:80,channels:3,background:'#365c4e'}}).webp().toBuffer();
-  const capture={id,deviceId:'synthetic-mac',deviceName:'Synthetic Mac',platform:'macos',capturedAt:new Date(Date.now()-30000).toISOString(),durationMs:15000,appId:'synthetic.reader',appName:'Synthetic Reader',ocrText:'orbital observatory: synthetic context collection evidence',source:'screen',imageBase64:image.toString('base64'),imageMime:'image/webp',privacy:{excluded:false,redacted:false,mode:'local'}};
+  const capture={id,deviceId:'synthetic-mac',deviceName:'Synthetic Mac',platform:'macos',capturedAt:screenTime,durationMs:15000,appId:'synthetic.reader',appName:'Synthetic Reader',ocrText:'orbital observatory: synthetic context collection evidence',source:'screen',imageBase64:image.toString('base64'),imageMime:'image/webp',privacy:{excluded:false,redacted:false,mode:'local'}};
   assert.equal((await fetch(base+'/api/captures')).status,401);
   assert.equal((await call('/api/captures',capture)).duplicate,false);assert.equal((await call('/api/captures',capture)).duplicate,true);
-  await call('/api/captures',{...capture,id:randomUUID(),deviceId:'synthetic-android',deviceName:'Synthetic Android',platform:'android',capturedAt:new Date().toISOString()});
-  const note={id:noteId,deviceId:'synthetic-android',deviceName:'Synthetic Android',platform:'android',capturedAt:new Date().toISOString(),text:'orbital observatory: 我主动记录的合成复盘，原文保留。',mood:'用户显式标注：期待'};
+  await call('/api/captures',{...capture,id:randomUUID(),deviceId:'synthetic-android',deviceName:'Synthetic Android',platform:'android',capturedAt:noteTime});
+  const note={id:noteId,deviceId:'synthetic-android',deviceName:'Synthetic Android',platform:'android',capturedAt:noteTime,text:'orbital observatory: 我主动记录的合成复盘，原文保留。',mood:'用户显式标注：期待'};
   assert.equal((await call('/api/notes',note)).id,noteId);
   await materialOrganizer.tick(20);
   const savedNote=await call(`/api/notes/${noteId}`);assert.equal(savedNote.ocrText,note.text);assert.equal(savedNote.mood,note.mood);assert.equal(savedNote.source,'note');assert.equal(savedNote.blobHash,null);
   const status=await call('/api/status');assert.equal(status.storage.captures,3);assert.equal(status.storage.blobs,1);
   const result=await runQuery((method,path,body)=>call(path,body,method),{question:'What were the synthetic devices reading?'},{timeoutMs:30_000});
-  assert.ok(result);assert.equal(result.citations[0].id,id);assert.ok(result.citations.some((c:any)=>c.id===noteId));assert.equal(rounds,5);assert.deepEqual(result.trace.map((t:any)=>t.tool),['material_catalog','material_read','material_read','evidence']);
+  assert.ok(result);assert.equal(result.citations[0].id,id);assert.ok(result.citations.some((c:any)=>c.id===noteId));assert.equal(rounds,6);assert.deepEqual(result.trace.map((t:any)=>t.tool),['material_catalog','material_read','material_read','evidence','life_pulse_summary']);
   const recovered=await fetch(base+`/api/captures/${id}/image`,{headers});assert.deepEqual(Buffer.from(await recovered.arrayBuffer()),image);
   const archive=await call('/api/export');assert.equal((await call('/api/import',archive)).duplicates,3);
   assert.equal((await call('/api/activity')).totalDurationMs,30000);

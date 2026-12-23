@@ -197,7 +197,7 @@ test('content notifications enter vector indexing with clean text while activity
   assert.ok(found.some(item=>item.id===contentNotif.id));
 
   // Simulate historical text_ready content notification and verify retryIndex backfills only content notifications
-  store.db.prepare("UPDATE captures SET index_status='text_ready',embedding=NULL,embedding_model=NULL WHERE id=?").run(contentNotif.id);
+  store.db.prepare("UPDATE items SET index_status='text_ready',embedding=NULL,embedding_model=NULL WHERE id=?").run(contentNotif.id);
   const retried=store.retryIndex();
   assert.equal(retried.queued,1);
   assert.equal(store.evidence([contentNotif.id])[0]!.indexingStatus,'pending');
@@ -246,11 +246,11 @@ test('explicit note enters automatic Memory intake with personal recipe, respect
   assert.equal(post2.statusCode,200,post2.body);
 
   const sourceId=noteCaptureSource('android-note-1');
-  assert.ok(node.store.db.prepare('SELECT 1 FROM source_connections WHERE id=?').get(sourceId));
+  assert.ok(node.store.db.prepare('SELECT 1 FROM sources WHERE id=?').get(sourceId));
   assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_input_authorizations WHERE source_id=? AND input_key=?').get(sourceId,noteId)!.n,1);
 
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
+  node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();
   await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
   for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
 
@@ -263,10 +263,10 @@ test('explicit note enters automatic Memory intake with personal recipe, respect
   const post3=await node.app.inject({method:'POST',url:'/api/notes',headers:ownerHeaders,payload:{...notePayload,id:deletedNoteId,text:'Transient note to delete before Memory runs.'}});
   assert.equal(post3.statusCode,201,post3.body);
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  assert.ok(node.store.db.prepare('SELECT 1 FROM material_memory_requests WHERE input_key=?').get(deletedNoteId));
+  assert.ok(node.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='material_memory_request' AND json_extract(metadata_json,'$.input_key')=?").get(deletedNoteId));
   node.store.delete(deletedNoteId);
   for(let i=0;i<10;i++)if(await node.materialOrganizer.tick(100)===0)break;
-  assert.equal(node.store.db.prepare('SELECT 1 FROM material_memory_requests WHERE input_key=?').get(deletedNoteId),undefined);
+  assert.equal(node.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='material_memory_request' AND json_extract(metadata_json,'$.input_key')=?").get(deletedNoteId),undefined);
 
   // Explicit privacy exposure opt-out blocks Memory access to the authored note material
   const noteMaterial=node.materials.list({kind:'mote.note'}).items.find(m=>m.origin.externalId===noteId)!;
@@ -339,7 +339,7 @@ test('Layer-2 mote.semantic-tree page_outline passes collector ingress, organize
   assert.equal(pageMaterials.length,2,'two Layer-2 outlines in the same Activity must stay two distinct Materials');
   assert.notEqual(pageMaterials[0]!.id,pageMaterials[1]!.id);
   assert.notEqual(pageMaterials[0]!.origin.externalId,pageMaterials[1]!.origin.externalId);
-  const memberIds=pageMaterials.flatMap(m=>node.store.db.prepare("SELECT ref FROM material_members WHERE material_id=? AND revision=? AND kind='capture'").all(m.id,m.revision).map(row=>String(row.ref).slice('capture:'.length))).sort();
+  const memberIds=pageMaterials.flatMap(m=>node.store.db.prepare("SELECT target_id AS ref FROM evidence_links WHERE owner_type='material_rev' AND owner_id=?||'@'||? AND target_type='capture' AND role LIKE 'member:%'").all(m.id,m.revision).map(row=>String(row.ref).slice('capture:'.length))).sort();
   assert.deepEqual(memberIds,[chatA.id,chatB.id].sort());
 
   // Verify stored evidence preserves exact outline & truncated status
@@ -348,7 +348,7 @@ test('Layer-2 mote.semantic-tree page_outline passes collector ingress, organize
   assert.ok(stored.some(r=>r.id===chatB.id&&r.metadata?.uiPage?.truncated===true&&r.metadata?.uiPage?.status==='partial'));
 
   // Verify Layer-2 page_outline flows into automatic Memory extraction without conflation
-  node.store.db.prepare('UPDATE material_memory_requests SET ready_at=0').run();
+  node.store.db.prepare("UPDATE pipeline_work_queue SET metadata_json=json_set(metadata_json,'$.ready_at',0) WHERE kind='material_memory_request'").run();
   await node.sourcePipelines.drainMemory(node.memoryPipeline,true,100);
   for(const job of node.memoryPipeline.list())if(['queued','running','waiting_for_model'].includes(job.status))await node.memoryPipeline.run(job.id);
   const published=node.memories.list();

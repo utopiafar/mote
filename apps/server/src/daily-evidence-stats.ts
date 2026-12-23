@@ -23,7 +23,8 @@ export const DAILY_EVIDENCE_STATS_DDL=`
   ) WITHOUT ROWID;
 `;
 
-const PROJECTION_VERSION=1;
+// v1 could double-count owner correction notes even with a current source revision.
+const PROJECTION_VERSION=2;
 const DEFAULT_TIME_ZONE='UTC';
 
 type ProjectionRow={

@@ -31,10 +31,19 @@ function signature(item: LifePulseEvidenceItem) {
 export function analysisInput(data: PulseData) {
   const selected = representativeItems(data.items);
   const inputs = Object.fromEntries(selected.map(item => [item.id, signature(item)]));
+  // UI citations are typed presentation IDs. A card is derived from its
+  // current proofs, a Memory has its own lineage, and an unmirrored owner
+  // question has no capture. Only originals can be exact query selections.
+  const originals = selected.filter(item => item.id.startsWith('capture:')).map(item => item.id.slice(8));
+  const contextIds = [...new Set(selected.flatMap(item => {
+    if (item.id.startsWith('memory:')) return [item.id.slice(7)];
+    if (item.id.startsWith('card:')) return data.cardEvidence.get(item.id.slice(5)) ?? [];
+    return [];
+  }))];
   return {
-    inputs, selected,
+    inputs, selected, originals, contextIds,
     inputHash: hashInsightInputs([data.period.timeZone, data.days, data.sources, inputs]),
-    evidenceIds: selected.map(item => item.id.slice(item.id.indexOf(':') + 1)),
+    evidenceIds: [...new Set([...originals, ...contextIds])],
   };
 }
 
@@ -52,7 +61,7 @@ export async function analyzePeriod(
   model: MotePluginModelService, data: PulseData, signal: AbortSignal, automatic: boolean, modelProfileId?: string,
 ): Promise<StoredBrief> {
   const { periodKey, timeZone, granularity, from, to } = data.period;
-  const { inputs, selected, inputHash, evidenceIds } = analysisInput(data);
+  const { inputs, selected, inputHash, originals, contextIds } = analysisInput(data);
   const evidence = selected.map(({ id, occurredAt, title, excerpt, status }) => ({
     id, date: localDateKey(occurredAt, timeZone), title, excerpt: excerpt.slice(0, 160), status,
   }));
@@ -66,7 +75,9 @@ export async function analyzePeriod(
     JSON.stringify({ counts: data.counts, sources: data.sources, evidence }),
   ].join('\n');
   const input: QueryInput = {
-    question, timeZone, modelProfileId, evidenceIds, signal, hostRetrieval: 'none', hostToolSelection: [],
+    question, timeZone, modelProfileId, evidenceIds: originals, signal,
+    contextEvidenceDependencies: { version: 1, complete: true, ids: contextIds },
+    hostRetrieval: 'none', hostToolSelection: [],
     executionLane: automatic ? 'background' : 'interactive', responseMode: 'other',
     structuredAnswer: { allowBare: true, instructions: 'Return only a bare JSON object matching the requested Life Pulse schema.' },
     validateOutput: answer => {

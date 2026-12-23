@@ -9,6 +9,8 @@ import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {MemoryStore} from '../src/memory.js';
+import {insertMemoryRow} from '../src/memory-storage-schema.js';
+import {ensureDailyEvidenceStats} from '../src/daily-evidence-stats.js';
 import {SourceStore} from '../src/sources.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
 
@@ -67,4 +69,28 @@ test('HTTP owner correction, extraction and portable merge remain available afte
  assert.equal(new SourceStore(mirror).getSource('generated-memory').enabled,false);
  assert.deepEqual(restored.deletions.export(),node.memories.deletions.export());assert.throws(()=>restored.get(extracted[0].id),{statusCode:404});
  assert.equal(node.store.db.prepare('SELECT COUNT(*) n FROM model_usage').get()!.n,0);
+});
+
+test('restoring stale versions avoids per-row projection scans and still accounts for replacements', async t => {
+ const {store}=await fixture(t),{db}=store,at='2026-02-12T03:00:00.000Z';
+ const count=()=>{
+  ensureDailyEvidenceStats(db,'UTC');
+  return db.prepare("SELECT coalesce(sum(evidence_count),0) AS n FROM daily_evidence_stats WHERE time_zone='UTC' AND date_key='2026-02-12' AND record_kind='memory'").get()!.n;
+ };
+ const published=JSON.stringify({status:'published',tier:'episode',createdAt:at});
+ const stale=JSON.stringify({status:'stale',staleReason:'restored_archive',tier:'episode',createdAt:at});
+ const id=randomUUID();
+ insertMemoryRow(db,id,at,published);
+ assert.equal(count(),1);
+ const spy=t.mock.method(db,'prepare');
+ for(let i=0;i<50;i++)insertMemoryRow(db,randomUUID(),at,stale,{ignore:true});
+ assert.equal(insertMemoryRow(db,id,at,stale,{ignore:true}).changes,0);
+ assert.equal(count(),1);
+ const scans=spy.mock.calls.filter(call=>/count\(\*\).*from memories/i.test(String(call.arguments[0])));
+ assert.ok(scans.length<5,'a batch of stale versions requires at most a constant number of projection scans');
+ spy.mock.restore();
+ insertMemoryRow(db,id,at,stale,{replace:true});
+ assert.equal(count(),0);
+ insertMemoryRow(db,randomUUID(),at,published);
+ assert.equal(count(),1);
 });

@@ -371,8 +371,12 @@ export class EvidenceStore {
   }
   /** Runs inside the chunk transaction: batched projections, retirement hooks,
    * device registration and the projection bump for every fresh insert. */
-  private finishInsertBatch(batch:InsertBatch):void {
+  private finishInsertBatch(batch:InsertBatch,afterStats?:()=>void):void {
     if(batch.statsIds.size)recordDailyCapturesInserted(this.db,batch.statsIds);
+    // Single-capture callbacks can publish a Memory, which checks whether the
+    // daily projection needs rebuilding. Include the new original first so a
+    // rebuild cannot count it a second time. Both writes still roll back together.
+    afterStats?.();
     if(batch.hookIds.length)onCapturesInserted(this.db,batch.hookIds);
     if(batch.devices.size){
       const ids=[...batch.devices.keys()];
@@ -508,11 +512,18 @@ export class EvidenceStore {
     return {id:p.input.id,duplicate:false,blobHash:p.hash,indexingStatus:status};
   }
   async ingest(raw:unknown,transaction?:(result:{id:string;duplicate:boolean})=>void) {
-    return (await this.ingestBatch([raw],transaction))[0];
+    return (await this.ingestChunks([raw],{afterStats:transaction}))[0];
   }
   /** Validation and image decoding happen before bounded durable commits.
    * No await is allowed inside a transaction. A failed item acknowledges nothing. */
   async ingestBatch(raw:unknown[],transaction?:(result:{id:string;duplicate:boolean},index:number)=>void,before?:()=>void) {
+    return this.ingestChunks(raw,{transaction,before});
+  }
+  private async ingestChunks(raw:unknown[],{transaction,before,afterStats}:{
+    transaction?:(result:{id:string;duplicate:boolean},index:number)=>void;
+    before?:()=>void;
+    afterStats?:(result:{id:string;duplicate:boolean})=>void;
+  }) {
     if(!Array.isArray(raw)||!raw.length)throw new StoreError('Expected at least one observation',413);
     if(Buffer.byteLength(JSON.stringify(raw))>CAPTURE_BATCH_MAX_BYTES)throw new StoreError('Observation batch exceeds 32 MiB',413);
     const prepared:Prepared[]=[];
@@ -534,7 +545,7 @@ export class EvidenceStore {
         for(let i=offset;i<end;i++){
           const result=this.insert(prepared[i]!,true,batch);transaction?.(result,i);results.push(result);
         }
-        this.finishInsertBatch(batch);
+        this.finishInsertBatch(batch,afterStats ? ()=>afterStats(results[offset]!) : undefined);
         this.db.exec('COMMIT');
       }catch(e){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw e;}
       this.scheduleLayoutDrain();

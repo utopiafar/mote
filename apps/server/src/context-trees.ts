@@ -60,14 +60,6 @@ export class ContextTreeRegistry {
     this.publishChange('registry');
     return ()=>{if(!removed){removed=true;this.trees.delete(tree.id);this.revision++;this.publishChange('registry');}};
   }
-  private async memoriesVisible(reader:TreeMemoryRead,scope:unknown,ids:readonly string[]){
-    const selected=navigationScopeSchema.parse(scope);
-    for(const id of new Set(ids)){
-      const page=await reader.memoryPageAsync({...selected,id:formatEvidenceRef('memory',id),status:'published',limit:1},true);
-      if(!page.items.some(item=>item.id===id))return false;
-    }
-    return true;
-  }
   private async someMemoryVisible(reader:TreeMemoryRead,scope:unknown,ids:readonly string[]){
     const selected=navigationScopeSchema.parse(scope);
     for(const id of new Set(ids)){
@@ -76,11 +68,25 @@ export class ContextTreeRegistry {
     }
     return false;
   }
-  private automaticTrees(reader?:TreeMemoryRead,scope:unknown={}){
+  private automaticTrees(reader?:TreeMemoryRead,scope:unknown={},treeId?:string){
     const selected=navigationScopeSchema.parse(scope);
     // A label may reflect any input in its classification batch, including
     // inputs the classifier did not attach to a visible node.
-    return this.automatic?.trees(reader?memories=>this.memoriesVisible(reader,selected,memories.map(memory=>memory.id)):undefined);
+    if(!reader)return this.automatic?.trees(undefined,treeId);
+    if(this.automatic?.canReadScope(reader))return this.automatic.trees(selected,treeId);
+    // A separate provider still owns its navigation permissions. Deduplicate
+    // within each pass only, never reuse a grant in the confirmation pass.
+    const seen={initial:new Map<string,boolean>(),confirm:new Map<string,boolean>()};
+    return this.automatic?.trees(async(memories,pass)=>{
+      for(const {id} of memories){
+        if(!seen[pass].has(id)){
+          const page=await reader.memoryPageAsync({...selected,id:formatEvidenceRef('memory',id),status:'published',limit:1},true);
+          seen[pass].set(id,page.items.some(item=>item.id===id));
+        }
+        if(!seen[pass].get(id))return false;
+      }
+      return true;
+    },treeId);
   }
   private async registeredTreeVisible(reader:TreeMemoryRead|undefined,scope:unknown,tree:ContextTree){
     const selected=navigationScopeSchema.parse(scope);
@@ -105,7 +111,7 @@ export class ContextTreeRegistry {
     const automatic=treeId.startsWith('auto.');
     const {cursor,limit,...scope}=querySchema.parse(raw);
     const navigation=Object.fromEntries(Object.keys(navigationScopeSchema.shape).filter(key=>scope[key as keyof typeof scope]!==undefined).map(key=>[key,scope[key as keyof typeof scope]]));
-    const tree=automatic?(await this.automaticTrees(reader,navigation))?.find(tree=>tree.id===treeId):this.trees.get(treeId),node=tree?.nodes.find(value=>value.id===nodeId);
+    const tree=automatic?(await this.automaticTrees(reader,navigation,treeId))?.find(tree=>tree.id===treeId):this.trees.get(treeId),node=tree?.nodes.find(value=>value.id===nodeId);
     if(!tree||!node||!automatic&&!await this.registeredTreeVisible(reader,navigation,tree))throw new StoreError('Context tree node not found',404);
     const items:Memory[]=[];
     let nextCursor:string|null=null;
@@ -134,7 +140,7 @@ export class ContextTreeRegistry {
         start=page.nextCursor;offset=0;
         nextCursor=encode('');
       }
-    }finally{if(automatic&&!(await this.automaticTrees(reader,navigation))?.some(current=>JSON.stringify(current)===JSON.stringify(tree)))throw new StoreError('Automatic topic inputs changed; restart browsing',409);}
+    }finally{if(automatic&&!(await this.automaticTrees(reader,navigation,treeId))?.some(current=>JSON.stringify(current)===JSON.stringify(tree)))throw new StoreError('Automatic topic inputs changed; restart browsing',409);}
     return {items:reader.memoryListStillPresent(items,ownerArchive),nextCursor};
   }
 }
