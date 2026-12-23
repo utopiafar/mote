@@ -83,7 +83,7 @@ test('NV3-02 removing the Feed plugin closes its slot without disturbing neighbo
   assert.deepEqual(destinations,['generated-library']);
 });
 
-test('NV3-03 one visible poll updates badges and revisions, and zero removes the badges',async t=>{
+test('NV3-03 with SSE unavailable one visible poll updates badges and revisions, and zero removes the badges',async t=>{
   const {root,d,host,install}=await fixture(t);
   await install('mote.assistant','ideas');
   await install('mote.connections','connections');
@@ -96,6 +96,7 @@ test('NV3-03 one visible poll updates badges and revisions, and zero removes the
   };
   const reads:string[]=[];
   const api={raw:async(path:string,init:RequestInit={})=>{
+    if(path==='/api/events')return new Response(null,{status:503});
     reads.push(path);
     assert.equal(init.method,undefined);
     const body=JSON.stringify(server),etag='"'+server.revisions.cards+':'+server.revisions.library+'"';

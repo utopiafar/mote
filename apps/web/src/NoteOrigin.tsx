@@ -1,6 +1,7 @@
 import type {Api,Capture} from './api';
 import {moteText} from '@mote/shared/i18n';
 import {formatEvidenceRef} from '@mote/shared';
+import {eventsStream,whileDisconnected} from './lib/events-stream';
 import {useResource} from './useResource';
 import {useViewActive} from './view-activity';
 import {useEffect,useRef,useState} from 'react';
@@ -33,9 +34,10 @@ function subscribeOriginTurn(api:Api,conversationId:string,turnId:string,onValue
   const listeners=new Set<(value:OriginSnapshot)=>void>();
   let controller:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined,reading=false,again=false,disposed=false,hidden=typeof document!=='undefined'&&document.hidden,unchanged=0,lastFingerprint:string|undefined;
   const isHidden=()=>typeof document!=='undefined'&&document.hidden;
+  let fallback=false;
   const schedule=()=>{
    clearTimeout(timer);timer=undefined;
-   if(disposed||isHidden())return;
+   if(disposed||!fallback||isHidden())return;
    const delay=unchanged>0?ORIGIN_POLL_BACKOFF_MS:ORIGIN_POLL_BASE_MS;
    timer=setTimeout(()=>{if(!disposed&&!isHidden())read(false);},delay);
   };
@@ -78,9 +80,17 @@ function subscribeOriginTurn(api:Api,conversationId:string,turnId:string,onValue
    if(hidden)again=false;
    else read(true);
   };
+  const stopHints=eventsStream(api).onRevision((domains,recovery)=>{
+   if(!isHidden()&&(recovery||domains.includes('query')||domains.includes('library')))read(true);
+  });
+  const stopFallback=whileDisconnected(api,()=>{
+   fallback=true;
+   if(!reading)schedule();
+   return ()=>{fallback=false;clearTimeout(timer);timer=undefined;};
+  });
   const dispose=()=>{
    if(disposed)return;
-   disposed=true;
+   disposed=true;stopHints();stopFallback();
    clearTimeout(timer);timer=undefined;
    controller?.abort();controller=undefined;
    if(typeof document!=='undefined')document.removeEventListener('visibilitychange',visibility);

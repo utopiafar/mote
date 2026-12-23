@@ -1,28 +1,62 @@
 import type {OperationChanges} from '@mote/shared';
 import type {Api} from '../../api';
+import {eventsStream} from '../../lib/events-stream';
 import {resources} from '../../resource-cache';
 /** One bounded change subscription per authenticated session, shared by views. */
 export class OperationFeed {
  private listeners=new Set<()=>void>();private controller?:AbortController;private timer?:ReturnType<typeof setTimeout>;private cursor=Number.MAX_SAFE_INTEGER;private error:unknown;
+ private stopStream?:()=>void;
+ private followup=false;
+ private online=false;
+ private scheduledFallback=false;
+ private quietMs=0;
+ // Keep the cursor responsive during active offline work. After 30 quiet
+ // seconds a degraded proxy needs only a slow reconciliation.
+ private fallbackDelay(){return this.quietMs>=30_000?Math.max(this.interval,15_000):this.interval;}
  constructor(private api:Api,private interval=1500){}
  getSnapshot=()=>this.error;
+ private schedule(delay:number,fallback=false){
+  if(!this.listeners.size||this.timer!==undefined||this.controller||typeof document!=='undefined'&&document.hidden)return;
+  this.scheduledFallback=fallback;
+  this.timer=setTimeout(()=>{this.timer=undefined;void this.poll();},delay);
+ }
+ private watch(){
+  const stream=eventsStream(this.api);
+  const status=()=>{
+   const online=stream.getStatus()==='online';
+   if(online===this.online)return;
+   this.online=online;
+   if(!online)this.schedule(this.fallbackDelay(),true);
+   else if(this.scheduledFallback){clearTimeout(this.timer);this.timer=undefined;}
+  };
+  const stop=stream.subscribe(status);
+  status();
+  const off=stream.onRevision((domains,recovery)=>{
+   if(!recovery&&!domains.some(domain=>['operations','query','memory-results'].includes(domain)))return;
+   if(this.controller){this.followup=true;return;}
+   this.refresh();
+  });
+  this.stopStream=()=>{stop();off();};
+ }
  private onVisibility=()=>{
   if(!this.listeners.size)return;
   if(typeof document!=='undefined'&&document.hidden){
    clearTimeout(this.timer);this.timer=undefined;this.controller?.abort();this.controller=undefined;
    return;
   }
-  if(!this.controller&&!this.timer)this.timer=setTimeout(()=>{this.timer=undefined;void this.poll();},this.interval);
+  if(!this.online)this.schedule(this.fallbackDelay(),true);
  };
  subscribe=(listener:()=>void)=>{
   this.listeners.add(listener);
   if(this.listeners.size===1){
+   this.watch();
    if(typeof document!=='undefined')document.addEventListener('visibilitychange',this.onVisibility);
    if(typeof document==='undefined'||!document.hidden)void this.poll();
   }
   return()=>{
    this.listeners.delete(listener);
    if(!this.listeners.size){
+    this.stopStream?.();this.stopStream=undefined;this.followup=false;
     if(typeof document!=='undefined')document.removeEventListener('visibilitychange',this.onVisibility);
     this.controller?.abort();clearTimeout(this.timer);this.controller=undefined;this.timer=undefined;
    }
@@ -37,11 +71,13 @@ export class OperationFeed {
  private async poll(){
   if(!this.listeners.size)return;
   if(typeof document!=='undefined'&&document.hidden)return;
-  const controller=new AbortController();this.controller=controller;let delay=this.interval;
+  const controller=new AbortController();this.controller=controller;this.followup=false;let delay:number|undefined;
   try{
    const change=await this.api.request<OperationChanges>('/api/operations/changes?since='+this.cursor,{signal:controller.signal});
    if(controller.signal.aborted)return;
-   this.cursor=change.cursor;this.error=undefined;const ids=new Set(change.ids);
+   const ids=new Set(change.ids);
+   this.quietMs=change.reset||change.hasMore||ids.size||this.cursor===Number.MAX_SAFE_INTEGER?0:this.quietMs+this.interval;
+   this.cursor=change.cursor;this.error=undefined;
    if(change.reset||ids.size)resources(this.api).invalidate(key=>affectedResource(key,ids,change.reset));
    if(change.hasMore)delay=50;
   }catch(error){
@@ -50,7 +86,8 @@ export class OperationFeed {
    if(this.controller===controller)this.controller=undefined;
    if(this.listeners.size&&!controller.signal.aborted){
     this.listeners.forEach(listener=>listener());
-    if(typeof document==='undefined'||!document.hidden)this.timer=setTimeout(()=>{this.timer=undefined;void this.poll();},delay);
+    if(this.followup)void this.poll();
+    else if(delay!==undefined||!this.online)this.schedule(delay??this.fallbackDelay(),delay===undefined);
    }
   }
  }

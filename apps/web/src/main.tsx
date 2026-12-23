@@ -318,7 +318,8 @@ function App() {
     return { after: after.toISOString(), before: now.toISOString() };
   }, [period, shellRevision]);
   const refresh = useCallback(() => {
-    if(api)resources(api).invalidate(()=>true);
+    // The plugin index follows its own revision, including pin changes.
+    if(api)resources(api).invalidate(key=>key!=='/api/ui/plugin-pages');
     navState.refresh();
     setShellRevision((value) => value + 1);
     setTimelineRevision((value) => value + 1);

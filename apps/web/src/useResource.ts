@@ -1,6 +1,8 @@
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react';
 import type {Api} from './api';
-import {Resource,resources} from './resource-cache';
+import {hasPushUpdates,matchesEventResource,Resource,resources} from './resource-cache';
+import {operationFeed} from './plugins/work/operation-feed';
+import {eventsStream,whileDisconnected} from './lib/events-stream';
 const emptySnapshot={loading:false};
 const disabled={subscribe:(_listener:()=>void)=>()=>{},getSnapshot:()=>emptySnapshot,refresh:()=>{},invalidate:()=>{},observed:false,poll:(_interval:number)=>()=>{}};
 const pendingRevisions=new WeakSet<object>();
@@ -11,7 +13,21 @@ function invalidateRevision(resource:{invalidate:()=>void}){
 }
 export function useResource<T>(api:Api|null,path:string|null,pollMs?:number,revision?:unknown,continuityKey?:string,isolated=false){
  const resource=useMemo(()=>api&&path?(isolated?new Resource<T>(path,api):resources(api).get<T>(path)):disabled,[api,path,isolated]);
- useEffect(()=>pollMs?resource.poll(pollMs):undefined,[resource,pollMs]);
+ useEffect(()=>{
+  if(!api||!path||!pollMs)return;
+  // Transports without a streaming fetch keep their existing fallback.
+  if(!hasPushUpdates(path)||typeof api.raw!=='function')return resource.poll(pollMs);
+  // The operations cursor narrows a shared wake-up to changed IDs, including
+  // when a detail view is mounted without the activity page.
+  if(!isolated&&/^\/api\/(work-activity|operations)(?:\/|\?|$)/.test(path))return operationFeed(api).subscribe(()=>{});
+  // Isolated evidence readers deliberately bypass ResourceCache. They still
+  // need the same revision hints as their shared counterparts.
+  const stopHints=isolated?eventsStream(api).onRevision((domains,recovery)=>{
+   if(recovery||matchesEventResource(path,domains))resource.invalidate();
+  }):undefined;
+  const stopFallback=whileDisconnected(api,()=>resource.poll(pollMs));
+  return ()=>{stopHints?.();stopFallback();};
+ },[api,path,resource,pollMs,isolated]);
  const previous=useRef({resource,revision});
  const alreadyObserved=resource.observed;
  useEffect(()=>{

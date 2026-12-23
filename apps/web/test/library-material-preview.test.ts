@@ -27,7 +27,7 @@ function apiFor(reads:string[],options:{size?:number;retained?:boolean;capabilit
   if(path.includes('/members?'))return {items:[{kind:'capture',ref:'capture:'+capture}]};
   if(path==='/api/files/'+capture)return {hasOriginal:options.retained??true,sizeBytes:options.size??4,item:{mimeType:'image/png'}};
   return {items:[],ids:[],cursor:0,hasMore:false,reset:false};
- },raw:options.raw??(async(path:string)=>{reads.push(path);return new Response(new Uint8Array([1,2,3,4]),{headers:{'Content-Type':'image/jpeg'}});})} as Api;
+ },raw:async(path:string,init?:RequestInit)=>{if(path==='/api/events')return new Response(null,{status:503});if(options.raw)return options.raw(path,init);reads.push(path);return new Response(new Uint8Array([1,2,3,4]),{headers:{'Content-Type':'image/jpeg'}});}} as Api;
 }
 
 test('Library preview pins membership and text to the visible revision and opens the canonical material',async t=>{
@@ -114,6 +114,7 @@ test('image rows fetch members, files and bounded thumbnails only near the viewp
   if(/^\/api\/files\/[0-9a-f-]{36}$/.test(path))return {hasOriginal:true,sizeBytes:4,item:{mimeType:'image/png'}};
   return {items:[],ids:[],cursor:0,hasMore:false,reset:false};
  },raw:async(path:string,init?:RequestInit)=>{
+   if(path==='/api/events')return new Response(null,{status:503});
   rawCalls.push(path);inFlight++;peak=Math.max(peak,inFlight);
   return new Promise<Response>((resolve,reject)=>{
    pending.set(path,()=>{pending.delete(path);inFlight--;resolve(new Response(new Uint8Array([1,2,3,4]),{headers:{'Content-Type':'image/jpeg'}}));});
@@ -185,6 +186,7 @@ test('inline browsePreview skips metadata waterfall, negotiates WebP, and reuses
    throw new Error('Unexpected metadata waterfall request: '+path);
   },
   raw:async(path:string,init?:RequestInit)=>{
+   if(path==='/api/events')return new Response(null,{status:503});
    const headers=new Headers(init?.headers);
    rawCalls.push({path,accept:headers.get('accept')??undefined});
    return new Response(new Uint8Array([9,8,7,6]),{headers:{'Content-Type':'image/webp'}});
