@@ -1,10 +1,21 @@
 import {createHash} from 'node:crypto';
 import type {EvidenceStore as Store} from './evidence-store.js';
+import {hydrateRawUiTree} from './cold-payloads.js';
 
 /** Original facts only: derived OCR and local presentation never identify an original version. */
 export function captureLibraryVersion(original:Record<string,any>,blobHash:string|null=null):string {
   const fields=['id','deviceId','deviceName','platform','capturedAt','durationMs','appId','appName','windowTitle','ocrText','source','stateSeries','ocr','mood','provenance','metadata','privacy'];
-  const value:Record<string,any>={};for(const key of fields)if(original[key]!==undefined)value[key]=structuredClone(original[key]);
+  const value:Record<string,any>={};
+  for(const key of fields){
+    if(original[key]===undefined)continue;
+    if(key==='metadata'&&original.metadata){
+      // Normalizing timestamps never modifies the tree. Keep it out of the
+      // deep copy and include it even when supplied by a lazy evidence read.
+      const {rawUiTree,...metadata}=original.metadata;
+      value.metadata=structuredClone(metadata);
+      if(rawUiTree)value.metadata.rawUiTree=rawUiTree;
+    }else value[key]=structuredClone(original[key]);
+  }
   for(const key of ['appId','appName','windowTitle','ocrText'])value[key]??='';value.source??='screen';
   value.privacy={excluded:false,redacted:false,mode:'local',...value.privacy};
   if(value.provenance)value.provenance.deleted??=false;
@@ -16,8 +27,13 @@ export function captureLibraryVersion(original:Record<string,any>,blobHash:strin
   return createHash('sha256').update(canonical(value)).digest('hex');
 }
 export function storedCaptureLibraryVersion(store:Store,id:string):string|undefined {
-  const row=store.db.prepare('SELECT payload_json AS json,asset_hash AS blob_hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(id);
-  return row?captureLibraryVersion(JSON.parse(String(row.json)),row.blob_hash===null?null:String(row.blob_hash)):undefined;
+  const row=store.db.prepare('SELECT payload_json AS json,asset_hash AS blob_hash FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL AND privacy_excluded=0').get(id);
+  if(!row)return;
+  const original=JSON.parse(String(row.json)),marker=original.metadata?.rawUiTreeCold;
+  const blobHash=row.blob_hash===null?null:String(row.blob_hash);
+  // Releasing the image changes the version without rewriting payload_json.
+  if(marker?.libraryVersion&&(marker.blobHash??null)===blobHash)return marker.libraryVersion;
+  return captureLibraryVersion(hydrateRawUiTree(store.db,original),blobHash);
 }
 
 /** The owner reader also serves host Material blocks under evidence UUIDs.

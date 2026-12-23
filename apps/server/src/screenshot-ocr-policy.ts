@@ -65,7 +65,7 @@ function textOf(input:ScreenshotOcrPolicyInput,field:'appId'|'appName'|'windowTi
 
 export function isSystemScreenshotSurface(input:ScreenshotOcrPolicyInput):boolean{
   const appId=textOf(input,'appId');
-  return isMarketUpdateSurface(appId,input.activityName,input.rawUiTree)||SYSTEM_APP_PATTERNS.some(pattern=>pattern.test(appId))||
+  return isMarketUpdateSurface(appId,input)||SYSTEM_APP_PATTERNS.some(pattern=>pattern.test(appId))||
     SYSTEM_APP_NAME_PATTERN.test(textOf(input,'appName'))||SYSTEM_ACTIVITY_PATTERN.test(textOf(input,'activityName'));
 }
 

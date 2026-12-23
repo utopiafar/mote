@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {CaptureInput} from '@mote/shared';
+import {hydrateRawUiTree} from '../cold-payloads.js';
 import {scheduleNextTick,yieldTurn} from '../event-loop-yield.js';
 import {IDEAS_CONTENT_REVISION,LIBRARY_REVISION,bumpProjectionRevision} from '../projection-revisions.js';
 import {captureLayoutInput,defaultAppLayoutParserRegistry} from './registry.js';
@@ -29,6 +30,12 @@ export class MobileLayoutQueue {
     this.schedule();
   }
 
+  /** Client OCR and state extensions can commit before the queued tree is
+   * parsed. Advance only an outstanding job for that exact original. */
+  updatePendingFingerprint(id:string,previous:string,next:string){
+    this.db.prepare('UPDATE runtime_state SET value=? WHERE key=? AND value=?').run(next,prefix+id,previous);
+  }
+
   /** Keep earlier chunks from draining during cooperative ingest yields. */
   pause(){
     this.paused++;
@@ -44,7 +51,7 @@ export class MobileLayoutQueue {
   private runOne(job:LayoutJob){
     const id=job.key.slice(prefix.length);
     const row=this.db.prepare(`SELECT payload_json FROM items WHERE id=? AND ${eligible}`).get(id,job.value);
-    const record=row?JSON.parse(String(row.payload_json)) as CaptureInput:undefined;
+    const record=row?hydrateRawUiTree(this.db,JSON.parse(String(row.payload_json))):undefined;
     const input=record&&captureLayoutInput(record);
     const result=input&&defaultAppLayoutParserRegistry.parse(input);
     this.db.exec('BEGIN IMMEDIATE');

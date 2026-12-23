@@ -2,6 +2,9 @@ import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {retainConversationRoots,retainedConversationResult} from './conversation-retention.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
 import {installVaultSchema,vaultStorageLedgerInstallations} from './vault-schema-installation.js';
+import {installSchemaPlan} from './schema-installation.js';
+import {coldPayloadsSchemaInstallation,compressRawUiTree,hydrateRawUiTree,writeRawUiTree,type CompressedTree} from './cold-payloads.js';
+import {captureLibraryVersion} from './capture-library-version.js';
 import {centralOcrState} from './plugins/central-ocr-state.js';
 import {CAPTURE_BATCH_MAX_BYTES} from './capture-limits.js';
 import {yieldTurn} from './event-loop-yield.js';
@@ -101,8 +104,19 @@ export function assertActivityMetadata(input:CaptureInput){
 export const sha256 = (v:Buffer|string) => createHash('sha256').update(v).digest('hex');
 export type Range = {capturedOrder?:boolean;sources?:CaptureInput['source'][];sourceIds?:readonly string[];sourceId?:string;projectKey?:string;repositoryKey?:string;provider?:string;sessionId?:string;includeTotal?:boolean;after?:string;before?:string;deviceId?:string;appId?:string;source?:CaptureInput['source'];collection?:'content'|'activity';limit?:number;cursor?:string;ocrStatus?:OcrState['status']};
 type VerifiedBlob = {hash:string;bytes:number;mime:string};
+// Android compares the version of the complete original. Compute it before
+// taking the write lock so browsing a page never needs to inflate its trees.
+function hotPayload(input:CaptureInput,blobHash:string|null){
+  const {imageBase64:_,imageMime:__,...capture}=input;
+  if(!capture.metadata?.rawUiTree)return {json:JSON.stringify(capture),deviceMetadata:capture.metadata};
+  const {rawUiTree,...deviceMetadata}=capture.metadata;
+  const rawUiTreeCold={libraryVersion:captureLibraryVersion(capture,blobHash),blobHash:blobHash??undefined};
+  return {json:JSON.stringify({...capture,metadata:{...deviceMetadata,rawUiTreeCold}}),deviceMetadata};
+}
 type Prepared = {
   input:CaptureInput;
+  payload:ReturnType<typeof hotPayload>;
+  tree:CompressedTree;
   verifiedBlob?:VerifiedBlob;
   install?:(signal?:AbortSignal)=>Promise<{release:()=>void}>;
   fingerprint:string;
@@ -111,7 +125,7 @@ type Prepared = {
 /** Per-chunk ingest accumulation: cross-item projections, hooks and device
  * registration run once per transaction instead of once per item. */
 type InsertBatch = Array<CaptureInsert & {device:Heartbeat}>;
-type Row = {id:string;json:string;received_at:string;blob_hash:string|null;mime:string|null;index_status:CaptureRecord['indexingStatus'];summary:string|null};
+type Row = {id:string;json:string;received_at:string;blob_hash:string|null;mime:CaptureRecord['imageMime'];index_status:CaptureRecord['indexingStatus'];summary:string|null};
 // Media evidence is searchable without rewriting the original screenshot OCR.
 function searchText(record:Pick<CaptureInput,'appId'|'appName'|'windowTitle'|'ocrText'|'mood'|'metadata'>) {
   return [record.appId,record.appName,record.windowTitle,record.ocrText,record.mood,
@@ -194,6 +208,7 @@ export class EvidenceStore {
     // Register before installVaultSchema so ALTER TABLE migrations on existing vaults can re-parse items FTS triggers.
     this.db.function('mote_observation_key',{deterministic:true},json=>observationKey(JSON.parse(String(json))));
     installVaultSchema(this.db);
+    installSchemaPlan(this.db,[coldPayloadsSchemaInstallation]);
     this.repairSearchIndex();
     this.db.prepare("INSERT OR IGNORE INTO runtime_state(key,value) VALUES('backend_epoch','7')").run();
     this.db.exec('PRAGMA user_version=7');
@@ -210,6 +225,7 @@ export class EvidenceStore {
     this.archive=new EvidenceArchive(this);
     this.ledger=new StorageLedger(this.db,['assets'],vaultStorageLedgerInstallations);
     this.ledger.registerAll(vaultStorageMeters);
+    this.ledger.register('vault-platform',{item_cold_payloads:'length(payload)+128'});
     installTaskRecords(this);
     installAssistantCards(this);
     installAssistantCommitments(this);
@@ -261,7 +277,7 @@ export class EvidenceStore {
   }
   private assembleRecord(row:Row,metadataOnly:boolean,ocrJson:string|undefined,jobs:Array<{kind:unknown;state:unknown;error:unknown}>,snapshotIndexJson:string|undefined,perceptionEnabled:boolean):CaptureRecord {
     const ocr=ocrJson?JSON.parse(ocrJson):undefined;
-    const original=JSON.parse(row.json);
+    const original=hydrateRawUiTree(this.db,JSON.parse(row.json),'lazy');
     original.ocrText=notificationEvidenceText(original);
     if(snapshotIndexJson&&original.provenance?.document)original.provenance.document.fileIndex=JSON.parse(snapshotIndexJson);
     const ocrJob=!original.ocrText&&captureOcrState(original).status==='disabled'?jobs.find(j=>j.kind==='ocr'):undefined;
@@ -381,8 +397,10 @@ export class EvidenceStore {
     return prepared;
   }
   private preparedCapture(input:CaptureInput,verifiedBlob?:VerifiedBlob):Prepared {
-    const {imageBase64:_,...metadata}=input;
-    return {input:metadata,verifiedBlob,fingerprint:sha256(JSON.stringify({...metadata,blobHash:verifiedBlob?.hash??null}))};
+    const {imageBase64:_,...original}=input,blobHash=verifiedBlob?.hash??null;
+    // Fingerprints, intake observers and queue admission see the original input.
+    return {input:original,verifiedBlob,fingerprint:sha256(JSON.stringify({...original,blobHash})),
+      payload:hotPayload(original,blobHash),tree:compressRawUiTree(original.metadata?.rawUiTree)};
   }
   private async installOriginal(p:Prepared,releases:(()=>void)[],signal?:AbortSignal){
     if(!p.install)return;
@@ -435,12 +453,17 @@ export class EvidenceStore {
       const duplicate={id:p.input.id,duplicate:true,blobHash:prior.blob_hash,indexingStatus:prior.index_status};
       if(prior.fingerprint===p.fingerprint||prior.original_fingerprint===p.fingerprint)return duplicate;
       const priorJson=String(this.db.prepare('SELECT payload_json FROM items WHERE id=?').get(p.input.id)!.payload_json);
-      if(p.input.stateSeries){const previous=JSON.parse(priorJson) as CaptureInput;
-        if(isStateExtension(previous,p.input)){
-          const json=JSON.stringify(p.input);
-          const prevObs=observationKey(previous),dailyBefore=captureDailyProjectionSnapshot(this.db,p.input.id),nextProv=p.input.provenance;
+      const stored=JSON.parse(priorJson) as CaptureInput;
+      const original=hydrateRawUiTree(this.db,stored);
+      if(p.input.stateSeries){
+        if(isStateExtension(original,p.input)){
+          const {json}=p.payload;
+          const prevObs=observationKey(original),dailyBefore=captureDailyProjectionSnapshot(this.db,p.input.id),nextProv=p.input.provenance;
           this.db.prepare('UPDATE items SET payload_json=?,fingerprint=?,body_text=?,content_text=?,capture_source=?,provenance_source_id=?,content_role=?,privacy_collection=?,privacy_excluded=?,updated_at=? WHERE id=?')
             .run(json,p.fingerprint,p.input.ocrText,searchText(p.input),p.input.source,nextProv?.sourceId??null,nextProv?.document?.contentRole??null,p.input.privacy?.collection??null,p.input.privacy?.excluded?1:0,new Date().toISOString(),p.input.id);
+          // Extensions cannot change the tree. Only legacy rows need to split it.
+          if(stored.metadata?.rawUiTree)writeRawUiTree(this.db,p.input.id,p.tree,new Date().toISOString());
+          if(p.tree)this.layouts.updatePendingFingerprint(p.input.id,prior.fingerprint,p.fingerprint);
           if(json!==priorJson){
             onCaptureJsonUpdated(this.db,p.input.id,prevObs);markDependentMemoriesStale(this.db,[p.input.id]);
             bumpProjectionRevision(this.db,IDEAS_CONTENT_REVISION,LIBRARY_REVISION);
@@ -448,12 +471,12 @@ export class EvidenceStore {
           }
           return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
         }
-        if(isStateExtension(p.input,previous))return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
+        if(isStateExtension(p.input,original))return {id:p.input.id,duplicate:true,blobHash:null,indexingStatus:prior.index_status};
       }
       // A portable archive contains the latest OCR, while a restored client may
       // still hold its original pending delivery. Only unchanged screenshot facts
       // and image bytes may replay; the completed text is never overwritten.
-      const previous=captureSchema.innerType().parse({...JSON.parse(priorJson),imageMime:prior.mime??undefined});
+      const previous=captureSchema.innerType().parse({...original,imageMime:prior.mime??undefined});
       const immutable=(input:CaptureInput)=>{const {imageBase64:_,ocr:_ocr,ocrText:_text,...fields}=input;return JSON.stringify(fields);};
       const restoredPending=p.input.ocr?.status==='pending' && ['completed','failed'].includes(previous.ocr?.status??'')
         && hash===prior.blob_hash && immutable(p.input)===immutable(previous);
@@ -470,8 +493,7 @@ export class EvidenceStore {
       const stored=this.db.prepare("SELECT id,asset_hash AS blob_hash,index_status FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND device_id=? AND platform='ios' AND capture_source='notification' AND json_extract(payload_json,'$.metadata.notification.notificationKey')=? LIMIT 1").get(p.input.deviceId,notificationKey) as {id:string;blob_hash:string|null;index_status:CaptureRecord['indexingStatus']}|undefined;
       if(stored)return {id:stored.id,duplicate:true,blobHash:stored.blob_hash,indexingStatus:stored.index_status};
     }
-    const {imageBase64:_,imageMime,...metadata}=p.input;
-    const json=JSON.stringify(metadata);
+    const {imageMime}=p.input,{json,deviceMetadata}=p.payload;
     if(p.verifiedBlob){
       const ref=p.verifiedBlob;
       if(p.install||imageMime!==ref.mime||!this.db.prepare('SELECT 1 FROM assets WHERE hash=? AND bytes=?').get(ref.hash,ref.bytes))
@@ -497,13 +519,14 @@ export class EvidenceStore {
       eventTime.effectiveAt,eventTime.effectiveEnd,eventTime.basis,eventTime.basis,obsKey,
       json,p.input.source,prov?.sourceId??null,prov?.document?.contentRole??null,p.input.privacy?.collection??null,status,p.input.privacy?.excluded?1:0,receivedAt,receivedAt,
     );
+    writeRawUiTree(this.db,p.input.id,p.tree,receivedAt);
     this.layouts.enqueue(p.input,p.fingerprint);
     if(automatic)this.captureInputReceived?.(p.input);
     this.db.prepare('INSERT INTO changes(id,operation,changed_at) VALUES(?,?,?)').run(p.input.id,'upsert',new Date().toISOString());
     const row={
       id:p.input.id,device_id:p.input.deviceId,blob_hash:hash,mime:imageMime??null,fingerprint:p.fingerprint,
       observation_key:obsKey,source:p.input.source,appId:p.input.appId,platform:p.input.platform,
-      device:{deviceId:p.input.deviceId,deviceName:p.input.deviceName,platform:p.input.platform,status:'offline' as const,queueDepth:0,lastCaptureAt:p.input.capturedAt,...(p.input.metadata?{metadata:p.input.metadata}:{})},
+      device:{deviceId:p.input.deviceId,deviceName:p.input.deviceName,platform:p.input.platform,status:'offline' as const,queueDepth:0,lastCaptureAt:p.input.capturedAt,...(deviceMetadata?{metadata:deviceMetadata}:{})},
     };
     if(batch)batch.push(row);
     else this.finishInsertBatch([row]);
@@ -951,7 +974,7 @@ export class EvidenceStore {
     }catch(e){if(own){if(this.db.isTransaction){this.db.exec('ROLLBACK');}}throw e;}
   }
   completeOcr(id:string,update:{status:'completed'|'failed';ocrText:string}) {
-    const row=this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items WHERE id=? AND ${CAPTURE_ITEM_SQL}`).get(id) as (Row&{fingerprint:string})|undefined;
+    const row=this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items WHERE id=? AND ${CAPTURE_ITEM_SQL} AND privacy_excluded=0`).get(id) as (Row&{fingerprint:string})|undefined;
     if(!row)throw new StoreError('Capture not found',404);
     const previous=JSON.parse(row.json) as CaptureInput;
     if(previous.source!=='screen'||!row.blob_hash)throw new StoreError('Only stored screenshots can receive OCR',409);
@@ -959,8 +982,9 @@ export class EvidenceStore {
     if(!['pending','failed'].includes(previous.ocr?.status??''))throw new StoreError('OCR is not awaiting completion',409);
     if(update.status==='failed'&&update.ocrText)throw new StoreError('Failed OCR cannot contain recognized text');
     const ocr={status:update.status,updatedAt:new Date().toISOString()};
-    const next={...previous,ocrText:update.ocrText,ocr};
-    const json=JSON.stringify(next);
+    const next={...hydrateRawUiTree(this.db,previous),ocrText:update.ocrText,ocr};
+    const {json}=hotPayload(next,row.blob_hash);
+    const legacyTree=compressRawUiTree(previous.metadata?.rawUiTree);
     // Use the input schema's field order, matching prepare(), without needing to
     // decode the unchanged image again. Original ingest retries retain their receipt.
     const metadata=captureSchema.innerType().parse({...next,imageMime:row.mime});
@@ -971,6 +995,8 @@ export class EvidenceStore {
       this.db.prepare('UPDATE items SET original_fingerprint=COALESCE(original_fingerprint,?) WHERE id=?').run(row.fingerprint,id);
       this.db.prepare('UPDATE items SET payload_json=?,fingerprint=?,body_text=?,content_text=?,index_status=?,embedding=NULL,embedding_model=NULL,summary=NULL,index_error=NULL,attempts=0,updated_at=? WHERE id=?')
         .run(json,fingerprint,update.ocrText,searchText(next),this.options.embeddingEnabled&&update.ocrText.trim()?'pending':'text_ready',ocr.updatedAt,id);
+      writeRawUiTree(this.db,id,legacyTree,row.received_at);
+      if(next.metadata?.rawUiTree)this.layouts.updatePendingFingerprint(id,row.fingerprint,fingerprint);
       if(json!==row.json){onCaptureJsonUpdated(this.db,id,prevObs);markDependentMemoriesStale(this.db,[id]);}
       this.invalidateMemoryEvidence(id);
       recordSupersedeChange(this.db,id,ocr.updatedAt);
@@ -1163,10 +1189,13 @@ export class EvidenceStore {
     const stats=this.stats() as {logicalBytes:number;captures:number};
     const archivedFiles=new ArchivedFileStore(this);
     // Portable v1 embeds a blob for EACH observation. Account for expanded repetitions before allocation.
-    const estimated=Number((this.db.prepare(`SELECT COALESCE(SUM(length(CAST(c.payload_json AS BLOB)) + 4 * ((COALESCE(b.bytes,0) + 2) / 3) + 240),0) AS n FROM items c LEFT JOIN assets b ON b.hash=c.asset_hash WHERE ${captureItemSql('c')}`).get() as {n:number}).n)+archivedFiles.portableEstimate()+portableMaterialEstimate(this)+200;
+    const estimated=Number((this.db.prepare(`SELECT COALESCE(SUM(length(CAST(c.payload_json AS BLOB)) + COALESCE(t.raw_bytes,0) + 4 * ((COALESCE(b.bytes,0) + 2) / 3) + 240),0) AS n
+      FROM items c LEFT JOIN assets b ON b.hash=c.asset_hash
+      LEFT JOIN item_cold_payloads t ON t.item_id=c.id AND t.kind='raw_ui_tree'
+      WHERE ${captureItemSql('c')} AND c.privacy_excluded=0`).get() as {n:number}).n)+archivedFiles.portableEstimate()+portableMaterialEstimate(this)+200;
     if(estimated>maxBytes||stats.captures>20000)throw new StoreError('Archive too large for HTTP export; use npm run backup for a consistent database backup',413);
-    const rows=this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items WHERE ${CAPTURE_ITEM_SQL} ORDER BY occurred_at,id`).all() as unknown as Row[];
-    const captures=rows.map(row=>{const c=JSON.parse(row.json);return {...c,receivedAt:row.received_at,...(row.blob_hash?{imageMime:row.mime,imageBase64:this.readBlob(row.blob_hash).toString('base64')}:{}),blobHash:row.blob_hash};});
+    const rows=this.db.prepare(`SELECT ${CAPTURE_ROW_COLS} FROM items WHERE ${CAPTURE_ITEM_SQL} AND privacy_excluded=0 ORDER BY occurred_at,id`).all() as unknown as Row[];
+    const captures=rows.map(row=>{const c=hydrateRawUiTree(this.db,JSON.parse(row.json));return {...c,receivedAt:row.received_at,...(row.blob_hash?{imageMime:row.mime,imageBase64:this.readBlob(row.blob_hash).toString('base64')}:{}),blobHash:row.blob_hash};});
     const memoryDeletions=this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_deletions'").get()?exportMemoryDeletions(this,{read:ids=>this.evidence([...ids])}):[];
     const memoryOriginalReleases=releasedMemoryOriginalsSchema.parse(this.db.prepare("SELECT id,json FROM memory_provider_evidence_revocations WHERE json_type(json,'$.releasedOriginal')='object'").all().map(row=>({id:String(row.id),release:JSON.parse(String(row.json)).releasedOriginal})));
     const archive={materials:exportPortableMaterials(this),memoryDeletions,memoryOriginalReleases,todos:this.db.prepare('SELECT json,request_hash FROM todos ORDER BY id').all().map(row=>({...JSON.parse(String(row.json)),requestHash:row.request_hash})),perceptionResults:this.db.prepare("SELECT item_id AS capture_id,revision AS kind,metadata_json AS json,current FROM item_outputs WHERE kind='perception_result' AND revision='ocr'").all(),version:2,exportedAt:new Date().toISOString(),captures,sources:(this.db.prepare(`SELECT config_json AS json FROM sources WHERE ${SOURCE_REGISTERED_SQL}`).all() as {json:string}[]).map(r=>JSON.parse(r.json)),sourceVersions:this.db.prepare(`SELECT item_id AS source_id,revision AS external_id,json_extract(metadata_json,'$.revision') AS revision,content_text AS capture_id,json_extract(metadata_json,'$.hash') AS hash FROM connector_sync_state WHERE kind='source_version' AND content_text IN (SELECT id FROM items WHERE ${CAPTURE_ITEM_SQL})`).all(),sourceHeads:this.db.prepare(`SELECT item_id AS source_id,revision AS external_id,content_text AS capture_id,updated_at AS observed_at,CASE WHEN current=0 THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND content_text IN (SELECT id FROM items WHERE ${CAPTURE_ITEM_SQL})`).all(),memories:(this.db.prepare('SELECT json FROM memories').all() as {json:string}[]).map(r=>memoryWithOriginalAvailability(this,JSON.parse(r.json))),files:archivedFiles.exportPortable(),captureFiles:this.db.prepare("SELECT item_id AS captureId,content_text AS fileId FROM file_control_state WHERE kind='capture_file' ORDER BY item_id,content_text").all()};

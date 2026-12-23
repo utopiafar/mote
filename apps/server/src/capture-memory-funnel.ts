@@ -37,7 +37,7 @@ export function captureMemoryFunnelInput(input: CaptureInput | CaptureRecord): C
     source: input.source, deviceId: input.deviceId, appId: input.appId, observedAt: input.capturedAt,
     durationMs: page ? Math.max(0, Date.parse(page.observations.lastAt) - Date.parse(page.observations.firstAt)) : input.durationMs,
     text, title: input.windowTitle, ocrText,
-    isSystemMaintenance: isMarketUpdateSurface(input.appId, input.metadata?.activityName, input.metadata?.rawUiTree),
+    isSystemMaintenance: isMarketUpdateSurface(input.appId, input.metadata),
     ...('blobHash' in input ? { hasStoredImage: Boolean(input.blobHash) } : { imageBase64: input.imageBase64, hasStoredImage: Boolean(input.imageMime) }),
     stateSeries: input.stateSeries?.samples, objectType: page?.objects[0]?.kind,
   };

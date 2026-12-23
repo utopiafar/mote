@@ -1,11 +1,13 @@
 import type {AppLayoutParseInput,RawUiTreeNode} from '@mote/shared';
 import {findLayoutNode,flattenLayoutTree,normalizedBounds,resourceId} from './parser-utils.js';
 
-export function isMarketUpdateSurface(appId?:string,activityName?:string,tree?:RawUiTreeNode):boolean{
+/** Only the market tab needs to read the potentially cold accessibility tree. */
+export function isMarketUpdateSurface(appId?:string,metadata?:{activityName?:string;rawUiTree?:RawUiTreeNode}):boolean{
   if(appId!=='com.xiaomi.market')return false;
+  const activityName=metadata?.activityName;
   if(/(?:^|\.)UpdateListActivity$/.test(activityName??''))return true;
   return /(?:^|\.)MarketTabActivity$/.test(activityName??'')&&
-    Boolean(findLayoutNode(tree,node=>resourceId(node)==='auto_update_via_wifi_checkbox'));
+    Boolean(findLayoutNode(metadata?.rawUiTree,node=>resourceId(node)==='auto_update_via_wifi_checkbox'));
 }
 
 /** The feed's cards may all be drawn outside accessibility, leaving just
