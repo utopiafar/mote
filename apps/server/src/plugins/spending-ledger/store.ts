@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   SPENDING_CATEGORIES,
+  normalizeSpendingViewPreferences,
+  type SpendingLedgerViewPreferences,
   SPENDING_ENTRY_STATUSES,
   type SpendingCategory,
   type SpendingEntryCreateRequest,
@@ -36,6 +38,7 @@ interface StoredSpendingDay {
 const NS_ENTRIES = 'entries';
 const NS_ENTRY_INDEX = 'entry_index';
 const NS_DAYS = 'days';
+const NS_PREFERENCES = 'preferences';
 
 function stableEntryId(date: string, draft: SpendingEntryDraft): string {
   const h = createHash('sha256')
@@ -81,6 +84,17 @@ export class SpendingLedgerStore {
 
   ensureSchema(): void {
     // Backed by host-managed `moteStorage`; no plugin-owned SQLite schema.
+  }
+
+  async getViewPreferences(): Promise<SpendingLedgerViewPreferences | null> {
+    const stored = await this.storage.get<unknown>('view', NS_PREFERENCES);
+    return stored == null ? null : normalizeSpendingViewPreferences(stored);
+  }
+
+  async saveViewPreferences(prefs: SpendingLedgerViewPreferences): Promise<SpendingLedgerViewPreferences> {
+    const normalized = normalizeSpendingViewPreferences(prefs);
+    await this.storage.set('view', normalized, NS_PREFERENCES);
+    return normalized;
   }
 
   async gatherDayFacts(

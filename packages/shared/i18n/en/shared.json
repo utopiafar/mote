@@ -1277,5 +1277,7 @@
   "跟随系统默认": "Use system default",
   "保存后立即生效，无需重启插件。": "Takes effect immediately after saving without restarting the plugin.",
   "已更新至新版本": "Superseded",
-  "已按本人身份自动解决": "Auto-resolved by identity"
+  "已按本人身份自动解决": "Auto-resolved by identity",
+  "商户": "Merchant",
+  "月度预算": "Monthly budget"
 }
