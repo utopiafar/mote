@@ -39,6 +39,7 @@ async function collect(directory, base = '') {
     if (stat.isSymbolicLink()) throw Error(`Payload must not contain symbolic links: ${path}`);
     if (stat.isDirectory()) files.push(...await collect(absolute, path));
     else if (stat.isFile()) {
+      if (entry.name === '.DS_Store' || entry.name.startsWith('._')) continue;
       if (path !== 'mote-plugin.json') files.push({path, bytes: await readFile(absolute)});
     } else throw Error(`Unsupported payload entry: ${path}`);
   }

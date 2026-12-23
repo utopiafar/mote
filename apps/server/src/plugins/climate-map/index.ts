@@ -39,7 +39,7 @@ import {
 import { shiftDateKey } from '../insight-dates.js';
 import { createQueryAgentClimateRunner, type ClimateModelRunner } from './analyzer.js';
 import { isValidDateKey, localDateKey, monthDateKeys, normalizeTimeZone } from './date.js';
-import { ClimateMapStore } from './store.js';
+import { ClimateMapStore, ownerControlsDay } from './store.js';
 
 export interface ClimateMapPluginDeps {
   readonly store: Pick<EvidenceStore, 'db'>;
@@ -305,7 +305,7 @@ export function createClimateMapCordisPlugin(overrides?: {
             .map(ev => ev.ref.slice('capture:'.length));
           return {
             hasEvidence: dayCtx.promptLines.length > 0,
-            ownerLocked: existing?.source === 'owner',
+            ownerLocked: ownerControlsDay(existing),
             analyzed: Boolean(existing && existing.weather !== 'blank'),
             evidenceIds,
             dayContext: dayCtx,
@@ -321,7 +321,7 @@ export function createClimateMapCordisPlugin(overrides?: {
           if (!active) return;
           const settings = await dataStore.getSettings(timeZone);
           const existing = await dataStore.getStoredDay(date);
-          if (existing?.source === 'owner') return;
+          if (ownerControlsDay(existing)) return;
           const dayCtx = dayContext ?? await dataStore.gatherDayContext(date, timeZone, settings.sources);
           if (dayCtx.promptLines.length === 0) return;
           const result = await autoRunner({
@@ -371,7 +371,7 @@ export function createClimateMapCordisPlugin(overrides?: {
           for (const date of dates) {
             if (!active || controller.signal.aborted) break;
             const existing = await dataStore.getStoredDay(date);
-            if (!force && existing && existing.source === 'owner') {
+            if (ownerControlsDay(existing)) {
               skipped.push(date);
               continue;
             }
@@ -379,18 +379,18 @@ export function createClimateMapCordisPlugin(overrides?: {
             if (dayCtx.promptLines.length === 0) {
               if (settings.honestBlank) {
                 if (!existing) {
-                  analyzed.push(
-                    await dataStore.saveInferredDay(date, {
-                      weather: 'blank',
-                      keyword: '',
-                      energy: null,
-                      pressure: null,
-                      summary: '',
-                      highlight: null,
-                      activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
-                      activities: [],
-                    }, timeZone, dayCtx),
-                  );
+                  const saved = await dataStore.saveInferredDay(date, {
+                    weather: 'blank',
+                    keyword: '',
+                    energy: null,
+                    pressure: null,
+                    summary: '',
+                    highlight: null,
+                    activityMix: { create: 0, collab: 0, life: 0, chores: 0 },
+                    activities: [],
+                  }, timeZone, dayCtx);
+                  if (saved) analyzed.push(saved);
+                  else skipped.push(date);
                 } else {
                   skipped.push(date);
                 }
@@ -415,7 +415,12 @@ export function createClimateMapCordisPlugin(overrides?: {
                 signal: controller.signal,
               });
               if (!active || controller.signal.aborted) break;
-              analyzed.push(await dataStore.saveInferredDay(date, result, timeZone, dayCtx));
+              const saved = await dataStore.saveInferredDay(date, result, timeZone, dayCtx);
+              if (!saved) {
+                skipped.push(date);
+                continue;
+              }
+              analyzed.push(saved);
               autoReg.markAnalyzed(
                 date,
                 hashInsightInputs([settings.sources, dataStore.getUndatedImportPolicy(), existing?.ownerNote ?? '', dayCtx.promptLines]),

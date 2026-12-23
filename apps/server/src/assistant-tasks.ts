@@ -9,6 +9,7 @@ import type {AssistantCards} from './assistant-cards.js';
 import type {AssistantMatters,MatterAuthority} from './assistant-matters.js';
 import {BATCH_CONTEXT_MAX_BYTES,type BatchEvidence,type BatchProcessing,type BatchProductProjection,type BatchQuery} from './batch-processing.js';
 import {historyEvidenceDependencies,resolveDependencies} from './conversation-lineage.js';
+import {retiredDraftHistory} from './conversation-retention.js';
 import type {ConversationRepository} from './plugins/central-contracts.js';
 import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import {withinEvidenceScope,type EvidenceReader} from './evidence-reader.js';
@@ -318,9 +319,12 @@ export class AssistantTasks implements BatchProductProjection {
    if(!this.current(task)){this.retire(task);throw new StoreError('Assistant task input is no longer current',409);}}
   const discovered=prior?undefined:instruction?{ids:[],snapshot:[]}:this.discover(request.scope);
   const evidenceIds=prior?this.draft(this.tasks.get(String(prior.id))).evidenceIds:discovered!.ids;
-  const lineage=[...(turn.result?.evidenceDependencies?.ids??[]),...(turn.historyEvidenceDependencies?.ids??[])];
   if(turn.result?.evidenceDependencies?.complete===false||turn.historyEvidenceDependencies?.complete===false)
    throw new StoreError('Assistant draft evidence lineage is incomplete',409);
+  const retired=retiredDraftHistory(this.store,command.conversationId,turn);
+  if(retired.size&&!this.reader.contextDependenciesAllowed([...retired],new EvidenceExposurePolicy(),true,retired))
+   throw new StoreError('Assistant draft history is no longer permitted',409);
+  const lineage=[...(turn.result?.evidenceDependencies?.ids??[]),...(turn.historyEvidenceDependencies?.ids??[])].filter(id=>!retired.has(id));
   const task=this.acceptance.acceptDraft(request,{conversationId:command.conversationId,turnId:command.turnId,draftRevision:command.expectedRevision},evidenceIds,lineage,this.assertCurrent,
    value=>{this.saveScope(value,request.scope,instruction?.archive?null:discovered!.snapshot);const now=new Date().toISOString();this.store.db.prepare("INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'assistant_task_turn',?,?,?,1,?,?)").run('att:'+value.id,value.id,String(command.expectedRevision),this.scopeHash(request.scope),JSON.stringify({conversation_id:command.conversationId,turn_id:command.turnId,draft_revision:command.expectedRevision}),now,now);},
    (value,input)=>{this.batch().submit({operationId:value.operationId,requestId:input.requestId,items:[{question:input.goal,evidenceIds}]},

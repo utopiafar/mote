@@ -87,8 +87,10 @@ test('execution entrypoints attribute insight, memory and isolated file analysis
   const insight=await app.inject({method:'POST',url:'/api/insights',headers,payload:{}});assert.equal(insight.statusCode,200,insight.body);
   await store.ingest({id:randomUUID(),deviceId:'generated-memory',deviceName:'Generated',platform:'import',source:'note',capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated attribution evidence'});
   const memory=await app.inject({method:'POST',url:'/api/memories/extract',headers,payload:{}});assert.equal(memory.statusCode,200,memory.body);
-  await featureServices.withMediaOwnerIntent('generated-file-id',()=>processing.analyze('generated-file-id',[],'Generated prompt mentioning unrelated skills and agents'));
-  failFile=true;await assert.rejects(featureServices.withMediaOwnerIntent('generated-file-id',()=>processing.analyze('generated-file-id',[],'Generated failure')));assert.equal(closedFiles,2);
+  const fileId=randomUUID();
+  await store.ingest({id:fileId,deviceId:'generated-file',deviceName:'Generated',platform:'import',source:'file',capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated file review evidence'});
+  await featureServices.withMediaOwnerIntent(fileId,()=>processing.analyze(fileId,[],'Generated prompt mentioning unrelated skills and agents'));
+  failFile=true;await assert.rejects(featureServices.withMediaOwnerIntent(fileId,()=>processing.analyze(fileId,[],'Generated failure')));assert.equal(closedFiles,2);
   const today=new Date().toISOString().slice(0,10),summary=(await app.inject({url:`/api/usage?from=${today}&to=${today}&groupBy=module`,headers})).json();
   assert.equal(summary.total.runs,4);assert.equal(summary.total.failed,1);assert.equal(summary.total.totalTokens,160);
   assert.deepEqual(summary.items.map((r:any)=>({agentId:r.attribution.agentId,moduleId:r.attribution.moduleId,skillId:r.attribution.skillId})).sort((a:any,b:any)=>a.moduleId.localeCompare(b.moduleId)),[

@@ -75,6 +75,20 @@ test('T2-3 all 5 official-plugins manifests validate, plugin-center has zero bun
     assert.ok(byId.has(id), `compiled-in plugin ${id} present in /api/plugin-builds`);
   }
 
+  for (const id of [SPENDING_LEDGER_BUILD_ID, 'local-image', 'bundled:lark']) {
+    const before = byId.get(id)!;
+    const url = '/api/plugin-builds/' + encodeURIComponent(id);
+    const invalid = await node.app.inject({
+      method: 'PATCH', url, headers,
+      payload: {
+        operationId: randomUUID(), expectedRevision: before.revision,
+        selection: { packageId: before.packageId, version: '999.0.0', configurationRevision: 0 },
+      },
+    });
+    assert.equal(invalid.statusCode, 409, invalid.body);
+    assert.deepEqual((await node.app.inject({ url, headers })).json(), before);
+  }
+
   // Toggle voiceprint-identity & audio-auxiliary-asr via unified PATCH /api/plugin-builds/:id
   for (const [instanceId, packageId] of [
     ['voiceprint-identity', 'mote.voiceprint-identity'],

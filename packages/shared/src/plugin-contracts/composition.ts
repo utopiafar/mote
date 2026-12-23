@@ -8,6 +8,17 @@ import {
  * starts a worker, calls a model or scans captured history. */
 export const ACTIVATION_PLAN_VERSION = 1 as const;
 
+const centralServiceSurfaces = new Set<ContributionSurface>([
+  'ingress', 'processing', 'agent', 'page', 'command', 'action', 'panel', 'settings',
+]);
+
+/** Central's release resolver and offline validator admit the same service packages. */
+export function supportsCentralService(contributions: readonly ManifestContribution[] = []): boolean {
+  return contributions.length > 0 && contributions.every(
+    value => value.runtime === 'service' && centralServiceSurfaces.has(value.surface),
+  );
+}
+
 export const activationFailureCodes = [
   'invalid_input', 'duplicate_package', 'duplicate_contribution', 'missing_dependency',
   'version_mismatch', 'api_incompatible', 'dependency_cycle', 'ambiguous_provider',

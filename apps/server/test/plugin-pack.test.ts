@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {zipSync} from 'fflate';
 import {packPlugin} from '../../../scripts/plugin-pack.mjs';
 import {releaseCompatibilityFailures, validatePackage} from '../../../scripts/plugin-validate.mjs';
@@ -123,8 +123,12 @@ test('archive validation rejects traversal, missing entries and tampered payload
   assert.throws(() => validatePluginArchive(zipSync({'other.mjs': new Uint8Array([0])}), packed.manifest));
 });
 
-test('validation requires ingress/processing service contributions or calendar.manage actions only', () => {
+test('service validation accepts Central surfaces and rejects empty or incompatible contributions', () => {
   assert.deepEqual(releaseCompatibilityFailures(manifest), []);
+  for (const surface of ['ingress', 'processing', 'agent', 'page', 'command', 'action', 'panel', 'settings']) {
+    assert.deepEqual(releaseCompatibilityFailures({...manifest, contributions: [{...manifest.contributions[0], surface}]}), [], surface);
+  }
+  assert.deepEqual(releaseCompatibilityFailures({...manifest, contributions: []}).map(failure => failure.code), ['unsupported_runtime']);
   assert.deepEqual(releaseCompatibilityFailures({
     ...manifest, runtime: 'worker', contributions: [], capabilities: ['calendar.manage'], actionCapabilities: ['calendar.manage'],
   }), []);
@@ -149,6 +153,24 @@ test('validation requires ingress/processing service contributions or calendar.m
   ]}).map(failure=>failure.code),['unsupported_runtime']);
 });
 
+test('official Qoder service validates and macOS sidecars do not change the packed payload', async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.directory, {recursive: true, force: true}));
+  const manifestPath = fileURLToPath(new URL('../../../official-plugins/qoder-cli/mote-plugin.json', import.meta.url));
+  writeFileSync(join(f.payload, 'plugin.mjs'), readFileSync(new URL('../../../official-plugins/qoder-cli/plugin.mjs', import.meta.url)));
+  mkdirSync(join(f.payload, 'assets'));
+  writeFileSync(join(f.payload, 'assets/.visible-to-plugin'), 'declared data');
+  const pack = () => packPlugin({manifestPath, payload: f.payload, out: f.out, manifestSchema: pluginManifestSchema, validateArchive: validatePluginArchive});
+  const clean = await pack();
+  writeFileSync(join(f.payload, '._plugin.mjs'), 'metadata');
+  writeFileSync(join(f.payload, 'assets/.DS_Store'), 'metadata');
+  const packed = await pack();
+  assert.equal(packed.digest, clean.digest);
+  assert.deepEqual(packed.entries, ['assets/.visible-to-plugin', 'extra.json', 'main.mjs', 'plugin.mjs']);
+  const result = await validatePackage({manifestPath: packed.manifestPath, zipPath: packed.zipPath, releaseContract: {pluginManifestSchema, validatePluginArchive}});
+  assert.equal(result.ok, true, JSON.stringify(result.failures));
+});
+
 test('a packed release is accepted by the real GitHubPluginReleases resolve/install/verify consumer', async t => {
   const f = fixture();
   t.after(() => rmSync(f.directory, {recursive: true, force: true}));
@@ -168,6 +190,39 @@ test('a packed release is accepted by the real GitHubPluginReleases resolve/inst
   const installed = await releases.install(release);
   releases.verifyInstalled(installed, packed.digest, release.manifest);
   assert.equal(readFileSync(join(installed, 'main.mjs'), 'utf8').includes('generated-ingress'), true);
+  const verify = () => releases.verifyInstalled(installed, packed.digest, release.manifest, true);
+  mkdirSync(join(installed, 'nested'));
+  writeFileSync(join(installed, 'nested/.DS_Store'), 'metadata');
+  writeFileSync(join(installed, '._main.mjs'), 'metadata');
+  assert.doesNotThrow(verify);
+  assert.equal(await releases.install(release), installed);
+  writeFileSync(join(installed, 'nested/.extra.mjs'), 'unexpected');
+  assert.throws(verify, {statusCode: 409});
+  rmSync(join(installed, 'nested/.extra.mjs'));
+  symlinkSync(join(installed, 'main.mjs'), join(installed, '._link'));
+  assert.throws(verify, {statusCode: 409});
+  rmSync(join(installed, '._link'));
+  writeFileSync(join(installed, 'main.mjs'), 'changed');
+  assert.throws(verify, {statusCode: 409});
+});
+
+test('a sidecar name explicitly present in the installed archive retains its digest check', t => {
+  const f = fixture();
+  t.after(() => rmSync(f.directory, {recursive: true, force: true}));
+  const entry = '._declared';
+  const bytes = new TextEncoder().encode('declared payload');
+  const archive = zipSync({[entry]: bytes});
+  const digest = createHash('sha256').update(archive).digest('hex');
+  const declared = {...manifest, entry, contributions: [{...manifest.contributions[0], entry}], archive: {...manifest.archive, sha256: digest}};
+  mkdirSync(f.out);
+  writeFileSync(join(f.out, 'mote-install-lock.json'), JSON.stringify({digest}));
+  writeFileSync(join(f.out, 'mote-source.zip'), archive);
+  writeFileSync(join(f.out, entry), bytes);
+  const releases = new GitHubPluginReleases(f.directory);
+  const verify = () => releases.verifyInstalled(f.out, digest, declared, true);
+  assert.doesNotThrow(verify);
+  writeFileSync(join(f.out, entry), 'changed');
+  assert.throws(verify, {statusCode: 409});
 });
 
 test('GitHubPluginReleases rejects removed service and worker memory runtimes during resolve and PluginCenter blocks upgraded persisted instances on restart', async t => {

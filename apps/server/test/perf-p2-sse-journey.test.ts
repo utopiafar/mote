@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import Fastify from 'fastify';
 import {CLIMATE_MAP_BUILD_ID} from '@mote/shared/climate-map';
-import {buildApp} from '../src/app.js';
+import {buildApp,type QueryAgent} from '../src/app.js';
 import {registerNavStateRoutes} from '../src/nav-state.js';
 import {ALL_SCOPES,projectionRevisionSubscriberCount} from '../src/projection-revisions.js';
 import {fixtureMemoryResult} from './fixtures/memory-result.js';
@@ -56,7 +56,7 @@ function profile(t:test.TestContext){
  return directory;
 }
 
-async function start(directory:string){
+async function start(directory:string,query?:QueryAgent['query']){
  const node=await buildApp({
   path:join(directory,'mote.yaml'),privateCredential:{token:owner,tokenPath:'fixture'},
   initialDocument:{
@@ -65,7 +65,7 @@ async function start(directory:string){
    models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},
    diagnostics:{level:'silent'},
   },
- },{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('Unexpected model call');},close:async()=>{}}});
+ },{backgroundWorker:false,agent:{configured:Boolean(query),query:query??(async()=>{throw Error('Unexpected model call');}),close:async()=>{}}});
  const origin=await node.app.listen({host:'127.0.0.1',port:0});
  const controller=new AbortController();
  const persisted=():Revisions=>Object.fromEntries(node.store.db.prepare('SELECT name,value FROM projection_revisions').all().map(row=>[String(row.name),Number(row.value)]));
@@ -109,6 +109,56 @@ async function start(directory:string){
  async function close(){controller.abort();await node.app.close();}
  return {node,origin,connect,request,persisted,close};
 }
+
+test('other chat clients see both admission and settlement through the query cursor and SSE',async t=>{
+ let release=Promise.withResolvers<void>();
+ const server=await start(profile(t),async()=>{
+  await release.promise;
+  return {answer:'Generated reply',citations:[],trace:[],runId:randomUUID(),evidenceDependencies:{version:1,complete:true,ids:[]}};
+ });
+ t.after(async()=>{release.resolve();await server.close();});
+ const {request}=server,main=await request('GET','/api/conversations/main');
+ const stream=await server.connect();
+ let {cursor}=await request('GET','/api/operations/changes');
+ async function changed(id:string){
+  await stream.revision('query');
+  const changes=await request('GET','/api/operations/changes?since='+cursor);
+  assert.ok(changes.ids.includes('query:'+id),JSON.stringify(changes));
+  cursor=changes.cursor;
+ }
+ const db=server.node.store.db,conversations=server.node.conversations;
+ db.exec('BEGIN IMMEDIATE');
+ try{
+  conversations.receive({question:'Rolled back message',conversationId:main.id,kind:'all'});
+ }finally{db.exec('ROLLBACK');}
+ assert.equal(server.persisted().query,stream.ready.query);
+ assert.deepEqual((await request('GET','/api/operations/changes?since='+cursor)).ids,[]);
+ for(const path of ['/api/conversations/messages','/api/query-runs']){
+  release=Promise.withResolvers<void>();
+  const question='Generated question '+path;
+  const payload=path==='/api/query-runs'?{id:randomUUID(),input:{question}}:
+   {clientRequestId:randomUUID(),conversationId:main.id,scope:{kind:'all'},question};
+  const accepted=await request('POST',path,payload,202);
+  await changed(accepted.id);
+  assert.equal((await request('GET','/api/query-runs/'+accepted.id)).status,'running');
+  release.resolve();
+  await changed(accepted.id);
+  const run=await request('GET','/api/query-runs/'+accepted.id);
+  assert.equal(run.status,'completed');
+  const detail=await request('GET','/api/conversations/'+run.conversationId);
+  assert.equal(detail.turns.at(-1).result.answer,'Generated reply');
+  await request('POST',path,payload,202);
+  assert.deepEqual((await request('GET','/api/operations/changes?since='+cursor)).ids.filter((id:string)=>id.startsWith('query:')),[]);
+ }
+ for(const terminal of ['failed','cancelled']){
+  const message=conversations.receive({conversationId:main.id,question:'Generated '+terminal,kind:'all'});
+  await changed(message.id);
+  if(terminal==='failed')conversations.fail(message.id,{code:'generated',message:'Generated failure'},{expectedVersion:message.version});
+  else conversations.cancel(message.id);
+  await changed(message.id);
+  assert.equal(conversations.message(message.id).status,terminal);
+ }
+});
 
 test('owner SSE coalesces real HTTP writes and releases its listener on disconnect',async t=>{
  const before=projectionRevisionSubscriberCount();

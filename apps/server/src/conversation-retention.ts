@@ -1,5 +1,6 @@
 import type {EvidenceStore} from './evidence-store.js';
 import type {EvidenceExposureContext} from './evidence-exposure.js';
+import type {ConversationTurn} from './conversations.js';
 import {imageViewSchema,type QueryResult} from '@mote/shared';
 import {releasedMemoryOriginal} from './memory-original-retention.js';
 
@@ -78,6 +79,34 @@ export function retainConversationRoots(store:EvidenceStore,ids:readonly string[
 export function retiredConversationRoot(store:EvidenceStore,id:string):RetiredConversationRoot|undefined {
  const row=store.db.prepare('SELECT json FROM conversation_retired_roots WHERE id=?').get(id);
  return row?JSON.parse(String(row.json)) as RetiredConversationRoot:undefined;
+}
+
+/** The result lineage includes the dialogue supplied to the model. Only an
+ * exact turn/run receipt for a deletion that predates this query can prove
+ * that an overlapping ID came from saved history, never a fresh read. */
+export function retiredDraftHistory(store:EvidenceStore,conversationId:string,turn:ConversationTurn):Set<string>{
+ const history=turn.historyEvidenceDependencies,result=turn.result;
+ if(!history?.complete||!history.ids.length||!result?.draft||turn.evidenceDeleted||turn.evidenceUnavailable||turn.evidenceStale)return new Set();
+ const pins=store.db.prepare(`SELECT r.evidence_id FROM conversation_retired_turn_roots r
+   JOIN conversation_retired_roots root ON root.id=r.evidence_id
+   WHERE r.conversation_id=? AND r.turn_id=? AND r.result_run_id=?`).all(conversationId,turn.id,result.runId);
+ if(!pins.length)return new Set();
+ const retired=new Set(pins.map(row=>String(row.evidence_id)));
+ const direct=new Set([...(turn.scope.evidenceIds??[]),...(turn.scope.anchorEvidenceIds??[]),...(result.draft.scope.evidenceIds??[]),
+   ...(turn.attachments??[]).map(item=>item.id),...result.citations.map(item=>item.id),...(result.imageReadReceipts??[]).map(item=>item.id)]);
+ const disclosed=new Set(result.evidenceDependencies?.ids);
+ const candidates=history.ids.filter(id=>retired.has(id)&&!direct.has(id));
+ const inherited=new Set(candidates.filter(id=>!disclosed.has(id)));
+ if(inherited.size===candidates.length||!result.evidenceDependencies?.complete||!table(store,'query_runs'))return inherited;
+ const query=store.db.prepare(`SELECT json_extract(json,'$.evidenceRevision') revision FROM query_runs
+   WHERE ${turn.runId?'id=? AND ':''}json_extract(json,'$.conversationId')=? AND json_extract(json,'$.turnId')=?`)
+   .get(...(turn.runId?[turn.runId]:[]),conversationId,turn.id);
+ if(typeof query?.revision==='number'){
+  const deleted=store.db.prepare(`SELECT id FROM changes WHERE operation='delete' AND id IN (SELECT value FROM json_each(?))
+    GROUP BY id HAVING max(seq)<=?`).all(JSON.stringify(candidates),query.revision);
+  for(const row of deleted)inherited.add(String(row.id));
+ }
+ return inherited;
 }
 
 /** Presentation-only availability of saved citation/scope identities. This does

@@ -3,7 +3,7 @@ import type {EvidenceStore as Store} from './evidence-store.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation} from './schema-installation.js';
 import {databaseSavepoints,observeDatabaseTransactions} from './sqlite-database.js';
-import {IDEAS_STARTED_REVISION,bumpProjectionRevision} from './projection-revisions.js';
+import {IDEAS_STARTED_REVISION,QUERY_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {MEMORY_CHANGE_TABLE,ensureMemoryOperationChangeHook,isMemoryOperationChangeHookInstalled} from './memory-storage-schema.js';
 
 export const operationProjectionSchemaInstallation={
@@ -154,6 +154,11 @@ export function publishOperationChangeDb(db:DatabaseSync,operationId:string){
 }
 export function publishOperationChange(store:Store,operationId:string){
  if(store.db.isOpen)publishOperationChangeDb(store.db,operationId);
+}
+/** Keep the polling cursor and the SSE revision in the same write transaction. */
+export function publishQueryChange(store:Store,id:string){
+ publishOperationChange(store,'query:'+id);
+ bumpProjectionRevision(store.db,QUERY_REVISION);
 }
 type AncestorEntry={op:string;opt?:number};
 function parseAncestors(raw:string|undefined|null):AncestorEntry[]{

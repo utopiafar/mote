@@ -64,7 +64,6 @@ export function createBundledConnectorPlugins(getHost:()=>PluginConnectorHost|un
       seedBuild:false,
       requireExistingBuild:true,
       skipStartRestore:true,
-      strictVersion:true,
       sourceConnector:true,
       unavailableBlocker:'connector_unavailable',
       activationFailedBlocker:'connector_activation_failed',

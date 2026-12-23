@@ -805,14 +805,11 @@ export class PluginCenter {
   }
   private findPlugin(id:string,selection?:BuildSelection|null,prior?:BuildInstance):MotePluginRegistration|undefined{
     const direct=this.plugins.get(id);
-    if(direct&&(!selection||selection.packageId===direct.packageId)&&(!selection||!direct.strictVersion||selection.version===direct.version)){
-      return direct;
-    }
+    if(direct)return direct;
     if(selection){
       const byExact=[...this.plugins.values()].find(p=>p.packageId===selection.packageId&&p.version===selection.version);
       if(byExact)return byExact;
     }
-    if(direct)return direct;
     if(prior){
       return [...this.plugins.values()].find(p=>p.packageId===prior.packageId&&(!prior.version||p.version===prior.version));
     }
@@ -1058,7 +1055,7 @@ export class PluginCenter {
     const plugin=this.findPlugin(id,input.selection,prior);
     if(!plugin)throw new StoreError(input.selection?'Plugin build is not registered':'Build instance not found',input.selection?409:404);
     if(plugin.requireExistingBuild&&!prior)throw new StoreError('Plugin build is unavailable',503);
-    if(input.selection&&(input.selection.packageId!==plugin.packageId||(plugin.strictVersion&&input.selection.version!==plugin.version))){
+    if(input.selection&&(input.selection.packageId!==plugin.packageId||input.selection.version!==plugin.version)){
       throw new StoreError('Choose the registered plugin build',409);
     }
     const mountedSelection=this.pluginFibers.get(id)?.selection;
@@ -1078,7 +1075,7 @@ export class PluginCenter {
         ...(previous??{}),
         id,
         packageId:previous?.packageId??plugin.packageId,
-        version:input.selection?.version??previous?.version??plugin.version,
+        version:plugin.version,
         installationId:previous?.installationId??randomUUID(),
         kind:'native',
         revision:(previous?.revision??0)+1,
@@ -1342,7 +1339,6 @@ export interface MotePluginRegistration {
   readonly seedBuild?:boolean;
   readonly requireExistingBuild?:boolean;
   readonly skipStartRestore?:boolean;
-  readonly strictVersion?:boolean;
   readonly reuseActiveOnReenable?:boolean;
   readonly skipInterruptedStart?:boolean;
   readonly restartRequired?:boolean;

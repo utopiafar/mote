@@ -45,6 +45,11 @@ export interface StoredClimateDay {
   updatedAt: string;
 }
 
+/** An edit to a previously inferred day is stored as mixed. Confirmation promotes it to owner. */
+export function ownerControlsDay(day: StoredClimateDay | null): boolean {
+  return day?.source === 'owner' || day?.source === 'mixed';
+}
+
 export interface DayContextSnapshot {
   date: string;
   evidence: ClimateEvidenceItem[];
@@ -101,12 +106,12 @@ function normalizeMix(mix?: Partial<ClimateActivityMix>): ClimateActivityMix {
   return scaled;
 }
 
-function normalizeStored(raw: Partial<StoredClimateDay> & { date: string }): StoredClimateDay {
+function normalizeStored(raw: Partial<StoredClimateDay> & { date: string; confirmed?: boolean }): StoredClimateDay {
   const weatherRaw = String(raw.weather ?? 'blank');
   const weather: ClimateWeather = (CLIMATE_WEATHERS as readonly string[]).includes(weatherRaw)
     ? (weatherRaw as ClimateWeather)
     : 'blank';
-  const sourceRaw = String(raw.source ?? 'empty');
+  const sourceRaw = raw.confirmed === true ? 'owner' : String(raw.source ?? 'empty');
   const source: ClimateRecordSource = ['owner', 'inferred', 'mixed', 'empty'].includes(sourceRaw)
     ? (sourceRaw as ClimateRecordSource)
     : 'empty';
@@ -184,6 +189,7 @@ export class ClimateMapStore {
   private readonly dayCache = new Map<string, ClimateCacheEntry<ClimateDayRecord>>();
   private readonly monthCache = new Map<string, ClimateCacheEntry<ClimateMonthResult>>();
   private localRevision = 0;
+  private dayWrites = Promise.resolve();
 
   private invalidateReadCache(): void {
     this.localRevision++;
@@ -316,10 +322,17 @@ export class ClimateMapStore {
     return result;
   }
 
-  private async saveStored(day: StoredClimateDay): Promise<void> {
-    await this.storage.set(day.date, day, NS_DAYS);
-    this.invalidateReadCache();
-    this.onChanged?.();
+  private saveStored(day: StoredClimateDay, inferred = false): Promise<boolean> {
+    // Serialize only the final read and write. Model calls never block an owner edit.
+    const write = this.dayWrites.then(async () => {
+      if (inferred && ownerControlsDay(await this.getStoredDay(day.date))) return false;
+      await this.storage.set(day.date, day, NS_DAYS);
+      this.invalidateReadCache();
+      this.onChanged?.();
+      return true;
+    });
+    this.dayWrites = write.then(() => {}, () => {});
+    return write;
   }
 
   /** Count real Mote items per local day across a date window (exact DST-aware UTC bounds). */
@@ -805,7 +818,7 @@ export class ClimateMapStore {
     },
     timeZone?: string,
     dayContext?: DayContextSnapshot,
-  ): Promise<ClimateDayRecord> {
+  ): Promise<ClimateDayRecord | null> {
     const settings = await this.getSettings(timeZone);
     const tz = normalizeTimeZone(timeZone ?? settings.timeZone);
     const existing = await this.getStoredDay(date);
@@ -831,7 +844,7 @@ export class ClimateMapStore {
       analyzedAt: now,
       updatedAt: now,
     };
-    await this.saveStored(saved);
+    if (!await this.saveStored(saved, true)) return null;
     return this.storedRecord(saved, ctx.totalEvidenceCount, ctx.evidence);
   }
 }

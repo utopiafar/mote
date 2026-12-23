@@ -6,6 +6,7 @@ export const IDEAS_CONTENT_REVISION='ideas-content';
 export const IDEAS_STARTED_REVISION='ideas-started';
 export const LIBRARY_REVISION='library';
 export const ASSISTANT_REVISION='assistant';
+export const QUERY_REVISION='query';
 export const CLIMATE_MAP_REVISION='climate-map';
 export const MEMORY_RESULTS_REVISION='memory-results';
 export const OWNER_QUESTIONS_REVISION='owner-questions';
@@ -17,6 +18,7 @@ export const ALL_SCOPES=[
   IDEAS_STARTED_REVISION,
   LIBRARY_REVISION,
   ASSISTANT_REVISION,
+  QUERY_REVISION,
   CLIMATE_MAP_REVISION,
   MEMORY_RESULTS_REVISION,
   OWNER_QUESTIONS_REVISION,

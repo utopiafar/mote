@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
-import {existsSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {zipSync,Zip,ZipDeflate,ZipPassThrough} from 'fflate';
@@ -13,7 +14,7 @@ import {ExecutionEngine} from '../src/execution-engine.js';
 
 const entry=(name:string,text:string)=>({name,dataBase64:Buffer.from(text).toString('base64')});
 const item=(externalId='fixture-1')=>({externalId,revision:'v1',observedAt:'2026-09-15T12:00:00Z',kind:'file',layer:'original',title:'合成日记',text:'2020年的合成原文\n保留换行和引用。',document:{recordedAt:'2020-01-01T10:00:00Z',timeBasis:'recorded',contentRole:'authored'}});
-function fixture(t:any,runtime:ImportRuntime={}){const directory=mkdtempSync(join(tmpdir(),'mote-import-')),store=new Store(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store),imports=new ImportStore(store,files,sources,runtime),cleanup:Array<()=>Promise<void>>=[];t.after(async()=>{for(const close of cleanup.reverse())await close();await imports.stop();store.close();rmSync(directory,{recursive:true,force:true});});return {directory,store,files,sources,imports,cleanup};}
+function fixture(t:any,runtime:ImportRuntime={}){const directory=mkdtempSync(join(tmpdir(),'mote-import-')),store=new Store(directory),files=new ArchivedFileStore(store),sources=new SourceStore(store),imports=new ImportStore(store,files,sources,runtime),cleanup:Array<()=>Promise<void>>=[];t.after(async()=>{for(const close of cleanup.reverse())await close();await imports.stop();store.close();await rm(directory,{recursive:true,force:true,maxRetries:3});});return {directory,store,files,sources,imports,cleanup};}
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(done=>{resolve=done;});return {promise,resolve};}
 function runningStep(store:Store,kind:'imports.prepare'|'imports.commit',jobId:string){
  const row=store.db.prepare("SELECT id FROM jobs WHERE kind=? AND json_extract(input,'$.jobId')=? AND state='running'").get(kind,jobId) as {id:string}|undefined;
@@ -350,7 +351,7 @@ test('revoked ZIP expansion worker cannot add a child asset or import progress',
  const saved=await imports.retry(job.id);
  assert.equal(revoked,true);assert.notEqual(saved.status,'completed');
  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM assets').get()!.n,assetCount);
- assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM archived_files').get()!.n,1);
+ assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM items WHERE kind='archived_file'").get()!.n,1);
  assert.equal(imports.get(job.id).archive.expandedFiles,0);
 });
 
@@ -362,7 +363,7 @@ test('400 generated ZIP files recover an interrupted staging batch with stable o
  const ids=new Map(job.files.map(file=>[file.relativePath,file.id]));files.putParts=put;
  const resumed=new ImportStore(store,files,sources);cleanup.push(()=>resumed.stop());const done=await resumed.retry(job.id);assert.equal(done.status,'needs_configuration');assert.equal(done.archive.expandedFiles,400);assert.equal(done.files.length,401);
  for(const file of done.files){if(ids.has(file.relativePath))assert.equal(file.id,ids.get(file.relativePath));if(file.relativePath!=='days.zip')assert.deepEqual(files.read(file.id),entries[file.relativePath.slice('days.zip.contents/'.length)]);}
- assert.deepEqual(files.read(done.files[0].id),zip);assert.equal(store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,401);
+ assert.deepEqual(files.read(done.files[0].id),zip);assert.equal(store.db.prepare("SELECT count(*) n FROM items WHERE kind='archived_file'").get()!.n,401);
 });
 
 test('plain decoding is exclusive while its worker runs and preserves Unicode across decoder boundaries',async t=>{
@@ -372,6 +373,19 @@ test('plain decoding is exclusive while its worker runs and preserves Unicode ac
  assert.equal(records.map(record=>record.ocrText).join(''),text);assert.ok(records.every(record=>!/[\uD800-\uDBFF]$/.test(record.ocrText)));assert.equal(done.progress.total,records.length);
 });
 
+
+test('directory imports skip hidden trees and AppleDouble files before archiving originals',async t=>{
+ const {imports,files}=fixture(t),directory=mkdtempSync(join(tmpdir(),'mote-hidden-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ mkdirSync(join(directory,'notes','.obsidian'),{recursive:true});
+ for(const name of ['.hidden.md','notes/.obsidian/workspace.json','notes/._note.md','notes/.DS_Store'])
+  writeFileSync(join(directory,name),'Hidden fixture');
+ writeFileSync(join(directory,'notes/note.md'),'Visible');
+ const job=await imports.create({directory,processing:'preview'});
+ assert.deepEqual(job.files.map(file=>file.relativePath),['notes/note.md']);
+ assert.equal(job.archive.files,1);
+ assert.equal(files.read(job.files[0].id).toString(),'Visible');
+});
 
 test('directory staging streams originals and rejects a file changed after enumeration',async t=>{
  const {imports,files}=fixture(t),directory=mkdtempSync(join(tmpdir(),'mote-directory-fixture-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));
