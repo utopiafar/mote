@@ -2,7 +2,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {timingSafeEqual,createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
-import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,fileRevisionSchema,type CaptureInput} from '@mote/shared';
+import {MOTE_PROTOCOL_RANGE,captureSchema,sourceItemSchema,fileRevisionSchema,type CaptureInput,type SyncCaptureItem} from '@mote/shared';
 import type {StopReason} from '@mote/shared/plugin-contracts';
 import type {SourceStore} from '../sources.js';
 import type {FileStore} from '../files.js';
@@ -50,7 +50,7 @@ export interface BoundAuthorizationRequest {
 
 type RequestState={credential?:Readonly<ConnectionCredential>;mcp?:{write:boolean;sourceIds:readonly string[];staticTokenHash?:string};
   controller:AbortController;signal:AbortSignal;active:boolean;bound?:Readonly<Omit<BoundAuthorizationRequest,'authorization'|'signal'>>;timer?:ReturnType<typeof setTimeout>};
-type Target={kind:'capture';input:CaptureInput}|{kind:'captures';input:CaptureInput[]}|{kind:'source'|'sources';sourceId:string;input:unknown};
+type Target={kind:'capture';input:CaptureInput}|{kind:'captures';input:CaptureInput[]}|{kind:'sync';input:SyncCaptureItem[]}|{kind:'source'|'sources';sourceId:string;input:unknown};
 type Admission={request:RequestAuthority;target:Target;active:boolean};
 const denied=(code='connection_scope_denied',status=403)=>new ConnectionError(code,status,'Authorization is unavailable');
 const equalBearer=(header:string|undefined,token:string|undefined)=>{
@@ -132,7 +132,11 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
   function policy(request:RequestAuthority,target:Target){
     const value=assertRequest(request),bound=value.bound;if(!bound)throw denied();
     const syncBatch=bound.route==='/api/sync/batch'&&bound.method==='POST';
-    if(target.kind==='capture'||target.kind==='captures'){
+    if(target.kind==='sync'){
+      if(!syncBatch||value.mcp)throw denied();
+      // The transport checks every item before probing any blob. This
+      // request fence also runs at issuance, on revocation and at return.
+    }else if(target.kind==='capture'||target.kind==='captures'){
       const routes=target.kind==='capture'?['/api/captures','/api/notes']:['/api/captures/batch','/api/captures/bundle'];
       if(bound.method!=='POST'||(!routes.includes(bound.route)&&!syncBatch))throw denied();
       for(const input of target.kind==='capture'?[target.input]:target.input)requestChecks.assertCapture(request,input);
@@ -172,13 +176,20 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     },
     async captureSettled(inputs:CaptureInput[],authority:CommitAuthority){
       const actual=inputs.map(input=>captureSchema.parse(input));admission(authority,{kind:'captures',input:actual});
-      return track(ingressRequired().captureSettled(actual,()=>{admission(authority,{kind:'captures',input:actual});}));
-    },
-    async captureSettledBlobs(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority){
-      const actual=inputs.map(input=>captureSchema.parse(input));admission(authority,{kind:'captures',input:actual});
-      return track(ingressRequired().captureSettledBlobs(actual,blobHashes,()=>{admission(authority,{kind:'captures',input:actual});}));
+      return track(ingressRequired().captureSettled(actual,(start,end)=>{admission(authority,{kind:'captures',input:actual.slice(start,end)});}));
     },
   } satisfies CaptureIntake;
+  /** Only the trusted sync transport can supply schema-checked, visible
+   * references. The issuer and the chunk range stay inside this closure. */
+  function captureSyncBatch(request:RequestAuthority,input:SyncCaptureItem[],signal:AbortSignal){
+    return withTarget(request,{kind:'sync',input},()=>{
+      const authority=commits.capture();
+      return ingressRequired().captureSettledBlobs(input,(start,end)=>{
+        admission(authority);
+        for(let i=start;i<end;i++)requestChecks.assertCapture(request,input[i]!);
+      },AbortSignal.any([assertRequest(request).signal,signal]));
+    });
+  }
   /** One-round-trip file revision admission. The sync transport admits the
    * original bytes separately (inline or content-addressed blob); this facade
    * fences the revision transaction exactly like a source item write. */
@@ -401,7 +412,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       const config=configuration();
       return !!config?.mcpEnabled&&(equalBearer(header,config.mcpReadToken)||!!config.mcpWriteEnabled&&equalBearer(header,config.mcpWriteToken));
     },
-    requests:Object.freeze(requestChecks),commits:Object.freeze(commits),captureIntake:Object.freeze(captures),sourceIntake:Object.freeze(sources),fileRevisions:Object.freeze(fileRevisions),
+    requests:Object.freeze(requestChecks),commits:Object.freeze(commits),captureIntake:Object.freeze(captures),captureSyncBatch,sourceIntake:Object.freeze(sources),fileRevisions:Object.freeze(fileRevisions),
     bindRequest,releaseRequest,requestSignal:(request:RequestAuthority)=>assertRequest(request).signal,
     withCapture:<T>(request:RequestAuthority,input:CaptureInput|CaptureInput[],work:()=>Promise<T>)=>withTarget(request,Array.isArray(input)?{kind:'captures',input:input.map(value=>captureSchema.parse(value))}:{kind:'capture',input:captureSchema.parse(input)},work),
     withSource:<T>(request:RequestAuthority,sourceId:string,input:unknown,work:()=>Promise<T>)=>withTarget(request,Array.isArray(input)?{kind:'sources',sourceId,input:input.map(value=>sourceItemSchema.parse(value))}:{kind:'source',sourceId,input:sourceItemSchema.parse(input)},work),

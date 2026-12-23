@@ -16,8 +16,9 @@ export type CaptureC04Port={
   readonly captureIntake:Readonly<{
     capture(input:CaptureInput,authority:CommitAuthority):ReturnType<CaptureIntake['capture']>;
     captureSettled(inputs:CaptureInput[],authority:CommitAuthority):ReturnType<CaptureIntake['captureSettled']>;
-    captureSettledBlobs(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority):ReturnType<CaptureIntake['captureSettledBlobs']>;
   }>;
+  /** Private transport only. Published capture intake always validates raw inputs. */
+  readonly captureSyncBatch:AuthorizationPlatform['captureSyncBatch'];
   readonly fileRevisions:Readonly<{
     revision(input:unknown,authority:CommitAuthority,onCommit?:(id:string)=>unknown):ReturnType<FileStore['revision']>;
   }>;
@@ -95,8 +96,8 @@ export function createCaptureOwner(dependencies:CaptureOwnerDependencies){
     captureIntake:Object.freeze({
       capture:(input:CaptureInput,authority:CommitAuthority)=>authorization.captureIntake.capture(input,authority),
       captureSettled:(inputs:CaptureInput[],authority:CommitAuthority)=>authorization.captureIntake.captureSettled(inputs,authority),
-      captureSettledBlobs:(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authority:CommitAuthority)=>authorization.captureIntake.captureSettledBlobs(inputs,blobHashes,authority),
     }),
+    captureSyncBatch:authorization.captureSyncBatch,
     fileRevisions:Object.freeze({
       revision:(input:unknown,authority:CommitAuthority,onCommit?:(id:string)=>unknown)=>authorization.fileRevisions.revision(input,authority,onCommit),
     }),

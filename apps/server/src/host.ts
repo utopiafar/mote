@@ -352,7 +352,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const sourceOwner=(req:FastifyRequest,id:string)=>{assertRequestActive(req);const c=credential(req);if(c)connections.assertOwnSource(c,id);};
   const notesCapture={authority:captureC04,route:{request:(request:FastifyRequest)=>pins.get(request)},intake:captureIntake.ports.captureIntake};
   prepareDevicesDomain({foundation,routes,resources,store,files,reader:evidenceReader,diagnostics,notesCapture});
-  const syncIngress=createSyncIngress({diagnostics,serverVersion},{changeCursor:()=>store.changeCursor(),assets:store.assets,sources});
+  const syncIngress=createSyncIngress({diagnostics,serverVersion},{
+    changeCursor:()=>store.changeCursor(),deferLayoutOutputs:()=>store.deferLayoutOutputs(),assets:store.assets,sources,
+  });
   resources.defer(()=>syncIngress.close());
   await syncIngress.prepare();
   syncIngress.bindAuthorization(captureC04);

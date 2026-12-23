@@ -1,4 +1,4 @@
-import type {CaptureInput} from '@mote/shared';
+import type {CaptureInput,SyncCaptureItem} from '@mote/shared';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {FileStore} from './files.js';
@@ -62,18 +62,18 @@ export class IngressService {
     this.store.captureReceived(input.deviceId);
     return {...ack,receipt:captureReceipt(ack)};
   }
-  async captureSettled(inputs:CaptureInput[],authorize?:()=>void){
+  async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void){
     const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription));
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   /** Sync batch path: captures whose image bytes are already admitted as
    * content-addressed blobs. Idempotency and fingerprints are identical to the
    * inline path because both hash the same original bytes. */
-  async captureSettledBlobs(inputs:CaptureInput[],blobHashes:ReadonlyMap<string,string>,authorize?:()=>void){
-    const committed=await this.store.ingestSettled(inputs.map(withoutOwnerDescription),authorize,(result,index)=>this.annotations.bindCaptureDescription(result.id,inputs[index].metadata?.ownerDescription),item=>{
-      const hash=blobHashes.get(item.id);
-      return hash?this.store.prepareCaptureBlob(item,hash):this.store.prepare(item);
-    });
+  async captureSettledBlobs(items:SyncCaptureItem[],authorize:(start:number,end:number)=>void,signal:AbortSignal){
+    const inputs=items.map(({kind,blobSha256,...input})=>withoutOwnerDescription(input));
+    const committed=await this.store.ingestSettled(inputs,authorize,
+      (result,index)=>this.annotations.bindCaptureDescription(result.id,items[index]!.metadata?.ownerDescription),
+      (item,index)=>this.store.prepareSyncCapture(item,items[index]!.blobSha256),signal);
     return committed.map(item=>item.result?{...item,result:{...item.result,receipt:captureReceipt(item.result)}}:item);
   }
   async sourceItem(sourceId:string,input:unknown,authorize?:()=>void){

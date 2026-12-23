@@ -8,14 +8,15 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {
   SYNC_BATCH_MAX_BYTES,SYNC_BATCH_MAX_ITEMS,SYNC_BLOB_MAX_BYTES,FILE_PART_BYTES,
   blobSha256Schema,syncBatchEnvelopeSchema,syncBatchItemSchema,
-  type CaptureInput,type FileRevision,type SyncAck,type SyncBatchItem,type SyncFailedItem,type SyncFileItem,type SyncSourceItem,
+  type SyncCaptureItem,type FileRevision,type SyncAck,type SyncBatchItem,type SyncFailedItem,type SyncFileItem,type SyncSourceItem,
 } from '@mote/shared';
 import type {StopReason} from '@mote/shared/plugin-contracts';
 import {StoreError} from '../evidence-store.js';
 import {safeError,type ServerDiagnostics} from '../diagnostics.js';
 import {yieldTurn} from '../event-loop-yield.js';
 import {writeContentFileAsync} from '../private-storage.js';
-import type {Asset,AssetStore} from '../assets.js';
+import {SMALL_BLOB_FAST_PATH_BYTES,type Asset,type AssetStore} from '../assets.js';
+import {inspectImageHeader} from '../asset-work.js';
 import type {AssetPart} from '../asset-part-metadata.js';
 import type {SourceStore} from '../sources.js';
 import type {CaptureC04Port} from '../capture-storage.js';
@@ -31,6 +32,7 @@ export interface SyncIngressOptions {
 export interface SyncIngressDependencies {
   /** O(1) unified change-journal cursor shared by the perception/notification positions. */
   readonly changeCursor:()=>number;
+  readonly deferLayoutOutputs:()=>()=>void;
   readonly assets:AssetStore;
   /** Lightweight first-time source registration for `source_item` entries. */
   readonly sources:SourceStore;
@@ -153,22 +155,26 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       checks.assertCurrent(request);
       // Check even duplicates, failed blobs and inline files before the first
       // lookup or write. The normal intake rechecks authority at commit.
-      if(collector){
-        const registrations=new Map<string,NonNullable<SyncSourceItem['source']>>();
-        for(const item of items){
-          if(item.kind==='capture'){checks.assertCapture(request,item);continue;}
-          const declared=item.kind==='source_item'?item.source:undefined;
-          collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
-          if(declared)registrations.set(item.sourceId,declared);
-        }
+      const registrations=new Map<string,NonNullable<SyncSourceItem['source']>>();
+      for(const item of items){
+        if(item.kind==='capture'){checks.assertCapture(request,item);continue;}
+        if(!collector)continue;
+        const declared=item.kind==='source_item'?item.source:undefined;
+        collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
+        if(declared)registrations.set(item.sourceId,declared);
       }
       const results=new Map<number,{ack:SyncAck}|{fail:SyncFailedItem}>();
-      const captures:{input:CaptureInput;index:number}[]=[];
+      const captures:{input:SyncCaptureItem;index:number}[]=[];
       const fileJobs:{index:number;item:SyncFileItem;input:FileRevision;inline?:Buffer}[]=[];
       const sourceJobs:{index:number;item:SyncSourceItem}[]=[];
-      const blobHashes=new Map<string,string>();
       const missing=new Set<string>();
       const releases:(()=>void)[]=[];
+      const pinned=new Set<string>();
+      const pinBlob=(hash:string)=>{
+        if(pinned.has(hash))return;
+        releases.push(assets.hold(hash));
+        pinned.add(hash);
+      };
       const seen=new Set<string>();
       try{
         const fail=(index:number,item:SyncBatchItem,status:number,error:string)=>results.set(index,{fail:failedEntry(item.kind==='capture'||item.kind==='file'?item.id:item.item.externalId,item.kind,status,error)});
@@ -178,15 +184,13 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           if(seen.has(key)){fail(index,item,422,'duplicate');continue;}
           seen.add(key);
           if(item.kind==='capture'){
-            const {kind,blobSha256,...rest}=item;
+            const {blobSha256}=item;
             if(blobSha256){
               const existing=visibleBlob(blobSha256,collector);
               if(!existing){missing.add(blobSha256);fail(index,item,409,'missing_blob');continue;}
-              releases.push(assets.hold(blobSha256));blobHashes.set(item.id,blobSha256);
-              // Shared policy sentinel: preparation resolves the referenced blob,
-              // so the inline bytes are never decoded from this placeholder.
-              captures.push({input:{...rest,imageBase64:'blob'},index});
-            }else captures.push({input:rest,index});
+              pinBlob(blobSha256);
+            }
+            captures.push({input:item,index});
           }else if(item.kind==='file'){
             let inline:Buffer|undefined;
             if(item.inlineBase64!==undefined){
@@ -196,7 +200,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
             }else{
               const existing=visibleBlob(item.blobSha256!,collector);
               if(!existing){missing.add(item.blobSha256!);fail(index,item,409,'missing_blob');continue;}
-              releases.push(assets.hold(item.blobSha256!));
+              pinBlob(item.blobSha256!);
               if(existing.bytes!==item.size){fail(index,item,409,'size_mismatch');continue;}
             }
             const input:FileRevision={
@@ -208,8 +212,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           }else sourceJobs.push({index,item});
         }
         if(captures.length){
-          const views=captures.map(entry=>entry.input);
-          const committed=await bound().withCapture(request,views,()=>bound().captureIntake.captureSettledBlobs(views,blobHashes,bound().captureCommit()));
+          const committed=await bound().captureSyncBatch(request,captures.map(entry=>entry.input),signal);
           for(let i=0;i<committed.length;i++){
             const {index}=captures[i]!,entry=committed[i]!;
             if(entry.result)results.set(index,{ack:{id:entry.id,kind:'capture',duplicate:entry.result.duplicate}});
@@ -237,23 +240,13 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         }
         for(const job of fileJobs){
           const {index,item,input}=job;
-          let staging:string|undefined;
           try{
             const fileAck=(captureId:string)=>({id:captureId,captureId,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:input.sha256,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:false});
             if(job.inline){
               checks.assertOwnSource(request,input.sourceId);
-              const bytes=job.inline;
-              staging=stagingDirectory(assets);
-              await mkdir(staging,{recursive:true,mode:0o700});
-              const parts:AssetPart[]=[];
-              let offset=0,part=0;
-              while(offset<bytes.length){
-                const chunk=bytes.subarray(offset,offset+FILE_PART_BYTES);
-                await writeContentFileAsync(join(staging,String(part)),chunk);
-                parts.push({part,hash:sha256Hex(chunk),bytes:chunk.length});
-                offset+=chunk.length;part++;
-              }
-              const admitted=await assets.putUpload(staging,parts,bytes.length,undefined,signal,{preserveExisting:!!collector});
+              // The wire caps inline files at 2 MiB, below one asset part.
+              signal.throwIfAborted();
+              const admitted=await assets.putSmall(job.inline,undefined,undefined,signal);
               releases.push(admitted.release);
               input.sha256=admitted.hash;
             }
@@ -263,8 +256,6 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
             const failure=safeError(error);
             logSettledFailure(options.diagnostics,item.id,failure,'file');
             results.set(index,{fail:failedEntry(item.id,'file',failure.status,failure.category)});
-          }finally{
-            if(staging)await rm(staging,{recursive:true,force:true}).catch(()=>{});
           }
         }
       }finally{
@@ -319,42 +310,69 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       const {request,signal,collector}=pin(req);
       if(!Buffer.isBuffer(req.body))throw new StoreError('Blob upload requires a binary body',415);
       const existing=visibleBlob(sha256,collector);
-      if(existing){
-        if(req.body.length!==existing.bytes||sha256Hex(req.body)!==sha256)throw new StoreError('Blob checksum does not match the URL digest',400);
-        return reply.code(200).send({sha256,size:existing.bytes,duplicate:true});
-      }
+      const bytes=req.body;
       const controller=new AbortController();
+      const uploadSignal=AbortSignal.any([signal,controller.signal]);
       const abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
       req.raw.once('aborted',abort);reply.raw.once('close',abort);
-      const staging=stagingDirectory(assets);
+      let staging:string|undefined;
       try{
-        await mkdir(staging,{recursive:true,mode:0o700});
-        const bytes=req.body as Buffer,parts:AssetPart[]=[];
-        let offset=0,part=0;
-        while(offset<bytes.length){
-          const chunk=bytes.subarray(offset,offset+FILE_PART_BYTES);
-          await writeContentFileAsync(join(staging,String(part)),chunk);
-          parts.push({part,hash:sha256Hex(chunk),bytes:chunk.length});
-          offset+=chunk.length;part++;
-        }
-        const admitted=await assets.putUpload(staging,parts,bytes.length,sha256,AbortSignal.any([signal,controller.signal]),{preserveExisting:!!collector});
-        try{
+        if(bytes.length<=SMALL_BLOB_FAST_PATH_BYTES){
+          const header=await inspectImageHeader(bytes,req.headers['content-type']);
+          uploadSignal.throwIfAborted();
           bound().requests.assertCurrent(request);
+          const admitted=await assets.putSmall(bytes,sha256,header?.mime,uploadSignal);
+          try{
+            uploadSignal.throwIfAborted();
+            bound().requests.assertCurrent(request);
+            assets.protectSyncUpload(sha256);
+            if(collector)remember(collector.id+':'+sha256);
+            // Never disclose another credential's prior upload.
+            const duplicate=admitted.duplicate&&(!collector||!!existing);
+            return reply.code(duplicate?200:201).send({sha256,size:admitted.bytes,duplicate});
+          }finally{admitted.release();}
+        }
+        if(existing){
+          if(bytes.length!==existing.bytes||sha256Hex(bytes)!==sha256)throw new StoreError('Blob checksum does not match the URL digest',400);
+          bound().requests.assertCurrent(request);
+          assets.protectSyncUpload(sha256);
+          return reply.code(200).send({sha256,size:existing.bytes,duplicate:true});
+        }
+        staging=stagingDirectory(assets);
+        await mkdir(staging,{recursive:true,mode:0o700});
+        const parts:AssetPart[]=[];
+        for(let offset=0;offset<bytes.length;offset+=FILE_PART_BYTES){
+          uploadSignal.throwIfAborted();
+          const chunk=bytes.subarray(offset,offset+FILE_PART_BYTES);
+          await writeContentFileAsync(join(staging,String(parts.length)),chunk);
+          parts.push({part:parts.length,hash:sha256Hex(chunk),bytes:chunk.length});
+        }
+        const admitted=await assets.putUpload(staging,parts,bytes.length,sha256,uploadSignal,{preserveExisting:!!collector});
+        try{
+          uploadSignal.throwIfAborted();
+          bound().requests.assertCurrent(request);
+          assets.protectSyncUpload(sha256);
           if(collector)remember(collector.id+':'+sha256);
           return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});
-        }
-        finally{admitted.release();}
+        }finally{admitted.release();}
       }catch(error){
         if(error instanceof StoreError&&error.statusCode===409&&/checksum/i.test(error.message))throw new StoreError('Blob checksum does not match the URL digest',400);
         throw error;
       }finally{
         req.raw.off('aborted',abort);reply.raw.off('close',abort);
-        await rm(staging,{recursive:true,force:true}).catch(()=>{});
+        if(staging)await rm(staging,{recursive:true,force:true}).catch(()=>{});
       }
     });
     app.post('/api/sync/batch',{bodyLimit:SYNC_BATCH_MAX_BYTES},async(req,reply)=>{
       const {request,signal,collector}=pin(req);
       const items=await readBatchBody(req);
+      // Mixed batches can still be awaiting file or source I/O after their
+      // capture chunks commit. Release the parser only on response completion.
+      if(items.some(item=>item.kind==='capture'&&item.metadata?.rawUiTree)&&!reply.raw.destroyed){
+        const resume=dependencies.deferLayoutOutputs();
+        const done=()=>{reply.raw.off('finish',done);reply.raw.off('close',done);resume();};
+        reply.raw.once('finish',done);reply.raw.once('close',done);
+      }
       const controller=new AbortController();
       const abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
       req.raw.once('aborted',abort);reply.raw.once('close',abort);

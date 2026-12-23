@@ -10,9 +10,8 @@ export class MaintenanceWorker {
   private timer?:ReturnType<typeof setTimeout>;
   private inFlight?:Promise<void>;
   private closed=false;
-  private needsStartupSweep=true;
   private lastPhysical=0;
-  private lastSweep=0;
+  private lastSweep?:number;
   private state={status:'starting',lastCompletedAt:null as string|null,durationMs:0,failures:0};
 
   constructor(storeOrConfig:Store|MaintenanceConfig){
@@ -47,14 +46,8 @@ export class MaintenanceWorker {
     if(this.closed||!this.store.db.isOpen)return;
     const started=performance.now();
     try{
-      if(this.needsStartupSweep){
-        this.store.sweep();
-        this.needsStartupSweep=false;
-      }
-      if(this.closed||!this.store.db.isOpen)return;
-      // Ingest failure paths no longer sync-scan for orphaned asset writes;
-      // the maintenance loop reclaims them on a low-frequency background cadence.
-      if(Date.now()-this.lastSweep>300000){
+      // The first successful sweep starts the same cadence as subsequent sweeps.
+      if(this.lastSweep===undefined||Date.now()-this.lastSweep>300000){
         this.store.sweep();
         this.lastSweep=Date.now();
       }

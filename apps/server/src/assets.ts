@@ -3,11 +3,12 @@ import {unifiedStorageSchemaInstallation} from './unified-storage.js';
 import {assetSchemaInstallation} from './asset-evidence-schema.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {existsSync,renameSync,rmSync,readdirSync,statSync,openSync,closeSync,fsyncSync,unlinkSync} from 'node:fs';
-import {rm} from 'node:fs/promises';
+import {open,rm} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {FILE_PART_BYTES,FILE_MAX_BYTES} from '@mote/shared';
-import {LEGACY_ENCRYPTION_ERROR,contentFileExists,privateDirectory,privateFile,readContentFile,readContentFileAsync,statPrivateFileAsync,writeContentFile} from './private-storage.js';
+import {LEGACY_ENCRYPTION_ERROR,contentFileExists,privateDirectory,privateFile,readContentFile,readContentFileAsync,statPrivateFileAsync,writeContentFile,writeContentFileAsync} from './private-storage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
+import {commitOriginals} from './sqlite-database.js';
 import {prepareAsset} from './asset-work.js';
 import {readAssetParts,writeAssetPart,assetPartLine,type AssetPart} from './asset-part-metadata.js';
 import {purgeThumbnailCache} from './thumbnail-cache-purge.js';
@@ -16,6 +17,9 @@ export type Asset={hash:string;bytes:number;parts:number;format:'chunks'|'blob';
 const hashOf=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const syncDirectory=(path:string)=>{const fd=openSync(path,'r');try{fsyncSync(fd);}finally{closeSync(fd);}};
 export const ASSET_BUFFER_MAX_BYTES=512*1024*1024;
+// A small object is exactly one canonical part (or no parts for an empty file).
+export const SMALL_BLOB_FAST_PATH_BYTES=FILE_PART_BYTES;
+const SYNC_UPLOAD_GRACE_MS=20*60_000;
 /** Process-local read-pin refcounts keyed by resolved vault directory and asset hash.
  * Protects in-flight read generators/streams from concurrent sweeps (including peer
  * Store instances on the same vault) without issuing SQLite INSERT/DELETE writes or
@@ -56,6 +60,16 @@ export class AssetStore {
   this.store.db.prepare("INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'asset_pin',?,'','{}',1,?,?)").run(id,hash,expires,now,now);
   return ()=>{try{if(this.store.db.isOpen)this.store.db.prepare("DELETE FROM file_control_state WHERE id=? AND kind='asset_pin'").run(id);}catch{}};
  }
+ /** A PUT has no item owner yet. One renewable lease per digest survives
+  * restart, peer sweeps and repeated uploads without touching object mtimes. */
+ protectSyncUpload(hash:string){
+  const now=new Date().toISOString();
+  commitOriginals(this.store.db,()=>{
+   this.store.db.prepare(`INSERT INTO file_control_state(id,item_id,kind,revision,created_at,updated_at)
+     VALUES(?,?,'asset_pin',?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at`)
+    .run('sync-upload:'+hash,hash,String(Date.now()+SYNC_UPLOAD_GRACE_MS),now,now);
+  });
+ }
  private holdRead(hash:string){
   let scoped=activeReadPins.get(this.pinScope);
   if(!scoped){scoped=new Map();activeReadPins.set(this.pinScope,scoped);}
@@ -77,9 +91,67 @@ export class AssetStore {
   return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(hash,now));
  }
  put(bytes:Buffer){return this.putParts([bytes],bytes.length);}
+ /** Verify the caller's original once. The returned handle owns a GC pin
+  * until its caller commits a reference or hands off to a sync lease. */
+ putSmall(bytes:Buffer,expectedHash?:string,mime='application/octet-stream',signal?:AbortSignal){
+  return this.prepareSmall(bytes,expectedHash,mime).install(signal);
+ }
+ /** Inline captures own the decoded buffer. Delay installation until after
+  * validation and deduplication without ever accepting an unchecked hash. */
+ prepareSmall(bytes:Buffer,expectedHash?:string,mime='application/octet-stream'){
+  if(bytes.length>SMALL_BLOB_FAST_PATH_BYTES)throw new StoreError('Asset exceeds one part',413);
+  // Keep a private snapshot across async fsyncs: the caller may reuse its buffer.
+  const original=Buffer.from(bytes),hash=hashOf(original);
+  if(expectedHash!==undefined&&hash!==expectedHash)throw new StoreError('Blob checksum does not match the URL digest',400);
+  return {hash,install:(signal?:AbortSignal)=>this.serialize(hash,()=>this.installSmall(hash,original,mime,signal))};
+ }
+ private async installSmall(hash:string,bytes:Buffer,mime:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
+  const db=this.store.db;
+  if(db.isTransaction)throw new StoreError('Asset preparation cannot run inside a transaction',409);
+  const release=this.hold(hash);
+  try{
+   const size=bytes.length,parts=size?1:0;
+   const old=db.prepare('SELECT hash,bytes,parts,format,mime,metadata_json FROM assets WHERE hash=?').get(hash) as Asset|undefined;
+   const directory=join(this.directory,hash),path=old?.format==='blob'?join(this.store.directory,'blobs',hash):join(directory,'0');
+   if(old){
+    if(old.bytes!==size||old.parts!==parts||!['chunks','blob'].includes(old.format))throw new StoreError('Asset metadata conflict',409);
+    if(old.format==='chunks'){
+     const checksums=this.parsePartChecksums(old);
+     if(!Array.isArray(checksums)||checksums.length!==parts||parts&&checksums[0]!==hash)throw new StoreError('Asset checksum mismatch',500);
+    }
+   }
+   if(parts&&contentFileExists(path)){
+    // Equality with the verified input also verifies the on-disk digest.
+    if(statSync(path+'.plain').size!==size||!readContentFile(path).equals(bytes))throw new StoreError('Asset checksum mismatch',500);
+   }else if(old&&parts)throw new StoreError('Asset content unavailable',500);
+   else if(!old){
+    privateDirectory(directory);
+    // Private temp file, fsync, atomic rename and parent fsync. Also
+    // persist the new hash directory entry before publishing the asset.
+    if(parts)await writeContentFileAsync(path,bytes);
+    const root=await open(this.directory,'r');
+    try{await root.sync();}finally{await root.close();}
+   }
+   signal?.throwIfAborted();
+   if(!old)db.prepare(`INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at)
+     VALUES(?,?,?,'chunks',?,?,?) ON CONFLICT(hash) DO NOTHING`)
+    .run(hash,size,parts,mime,JSON.stringify({partChecksums:parts?[hash]:[]}),new Date().toISOString());
+   return {hash,bytes:size,duplicate:Boolean(old),release};
+  }catch(error){
+   release();
+   if(['ENOSPC','EDQUOT'].includes((error as NodeJS.ErrnoException).code??''))throw new StoreError('Asset storage is full',507,{cause:error});
+   throw error;
+  }
+ }
+ /** Serialize by digest across both admission paths, including concurrent PUTs. */
+ private async serialize<T>(key:string,work:()=>Promise<T>):Promise<T>{
+  const prior=this.uploads.get(key)??Promise.resolve(),next=prior.catch(()=>{}).then(work);
+  this.uploads.set(key,next);
+  try{return await next;}finally{if(this.uploads.get(key)===next)this.uploads.delete(key);}
+ }
  async putUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal,options?:{preserveExisting:boolean}):Promise<Asset & {release:()=>void}>{
-  const key=expectedHash??directory,prior=this.uploads.get(key)??Promise.resolve(),next=prior.catch(()=>{}).then(()=>this.prepareUpload(directory,parts,expectedBytes,expectedHash,signal,options?.preserveExisting));
-  this.uploads.set(key,next);try{return await next;}finally{if(this.uploads.get(key)===next)this.uploads.delete(key);}
+  return this.serialize(expectedHash??directory,()=>this.prepareUpload(directory,parts,expectedBytes,expectedHash,signal,options?.preserveExisting));
  }
  private async prepareUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal,preserveExisting=false):Promise<Asset & {release:()=>void}>{
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<0||expectedBytes>FILE_MAX_BYTES||expectedHash!==undefined&&!/^[a-f0-9]{64}$/.test(expectedHash))throw new StoreError('Invalid asset size or hash',413);
@@ -215,7 +287,20 @@ export class AssetStore {
    for(let part=Math.floor(start/FILE_PART_BYTES);part<=Math.floor(end/FILE_PART_BYTES);part++){const bytes=await this.partAsync(asset,part,checksums);yield bytes.subarray(Math.max(0,start-part*FILE_PART_BYTES),Math.min(bytes.length,end-part*FILE_PART_BYTES+1));}
   }finally{release();}
  }
- read(hash:string){const asset=this.get(hash);if(asset.bytes>ASSET_BUFFER_MAX_BYTES)throw new StoreError('Asset exceeds the in-memory read budget; use the original stream',413);const bytes=Buffer.concat([...this.bytes(hash)],asset.bytes);if(hashOf(bytes)!==hash)throw new StoreError('Asset checksum mismatch',500);return bytes;}
+ read(hash:string){
+  const asset=this.get(hash);
+  if(asset.bytes>ASSET_BUFFER_MAX_BYTES)throw new StoreError('Asset exceeds the in-memory read budget; use the original stream',413);
+  if(asset.format==='chunks'&&asset.parts===1){
+   const checksum=this.parsePartChecksums(asset)?.[0];
+   if(checksum!==undefined&&checksum!==hash)throw new StoreError('Asset checksum mismatch',500);
+   const bytes=this.part(asset,0,[hash]);
+   if(bytes.length!==asset.bytes)throw new StoreError('Asset part size mismatch',500);
+   return bytes;
+  }
+  const bytes=Buffer.concat([...this.bytes(hash)],asset.bytes);
+  if(hashOf(bytes)!==hash)throw new StoreError('Asset checksum mismatch',500);
+  return bytes;
+ }
  private liveReferencedHashes():Set<string>{
   const db=this.store.db,tables=new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(r=>r.name));
   const queries:string[]=[];

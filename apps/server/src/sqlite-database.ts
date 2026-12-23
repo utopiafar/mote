@@ -6,6 +6,25 @@ const MAX_CACHED_SQL_LENGTH=8192;
 const SCHEMA_DDL_PATTERN=/\b(?:CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM)\b/i;
 const TX_CONTROL_PATTERN=/\b(?:COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
 
+/** Sync the WAL once per original receipt transaction. Keep NORMAL for
+ * independent background writes. No asynchronous work may hold this lock. */
+export function commitOriginals(db:DatabaseSync,write:()=>void):void{
+ const prior=Number(db.prepare('PRAGMA synchronous').get()!.synchronous);
+ if(prior<2)db.exec('PRAGMA synchronous=FULL');
+ try{
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   write();
+   db.exec('COMMIT');
+  }catch(error){
+   if(db.isTransaction)db.exec('ROLLBACK');
+   throw error;
+  }
+ }finally{
+  if(prior<2)db.exec('PRAGMA synchronous='+prior);
+ }
+}
+
 export interface DatabaseTransactionObserver {
  onSavepoint?(name:string):void;
  onRollbackTo?(name:string):void;

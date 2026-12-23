@@ -570,6 +570,7 @@ test('raw UI tree ingress publishes structured output without bypassing unified 
   t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});
   const id=randomUUID();
   await store.ingest({id,deviceId:'generated-android',deviceName:'Generated Phone',platform:'android',source:'screen',capturedAt:'2026-12-19T04:00:00Z',durationMs:0,appId:'com.zhihu.android',appName:'Zhihu',ocrText:'Generated raw tree text',privacy:{excluded:false,redacted:false,mode:'local'},metadata:{version:1,observedAt:'2026-12-19T04:00:00Z',collector:{method:'accessibility'},screenWidth:1080,screenHeight:2400,appVersionName:'10.0',appVersionCode:1000,activityName:'fixture.ArticleActivity',rawUiTree:{children:[{viewId:'title',text:'Generated raw tree article'},{viewId:'author',text:'Generated Author'},{viewId:'content',text:'Generated raw UI article body with enough detail for deterministic extraction.'},{viewId:'url',text:'https://example.com/raw-tree'}]}}});
+  await store.flushLayoutOutputsAsync();
   const fact=new FactStreamReader(store).query({appIds:['com.zhihu.android']})[0]!;
   assert.equal(fact.structuredKind,'content_view');
   assert.equal(fact.pageKind,'qa');

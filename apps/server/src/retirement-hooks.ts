@@ -321,69 +321,64 @@ export function recordSupersedeChange(db:DatabaseSync,ids:string|readonly string
   }
 }
 
-/** Explicit replacement for `captures_context_insert`, `context_observation_insert`,
- * `perception_ingest`, and `image_capture_intake` triggers. */
+export type CaptureInsert={
+  id:string;device_id:string;blob_hash:string|null;mime:string|null;fingerprint:string;
+  observation_key:string|null;source:string;appId:string;platform:string;
+};
+
+/** Recovery callers may have only an ID. Normal intake supplies these fields
+ * directly from the validated original, including the computed group key. */
 export function onCaptureInserted(db:DatabaseSync,captureId:string):void{
-  onCapturesInserted(db,[captureId]);
+  const row=db.prepare(`SELECT id,device_id,asset_hash AS blob_hash,mime,fingerprint,observation_key,
+    capture_source AS source,json_extract(payload_json,'$.appId') AS appId,
+    coalesce(json_extract(payload_json,'$.platform'),platform) AS platform
+    FROM items WHERE fingerprint IS NOT NULL AND id=?`).get(captureId) as CaptureInsert|undefined;
+  if(row)onCapturesInserted(db,[row]);
 }
 
-/** Batch variant of `onCaptureInserted` for ingest transactions. Fresh inserts
- * already store JS-computed context columns, so the per-item recompute UPDATE is
- * skipped; context artifact cleanup runs once per unique observation key and
- * pipeline queue intake runs per item. */
-export function onCapturesInserted(db:DatabaseSync,captureIds:readonly string[]):void{
-  if(!hasTable(db,'items')||!captureIds.length)return;
-  const hasObs=hasColumn(db,'items','observation_key');
-  const placeholders=captureIds.map(()=>'?').join(',');
-  const rows=db.prepare(
-    `SELECT id,device_id,asset_hash AS blob_hash,mime,fingerprint,payload_json AS json,${hasObs?'observation_key':'NULL AS observation_key'} FROM items WHERE fingerprint IS NOT NULL AND id IN (${placeholders})`,
-  ).all(...captureIds) as {id:string;device_id:string;blob_hash:string|null;mime:string|null;fingerprint:string;json:string;observation_key:string|null}[];
+/** Invalidate the affected groups and commit durable processing intents in
+ * the same transaction as the originals. A failed intent must fail the ACK. */
+export function onCapturesInserted(db:DatabaseSync,rows:readonly CaptureInsert[]):void{
   if(!rows.length)return;
   const dirtyKeys=[...new Set(rows.map(row=>row.observation_key).filter((key):key is string=>typeof key==='string'&&key.length>0))];
   for(const key of dirtyKeys)deleteContextArtifactsByGroup(db,key);
   if(dirtyKeys.length)markContextGroupDirty(db,dirtyKeys);
-  if(!hasTable(db,'pipeline_work_queue'))return;
   const nowSec=Math.floor(Date.now()/1000)*1000;
   const nowIso=new Date().toISOString();
   for(const row of rows){
     if(!row.blob_hash)continue;
-    const parsed=(()=>{try{return JSON.parse(row.json) as {source?:string;appId?:string;platform?:string};}catch{return {};}})();
-    if(parsed.source==='screen'){
+    if(row.source==='screen'){
       db.prepare(
-        `INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-         VALUES(?,?,'perception_job','ocr','waiting',json_object('error',NULL,'attempts',0,'available_at',0,'requested',0,'auto_eligible',1,'created_at',?),1,?,?)`,
+        `INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+         VALUES(?,?,'perception_job','ocr','waiting',json_object('error',NULL,'attempts',0,'available_at',0,'requested',0,'auto_eligible',1,'created_at',?),1,?,?) ON CONFLICT(id) DO NOTHING`,
       ).run(`pjob:${row.id}:ocr`,row.id,nowSec,String(nowSec).padStart(16,'0'),nowIso);
     }
-    try{
-      db.prepare(
-        `INSERT OR IGNORE INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-         VALUES('img_in:'||?,?, 'image_input','screen:'||mote_image_device_hash(?),?,
-          json_object(
-           'capture_id',?,'adapter','mote.capture-image','source_id','screen:'||mote_image_device_hash(?),
-           'hash',?,'mime',?,'revision',?,'override_id',NULL,
-           'app_id',?,'platform',?,
-           'screen_mode',mote_screen_image_mode((SELECT value FROM runtime_state WHERE key='capture-policy-effective'),?,?),
-           'auto_eligible',1,'generation',0,'reuse_allowed',1,
-           'understanding_enabled',CASE
-            WHEN mote_screen_image_mode((SELECT value FROM runtime_state WHERE key='capture-policy-effective'),?,?)='ocr_and_vlm'
-            THEN coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM runtime_state WHERE key='perception-effective'),1)
-            ELSE 0
-           END,
-           'semantic_withdrawn',0,
-           'policy_json',mote_image_policy((SELECT value FROM runtime_state WHERE key='image-file-policy-effective'),'screen:'||mote_image_device_hash(?),?,NULL),
-           'created_at',?
-          ),1,?,?)`,
-      ).run(
-        row.id,row.id,row.device_id,row.blob_hash,
-        row.id,row.device_id,row.blob_hash,row.mime,row.fingerprint,
-        parsed.appId??'',parsed.platform??'',
-        parsed.platform??'',parsed.appId??'',
-        parsed.platform??'',parsed.appId??'',
-        row.device_id,row.mime,nowSec,nowIso,nowIso,
-      );
-    }catch{
-      // Lightweight DBs without image UDFs skip image intake silently.
-    }
+    db.prepare(
+      `INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+       VALUES('img_in:'||?,?, 'image_input','screen:'||mote_image_device_hash(?),?,
+        json_object(
+         'capture_id',?,'adapter','mote.capture-image','source_id','screen:'||mote_image_device_hash(?),
+         'hash',?,'mime',?,'revision',?,'override_id',NULL,
+         'app_id',?,'platform',?,
+         'screen_mode',mote_screen_image_mode((SELECT value FROM runtime_state WHERE key='capture-policy-effective'),?,?),
+         'auto_eligible',1,'generation',0,'reuse_allowed',1,
+         'understanding_enabled',CASE
+          WHEN mote_screen_image_mode((SELECT value FROM runtime_state WHERE key='capture-policy-effective'),?,?)='ocr_and_vlm'
+          THEN coalesce((SELECT json_extract(value,'$.understandingEnabled') FROM runtime_state WHERE key='perception-effective'),1)
+          ELSE 0
+         END,
+         'semantic_withdrawn',0,
+         'policy_json',mote_image_policy((SELECT value FROM runtime_state WHERE key='image-file-policy-effective'),'screen:'||mote_image_device_hash(?),?,NULL),
+         'created_at',?
+        ),1,?,?) ON CONFLICT(id) DO NOTHING`,
+    ).run(
+      row.id,row.id,row.device_id,row.blob_hash,
+      row.id,row.device_id,row.blob_hash,row.mime,row.fingerprint,
+      row.appId??'',row.platform??'',
+      row.platform??'',row.appId??'',
+      row.platform??'',row.appId??'',
+      row.device_id,row.mime,nowSec,nowIso,nowIso,
+    );
   }
 }
 
