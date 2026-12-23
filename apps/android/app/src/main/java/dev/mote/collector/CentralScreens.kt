@@ -532,7 +532,7 @@ internal class CentralScreens(val ui: CentralContent, val body: LinearLayout, pr
             filters = arrayOf(InputFilter.LengthFilter(200))
             hint = MoteI18n.text("搜索聊天")
         })
-        MoteDialogBuilder(ui).setTitle(MoteI18n.text("搜索聊天")).setView(input)
+        MoteDialogBuilder(ui).setField(input).setTitle(MoteI18n.text("搜索聊天"))
             .setNegativeButton(MoteI18n.text("取消"), null)
             .setPositiveButton(MoteI18n.text("搜索")) { _, _ ->
                 val term = input.text.toString().trim()

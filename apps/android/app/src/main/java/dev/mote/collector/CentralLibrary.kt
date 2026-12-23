@@ -7,11 +7,8 @@ import dev.mote.collector.ui.MoteComponents
 import dev.mote.collector.ui.MoteGlyph
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 /** Explicit API schemas choose views; titles and captured text never choose actions. */
 internal class CentralLibrary(private val screens: CentralScreens) {
@@ -99,8 +96,8 @@ internal class CentralLibrary(private val screens: CentralScreens) {
             val render: (JSONObject, LinearLayout) -> Unit = { row, card ->
                 val type = descriptor.type(row.optString("kind"), row.optInt("schemaVersion"))
                 ui.text(row.getString("title"), NativeFontRole.ROW, card)
-                ui.text(type?.let { MoteI18n.text(it.label) } ?: row.optString("kind"), parent = card)
-                ui.text(row.optJSONObject("coverage")?.optString("state").orEmpty(), parent = card)
+                ui.text(type?.let { MoteI18n.text(it.label) } ?: NativeOriginalDetail.materialKind(row.optString("kind")), parent = card)
+                ui.text(coverageLabel(row), parent = card)
                 ui.button(MoteI18n.text("查看原文"), parent = card) { material(row.getString("id"), row.getString("revision")) }.tag = "material-open:" + row.getString("id")
             }
             renderPage(path, target, null, result, render)
@@ -197,7 +194,8 @@ internal class CentralLibrary(private val screens: CentralScreens) {
                 }
             }
         } else paged("/api/materials?limit=20", ui.card()) { row, card ->
-            ui.text(row.optString("title"), NativeFontRole.ROW, card); ui.text(row.optString("kind") + " · " + row.optJSONObject("coverage")?.optString("state"), parent = card)
+            ui.text(row.optString("title"), NativeFontRole.ROW, card)
+            ui.text(listOf(NativeOriginalDetail.materialKind(row.optString("kind")), coverageLabel(row)).filter(String::isNotBlank).joinToString(" · "), parent = card)
             ui.button(MoteI18n.text("查看原文"), parent = card) { material(row.getString("id"), row.getString("revision")) }.tag="material-open:"+row.getString("id")
         }
     }
@@ -339,10 +337,7 @@ internal class CentralLibrary(private val screens: CentralScreens) {
             val value = api.get(path + "/read?offset=$offset&length=4000" + (revision?.let { "&revision=" + enc(it) } ?: ""))
             val item = value.getJSONObject("material")
             val current = api.get(path)
-            val projected = if (hasSourceView(item)) {
-                api.get(path + "/source-view?revision=" + enc(item.getString("revision")) + "&block=$sourceBlock&offset=$sourceOffset")
-                    .also { check(it.getJSONObject("material").getString("ref") == item.getString("ref")) }
-            } else null
+            val projected = MaterialViewCursor(sourceBlock, sourceOffset).read(api, path, item)
             Triple(value, current, projected)
         }) { (value, current, projected) ->
             body.removeAllViews(); screens.setBack { screens.refresh() }
@@ -458,16 +453,6 @@ internal class CentralLibrary(private val screens: CentralScreens) {
         }
     }
 
-    private fun hasSourceView(item: JSONObject): Boolean {
-        val version = item.optInt("schemaVersion")
-        return when (item.optString("kind")) {
-            "mote.capture-event", "mote.screen-segment", "mote.ui-page-object", "mote.state-series" -> version == 1
-            "mote.notification" -> version == 2
-            "mote.calendar", "mote.file", "mote.event", "mote.message", "mote.metric", "mote.memory" -> version in 1..2
-            else -> false
-        }
-    }
-
     private fun renderSourceMaterial(items: JSONArray, archived: Boolean, returnToMaterial: () -> Unit) {
         for (index in 0 until items.length()) {
             val item = items.getJSONObject(index)
@@ -498,7 +483,8 @@ internal class CentralLibrary(private val screens: CentralScreens) {
         ui.button(MoteI18n.text("搜索")) { query = search.text.toString(); screens.refresh() }
         paged("/api/files?limit=30&query=" + enc(query), ui.card()) { row, card ->
             ui.text(row.getJSONObject("item").optString("title"), NativeFontRole.SECTION, card)
-            ui.text(row.optJSONObject("job")?.optString("state").orEmpty(), parent = card)
+            val job = row.optJSONObject("job")
+            ui.text(processingState(job?.optString("state").orEmpty(), job?.optString("error").orEmpty(), job == null), parent = card)
             ui.button(MoteI18n.text("查看详情"), parent = card) { file(row.getString("captureId")) }.tag = "archive-file:" + row.getString("captureId")
         }
         ui.button(MoteI18n.text("处理设置")) { CentralAdmin(screens).fileSettings() }
@@ -607,6 +593,15 @@ internal class CentralLibrary(private val screens: CentralScreens) {
             }
         }
     }
+    private fun coverageLabel(row: JSONObject): String = when (val state = row.optJSONObject("coverage")?.optString("state").orEmpty()) {
+        "complete" -> MoteI18n.text("已完成")
+        "partial" -> MoteI18n.text("部分可用")
+        "pending" -> MoteI18n.text("待处理")
+        "ready" -> MoteI18n.text("已就绪")
+        "failed" -> MoteI18n.text("失败")
+        else -> processingState(state)
+    }
+
     private fun processingState(state: String, reason: String = "", notScheduled: Boolean = false): String {
         val key = CentralProcessingPresentation.stateKey(state, reason, notScheduled) ?: when (state) {
             "waiting" -> "等待处理"
@@ -614,6 +609,7 @@ internal class CentralLibrary(private val screens: CentralScreens) {
             "blocked" -> "受阻"
             "failed" -> "处理失败"
             "succeeded" -> "已完成"
+            "superseded" -> "已由新版本替代"
             "cancelled" -> "已取消"
             "skipped" -> "已跳过"
             "stale" -> "来源变化待重验"
@@ -1084,8 +1080,7 @@ internal class CentralLibrary(private val screens: CentralScreens) {
         screens.showOriginalDetail(detail())
     }
     /** The time the phone reader shows for the same record. */
-    private fun readerTime(value: String): String =
-        runCatching { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.MEDIUM).withLocale(MoteI18n.locale()).withZone(ZoneId.systemDefault()).format(Instant.parse(value)) }.getOrDefault(value)
+    private fun readerTime(value: String): String = localDisplayTime(value)
     fun paged(path: String, target: LinearLayout, cursor: String? = null, render: (JSONObject, LinearLayout) -> Unit) {
         refreshList = { if (target.parent != null) paged(path, target, cursor, render) }
         val api = client

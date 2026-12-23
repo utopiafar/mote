@@ -11,6 +11,30 @@ import org.json.JSONObject
 internal object CentralNativeBridgeContract {
     const val BUNDLED_ASSET_PREFIX = "mote-web"
 
+    /** Match the embed preference read by boot.ts and update the mounted theme
+     * without reloading a plugin's form, scroll state or navigation history. */
+    fun embedThemeScript(dark: Boolean, theme: NativeThemeSnapshot): String {
+        val scheme = if (dark) "dark" else "light"
+        val colors = theme.schemes[scheme].orEmpty().filterValues { it.startsWith("#") }
+        return """
+            (() => {
+              const root = document.documentElement;
+              if (!root || !['mobile', 'shell'].includes(root.dataset.embed)) return;
+              const scheme = '${scheme}';
+              try { sessionStorage.setItem('mote.embed.theme', scheme); } catch (_) {}
+              if (root.dataset.colorScheme === scheme || root.dataset.uiTheme !== ${JSONObject.quote(theme.identity.id)}) return;
+              const colors = ${JSONObject(colors)};
+              if (!colors.background) return;
+              for (const [key, value] of Object.entries(colors)) root.style.setProperty('--mote-' + key, value);
+              root.dataset.colorScheme = scheme;
+              root.style.colorScheme = scheme;
+              root.style.backgroundColor = colors.background;
+              const meta = document.querySelector('meta[name="theme-color"]');
+              if (meta) meta.content = colors.background;
+            })();
+        """.trimIndent()
+    }
+
     fun authJson(baseUrl: String, token: String, serverExpiresAt: Long): String {
         val normalized = baseUrl.trim().trimEnd('/')
         if (normalized.isBlank() || token.isBlank()) return "null"

@@ -10,6 +10,13 @@ import dev.mote.collector.ui.MoteGlyph
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** A worker can finish after the manual sync request has returned. Observe
+ * queue invalidations and the asynchronously recomputed counts separately. */
+internal fun LocalStateSnapshot.queueChangedSince(previous: LocalStateSnapshot): Boolean =
+    revision.records != previous.revision.records || revision.sources != previous.revision.sources ||
+        active?.pending != previous.active?.pending || active?.blocked != previous.active?.blocked ||
+        sourcePending != previous.sourcePending || sourceIssues != previous.sourceIssues
+
 class SyncQueueActivity : MoteActivity() {
     private val task by lazy { UiTask(this) }
     private val actionTask by lazy { UiTask(this) }
@@ -21,6 +28,7 @@ class SyncQueueActivity : MoteActivity() {
     private lateinit var pauseSend: Button
     private lateinit var sendNow: Button
     private var localStateJob: kotlinx.coroutines.Job? = null
+    private var lastQueueState: LocalStateSnapshot? = null
     private lateinit var summary: TextView
     private lateinit var rows: LinearLayout
     private lateinit var next: Button
@@ -41,7 +49,16 @@ class SyncQueueActivity : MoteActivity() {
     private lateinit var speed: TextView
     private val speedHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val speedTick = object : Runnable { override fun run() { if (::speed.isInitialized) speed.text = MoteI18n.text("上传速率") + " · " + UploadMeter.label(); speedHandler.postDelayed(this, 1000) } }
-    override fun onResume() { super.onResume(); speedHandler.post(speedTick); localStateJob = observeLocalState { refreshSendState(it) } }
+    override fun onResume() {
+        super.onResume()
+        speedHandler.post(speedTick)
+        localStateJob = observeLocalState { state ->
+            val previous = lastQueueState
+            lastQueueState = state
+            refreshSendState(state)
+            if (previous != null && state.queueChangedSince(previous) && categories.adapter != null) load()
+        }
+    }
     override fun onPause() { localStateJob?.cancel(); localStateJob = null; speedHandler.removeCallbacks(speedTick); super.onPause() }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state); window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -57,7 +74,7 @@ class SyncQueueActivity : MoteActivity() {
         val tabs = LinearLayout(this).also(body::addView)
         currentTab = Button(this).apply { text = MoteI18n.text("当前任务"); tag = "sync-current-tab"; setOnClickListener { selectTab(false) } }
         historyTab = Button(this).apply { text = MoteI18n.text("上传历史"); tag = "sync-history-tab"; setOnClickListener { selectTab(true) } }
-        tabs.addView(currentTab, LinearLayout.LayoutParams(-2, -2))
+        tabs.addView(currentTab, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = moteDp(MoteTheme.spaceInline) })
         tabs.addView(historyTab, LinearLayout.LayoutParams(-2, -2))
         filters = SecondaryUi.disclosure(body, MoteI18n.text("来源筛选与传输详情"), "sync-filters", intent.hasExtra("sourceId"))
         summary = TextView(this).also(body::addView)
@@ -197,6 +214,12 @@ class SyncQueueActivity : MoteActivity() {
             if (history) { refreshPending = false; load(); return@start }
             result.onSuccess { (page, reason) ->
                 val total = page.getInt("total")
+                if (offset > 0 && offset >= total) {
+                    offset = (total - 1).coerceAtLeast(0) / pageSize * pageSize
+                    refreshPending = false
+                    load()
+                    return@start
+                }
                 summary.text = MoteI18n.text("共 {0} 条 · 第 {1} 页", total, offset / pageSize + 1)
                 summary.visibility = if (total > pageSize || offset > 0) android.view.View.VISIBLE else android.view.View.GONE
                 previous.isEnabled = offset > 0; next.isEnabled = offset + pageSize < total

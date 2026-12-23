@@ -250,7 +250,9 @@ internal class MoteTabBar(private val activity: Activity, private val onSelect: 
             setOnClickListener { onSelect(item) }
             val iconFrame = FrameLayout(activity)
             iconFrame.addView(icon, FrameLayout.LayoutParams(activity.moteDp(23), activity.moteDp(23), Gravity.CENTER))
-            iconFrame.addView(badge, FrameLayout.LayoutParams(-2, activity.moteDp(18), Gravity.TOP or Gravity.END))
+            iconFrame.addView(badge, FrameLayout.LayoutParams(-2, activity.moteDp(18), Gravity.TOP or Gravity.END).apply {
+                topMargin = activity.moteDp(2); marginEnd = activity.moteDp(4)
+            })
             addView(iconFrame, LayoutParams(-1, activity.moteDp(26)))
             addView(label, LayoutParams(-1, -2).apply { topMargin = activity.moteDp(2) })
             addView(dot, LayoutParams(activity.moteDp(8), activity.moteDp(8)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = activity.moteDp(2) })

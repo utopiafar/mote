@@ -262,7 +262,8 @@ internal object MoteComponents {
                 view.background = MoteUi.shape(context, NativeColorRole.FILL, NativeRadiusRole.PILL, false)
             }
         }
-        addView(visual, FrameLayout.LayoutParams(-2, context.moteDp(32)).apply { gravity = Gravity.CENTER_VERTICAL })
+        visual.minimumHeight = context.moteDp(32)
+        addView(visual, FrameLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_VERTICAL })
     }
 
     /** Inner items are capsule buttons; the frame radius is the button radius + gap. */
@@ -298,21 +299,23 @@ internal object MoteComponents {
 
     enum class MoteBannerTone { NEUTRAL, AMBER }
 
-    /** Capsule banner; the optional action is a capsule button too. */
+    /** Rounded status banner; the optional action is a capsule button. */
     fun banner(context: Context, icon: MoteGlyph?, text: String, tone: MoteBannerTone = MoteBannerTone.NEUTRAL,
                actionLabel: String? = null, onAction: (View) -> Unit = {}): View = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; isBaselineAligned = false
         minimumHeight = context.moteDp(MoteTheme.controlHeight) + context.moteDp(12)
-        setPadding(context.moteDp(16), context.moteDp(6), context.moteDp(6), context.moteDp(6))
+        setPadding(context.moteDp(16), context.moteDp(10), context.moteDp(10), context.moteDp(10))
         bind(this, "banner") {
-            it.background = if (tone == MoteBannerTone.AMBER) MoteUi.shape(context, NativeColorRole.WARNING_TINT, NativeRadiusRole.PILL, false)
-                else MoteUi.shape(context, NativeColorRole.SURFACE, NativeRadiusRole.PILL, true, NativeColorRole.HAIR)
+            it.background = if (tone == MoteBannerTone.AMBER) MoteUi.shape(context, NativeColorRole.WARNING_TINT, NativeRadiusRole.CONTAINER, false)
+                else MoteUi.shape(context, NativeColorRole.SURFACE, NativeRadiusRole.CONTAINER, true, NativeColorRole.HAIR)
         }
         icon?.let { addView(MoteComponents.icon(context, it, if (tone == MoteBannerTone.AMBER) NativeColorRole.WARNING else NativeColorRole.MUTED),
             LinearLayout.LayoutParams(-2, -2).apply { marginEnd = context.moteDp(10) }) }
         addView(TextView(context).apply {
-            this.text = text; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            // The action takes its intrinsic width. Let status and retry instructions wrap beside it.
+            this.text = text
             MoteUi.type(this, NativeFontRole.BODY); MoteUi.textColor(this, NativeColorRole.INK)
+            setLineSpacing(0f, 1.25f)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         actionLabel?.let { label ->
             addView(button(context, label, MoteUi.ButtonRole.SECONDARY, onAction), LinearLayout.LayoutParams(-2, -2).apply { marginStart = context.moteDp(8) })

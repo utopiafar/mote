@@ -957,7 +957,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             setText(query.search)
             hint = MoteI18n.text("搜索动态")
         })
-        dialog = MoteDialogBuilder(activity).setTitle(MoteI18n.text("搜索动态")).setView(field)
+        dialog = MoteDialogBuilder(activity).setField(field).setTitle(MoteI18n.text("搜索动态"))
             .setNegativeButton(MoteI18n.text("取消"), null)
             .setPositiveButton(MoteI18n.text("搜索")) { _, _ ->
                 if (valid() && !task.busy) select(query.copy(search = field.text.toString().trim()))
@@ -1079,7 +1079,7 @@ private class AssistantFeedPage(screen: CentralScreens, parent: ViewGroup, owner
             rotation = if (expanded) 180f else 0f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        addRow(row(title, day.preview, MoteGlyph.PHONE, trailing = indicator) {
+        addRow(row(title, day.preview, MoteGlyph.PHONE, trailing = indicator, unread = false) {
             expansion[date] = !expanded
             render()
         }.apply {

@@ -72,6 +72,95 @@ class AndroidUxRetentionTest {
         await("mounted $name") { activity.uxText("$name 1") != null && activity.uxPull().isEnabled }
     }
 
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun narrowBannerWrapsAndSearchFieldHasPanelInsets() {
+        val message = "A pending task needs more information. ".repeat(4)
+        val banner = dev.mote.collector.ui.MoteComponents.banner(activity, null, message, actionLabel = "Retry")
+        val width = activity.moteDp(320)
+        banner.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        banner.layout(0, 0, width, banner.measuredHeight)
+        val text = banner.uxViews().filterIsInstance<android.widget.TextView>().first { it.text.toString() == message }
+        assertTrue("Body must wrap, measured width = ${text.width}", text.lineCount > 1)
+        assertEquals(0, (0 until text.lineCount).sumOf { text.layout.getEllipsisCount(it) })
+        assertEquals(message.length, text.layout.getLineEnd(text.lineCount - 1))
+        assertTrue(text.height >= text.layout.height)
+        val field = EditText(activity)
+        val dialog = MoteDialogBuilder(activity).setField(field).show()
+        try {
+            val panel = field.parent as View
+            assertEquals(activity.moteDp(20), panel.paddingLeft)
+            assertEquals(panel.paddingLeft, panel.paddingRight)
+        } finally { dialog.dismiss() }
+    }
+
+    @Test fun logDetailIsProtectedAndDismissedWhenItsPageIsDestroyed() {
+        SupportEvents.runtime(app).screenshotFailure(12345)
+        val viewer = Robolectric.buildActivity(LogViewerActivity::class.java).setup()
+        val dialog = try {
+            val root = viewer.get().window.decorView
+            fun label() = root.uxViews().filterIsInstance<android.widget.TextView>()
+                .firstOrNull { it.isShown && it.text.toString().endsWith("errorCode=12345") }
+            await("generated log entry") { label() != null }
+            val row = generateSequence<View>(requireNotNull(label())) { it.parent as? View }.first { it.hasOnClickListeners() }
+            assertTrue(row.performClick())
+            requireNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog()).also {
+                assertTrue(it.isShowing)
+                assertTrue(it.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            }
+        } finally {
+            viewer.pause().stop().destroy()
+        }
+        assertFalse(dialog.isShowing)
+    }
+
+    @Test fun newestAnswerScrollUsesActualContentBoundsEvenWithTheBottomSentinel() {
+        val scroll = android.widget.ScrollView(activity).apply {
+            setPadding(0, 10, 0, 20)
+            // ScrollView measures its child with an unconstrained height.
+            addView(View(activity).apply { minimumHeight = 2400 }, android.widget.FrameLayout.LayoutParams(-1, -2))
+            measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(700, View.MeasureSpec.EXACTLY))
+            layout(0, 0, 400, 700)
+        }
+        assertEquals(2400, scroll.getChildAt(0).height)
+        scroll.restoreBoundedScroll(Int.MAX_VALUE)
+        assertEquals(1730, scroll.scrollY)
+        scroll.restoreBoundedScroll(210)
+        assertEquals(210, scroll.scrollY)
+        scroll.restoreBoundedScroll(-1)
+        assertEquals(0, scroll.scrollY)
+        scroll.removeAllViews()
+        scroll.restoreBoundedScroll(Int.MAX_VALUE)
+        assertEquals(0, scroll.scrollY)
+    }
+
+    @Test fun secondaryTabsKeepTouchSizeAndReportOnlyTheChosenAction() {
+        val choices = mutableListOf<String>()
+        val tabs = NativeSectionTabs(activity, listOf("one" to "A", "two" to "B"), "audit", { choices += it })
+        tabs.select("one")
+        val second = tabs.getChildAt(1)
+        tabs.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        assertTrue(second.measuredHeight >= activity.moteDp(MoteTheme.controlHeight))
+        assertTrue(second.measuredWidth >= activity.moteDp(MoteTheme.controlHeight))
+        assertTrue(second.background is android.graphics.drawable.RippleDrawable)
+        assertTrue(second.performClick())
+        assertEquals(listOf("two"), choices)
+        assertTrue(tabs.getChildAt(0).isSelected)
+    }
+
+    @Test fun stylingTheWholePagePreservesTheCompactActionAndItsTouchTarget() {
+        val frame = dev.mote.collector.ui.MoteComponents.smallButton(activity, "Send") as android.widget.FrameLayout
+        val label = frame.getChildAt(0) as android.widget.Button
+        MoteUi.styleTree(frame)
+        frame.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        assertTrue(frame.measuredHeight >= activity.moteDp(48))
+        assertTrue(label.measuredHeight >= activity.moteDp(32))
+        assertEquals(0, label.paddingTop + label.paddingBottom)
+        assertFalse(label.isClickable)
+        assertTrue(frame.isClickable)
+    }
+
     // This checks window policy only. Avoid loading a second native SQLite runtime
     // in the API 34 sandbox shared with the queue's native database tests.
     @SQLiteMode(SQLiteMode.Mode.LEGACY)

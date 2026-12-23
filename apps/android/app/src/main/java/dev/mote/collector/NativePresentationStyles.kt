@@ -29,6 +29,7 @@ internal enum class NativeRadiusRole(val key: String) {
 internal object NativePresentationStyles {
     @Suppress("UNCHECKED_CAST")
     private fun roles(view: View) = view.getTag(R.id.mote_presentation_styles) as? MutableMap<String, (View) -> Unit>
+    fun hasRole(view: View, role: String): Boolean = roles(view)?.containsKey(role) == true
     fun remember(view: View, role: String, apply: (View) -> Unit) {
         // The View owns callbacks that may themselves capture the View or its Activity.
         val registered = roles(view) ?: linkedMapOf<String, (View) -> Unit>().also { view.setTag(R.id.mote_presentation_styles, it) }

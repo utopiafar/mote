@@ -168,6 +168,7 @@ class CaptureRecordsActivity : MoteActivity() {
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; body.addView(list)
         val pages = row(body)
         previousPage = button(pages, MoteI18n.text("上一页")) { if (cursors.size > 1) { cursors.removeAt(cursors.lastIndex); load() } }
+        (previousPage.layoutParams as LinearLayout.LayoutParams).marginEnd = moteDp(MoteTheme.spaceInline)
         nextPage = button(pages, MoteI18n.text("下一页")) { nextCursor?.let { cursors.add(it); load() } }
         body.addView(MoteUi.action(Button(this).apply {
             text = MoteI18n.text("查看记录说明"); setOnClickListener {
@@ -579,9 +580,10 @@ class CaptureRecordsActivity : MoteActivity() {
                     if (direct) body.post { (body.parent as? ScrollView)?.scrollTo(0,scrollPosition) }
                     val source = record.optString("source")
                     val isNote = source == "note"
+                    val contextText = if (remote) ActivityWindowPresentation.text(record) else null
                     val centralReader = intent.getBooleanExtra("centralReaderActions",false)
                     if (isNote && !direct) dialog.setTitle(MoteI18n.text("原文"))
-                    val capturedAt = record.getString("capturedAt").let { runCatching { DateTimeFormatter.ofLocalizedDateTime(java.time.format.FormatStyle.MEDIUM, java.time.format.FormatStyle.MEDIUM).withLocale(MoteI18n.locale()).withZone(ZoneId.systemDefault()).format(Instant.parse(it)) }.getOrDefault(it) }
+                    val capturedAt = localDisplayTime(record.getString("capturedAt"))
                     val origin = record.optString("appName").ifBlank { record.optString("appId").ifBlank { if (isNote) MoteI18n.text("记录") else if (source == "media") MoteI18n.text("媒体会话状态") else if (source == "device_event") MoteI18n.text("设备状态") else MoteI18n.text("桌面 / 系统画面") } }
                     val place = if (remote) MoteI18n.text("中央归档") else MoteI18n.text("本机记录")
                     val headline = record.optString("windowTitle").trim().takeIf { it.isNotEmpty() && it != "null" }?.take(80)
@@ -670,7 +672,8 @@ class CaptureRecordsActivity : MoteActivity() {
                             if (!actionCurrent()) return
                             readerSheet?.dismiss()
                             val technical = record.optJSONObject("metadata")?.takeIf { source in SystemEventRules.sources || source == "ui_page" }
-                            readerSheet = NativeOriginalDetail.show(this@CaptureRecordsActivity, NativeOriginalDetail.capture(record), technical?.toString(2)).also { opened ->
+                            val raw = if (contextText != null) record.optString("ocrText") else technical?.toString(2)
+                            readerSheet = NativeOriginalDetail.show(this@CaptureRecordsActivity, NativeOriginalDetail.capture(record), raw).also { opened ->
                                 opened.setOnDismissListener { if (readerSheet === opened) readerSheet = null }
                             }
                         }
@@ -741,7 +744,7 @@ class CaptureRecordsActivity : MoteActivity() {
                         }
                     }
                     if (source in setOf("note", "activity", "ui_page", "message")) {
-                        readable = record.optString("ocrText").ifBlank { if (isNote || source == "message") "" else MoteI18n.text("应用活动 · {0} 毫秒", record.optLong("durationMs")) }
+                        readable = contextText ?: record.optString("ocrText").ifBlank { if (isNote || source == "message") "" else MoteI18n.text("应用活动 · {0} 毫秒", record.optLong("durationMs")) }
                         text(content, readable, if (isNote) MoteTheme.fontSection.toFloat() else MoteTheme.fontBody.toFloat()).apply { setTextIsSelectable(true); if (isNote) setLineSpacing(0f, 1.4f) }
                         record.optString("syncError").takeIf(String::isNotBlank)?.let { text(content, MoteI18n.text("同步需要处理：{0}", it), MoteTheme.fontBody.toFloat()) }
                         if (isNote) {

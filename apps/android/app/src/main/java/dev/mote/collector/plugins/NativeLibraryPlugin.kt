@@ -16,6 +16,7 @@ import dev.mote.collector.CaptureOverview
 import dev.mote.collector.CentralAccess
 import dev.mote.collector.CentralCaptureReader
 import dev.mote.collector.CentralClient
+import dev.mote.collector.MaterialViewCursor
 import dev.mote.collector.CentralFileView
 import dev.mote.collector.CentralFailure
 import dev.mote.collector.CentralLibrary
@@ -535,6 +536,7 @@ internal class LibraryReader(
         val file: JSONObject? = null,
         val fileView: CentralFileView? = null,
         val history: JSONArray? = null,
+        val sourceView: JSONObject? = null,
     )
 
     sealed interface Result
@@ -548,7 +550,7 @@ internal class LibraryReader(
     object MemberUnreadable : MemberResult
     data class MemberFailed(val error: Throwable) : MemberResult
 
-    fun open(request: Request, offset: Int = 0, memberOffset: Int = 0): Result {
+    fun open(request: Request, offset: Int = 0, memberOffset: Int = 0, cursor: MaterialViewCursor? = null): Result {
         if (request.local) return try {
             Available(local(request, offset))
         } catch (error: Throwable) {
@@ -560,7 +562,7 @@ internal class LibraryReader(
         return try {
             val page = when (request.type) {
                 "evidence" -> evidence(client, request, offset)
-                "material" -> material(client, request, offset, memberOffset)
+                "material" -> material(client, request, offset, memberOffset, cursor)
                 else -> original(client, request, offset)
             }
             if (same(selected)) Available(page) else Unreadable
@@ -626,7 +628,7 @@ internal class LibraryReader(
         return LibraryPage(item, item.optString("text"), nextOffset(range), range = range)
     }
 
-    private fun material(client: CentralClient, request: Request, offset: Int, memberOffset: Int): LibraryPage {
+    private fun material(client: CentralClient, request: Request, offset: Int, memberOffset: Int, cursor: MaterialViewCursor?): LibraryPage {
         val path = "/api/materials/" + enc(request.source)
         val revision = enc(request.revision)
         val read = client.get("$path/read?revision=$revision&offset=$offset&length=4000")
@@ -634,7 +636,8 @@ internal class LibraryReader(
         check(item.getString("ref") == "material:${request.source}@${request.revision}") { invalidPinnedVersion() }
         val range = read.getJSONObject("textRange")
         val members = client.get("$path/members?revision=$revision&offset=$memberOffset&limit=20")
-        return LibraryPage(item, read.getString("text"), nextOffset(range), range = range, members = members)
+        return LibraryPage(item, read.getString("text"), nextOffset(range), range = range, members = members,
+            sourceView = cursor?.read(client, path, item))
     }
 
     private fun original(client: CentralClient, request: Request, offset: Int): LibraryPage {

@@ -111,16 +111,26 @@ internal object NativeOriginalDetail {
         else -> "记录"
     })
 
+    /** Only protocol kinds are localized. Titles and names belong to the source. */
+    fun materialKind(kind: String, fallback: String = kind): String = when (kind) {
+        "mote.file" -> MoteI18n.text("文件")
+        "mote.coding-session" -> MoteI18n.text("Coding Agent 会话")
+        "mote.source-item" -> MoteI18n.text("来源资料")
+        "mote.capture-event" -> MoteI18n.text("采集记录")
+        "mote.screen-segment" -> MoteI18n.text("屏幕采集")
+        "mote.ui-page-object" -> MoteI18n.text("页面内容采集")
+        "mote.state-series" -> MoteI18n.text("设备状态")
+        "mote.activity-window" -> MoteI18n.text("应用活动")
+        "mote.note", "mote.event", "mote.calendar", "mote.notification", "mote.message", "mote.metric", "mote.memory" ->
+            sourceLabel(kind.removePrefix("mote."))
+        else -> fallback
+    }
+
     private fun materialSource(item: JSONObject): String {
         val origin = item.optJSONObject("origin") ?: JSONObject()
-        val kind = when (item.optString("kind")) {
-            "mote.file" -> "文件"
-            "mote.coding-session" -> "Coding Agent 会话"
-            "mote.source-item" -> "来源资料"
-            else -> "资料"
-        }
+        val kind = materialKind(item.optString("kind"), MoteI18n.text("资料"))
         val device = string(origin, "deviceId") ?: string(origin, "sourceId").orEmpty()
-        return if (device.isEmpty()) MoteI18n.text(kind) else MoteI18n.text(kind) + " · " + device
+        return if (device.isEmpty()) kind else kind + " · " + device
     }
 
     private fun string(value: JSONObject, key: String): String? =

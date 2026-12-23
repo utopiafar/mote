@@ -634,9 +634,10 @@ internal class CentralMemoryTopics(
     }
     private fun failure(error: Throwable) {
         // A transport outage must not destroy an in-progress owner correction.
-        if ((navigation.selectedMemory != null || catalog != null && body.childCount > 0) && !(error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410))) { ui.notice(error.message ?: MoteI18n.text("操作失败")); return }
+        val message = error.centralReadMessage(MoteI18n.text("操作失败"))
+        if ((navigation.selectedMemory != null || catalog != null && body.childCount > 0) && !(error is CentralFailure && error.status in setOf(401, 403, 404, 409, 410))) { ui.notice(message); return }
         val drafts = edits(); invalidated = true; generation++; detail.clear(); ui.enterDetail(); screens.clearBack()
-        body.removeAllViews(); ui.notice(error.message ?: MoteI18n.text("操作失败"))
+        body.removeAllViews(); ui.notice(message)
         if (error is CentralFailure && error.status in setOf(401, 403, 404, 410)) { catalog = null; navigation.returnToList() }
         preserveEdits(drafts)
         ui.button(MoteI18n.text("重试")) { screens.refresh() }
