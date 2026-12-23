@@ -9,10 +9,12 @@ import {webFeatures} from './features/registry';
 import {resolveDiscoveryTarget,type DiscoveryState,type DiscoveryTarget} from './discovery-availability';
 
 const DiscoveryContext=createContext<DiscoveryState|undefined>(undefined);
-export function useDiscoveryState(api:Api):DiscoveryState{
+export function useDiscoveryState(api:Api,pageId?:string):DiscoveryState{
  useSyncExternalStore(webFeatures.registry.subscribe,webFeatures.registry.getRevision,webFeatures.registry.getRevision);
- const inventory=useResource<FeatureInventory>(api,'/api/features',FEATURE_INVENTORY_POLL_MS);
- return {pages:webFeatures.pages(),collections:webFeatures.collections(),inventory:inventory.data??undefined,inventoryError:inventory.error,inventoryLoading:inventory.loading};
+ const pages=webFeatures.pages();
+ const registered=!pageId||pages.some(page=>page.id===pageId);
+ const inventory=useResource<FeatureInventory>(api,registered?'/api/features':null,FEATURE_INVENTORY_POLL_MS);
+ return {pages,collections:webFeatures.collections(),inventory:inventory.data??undefined,inventoryError:inventory.error,inventoryLoading:inventory.loading};
 }
 export function DiscoveryProvider({state,children}:{state:DiscoveryState;children:ReactNode}){return <DiscoveryContext.Provider value={state}>{children}</DiscoveryContext.Provider>;}
 export function discoveryAvailabilityText(state:'unavailable'|'checking'|'unknown'){

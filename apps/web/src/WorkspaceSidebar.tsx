@@ -12,7 +12,7 @@ import {useResource} from './useResource';
 import {MoteMark} from './Loading';
 import {primaryDestination} from './WorkspaceNavigation';
 import {webFeatures} from './features/registry';
-import {pinnedNavPages,usePinnedPageIds} from './plugins/plugin-center/pinned-pages';
+import {pinnedNavPages,usePinnedPageIds,usePluginPagePolicies} from './plugins/plugin-center/pinned-pages';
 import {type Page, type WorkspaceNavItem, type workspaceNavigation} from './navigation';
 import {NavStateContext} from './use-nav-state';
 
@@ -59,6 +59,7 @@ export function withPinnedPages(daily:readonly WorkspaceNavItem[],pinned:readonl
 
 function usePinnedNavigation(api?:Api|null):PinnedNavPage[]{
   const ids=usePinnedPageIds();
+  const policies=usePluginPagePolicies(ids.length?api:null);
   const pages=webFeatures.pages();
   const hasRemoteDeps=pages.some(page=>ids.includes(page.id)&&page.requires?.some(dep=>typeof dep==='string'||dep.host==='server'));
   const capabilities=useResource<FeatureInventory>(api??null,api&&hasRemoteDeps?'/api/features':null,FEATURE_INVENTORY_POLL_MS);
@@ -71,7 +72,7 @@ function usePinnedNavigation(api?:Api|null):PinnedNavPage[]{
   // A page entry keeps its declaring package ID; external packages are mounted
   // under instance IDs. A live page is itself proof of an enabled package.
   const enabledPackages=new Set([...webFeatures.registry.inventory().features.map(feature=>feature.id),...availablePages.map(page=>page.featureId)]);
-  const pinned=pinnedNavPages(ids,availablePages,enabledPackages);
+  const pinned=pinnedNavPages(ids,availablePages,enabledPackages,policies);
   const {daily}=navigationFor({enabledPackages,registered:new Set(),pinned});
   return daily.filter((item):item is PinnedNavPage=>'pageId' in item);
 }

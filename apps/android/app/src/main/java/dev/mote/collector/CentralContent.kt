@@ -239,7 +239,7 @@ internal class CentralContent(
         val affected = when (page) {
             "plugins", "extensions" -> update.affects("plugin-builds")
             "ask" -> update.affects("query", "ideas-started", "actions")
-            "activity" -> update.affects("operations", "query", "assistant", "owner-questions", "memory-results", "library", "actions")
+            "activity" -> update.affects("plugin-builds", "operations", "query", "assistant", "owner-questions", "memory-results", "library", "actions")
             "memories" -> update.affects("memory-results", "operations", "library")
             "insights" -> update.affects("operations", "library", "assistant")
             else -> return

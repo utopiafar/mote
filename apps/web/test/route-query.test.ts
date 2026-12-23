@@ -21,3 +21,17 @@ test('invalid, removed or mismatched return destinations never gain a fallback l
  assert.equal(validatedReturnTarget('#/ask?question=generated',pages,collections),undefined);
  assert.equal(validatedReturnTarget(pageHash('chat'),pages.filter(page=>page.id!=='ask'),collections),undefined);
 });
+
+test('Agent View validates a single local return, its tab and its run ID',()=>{
+ const available=[...pages,{id:'agentView',route:'connections/access/agent',aliases:['agent']} as PageEntry];
+ const check=(hash:string)=>validatedReturnTarget(hash,available,collections);
+ for(const returnTo of ['#/chat?conversation=generated&turn=first','#/chat?about=todo%3Agenerated','#/activity?work=query%3Atest&materialId=generated']){
+  const hash='#/connections/access/agent?'+new URLSearchParams({tab:'input',runId:'generated run',returnTo});
+  assert.equal(check(hash),hash);
+ }
+ for(const hash of ['#/agent?tab=catalog','#/agent?tab=startup','#/agent?runId=test'])assert.equal(check(hash),hash);
+ for(const invalid of ['https://example.org','#/agent','#/missing','#/chat?loginTicket=private','#/chat?question=test?loginTicket=private','#/activity?about=todo%3Agenerated','#/activity?work=a&work=b']){
+  assert.equal(check('#/agent?'+new URLSearchParams({returnTo:invalid})),undefined);
+ }
+ for(const hash of ['#/agent?tab=other','#/agent?runId=a&runId=b','#/agent?source=unrelated','#/agent?runId=','#/chat?runId=a'])assert.equal(check(hash),undefined);
+});

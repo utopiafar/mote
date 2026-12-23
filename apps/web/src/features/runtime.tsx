@@ -30,7 +30,7 @@ export function FeaturePage({page,props}:{page:string;props:PageProps}){
   const unavailable=page==='extensions'?<PluginCenterRescue onPage={props.onPage}/>:<p role="status">{moteText('专用视图暂不可用，查看资料库或重试。')}</p>;
   if(remote.length&&capabilities.error)return page==='extensions'?unavailable:<ErrorNotice text={errorMessage(capabilities.error)} retry={capabilities.refresh}/>;
   if(remote.length&&!capabilities.data)return <Loading/>;
-  if(remote.length&&(!capabilities.data||capabilities.data.schemaVersion!==1||!featureRequirementsAvailable(remote,capabilities.data)))return unavailable;
+  if(remote.length&&(!capabilities.data||capabilities.data.schemaVersion!==1||!featureRequirementsAvailable(remote,capabilities.data)))return entry?.renderUnavailable?.()??unavailable;
   return <ViewBoundary key={page} fallback={unavailable}>{entry?<PageContent entry={entry} props={props}/>:unavailable}</ViewBoundary>;
 }
 export function FeatureView(props:ViewProps){

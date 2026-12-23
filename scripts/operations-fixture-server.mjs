@@ -4,10 +4,11 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomBytes} from 'node:crypto';
 import {importJobKey} from '../apps/server/dist/unified-storage.js';
+import {publishOperationChange} from '../apps/server/dist/operation-projection.js';
 import {buildApp} from '../apps/server/dist/app.js';
 const path=process.argv[2];if(!path)throw Error('Private connection output path required');
 const directory=await mkdtemp(join(tmpdir(),'mote-operation-fixture-')),token=randomBytes(32).toString('hex');
-const {app,executor,store,sources,materials,materialMemoryWork}=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:16*1024*1024},server:{profile:'test',host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},connectors:{mcpEnabled:false}}},{agent:{configured:false,query:async()=>{throw Error('Fixture does not run models');},close:async()=>{}}});
+const {app,executor,store,sources,materials,materialMemoryWork,diagnostics}=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'unused'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:16*1024*1024},server:{profile:'test',host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},connectors:{mcpEnabled:false}}},{agent:{configured:false,query:async()=>{throw Error('Fixture does not run models');},close:async()=>{}}});
 executor.register({kind:'fixture',pool:'fixture',concurrency:()=>2,validate:()=>true,execute:async()=>null,commit:()=>{}});
 let latest;
 for(let i=0;i<400;i++)latest=executor.enqueue('file:generated-'+i,'fixture',{capturedAt:new Date(Date.UTC(2024,0,1+i)).toISOString()},{initial:{state:i===399?'blocked':'succeeded',attempts:0,availableAt:0,error:i===399?'provider_not_configured':undefined}});
@@ -31,7 +32,20 @@ if(process.argv.includes('--activity')){
  for(let index=0;index<2;index++){const selected=index===0?pins.slice(0,1):pins.slice(1,3),batch={id:'generated-activity-branch-'+index,index,status:index===0?'completed':'running',evidenceRanges:selected.flatMap(pin=>pin.evidenceIds.map(id=>({id,offset:0,length:50}))),memoryIds:[],coverage:selected.flatMap(pin=>pin.evidenceIds.map(id=>({id,key:id,offset:0,length:50,fingerprint:pin.fingerprint,state:index===0?'no_candidates':'pending',memoryIds:[]})))};store.db.prepare('INSERT INTO memory_batches VALUES(?,?,?,?)').run(batch.id,jobId,index,JSON.stringify(batch));}
  const importId='generated-activity-import',importJob={id:importId,name:'合成资料包',sourceId:'generated-activity-diaries',status:'importing',processingStatus:'saving',createdAt:at,updatedAt:at,progress:{total:5,processed:2,imported:2,duplicates:0},captureIds:[],files:[],archive:{files:1,bytes:100,expandedFiles:1}};store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run(importJobKey(importId),JSON.stringify(importJob),at);executor.enqueue('import:'+importId,'fixture',{}, {initial:{state:'waiting',attempts:0,availableAt:Number.MAX_SAFE_INTEGER}});
  const queryId='generated-activity-query';store.db.prepare('INSERT INTO query_runs VALUES(?,?,?)').run(queryId,'generated',JSON.stringify({id:queryId,status:'running',createdAt:at,updatedAt:at,events:[{stage:'tool',tool:'search_context',phase:'completed',count:7,at},{stage:'validating',at}]}));executor.enqueue('query:'+queryId,'fixture',{}, {initial:{state:'waiting',attempts:0,availableAt:Number.MAX_SAFE_INTEGER}});
- app.post('/api/fixture/activity-complete',async()=>{store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed','$.coverage',json(?)) WHERE id=?").run(JSON.stringify(pins.slice(1,3).flatMap(pin=>pin.evidenceIds.map(id=>({id,key:id,offset:0,length:50,fingerprint:pin.fingerprint,state:'no_candidates',memoryIds:[]})))),'generated-activity-branch-1');store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','completed') WHERE id=?").run(jobId);return {ok:true};});
+ // Retain a generated run through the host's normal diagnostics, without invoking a model.
+ await diagnostics.configure({enabled:true,debug:false,traceEnabled:true,level:'info'});
+ diagnostics.agentTrace({runId:queryId,type:'context.assembled',payload:{prompt:JSON.stringify({
+  request:'Generated inspector question',untrustedMemoryLeads:[{id:randomUUID(),title:'Generated memory',statement:'Generated delivered context'}],
+ })}});
+ diagnostics.agentTrace({runId:queryId,type:'tool.completed',tool:'evidence',status:'succeeded',
+  payload:{result:{data:{items:[{id:inputKeys[0],ocrText:'Generated diary evidence 0'}]}}}});
+ diagnostics.agentTrace({runId:queryId,type:'model.completed',payload:{response:'Generated candidate'}});
+ diagnostics.agentTrace({runId:queryId,type:'run.completed',status:'succeeded',payload:{citations:[inputKeys[0]]}});
+ app.post('/api/fixture/activity-complete',async()=>{store.db.prepare("UPDATE memory_batches SET json=json_set(json,'$.status','completed','$.coverage',json(?)) WHERE id=?").run(JSON.stringify(pins.slice(1,3).flatMap(pin=>pin.evidenceIds.map(id=>({id,key:id,offset:0,length:50,fingerprint:pin.fingerprint,state:'no_candidates',memoryIds:[]})))),'generated-activity-branch-1');store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','completed') WHERE id=?").run(jobId);
+  // Direct fixture writes bypass the Memory worker that normally wakes Activity readers.
+  publishOperationChange(store,'memory:'+jobId);
+  return {ok:true};
+ });
 }
 app.post('/api/fixture/advance',async()=>{executor.retry(latest);await executor.drain([latest]);return {ok:true};});
 await app.listen({host:'127.0.0.1',port:0});await writeFile(path,JSON.stringify({url:app.listeningOrigin,token}),{mode:0o600,flag:'wx'});

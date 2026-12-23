@@ -88,7 +88,7 @@ async function central(t: TestContext) {
 async function installPages(t: TestContext) {
   for (const plugin of [sources, connections, agentAccess]) {
     const installed = await webFeatures.install({id: plugin.id, version: '1', components: []}, pluginContributions(plugin));
-    t.after(() => installed.dispose());
+    t.after(async () => {await act(async () => installed.dispose());});
   }
 }
 
@@ -271,7 +271,7 @@ test('CN3-02 cancelling preserves AI access and confirmation removes the row and
 test('CN3-03 CT1 selection links to the real Chat page and its progress follows the generated run', async t => {
   await installPages(t);
   const askInstalled = await webFeatures.install({id: ask.id, version: '1', components: []}, pluginContributions(ask));
-  t.after(() => askInstalled.dispose());
+  t.after(async () => {await act(async () => askInstalled.dispose());});
   const {document, window, render} = await dom(t, pageHash('connections', {onboarding: lastRun}));
   const chatId = '00000000-0000-4000-8000-000000000103';
   const requests: unknown[] = [];
@@ -322,6 +322,27 @@ test('CN3-03 CT1 selection links to the real Chat page and its progress follows 
   state = 'completed';
   await act(async () => resources(api).get(`${scanPath}/${newRun}`).refresh());
   assert.ok(document.querySelector('.chat-page [data-onboarding-chat-progress][data-state=completed]'));
+});
+
+test('an empty Connections page offers the inspector only while its capabilities are live', async t => {
+  await installPages(t);
+  const {document, render} = await dom(t);
+  let enabled = false;
+  const api = {request: async (path: string) => {
+    if (path === servicesPath) return {revision: 'generated-services', services: []};
+    if (path === '/api/features') return {schemaVersion: 1, capabilities: ['catalog', 'runs'].map(name => ({
+      id: 'http:GET:/api/agent-view/' + name, version: '1', state: enabled ? 'active' : 'unavailable',
+    }))};
+    return {items: []};
+  }} as Api;
+  await render(React.createElement(ConnectionsPage, {api}));
+  for (const available of [false, true, false]) {
+    enabled = available;
+    await act(async () => resources(api).get('/api/features').refresh());
+    assert.ok(document.querySelector('.connection-empty'));
+    assert.ok(document.querySelector('a[href="#/connections/add"]'));
+    assert.equal(Boolean(document.querySelector('a[href="#/connections/access/agent"]')), available);
+  }
 });
 
 test('the empty state offers New, and failures withdraw stale service cards and retry only the failed read', async t => {

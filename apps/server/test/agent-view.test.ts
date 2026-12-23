@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import {buildContextEnvelope,type ContextReader} from '@mote/agent';
-import {registerAgentViewRoutes} from '../src/plugins/agent-view-routes.js';
+import {mountAgentView} from './fixtures/agent-view.js';
 import {contextIndex} from '../src/context-index.js';
 import type {EvidenceStore as Store} from '../src/evidence-store.js';
 import type {SourceStore} from '../src/sources.js';
@@ -23,7 +23,7 @@ test('root catalog avoids corpus scans; source and layer cursors allow complete 
  assert.throws(()=>contextIndex(store,memory,sources,{path:'/context/sources',deviceId:'other',cursor:first.nextCursor!}),/Source directory changed or cursor does not match/);
 });
 
-test('activity-owned Agent view preview shares the envelope, keeps scope, pages originals and validates recorded reads',async()=>{
+test('bundled Agent view preview shares the envelope, keeps scope, pages originals and validates recorded reads',async()=>{
  const app=Fastify(),calls:unknown[]=[];
  const record={id:'generated-evidence',capturedAt:'2026-10-01T00:00:00Z',appName:'Generated',ocrText:'A'.repeat(4000)+'B'.repeat(4000)+'C'};
  const memory={id:'generated-memory',title:'Generated lead',statement:'Generated statement',uncertainty:'Generated uncertainty',createdAt:'2026-10-01T00:00:00Z',status:'published',tier:'consolidated'};
@@ -31,7 +31,7 @@ test('activity-owned Agent view preview shares the envelope, keeps scope, pages 
  const reader={memories:async(args:Record<string,unknown>)=>{calls.push(args);return {items:args.contextPriority?[overflow]:[memory],nextCursor:null,...(args.includeEvidence?{sourceSpans:[{record,offset:4000,length:20}]}:{})};},sourceItems:async()=>({items:[record],nextCursor:null}),evidence:async(args:Record<string,unknown>)=>{calls.push(args);return args.deviceId==='other'?[]:[record];},contextTools:()=>[]} as unknown as ContextReader;
  const diagnostics={snapshot:()=>({lastSeq:0,agentTrace:{enabled:false}}),events:()=>({items:[],nextSeq:0,oldestSeq:null})} as unknown as import('../src/diagnostics.js').ServerDiagnostics;
  try{
-  registerAgentViewRoutes(app,{archiveReader:reader,diagnostics,evidenceReader:{artifact:()=>undefined}});
+  await mountAgentView(app,{archiveReader:reader,diagnostics,evidenceReader:{artifact:()=>undefined}});
   const input={question:'Generated question',deviceId:'fixture',after:'2026-09-30T00:00:00Z',before:'2026-10-02T00:00:00Z',timeZone:'Asia/Shanghai'};
   const response=await app.inject({method:'POST',url:'/api/agent-view/startup',payload:input});assert.equal(response.statusCode,200,response.body);
   const preview=response.json();assert.equal(preview.modelCalls,0);assert.equal(preview.context.untrustedMemoryLeads.length,1);assert.equal(preview.context.untrustedMemoryLeads[0].statement,memory.statement);

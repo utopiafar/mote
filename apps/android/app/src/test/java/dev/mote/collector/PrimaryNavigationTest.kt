@@ -129,11 +129,14 @@ class PrimaryNavigationTest {
 
     @Test fun groupedNavigationKeepsEveryExistingCentralCapabilityReachable() {
         val registered = setOf("activity", "archive", "ask", "notes", "materials", "coding", "timeline", "files", "memories", "insights",
-            "actions", "agentView", "sources", "devices", "connections", "lark", "statistics", "processing", "plugins", "settings",
+            "actions", "sources", "devices", "connections", "lark", "statistics", "processing", "plugins", "settings",
             "usage", "vault", "developer", "about", "imports", "help", "assistant.workbench", "assistant.feed", "assistant.matters")
         val grouped = MoteNavigation.groups.flatMap { it.pages }
         assertEquals("Chat is the home destination; legacy Coding status is reached contextually", registered - "coding", grouped.toSet())
         assertEquals("A capability has one canonical utility menu location", grouped.size, grouped.toSet().size)
+        assertFalse(MoteNavigation.libraryRoute("agentView"))
+        assertFalse(MoteNavigation.libraryBrowsePages.contains("agentView"))
+        assertFalse(CentralScreens.pages.any { it.first == "agentView" })
         assertFalse(MoteNavigation.libraryBrowsePages.contains("coding"))
         assertEquals(MotePrimaryTab.LIBRARY, MoteNavigation.centralTab("coding"))
         assertEquals("archive", MoteNavigation.centralParent("coding"))
@@ -151,7 +154,7 @@ class PrimaryNavigationTest {
     }
 
     @Test fun deepLinksHaveBackPathsInsideTheirExistingPrimaryDestination() {
-        listOf("files", "memories", "notes", "imports", "insights", "agentView").forEach { page ->
+        listOf("files", "memories", "notes", "imports", "insights").forEach { page ->
             assertEquals("archive", MoteNavigation.centralParent(page))
             assertEquals(MoteNavigation.centralTab(page), MoteNavigation.centralTab(MoteNavigation.centralParent(page)!!))
         }

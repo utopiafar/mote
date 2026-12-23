@@ -1,5 +1,5 @@
 import {moteText} from '@mote/shared/i18n';
-export type InitialContext={request?:string;selectedTimeRange?:{after?:string;before?:string};selectedDeviceId?:string;timeZone?:string;untrustedMemoryLeads?:{id:string;title:string;statement:string;uncertainty?:string}[];conversation?:{turns?:unknown[];omittedTurns?:number};untrustedEvidence?:unknown[]};
+export type InitialContext={request?:string;selectedTimeRange?:{after?:string;before?:string};selectedDeviceId?:string;timeZone?:string;untrustedMemoryLeads?:{id:string;title:string;statement:string;uncertainty?:string;contextPriority?:string}[];untrustedStandingMemoryIndex?:{entries:{id:string;title:string}[]};conversation?:{turns?:unknown[];omittedTurns?:number};untrustedEvidence?:unknown[]};
 export type TraceEvent={seq:number;at:string;truncated?:boolean;trace?:{type:string;runId?:string;tool?:string;status?:string;payload?:unknown;truncated?:boolean}};
 export type RecordedRead={id?:string;ref?:string;title?:string;text:string;offset?:number;total?:number};
 /** Recorded protocol fields only; never reconstruct an answer from current data. */
@@ -37,6 +37,8 @@ export function recordedContext(event:TraceEvent):InitialContext|undefined{
  try{const context=JSON.parse(payload.prompt);if(!context||typeof context!=='object'||typeof context.request!=='string')return;
   // Validate fields consumed by React; retain opaque fields only in the raw view.
   if(context.untrustedMemoryLeads!==undefined&&(!Array.isArray(context.untrustedMemoryLeads)||context.untrustedMemoryLeads.some((m:unknown)=>!m||typeof m!=='object'||['id','title','statement'].some(key=>typeof (m as Record<string,unknown>)[key]!=='string')||((m as Record<string,unknown>).uncertainty!==undefined&&typeof (m as Record<string,unknown>).uncertainty!=='string'))))return;
+  const index=context.untrustedStandingMemoryIndex;
+  if(index!==undefined&&(!Array.isArray(index?.entries)||index.entries.some((item:{id?:unknown;title?:unknown})=>typeof item?.id!=='string'||typeof item?.title!=='string')))return;
   for(const key of ['selectedDeviceId','timeZone'])if(context[key]!==undefined&&typeof context[key]!=='string')return;
   if(context.selectedTimeRange!==undefined&&(!context.selectedTimeRange||typeof context.selectedTimeRange!=='object'||['after','before'].some(key=>context.selectedTimeRange[key]!==undefined&&typeof context.selectedTimeRange[key]!=='string')))return;
   if(context.conversation!==undefined&&(!context.conversation||typeof context.conversation!=='object'||!Array.isArray(context.conversation.turns)||typeof context.conversation.omittedTurns!=='number'))return;

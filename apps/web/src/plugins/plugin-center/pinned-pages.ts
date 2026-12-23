@@ -2,9 +2,22 @@ import {useEffect,useSyncExternalStore} from 'react';
 import type {PinnedNavPage,ServerConfiguration} from '@mote/shared';
 import {createApi,type Api} from '../../api';
 import type {PageEntry} from '../../features/types';
+import {useResource} from '../../useResource';
+import {FEATURE_INVENTORY_POLL_MS} from '../../resource-cache';
 import {readStoredSession} from '../../session';
 
-export type PinnablePage=Pick<PageEntry,'id'|'route'|'label'|'navLabel'|'icon'|'featureId'|'navItem'>;
+export type PinnablePage=Pick<PageEntry,'id'|'route'|'label'|'navLabel'|'icon'|'featureId'|'navItem'|'pinnable'>;
+
+type PluginPagePolicy={pageId:string;packageId:string;pinnable:boolean;enabled:boolean};
+export function usePluginPagePolicies(api?:Api|null){
+ return useResource<{pages:PluginPagePolicy[]}>(api??null,api?'/api/ui/plugin-pages':null,FEATURE_INVENTORY_POLL_MS).data?.pages;
+}
+
+export function canPinPage(page:PinnablePage,policies?:readonly PluginPagePolicy[]){
+ if(page.navItem||page.pinnable===false)return false;
+ const policy=policies?.find(item=>item.pageId===page.id&&item.packageId===page.featureId);
+ return !policy||policy.enabled!==false&&policy.pinnable!==false;
+}
 
 /** The owner configuration domain that stores sidebar pins. The web shell
  * reads it directly; plugin packages never receive the full document. */
@@ -23,12 +36,12 @@ export function pinnedPageIds(config:Pick<ServerConfiguration,'domains'>|undefin
  * item can become sidebar pins. A persisted id for an uninstalled package
  * resolves to nothing, so the sidebar neither renders it nor reports an
  * error. */
-export function pinnedNavPages(ids:readonly string[],pages:readonly PinnablePage[],enabledPackages:ReadonlySet<string>):PinnedNavPage[]{
+export function pinnedNavPages(ids:readonly string[],pages:readonly PinnablePage[],enabledPackages:ReadonlySet<string>,policies?:readonly PluginPagePolicy[]):PinnedNavPage[]{
  const seen=new Set<string>(),result:PinnedNavPage[]=[];
  for(const id of ids){
   if(seen.has(id))continue;
   const page=pages.find(entry=>entry.id===id);
-  if(!page||page.navItem||!enabledPackages.has(page.featureId))continue;
+  if(!page||!canPinPage(page,policies)||!enabledPackages.has(page.featureId))continue;
   seen.add(id);
   result.push({pageId:id,label:page.label??id,packageId:page.featureId,...(page.navLabel?{navLabel:page.navLabel}:{}),...(page.icon?{icon:page.icon}:{})});
  }

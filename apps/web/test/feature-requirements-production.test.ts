@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {FeatureInventory} from '@mote/shared';
 import {buildApp} from '../../server/src/app.js';
+import {setAgentView} from '../../server/test/fixtures/agent-view.js';
 import type {ConfigurationPlatformOptions} from '../../server/src/config.js';
 
 const webSource=new URL('../src/',import.meta.url);
@@ -41,12 +42,18 @@ test('every declared Web HTTP requirement resolves against the real feature inve
   const node=await buildApp(config,{backgroundWorker:false});
   t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
   await node.app.ready();
-  const response=await node.app.inject({url:'/api/features',headers:{authorization:'Bearer '+config.privateCredential!.token}});
-  assert.equal(response.statusCode,200,response.body);
-  const inventory=response.json() as FeatureInventory;
-  for(const requirement of requirements){
-    const capability=inventory.capabilities.find(value=>value.id===requirement);
-    assert.ok(capability,requirement+' is not projected by the live host');
-    assert.equal(capability.state,'active',requirement);
+  const headers={authorization:'Bearer '+config.privateCredential!.token};
+  const optional=['http:GET:/api/agent-view/catalog','http:GET:/api/agent-view/runs'];
+  for(const requirement of optional)assert.ok(requirements.includes(requirement));
+  for(const enabled of [false,true]){
+    if(enabled)await setAgentView(node.app,headers);
+    const response=await node.app.inject({url:'/api/features',headers});
+    assert.equal(response.statusCode,200,response.body);
+    const inventory=response.json() as FeatureInventory;
+    for(const requirement of requirements){
+      const capability=inventory.capabilities.find(value=>value.id===requirement);
+      assert.ok(capability,requirement+' is not projected by the live host');
+      assert.equal(capability.state,!enabled&&optional.includes(requirement)?'unavailable':'active',requirement);
+    }
   }
 });

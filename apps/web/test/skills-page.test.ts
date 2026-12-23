@@ -50,6 +50,7 @@ function generatedApi(initial=state()){
   const method=init?.method??'GET';
   if(method==='GET'||!method){
    reads.set(path,(reads.get(path)??0)+1);
+   if(path==='/api/ui/plugin-pages')return {pages:[]};
    if(path==='/api/plugins')return structuredClone(initial.plugins);
    if(path==='/api/plugin-builds')return structuredClone(initial.builds);
    if(path==='/api/configuration')return structuredClone(initial.config);
@@ -340,4 +341,42 @@ test('SkillsPage exposes direct plugin settings entry to adjust enabled CLI maxC
  assert.equal(patch.body.configuration.maxConcurrency,16);
  assert.equal(element.querySelector('[role="dialog"]'),null,'dialog closes after save');
  assert.match(row(element,'package:'+qoderPkg.id).textContent!,/最大并发 16/);
+});
+
+test('contextual pages stay openable but cannot be pinned even with stale pins or server-only restrictions',async t=>{
+ const agent=(await import('../src/plugins/agent-access/plugin.js')).agentAccess.pages![0];
+ const policy={pageId:readingPageId,packageId:readerPackage.id,enabled:true,pinnable:false};
+ const initial=state([agent.id,readingPageId]);
+ initial.builds.push({...gmailBuild,id:'bundled:agent-view',name:agent.label,packageId:agent.featureId,
+  desired:{packageId:agent.featureId,version:'1.0.0',configurationRevision:0},version:'1.0.0'});
+ const fixture=generatedApi(initial);
+ let pageReads=0;
+ const api={request:async(path:string,init?:RequestInit)=>{
+  if(path==='/api/ui/plugin-pages'){pageReads++;return {pages:[policy]};}
+  if(path.startsWith('/api/agent-view/'))return {generated:true};
+  return fixture.api.request(path,init);
+ }} as Api;
+ const all=[agent,...pages],ids=[agent.id,readingPageId],enabled=new Set([agent.featureId,readerPackage.id]);
+ assert.deepEqual(pinnedNavPages(ids,all,enabled,[policy]),[]);
+ const element=document.createElement('div');document.body.appendChild(element);const root=createRoot(element);
+ t.after(async()=>{await act(async()=>root.unmount());element.remove();});
+ await act(async()=>{root.render(React.createElement(SkillsPage,{api,pages:all}));await tick();});
+ for(const id of ids){
+  const pin=element.querySelector('[data-page-id="'+id+'"]')!;
+  assert.ok(pin.querySelector('a'));
+  assert.equal(pin.getAttribute('data-pinned'),'false');
+  assert.equal(pin.querySelector('[role=switch]'),null);
+  assert.doesNotMatch(pin.textContent!,/固定/);
+ }
+ const features=resources(api).get('/api/features'),agentRuns=resources(api).get('/api/agent-view/runs');
+ features.refresh();agentRuns.refresh();await tick();
+ assert.ok(features.getSnapshot().data&&agentRuns.getSnapshot().data);
+ const build=row(element,'build:bundled:agent-view');
+ await act(async()=>{build.querySelector<HTMLButtonElement>('[role=switch]')!.click();await tick();});
+ assert.equal(build.getAttribute('data-skill-state'),'disabled');
+ assert.equal(build.querySelector('a'),null);
+ assert.equal(features.getSnapshot().data,undefined);
+ assert.equal(agentRuns.getSnapshot().data,undefined);
+ assert.ok(pageReads>=2);
+ assert.deepEqual(fixture.writes.map(w=>w.path),['/api/plugin-builds/bundled%3Aagent-view']);
 });

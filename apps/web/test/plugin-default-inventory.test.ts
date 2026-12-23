@@ -19,7 +19,7 @@ const expectedPages = [
   'browsing-footprint', 'spending-ledger', 'life-pulse', 'time-allocation',
 ];
 const expectedCollections = ['materials', 'records', 'segments', 'sources', 'files', 'activity', 'media', 'coding-status'];
-const expectedHomes = ['agent-view'];
+const expectedHomes:string[] = [];
 const expectedRenderers = [
   'source-item.calendar', 'source-item.calendar.v2', 'source-item.file', 'source-item.file.v2',
   'source-item.event', 'source-item.event.v2', 'source-item.message', 'source-item.message.v2',

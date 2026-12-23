@@ -444,7 +444,7 @@ object MoteNavigation {
         "LIBRARY", "NOTES" -> "library"
         else -> null
     }
-    val libraryPages = listOf("archive", "materials", "coding", "timeline", "files", "memories", "notes", "imports", "insights", "agentView")
+    val libraryPages = listOf("archive", "materials", "coding", "timeline", "files", "memories", "notes", "imports", "insights")
     // Legacy Coding transport links retain their library context, but are not content types.
     val libraryBrowsePages = libraryPages.filterNot { it == "coding" }
     /** Search reads the same archive as the library pages; it is an entry, not another content type. */
