@@ -92,6 +92,9 @@ test('UX-01 SpendingLedger defaults to incremental analyze, supports date/curren
   assert.ok(modelLink, 'renders direct link to model settings when unconfigured');
 
   // Manual entry uses explicit date & chosen currency
+  const add = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('记一笔'));
+  assert.ok(add, 'opens the manual entry form');
+  await act(async () => { add.click(); });
   const form = container.querySelector<HTMLFormElement>('form.sp-form')!;
   const dateInput = form.querySelector<HTMLInputElement>('input[type="date"]')!;
   const merchantInput = form.querySelector<HTMLInputElement>('input[type="text"]')!;

@@ -250,7 +250,6 @@
   "默认币种": "Default currency",
   "最小记账金额": "Minimum amount",
   "低于该金额的自动识别记录将被忽略（0 为不限制）。": "Auto-detected entries below this amount are skipped (0 = no minimum).",
-  "月度预算": "Monthly budget",
   "0 表示暂不设置月度预算参考线。": "0 disables the monthly budget reference.",
   "工作时段开始（小时）": "Work hours start (hour)",
   "工作时段结束（小时）": "Work hours end (hour)",

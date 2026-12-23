@@ -9,7 +9,8 @@ import type { PageEntry, PageProps } from '../../features/types';
 import type { BuiltinWebPlugin } from '../types';
 
 const loadSpendingLedger = () =>
-  import('./SpendingLedgerPage').then(module => ({ default: module.SpendingLedgerPage }));
+  Promise.all([import('./SpendingLedgerPage'), import('./spending-ledger.css')])
+    .then(([module]) => ({ default: module.SpendingLedgerPage }));
 const SpendingLedgerPage = React.lazy(loadSpendingLedger);
 
 const pages: PageEntry[] = [

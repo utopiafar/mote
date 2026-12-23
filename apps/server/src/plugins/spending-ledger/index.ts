@@ -5,6 +5,10 @@ import { defineToolDescriptor, type QueryInput, type ToolDescriptor } from '@mot
 import type { PluginConfigurationField, QueryResult } from '@mote/shared';
 import {
   SPENDING_CATEGORIES,
+  SPENDING_WIDGET_IDS,
+  defaultSpendingViewPreferences,
+  spendingPresetLayout,
+  type SpendingLedgerViewPreferences,
   SPENDING_ENTRY_STATUSES,
   SPENDING_LEDGER_BUILD_ID,
   SPENDING_LEDGER_PAGE_ID,
@@ -67,6 +71,22 @@ const rangeQuerySchema = z.object({
   to: z.string().optional(),
   tz: z.string().max(80).optional(),
 });
+
+const preferencesSchema = z.object({
+  preset: z.enum(['balanced', 'atlas', 'deep', 'all', 'custom']).optional(),
+  layout: z.array(z.object({
+    id: z.enum(SPENDING_WIDGET_IDS),
+    enabled: z.boolean(),
+    span: z.enum(['half', 'full']),
+  }).strict()).min(1).max(SPENDING_WIDGET_IDS.length)
+    .refine(items => new Set(items.map(item => item.id)).size === items.length).optional(),
+  heatmapMode: z.enum(['month', 'year']).optional(),
+  heatmapColor: z.enum(['amount', 'rhythm', 'category', 'count']).optional(),
+  timeHeatmapMetric: z.enum(['amount', 'count']).optional(),
+  structureView: z.enum(['treemap', 'bubble', 'both']).optional(),
+  inlineEdit: z.boolean().optional(),
+  monthlyBudget: z.number().finite().min(0).max(10_000_000).nullable().optional(),
+}).strict().refine(body => Object.keys(body).length > 0);
 
 const analyzeBodySchema = z.object({
   date: z.string().optional(),
@@ -147,6 +167,7 @@ function spendingConfigurationFields(): PluginConfigurationField[] {
 }
 
 interface SpendingLedgerController {
+  savePreferences(body: z.infer<typeof preferencesSchema>): Promise<SpendingLedgerViewPreferences>;
   getSummary(query: z.infer<typeof rangeQuerySchema>): Promise<SpendingLedgerSummaryResponse>;
   analyze(body: z.infer<typeof analyzeBodySchema>): Promise<SpendingAnalyzeResponse>;
   createEntry(body: z.infer<typeof createEntrySchema>): ReturnType<SpendingLedgerStore['createOwnerEntry']>;
@@ -164,6 +185,12 @@ export function createSpendingLedgerRouteRegistration(routes: MotePluginRoutesSe
         routes.ownerGuard(request);
         const query = rangeQuerySchema.parse(request.query);
         return routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).getSummary(query);
+      });
+
+      app.put('/api/plugins/spending-ledger/preferences', async request => {
+        routes.ownerGuard(request);
+        const body = preferencesSchema.parse(request.body);
+        return routes.requireController<SpendingLedgerController>(SPENDING_LEDGER_PLUGIN_ID).savePreferences(body);
       });
 
       app.post('/api/plugins/spending-ledger/analyze', async (request): Promise<SpendingAnalyzeResponse> => {
@@ -224,6 +251,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
       let autoConfig: CommonInsightAutoConfig = parseCommonInsightConfig(config.configuration);
       let defaultCurrency = 'CNY';
       let minAmount = 0;
+      let monthlyBudget = 0;
       let undatedImportPolicy: 'annotated' | 'exclude' = 'annotated';
 
       const abortInFlight = () => {
@@ -315,6 +343,7 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
       const applyConfiguration = (next: Readonly<Record<string, string | number | boolean>>) => {
         autoConfig = parseCommonInsightConfig(next);
         defaultCurrency = typeof next.defaultCurrency === 'string' && next.defaultCurrency.trim() ? next.defaultCurrency.trim().toUpperCase() : 'CNY';
+        monthlyBudget = typeof next.monthlyBudget === 'number' && Number.isFinite(next.monthlyBudget) && next.monthlyBudget > 0 ? next.monthlyBudget : 0;
         minAmount = typeof next.minAmount === 'number' && Number.isFinite(next.minAmount) && next.minAmount > 0 ? next.minAmount : 0;
         undatedImportPolicy = next.undatedImportPolicy === 'exclude' ? 'exclude' : 'annotated';
         autoReg.notifyConfigured();
@@ -388,8 +417,20 @@ export function createSpendingLedgerCordisPlugin(overrides?: {
           const summary = await dataStore.getSummary(from, to, tz);
           return {
             ...summary,
+            monthlyBudget,
+            defaultCurrency,
+            viewPreferences: await dataStore.getViewPreferences() ?? defaultSpendingViewPreferences(),
             modelConfigured: ctx.motePluginModel.isConfigured(),
           };
+        },
+        async savePreferences(body) {
+          const current = await dataStore.getViewPreferences() ?? defaultSpendingViewPreferences();
+          const preset = body.preset ?? (body.layout ? 'custom' : current.preset);
+          const layout = body.layout ?? (body.preset && body.preset !== 'custom' ? spendingPresetLayout(body.preset) : current.layout);
+          return dataStore.saveViewPreferences({
+            ...current, ...body, preset, layout,
+            monthlyBudget: body.monthlyBudget === null ? undefined : body.monthlyBudget ?? current.monthlyBudget,
+          });
         },
         async analyze(body) {
           const tz = await resolveTz(body.timeZone);
