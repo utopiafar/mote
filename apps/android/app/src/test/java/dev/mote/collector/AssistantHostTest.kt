@@ -108,7 +108,9 @@ class AssistantHostTest {
             fun line(): String = buildString {
                 while (true) { val byte = input.read(); if (byte < 0 || byte == 10) break; if (byte != 13) append(byte.toChar()) }
             }
-            val target = line().split(' ')[1]
+            val requestLine = line()
+            if (requestLine.isEmpty()) return@use
+            val target = requestLine.split(' ')[1]
             val path = URLDecoder.decode(target.substringBefore('?'), "UTF-8")
             val query = target.substringAfter('?', "").split('&').associate { field ->
                 field.substringBefore('=') to URLDecoder.decode(field.substringAfter('=', ""), "UTF-8")
@@ -177,11 +179,13 @@ class AssistantHostTest {
                 }
             }
             val bytes = result.toString().toByteArray()
-            socket.getOutputStream().use {
-                it.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
-                it.write(bytes)
+            val frame = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray() + bytes
+            try {
+                socket.getOutputStream().use { it.write(frame) }
+            } catch (_: java.net.SocketException) {
+                // Client-initiated abort (e.g., SSE rejecting non-event-stream headers or activity pause).
             }
-          } } catch (failure: Exception) { if (!server.isClosed) fixtureFailure.set(failure); return@execute }
+          } } catch (failure: java.net.SocketException) { if (server.isClosed) return@execute } catch (failure: Exception) { if (!server.isClosed) fixtureFailure.set(failure); return@execute }
         }
         origin = tls.origin
         val application = RuntimeEnvironment.getApplication() as MoteApplication

@@ -72,12 +72,18 @@ class NativeAskHostTest {
         tls = GeneratedCentralTls(16)
         val server = tls.server
         network.execute {
-            try {
-                while (!server.isClosed) server.accept().use(::respond)
-            } catch (error: Exception) {
-                if (!server.isClosed) fixtureFailure.set(error)
-            } catch (error: AssertionError) {
-                fixtureFailure.set(error)
+            while (!server.isClosed) {
+                try {
+                    server.accept().use(::respond)
+                } catch (_: java.net.SocketException) {
+                    if (server.isClosed) return@execute
+                } catch (error: Exception) {
+                    if (!server.isClosed) fixtureFailure.set(error)
+                    return@execute
+                } catch (error: AssertionError) {
+                    fixtureFailure.set(error)
+                    return@execute
+                }
             }
         }
         origin = tls.origin
@@ -159,9 +165,11 @@ class NativeAskHostTest {
             else -> error("Unexpected generated request $method $path")
         }
         val bytes = body.toString().toByteArray()
-        socket.getOutputStream().use {
-            it.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
-            it.write(bytes)
+        val frame = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray() + bytes
+        try {
+            socket.getOutputStream().use { it.write(frame) }
+        } catch (_: java.net.SocketException) {
+            // Client-initiated abort (e.g., SSE rejecting non-event-stream headers or activity pause).
         }
     }
 
