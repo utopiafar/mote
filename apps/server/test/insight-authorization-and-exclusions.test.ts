@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { LIFE_PULSE_BUILD_ID } from '@mote/shared/life-pulse';
 import { moteConversationSourceId, ProviderFailure, type QueryResult } from '@mote/shared';
 import type { QueryInput } from '@mote/agent';
 import { CLIMATE_MAP_BUILD_ID, CLIMATE_MAP_PLUGIN_ID } from '@mote/shared/climate-map';
@@ -369,7 +370,7 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
   t.after(async () => { try { await node.app.close(); } catch {} });
 
   // Disable unrelated insight plugins to focus cleanly on Climate Map + Spending Ledger
-  for (const id of [TIME_ALLOCATION_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID]) {
+  for (const id of [TIME_ALLOCATION_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID, LIFE_PULSE_BUILD_ID]) {
     const b = (await node.app.inject({ url: `/api/plugin-builds/${encodeURIComponent(id)}`, headers })).json() as { revision: number };
     await node.app.inject({
       method: 'PATCH',

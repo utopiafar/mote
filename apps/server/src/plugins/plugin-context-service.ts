@@ -6,7 +6,6 @@ import {
   createDayFactCollector,
   mergeStructuredProjection,
   normalizeCaptureFact,
-  readExcludedSourceIds,
   type DurationFact,
   type FactDayQuery,
   type FactDayResult,
@@ -21,7 +20,8 @@ import { hydrateDerivedCaptureText, listAllShadowedIds } from '../ingest-adapter
 import { ASSISTANT_REVISION, LIBRARY_REVISION, readProjectionRevision } from '../projection-revisions.js';
 import { readDailyEvidenceStats, type DailyEvidenceCountRow } from '../daily-evidence-stats.js';
 import { hasUnmaterializedMemoryRows } from '../memory-storage-schema.js';
-import { localDayUtcBounds } from './insight-dates.js';
+import { hiddenDependencies, readAssistantCards, touchesExcluded, type AssistantCardSummary } from './plugin-card-context.js';
+import { localDateKey, localDayUtcBounds } from './insight-dates.js';
 
 export interface VisibleCaptureSummary {
   readonly id: string;
@@ -46,6 +46,7 @@ export interface ConversationTurnSummary {
 export interface HistoricalMemorySummary {
   readonly id: string;
   readonly eventIso: string;
+  readonly consolidatedAt?: string;
   readonly eventTimeBasis: EventTimeBasis;
   readonly title: string;
   readonly statement: string;
@@ -78,26 +79,6 @@ function resolveMemoryIso(row: { event_time_start?: string | null; sort_at?: num
   return row.created_at;
 }
 
-function memoryTouchesExcluded(memoryJson: string, excluded: ReadonlySet<string>): boolean {
-  if (!excluded.size) return false;
-  try {
-    const parsed = JSON.parse(memoryJson) as { evidence?: Array<{ sourceId?: unknown; deviceId?: unknown }> };
-    if (!Array.isArray(parsed.evidence)) return false;
-    for (const item of parsed.evidence) {
-      if (!item || typeof item !== 'object') continue;
-      const sourceId = typeof item.sourceId === 'string' && item.sourceId
-        ? item.sourceId
-        : typeof item.deviceId === 'string' && item.deviceId
-          ? `device:${item.deviceId}`
-          : undefined;
-      if (sourceId && excluded.has(sourceId)) return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
 export interface MoteContextPort {
   defaultTimeZone(explicit?: string): Promise<string>;
   excludedSourceIds(): Promise<readonly string[]>;
@@ -108,23 +89,29 @@ export interface MoteContextPort {
   durationFactsByDay(args: { from: string; to: string; timeZone: string }): Promise<Array<DurationFact & { date: string }>>;
   factWindows(args?: { after?: string; before?: string; windowMinutes?: number; deviceId?: string; limit?: number }): Promise<FactWindow[]>;
   summarizeFactRange(args: { after: string; before: string; deviceId?: string; windowMinutes?: number }): Promise<FactRangeSummary>;
-  queryDailyEvidence?(args: { startDate: string; endDate: string; timeZone: string }): Promise<DailyEvidenceCountRow[]>;
+  queryAssistantCards(args: { after: string; before: string }): Promise<AssistantCardSummary[]>;
+  queryDailyEvidence(args: { startDate: string; endDate: string; timeZone: string }): Promise<DailyEvidenceCountRow[]>;
   queryVisibleCaptures(args: {
     readonly after: string;
     readonly before: string;
     readonly excludeActivityAndDeviceEvents?: boolean;
     readonly includeText?: boolean;
+    readonly sampleAcrossRange?: boolean;
+    readonly ids?: readonly string[];
     readonly limit?: number;
   }): Promise<VisibleCaptureSummary[]>;
   queryConversationTurns(args: {
     readonly after: string;
     readonly before: string;
     readonly limit?: number;
+    readonly unmirroredOnly?: boolean;
   }): Promise<ConversationTurnSummary[]>;
   queryHistoricalMemories(args: {
     readonly after: string;
     readonly before: string;
     readonly limit?: number;
+    /** Count publications, or include them alongside memories dated by their event. */
+    readonly consolidations?: 'only' | 'include';
   }): Promise<HistoricalMemorySummary[]>;
 }
 
@@ -136,14 +123,14 @@ export class MoteContextService extends Service implements MoteContextPort {
   private readonly db: DatabaseSync;
   private readonly facts: FactStreamReader;
   private readonly resolveTz: (explicit?: string) => string;
-  private readonly getExcluded?: () => readonly string[];
+  private readonly reader: ContextReadService;
 
   constructor(ctx: Context, deps: MoteContextServiceDeps) {
     super(ctx, 'moteContext');
     this.db = deps.db;
     this.facts = deps.facts;
     this.resolveTz = deps.defaultTimeZone ?? (explicit => explicit?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
-    this.getExcluded = deps.getExcludedSourceIds;
+    this.reader = new ContextReadService(this.db, { getExcludedSourceIds: deps.getExcludedSourceIds });
   }
 
   private hasColumn(table: string, col: string): boolean {
@@ -159,9 +146,7 @@ export class MoteContextService extends Service implements MoteContextPort {
   }
 
   private readExcluded(): string[] {
-    const raw = this.getExcluded ? this.getExcluded() : readExcludedSourceIds(this.db);
-    if (!raw.length) return [];
-    return [...new Set(raw.filter(id => typeof id === 'string' && id.length > 0))];
+    return [...this.reader.excludedSourceIds()];
   }
 
   private visibleCaptureClauses(excludeActivityAndDeviceEvents: boolean): string[] {
@@ -170,6 +155,7 @@ export class MoteContextService extends Service implements MoteContextPort {
       'items.deleted_at IS NULL',
       'items.privacy_excluded = 0',
     ];
+    if (this.hasColumn('items', 'canonical_item_id')) clauses.push('items.canonical_item_id IS NULL');
     if (excludeActivityAndDeviceEvents) {
       clauses.push("COALESCE(items.privacy_collection, 'content') != 'activity'");
       clauses.push("COALESCE(items.capture_source, 'screen') NOT IN ('activity', 'device_event')");
@@ -242,7 +228,7 @@ export class MoteContextService extends Service implements MoteContextPort {
       clauses.push(`items.capture_source IN (${query.sources.map(() => '?').join(',')})`);
       params.push(...query.sources);
     }
-    const context = new ContextReadService(this.db, { getExcludedSourceIds: this.getExcluded });
+    const context = this.reader;
     const excludedIds = context.excludedSourceIds();
     if (excludedIds.size) {
       clauses.push("COALESCE(items.provenance_source_id, 'device:' || items.device_id) NOT IN (SELECT value FROM json_each(?))");
@@ -309,17 +295,40 @@ export class MoteContextService extends Service implements MoteContextPort {
     return this.facts.summarizeRange(args);
   }
 
-  async queryDailyEvidence(args: { startDate: string; endDate: string; timeZone: string }): Promise<DailyEvidenceCountRow[]> {
-    return readDailyEvidenceStats(this.db, args.startDate, args.endDate, args.timeZone);
+  async queryAssistantCards(args: { after: string; before: string }): Promise<AssistantCardSummary[]> {
+    if (!['assistant_cards', 'assistant_card_versions', 'items', 'memories', 'evidence_links'].every(name => this.hasTable(name))) return [];
+    return readAssistantCards(this.db, args, new Set(this.readExcluded()), this.visibleCaptureClauses(false));
   }
 
-  async queryVisibleCaptures(args: {
-    readonly after: string;
-    readonly before: string;
-    readonly excludeActivityAndDeviceEvents?: boolean;
-    readonly includeText?: boolean;
-    readonly limit?: number;
-  }): Promise<VisibleCaptureSummary[]> {
+  async queryDailyEvidence(args: { startDate: string; endDate: string; timeZone: string }): Promise<DailyEvidenceCountRow[]> {
+    if (!this.readExcluded().length) return readDailyEvidenceStats(this.db, args.startDate, args.endDate, args.timeZone);
+    // Materialized memory buckets have no source dimension. Under exclusions
+    // rebuild only the requested window from policy-filtered range reads.
+    const bounds = localDayUtcBounds(args.startDate, args.endDate, args.timeZone);
+    const captures = await this.readVisibleCaptures({ ...bounds, includeText: false }, -1);
+    const memories = await this.readHistoricalMemories(bounds, -1);
+    const rows: DailyEvidenceCountRow[] = [];
+    for (const item of captures) {
+      const dateKey = localDateKey(item.timestamp, args.timeZone);
+      if (dateKey >= args.startDate && dateKey <= args.endDate) rows.push({
+        dateKey, recordKind: 'capture', sourceKind: item.source, sourceId: '', contentRole: item.contentRole ?? '',
+        mime: item.mime ?? '', basis: item.eventTimeBasis, count: 1,
+      });
+    }
+    for (const item of memories) {
+      const dateKey = localDateKey(item.eventIso, args.timeZone);
+      if (dateKey >= args.startDate && dateKey <= args.endDate) rows.push({
+        dateKey, recordKind: 'memory', sourceKind: 'memory', sourceId: '', contentRole: '', mime: '', basis: item.eventTimeBasis, count: 1,
+      });
+    }
+    return rows;
+  }
+
+  async queryVisibleCaptures(args: Parameters<MoteContextPort['queryVisibleCaptures']>[0]): Promise<VisibleCaptureSummary[]> {
+    return this.readVisibleCaptures(args, Math.max(1, Math.min(100_000, args.limit ?? 10_000)));
+  }
+
+  private async readVisibleCaptures(args: Parameters<MoteContextPort['queryVisibleCaptures']>[0], limit: number): Promise<VisibleCaptureSummary[]> {
     if (!this.hasTable('items')) return [];
     const excluded = this.readExcluded();
     const excludeActivity = args.excludeActivityAndDeviceEvents !== false;
@@ -327,10 +336,18 @@ export class MoteContextService extends Service implements MoteContextPort {
     const clauses = this.visibleCaptureClauses(excludeActivity);
     const params: (string | number)[] = [args.before, args.after, args.after];
     if (excluded.length) {
-      clauses.push(`COALESCE(items.provenance_source_id, 'device:' || items.device_id) NOT IN (${excluded.map(() => '?').join(',')})`);
-      params.push(...excluded);
+      clauses.push(`NOT EXISTS (SELECT 1 FROM json_each(?) e WHERE e.value IN
+        (items.provenance_source_id, items.source_id, 'device:' || items.device_id))`);
+      params.push(JSON.stringify(excluded));
     }
-    const limit = Math.max(1, Math.min(100_000, args.limit ?? 10_000));
+    if (args.ids) {
+      clauses.push('items.id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(args.ids));
+    }
+    if (args.sampleAcrossRange) {
+      clauses.push('COALESCE(context_at, occurred_at) >= ?');
+      params.push(args.after);
+    }
     params.push(limit);
     if (!includeText) {
       const rows = this.db.prepare(`
@@ -364,14 +381,19 @@ export class MoteContextService extends Service implements MoteContextPort {
         mood: '',
       }));
     }
+    const selection = `COALESCE(context_at, occurred_at) < ?
+      AND (COALESCE(context_at, occurred_at) >= ? OR context_end >= ?)
+      AND ${clauses.join(' AND ')}`;
+    // Only load payloads for the sampled IDs, even for a full year of captures.
+    const sample = `id IN (SELECT max(id) FROM (
+      SELECT id, ntile(?) OVER (ORDER BY COALESCE(context_at, occurred_at), id) AS bucket
+      FROM items WHERE ${selection}
+    ) GROUP BY bucket)`;
+    if (args.sampleAcrossRange) params.unshift(limit);
     const stmt = this.db.prepare(`
       SELECT id, COALESCE(context_at, occurred_at) AS ts, event_time_basis AS basis, mime, summary, payload_json AS json
-      FROM items
-      WHERE COALESCE(context_at, occurred_at) < ?
-        AND (COALESCE(context_at, occurred_at) >= ? OR context_end >= ?)
-        AND ${clauses.join(' AND ')}
-      ORDER BY COALESCE(context_at, occurred_at) ASC
-      LIMIT ?
+      FROM items WHERE ${args.sampleAcrossRange ? sample : selection}
+      ORDER BY COALESCE(context_at, occurred_at), id LIMIT ?
     `);
     const rows = stmt.all(...params) as Array<{
       id: string;
@@ -381,11 +403,9 @@ export class MoteContextService extends Service implements MoteContextPort {
       summary: string | null;
       json: string;
     }>;
-    const shadowed = listAllShadowedIds(this.db);
     const emptyTextIds: string[] = [];
     const out: VisibleCaptureSummary[] = [];
     for (const row of rows) {
-      if (shadowed.has(row.id)) continue;
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(row.json) as Record<string, unknown>;
@@ -422,45 +442,30 @@ export class MoteContextService extends Service implements MoteContextPort {
     return out;
   }
 
-  async queryConversationTurns(args: {
-    readonly after: string;
-    readonly before: string;
-    readonly limit?: number;
-  }): Promise<ConversationTurnSummary[]> {
+  async queryConversationTurns(args: Parameters<MoteContextPort['queryConversationTurns']>[0]): Promise<ConversationTurnSummary[]> {
     const excluded = new Set(this.readExcluded());
     if (excluded.has(moteConversationSourceId) || !this.hasTable('conversation_turns')) return [];
-    const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
+    const limit = args.unmirroredOnly && args.limit === undefined ? -1 : Math.max(1, Math.min(50_000, args.limit ?? 2000));
+    const question = args.unmirroredOnly ? "substr(json_extract(json, '$.question'), 1, 220)" : "json_extract(json, '$.question')";
     const rows = this.db.prepare(`
-      SELECT id, json_extract(json, '$.createdAt') AS ts, json
+      SELECT id, json_extract(json, '$.createdAt') AS createdAt,
+        CASE WHEN json_type(json, '$.question') = 'text' THEN ${question} ELSE '' END AS question
       FROM conversation_turns
-      WHERE json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ?
-      ORDER BY ts ASC
+      WHERE json_valid(json) AND json_extract(json, '$.createdAt') >= ? AND json_extract(json, '$.createdAt') < ?
+        AND COALESCE(json_array_length(json, '$.supersededBy'), 0) = 0
+        ${args.unmirroredOnly && this.hasTable('items') ? 'AND NOT EXISTS (SELECT 1 FROM items WHERE items.id=conversation_turns.id AND items.fingerprint IS NOT NULL)' : ''}
+      ORDER BY createdAt, id
       LIMIT ?
-    `).all(args.after, args.before, limit) as Array<{ id: string; ts: string | null; json: string }>;
-    const out: ConversationTurnSummary[] = [];
-    for (const row of rows) {
-      if (!row.ts) continue;
-      let parsed: { question?: string; supersededBy?: unknown[] } | undefined;
-      try {
-        parsed = JSON.parse(row.json) as { question?: string; supersededBy?: unknown[] };
-      } catch {
-        continue;
-      }
-      if (Array.isArray(parsed?.supersededBy) && parsed.supersededBy.length > 0) continue;
-      out.push({
-        id: row.id,
-        createdAt: row.ts,
-        question: typeof parsed?.question === 'string' ? parsed.question : '',
-      });
-    }
-    return out;
+    `).all(args.after, args.before, limit);
+    return rows.map(row => ({ id: String(row.id), createdAt: String(row.createdAt), question: String(row.question) }));
   }
 
-  async queryHistoricalMemories(args: {
-    readonly after: string;
-    readonly before: string;
-    readonly limit?: number;
-  }): Promise<HistoricalMemorySummary[]> {
+  async queryHistoricalMemories(args: Parameters<MoteContextPort['queryHistoricalMemories']>[0]): Promise<HistoricalMemorySummary[]> {
+    const limit = args.consolidations && args.limit === undefined ? -1 : Math.max(1, Math.min(50_000, args.limit ?? 2000));
+    return this.readHistoricalMemories(args, limit);
+  }
+
+  private async readHistoricalMemories(args: Parameters<MoteContextPort['queryHistoricalMemories']>[0], limit: number): Promise<HistoricalMemorySummary[]> {
     if (!this.hasTable('memories')) return [];
     const materialized = !hasUnmaterializedMemoryRows(this.db);
     const statusExpr = materialized ? 'status' : "json_extract(json,'$.status')";
@@ -472,26 +477,30 @@ export class MoteContextService extends Service implements MoteContextPort {
     const excluded = this.readExcluded();
     const excludedSet = new Set(excluded);
     const eventStartCol = this.hasColumn('memories', 'event_time_start') ? 'event_time_start' : 'event_start';
-    const depExclude = excluded.length && this.hasTable('evidence_links') && this.hasTable('items')
-      ? ` AND NOT EXISTS (SELECT 1 FROM evidence_links el LEFT JOIN items i ON i.id = el.target_id AND i.deleted_at IS NULL WHERE el.owner_type='memory' AND el.owner_id = memories.id AND el.target_type IN ('item','capture') AND COALESCE(i.provenance_source_id, CASE WHEN i.fingerprint IS NOT NULL THEN 'device:' || i.device_id END, i.source_id) IN (${excluded.map(() => '?').join(',')}))`
-      : '';
-    const depParams = depExclude ? excluded : [];
-    const limit = Math.max(1, Math.min(50_000, args.limit ?? 2000));
+    const windows: string[] = [];
+    const params: Array<string | number> = [args.after];
+    if (args.consolidations !== 'only') {
+      windows.push(`(${eventStartCol} >= ? AND ${eventStartCol} < ?)
+        OR (sort_at >= ? AND sort_at < ?)
+        OR (${validFromExpr} >= ? AND ${validFromExpr} < ?)
+        OR (sort_at IS NULL AND ${eventStartCol} IS NULL AND created_at >= ? AND created_at < ?)`);
+      params.push(args.after, args.before, afterMs, beforeMs, args.after, args.before, args.after, args.before);
+    }
+    if (args.consolidations) {
+      const tier = materialized ? 'tier' : "json_extract(json, '$.tier')";
+      windows.push(`(created_at >= ? AND created_at < ? AND ${tier} = 'consolidated')`);
+      params.push(args.after, args.before);
+    }
     const rows = this.db.prepare(`
       SELECT id, created_at, sort_at, ${eventStartCol} AS event_time_start, event_time_basis, ${validFromExpr} AS valid_from, json
       FROM memories
       WHERE ${statusExpr} = 'published'
         AND ${supersededExpr} IS NULL
         AND (${validUntilExpr} IS NULL OR julianday(${validUntilExpr}) > julianday(?))
-        AND (
-          (${eventStartCol} IS NOT NULL AND ${eventStartCol} >= ? AND ${eventStartCol} < ?)
-          OR (sort_at IS NOT NULL AND sort_at >= ? AND sort_at < ?)
-          OR (${validFromExpr} >= ? AND ${validFromExpr} < ?)
-          OR (sort_at IS NULL AND ${eventStartCol} IS NULL AND created_at >= ? AND created_at < ?)
-        )${depExclude}
+        AND (${windows.join(' OR ')})
       ORDER BY COALESCE(sort_at, 0) ASC, created_at ASC
       LIMIT ?
-    `).all(args.after, args.after, args.before, afterMs, beforeMs, args.after, args.before, args.after, args.before, ...depParams, limit) as Array<{
+    `).all(...params, limit) as Array<{
       id: string;
       created_at: string;
       sort_at: number | null;
@@ -500,25 +509,23 @@ export class MoteContextService extends Service implements MoteContextPort {
       valid_from: string | null;
       json: string;
     }>;
-    const out: HistoricalMemorySummary[] = [];
-    for (const row of rows) {
-      if (memoryTouchesExcluded(row.json, excludedSet)) continue;
-      let parsed: { title?: string; statement?: string; status?: string; supersededBy?: string } | undefined;
+    const candidates = rows.flatMap(row => {
       try {
-        parsed = JSON.parse(row.json) as { title?: string; statement?: string; status?: string; supersededBy?: string };
-      } catch {
-        continue;
-      }
-      if (parsed?.status !== 'published' || parsed?.supersededBy) continue;
-      out.push({
-        id: row.id,
-        eventIso: resolveMemoryIso(row),
-        eventTimeBasis: normalizeBasis(row.event_time_basis, 'occurred'),
-        title: typeof parsed.title === 'string' ? parsed.title : '',
-        statement: typeof parsed.statement === 'string' ? parsed.statement : '',
-      });
-    }
-    return out;
+        const body = JSON.parse(row.json);
+        if (body?.status !== 'published' || body.supersededBy || touchesExcluded(body, excludedSet)) return [];
+        return [{ id: row.id, body, row }];
+      } catch { return []; }
+    });
+    const hidden = (excluded.length || args.consolidations) && this.hasTable('evidence_links') && this.hasTable('items')
+      ? hiddenDependencies(this.db, candidates, excludedSet, this.visibleCaptureClauses(false)) : new Set<string>();
+    return candidates.flatMap(({ id, body, row }) => hidden.has(id) ? [] : [{
+      id,
+      eventIso: resolveMemoryIso(row),
+      ...(body.tier === 'consolidated' ? { consolidatedAt: row.created_at } : {}),
+      eventTimeBasis: normalizeBasis(row.event_time_basis, 'occurred'),
+      title: typeof body.title === 'string' ? body.title : '',
+      statement: typeof body.statement === 'string' ? body.statement : '',
+    }]);
   }
 }
 

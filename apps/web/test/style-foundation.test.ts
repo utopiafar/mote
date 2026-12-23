@@ -112,8 +112,18 @@ test('sub-page navigation, segmented tabs, notifications, workbench and insight 
     'plugins/browsing-footprint/BrowsingFootprintPage.tsx',
     'plugins/spending-ledger/SpendingLedgerPage.tsx',
     'plugins/time-allocation/TimeAllocationPage.tsx',
+    'plugins/life-pulse/LifePulsePage.tsx',
+    'plugins/life-pulse/PulseBriefPanel.tsx',
+    'plugins/life-pulse/EvidenceDrawer.tsx',
   ]) {
     const tsx = read(file);
     assert.doesNotMatch(tsx, /\b(primary-button|secondary-button)\b/, `${file} must use Mote button classes`);
   }
+});
+
+test('Life Pulse surfaces, typography and chart colors follow the active Mote tokens', () => {
+  const css = read('plugins/life-pulse/life-pulse.css');
+  for (const token of ['--mote-surface', '--mote-ink', '--mote-accent', '--mote-tint', '--mote-font-mono'])
+    assert.ok(css.includes(token), token);
+  assert.doesNotMatch(css, /#[a-f\d]{3,8}\b|\b(?:rgb|hsl)a?\(/i);
 });

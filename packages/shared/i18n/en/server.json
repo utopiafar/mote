@@ -262,5 +262,15 @@
   "以英文逗号分隔要跳过的 appId、应用名或域名关键词。": "Comma-separated app IDs, app names, or domain keywords to skip.",
   "历史回溯资料（超过 {0} 天）": "Historical backfill (older than {0} days)",
   "超过 {0} 天无新进展且无未来截止日期": "No new progress for over {0} days and no future deadline",
-  "超过 {0} 天未确认且无未来截止日期": "Unconfirmed for over {0} days with no future deadline"
+  "超过 {0} 天未确认且无未来截止日期": "Unconfirmed for over {0} days with no future deadline",
+  "整合记忆": "Consolidated memory",
+  "助手卡片": "Assistant card",
+  "本期没有可提炼的证据。": "There is no evidence to summarize for this period.",
+  "尚未配置模型，仍可查看实时统计。": "No model is configured. Live statistics are still available.",
+  "本期简报正在提炼。": "A brief for this period is already in progress.",
+  "证据已变更，请重新提炼。": "The underlying evidence has changed. Generate a new brief.",
+  "提炼已取消。": "Brief generation canceled.",
+  "未能生成有效简报，请稍后重试。": "Could not generate a valid brief. Try again later.",
+  "时区无效，请选择有效的时区。": "Select a valid time zone.",
+  "周期无效，请按日、月或年的格式输入日期。": "Enter a valid date matching the selected day, month or year format."
 }

@@ -271,6 +271,8 @@ function createNoopContextPort() {
       totalMediaPlaybackMs: 0,
       windowCount: 0,
     }),
+    queryDailyEvidence: async () => [],
+    queryAssistantCards: async () => [],
     queryVisibleCaptures: async () => [],
     queryConversationTurns: async () => [],
     queryHistoricalMemories: async () => [],

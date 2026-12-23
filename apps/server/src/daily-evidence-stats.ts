@@ -64,7 +64,8 @@ function hasColumn(db:DatabaseSync,table:string,column:string):boolean{
 function projectionRevision(db:DatabaseSync):string{
   const parts:string[]=[];
   if(hasColumn(db,'items','capture_source')){
-    const row=db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(privacy_excluded),0) AS excluded,COALESCE(SUM(deleted_at IS NOT NULL),0) AS deleted,COALESCE(SUM(unixepoch(COALESCE(context_at,occurred_at),'subsec')),0) AS event_ms FROM items").get()!;
+    const canonical=hasColumn(db,'items','canonical_item_id')?' WHERE canonical_item_id IS NULL':'';
+    const row=db.prepare("SELECT COUNT(*) AS n,COALESCE(SUM(privacy_excluded),0) AS excluded,COALESCE(SUM(deleted_at IS NOT NULL),0) AS deleted,COALESCE(SUM(unixepoch(COALESCE(context_at,occurred_at),'subsec')),0) AS event_ms FROM items"+canonical).get()!;
     parts.push(`items:${row.n}:${row.excluded}:${row.deleted}:${row.event_ms}`);
   }
   if(hasTable(db,'connector_sync_state')){
@@ -95,6 +96,7 @@ function captureSelection(db:DatabaseSync):string{
     "COALESCE(items.privacy_collection,'content')!='activity'",
     "COALESCE(items.capture_source,'screen') NOT IN ('activity','device_event')",
   ];
+  if(hasColumn(db,'items','canonical_item_id'))clauses.push('items.canonical_item_id IS NULL');
   if(hasTable(db,'connector_sync_state')){
     const fileHead=hasTable(db,'file_control_state')?" OR items.id IN (SELECT item_id FROM file_control_state WHERE kind='file_head')":'';
     clauses.push(`(NOT EXISTS(SELECT 1 FROM connector_sync_state v WHERE v.kind='source_version' AND v.content_text=items.id) OR EXISTS(SELECT 1 FROM connector_sync_state h WHERE h.kind='source_head' AND h.content_text=items.id AND h.current=1)${fileHead})`);
@@ -273,9 +275,12 @@ export function rebuildDailyEvidenceStats(db:DatabaseSync,requestedTimeZone=DEFA
       for(const row of rows)add(memoryProjection(row,timeZone));
     }
     db.prepare('DELETE FROM daily_evidence_stats WHERE time_zone=?').run(timeZone);
-    const insert=db.prepare(`INSERT INTO daily_evidence_stats(time_zone,date_key,record_kind,source_kind,provenance_source_id,content_role,mime,event_time_basis,evidence_count)
-      VALUES(?,?,?,?,?,?,?,?,?)`);
-    for(const {row,count} of grouped.values())insert.run(timeZone,row.dateKey,row.recordKind,row.sourceKind,row.sourceId,row.contentRole,row.mime,row.basis,count);
+    // A first request for a new time zone can build a full year of buckets.
+    // Write the projection in one statement, independent of the number of dates.
+    db.prepare(`INSERT INTO daily_evidence_stats(time_zone,date_key,record_kind,source_kind,provenance_source_id,content_role,mime,event_time_basis,evidence_count)
+      SELECT ?,value->>'$.row.dateKey',value->>'$.row.recordKind',value->>'$.row.sourceKind',value->>'$.row.sourceId',
+        value->>'$.row.contentRole',value->>'$.row.mime',value->>'$.row.basis',value->>'count'
+      FROM json_each(?)`).run(timeZone,JSON.stringify([...grouped.values()]));
     finishIncremental(db,timeZone);
     if(own)db.exec('COMMIT');
     return grouped.size;

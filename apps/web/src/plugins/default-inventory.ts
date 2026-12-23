@@ -41,6 +41,7 @@ export const defaultWebPluginSources: readonly DefaultWebPluginSource[] = [
   { packageId: 'mote.climate-map', exportName: 'climateMap', load: () => import('./climate-map/plugin') },
   { packageId: 'mote.browsing-footprint', exportName: 'browsingFootprint', load: () => import('./browsing-footprint/plugin') },
   { packageId: 'mote.spending-ledger', exportName: 'spendingLedger', load: () => import('./spending-ledger/plugin') },
+  { packageId: 'mote.life-pulse', exportName: 'lifePulse', load: () => import('./life-pulse/plugin') },
   { packageId: 'mote.time-allocation', exportName: 'timeAllocation', load: () => import('./time-allocation/plugin') },
 ];
 

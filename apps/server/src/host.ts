@@ -111,6 +111,7 @@ import {CLIMATE_MAP_REVISION} from './projection-revisions.js';
 import {createClimateMapHostPlugin} from './plugins/climate-map/index.js';
 import {createBrowsingFootprintHostPlugin} from './plugins/browsing-footprint/index.js';
 import {createSpendingLedgerHostPlugin} from './plugins/spending-ledger/index.js';
+import {createLifePulseHostPlugin} from './plugins/life-pulse/index.js';
 import {createTimeAllocationHostPlugin} from './plugins/time-allocation/index.js';
 import {migrateLegacyInsightTables} from './plugins/insight-legacy-migration.js';
 import {FactStreamReader} from './fact-stream.js';
@@ -1025,6 +1026,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     createBrowsingFootprintHostPlugin(),
     createSpendingLedgerHostPlugin(true,backgroundWorker?{dbPath:bgWorkerDbPath,worker:backgroundWorker,getExcludedSourceIds}:undefined),
     createTimeAllocationHostPlugin(),
+    createLifePulseHostPlugin(),
   ]){
     pluginCenter.registerPlugin(insightPlugin.build);
     insightCordisServices.routes.registerFeatureRoute(insightPlugin.routeFor(insightCordisServices.routes));

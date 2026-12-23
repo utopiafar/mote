@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { LIFE_PULSE_BUILD_ID, LIFE_PULSE_PLUGIN_ID } from '@mote/shared/life-pulse';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -52,7 +53,7 @@ function fixtureConfig(directory: string, withModel = false): ConfigurationPlatf
   };
 }
 
-test('all 3 downstream insight plugins toggle independently via PluginCenter, persist state across restart, and enforce owner auth', async t => {
+test('all 4 downstream insight plugins toggle independently via PluginCenter, persist state across restart, and enforce owner auth', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-downstream-toggle-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -71,6 +72,7 @@ test('all 3 downstream insight plugins toggle independently via PluginCenter, pe
     [BROWSING_FOOTPRINT_BUILD_ID, BROWSING_FOOTPRINT_PLUGIN_ID],
     [SPENDING_LEDGER_BUILD_ID, SPENDING_LEDGER_PLUGIN_ID],
     [TIME_ALLOCATION_BUILD_ID, TIME_ALLOCATION_PLUGIN_ID],
+    [LIFE_PULSE_BUILD_ID, LIFE_PULSE_PLUGIN_ID],
   ] as const) {
     const entry = builds.find(b => b.id === buildId);
     assert.ok(entry, `${buildId} must be registered`);
@@ -88,6 +90,7 @@ test('all 3 downstream insight plugins toggle independently via PluginCenter, pe
     '/api/plugins/browsing-footprint/summary',
     '/api/plugins/spending-ledger/summary',
     '/api/plugins/time-allocation/summary',
+    '/api/plugins/life-pulse/summary',
   ]) {
     assert.equal((await node.app.inject({ url })).statusCode, 401);
     assert.equal((await node.app.inject({ url, headers: collectorHeaders })).statusCode, 403);
