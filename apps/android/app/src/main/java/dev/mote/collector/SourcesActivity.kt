@@ -756,7 +756,12 @@ class SourcesActivity : MoteActivity() {
             startActivity(Intent(this, FileTaskActivity::class.java).putExtra("sourceId", source.id)); return
         }
         editingSource = source; editingNewSource = newSource; draftControls.clear()
-        val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 12, 28, 12) }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val side = moteDp(20)
+            val gap = moteDp(MoteTheme.spaceInline)
+            setPadding(side, gap, side, gap)
+        }
         fun field(label: String, value: String, numeric: Boolean = false): EditText {
             form.addView(TextView(this).apply { text = label })
             return EditText(this).apply { setText(value); if (numeric) inputType = InputType.TYPE_CLASS_NUMBER; form.addView(this); draftControls[label] = this }

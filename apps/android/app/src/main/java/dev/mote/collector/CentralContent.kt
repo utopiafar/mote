@@ -24,6 +24,14 @@ import java.io.File
 /** A reader handoff keeps the visible reference title, never a rewritten evidence ID. */
 internal data class AskEvidence(val id: String, val label: String?)
 
+/** Int.MAX_VALUE means "follow the newest answer". Android's ScrollView
+ * adds the viewport height before clamping, so passing that sentinel overflows. */
+internal fun ScrollView.restoreBoundedScroll(position: Int) {
+    val contentHeight = getChildAt(0)?.height ?: 0
+    val viewport = (height - paddingTop - paddingBottom).coerceAtLeast(0)
+    scrollTo(0, position.coerceIn(0, (contentHeight - viewport).coerceAtLeast(0)))
+}
+
 /** Reusable native central content. The host owns the window and primary navigation. */
 internal class CentralContent(
     private val activity: MoteActivity,
@@ -661,7 +669,17 @@ internal class CentralContent(
     }
     internal fun contentScroll() = scroll.scrollY
     internal fun askScrollPosition(): Int = if (!scroll.canScrollVertically(1)) Int.MAX_VALUE else scroll.scrollY
-    internal fun restoreContentScroll(position: Int) { val stamp = revision; scroll.post { if (stamp == revision) scroll.scrollTo(0, position.coerceAtLeast(0)) } }
+    internal fun restoreContentScroll(position: Int) {
+        val stamp = revision
+        scroll.post {
+            if (stamp != revision) return@post
+            if (scroll.isLayoutRequested) {
+                androidx.core.view.OneShotPreDrawListener.add(scroll) {
+                    if (stamp == revision) scroll.restoreBoundedScroll(position)
+                }
+            } else scroll.restoreBoundedScroll(position)
+        }
+    }
     internal fun openWorkDestination(page: String) {
         if (openLocalPage != null && page == "ask") localPage("ASK")
         else if (openLocalPage != null && page == "sources") localPage("SOURCES")
@@ -935,7 +953,7 @@ internal class CentralContent(
         val offline = page == "ask" && networkFailure(error)
         // The composer's own notice already says what happened; a raw transport
         // message from the platform is not an authored interface string.
-        notice(if (offline) "" else (if(page=="ask")screens?.askFailurePresentation(error) else null) ?: error.message ?: MoteI18n.text("操作失败"))
+        notice(if (offline) "" else (if(page=="ask")screens?.askFailurePresentation(error) else null) ?: error.centralReadMessage(MoteI18n.text("操作失败")))
         if (offline) screens?.showOffline()
         if (client == null && body.childCount == 0) {
             button(MoteI18n.text("重试")) { recreate() }; connectionButton()

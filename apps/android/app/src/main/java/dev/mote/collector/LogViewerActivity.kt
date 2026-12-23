@@ -17,6 +17,7 @@ class LogViewerActivity : MoteActivity() {
     private lateinit var refresh: Button
     private lateinit var entries: LinearLayout
     private lateinit var more: Button
+    private var detailDialog: android.app.AlertDialog? = null
     private var revision = 0
     private var rawLog = ""
     private var selectedLevel: String? = null
@@ -36,15 +37,19 @@ class LogViewerActivity : MoteActivity() {
         }
         filtered.asReversed().take(visibleLimit).forEach { line ->
             val fields = line.trim().split(Regex("\\s+"), limit = 5)
-            val title = if (fields.size >= 4) "${fields[0]} · ${fields[3]}" else line
+            val title = if (fields.size >= 4) "${localDisplayTime(fields[0])} · ${fields[3]}" else line
             val detail = if (fields.size >= 5) "${fields[1]} · ${fields[4].removePrefix("- ")}" else ""
             SecondaryUi.row(entries, title, detail) {
                 val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(moteDp(20), moteDp(12), moteDp(20), moteDp(12)) }
                 SecondaryUi.text(content, line).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
                 if (fields.getOrNull(3) == "UPLOAD") SecondaryUi.text(content, MoteI18n.text("上传请求完成不证明每份原件已接收。"), muted = true)
-                MoteDialogBuilder(this).setTitle(MoteI18n.text("日志详情"))
-                    .setView(ScrollView(this).apply { addView(content) }).setPositiveButton(MoteI18n.text("关闭"), null).show()
-                    .window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                detailDialog?.dismiss()
+                val dialog = MoteDialogBuilder(this).setTitle(MoteI18n.text("日志详情"))
+                    .setView(ScrollView(this).apply { addView(content) }).setPositiveButton(MoteI18n.text("关闭"), null).create()
+                dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                dialog.setOnDismissListener { if (detailDialog === it) detailDialog = null }
+                detailDialog = dialog
+                dialog.show()
             }
         }
         more.visibility = if (filtered.size > visibleLimit) android.view.View.VISIBLE else android.view.View.GONE
@@ -118,5 +123,11 @@ class LogViewerActivity : MoteActivity() {
         outState.putBoolean("failedOnly", failedOnly); outState.putString("level", selectedLevel); outState.putBoolean("wrap", wrap); outState.putInt("limit", visibleLimit)
         super.onSaveInstanceState(outState)
     }
-    override fun onDestroy() { revision++; executor.shutdown(); super.onDestroy() }
+    override fun onDestroy() {
+        revision++
+        executor.shutdown()
+        detailDialog?.dismiss()
+        detailDialog = null
+        super.onDestroy()
+    }
 }

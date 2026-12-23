@@ -12,7 +12,9 @@ internal class NativeSectionTabs(context: Context, choices: List<Pair<String, St
     private val linePaint = Paint()
     private val entries = choices.map { (id, label) -> id to TextView(context).apply {
         text = MoteI18n.text(label); contentDescription = text; tag = identity + ":" + id
-        gravity = Gravity.CENTER; minHeight = context.moteDp(42); isFocusable = true
+        gravity = Gravity.CENTER; minHeight = context.moteDp(MoteTheme.controlHeight); isFocusable = true
+        minWidth = context.moteDp(MoteTheme.controlHeight)
+        if (!choiceStyle) background = MoteUi.clickable(context, NativeColorRole.TRANSPARENT, NativeRadiusRole.CONTROL, false)
         setPadding(context.moteDp(if(choiceStyle)11 else 0),context.moteDp(if(choiceStyle)7 else 8),context.moteDp(if(choiceStyle)11 else 0),context.moteDp(if(choiceStyle)7 else 11))
         MoteUi.type(this,if(choiceStyle)11 else 13,medium=true)
         setOnClickListener { changed(id) }
@@ -41,7 +43,10 @@ internal class NativeSectionTabs(context: Context, choices: List<Pair<String, St
         entries.forEach { (id, view) ->
             view.isSelected=id==value
             MoteUi.textColor(view,if(choiceStyle&&view.isSelected)NativeColorRole.ACCENT else if(view.isSelected)NativeColorRole.INK else NativeColorRole.MUTED)
-            if(choiceStyle)NativePresentationStyles.bind(view,"location-choice"){node->node.background=MoteUi.shape(context,if(node.isSelected)NativeColorRole.TINT else NativeColorRole.SURFACE,5,true,if(node.isSelected)NativeColorRole.ACCENT else NativeColorRole.BORDER)}
+            if (choiceStyle) NativePresentationStyles.bind(view, "location-choice") { node ->
+                node.background = MoteUi.clickable(context, if (node.isSelected) NativeColorRole.TINT else NativeColorRole.SURFACE,
+                    NativeRadiusRole.CONTROL, true, if (node.isSelected) NativeColorRole.ACCENT else NativeColorRole.BORDER)
+            }
             view.invalidate()
         }
     }

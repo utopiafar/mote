@@ -197,7 +197,8 @@ internal object MoteUi {
     fun styleTree(view: View) {
         when (view) {
             is Spinner -> select(view)
-            is Button -> if (view !is CompoundButton) {
+            // A compact action already owns a padded touch target around its visual label.
+            is Button -> if (view !is CompoundButton && !NativePresentationStyles.hasRole(view, "small-button")) {
                 action(view, view.getTag(R.id.mote_button_role) as? ButtonRole ?: if (view.getTag(R.id.mote_primary) == true) ButtonRole.PRIMARY else ButtonRole.SECONDARY)
                 (view.layoutParams as? LinearLayout.LayoutParams)?.let {
                     // A bottom margin in a vertically centered horizontal row shifts
@@ -383,6 +384,16 @@ internal fun Activity.moteDetailPageContent(primary: MotePrimaryTab? = detailTab
 
 /** Dynamic dialogs use the same fields/buttons and outside-field keyboard dismissal. */
 class MoteDialogBuilder(context: Context) : android.app.AlertDialog.Builder(context) {
+    /** A custom input gets no horizontal inset from the platform alert panel. */
+    fun setField(field: EditText): MoteDialogBuilder = apply {
+        val side = context.moteDp(20)
+        val gap = context.moteDp(MoteTheme.spaceInline)
+        setView(FrameLayout(context).apply {
+            setPadding(side, gap, side, gap)
+            addView(field, FrameLayout.LayoutParams(-1, -2))
+        })
+    }
+
     override fun create(): android.app.AlertDialog = super.create().also { dialog ->
         dialogs.add(java.lang.ref.WeakReference(dialog))
         val window = dialog.window ?: return@also

@@ -13,6 +13,7 @@ import dev.mote.collector.BuildConfig
 import dev.mote.collector.CentralAdmin
 import dev.mote.collector.CentralClient
 import dev.mote.collector.CentralFailure
+import dev.mote.collector.centralReadMessage
 import dev.mote.collector.CentralProcessingPresentation
 import dev.mote.collector.CentralScreens
 import dev.mote.collector.CollectorConfig
@@ -578,7 +579,7 @@ internal class ConnectionServicesSection(
     }
 
     private fun failure(error: Throwable) {
-        parent.addView(text(error.message ?: MoteI18n.text("需要处理"), NativeFontRole.SUPPORT, NativeColorRole.WARNING))
+        parent.addView(text(error.centralReadMessage(MoteI18n.text("需要处理")), NativeFontRole.SUPPORT, NativeColorRole.WARNING))
         parent.addView(MoteComponents.smallButton(activity, "重试") { load() })
     }
 

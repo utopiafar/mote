@@ -10,6 +10,7 @@ import java.time.ZoneId
 
 internal class UploadHistoryPanel(private val activity: Activity, private val body: LinearLayout, state: Bundle?) {
     private val task = UiTask(activity)
+    private var refreshPending = false
     private val status = TextView(activity)
     private val dates = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     private val expanded = state?.getStringArrayList("history-dates")?.toMutableSet() ?: mutableSetOf()
@@ -22,10 +23,13 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
         body.addView(status)
         body.addView(TextView(activity).apply { text = MoteI18n.text("采集、记录、来源、文件与附件的上传批次。") })
         body.addView(dates)
-        val paging = LinearLayout(activity).also(body::addView)
+        val paging = LinearLayout(activity).also {
+            body.addView(it, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.moteDp(MoteTheme.spaceInline) })
+        }
         previous.text = MoteI18n.text("上一页"); previous.setOnClickListener { page--; scroll = 0; render() }
         next.text = MoteI18n.text("下一页"); next.setOnClickListener { page++; scroll = 0; render() }
-        paging.addView(previous, LinearLayout.LayoutParams(0, -2, 1f)); paging.addView(next, LinearLayout.LayoutParams(0, -2, 1f))
+        paging.addView(previous, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = activity.moteDp(MoteTheme.spaceInline) })
+        paging.addView(next, LinearLayout.LayoutParams(0, -2, 1f))
         body.addView(Button(activity).apply { text = MoteI18n.text("上传历史保存时长"); setOnClickListener { activity.startActivity(Intent(activity, UploadHistorySettingsActivity::class.java)) } })
         body.addView(Button(activity).apply { text = MoteI18n.text("采集与存储详情"); setOnClickListener { activity.startActivity(Intent(activity, ActivityStatsActivity::class.java)) } })
         MoteUi.styleTree(body)
@@ -36,12 +40,14 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
         state.putInt("history-page", page); state.putInt("history-scroll", scroller()?.scrollY ?: scroll)
     }
     fun load() {
-        if (task.busy) return
+        if (task.busy) { refreshPending = true; return }
+        if (dates.childCount > 0) scroll = scroller()?.scrollY ?: scroll
         task.start(MoteI18n.text("正在读取…"), MoteComponents.progress(status), { UploadHistoryModel.read(activity.applicationContext) }) { result ->
             result.onSuccess { batches = it; render() }.onFailure {
                 dates.removeAllViews(); previous.isEnabled = false; next.isEnabled = false
                 status.text = MoteI18n.text("上传历史暂不可读取，刷新重试")
             }
+            if (refreshPending) { refreshPending = false; load() }
         }
     }
     private fun render() {
@@ -58,13 +64,13 @@ internal class UploadHistoryPanel(private val activity: Activity, private val bo
                 moteDisclosureGlyph(isSelected)
                 tag = "history-date-$date"
                 setOnClickListener { scroll = scroller()?.scrollY ?: 0; if (!expanded.add(date)) expanded.remove(date); render() }
-            }))
+            }), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.moteDp(MoteTheme.spaceInline) })
             if (date in expanded) rows.forEach { batch ->
                 dates.addView(MoteUi.button(Button(activity).apply {
                     tag = "history-batch-${batch.id}"
                     text = java.time.Instant.ofEpochMilli(batch.at).atZone(ZoneId.systemDefault()).toLocalTime().withNano(0).toString() + " · " + MoteI18n.text("已确认 {0} 条", batch.received)
                     setOnClickListener { scroll = scroller()?.scrollY ?: 0; activity.startActivity(Intent(activity, UploadBatchActivity::class.java).putExtra("batchId", batch.id)) }
-                }))
+                }), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = activity.moteDp(MoteTheme.spaceInline) })
             }
         }
         body.post { scroller()?.scrollTo(0, scroll) }

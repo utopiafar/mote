@@ -103,7 +103,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
                     selected = work.getString("id"); section = "overview"; branchCursor = 0; branchPrevious.clear();memoryResults.clear(); detail(selected!!)
                 }
                 progress(work.getJSONObject("progress"), row, compact = true)
-                text(work.optString("updatedAt"), NativeFontRole.META, row)
+                text(localDisplayTime(work.optString("updatedAt")), NativeFontRole.META, row)
             }
             if (previous.isNotEmpty()) button(MoteI18n.text("上一页")) { cursor = previous.removeAt(previous.lastIndex); list() }
             if (!page.isNull("nextCursor")) button(MoteI18n.text("下一页")) { previous.add(cursor); cursor = page.getInt("nextCursor"); list() }
@@ -195,7 +195,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
         text(MoteI18n.text("最近进展"), NativeFontRole.SECTION)
         val events = work.optJSONArray("events") ?: JSONArray()
         for (index in 0 until events.length()) events.getJSONObject(index).let { event ->
-            text(event.optString("at"), NativeFontRole.META)
+            text(localDisplayTime(event.optString("at")), NativeFontRole.META)
             text(event.optString("summary").ifBlank { MoteI18n.text(CentralWorkPresentation.event(event.optString("type"))) })
         }
         questions(work)

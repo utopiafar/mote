@@ -25,6 +25,7 @@ class LibrarySourceReaderActivity : MoteActivity() {
     private val reader by lazy { NativeLibraryPlugin.owner(this).reader() }
     private var generation = 0
     private var offset = 0
+    private var cursor: MaterialViewCursor? = MaterialViewCursor()
     private var memberOffset = 0
     private var exportGeneration: Long? = null
     private var exportOrigin: String? = null
@@ -48,6 +49,8 @@ class LibrarySourceReaderActivity : MoteActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state); window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         offset = state?.getInt("offset") ?: 0; memberOffset = state?.getInt("members") ?: 0
+        if (state != null) cursor = if (state.getBoolean("raw") || offset > 0) null
+            else MaterialViewCursor(state.getInt("block"), state.getInt("sourceOffset"))
         exportGeneration = state?.getLong("exportGeneration")?.takeIf { it >= 0 }; exportOrigin = state?.getString("exportOrigin")
         body = moteDetailPage(title = MoteI18n.text("资料详情"))
     }
@@ -64,7 +67,7 @@ class LibrarySourceReaderActivity : MoteActivity() {
         if (key("type") != "original") {
             val current = renderedPage
             task.start("", {}, {
-                when (val outcome = reader.open(request, offset, memberOffset)) {
+                when (val outcome = reader.open(request, offset, memberOffset, cursor)) {
                     is LibraryReader.Available -> pageSignature(outcome.page) to false
                     is LibraryReader.Unreadable -> null to true
                     is LibraryReader.Failed -> null to FileViewPresentation.revoked(outcome.error)
@@ -91,14 +94,20 @@ class LibrarySourceReaderActivity : MoteActivity() {
         }
     }
     private fun pageSignature(page: LibraryReader.LibraryPage): String = listOf(key("type"), page.item.toString(), page.text,
-        page.nextOffset, page.range?.toString(), page.members?.toString(), page.fileView?.let { FileViewPresentation.summary(it).signature })
+        page.nextOffset, page.range?.toString(), page.sourceView?.toString(), page.members?.toString(), page.fileView?.let { FileViewPresentation.summary(it).signature })
         .joinToString("|")
-    override fun onSaveInstanceState(state: Bundle) { state.putInt("offset", offset); state.putInt("members", memberOffset); state.putLong("exportGeneration", exportGeneration ?: -1); state.putString("exportOrigin", exportOrigin); super.onSaveInstanceState(state) }
+    override fun onSaveInstanceState(state: Bundle) {
+        state.putInt("offset", offset); state.putInt("members", memberOffset)
+        state.putBoolean("raw", cursor == null)
+        cursor?.let { state.putInt("block", it.block); state.putInt("sourceOffset", it.offset) }
+        state.putLong("exportGeneration", exportGeneration ?: -1); state.putString("exportOrigin", exportOrigin)
+        super.onSaveInstanceState(state)
+    }
     private fun load() {
         if (task.busy) return
         val stamp = ++generation
         body.removeAllViews(); body.addView(MoteComponents.skeleton(this, MoteI18n.text("正在读取…")))
-        task.start("", {}, { reader.open(request(), offset, memberOffset) }) { result ->
+        task.start("", {}, { reader.open(request(), offset, memberOffset, cursor) }) { result ->
             if (stamp != generation) { load(); return@start }
             body.removeAllViews()
             // A result assembled under a selection that has since been revoked
@@ -120,11 +129,23 @@ class LibrarySourceReaderActivity : MoteActivity() {
         val type = key("type")
         text(page.item.optString("title", page.item.optString("windowTitle")), NativeFontRole.TITLE_MOBILE)
         text(MoteI18n.text(if (type == "material") "整理资料" else "原文与出处"), NativeFontRole.SECTION)
-        text(page.text.ifBlank { MoteI18n.text("此版本没有保存正文。") }).setLineSpacing(0f, 1.35f)
-        page.nextOffset?.let { next -> button(MoteI18n.text("继续展开")) { offset = next; load() } }
-        if (offset > 0) button(MoteI18n.text("返回原文开头")) { offset = 0; load() }
+        val view = page.sourceView
+        val readable = view?.getJSONArray("items")?.let { items ->
+            (0 until items.length()).map { items.getJSONObject(it).optString("text") }
+                .filter(String::isNotBlank).joinToString("\n\n").ifBlank { MoteI18n.text("本页暂无文字正文。") }
+        } ?: page.text.ifBlank { MoteI18n.text("此版本没有保存正文。") }
+        text(readable).setLineSpacing(0f, 1.35f)
+        if (view != null) {
+            MaterialViewCursor.next(view)?.let { next -> button(MoteI18n.text("继续展开")) { cursor = next; load() } }
+        } else {
+            page.nextOffset?.let { next -> button(MoteI18n.text("继续展开")) { offset = next; load() } }
+        }
+        if (offset > 0 || cursor != MaterialViewCursor()) {
+            button(MoteI18n.text("返回原文开头")) { offset = 0; cursor = MaterialViewCursor(); load() }
+        }
 
         val details = SecondaryUi.disclosure(body, MoteI18n.text("来源与处理"), "library-source-details", expanded = memberOffset > 0)
+        if (view != null) button(MoteI18n.text("查看原文"), details) { cursor = null; load() }
         if (type == "material") text(LocalContentPresentation.centralStatus(null, page.item), parent = details)
         page.item.optString("sourceDescription").takeIf(String::isNotBlank)?.let { text(it, parent = details) }
         page.item.optJSONObject("attributionContext")?.let { context ->

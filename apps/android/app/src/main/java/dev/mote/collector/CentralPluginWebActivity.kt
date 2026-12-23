@@ -206,6 +206,12 @@ class CentralPluginWebActivity : MoteActivity() {
                     v?.evaluateJavascript(CentralNativeBridgeContract.BOOTSTRAP_JS, null)
                 }
 
+                override fun onPageFinished(v: WebView?, url: String?) {
+                    super.onPageFinished(v, url)
+                    // A theme switch can race the initial load or a history navigation.
+                    if (v != null && v === webView) syncEmbedTheme(v)
+                }
+
                 override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
                     val targetUrl = request?.url?.toString() ?: return true
                     if (boundServer.isNotBlank() && CentralWebOriginGuard.isAllowedSameOrigin(targetUrl, boundServer)) {
@@ -241,6 +247,17 @@ class CentralPluginWebActivity : MoteActivity() {
 
     private fun isDarkMode(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        webView?.let(::syncEmbedTheme)
+    }
+
+    private fun syncEmbedTheme(view: WebView) {
+        val url = view.url ?: return
+        if (boundServer.isBlank() || !CentralWebOriginGuard.isAllowedSameOrigin(url, boundServer)) return
+        view.evaluateJavascript(CentralNativeBridgeContract.embedThemeScript(isDarkMode(), NativeUiPacks.registry.theme()), null)
+    }
 
     private fun reloadSession() {
         val view = webView

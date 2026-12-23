@@ -5,6 +5,13 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URI
 
+/** Show a localized transport error without changing the exception used for retry decisions. */
+internal fun Throwable.centralReadMessage(fallback: String): String = when (this) {
+    is java.net.SocketTimeoutException -> MoteI18n.text("操作超时")
+    is java.io.IOException -> MoteI18n.text("读取失败")
+    else -> message ?: fallback
+}
+
 /** Server/provider detail is untrusted. Only protocol codes select recovery advice. */
 internal class CentralFailure(val status: Int, val code: String = "", val detail: String = "") : IllegalStateException(centralFailureMessage(status, code))
 

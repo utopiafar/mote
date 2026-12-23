@@ -48,7 +48,9 @@ class FileContentActivity : MoteActivity() {
         derivedCapture = savedInstanceState?.getString("derivedCapture")
         derivedOrigin = savedInstanceState?.getString("derivedOrigin")
         savedInstanceState?.getString("exportRevision")?.let { revision -> exportVersion = Triple(savedInstanceState.getString("exportSource", ""), savedInstanceState.getString("exportExternal", ""), revision) }
-        content = moteDetailPage().apply { background = MoteUi.shape(this@FileContentActivity, NativeColorRole.SURFACE, NativeRadiusRole.READING) }
+        content = moteDetailPage(title = MoteI18n.text("资料详情")).apply {
+            background = MoteUi.shape(this@FileContentActivity, NativeColorRole.SURFACE, NativeRadiusRole.READING)
+        }
     }
     override fun onSaveInstanceState(state: Bundle) {
         state.putString("derivedReader", derivedReader); state.putString("derivedCapture", derivedCapture); state.putString("derivedOrigin", derivedOrigin)
@@ -79,8 +81,13 @@ class FileContentActivity : MoteActivity() {
     private fun load(automatic: Boolean = false) {
         if (task.busy) return
         val generation = ++viewGeneration
-        val sourceId = intent.getStringExtra("sourceId") ?: return
-        val external = intent.getStringExtra("externalId") ?: return
+        val sourceId = intent.getStringExtra("sourceId")
+        val external = intent.getStringExtra("externalId")
+        if (sourceId.isNullOrBlank() || external.isNullOrBlank()) {
+            content.removeAllViews()
+            text(MoteI18n.text("内容暂不可读取，原数据保留。"))
+            return
+        }
         val pageOffset = offset; val pinnedReader = derivedReader; val pinnedCapture = derivedCapture; val pinnedOrigin = derivedOrigin
         if (!automatic) { content.removeAllViews(); content.addView(MoteComponents.skeleton(this, MoteI18n.text("正在读取内容…"))) }
         task.start(MoteI18n.text("正在读取内容…"), {}, {
@@ -114,7 +121,7 @@ class FileContentActivity : MoteActivity() {
         val row = detail.row; val item = detail.item
         text(item.optString("title"), MoteTheme.fontTitleMobile.toFloat()).apply { MoteUi.type(this, NativeFontRole.TITLE_MOBILE, medium = true) }
         text(MoteI18n.text("来源：{0}", detail.source.name), MoteTheme.fontSupport.toFloat()).apply { MoteUi.textColor(this, NativeColorRole.MUTED) }
-        text(item.optString("observedAt"), MoteTheme.fontMeta.toFloat()).apply { MoteUi.textColor(this, NativeColorRole.MUTED) }
+        text(localDisplayTime(item.optString("observedAt")), MoteTheme.fontMeta.toFloat()).apply { MoteUi.textColor(this, NativeColorRole.MUTED) }
         if (detail.failed) text(MoteI18n.text("中央暂不可用 · 保留本机状态，恢复连接后重试"), MoteTheme.fontSupport.toFloat())
         if (!row.has("pending") && row.optString("captureId").isNotBlank() && detail.access.client == null) {
             text(MoteI18n.text("登录中央后，可在这里读取原文与整理状态。"), MoteTheme.fontSupport.toFloat())

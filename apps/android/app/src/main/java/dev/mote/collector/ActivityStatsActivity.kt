@@ -93,7 +93,7 @@ class ActivityStatsActivity : MoteActivity() {
                 val sourcePending = sourceStore.sources().sumOf { sourceStore.state(it.id).optJSONArray("pending")?.length() ?: 0 }
                 val content = buildString {
                     append(MoteI18n.text("当前采集\n状态：{0}\n", if (Settings(this@ActivityStatsActivity).enabled) MoteI18n.text("已启用") else MoteI18n.text("已停止")))
-                    append(MoteI18n.text("起算：{0}\n", Instant.ofEpochMilli(state.getLong("epochAtMs"))))
+                    append(MoteI18n.text("起算：{0}\n", localDisplayTime(Instant.ofEpochMilli(state.getLong("epochAtMs")))))
                     append(MoteI18n.text("统计起点：{0}\n", when (state.getString("epochReason")) { "recovered" -> MoteI18n.text("统计文件曾不可读，已重新起算"); "user_reset" -> MoteI18n.text("用户主动重置"); else -> MoteI18n.text("首次建立统计，之前历史不可用") }))
                     append(MoteI18n.text("\n累计结果\n截图请求 {0} · 收到画面 {1}\n", count(OperationKind.CAPTURE_REQUESTED), count(OperationKind.FRAME_RECEIVED)))
                     append(MoteI18n.text("累计截图记录 {0} · 已保存记录 {1}\n", count(OperationKind.SCREEN_QUEUED), count(OperationKind.NOTE_QUEUED)))
@@ -168,7 +168,7 @@ class ActivityStatsActivity : MoteActivity() {
         for (i in events.length() - 1 - historyPage * 10 downTo maxOf(0, events.length() - (historyPage + 1) * 10)) {
             val event = events.getJSONObject(i)
             history.addView(Button(this).apply {
-                text = "${Instant.ofEpochMilli(event.getLong("atMs"))}\n${kind(OperationKind.valueOf(event.getString("kind")))} · ${reason(OperationReason.valueOf(event.getString("reason")))} · ${event.optString("recordId").take(8)}"
+                text = "${localDisplayTime(Instant.ofEpochMilli(event.getLong("atMs")))}\n${kind(OperationKind.valueOf(event.getString("kind")))} · ${reason(OperationReason.valueOf(event.getString("reason")))} · ${event.optString("recordId").take(8)}"
                 setOnClickListener { MoteDialogBuilder(this@ActivityStatsActivity).setTitle(MoteI18n.text("本机结果详情")).setMessage(detail(event)).setPositiveButton(MoteI18n.text("关闭"), null).show() }
             })
         }
@@ -196,7 +196,7 @@ class ActivityStatsActivity : MoteActivity() {
             summary.addView(detail, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 16 })
         }
     }
-    private fun text(value: String, size: Float = 15f) = TextView(this).apply { text = value; textSize = size; setPadding(0, 14, 0, 14) }.also(body::addView)
+    private fun text(value: String, size: Float = 15f) = TextView(this).apply { text = value; textSize = size; setPadding(0, moteDp(MoteTheme.spaceInline), 0, moteDp(MoteTheme.spaceInline)) }.also(body::addView)
     private fun button(label: String, action: () -> Unit) { body.addView(Button(this).apply { text = label; setOnClickListener { action() } }) }
     @Deprecated("Native Activity document result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

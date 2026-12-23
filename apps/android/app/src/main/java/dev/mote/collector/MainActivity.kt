@@ -856,7 +856,7 @@ class MainActivity : MoteActivity() {
             addView(subtitle)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         card.addView(MoteComponents.icon(this, MoteGlyph.CHEV, NativeColorRole.MUTED, 16),
-            LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginStart = dp(12) })
+            LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
         settingsConnectionRow = card
         return card
     }
@@ -1170,7 +1170,7 @@ class MainActivity : MoteActivity() {
             if (isDestroyed || isFinishing) return@start
             body.removeAllViews()
             result.onSuccess { renderNotifications(body, client, it) }.onFailure { failure ->
-                text(failure.message ?: MoteI18n.text("需要处理"), NativeFontRole.SUPPORT, NativeColorRole.WARNING, parent = body)
+                text(failure.centralReadMessage(MoteI18n.text("需要处理")), NativeFontRole.SUPPORT, NativeColorRole.WARNING, parent = body)
                 button(MoteI18n.text("重试"), parent = body) { loadNotifications(body, client) }
             }
         }
