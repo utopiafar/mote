@@ -1,15 +1,47 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { isMap, parseDocument } from 'yaml';
-import { isConfigSecretPath, parseConfigDocument as parseYamlRaw, serializeConfigDocument } from '@mote/shared/config-file';
+import { isConfigSecretPath, parseSavedConfigDocument, readConfigFile, serializeConfigDocument } from '@mote/shared/config-file';
 import { parseConfigDocument } from '../apps/server/src/config.js';
 import { stringifyPreservingComments, type ConfigDocument } from '../apps/server/src/config-service.js';
 
 const ENV_REFERENCE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
+
+type ConfigFile = ReturnType<typeof readConfigFile>;
+const privateFile = (file: ConfigFile) => (file.mode & 0o777) === 0o600 && file.uid === process.getuid?.();
+
+/** Only the native profile created by init may retain its two local credentials.
+ * A copy, a template or an arbitrary owner-only YAML file does not qualify. */
+function nativeProfile(file: ConfigFile, saved: Record<string, unknown>, candidate: Record<string, unknown>): boolean {
+  const directory = dirname(file.configFile);
+  const profile = basename(directory);
+  if (!privateFile(file) || basename(file.configFile) !== 'mote.yaml') return false;
+  for (const document of [saved, candidate]) {
+    const server = document.server as Record<string, unknown> | undefined;
+    if (server?.runtime !== 'native' || server.hostConfigFile !== file.configFile || server.profile !== profile) return false;
+  }
+  try {
+    const metadata = readConfigFile(join(directory, 'profile.json'));
+    if (!privateFile(metadata)) return false;
+    const value = JSON.parse(metadata.raw);
+    return value.version === 1 && value.runtime === 'native' && value.profile === profile;
+  } catch { return false; }
+}
+
+function checkSecrets(file: ConfigFile, saved: Record<string, unknown>, candidate = saved): void {
+  const local = nativeProfile(file, saved, candidate);
+  const secrets = collectLiteralSecrets(candidate).filter(key => {
+    if (!local || (key !== 'server.token' && key !== 'media.workerToken')) return true;
+    const parts = key.split('.');
+    return getAtPath(saved, parts) !== getAtPath(candidate, parts);
+  });
+  if (secrets.length) {
+    throw new Error(`Literal secret values are disallowed in YAML at: ${secrets.join(', ')} (use \${ENV_VAR} references)`);
+  }
+}
 
 function collectLiteralSecrets(raw: unknown, path: (string | number)[] = [], out: string[] = []): string[] {
   if (Array.isArray(raw)) {
@@ -82,14 +114,14 @@ function parseValueLiteral(raw: string): unknown {
     return JSON.parse(raw);
   } catch {
     if (/^\s*[\[{]/.test(raw)) {
-      throw new Error(`Invalid JSON value: ${raw}`);
+      throw new Error('Invalid JSON value');
     }
     return raw;
   }
 }
 
 export function configGet(filePath: string, keyPath: string, env: NodeJS.ProcessEnv = process.env): unknown {
-  const raw = readFileSync(filePath, 'utf8');
+  const { raw } = readConfigFile(filePath);
   const parsed = parseConfigDocument(raw, env);
   const parts = keyPath.split('.').filter(Boolean);
   if (!parts.length) return redactAtPath(parsed, []);
@@ -98,12 +130,10 @@ export function configGet(filePath: string, keyPath: string, env: NodeJS.Process
 }
 
 export function configValidate(filePath: string, env: NodeJS.ProcessEnv = process.env): { valid: true; file: string; revision: number; domains: string[] } {
-  const raw = readFileSync(filePath, 'utf8');
-  const { savedDocument } = parseYamlRaw(raw, env);
-  const secrets = collectLiteralSecrets(savedDocument);
-  if (secrets.length) {
-    throw new Error(`Literal secret values are disallowed in YAML at: ${secrets.join(', ')} (use \${ENV_VAR} references)`);
-  }
+  const file = readConfigFile(filePath);
+  const { raw } = file;
+  const savedDocument = parseSavedConfigDocument(raw);
+  checkSecrets(file, savedDocument);
   const normalized = parseConfigDocument(raw, env);
   const domains = Object.keys(normalized).filter(k => k !== 'version' && k !== 'revision');
   return { valid: true, file: resolve(filePath), revision: Number(normalized.revision ?? 0), domains };
@@ -121,27 +151,21 @@ export function configSet(
     throw new Error(`Path "${keyPath}" cannot be modified directly`);
   }
   const value = parseValueLiteral(rawValue);
-  if (isConfigSecretPath(parts) && value !== '' && value !== null && !(typeof value === 'string' && ENV_REFERENCE.test(value))) {
+  if (collectLiteralSecrets(value, parts).length) {
     throw new Error(`Refusing to write literal secret at "${keyPath}"; pass a \${ENV_VAR} reference instead`);
   }
 
-  const beforeText = readFileSync(abs, 'utf8');
-  const docAst = parseDocument(beforeText, { uniqueKeys: true, merge: false });
-  if (docAst.errors.length || !isMap(docAst.contents)) {
-    throw new Error('Existing configuration YAML is invalid');
-  }
-  const currentSaved = docAst.toJS({ maxAliasCount: 0 }) as Record<string, unknown>;
+  const file = readConfigFile(abs);
+  const { raw: beforeText } = file;
+  const currentSaved = parseSavedConfigDocument(beforeText);
   const candidate = structuredClone(currentSaved);
   setAtPath(candidate, parts, value);
   candidate.revision = Number(currentSaved.revision ?? 0) + 1;
 
   // Validate against the exact ConfigService domain Zod schemas before touching disk.
+  checkSecrets(file, currentSaved, candidate);
   const serializedCandidate = serializeConfigDocument(candidate);
   parseConfigDocument(serializedCandidate, env);
-  const secrets = collectLiteralSecrets(candidate);
-  if (secrets.length) {
-    throw new Error(`Literal secret values are disallowed at: ${secrets.join(', ')}`);
-  }
 
   // Render preserving comments & formatting of untouched keys.
   const rendered = stringifyPreservingComments(beforeText, candidate as ConfigDocument);

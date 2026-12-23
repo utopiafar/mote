@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveCaptureEventTime } from '@mote/shared';
 import { EvidenceStore } from '../src/evidence-store.js';
-import { onCaptureInserted } from '../src/retirement-hooks.js';
 import { insertMemoryRow } from '../src/memory-storage-schema.js';
 import { FactStreamReader } from '../src/fact-stream.js';
 import { createClimateMapPlugin } from '../src/plugins/climate-map/index.js';
@@ -57,24 +56,25 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
   await plugin.build.enable();
   t.after(() => plugin.close());
 
-  const insertRawCapture = (capturedAt: string, payload: Record<string, unknown>) => {
+  const insertCapture = async (capturedAt: string, payload: Record<string, unknown>) => {
     const id = randomUUID();
-    store.db.prepare(
-      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
-    ).run(id, 'fixture-dev', capturedAt, capturedAt, JSON.stringify({ id, capturedAt, ...payload }), `fp-${id}`, null, null, 'indexed');
-    onCaptureInserted(store.db, id);
+    const { provenance, ...fields } = payload;
+    await store.ingest({
+      id, deviceId: 'fixture-dev', deviceName: 'Fixture', platform: 'macos', capturedAt, durationMs: 0, ...fields,
+      ...(provenance ? { provenance: { sourceId: 'fixture-source', externalId: id, revision: '1', layer: 'original', ...provenance } } : {}),
+    });
     return id;
   };
 
   // 1. Calendar synced on Dec 16 for a Dec 10 meeting -> must index under Dec 10 with basis='scheduled'
-  const calId = insertRawCapture('2026-12-16T02:00:00.000Z', {
+  const calId = await insertCapture('2026-12-16T02:00:00.000Z', {
     source: 'calendar',
     windowTitle: 'Architecture Review',
     ocrText: 'Reviewed roadmap milestones',
     privacy: { excluded: false, collection: 'content' },
     provenance: { calendar: { start: '2026-12-10T06:00:00.000Z', end: '2026-12-10T07:00:00.000Z', allDay: false } },
   });
-  const calRow = store.db.prepare('SELECT context_at, context_end, event_time_basis FROM captures WHERE id = ?').get(calId) as { context_at: string; context_end: string; event_time_basis: string };
+  const calRow = store.db.prepare('SELECT context_at, context_end, event_time_basis FROM items WHERE id = ?').get(calId) as { context_at: string; context_end: string; event_time_basis: string };
   assert.equal(calRow.context_at, '2026-12-10T06:00:00.000Z');
   assert.equal(calRow.context_end, '2026-12-10T07:00:00.000Z');
   assert.equal(calRow.event_time_basis, 'scheduled');
@@ -97,7 +97,7 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
 
   // 3. Bulk undated imports (30 files) added on Dec 16 + 2 real notes on Dec 16
   for (let i = 0; i < 30; i++) {
-    insertRawCapture(new Date(Date.parse('2026-12-16T01:00:00.000Z') + i * 1000).toISOString(), {
+    await insertCapture(new Date(Date.parse('2026-12-16T01:00:00.000Z') + i * 1000).toISOString(), {
       source: 'file',
       windowTitle: `Old imported PDF ${i}`,
       ocrText: `Historical archive text ${i}`,
@@ -106,7 +106,7 @@ test('E1-02 Climate Map attributes calendar events, historical expired memories 
     });
   }
   for (let i = 0; i < 2; i++) {
-    insertRawCapture(new Date(Date.parse('2026-12-16T11:00:00.000Z') + i * 60_000).toISOString(), {
+    await insertCapture(new Date(Date.parse('2026-12-16T11:00:00.000Z') + i * 60_000).toISOString(), {
       source: 'note',
       windowTitle: `Real daily note ${i}`,
       ocrText: `Actual reflection on Dec 16 #${i}`,
@@ -153,23 +153,22 @@ test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits mi
   // Insert 420 distinct morning screen captures on 2026-12-10 (01:00–08:00 CST = 17:00 Dec 9–00:00 Dec 10 UTC)
   // Plus 20 previous-evening captures on 2026-12-09 (22:00 CST)
   // Plus 1 late-evening payment notification on 2026-12-10 (21:30 CST = 13:30 UTC)
-  const insert = (at: string, payload: Record<string, unknown>) => {
+  const insert = async (capturedAt: string, payload: Record<string, unknown>) => {
     const id = randomUUID();
-    store.db.prepare(
-      'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status) VALUES(?,?,?,?,?,?,?,?,?)',
-    ).run(id, 'mac-1', at, at, JSON.stringify({ id, deviceId: 'mac-1', deviceName: 'Mac', platform: 'macos', capturedAt: at, durationMs: 0, privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' }, ...payload }), `fp-${id}`, null, null, 'indexed');
+    await store.ingest({ id, deviceId: 'mac-1', deviceName: 'Mac', platform: 'macos', capturedAt, durationMs: 0,
+      privacy: { excluded: false, redacted: false, mode: 'none', collection: 'content' }, ...payload });
     return id;
   };
 
   for (let i = 0; i < 20; i++) {
     const at = new Date(Date.parse('2026-12-09T14:00:00.000Z') + i * 60_000).toISOString(); // Dec 9 22:00 CST
-    insert(at, { source: 'screen', appId: 'com.prev', appName: 'PrevApp', ocrText: `Prev evening screen ${i}` });
+    await insert(at, { source: 'screen', appId: 'com.prev', appName: 'PrevApp', ocrText: `Prev evening screen ${i}` });
   }
   for (let i = 0; i < 420; i++) {
     const at = new Date(Date.parse('2026-12-09T17:00:00.000Z') + i * 60_000).toISOString(); // Dec 10 01:00..07:59 CST
-    insert(at, { source: 'screen', appId: 'com.morning', appName: 'MorningApp', ocrText: `Distinct morning screen ${i}` });
+    await insert(at, { source: 'screen', appId: 'com.morning', appName: 'MorningApp', ocrText: `Distinct morning screen ${i}` });
   }
-  const eveningPayId = insert('2026-12-10T13:30:00.000Z', {
+  const eveningPayId = await insert('2026-12-10T13:30:00.000Z', {
     source: 'notification',
     appId: 'com.sankuai.meituan',
     appName: 'Meituan',
@@ -177,7 +176,8 @@ test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits mi
     metadata: {
       version: 1,
       observedAt: '2026-12-10T13:30:00.000Z',
-      notification: { action: 'posted', title: 'Payment Confirmed', text: 'Paid ¥68.00 for Dinner' },
+      collector: { method: 'accessibility' }, observation: { sessionId: randomUUID(), elapsedRealtimeMs: 1000 },
+      notification: { action: 'posted', notificationKey: 'a'.repeat(64), postedAt: '2026-12-10T13:30:00.000Z', ongoing: false, groupSummary: false, title: 'Payment Confirmed', text: 'Paid ¥68.00 for Dinner' },
     },
   });
 
@@ -195,7 +195,7 @@ test('E1-03 FactStreamReader eliminates 400-row morning truncation and splits mi
     { at: '2026-12-10T16:15:00.000Z', durationMs: 300_000 }, // 00:10-00:15 Dec 11
     { at: '2026-12-10T16:20:00.000Z', durationMs: 300_000 }, // 00:15-00:20 Dec 11
   ];
-  insert(samples[0]!.at, {
+  await insert(samples[0]!.at, {
     source: 'activity',
     appId: 'com.microsoft.VSCode',
     appName: 'VS Code',

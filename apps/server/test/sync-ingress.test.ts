@@ -34,10 +34,179 @@ async function fixture(t:TestContext){
   return {...node,image,capture,sourceItem,putBlob,batch,batchBody};
 }
 
+type SyncFixture=Awaited<ReturnType<typeof fixture>>;
+async function pairCollector({app}:SyncFixture,deviceId='sync-device',allowedSourceIds?:string[]){
+  const invite=await app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:auth(),
+    payload:{serverUrl:'https://sync.invalid',label:'Generated collector',deviceId,allowedSourceIds}});
+  assert.equal(invite.statusCode,200);
+  const grant=await app.inject({method:'POST',url:'/api/connections/redeem',
+    payload:{code:invite.json().invitation.code,deviceId,deviceName:'Generated',platform:'android'}});
+  assert.equal(grant.statusCode,200);
+  return {headers:{authorization:'Bearer '+grant.json().token},id:grant.json().credentialId};
+}
+
+test('sync only accepts owners and active collectors, with no collector access to administration',async t=>{
+  const node=await fixture(t),{app,connections}=node;
+  const {headers,id}=await pairCollector(node);
+  const hash=sha256(node.image),url='/api/sync/blobs/'+hash;
+  const routes=[
+    {method:'GET',url:'/api/sync/endpoints'},{method:'HEAD',url},
+    {method:'PUT',url,payload:node.image},{method:'POST',url:'/api/sync/batch',payload:{items:[node.sourceItem('one')]}},
+  ] as const;
+  const dev=await connections.mintDeveloper({sourceIds:['sync-notes'],label:'Reader'});
+  const mcp=await connections.mintMcp({serverUrl:'https://sync.invalid',label:'Generated',access:'read'},{mcpEnabled:true,directory:'unused'});
+  for(const route of routes){
+    for(const [authorization,status] of [[undefined,401],['Bearer '+dev.token,403],[mcp.config.mcpServers.mote.headers.Authorization,403]] as const){
+      const response=await app.inject({...route,headers:authorization?{authorization}:{}});
+      assert.equal(response.statusCode,status,route.url);
+    }
+  }
+  assert.equal((await app.inject({url:'/api/sync/endpoints',headers})).statusCode,200);
+  for(const path of ['/api/configuration','/api/connections','/api/events','/api/status',url]){
+    assert.equal((await app.inject({url:path,headers})).statusCode,403,path);
+  }
+  assert.equal((await app.inject({method:'DELETE',url:'/api/connections/'+id,headers:auth()})).statusCode,200);
+  for(const route of routes)assert.equal((await app.inject({...route,headers})).statusCode,401);
+});
+
+test('collector gzip NDJSON admits own captures, first registration, source revisions and file originals',async t=>{
+  const node=await fixture(t),{app,sources,store,files}=node;
+  const {headers}=await pairCollector(node,'sync-device',['device:sync-device','sync-notes','sync-files']);
+  sources.register({id:'sync-files',name:'Generated files',deviceId:'sync-device',kind:'local-files',platform:'android'});
+  const capture={...node.capture(),source:'screen'};
+  const file={kind:'file',sourceId:'sync-files',id:'readme',revision:'1',size:3,modifiedAt:at,inlineBase64:'YWJj'};
+  const source=node.sourceItem('source-record');
+  const another={...node.sourceItem('another-record'),source:undefined};
+  const payload=await gzipAsync([capture,source,file,another].map(x=>JSON.stringify(x)).join('\n'));
+  const send=()=>app.inject({method:'POST',url:'/api/sync/batch',headers:{...headers,'content-type':'application/x-ndjson','content-encoding':'gzip'},payload});
+  const r=await send();
+  assert.equal(r.statusCode,200,r.body);
+  const body=syncBatchResponseSchema.parse(r.json());
+  assert.deepEqual(body.failed,[]);
+  assert.deepEqual(body.acked.map(a=>a.kind),['capture','source_item','file','source_item']);
+  assert.deepEqual(body.cursors,{perception:0,notifications:0});
+  assert.equal(store.evidence([capture.id])[0].deviceId,'sync-device');
+  assert.equal(sources.getItem('sync-notes','source-record')?.revision,'1');
+  assert.equal(sources.getItem('sync-notes','another-record')?.revision,'1');
+  assert.equal(files.version(body.acked[2].id).source_id,'sync-files');
+  assert.equal((await send()).json().duplicates.length,4);
+  const next={...node.sourceItem('source-record','2'),source:undefined};
+  assert.equal((await node.batchBody([next],headers)).acked.length,1);
+});
+
+test('a device source already registered to another device cannot receive collector captures',async t=>{
+  const node=await fixture(t);
+  const {headers}=await pairCollector(node);
+  node.sources.register({id:'device:sync-device',deviceId:'different',name:'Private',kind:'custom',platform:'android'});
+  const capture={...node.capture(),source:'screen'};
+  assert.equal((await node.batch([capture],headers)).statusCode,403);
+  assert.equal(node.store.evidence([capture.id]).length,0);
+});
+
+test('every collector item is authorized before dedup, blob probes, inline staging or first registration',async t=>{
+  const node=await fixture(t),{sources,store,app}=node;
+  const {headers}=await pairCollector(node,'sync-device',['device:sync-device','sync-notes','foreign','wrong-platform','missing','paused']);
+  for(const [id,deviceId,platform] of [['foreign','other','android'],['wrong-platform','sync-device','linux'],['unlisted','sync-device','android'],['paused','sync-device','android']]){
+    sources.register({id,deviceId,platform,name:id,kind:'local-files',enabled:id!=='paused'});
+  }
+  const own={...node.capture(),source:'screen'},pending=node.sourceItem('pending');
+  const file={kind:'file',sourceId:'foreign',id:'generated',revision:'1',size:3,inlineBase64:'YWJj',modifiedAt:at};
+  const foreign={...node.capture(),source:'screen',deviceId:'other'};
+  assert.equal((await node.batchBody([foreign])).acked.length,1);
+  const cursor=store.changeCursor();
+  for(const bad of [
+    {...own,deviceId:'other'}, {...own,platform:'linux'}, {...own,id:foreign.id},
+    {...own,source:'message',provenance:{sourceId:'foreign',externalId:'spoofed',revision:'1',layer:'snapshot'}},
+    {...own,source:'memory'},
+    {...own,deviceId:'other',blobSha256:'b'.repeat(64),imageMime:'image/png'},
+    {...pending,source:{...pending.source,deviceId:'other'}},
+    {...pending,source:{...pending.source,platform:'macos'}},
+    {...pending,sourceId:'foreign'}, {...pending,sourceId:'unlisted-new'},
+    {...file,inlineBase64:undefined,blobSha256:'a'.repeat(64)},
+    ...['foreign','wrong-platform','missing','unlisted','paused'].flatMap(sourceId=>[
+      {...file,sourceId},{...pending,sourceId,source:undefined},
+    ]),
+  ]){
+    const response=await node.batch([own,pending,bad],headers);
+    assert.equal(response.statusCode,403,JSON.stringify({bad,response:response.body}));
+    assert.equal(store.changeCursor(),cursor);
+    assert.equal(store.evidence([own.id]).length,0);
+    assert.throws(()=>sources.getSource('sync-notes'),{statusCode:404});
+    assert.throws(()=>store.assets.get(sha256(Buffer.from('abc'))),{statusCode:404});
+  }
+  assert.equal(store.evidence([foreign.id])[0].deviceId,'other');
+  const scoped=await pairCollector(node,'sync-device',['sync-notes']);
+  assert.equal((await node.batch([own],scoped.headers)).statusCode,403,'implicit device capture source must be granted');
+  assert.equal((await node.batch([pending],scoped.headers)).statusCode,200);
+  assert.equal((await node.batch([pending],headers)).statusCode,401);
+  const register=await app.inject({method:'POST',url:'/api/sources',headers:scoped.headers,payload:{...pending.source,id:'unlisted-new'}});
+  assert.equal(register.statusCode,403,'registration cannot bypass the invitation grant');
+  assert.deepEqual((await app.inject({url:'/api/sources',headers:scoped.headers})).json().items.map((s:{id:string})=>s.id),['sync-notes']);
+});
+
+test('collector revocation during blob preparation cancels publication and leaves no reusable asset',async t=>{
+  const node=await fixture(t),{app,store,image}=node;
+  const {headers,id}=await pairCollector(node);
+  const hash=sha256(image),url='/api/sync/blobs/'+hash;
+  const upload=store.assets.putUpload.bind(store.assets);
+  let checked=false;
+  store.assets.putUpload=async(...args)=>{
+    await node.connections.revoke(id);
+    checked=true;
+    assert.ok(args[4]?.aborted,'credential revocation reaches the asset worker');
+    return upload(...args);
+  };
+  const response=await app.inject({method:'PUT',url,headers:{...headers,'content-type':'application/octet-stream'},payload:image});
+  assert.equal(checked,true);
+  assert.equal(response.statusCode,401,response.body);
+  assert.equal((await app.inject({method:'HEAD',url,headers})).statusCode,401);
+  assert.equal((await app.inject({method:'HEAD',url,headers:auth()})).statusCode,404);
+  assert.throws(()=>store.assets.get(hash),{statusCode:404});
+});
+
+test('a collector must supply verified blob bytes before HEAD or batch can see them, even after rotation',async t=>{
+  const node=await fixture(t),{app,image,store,sources}=node;
+  const {headers}=await pairCollector(node);
+  const hash=sha256(image),url='/api/sync/blobs/'+hash;
+  const head=(h=headers)=>app.inject({method:'HEAD',url,headers:h});
+  const put=(bytes:Buffer,h=headers)=>app.inject({method:'PUT',url,headers:{...h,'content-type':'application/octet-stream'},payload:bytes});
+  const own={...node.capture(),source:'screen',imageMime:'image/png',blobSha256:hash,ocrText:''};
+  const file={kind:'file',sourceId:'sync-files',id:'pic.png',revision:'1',size:image.length,modifiedAt:at,blobSha256:hash};
+  sources.register({id:'sync-files',deviceId:'sync-device',platform:'android',kind:'local-files',name:'Generated'});
+  const absent=await node.batchBody([own,file],headers);
+  assert.deepEqual(absent.missingBlobs,[hash]);
+  assert.deepEqual(absent.failed.map(f=>f.error),['missing_blob','missing_blob']);
+  const ownerCapture={...node.capture(),deviceId:'private',imageBase64:image.toString('base64'),imageMime:'image/png'};
+  assert.equal((await node.batchBody([ownerCapture])).acked.length,1);
+  const metadata=store.assets.get(hash);
+  assert.equal((await head()).statusCode,404);
+  assert.deepEqual(await node.batchBody([own,file],headers),absent);
+  const bad=Buffer.from(image);bad[0]^=1;
+  assert.equal((await put(bad)).statusCode,400);
+  assert.equal((await head()).statusCode,404);
+  const first=await put(image);
+  assert.equal(first.statusCode,201,first.body);
+  assert.deepEqual(first.json(),{sha256:hash,size:image.length,duplicate:false});
+  const found=await head();assert.equal(found.statusCode,200);
+  assert.equal(found.headers['x-mote-blob-sha256'],undefined);
+  assert.equal((await put(bad)).statusCode,400);
+  assert.deepEqual((await put(image)).json(),{sha256:hash,size:image.length,duplicate:true});
+  const settled=await node.batchBody([own,file],headers);
+  assert.deepEqual(settled.failed,[]);assert.equal(settled.acked.length,2);
+  assert.deepEqual(store.assets.get(hash),metadata);
+  assert.deepEqual(store.assets.read(hash),image);
+  for(const deviceId of ['other','sync-device']){
+    const next=await pairCollector(node,deviceId);
+    assert.equal((await head(next.headers)).statusCode,404);
+    const result=await node.batchBody([{...own,id:randomUUID(),deviceId}],next.headers);
+    assert.deepEqual(result.missingBlobs,[hash]);
+  }
+});
+
 test('blob PUT and HEAD form the content-addressed upload lifecycle',async t=>{
   const node=await fixture(t),{app,image}=node;
   const hash=sha256(image);
-  assert.equal((await app.inject({method:'PUT',url:`/api/sync/blobs/${hash}`,payload:image,headers:{'content-type':'application/octet-stream'}})).statusCode,401,'the unified blob transport still requires owner authorization');
+  assert.equal((await app.inject({method:'PUT',url:`/api/sync/blobs/${hash}`,payload:image,headers:{'content-type':'application/octet-stream'}})).statusCode,401,'the unified blob transport requires authorization');
   assert.equal((await app.inject({method:'HEAD',url:'/api/sync/blobs/not-a-digest',headers:auth()})).statusCode,400,'digest-shaped params are validated');
   assert.equal((await app.inject({method:'HEAD',url:`/api/sync/blobs/${hash}`,headers:auth()})).statusCode,404,'missing blobs stay 404');
   const put=await node.putBlob(image);
@@ -218,7 +387,7 @@ test('simulated internal failures log per-item diagnostics without blocking sibl
   }
 });
 
-test('GET /api/sync/endpoints requires owner auth and returns serverVersion and lanUrls',async t=>{
+test('GET /api/sync/endpoints requires authentication and returns serverVersion and lanUrls',async t=>{
   const node=await fixture(t);
   const unauth=await node.app.inject({method:'GET',url:'/api/sync/endpoints'});
   assert.equal(unauth.statusCode,401);

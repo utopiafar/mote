@@ -307,7 +307,8 @@ test('downstream insight plugins consume unified Android+macOS FactStream end-to
     at: new Date(startMs + i * 300_000).toISOString(),
     durationMs: 300_000,
   }));
-  const baseMs = Date.parse('2026-11-05T05:00:00.000Z');
+  // These four sessions make up three consecutive hours of categorized activity.
+  let baseMs = Date.parse('2026-11-05T05:00:00.000Z');
   for (const [dev, plat, appId, appName, sampleCount] of [
     ['mac-e2e', 'macos', 'com.microsoft.VSCode', 'VS Code', 18],      // 90m = 5_400_000ms
     ['mac-e2e', 'macos', 'com.google.Chrome', 'Google Chrome', 9],    // 45m = 2_700_000ms
@@ -315,6 +316,7 @@ test('downstream insight plugins consume unified Android+macOS FactStream end-to
     ['android-e2e', 'android', 'com.taobao.taobao', 'Taobao', 3],     // 15m = 900_000ms
   ] as const) {
     const samples = makeSamples(sampleCount, baseMs);
+    baseMs += sampleCount * 300_000;
     await postCapture({
       id: randomUUID(), deviceId: dev, deviceName: dev, platform: plat, source: 'activity',
       capturedAt: samples[0].at, durationMs: 300_000, appId, appName, ocrText: '',

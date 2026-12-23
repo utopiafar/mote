@@ -23,7 +23,8 @@ function mapSecrets(value: unknown, env: NodeJS.ProcessEnv, path: (string | numb
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, mapSecrets(entry, env, [...path, key])]));
   return value;
 }
-export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env) {
+/** Read the saved representation without resolving secrets an editor may need to replace. */
+export function parseSavedConfigDocument(raw: string): ConfigDocument {
   if (Buffer.byteLength(raw) > MAX_CONFIG_FILE_BYTES) throw new Error('Configuration exceeds 1 MiB');
   const yaml = YAML.parseDocument(raw, { uniqueKeys: true, merge: false });
   if (yaml.errors.length) throw new Error('Configuration YAML is invalid; contents are suppressed');
@@ -34,15 +35,24 @@ export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = proces
   if ((savedDocument as ConfigDocument).version !== 1) throw new Error('Unsupported configuration version; create a version 1 mote.yaml before starting');
   const revision = (savedDocument as ConfigDocument).revision;
   if (!Number.isSafeInteger(revision) || Number(revision) < 0) throw new Error('Configuration revision must be a nonnegative safe integer');
-  return { savedDocument: savedDocument as ConfigDocument, document: mapSecrets(savedDocument, env) as ConfigDocument };
+  return savedDocument as ConfigDocument;
 }
-export function readConfigDocument(file: string, env: NodeJS.ProcessEnv = process.env) {
+export function parseConfigDocument(raw: string, env: NodeJS.ProcessEnv = process.env) {
+  const savedDocument = parseSavedConfigDocument(raw);
+  return { savedDocument, document: mapSecrets(savedDocument, env) as ConfigDocument };
+}
+/** Editors need the original comments and the permissions of the same opened file. */
+export function readConfigFile(file: string) {
   const configFile = resolve(file), fd = openSync(configFile, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.size > MAX_CONFIG_FILE_BYTES || info.nlink !== 1) throw new Error('Configuration must be a regular YAML file without symbolic or hard links, at most 1 MiB');
-    return { ...parseConfigDocument(readFileSync(fd, 'utf8'), env), configFile, baseDir: dirname(configFile) };
+    return { raw: readFileSync(fd, 'utf8'), configFile, mode: info.mode, uid: info.uid };
   } finally { closeSync(fd); }
+}
+export function readConfigDocument(file: string, env: NodeJS.ProcessEnv = process.env) {
+  const { raw, configFile } = readConfigFile(file);
+  return { ...parseConfigDocument(raw, env), configFile, baseDir: dirname(configFile) };
 }
 export function serializeConfigDocument(document: ConfigDocument): string {
   return YAML.stringify(document, { lineWidth: 0, aliasDuplicateObjects: false });

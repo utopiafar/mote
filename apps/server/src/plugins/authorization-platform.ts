@@ -267,6 +267,9 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     app.post('/api/login/ticket',{bodyLimit:8192},request=>{
       const {handoffs}=writable(),{expiresAt}=z.object({expiresAt:z.number().int().positive().optional()}).strict().parse(request.body??{});
       const credential=context.identity(request),deadline=credential?.expiresAt?Date.parse(credential.expiresAt):undefined;
+      // Root tickets carry only a trusted node origin. Never retain the root
+      // bearer (or the request containing it) for a browser exchange.
+      if(!credential)return handoffs.ticket({serverUrl:context.serverUrl??'http://127.0.0.1'},()=>{writable();},expiresAt);
       return handoffs.ticket(request.headers.authorization!.slice(7),authorize(request),deadline&&expiresAt?Math.min(deadline,expiresAt):deadline??expiresAt);
     });
     app.post('/api/login/exchange',{bodyLimit:8192},request=>writable().handoffs.exchange(request.body));
@@ -281,7 +284,12 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       const grant=await connections.session(serverUrl,deviceName,{deviceId,deviceName,platform},durationMs);
       try{authorize(request)();}catch(error){await connections.revoke(grant.credentialId);throw error;}return grant;
     });
-    app.post('/api/login/logout',request=>{const {connections}=writable(),credential=context.identity(request);return credential?connections.revoke(credential.id):{revoked:false};});
+    app.post('/api/login/logout',async request=>{
+      const {connections}=writable(),credential=context.identity(request);
+      if(!credential)return {revoked:false};
+      const {revoked}=await connections.revoke(credential.id);
+      return {revoked};
+    });
     app.post('/api/connections/invitations',{bodyLimit:8192},request=>writable().connections.invite(request.body));
     app.post('/api/connections/collector-invitations',{bodyLimit:8192},request=>writable().connections.invite(request.body,'collector'));
     app.post('/api/connections/invitations/revoke',{bodyLimit:8192},request=>writable().connections.cancelInvitation(request.body));
@@ -389,6 +397,10 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
      * host plugin; they are not a plugin service, port or native capability. */
     trusted(){ready();return Object.freeze({connections,handoffs,modelAuthorization:control!,modelAuthorizationHost:host});},
     validOwnerBearer(header:string|undefined){return phase!=='stopped'&&phase!=='disposed'&&equalBearer(header,ownerToken);},
+    validStaticMcpBearer(header:string|undefined){
+      const config=configuration();
+      return !!config?.mcpEnabled&&(equalBearer(header,config.mcpReadToken)||!!config.mcpWriteEnabled&&equalBearer(header,config.mcpWriteToken));
+    },
     requests:Object.freeze(requestChecks),commits:Object.freeze(commits),captureIntake:Object.freeze(captures),sourceIntake:Object.freeze(sources),fileRevisions:Object.freeze(fileRevisions),
     bindRequest,releaseRequest,requestSignal:(request:RequestAuthority)=>assertRequest(request).signal,
     withCapture:<T>(request:RequestAuthority,input:CaptureInput|CaptureInput[],work:()=>Promise<T>)=>withTarget(request,Array.isArray(input)?{kind:'captures',input:input.map(value=>captureSchema.parse(value))}:{kind:'capture',input:captureSchema.parse(input)},work),

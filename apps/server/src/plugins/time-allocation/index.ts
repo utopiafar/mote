@@ -33,7 +33,7 @@ import {
 } from '../insight-auto-analyzer.js';
 import { expandDateRangeRecent, isValidDateKey, localDateKey, normalizeTimeZone, shiftDateKey } from '../insight-dates.js';
 import { createQueryAgentTimeAllocationRunner, type TimeAllocationModelRunner } from './analyzer.js';
-import { TimeAllocationStore } from './store.js';
+import { sameMeasurement, TimeAllocationStore } from './store.js';
 
 export interface TimeAllocationPluginDeps {
   readonly store: Pick<EvidenceStore, 'db'>;
@@ -254,7 +254,7 @@ export function createTimeAllocationCordisPlugin(overrides?: {
               continue;
             }
             const existing = await dataStore.getStoredDay(date);
-            if (!force && existing?.analyzedAt && existing.totalMeasuredMs === measured.totalMeasuredMs) {
+            if (!force && existing?.analyzedAt && sameMeasurement(existing, measured, measured.timeZone)) {
               skippedDates.push(date);
               continue;
             }

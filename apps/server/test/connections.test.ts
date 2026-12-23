@@ -35,6 +35,71 @@ const note=(deviceId='synthetic-phone')=>({id:randomUUID(),deviceId,deviceName:'
 const source=(id:string,deviceId='synthetic-phone')=>({id,deviceId,name:'Synthetic source',kind:'local-files',platform:'import',retention:'snapshot',enabled:true});
 const item=()=>({externalId:'one',revision:randomUUID(),observedAt:new Date().toISOString(),title:'Synthetic file',text:'Synthetic file evidence',kind:'file',layer:'snapshot'});
 
+test('root tickets issue independent durable owner sessions and logout disconnects only that event stream',async t=>{
+  const {app,directory,restart}=await fixture(t);
+  const issue=async(expiresAt?:number)=>{
+    const ticket=await app.inject({method:'POST',url:'/api/login/ticket',headers:{...headers(),host:'untrusted.invalid'},payload:{expiresAt}});
+    assert.equal(ticket.statusCode,200);assert.ok(!ticket.body.includes(owner));
+    const exchange=()=>app.inject({method:'POST',url:'/api/login/exchange',payload:ticket.json()});
+    const result=await exchange();assert.equal(result.statusCode,200);
+    assert.equal((await exchange()).statusCode,410);
+    assert.ok(!result.body.includes(owner));
+    const session=result.json();
+    assert.match(session.token,/^[A-Za-z0-9_-]{43}$/);
+    assert.equal(session.expiresAt,expiresAt);
+    return session.token as string;
+  };
+  const a=await issue(),b=await issue(Date.now()+600_000);
+  assert.notEqual(a,b);
+  const raw=await readFile(join(directory,'connectors/client-connections.json'),'utf8');
+  for(const secret of [a,b,owner,'untrusted.invalid'])assert.ok(!raw.includes(secret));
+  const node=await restart();
+  for(const token of [a,b]){
+    const self=(await node.app.inject({url:'/api/connections/self',headers:headers(token)})).json();
+    assert.equal(self.credential.scope,'owner');assert.equal(self.capabilities.archiveRead,true);
+    assert.equal((await node.app.inject({url:'/api/configuration',headers:headers(token)})).statusCode,200);
+  }
+  const origin=await node.app.listen({host:'127.0.0.1',port:0});
+  const stream=await fetch(origin+'/api/events',{headers:headers(a),signal:AbortSignal.timeout(5000)});
+  assert.equal(stream.status,200);assert.match(stream.headers.get('content-type')!,/text\/event-stream/);
+  const reader=stream.body!.getReader();
+  try{
+    assert.match(new TextDecoder().decode((await reader.read()).value),/event: ready/);
+    const logout=await node.app.inject({method:'POST',url:'/api/login/logout',headers:headers(a)});
+    assert.equal(logout.statusCode,200);assert.deepEqual(logout.json(),{revoked:true});
+    assert.equal((await reader.read()).done,true);
+  }finally{await reader.cancel();}
+  for(const url of ['/api/events','/api/configuration','/api/connections/self']){
+    assert.equal((await node.app.inject({url,headers:headers(a)})).statusCode,401);
+  }
+  const reloaded=await restart();
+  assert.equal((await reloaded.app.inject({url:'/api/connections',headers:headers(a)})).statusCode,401);
+  for(const token of [b,owner])assert.equal((await reloaded.app.inject({url:'/api/connections',headers:headers(token)})).statusCode,200);
+});
+
+test('collector source grants persist across restart, while static MCP bearers never gain sync access',async t=>{
+  const {app,restart}=await fixture(t,{mcp:true});
+  const payload={serverUrl:'https://synthetic.invalid',label:'Synthetic phone',deviceId:'synthetic-phone',allowedSourceIds:['allowed']};
+  const invitation=await app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:headers(),payload});
+  assert.equal(invitation.statusCode,200);
+  const client=await redeem(app,invitation.json().invitation.code);
+  assert.equal(client.statusCode,200);
+  const collectorHeaders=headers(client.json().token);
+  const fresh=await restart();
+  assert.deepEqual(fresh.connections.authenticate(collectorHeaders.authorization)?.allowedSourceIds,['allowed']);
+  const post=(sourceId:string)=>fresh.app.inject({method:'POST',url:'/api/sync/batch',headers:collectorHeaders,payload:{items:[{
+    kind:'source_item',sourceId,source:{deviceId:'synthetic-phone',name:'Test',kind:'custom',platform:'android'},item:item(),
+  }]}});
+  assert.equal((await post('forbidden')).statusCode,403);
+  assert.throws(()=>fresh.sources.getSource('forbidden'),{statusCode:404});
+  assert.equal((await post('allowed')).json().acked.length,1);
+  for(const access of ['read','write']){
+    const mcp=headers('synthetic-static-'+access+'-mcp-token-123456789');
+    assert.equal((await fresh.app.inject({url:'/api/sync/endpoints',headers:mcp})).statusCode,403);
+    assert.equal((await fresh.app.inject({method:'POST',url:'/api/sync/batch',headers:mcp,payload:{}})).statusCode,403);
+  }
+});
+
 test('wire metadata is independent of product versions and always includes its protocol contract',async t=>{
   const {app}=await fixture(t);
   const health=(await app.inject('/api/health')).json();
@@ -302,7 +367,7 @@ test('batch SQLite write failures preserve accepted receipts and permit idempote
   const {app,store}=await fixture(t);
   // The first three records commit; later SQLite writes fail while accepted
   // receipts remain readable and can be safely replayed.
-  store.db.exec("CREATE TRIGGER generated_batch_failure BEFORE INSERT ON captures WHEN (SELECT count(*) FROM captures WHERE device_id='quota-fixture')>=3 BEGIN SELECT RAISE(ABORT,'Generated SQLite batch write failure'); END");
+  store.db.exec("CREATE TRIGGER generated_batch_failure BEFORE INSERT ON items WHEN NEW.device_id='quota-fixture' AND (SELECT count(*) FROM items WHERE device_id='quota-fixture')>=3 BEGIN SELECT RAISE(ABORT,'Generated SQLite batch write failure'); END");
   const captures=Array.from({length:25},()=>({id:randomUUID(),deviceId:'quota-fixture',deviceName:'Synthetic quota fixture',platform:'android',capturedAt:new Date().toISOString(),durationMs:0,source:'activity',appId:'fixture.reader',appName:'Generated reader',privacy:{excluded:false,redacted:false,mode:'none',collection:'activity'}}));
   const send=()=>app.inject({method:'POST',url:'/api/captures/batch',headers:headers(),payload:{captures}});
   const first=await send();assert.equal(first.statusCode,200);

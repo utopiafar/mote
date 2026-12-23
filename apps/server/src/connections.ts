@@ -3,11 +3,12 @@ import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {z} from 'zod';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
-import {actionPluginIdentitySchema,centralConnectorActionTargetSchema,connectionClientPlatforms,connectionServerUrl,connectionUri,type ConnectionInvitation} from '@mote/shared';
+import {actionPluginIdentitySchema,centralConnectorActionTargetSchema,connectionClientPlatforms,connectionServerUrl,connectionUri,sourceIdSchema,type ConnectionInvitation} from '@mote/shared';
 import {PrivateFile} from './connectors/private-file.js';
 import type {EvidenceStore as Store} from './evidence-store.js';
 import type {SourceStore} from './sources.js';
 import type {ConnectorConfig} from './connectors/types.js';
+import {SOURCE_REGISTERED_SQL} from './unified-storage.js';
 
 const deviceId=z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
 const label=z.string().trim().min(1).max(120);
@@ -18,19 +19,26 @@ const eventKind=z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/);
 const calendarTarget=centralConnectorActionTargetSchema.extend({calendarId:centralConnectorActionTargetSchema.shape.calendarId.unwrap(),capabilityId:z.literal('calendar.manage'),capabilityVersion:z.literal(1)});
 const calendarGrant=z.object({name:z.string().min(1).max(1000),target:calendarTarget,identity:actionPluginIdentitySchema}).strict();
 export type McpCalendarGrant=z.infer<typeof calendarGrant>;
-const credentialSchema=z.object({id:z.string().uuid(),label,scope:z.enum(['owner','collector','mcp-read','mcp-write','mcp-calendar','developer']),createdAt:timestamp,revokedAt:timestamp.optional(),expiresAt:timestamp.optional(),serverUrl:z.string().max(2048),hash:z.string().regex(/^[a-f0-9]{64}$/),deviceId:deviceId.optional(),deviceName:z.string().min(1).max(200).optional(),platform:platform.optional(),writeSourceIds:z.array(sourceId).max(500).optional(),mcpResource:z.string().max(2048).optional(),calendarGrant:calendarGrant.optional(),eventSourceIds:z.array(sourceId).min(1).max(500).optional(),eventKinds:z.array(eventKind).min(1).max(20).optional(),rateLimitPerMinute:z.number().int().min(1).max(600).optional()}).strict()
+const collectorSources=z.array(sourceIdSchema).max(500);
+const credentialSchema=z.object({id:z.string().uuid(),label,scope:z.enum(['owner','collector','mcp-read','mcp-write','mcp-calendar','developer']),createdAt:timestamp,revokedAt:timestamp.optional(),expiresAt:timestamp.optional(),serverUrl:z.string().max(2048),hash:z.string().regex(/^[a-f0-9]{64}$/),deviceId:deviceId.optional(),deviceName:z.string().min(1).max(200).optional(),platform:platform.optional(),writeSourceIds:z.array(sourceId).max(500).optional(),allowedSourceIds:collectorSources.optional(),mcpResource:z.string().max(2048).optional(),calendarGrant:calendarGrant.optional(),eventSourceIds:z.array(sourceId).min(1).max(500).optional(),eventKinds:z.array(eventKind).min(1).max(20).optional(),rateLimitPerMinute:z.number().int().min(1).max(600).optional()}).strict()
   .refine(c=>c.scope!=='collector'||Boolean(c.deviceId&&c.platform),'Collector credentials require a device and platform')
   .refine(c=>c.scope!=='developer'||Boolean(c.eventSourceIds?.length&&c.eventKinds?.length),'Developer credentials require an explicit event scope')
   .refine(c=>(c.scope==='mcp-calendar')===Boolean(c.calendarGrant),'Calendar credentials require an exact calendar grant');
 const savedSchema=z.object({version:z.literal(1),credentials:z.array(credentialSchema)}).strict();
 export type ConnectionCredential=z.infer<typeof credentialSchema>;
 type Saved=z.infer<typeof savedSchema>;
-type InvitationRecord={scope:'owner'|'collector';serverUrl:string;label:string;expiresAt:number;authorizedDeviceId?:string};
+type InvitationRecord={scope:'owner'|'collector';serverUrl:string;label:string;expiresAt:number;authorizedDeviceId?:string;allowedSourceIds?:string[]};
 export interface ConnectionFile {read():Promise<unknown>;write(value:Saved):Promise<void>}
 export class ConnectionError extends Error {
   constructor(readonly code:string,readonly statusCode:number,readonly publicMessage:string){super(code);this.name='ConnectionError';}
 }
 const denied=()=>new ConnectionError('connection_scope_denied',403,moteText("此连接仅可同步本设备资料；中央管理和浏览需要单独使用所有者令牌。"));
+// The implicit capture source belongs only to the matching device. An optional
+// invitation scope narrows the device's sources, never grants another device.
+export function collectorAllowsSource(c:ConnectionCredential,id:string):boolean{
+  return c.scope==='collector'&&!!c.deviceId&&(!id.startsWith('device:')||id==='device:'+c.deviceId)
+    &&(!c.allowedSourceIds||c.allowedSourceIds.includes(id));
+}
 const digest=(value:string)=>createHash('sha256').update(value).digest('hex');
 function serverUrl(value:unknown){
   if(typeof value!=='string')throw new ConnectionError('connection_url_invalid',400,moteText("中央地址需为完整的 HTTPS 地址；本机回环地址可使用 HTTP。"));
@@ -38,6 +46,7 @@ function serverUrl(value:unknown){
 }
 // Registered route templates, not URL prefixes: new API routes are denied by default.
 const collectorRoutes=new Set([
+  'GET /api/sync/endpoints','HEAD /api/sync/blobs/:sha256','PUT /api/sync/blobs/:sha256','POST /api/sync/batch',
   'POST /api/devices/heartbeat',
   'GET /api/capture-policy',
   'GET /api/managed-calendar-deliveries','POST /api/managed-calendar/:id/claim','POST /api/managed-calendar/:id/receipt',
@@ -57,6 +66,7 @@ const collectorRoutes=new Set([
 export interface ConnectionRouteContext {
   readonly serverVersion:string;
   readonly profile?:string;
+  readonly serverUrl?:string;
   readonly identity:(request:FastifyRequest)=>ConnectionCredential|undefined;
 }
 export type ConnectionRoutes=(app:FastifyInstance,context:ConnectionRouteContext)=>void;
@@ -91,11 +101,11 @@ export class Connections {
   private pruneInvitations(){for(const [key,value] of this.invitations)if(value.expiresAt<=this.clock())this.invitations.delete(key);}
   invite(raw:unknown,scope:'owner'|'collector'='owner'){
     if(this.closed)throw new ConnectionError('connection_closed',503,moteText("中央正在关闭。稍后重试。"));
-    const input=z.object({serverUrl:z.string().max(2048),label,deviceId:deviceId.optional()}).strict().parse(raw),url=serverUrl(input.serverUrl);
+    const input=z.object({serverUrl:z.string().max(2048),label,deviceId:deviceId.optional(),allowedSourceIds:scope==='collector'?collectorSources.optional():z.never().optional()}).strict().parse(raw),url=serverUrl(input.serverUrl);
     this.pruneInvitations();
     const code=randomBytes(32).toString('base64url'),expiresAt=this.clock()+10*60000;
     const invitation:ConnectionInvitation={format:'mote.connection',version:1,serverUrl:url,code,expiresAt:new Date(expiresAt).toISOString(),platforms:[...connectionClientPlatforms]};
-    this.invitations.set(digest(code),{scope,serverUrl:url,label:input.label,expiresAt,authorizedDeviceId:input.deviceId});
+    this.invitations.set(digest(code),{scope,serverUrl:url,label:input.label,expiresAt,authorizedDeviceId:input.deviceId,allowedSourceIds:input.allowedSourceIds});
     return {invitation,uri:connectionUri(invitation,this.clock()),scope};
   }
   cancelInvitation(raw:unknown){const {code}=z.object({code:z.string().regex(/^[A-Za-z0-9_-]{43}$/)}).strict().parse(raw);return this.serialize(async()=>{this.invitations.delete(digest(code));return {revoked:true as const};});}
@@ -108,7 +118,7 @@ export class Connections {
       const known=this.credentials.some(c=>c.deviceId===input.deviceId)||Boolean(this.store.db.prepare('SELECT id FROM devices WHERE id=?').get(input.deviceId))||this.sources.listSources().some(s=>s.deviceId===input.deviceId);
       if(known&&!invitation.authorizedDeviceId)throw new ConnectionError('device_already_registered',409,moteText("此设备 ID 已在中央登记。由所有者选择该设备并生成绑定邀请。"));
       const token=randomBytes(32).toString('base64url'),now=new Date(this.clock()).toISOString();
-      const credential:ConnectionCredential={id:randomUUID(),label:invitation.label,scope:invitation.scope,createdAt:now,serverUrl:invitation.serverUrl,hash:digest(token),deviceId:input.deviceId,deviceName:input.deviceName,platform:input.platform};
+      const credential:ConnectionCredential={id:randomUUID(),label:invitation.label,scope:invitation.scope,createdAt:now,serverUrl:invitation.serverUrl,hash:digest(token),deviceId:input.deviceId,deviceName:input.deviceName,platform:input.platform,...(invitation.allowedSourceIds?{allowedSourceIds:[...new Set(invitation.allowedSourceIds)]}:{})};
       const next=this.credentials.map(c=>c.scope===invitation.scope&&c.deviceId===input.deviceId&&!c.revokedAt?{...c,revokedAt:now}:c);
       await this.persist([...next,credential]);
       this.invitations.delete(key);
@@ -120,7 +130,7 @@ export class Connections {
     const hash=digest(header.slice(7));return this.credentials.find(c=>c.hash===hash&&!c.revokedAt&&(!c.expiresAt||Date.parse(c.expiresAt)>this.clock()));
   }
   assertActive(credential:ConnectionCredential){if(!this.credentials.some(c=>c.id===credential.id&&!c.revokedAt&&(!c.expiresAt||Date.parse(c.expiresAt)>this.clock())))throw new ConnectionError('connection_revoked',401,moteText("此设备连接已撤销，重新配对。"));if(this.closed)throw new ConnectionError('connection_closed',503,moteText("中央正在关闭。稍后重试。"));}
-  publicCredential(c:ConnectionCredential){const {hash:_,writeSourceIds,mcpResource:__,calendarGrant,...visible}=c;return {...visible,tokenHint:`…${c.id.slice(-8)}`,...(writeSourceIds?{writeSourceIds:[...writeSourceIds]}:{}),...(calendarGrant?{calendarName:calendarGrant.name}:{})};}
+  publicCredential(c:ConnectionCredential){const {hash:_,allowedSourceIds,writeSourceIds,mcpResource:__,calendarGrant,...visible}=c;return {...visible,...(allowedSourceIds?{allowedSourceIds:[...allowedSourceIds]}:{}),tokenHint:`…${c.id.slice(-8)}`,...(writeSourceIds?{writeSourceIds:[...writeSourceIds]}:{}),...(calendarGrant?{calendarName:calendarGrant.name}:{})};}
   inventory(config?:ConnectorConfig){return {items:this.credentials.map(c=>this.publicCredential(c)),mcp:{enabled:Boolean(config?.mcpEnabled),writeEnabled:Boolean(config?.mcpEnabled&&config.mcpWriteEnabled&&config.mcpWriteSourceIds?.length),writeSourceIds:config?.mcpWriteSourceIds??[]}};}
   revoke(id:string){z.string().uuid().parse(id);return this.serialize(async()=>{const found=this.credentials.find(c=>c.id===id);if(!found)throw new ConnectionError('connection_not_found',404,moteText("未找到此连接。"));if(!found.revokedAt)await this.persist(this.credentials.map(c=>c.id===id?{...c,revokedAt:new Date(this.clock()).toISOString()}:c));return {revoked:true as const,id};});}
   private async issueMcp(input:Pick<ConnectionCredential,'label'|'serverUrl'|'scope'|'writeSourceIds'|'calendarGrant'>){
@@ -218,15 +228,16 @@ export class Connections {
   isOwner(c:ConnectionCredential){return c.scope==='owner';}
   /** The host records events only while someone can actually consume them. */
   hasActiveDeveloper(){return this.credentials.some(c=>c.scope==='developer'&&!c.revokedAt&&(!c.expiresAt||Date.parse(c.expiresAt)>this.clock()));}
-  async session(server:string,label:string,device?:{deviceId:string;deviceName:string;platform:z.infer<typeof platform>},durationMs=30*86400000){
+  async session(server:string,label:string,device?:{deviceId:string;deviceName:string;platform:z.infer<typeof platform>},durationMs=30*86400000,deadline?:number){
     const url=serverUrl(server);platform.parse(device?.platform??'other');
     if(device){deviceId.parse(device.deviceId);if(!device.deviceName.trim()||device.deviceName.length>200)throw new ConnectionError('invalid_device',400,'Invalid device');}
     if(![0,86400000,7*86400000,30*86400000].includes(durationMs))throw new ConnectionError('invalid_lifetime',400,'Invalid lifetime');
     return this.serialize(async()=>{
       const token=randomBytes(32).toString('base64url'),now=this.clock();
-      const c:ConnectionCredential={id:randomUUID(),hash:digest(token),label:label.slice(0,120),scope:'owner',createdAt:new Date(now).toISOString(),serverUrl:url,...device,...(durationMs?{expiresAt:new Date(now+durationMs).toISOString()}:{} )};
-      const credential={...c,hash:digest(token)};
-      await this.persist([...this.credentials,credential]);
+      const expiresAt=durationMs?Math.min(now+durationMs,deadline??Infinity):deadline;
+      if(expiresAt!==undefined&&expiresAt<=now)throw new ConnectionError('login_expired',410,'Login link expired');
+      const c:ConnectionCredential={id:randomUUID(),hash:digest(token),label:label.slice(0,120),scope:'owner',createdAt:new Date(now).toISOString(),serverUrl:url,...device,...(expiresAt?{expiresAt:new Date(expiresAt).toISOString()}:{} )};
+      await this.persist([...this.credentials,c]);
       return {serverUrl:url,token,credentialId:c.id,scope:'owner' as const,...(c.expiresAt?{expiresAt:Date.parse(c.expiresAt)}:{})};
     });
   }
@@ -235,7 +246,7 @@ export class Connections {
     if(route==='/api/connections/self'&&['GET','HEAD'].includes(method))return;
     if(this.isOwner(credential))return;
     const verb=method==='HEAD'?'GET':method;
-    if(credential.scope==='collector'&&collectorRoutes.has(verb+' '+route))return;
+    if(credential.scope==='collector'&&(collectorRoutes.has(method+' '+route)||collectorRoutes.has(verb+' '+route)))return;
     // Developer credentials are read-only over the shared event journal. They
     // cannot reach owner control, MCP, source authorization or action routes.
     if(credential.scope==='developer'&&verb==='GET'&&route==='/api/developer/v1/events')return;
@@ -243,11 +254,38 @@ export class Connections {
   }
   assertOwnDevice(c:ConnectionCredential,body:unknown){this.assertActive(c);if(!body||typeof body!=='object'||(body as {deviceId?:unknown}).deviceId!==c.deviceId)throw denied();}
   assertPlatform(c:ConnectionCredential,value:unknown){if(value!==(c.platform==='other'?'import':c.platform))throw denied();}
-  assertOwnSource(c:ConnectionCredential,id:string){this.assertActive(c);const source=this.sources.getSource(id);if(source.deviceId!==c.deviceId)throw denied();if(c.scope==='collector')this.assertPlatform(c,source.platform);}
+  private sourceBinding(id:string){
+    return this.store.db.prepare(`SELECT device_id,platform,enabled,${SOURCE_REGISTERED_SQL} AS registered FROM sources WHERE id=?`).get(id);
+  }
+  /** Before any staging or registration, check the persisted binding as well
+   * as the proposed one. A lightweight registration may only create a new ID. */
+  assertSyncSource(c:ConnectionCredential,id:string,registration?:{deviceId:string;platform:string}){
+    this.assertActive(c);
+    if(!collectorAllowsSource(c,id))throw denied();
+    if(registration){this.assertOwnDevice(c,registration);this.assertPlatform(c,registration.platform);}
+    const current=this.sourceBinding(id);
+    if(!current){if(!registration)throw denied();return;}
+    if(!current.registered||!current.enabled||current.device_id!==c.deviceId)throw denied();
+    this.assertPlatform(c,current.platform);
+  }
+  assertOwnSource(c:ConnectionCredential,id:string){this.assertActive(c);if(c.scope==='collector'&&!collectorAllowsSource(c,id))throw denied();const source=this.sources.getSource(id);if(source.deviceId!==c.deviceId)throw denied();if(c.scope==='collector')this.assertPlatform(c,source.platform);}
   assertCapture(c:ConnectionCredential,body:unknown){
-    this.assertOwnDevice(c,body);const input=body as {id?:unknown;provenance?:unknown;platform?:unknown;source?:unknown};
+    this.assertOwnDevice(c,body);
+    if(c.scope==='collector'){
+      const id='device:'+c.deviceId;
+      if(!collectorAllowsSource(c,id))throw denied();
+      const binding=this.sourceBinding(id);
+      if(binding){
+        if(!binding.enabled||binding.device_id!==c.deviceId)throw denied();
+        this.assertPlatform(c,binding.platform);
+      }
+    }
+    const input=body as {id?:unknown;provenance?:unknown;platform?:unknown;source?:unknown};
     this.assertPlatform(c,input.platform);if(input.provenance!==undefined||!['screen','ui_page','note','activity','media','notification','device_event'].includes(String(input.source)))throw denied();
-    if(typeof input.id==='string'){const prior=this.store.evidence([input.id])[0];if(prior&&prior.deviceId!==c.deviceId)throw denied();}
+    if(typeof input.id==='string'){
+      const prior=this.store.evidence([input.id])[0];
+      if(prior&&(prior.deviceId!==c.deviceId||prior.platform!==input.platform||prior.provenance))throw denied();
+    }
   }
   /** Trusted authorization assembly observes durable credential changes, never token values. */
   onChange(listener:()=>void){this.changed.add(listener);return ()=>{this.changed.delete(listener);};}

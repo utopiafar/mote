@@ -20,19 +20,27 @@ test('receipts promise recoverable input before Coding publication and remain id
   const redeem=await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.json().invitation.code,deviceId:'fixture-device',deviceName:'Generated',platform:'macos'}});
   assert.equal(redeem.statusCode,200,redeem.body);
   const collectorHeaders={authorization:`Bearer ${redeem.json().token}`};
-  const item={externalId:'event-1',revision:'1',observedAt:'2026-09-24T01:00:00Z',kind:'message',layer:'snapshot',text:'Generated decision',document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:'000001',role:'user',part:0,parts:1}}};
+  const item={externalId:'event-1',revision:'1',observedAt:'2026-09-24T01:00:00Z',kind:'message',layer:'snapshot',text:'Generated decision',document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:'000001',role:'user',attribution:'human',part:0,parts:2}}};
   const send=()=>node.app.inject({method:'PUT',url:'/api/sources/generated-coding/items',headers,payload:item});
   const first=await send();assert.equal(first.statusCode,200,first.body);
   assert.deepEqual(first.json().receipt,{version:2,id:first.json().id,kind:'source-item',state:'received',duplicate:false,sourceId:source.id,externalId:item.externalId,revision:item.revision});
-  assert.equal(node.materials.list().items.length,0);
+  // Coding creates the session shell synchronously. The first part is
+  // recoverable before the conversation can be published as complete.
+  const sessions=node.materials.list().items;
+  assert.equal(sessions.length,1);
+  assert.equal(sessions[0].kind,'mote.coding-session');
+  assert.deepEqual(sessions[0].coverage,{state:'partial',reason:'missing_event_parts'});
+  const stored=node.store.db.prepare('SELECT item_json FROM coding_session_events WHERE source_id=? AND external_id=? AND revision=?').get(source.id,item.externalId,item.revision);
+  assert.equal(JSON.parse(String(stored?.item_json)).text,item.text);
   const retry=await send();assert.equal(retry.statusCode,200,retry.body);
   assert.deepEqual(retry.json().receipt,{...first.json().receipt,duplicate:true});
-  const second={...item,externalId:'event-2'};
+  const second={...item,externalId:'event-2',text:'continued',document:{...item.document,coding:{...item.document.coding,part:1}}};
   const oldClient=await node.app.inject({method:'PUT',url:'/api/sources/generated-coding/items',headers:collectorHeaders,payload:second});
   // Full clients share the root Token's acceptance; v2 receipt semantics still apply.
   assert.equal(oldClient.statusCode,200,oldClient.body);
   assert.equal(oldClient.json().receipt.state,'received');
   assert.equal(oldClient.json().receipt.duplicate,false);
+  assert.deepEqual(node.materials.list().items.map(m=>m.coverage),[{state:'complete'}]);
   const upgraded=await node.app.inject({method:'PUT',url:'/api/sources/generated-coding/items',headers:{...collectorHeaders,'x-mote-ingress-version':'2'},payload:second});
   assert.equal(upgraded.statusCode,200,upgraded.body);
   assert.equal(upgraded.json().receipt.state,'received');

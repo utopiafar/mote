@@ -77,11 +77,11 @@ export class AssetStore {
   return Boolean(this.store.db.prepare("SELECT 1 FROM file_control_state WHERE kind='asset_pin' AND item_id=? AND CAST(revision AS INTEGER)>? LIMIT 1").get(hash,now));
  }
  put(bytes:Buffer){return this.putParts([bytes],bytes.length);}
- async putUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal):Promise<Asset & {release:()=>void}>{
-  const key=expectedHash??directory,prior=this.uploads.get(key)??Promise.resolve(),next=prior.catch(()=>{}).then(()=>this.prepareUpload(directory,parts,expectedBytes,expectedHash,signal));
+ async putUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal,options?:{preserveExisting:boolean}):Promise<Asset & {release:()=>void}>{
+  const key=expectedHash??directory,prior=this.uploads.get(key)??Promise.resolve(),next=prior.catch(()=>{}).then(()=>this.prepareUpload(directory,parts,expectedBytes,expectedHash,signal,options?.preserveExisting));
   this.uploads.set(key,next);try{return await next;}finally{if(this.uploads.get(key)===next)this.uploads.delete(key);}
  }
- private async prepareUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal):Promise<Asset & {release:()=>void}>{
+ private async prepareUpload(directory:string,parts:Iterable<AssetPart>,expectedBytes:number,expectedHash:string|undefined,signal?:AbortSignal,preserveExisting=false):Promise<Asset & {release:()=>void}>{
   if(!Number.isSafeInteger(expectedBytes)||expectedBytes<0||expectedBytes>FILE_MAX_BYTES||expectedHash!==undefined&&!/^[a-f0-9]{64}$/.test(expectedHash))throw new StoreError('Invalid asset size or hash',413);
   if(this.store.db.isTransaction)throw new StoreError('Asset preparation cannot run inside a transaction',409);
   this.directories();signal?.throwIfAborted();
@@ -102,6 +102,7 @@ export class AssetStore {
     if(!verified||current.dev!==verified.dev||current.ino!==verified.ino||current.mtimeMs!==verified.mtimeMs)throw new StoreError('Asset changed during preparation; retry commit',503);
    }else if(result.destination)throw new StoreError('Asset changed during preparation; retry commit',503);
    const db=this.store.db;db.exec('BEGIN IMMEDIATE');
+   let existing:Asset|undefined;
    try{
     const old=db.prepare('SELECT bytes FROM assets WHERE hash=?').get(actualHash);
     if(old&&old.bytes!==expectedBytes)throw new StoreError('Asset size conflict',409);
@@ -109,13 +110,18 @@ export class AssetStore {
     const metadata=createHash('sha256');let verified=0;
     for(const part of readAssetParts(join(staging,'verified-parts'))){if(part.bytes!==Math.min(FILE_PART_BYTES,expectedBytes-part.part*FILE_PART_BYTES))throw new StoreError('Invalid prepared part',409);metadata.update(assetPartLine(part));partChecksums[part.part]=part.hash;verified++;}
     if(verified!==count||metadata.digest('hex')!==result.metadataHash)throw new StoreError('Prepared part metadata changed',409);
-    const metaJson=JSON.stringify({partChecksums});
-    db.prepare("INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at) VALUES(?,?,?,'chunks','application/octet-stream',?,?) ON CONFLICT(hash) DO UPDATE SET parts=excluded.parts,format='chunks',metadata_json=excluded.metadata_json").run(actualHash,expectedBytes,count,metaJson,new Date().toISOString());
+    // A collector has proved possession of these bytes, but cannot replace
+    // an existing object's format, MIME type or private metadata.
+    if(old&&preserveExisting)existing=this.get(actualHash);
+    else{
+     const metaJson=JSON.stringify({partChecksums});
+     db.prepare("INSERT INTO assets(hash,bytes,parts,format,mime,metadata_json,created_at) VALUES(?,?,?,'chunks','application/octet-stream',?,?) ON CONFLICT(hash) DO UPDATE SET parts=excluded.parts,format='chunks',metadata_json=excluded.metadata_json").run(actualHash,expectedBytes,count,metaJson,new Date().toISOString());
+    }
     unlinkSync(join(staging,'input-parts'));unlinkSync(join(staging,'verified-parts'));
-    if(!result.destination){renameSync(staging,destination);syncDirectory(this.directory);}
+    if(!result.destination&&existing?.format!=='blob'){renameSync(staging,destination);syncDirectory(this.directory);}
     db.exec('COMMIT');
    }catch(error){if(db.isTransaction)db.exec('ROLLBACK');throw error;}
-   retained=true;return {hash:actualHash,bytes:expectedBytes,parts:count,format:'chunks',release};
+   retained=true;return existing?{...existing,release}:{hash:actualHash,bytes:expectedBytes,parts:count,format:'chunks',release};
   }finally{if(!retained)release();await rm(staging,{recursive:true,force:true});}
  }
  putParts(chunks:Iterable<Buffer>,expectedBytes:number,expectedHash?:string,authorize?:()=>void):Asset & {release:()=>void} {
