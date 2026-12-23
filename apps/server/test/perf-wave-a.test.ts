@@ -24,12 +24,13 @@ async function appFixture(t:TestContext){
       models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},
         embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}},
   };
-  const node=await buildApp(config,{backgroundWorker:false,agent:{
+  const node=await buildApp(config,{backgroundWorker:false,deferBackgroundStart:true,agent:{
     configured:false,
     query:async()=>{throw Error('Unexpected model call');},
     close:async()=>{},
   }});
   t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+  await node.app.ready();
   return node;
 }
 
@@ -79,7 +80,7 @@ test('Wave A1: ownerQuestionScope validates only the targeted chunk and deduplic
   assert.equal(resolvePinnedMock.mock.callCount(),1);
 
   // Changing the targeted chunk's content still rejects with 409.
-  store.db.prepare("UPDATE captures SET json=json_set(json,'$.ocrText','Modified body') WHERE id=?").run(target.id);
+  store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.ocrText','Modified body') WHERE id=?").run(target.id);
   assert.throws(()=>pipeline.ownerQuestionScope(jobId,batchId,target.key),/changed|409/);
 });
 
@@ -110,7 +111,11 @@ test('Wave A2: AssistantIdeas.count uses domain-scoped caching, skips taskInput,
     evidence:[{id:originalId,quote:'Generated Wave A2 suggestion original'}],dependencyIds:[originalId],
   });
 
+  // Keep the domain-level cache and task-input assertions independently
+  // of whether the HTTP route executes in this isolate.
   const candidatesSpy=t.mock.method(cards,'ideaCandidates');
+  const counts=()=>featureServices.assistantIdeas.count();
+  assert.equal(counts(),2);
   const firstNav=await app.inject({url:'/api/nav-state',headers});
   assert.equal(firstNav.statusCode,200);
   assert.equal(firstNav.json().badges.ideas,2);
@@ -118,8 +123,9 @@ test('Wave A2: AssistantIdeas.count uses domain-scoped caching, skips taskInput,
   assert.equal(candidatesSpy.mock.calls[0]!.arguments[2]?.includeStartable,false,'count() skips taskInput startable checks');
 
   // Unrelated DB writes (background cursor/storage/jobs) must NOT invalidate ideas.count() cache.
-  store.db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('material-organizer-cursor','999')").run();
-  store.db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('physical-storage-snapshot','{}')").run();
+  store.db.prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('material-organizer-cursor','999')").run();
+  store.db.prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('physical-storage-snapshot','{}')").run();
+  assert.equal(counts(),2);
   const secondNav=await app.inject({url:'/api/nav-state',headers});
   assert.equal(secondNav.statusCode,200);
   assert.equal(secondNav.json().badges.ideas,2);
@@ -127,6 +133,7 @@ test('Wave A2: AssistantIdeas.count uses domain-scoped caching, skips taskInput,
 
   // Relevant writes invalidate immediately: publishing another suggestion updates count.
   const secondCard=publish({title:'Generated suggestion 2'});
+  assert.equal(counts(),3);
   const thirdNav=await app.inject({url:'/api/nav-state',headers});
   assert.equal(thirdNav.json().badges.ideas,3);
   assert.equal(candidatesSpy.mock.callCount(),2);
@@ -136,13 +143,13 @@ test('Wave A2: AssistantIdeas.count uses domain-scoped caching, skips taskInput,
   const fourthNav=await app.inject({url:'/api/nav-state',headers});
   assert.equal(fourthNav.json().badges.ideas,2);
 
-  // Direct privacy exclusion on captures invalidates immediately via captures_privacy_excluded index (hides the suggestion card).
-  store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(originalId);
+  // Direct privacy exclusion on captures invalidates immediately through the direct SQL visibility fence (hides the suggestion card).
+  store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(originalId);
   const fifthNav=await app.inject({url:'/api/nav-state',headers});
-  assert.equal(fifthNav.json().badges.ideas,1);
+  assert.equal(fifthNav.json().badges.ideas,0,'both the suggestion and question cite the excluded original');
 
   // Restoring privacy allows view() to still compute startable=true ('start' action).
-  store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('false')) WHERE id=?").run(originalId);
+  store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('false')) WHERE id=?").run(originalId);
   const ideasResp=await app.inject({url:'/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(all)}),headers});
   assert.equal(ideasResp.statusCode,200);
   const mine=ideasResp.json().mine as Array<{id:string;actions:string[]}>;
@@ -166,35 +173,37 @@ test('Wave A3: GET /api/assistant-cards returns 304 before computing feed and in
 
   const url='/api/assistant-cards?'+new URLSearchParams({scope:JSON.stringify(all),kinds:'activity,briefing,artifact,discovery',window:'3d',limit:'50',tz:'UTC'});
   const feedSpy=t.mock.method(cards,'feed');
+  const worker=node.interactiveWorker&&t.mock.method(node.interactiveWorker,'run');
+  const assemblies=()=>worker?worker.mock.calls.filter(call=>call.arguments[0].type==='assistant.feed').length:feedSpy.mock.callCount();
 
   const first=await app.inject({url,headers});
   assert.equal(first.statusCode,200);
   const etag=String(first.headers.etag);
   assert.ok(etag.startsWith('"'));
-  assert.equal(feedSpy.mock.callCount(),1);
+  assert.equal(assemblies(),1);
 
   // Matching If-None-Match short-circuits to 304 without calling cards.feed().
   const second=await app.inject({url,headers:{...headers,'if-none-match':etag}});
   assert.equal(second.statusCode,304);
   assert.equal(second.headers.etag,etag);
-  assert.equal(feedSpy.mock.callCount(),1,'pre-computation 304 skipped cards.feed()');
+  assert.equal(assemblies(),1,'pre-computation 304 skipped cards.feed()');
 
   // Unrelated background writes still hit 304 without calling cards.feed().
-  store.db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('material-organizer-cursor','42')").run();
+  store.db.prepare("INSERT OR REPLACE INTO runtime_state(key,value) VALUES('material-organizer-cursor','42')").run();
   const third=await app.inject({url,headers:{...headers,'if-none-match':etag}});
   assert.equal(third.statusCode,304);
-  assert.equal(feedSpy.mock.callCount(),1);
+  assert.equal(assemblies(),1);
 
   // Marking the card read changes read_at/updated_at and invalidates the 304 cache.
   cards.feedback(card.id,{action:'read',expectedRevision:card.revision},all);
   const fourth=await app.inject({url,headers:{...headers,'if-none-match':etag}});
   assert.equal(fourth.statusCode,200);
   assert.notEqual(fourth.headers.etag,etag);
-  assert.equal(feedSpy.mock.callCount(),2);
+  assert.equal(assemblies(),2);
   const readEtag=String(fourth.headers.etag);
 
   // Privacy exclusion on the underlying capture invalidates the 304 cache.
-  store.db.prepare("UPDATE captures SET json=json_set(json,'$.privacy.excluded',json('true')) WHERE id=?").run(originalId);
+  store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('true')) WHERE id=?").run(originalId);
   const fifth=await app.inject({url,headers:{...headers,'if-none-match':readEtag}});
   assert.equal(fifth.statusCode,200);
   assert.equal(fifth.json().items.length,0);

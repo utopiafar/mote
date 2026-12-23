@@ -3,6 +3,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import {sourceContentTime,sourceIdSchema,type CaptureRecord,type QueryResult} from '@mote/shared';
+import {isQueryOnly} from '../schema-installation.js';
 import {StoreError,sha256} from '../evidence-store.js';
 
 import {memoryRelationSchema,type Memory} from '../memory-schema.js';
@@ -35,6 +36,7 @@ export class MemoryDeletions {
   private readonly read:(ids:string[])=>CaptureRecord[];
   constructor(private store:MemoryDeletionStore,ports:MemoryDeletionPorts){
     this.read=ids=>ports.records.read(ids);
+    if(isQueryOnly(store.db))return;
     store.db.exec(`${EVIDENCE_LINKS_DDL}
       CREATE TABLE IF NOT EXISTS memory_deletions(id TEXT PRIMARY KEY,json TEXT NOT NULL);
       DROP TRIGGER IF EXISTS memory_deletion_original_removed;

@@ -120,7 +120,7 @@ test('NV2-07 a 100k item library still executes a fixed number of statements',as
     statement.get=((...args:Parameters<StatementSync['get']>)=>{executed.push(sql);return get(...args);}) as StatementSync['get'];
     return statement;
   };
-  const {app}=await buildApp(config(directory),{store,agent:inactive,backgroundWorker:false});
+  const {app,interactiveWorker}=await buildApp(config(directory),{store,agent:inactive,backgroundWorker:false});
   t.after(async()=>{await app.close();store.close();await rm(directory,{recursive:true,force:true});});
   for(let start=1;start<=100000;start+=10000)store.db.exec(`WITH RECURSIVE generated(x) AS (SELECT ${start} UNION ALL SELECT x+1 FROM generated WHERE x<${start+9999}) INSERT INTO changes(id,operation,changed_at) SELECT 'generated-library-'||x,'upsert','2026-01-01T00:00:00.000Z' FROM generated`);
   const navSql=new Set([
@@ -138,8 +138,16 @@ test('NV2-07 a 100k item library still executes a fixed number of statements',as
   assert.equal(response.statusCode,200);
   assert.equal(Number((store.db.prepare('SELECT COUNT(*) AS count FROM changes').get() as {count:number}).count),100000);
   const navExecutions=executed.filter(sql=>navSql.has(sql));
-  assert.equal(navExecutions.length,8,'one aggregate per revision plus the connections flag');
-  assert.equal(new Set(navExecutions).size,8,'each navigation aggregate runs once per poll');
+  assert.equal(state(response).revisions.library,'100000');
+  assert.equal(navExecutions.length,interactiveWorker?0:8,'no main-thread aggregates when isolated');
+  if(interactiveWorker){
+    assert.ok(interactiveWorker.stats().lastThreadId);
+    const {readNavAggregates}=await import('../src/nav-state.js');
+    assert.deepEqual(readNavAggregates(store.db).revisions,state(response).revisions);
+  }
+  const measured=executed.filter(sql=>navSql.has(sql));
+  assert.equal(measured.length,8,'one aggregate per revision plus the connections flag');
+  assert.equal(new Set(measured).size,8,'each navigation aggregate runs once per poll');
 });
 
 test('NV2-08 scoped Agent credentials are refused while the owner token succeeds',async t=>{

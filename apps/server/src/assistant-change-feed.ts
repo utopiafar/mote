@@ -1,3 +1,7 @@
+import {bumpProjectionRevision,FOLLOWUP_REVISION} from './projection-revisions.js';
+import {readLanes} from './read-lanes.js';
+import {readyFrom,readyOrder,readyCandidates,parseWork,type WorkRow,type AssistantReadySqlFilter} from './assistant-discovery.js';
+export type {AssistantReadySqlFilter} from './assistant-discovery.js';
 import type {SourceDocument} from '@mote/shared';
 import {yieldTurn} from './event-loop-yield.js';
 import {sourceModelIdentity} from './model-authorization-host.js';
@@ -6,30 +10,20 @@ import {BackgroundModelAuthorization} from './background-model-authorization.js'
 import {BatchProcessing,type BatchRequest} from './batch-processing.js';
 import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records.js';
 import {retireTaskRecords,retireTaskRecordsByIds,retireTaskRecordsSql} from './task-evidence.js';
-import {assistantChangeWorkId,installV2CoreOverlay,sourceRegisteredSql} from './unified-storage.js';
+import {assistantChangeWorkId,installV2CoreOverlay} from './unified-storage.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 type ChangeRow={seq:number;kind:'original'|'material'|'feedback';identity:string;source_id:string|null;object_id:string|null;previous_revision:string|null;at:number};
-type WorkRow={key:string;root:string;source_id:string;capture_id:string|null;material_id:string|null;previous_revision:string|null;task_id:string;first_at:number;last_at:number;started_batch:string|null;needs_review:number};
-const parseWork=(raw:unknown):WorkRow=>JSON.parse(String(raw)) as WorkRow;
 const saveWork=(db:Store['db'],row:WorkRow)=>{
  const nowIso=new Date().toISOString();
  db.prepare(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
   VALUES(?,?,'assistant_change_work',?,?,?,?,?,?)
   ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=excluded.current,updated_at=excluded.updated_at`)
   .run(assistantChangeWorkId(row.key),row.task_id,row.started_batch??'',row.source_id,JSON.stringify(row),row.needs_review?0:1,nowIso,nowIso);
+ bumpProjectionRevision(db,FOLLOWUP_REVISION);
 };
 type ReadyChange={task:TaskRecord;input:AssistantChangeInput};
-type ReadyRow=WorkRow&{blocked:number;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null};
-const contentTimeSql="COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'')";
-const ingestedTimeSql="COALESCE(c.occurred_at,h.created_at,'')";
-const readyFrom=`FROM pipeline_work_queue w JOIN task_records t ON t.id=w.item_id
- LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
- LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
- LEFT JOIN sources s ON s.id=w.content_text AND ${sourceRegisteredSql('s')}`;
-const readyOrder=`t.state='blocked' ASC,${contentTimeSql} DESC,CAST(json_extract(w.metadata_json,'$.last_at') AS INTEGER) DESC,json_extract(w.metadata_json,'$.key') ASC`;
 type MaterialState=Pick<MaterialRecord,'ref'|'coverage'>&{artifacts:Pick<NonNullable<MaterialRecord['artifacts']>[number],'key'|'state'|'reason'>[]};
-export type AssistantReadySqlFilter={requireMaterial?:boolean;excludeSourceKinds?:readonly string[];excludeSourceIds?:readonly string[];maxBackfillAgeMs?:number};
 export type AssistantChangeInput={root:string;sourceId:string;captureId?:string;observedAt?:string;sourceRevision?:string;document?:SourceDocument;
   material?:MaterialState;readiness:'pending'|'ready'|'partial';evidenceIds:string[]};
 
@@ -329,10 +323,13 @@ export class AssistantChangeFeed {
  /** No handler means no model request. A later consumer can use this list after it has
   * built its actual scoped request; unready roots remain here across restart. */
  ready(taskIds?:readonly string[]):ReadyChange[]{
-  const at=this.now();return this.store.db.prepare(`SELECT w.metadata_json ${readyFrom}
+  const at=this.now(),result:ReadyChange[]=[];
+  const work=this.store.db.prepare(`SELECT w.metadata_json ${readyFrom}
    WHERE w.kind='assistant_change_work' AND w.revision='' AND w.current=1
    ${taskIds?'AND w.item_id IN (SELECT value FROM json_each(?))':''}
-   ORDER BY ${readyOrder}`).all(...(taskIds?[JSON.stringify(taskIds)]:[])).flatMap(r=>{const ready=this.readyInput(parseWork(r.metadata_json),at);return ready?[ready]:[];});
+   ORDER BY ${readyOrder}`).iterate(...(taskIds?[JSON.stringify(taskIds)]:[]));
+  for(const row of work){const ready=this.readyInput(parseWork(row.metadata_json),at);if(ready)result.push(ready);}
+  return result;
  }
  private readyInput(row:WorkRow,at:number):ReadyChange|undefined{
   if(at<Math.min(row.last_at+this.settleMs,row.first_at+this.maximumWaitMs))return;
@@ -358,12 +355,8 @@ export class AssistantChangeFeed {
    if(current&&JSON.stringify(current)===JSON.stringify(input))return {task,input};
   }catch{}
  }
- /** The background consumer needs only its next group. Read unclaimed
-  * metadata once in retry order (avoiding O(N^2/32) repeated expression sorts
-  * when leading rows are skipped), validate each complete input and yield
-  * outside any read transaction. Rejected/unready rows stay durable for later
-  * polls; submission revalidates the selected IDs under its existing writer
-  * transaction. */
+ /** Discover one page at a time. All grants and exact inputs are rechecked
+  * by readyInput and again inside the submission transaction. */
  async selectReady(
   limit:number,
   accept:(input:AssistantChangeInput)=>boolean,
@@ -373,46 +366,29 @@ export class AssistantChangeFeed {
  ):Promise<ReadyChange[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('Invalid assistant ready group');
   assertActive();
-  const clauses:string[]=["w.kind='assistant_change_work'","w.revision=''",'w.current=1'];
-  const filterParams:(string|number)[]=[];
-  if(options?.requireMaterial)clauses.push("json_extract(w.metadata_json,'$.material_id') IS NOT NULL");
-  if(options?.excludeSourceKinds?.length){
-   clauses.push("COALESCE(s.kind,'') NOT IN (SELECT value FROM json_each(?))");
-   filterParams.push(JSON.stringify([...new Set(options.excludeSourceKinds)]));
-  }
-  if(options?.excludeSourceIds?.length){
-   clauses.push('w.content_text NOT IN (SELECT value FROM json_each(?))');
-   filterParams.push(JSON.stringify([...new Set(options.excludeSourceIds)]));
-  }
-  if(options?.maxBackfillAgeMs!==undefined&&Number.isFinite(options.maxBackfillAgeMs)&&options.maxBackfillAgeMs>=0){
-   // Conservative SQL pushdown (+0.001 day ≈ 86s) skips obvious historical backfills
-   // inside SQLite while leaving exact millisecond boundary checks to acceptRow.
-   clauses.push(`(${contentTimeSql}='' OR ${ingestedTimeSql}='' OR julianday(${ingestedTimeSql}) IS NULL OR julianday(${contentTimeSql}) IS NULL OR (julianday(${ingestedTimeSql})-julianday(${contentTimeSql}))<=?)`);
-   filterParams.push(options.maxBackfillAgeMs/86_400_000+0.001);
-  }
-  const rows=this.store.db.prepare(`SELECT w.metadata_json,t.state='blocked' blocked,${contentTimeSql} content_at,${ingestedTimeSql} ingested_at,s.kind source_kind,
-   COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id'),'') title_hint,
-   COALESCE(json_extract(c.payload_json,'$.provenance.modifiedAt'),'') modified_at,
-   COALESCE(json_extract(c.payload_json,'$.provenance.metadata.file.deviceTimeZone'),'') device_time_zone
-   ${readyFrom} WHERE ${clauses.join(' AND ')}
-   ORDER BY ${readyOrder}`)
-   .all(...filterParams).map(r=>({...parseWork(r.metadata_json),blocked:Number(r.blocked),content_at:String(r.content_at),ingested_at:String(r.ingested_at),source_kind:r.source_kind==null?null:String(r.source_kind),title_hint:r.title_hint==null?null:String(r.title_hint),modified_at:r.modified_at==null?null:String(r.modified_at),device_time_zone:r.device_time_zone==null?null:String(r.device_time_zone)})) as ReadyRow[];
+  const pool=readLanes(this.store.db),now=this.now();
   const selected:ReadyChange[]=[];let skipped=0;
-  for(const row of rows){
+  for(let offset=0;;offset+=64){
+   const query={options,offset,quietBefore:now-this.settleMs,forcedBefore:now-this.maximumWaitMs};
+   const rows=pool?(await pool.background.run({type:'assistant.ready',dbPath:pool.dbPath,query})).rows:readyCandidates(this.store.db,query);
    assertActive();
-   if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,captureId:row.capture_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at,titleHint:row.title_hint||undefined,modifiedAt:row.modified_at||undefined,deviceTimeZone:row.device_time_zone||undefined})){
-    if(++skipped%32===0){await yieldTurn();assertActive();}
-    continue;
+   for(const row of rows){
+    assertActive();
+    if(acceptRow&&!acceptRow({taskId:row.task_id,sourceId:row.source_id,sourceKind:row.source_kind,materialId:row.material_id,captureId:row.capture_id,blocked:Boolean(row.blocked),lastAt:row.last_at,firstAt:row.first_at,contentAt:row.content_at,ingestedAt:row.ingested_at,titleHint:row.title_hint||undefined,modifiedAt:row.modified_at||undefined,deviceTimeZone:row.device_time_zone||undefined})){
+     if(++skipped%32===0){await yieldTurn();assertActive();}
+     continue;
+    }
+    const wasPending=this.pendingRevision.has(row.task_id);
+    const ready=this.readyInput(row,this.now());
+    if(ready&&accept(ready.input))selected.push(ready);
+    if(!ready&&wasPending&&this.pendingRevision.has(row.task_id)){
+     if(++skipped%32===0){await yieldTurn();assertActive();}
+    }else{
+     await yieldTurn();assertActive();
+    }
+    if(selected.length===limit)return selected;
    }
-   const wasPending=this.pendingRevision.has(row.task_id);
-   const ready=this.readyInput(row,this.now());
-   if(ready&&accept(ready.input))selected.push(ready);
-   if(!ready&&wasPending&&this.pendingRevision.has(row.task_id)){
-    if(++skipped%32===0){await yieldTurn();assertActive();}
-   }else{
-    await yieldTurn();assertActive();
-   }
-   if(selected.length===limit)return selected;
+   if(rows.length<64)break;
   }
   return selected;
  }

@@ -11,7 +11,7 @@ import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type Query
 import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import {installSchemaPlan} from './schema-installation.js';
+import {isQueryOnly,installSchemaPlan} from './schema-installation.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';
 import {memoryStorageSchema,insertMemoryRow,updateMemoryRowJson,hasUnmaterializedMemoryRows} from './memory-storage-schema.js';
@@ -112,6 +112,10 @@ export class MemoryStore {
   constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>MemoryRecord[]=ids=>store.evidence(ids),
     private currentEvidence:(id:string)=>boolean=id=>store.isCurrentEvidence(id),
     private currentEvidenceBatch?:(ids:readonly string[])=>ReadonlySet<string>){
+    if(isQueryOnly(store.db)){
+      this.deletions=openMemoryDeletions(store,{records:{read:ids=>this.readEvidence([...ids])}});
+      return;
+    }
     let deletions:MemoryDeletions|undefined;
     installSchemaPlan(store.db,[{...memorySearchSchemaInstallation,install:db=>{
       // Initialize the deletion ledger before search triggers, while the
@@ -652,7 +656,7 @@ export class MemoryStore {
 
 export function openMemoryRecords(store:Store,readEvidence?:ConstructorParameters<typeof MemoryStore>[1],
  currentEvidence?:ConstructorParameters<typeof MemoryStore>[2],currentEvidenceBatch?:ConstructorParameters<typeof MemoryStore>[3]){
-  memoryStorageSchema(store.db);
+  if(!isQueryOnly(store.db))memoryStorageSchema(store.db);
   return new MemoryStore(store,readEvidence,currentEvidence,currentEvidenceBatch);
 }
 

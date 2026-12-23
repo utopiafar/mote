@@ -27,29 +27,23 @@ export async function gatherSpendingDayOffThread(input: {
   const opts = input.workerOptions;
   if (
     opts?.worker &&
-    !opts.worker.isClosed &&
     isBackgroundWorkerEnabled() &&
     isDiskSqlitePath(opts.dbPath)
   ) {
-    try {
-      const res = await opts.worker.run(
-        {
-          type: 'insight.gatherSpendingDay',
-          dbPath: opts.dbPath,
-          date: input.date,
-          timeZone: input.timeZone,
-          undatedImportPolicy: input.undatedImportPolicy,
-          excludedSourceIds: [...(opts.getExcludedSourceIds?.() ?? [])],
-          maxDated: 200,
-          maxUndated: input.undatedImportPolicy === 'exclude' ? 0 : 8,
-        },
-        { signal: input.signal },
-      );
-      return { facts: res.facts, threadId: res.threadId };
-    } catch (error) {
-      if (input.signal?.aborted) throw error;
-      // Fall back smoothly to main-thread gathering if the worker is restarting or closing.
-    }
+    const res = await opts.worker.run(
+      {
+        type: 'insight.gatherSpendingDay',
+        dbPath: opts.dbPath,
+        date: input.date,
+        timeZone: input.timeZone,
+        undatedImportPolicy: input.undatedImportPolicy,
+        excludedSourceIds: [...(opts.getExcludedSourceIds?.() ?? [])],
+        maxDated: 200,
+        maxUndated: input.undatedImportPolicy === 'exclude' ? 0 : 8,
+      },
+      { signal: input.signal },
+    );
+    return { facts: res.facts, threadId: res.threadId };
   }
   return { facts: await input.fallback(), threadId: 0 };
 }
@@ -70,36 +64,30 @@ export async function planSpendingBatchOffThread(input: {
   const opts = input.workerOptions;
   if (
     !opts?.worker ||
-    opts.worker.isClosed ||
     !isBackgroundWorkerEnabled() ||
     !isDiskSqlitePath(opts.dbPath)
   ) {
     return undefined;
   }
-  try {
-    const res = await opts.worker.run(
-      {
-        type: 'insight.planSpendingBatch',
-        dbPath: opts.dbPath,
-        pluginId: input.pluginId,
-        dates: [...input.dates],
-        timeZone: input.timeZone,
-        undatedImportPolicy: input.undatedImportPolicy,
-        minAmount: input.minAmount,
-        excludedSourceIds: [...(opts.getExcludedSourceIds?.() ?? [])],
-        onlyUnscanned: input.onlyUnscanned,
-        maxAutomaticRetries: input.maxAutomaticRetries,
-        includeFacts: false,
-        maxDated: 200,
-        maxUndated: input.undatedImportPolicy === 'exclude' ? 0 : 8,
-      },
-      { signal: input.signal },
-    );
-    return { plans: res.plans, threadId: res.threadId };
-  } catch (error) {
-    if (input.signal?.aborted) throw error;
-    return undefined;
-  }
+  const res = await opts.worker.run(
+    {
+      type: 'insight.planSpendingBatch',
+      dbPath: opts.dbPath,
+      pluginId: input.pluginId,
+      dates: [...input.dates],
+      timeZone: input.timeZone,
+      undatedImportPolicy: input.undatedImportPolicy,
+      minAmount: input.minAmount,
+      excludedSourceIds: [...(opts.getExcludedSourceIds?.() ?? [])],
+      onlyUnscanned: input.onlyUnscanned,
+      maxAutomaticRetries: input.maxAutomaticRetries,
+      includeFacts: false,
+      maxDated: 200,
+      maxUndated: input.undatedImportPolicy === 'exclude' ? 0 : 8,
+    },
+    { signal: input.signal },
+  );
+  return { plans: res.plans, threadId: res.threadId };
 }
 
 export type SpendingModelRunner = (input: {

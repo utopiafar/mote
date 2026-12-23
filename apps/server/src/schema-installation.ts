@@ -1,5 +1,11 @@
 import type {DatabaseSync} from 'node:sqlite';
 
+// Read-only projections borrow an installed vault. Their constructors must
+// neither migrate it nor create directories or durable control records.
+export function isQueryOnly(db:DatabaseSync):boolean{
+ return db.prepare('PRAGMA query_only').get()!.query_only===1;
+}
+
 export type SchemaObject={readonly type:'table'|'index'|'trigger'|'view';readonly name:string};
 /** Objects supplied by an already active owner, checked against SQLite on every
  * installation. This is an internal declaration, never an installation receipt. */

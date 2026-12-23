@@ -1,4 +1,4 @@
-import {createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
+import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {Temporal} from '@js-temporal/polyfill';
 import {z} from 'zod';
 import {activityUpdateSchema,codingNextStepSchema,evidenceDependenciesSchema,goalRecordingDetailsSchema,ownerQuestionEvidenceSchema,parseEvidenceId,parseEvidenceRef,queryScopeSchema,sourceContentTime,sourceContextDeclarationSchema,type AssistantEvidenceOrigin,type AutoArchivedItem,type AutoArchivedReasonCode,type CaptureRecord,type FeedCategoryCount,type FeedItem,type FeedPage,type FeedQuery,type GoalRecordingItem,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
@@ -7,8 +7,8 @@ import {type EvidenceReader,withinEvidenceScope} from './evidence-reader.js';
 import {effectiveContentTimeMs,isHistoricalContentBackfill} from '@mote/shared';
 import {retireTaskRecords,taskEvidenceIds,validateTaskDependencies} from './task-evidence.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,cardContextRole,cardEvidenceRole,listEvidenceLinkTargets} from './evidence-links.js';
-import {onAssistantCardFeedbackInserted,onAssistantCardHeadUpdated} from './assistant-card-storage.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,IDEAS_STARTED_REVISION,LIBRARY_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
+import {activityClockSql,onAssistantCardFeedbackInserted,onAssistantCardHeadUpdated} from './assistant-card-storage.js';
+import {FOLLOWUP_REVISION,projectionFence,ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,IDEAS_STARTED_REVISION,LIBRARY_REVISION,bumpProjectionRevision,readProjectionRevision} from './projection-revisions.js';
 import {TaskRecords,type AssertTaskCurrent} from './task-records.js';
 import {parseStoredJson} from './private-storage.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
@@ -16,6 +16,7 @@ import {assertSourceContextDependencies,sourceContextDependenciesCurrent} from '
 import {codingMessageProof} from './coding-session-context.js';
 import {activityUpdate} from './assistant-card-output.js';
 import {mobileFeedDisposition,type FeedDisposition} from './assistant-mobile-feed.js';
+import {readLanes} from './read-lanes.js';
 import {moteText} from './i18n.js';
 
 const cardKind=z.enum(['activity','suggestion','briefing','artifact','question','topic']);
@@ -558,19 +559,33 @@ export class AssistantCards {
  }
  /** Use the current publication's sequence so a new version is outside the
   * watermark of a page that only saw its predecessor. */
- ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false,includeStartable=true,onSnoozedUntil}:{upToSeq?:number;includeStarted?:boolean;includeStartable?:boolean;onSnoozedUntil?:(at:number)=>void}={}):IdeaCard[]{
+ ideaCandidates(scope:QueryScope,now:number,{upToSeq=Number.MAX_SAFE_INTEGER,includeStarted=false,includeStartable=true,onSnoozedUntil,onBatch}:{onBatch?:(items:IdeaCard[])=>void;upToSeq?:number;includeStarted?:boolean;includeStartable?:boolean;onSnoozedUntil?:(at:number)=>void}={}):IdeaCard[]{
   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)return [];
-  return this.transaction(()=>this.reader.withReadMetadata(()=>{
-   const db=this.store.db,items:IdeaCard[]=[];
-   const rows=db.prepare(`SELECT c.*,
-     v.seq AS v_seq,v.request_hash AS v_request_hash,v.state AS v_state,v.stale AS v_stale,v.private_json AS v_private_json,v.created_at AS v_created_at
+  const db=this.store.db,result:IdeaCard[]=[];
+  const columns=`c.*,v.seq AS v_seq,v.request_hash AS v_request_hash,v.state AS v_state,
+    v.stale AS v_stale,v.private_json AS v_private_json,v.created_at AS v_created_at`;
+  // Counts need no chronological ordering. Seek open heads directly so an
+  // idle badge never traverses the full history of versions or activities.
+  const countOnly=Boolean(onBatch&&!includeStarted);
+  const statement=countOnly?db.prepare(`SELECT ${columns}
+    FROM assistant_cards c INDEXED BY assistant_cards_open_ideas CROSS JOIN assistant_card_versions v
+    ON c.id=v.card_id AND c.current_version=v.version
+    WHERE c.kind IN ('suggestion','question') AND c.state='open' AND c.accepted_task_id IS NULL
+     AND c.id>? AND v.seq<=? AND v.stale=0 AND v.private_json IS NOT NULL
+    ORDER BY c.id LIMIT 100`):db.prepare(`SELECT ${columns}
     FROM assistant_card_versions v
     JOIN assistant_cards c ON c.id=v.card_id AND c.current_version=v.version
     WHERE v.seq<=? AND v.stale=0 AND v.private_json IS NOT NULL AND c.kind IN ('suggestion','question')
      AND ((c.state='open' AND c.accepted_task_id IS NULL)
        OR (?=1 AND c.state!='stale' AND c.accepted_task_id IS NOT NULL))
-    ORDER BY v.seq DESC`).all(upToSeq,Number(includeStarted)) as (CardRow&{kind:IdeaCard['kind'];v_seq:number;v_request_hash:string;v_state:'open'|'resolved';v_stale:number;v_private_json:string|null;v_created_at:string})[];
-   if(!rows.length)return items;
+    ORDER BY v.seq DESC LIMIT 100`);
+  for(let before=upToSeq,afterId='';;){
+   const rows=(countOnly?statement.all(afterId,upToSeq):statement.all(before,Number(includeStarted))) as (CardRow&{kind:IdeaCard['kind'];v_seq:number;v_request_hash:string;v_state:'open'|'resolved';v_stale:number;v_private_json:string|null;v_created_at:string})[];
+   if(!rows.length)break;
+   before=rows.at(-1)!.v_seq-1;
+   afterId=rows.at(-1)!.id;
+   const items:IdeaCard[]=[];
+   this.reader.withReadMetadata(()=>{
    const evidence=this.reviewEvidence(scope);
    // Batch-load current-version evidence IDs for all candidates in one query.
    const evidenceByVersion=new Map<string,string[]>();
@@ -592,7 +607,7 @@ export class AssistantCards {
    if(unacceptedIds.length){
     const seenFeedbackVersion=new Set<string>();
     for(const fb of db.prepare(`SELECT card_id,seq,version,action,stale,private_json,created_at FROM assistant_card_feedback
-     WHERE card_id IN (SELECT value FROM json_each(?)) ORDER BY card_id,seq`).all(JSON.stringify(unacceptedIds)) as (FeedbackRow&{card_id:string})[]){
+     WHERE card_id IN (SELECT value FROM json_each(?)) AND action IN ('later','ignore','never_remind') ORDER BY card_id,seq`).all(JSON.stringify(unacceptedIds)) as (FeedbackRow&{card_id:string})[]){
      let list=feedbackByCard.get(fb.card_id);
      if(!list){list=[];feedbackByCard.set(fb.card_id,list);}
      list.push(fb);
@@ -695,8 +710,11 @@ export class AssistantCards {
     items.push({id:row.id,kind:row.kind,seq:visible.snapshot.seq,revision:row.revision,title:visible.body.title,
      body:visible.body.body,taskId,startable:includeStartable&&!taskId&&this.taskInput(row,visible.snapshot,visible.ids,evidence,validatedNonHistorical).taskScope!==null});
    }
-   return items;
-  }));
+   });
+   if(onBatch)onBatch(items);else result.push(...items);
+   if(rows.length<100)break;
+  }
+  return result;
  }
  /** Accepted suggestion/question cards only; lets started-task updates refresh
   * without re-validating unaccepted cards or owner questions. */
@@ -870,47 +888,77 @@ export class AssistantCards {
    return {at,id:value.id};
   }catch{throw new StoreError('Invalid assistant feed cursor');}
  }
- /** Fingerprint the ordered, visible set across all pages. Unrelated ingest
-  * invalidates the cache, but must not reset a reader's pagination or ETag. */
- private feedRevision(entries:FeedEntry[]){
-  const versions=entries.map(({position,card})=>card?
-   [position.id,position.at,card.row.revision,card.row.read_at,card.fields.track,card.fields.sourceApp]:
-   [position.id,position.at]);
-  return 'feed:'+sha256(JSON.stringify([this.store.deletionRevision(),versions]));
- }
  /** Lightweight projection revisions key both conditional requests and hot snapshots. */
  feedCacheKey(query:FeedQuery,extra?:unknown):string{
   const timeZone=query.tz??query.scope.timeZone??'UTC';
   const bounds=feedWindow(query.window,timeZone,this.now());
   // Legacy track and app labels also depend on original capture metadata.
-  const revision=([ASSISTANT_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION] as const)
+  const revision=([ASSISTANT_REVISION,FOLLOWUP_REVISION,IDEAS_BASE_REVISION,IDEAS_CONTENT_REVISION,LIBRARY_REVISION] as const)
    .map(key=>readProjectionRevision(this.store.db,key));
-  return sha256(canonicalRecipeJson({revision,bounds,query,extra:extra??null}));
+  const authority=[this.store.invalidation.authorityVersion(),this.reader.authorityEpoch()];
+  return sha256(canonicalRecipeJson({revision,authority,fence:projectionFence(this.store.db),bounds,query,extra:extra??null}));
+ }
+ get readPool(){return readLanes(this.store.db);}
+ readExposure(){return this.reader.readExposureSnapshot();}
+ private *feedCandidates(query:FeedQuery,{from,to}:FeedWindowBounds){
+  const kinds=query.kinds?.filter(kind=>kind!=='discovery');
+  if(kinds&&!kinds.length)return;
+  // Merge two index-ordered streams. The activity clock belongs to the
+  // current version, while ordinary cards keep their original creation time.
+  const base=`c.state!='stale' AND c.kind!='topic' AND v.stale=0 AND v.private_json IS NOT NULL
+    ${query.unread?'AND c.read_at IS NULL':''}
+    ${kinds?'AND c.kind IN (SELECT value FROM json_each($kinds))':''}`;
+  const stream=(activity:boolean)=>{
+   const clock=activity?activityClockSql:'julianday(c.created_at)',id=activity?'v.card_id':'c.id';
+   return `SELECT c.*,v.private_json,v.seq AS version_seq,v.state AS version_state,
+     v.request_hash,v.created_at AS version_at,${clock} AS clock,${id} AS sort_id
+     FROM ${activity?'assistant_card_versions v INDEXED BY assistant_card_versions_activity CROSS JOIN assistant_cards c':
+       'assistant_cards c INDEXED BY assistant_cards_created CROSS JOIN assistant_card_versions v'}
+     ON c.id=v.card_id AND c.current_version=v.version
+     WHERE ${base} AND ${activityClockSql} IS ${activity?'NOT ':''}NULL
+       AND ${clock}>=julianday($from) AND ${clock}<julianday($to)
+       AND (${clock},${id})<($clock,$id)`;
+  };
+  const statement=this.store.db.prepare(`${stream(false)} UNION ALL ${stream(true)}
+    ORDER BY clock DESC,sort_id DESC LIMIT 64`);
+  const params={$from:new Date(from??-62167219200000).toISOString(),$to:new Date(to!).toISOString(),
+    $clock:Infinity,$id:'',...(kinds?{$kinds:JSON.stringify(kinds)}:{})};
+  for(;;){
+   const rows=statement.all(params) as (CardRow&{private_json:string;version_seq:number;version_state:VersionRow['state'];request_hash:string;version_at:string;clock:number})[];
+   if(!rows.length)return;
+   yield rows;
+   if(rows.length<64)return;
+   const last=rows.at(-1)!;
+   params.$clock=last.clock;params.$id=last.id;
+  }
  }
  /** Discoveries are saved owner reports, not evidence-bearing cards. They are
   * projected into the same list shape and filtered only by the same time window
   * and search text; their own report remains the authoritative detail view. */
- private feedDiscoveries(from:number|undefined,to:number|undefined,query:string|undefined){
-  if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='insights'").get())return [];
-  const where:string[]=[],values:string[]=[];
-  if(from!==undefined){where.push('julianday(created_at)>=julianday(?)');values.push(new Date(from).toISOString());}
-  if(to!==undefined){where.push('julianday(created_at)<julianday(?)');values.push(new Date(to).toISOString());}
-  const rows=this.store.db.prepare(`SELECT id,created_at,json FROM insights ${where.length?`WHERE ${where.join(' AND ')}`:''} ORDER BY created_at DESC,id DESC`).all(...values) as {id:string;created_at:string;json:string}[];
-  const entries:FeedEntry[]=[];
-  for(const row of rows){
-   const at=Date.parse(row.created_at);if(!Number.isFinite(at)||!uuid.safeParse(row.id).success)continue;
-   let value:{answer?:unknown;artifact?:{title?:unknown}};try{value=JSON.parse(row.json);}catch{continue;}
-   const answer=typeof value?.answer==='string'?value.answer:'';
-   const line=answer.split(/\r?\n/).map(item=>item.replace(/^#{1,6}\s+/,'').trim()).find(Boolean);
-   const title=feedText(value?.artifact?.title,500)??feedText(line?.slice(0,500),500);
-   const body=feedDocument(answer).slice(0,32000);
-   if(!title||!body||query&&!feedMatch(query,[title,body]))continue;
-   entries.push({at,position:{at:row.created_at,id:row.id,insight:{at:row.created_at,id:row.id}},item:{
-    id:row.id,kind:'discovery',track:'main',matterId:null,version:row.id,state:'open',revision:0,title,body,evidence:[],
-    evidenceDependencies:{version:1,complete:true,ids:[]},feedback:[],readAt:null,acceptedTaskId:null,taskScope:null,taskEvidence:[],
-    evidenceOrigins:[],createdAt:row.created_at,updatedAt:row.created_at}});
+ private *feedDiscoveries(from:number|undefined,to:number|undefined,query:string|undefined):Generator<FeedEntry>{
+  if(!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='insights'").get())return;
+  const statement=this.store.db.prepare(`SELECT id,created_at,json,julianday(created_at) AS clock FROM insights
+    WHERE julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
+      AND (julianday(created_at),id)<(?,?) ORDER BY julianday(created_at) DESC,id DESC LIMIT 64`);
+  let clock=Infinity,id='';
+  for(;;){
+   const rows=statement.all(new Date(from??-62167219200000).toISOString(),new Date(to!).toISOString(),clock,id) as {id:string;created_at:string;json:string;clock:number}[];
+   for(const row of rows){
+    const at=Date.parse(row.created_at);if(!Number.isFinite(at)||!uuid.safeParse(row.id).success)continue;
+    let value:{answer?:unknown;artifact?:{title?:unknown}};try{value=JSON.parse(row.json);}catch{continue;}
+    const answer=typeof value?.answer==='string'?value.answer:'';
+    const line=answer.split(/\r?\n/).map(item=>item.replace(/^#{1,6}\s+/,'').trim()).find(Boolean);
+    const title=feedText(value?.artifact?.title,500)??feedText(line?.slice(0,500),500);
+    const body=feedDocument(answer).slice(0,32000);
+    if(!title||!body||query&&!feedMatch(query,[title,body]))continue;
+    yield {at,position:{at:row.created_at,id:row.id,insight:{at:row.created_at,id:row.id}},item:{
+     id:row.id,kind:'discovery',track:'main',matterId:null,version:row.id,state:'open',revision:0,title,body,evidence:[],
+     evidenceDependencies:{version:1,complete:true,ids:[]},feedback:[],readAt:null,acceptedTaskId:null,taskScope:null,taskEvidence:[],
+     evidenceOrigins:[],createdAt:row.created_at,updatedAt:row.created_at}};
+   }
+   if(rows.length<64)return;
+   const last=rows.at(-1)!;clock=last.clock;id=last.id;
   }
-  return entries;
  }
  private feedCardItem(card:{row:CardRow;visible:VisibleVersion;fields:FeedFields},scope:QueryScope){
   const item=this.view(card.row,scope,card.visible) as FeedItem,title=feedText(item.title,500)??item.title.slice(0,500),body=feedDocument(item.body)||item.body;
@@ -927,46 +975,49 @@ export class AssistantCards {
   * links still come from one card snapshot; discoveries add a second ordered
   * stream whose position is carried in the same signed cursor. */
  feed(query:FeedQuery):FeedPage{
-  return this.transaction(()=>this.reader.withReadMetadata(()=>{
-   const scope=query.scope,timeZone=query.tz??scope.timeZone??'UTC',{from,to}=feedWindow(query.window,timeZone,this.now());
-   if(scope.evidenceIds?.length===0||scope.kind==='selection'&&scope.sourceIds?.length===0)
-    return {items:[],nextCursor:null,categories:[],revision:this.feedRevision([])};
-   const kinds=query.kinds?new Set(query.kinds):undefined,includeDiscovery=Boolean(kinds?.has('discovery')),
-    cardKinds=kinds&&new Set<string>([...kinds].filter(kind=>kind!=='discovery'));
-   const evidence=this.reviewEvidence(scope);
-   const candidates:{row:CardRow;visible:VisibleVersion;fields:FeedFields}[]=[];
-   if(cardKinds===undefined||cardKinds.size>0){
-    for(const row of this.feedRows(Number.MAX_SAFE_INTEGER,100,scope,evidence.selection)){
-     if(cardKinds&&!cardKinds.has(row.kind)||query.unread&&row.read_at!==null)continue;
-     const snapshot=this.versionRow(row.id,row.current_version);
-     if(!snapshot?.private_json)continue;
-     const body=this.payload(snapshot),at=Date.parse(body.activity?.at??row.created_at);
-     if(!Number.isFinite(at)||from!==undefined&&at<from||to!==undefined&&at>=to)continue;
+  const scope=query.scope,timeZone=query.tz??scope.timeZone??'UTC',bounds=feedWindow(query.window,timeZone,this.now());
+  const filter=this.feedFilter(query,timeZone),after=query.cursor?this.feedCursor(query.cursor,filter):undefined;
+  const counts=new Map<string,number>(),page:FeedEntry[]=[];
+  const digest=createHash('sha256').update(String(this.store.deletionRevision()));
+  const consume=(entry:FeedEntry)=>{
+   const {position,card}=entry;
+   digest.update(JSON.stringify(card?[position.id,position.at,card.row.revision,card.row.read_at,card.fields.track,card.fields.sourceApp]:[position.id,position.at]));
+   if(after&&(entry.at>after.at||entry.at===after.at&&position.id>=after.id))return;
+   const last=page.at(-1);
+   if(page.length>query.limit&&last&&(entry.at<last.at||entry.at===last.at&&position.id<=last.position.id))return;
+   page.push(entry);
+   page.sort((a,b)=>b.at-a.at||(a.position.id<b.position.id?1:a.position.id>b.position.id?-1:0));
+   if(page.length>query.limit+1)page.pop();
+  };
+  if(scope.evidenceIds?.length!==0&&!(scope.kind==='selection'&&scope.sourceIds?.length===0)){
+   // Counts and the revision describe the complete *visible* window. Bound
+   // decoded evidence to one batch and retain only the page plus lookahead.
+   for(const rows of this.feedCandidates(query,bounds))this.reader.withReadMetadata(()=>{
+    const evidence=this.reviewEvidence(scope);
+    for(const row of rows){
+     const snapshot:VersionRow={seq:row.version_seq,card_id:row.id,version:row.current_version,stale:0,
+      state:row.version_state,private_json:row.private_json,request_hash:row.request_hash,created_at:row.version_at};
+     const body=this.payload(snapshot),at=body.activity?.at??row.created_at;
      const visible=this.visibleVersion(snapshot,scope,false,evidence,{body});
      if(!visible||!this.feedEligible(row,body))continue;
      const {track,sourceApp}=this.disposition(visible);
      if(track==='noise'||query.unread&&track==='browsing')continue;
-     const fields={...feedFields(visible.body),track,...(sourceApp?{sourceApp}:{})};
-     if(query.q&&!feedMatch(query.q,[visible.body.title,fields.gist,fields.subject,sourceApp]))continue;
-     candidates.push({row,visible,fields});
+     const fields={...feedFields(body),track,...(sourceApp?{sourceApp}:{})};
+     if(query.q&&!feedMatch(query.q,[body.title,fields.gist,fields.subject,sourceApp]))continue;
+     if(fields.category)counts.set(fields.category,(counts.get(fields.category)??0)+1);
+     if(query.category&&fields.category!==query.category)continue;
+     consume({at:Date.parse(at),position:{at,id:row.id,cardSeq:row.seq},card:{row,visible,fields}});
     }
-   }
-   const counts=new Map<string,number>();
-   for(const {fields} of candidates)if(fields.category)counts.set(fields.category,(counts.get(fields.category)??0)+1);
-   const categories:FeedCategoryCount[]=[...counts].map(([name,count])=>({name,count}))
-    .sort((a,b)=>b.count-a.count||(a.name<b.name?-1:a.name>b.name?1:0));
-   const selected=query.category?candidates.filter(candidate=>candidate.fields.category===query.category):candidates;
-   const entries:FeedEntry[]=selected.map(({row,visible,fields})=>{
-    const at=visible.body.activity?.at??row.created_at;
-    return {at:Date.parse(at),position:{at,id:row.id,cardSeq:row.seq},card:{row,visible,fields}};
    });
-   if(includeDiscovery&&!query.category&&!query.unread)entries.push(...this.feedDiscoveries(from,to,query.q));
-   entries.sort((a,b)=>b.at-a.at||(a.position.id<b.position.id?1:a.position.id>b.position.id?-1:0));
-   const filter=this.feedFilter(query,timeZone),after=query.cursor?this.feedCursor(query.cursor,filter):undefined,
-    remaining=after?entries.filter(entry=>entry.at<after.at||entry.at===after.at&&entry.position.id<after.id):entries,
-    page=remaining.slice(0,query.limit);
-   return {items:page.map(entry=>entry.item??this.feedCardItem(entry.card!,scope)),nextCursor:remaining.length>query.limit&&page.length?this.feedNextCursor(page,filter):null,categories,revision:this.feedRevision(entries)};
-  }));
+   if(query.kinds?.includes('discovery')&&!query.category&&!query.unread)
+    for(const entry of this.feedDiscoveries(bounds.from,bounds.to,query.q))consume(entry);
+  }
+  const categories:FeedCategoryCount[]=[...counts].map(([name,count])=>({name,count}))
+   .sort((a,b)=>b.count-a.count||(a.name<b.name?-1:a.name>b.name?1:0));
+  const more=page.length>query.limit;
+  if(more)page.pop();
+  return {items:page.map(entry=>entry.item??this.feedCardItem(entry.card!,scope)),
+    nextCursor:more?this.feedNextCursor(page,filter):null,categories,revision:'feed:'+digest.digest('hex')};
  }
  /** Internal analysis input. Read all visible cards and feedback in one
   * scoped snapshot unless the caller asks for a bounded preview. Historical

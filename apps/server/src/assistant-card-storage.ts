@@ -376,6 +376,9 @@ const LEGACY_CARD_TRIGGERS=[
  'assistant_cards_evidence_source_deleted',
 ] as const;
 
+// Support pre-cutover json: bodies in the same expression as the feed index.
+export const activityClockSql=`julianday(json_extract(CASE WHEN substr(private_json,1,5)='json:' THEN substr(private_json,6) ELSE private_json END,'$.activity.at'))`;
+
 /** Install on every vault open, including maintenance-only writers. */
 export function installAssistantCards(store:Store){
  const db=store.db;
@@ -391,6 +394,11 @@ export function installAssistantCards(store:Store){
   seq INTEGER PRIMARY KEY AUTOINCREMENT,card_id TEXT NOT NULL REFERENCES assistant_cards(id) ON DELETE CASCADE,
   version TEXT NOT NULL,request_hash TEXT NOT NULL,state TEXT NOT NULL,stale INTEGER NOT NULL DEFAULT 0,private_json TEXT,created_at TEXT NOT NULL,
   UNIQUE(card_id,version));
+ CREATE INDEX IF NOT EXISTS assistant_cards_open_ideas ON assistant_cards(id,current_version)
+  WHERE kind IN ('suggestion','question') AND state='open' AND accepted_task_id IS NULL;
+ CREATE INDEX IF NOT EXISTS assistant_cards_created ON assistant_cards(julianday(created_at) DESC,id DESC) WHERE state!='stale';
+ CREATE INDEX IF NOT EXISTS assistant_card_versions_activity ON assistant_card_versions(${activityClockSql} DESC,card_id DESC)
+  WHERE stale=0 AND private_json IS NOT NULL AND ${activityClockSql} IS NOT NULL;
  CREATE INDEX IF NOT EXISTS assistant_card_versions_history ON assistant_card_versions(card_id,seq DESC);
  CREATE TABLE IF NOT EXISTS assistant_card_feedback(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,card_id TEXT NOT NULL,version TEXT NOT NULL,action TEXT NOT NULL,

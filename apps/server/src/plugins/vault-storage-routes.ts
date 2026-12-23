@@ -1,5 +1,7 @@
 import type {FastifyInstance} from 'fastify';
-import {storageStatistics} from '@mote/shared/storage-statistics';
+import {readLanes} from '../read-lanes.js';
+import {measureFileStorage,storageBreakdown} from '../storage-reads.js';
+import type {storageStatistics} from '@mote/shared/storage-statistics';
 import {StoreError} from '../evidence-store.js';
 import type {PluginResourceScope} from '../runtime-scope.js';
 import type {ArchivedFileStore} from '../archived-files.js';
@@ -46,8 +48,9 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
     const measureStorage=()=>{
       if(pendingReport)return pendingReport;
       const run=(async()=>{
-        const types=new Map((store.db.prepare("SELECT content_text AS object_hash,MIN(json_extract(metadata_json,'$.manifest.item.mimeType')) AS mime FROM file_control_state WHERE kind='file_version' AND content_text!='' GROUP BY content_text").all() as {object_hash:string;mime:string}[]).map(r=>[r.object_hash,r.mime]));
-        const report=await storageStatistics([config.dataDir],path=>path.startsWith(files.objects+'/')?types.get(path.slice(files.objects.length+1).split('/')[0])??'original':undefined);
+        const pool=readLanes(store.db);
+        const report=pool?(await pool.interactive.run({type:'storage.statistics',dbPath:pool.dbPath,directory:config.dataDir,objects:files.objects})).report
+          :await measureFileStorage(store.db,config.dataDir,files.objects);
         if(!closed)cachedReport={value:report,fetchedAt:Date.now()};
         return report;
       })().finally(()=>{if(pendingReport===run)pendingReport=undefined;});
@@ -66,7 +69,7 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
       }else{
         report=await measureStorage();
       }
-      return {...report,logical:store.storageBreakdown()};
+      return {...report,logical:await storageBreakdown(store)};
     });
   }});
 }

@@ -1,7 +1,7 @@
 import {forgetRetiredConversationRoots,retiredConversationRoot} from './conversation-retention.js';
 import type {StatementSync} from 'node:sqlite';
 import {MaterialCatalog} from './material-catalog.js';
-import {installSchemaPlan} from './schema-installation.js';
+import {isQueryOnly,installSchemaPlan} from './schema-installation.js';
 import {materialSchemaInstallation,deleteMaterialsRows,materialBlockId,materialBlockVersionId,materialEvidenceId,materialHeadId,materialPayloadId,materialRevOwnerId,materialRevisionId,MATERIAL_ANCHOR_OWNER,MATERIAL_ANCHOR_ROLE,MATERIAL_REV_OWNER} from './unified-storage.js';
 import {CODING_DIALOGUE_SCHEMA_VERSION,attributionContextMetadata,documentSchema,attributionContextSchema,ownerRelationSchema,sourceContextPins,sourceOwnerAccountSchema,unknownAttributionContext,type AttributionContext,type OwnerRelation,type CaptureRecord,type SourceContextEntry} from '@mote/shared';
 import {createHash} from 'node:crypto';
@@ -191,6 +191,7 @@ export class MaterialStore {
     this.invalidation=invalidation??new InvalidationCoordinator(store.db);
     this.annotations=new ContextAnnotationStore(store);
     this.sourceContexts=new SourceContextStore(store,this.annotations);
+    if(isQueryOnly(store.db))return;
     installSchemaPlan(store.db,[materialSchemaInstallation]);
     installEvidenceDependencies(store);
   }

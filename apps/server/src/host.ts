@@ -102,8 +102,8 @@ import {DeveloperAccessError,DeveloperAccessHost} from './developer-access.js';
 import {developerAccessFeature} from './features/developer-access.js';
 import {registerPluginControlHttp} from './plugins/plugin-control-http.js';
 import {resolvePluginSecretReference} from './plugins/secret-reference.js';
-import {resolveDiskSqlitePath} from './background-worker-protocol.js';
-import {BackgroundWorkerRunner} from './background-worker-runner.js';
+import {storageSummary} from './storage-reads.js';
+import {openReadLanes,responseReadFences} from './read-lanes.js';
 import {shutdownVectorWorkerPool} from './vector-work.js';
 import {InsightAutoAnalyzer} from './plugins/insight-auto-analyzer.js';
 import {installEarlyCordisHostServices,installInsightCordisHostServices} from './plugins/cordis-services.js';
@@ -210,6 +210,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>foundation.close());
   const routes=new ServerRouteRegistry();
   const configService=foundation.configService,configurationPlatform=foundation.configurationPlatform,store=foundation.store,facts=foundation.configurationBootstrap,invalidation=store.invalidation;
+  const lanes=openReadLanes(store.db);
+  if(lanes)resources.defer(()=>lanes.close());
+  const interactiveWorker=lanes?.interactive,backgroundWorker=lanes?.background,bgWorkerDbPath=lanes?.dbPath;
+  // Load the interactive read modules in parallel with host assembly. A cold
+  // request still goes through the runner, including after an idle restart.
+  void interactiveWorker?.run({type:'ping',preload:true}).catch(()=>{});
   resources.defer(configService.onChange(()=>{invalidation.bumpAuthority('config');}));
   const config=configService.current(serverConfigDomain),embedding=configService.current(modelsConfigDomain).embedding;
   const readFeatureInventory=()=>{
@@ -782,8 +788,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   });
   resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});
 
-  function diagnosticProjection() {
-    const devices=store.devices(),storage=store.stats({maxAgeMs:60000});
+  async function diagnosticProjection() {
+    const devices=store.devices(),storage=await storageSummary(store);
     const counts={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of storage.indexing as {status:string;count:number}[]){
       if(row.status==='pending')counts.pending=row.count;
@@ -793,14 +799,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     }
     return {execution:{failureReceipts:executor.failureDiagnostics(),llm:llmGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
   }
-  function systemStatus() {
+  async function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);
-    return {runtime:{eventLoopP95Ms:eventLoop.percentile(95)/1e6,maintenance:maintenanceWorker?.snapshot()??null},profile:config.profile??'default',agent:{configured:agent.configured,provider:modelProvider(current.provider)?.name??current.provider,runtime:current.protocol==='codex-app-server'?'Codex App Server':current.protocol==='cli-plugin'?(cliRuntimeHost.listActive().find(r=>r.instanceId===current.pluginInstanceId)?.name??'CLI Runtime Plugin'):'HTTP Direct',protocol:current.protocol,model:current.model||null,reasoningEffort:current.reasoningEffort,maxTokens:current.maxTokens,modelRequestTimeoutMs:current.modelRequestTimeoutMs,agentTimeoutMs:unbounded?null:agentTimeouts.length?Math.max(...agentTimeouts):null},storage:store.stats({maxAgeMs:60000}),index:{mode:indexer?.configured?'hybrid':'text',model:embedding.model||null},diagnostics:diagnostics.snapshot(),insightIntervalHours:lifecycle.settings().insights.enabled?lifecycle.settings().insights.intervalHours:0,serverTime:new Date().toISOString()};
+    return {runtime:{eventLoopP95Ms:eventLoop.percentile(95)/1e6,maintenance:maintenanceWorker?.snapshot()??null},profile:config.profile??'default',agent:{configured:agent.configured,provider:modelProvider(current.provider)?.name??current.provider,runtime:current.protocol==='codex-app-server'?'Codex App Server':current.protocol==='cli-plugin'?(cliRuntimeHost.listActive().find(r=>r.instanceId===current.pluginInstanceId)?.name??'CLI Runtime Plugin'):'HTTP Direct',protocol:current.protocol,model:current.model||null,reasoningEffort:current.reasoningEffort,maxTokens:current.maxTokens,modelRequestTimeoutMs:current.modelRequestTimeoutMs,agentTimeoutMs:unbounded?null:agentTimeouts.length?Math.max(...agentTimeouts):null},storage:await storageSummary(store),index:{mode:indexer?.configured?'hybrid':'text',model:embedding.model||null},diagnostics:diagnostics.snapshot(),insightIntervalHours:lifecycle.settings().insights.enabled?lifecycle.settings().insights.intervalHours:0,serverTime:new Date().toISOString()};
   }
 
 
   app.addHook('onSend',async(req,reply,payload)=>{
     if(!req.url.startsWith('/api/')||req.method==='HEAD')return payload;
+    const ownerRead=reply.statusCode<400&&['/api/nav-state','/api/status','/api/storage-statistics','/api/assistant-cards','/api/assistant/followup/retry-blocked'].includes(req.routeOptions.url??'');
+    if(ownerRead)assertRequestActive(req);
     if(reply.statusCode<200||reply.statusCode>=300||reply.statusCode===204||reply.statusCode===205)return payload;
     if(req.url.startsWith('/api/login/')||req.url.startsWith('/api/connections/'))return payload;
     if(reply.getHeader('content-encoding'))return payload;
@@ -821,6 +829,13 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     const encoding=negotiateApiEncoding(req.headers['accept-encoding']);
     if(!encoding)return payload;
     const compressed=await compressApiBuffer(raw,encoding);
+    if(ownerRead){
+      assertRequestActive(req);
+      if(responseReadFences.get(req)?.()===false){
+        reply.removeHeader('etag');
+        throw new StoreError('Projection changed during compression',503);
+      }
+    }
     if(compressed.byteLength>=raw.byteLength)return payload;
     reply.header('Content-Encoding',encoding);
     reply.removeHeader('content-length');
@@ -923,7 +938,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
   app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{void assistantOnboarding.tick().catch(()=>{});});});
-  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{status:()=>assistantFollowup.feedStatus(),retryBlocked:()=>assistantFollowup.retryBlocked(assistantChanges)},credential,assertRequestActive});
+  workDomains.contributeAssistantRoutes({store:assistantCards,notifications:assistantNotifications,workbench:assistantWorkbench,onboarding:assistantOnboarding,followup:{policy:()=>assistantFollowup.followupPolicy(),status:()=>assistantFollowup.feedStatus(),retryBlocked:active=>assistantFollowup.retryBlocked(assistantChanges,active)},credential,assertRequestActive});
   const featureServices=Object.freeze({
     assistantCards,assistantNotifications,assistantCommitments,assistantFollowup,assistantWorkbench,assistantOnboarding,
     assistantGoals:goalsAndIdeas.goals,assistantIdeas:goalsAndIdeas.ideas,ownerIdentity,ambientContext,contextRecall,runAssistantLifecycleSweep,
@@ -976,14 +991,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     }
     return query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
   };
-  const bgWorkerDbPath=dependencies?.backgroundWorker!==false?resolveDiskSqlitePath(store.db):undefined;
-  const backgroundWorker=bgWorkerDbPath
-    ?new BackgroundWorkerRunner({name:'mote-background-worker',maxWorkers:1,idleTimeoutMs:120_000})
-    :undefined;
-  if(backgroundWorker){
-    executor.attachBackgroundWorker(backgroundWorker);
-    resources.defer(async()=>{await backgroundWorker.close();});
-  }
+  if(backgroundWorker)executor.attachBackgroundWorker(backgroundWorker);
   resources.defer(()=>shutdownVectorWorkerPool());
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
     db:store.db,
@@ -1174,7 +1182,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     for(const tick of deferredBackgroundTicks.splice(0))tick();
   };
   if(!deferBackgroundStart)startDispatch();
-  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
+  return {app,startBackgroundWork,backendContext,foundation,configurationBootstrap:facts,deletion:store.deletion,batchProcessing,assistantTasks,assistantChanges,assistantRoutines,sourceIntegration,configurationPlatform,observabilityPlatform,observabilityScope,observabilityAssembly,executionPlatform,authorizationPlatform,captureIntake,captureC04,liveRequestPins:()=>liveRequestPins,filesPlatform,evidenceReader,contextTrees,modelAuthorization,modelAuthorizationHost,configService,featureServices,featureRoutes,insightServices:workDomains.insightServices,pluginCenter,insightAutoAnalyzer,backgroundWorker,interactiveWorker,memoryBindingControl,memoryOwnerPublication,memoryAutomation,memoryIntegrationSettings,memoryRecipeSettings,memoryStrategies,processingServices,sourcePipelines,executor,workflows,perception,actions:workDomains.actions,actionsServices:workDomains.actionsServices,store,sources,files,processing,materials,materialMemoryWork,materialOrganizer,memories,archivedFiles,imports,importServices,memoryPipeline,indexer,agent,diagnostics,connections,developerAccess,modelSettings,insightRuns:workDomains.insightRuns,lifecycle,working,activity:workDomains.activity,activityServices:workDomains.activityServices,conversations,assistantDrafts,queryRuns,queryRunServices,queryServices:queryRuntimeServices,query};
   }catch(error){
     const failures:unknown[]=[];
     await resources.stop();

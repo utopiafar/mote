@@ -1,4 +1,4 @@
-import {DatabaseSync,type StatementSync} from 'node:sqlite';
+import {constants,DatabaseSync,type StatementSync} from 'node:sqlite';
 import {StoreError} from './evidence-store.js';
 
 const MAX_CACHED_STATEMENTS=512;
@@ -123,13 +123,42 @@ const writeError=(error:unknown)=>{
 
 const safeInteger=(value:number|bigint):number|bigint=>typeof value==='bigint'&&value>=BigInt(Number.MIN_SAFE_INTEGER)&&value<=BigInt(Number.MAX_SAFE_INTEGER)?Number(value):value;
 
-type CachedStatement={statement:StatementSync;activeIterators:number};
+// Additional invalidation fence for repairs, imports and direct SQL writes.
+// SQLite reports target tables while compiling a statement (including any
+// nested writes). Remember that fact with the prepared handle, never SQL text
+// or bind values. It supplements, but does not publish, committed revisions.
+const projectionInputs=new Set([
+ 'items','item_chunks','item_outputs','evidence_links','changes','insights','devices',
+ 'assistant_cards','assistant_card_versions','assistant_card_feedback',
+ 'assistant_card_feedback_evidence','assistant_card_feedback_context','assistant_commitments','assistant_matters',
+ 'owner_questions','task_records','pipeline_work_queue','material_state','sources','context_annotations',
+ 'file_control_state','connector_sync_state','memories','memory_deletions','memory_provider_evidence_revocations',
+]);
+type CachedStatement={statement:StatementSync;activeIterators:number;projectionWrite:boolean};
 const statementCaches=new WeakMap<StoreDatabase,Map<string,CachedStatement>>();
 const cacheFor=(db:StoreDatabase):Map<string,CachedStatement>=>{
  let cache=statementCaches.get(db);
  if(!cache){cache=new Map();statementCaches.set(db,cache);}
  return cache;
 };
+
+type ProjectionWrites={generation:number;compilingWrite:boolean};
+const projectionWrites=new WeakMap<DatabaseSync,ProjectionWrites>();
+
+export function watchProjectionWrites(db:DatabaseSync){
+ // Early Node 24 releases lack setAuthorizer. Use a conservative connection
+ // change count there. Never use a projection hint as a permission check.
+ if(!(db instanceof StoreDatabase)||projectionWrites.has(db)||!db.setAuthorizer)return;
+ const watcher={generation:0,compilingWrite:false};
+ db.setAuthorizer((action,table)=>{
+  if((action===constants.SQLITE_UPDATE||action===constants.SQLITE_INSERT||action===constants.SQLITE_DELETE)
+     &&table&&projectionInputs.has(table))watcher.compilingWrite=true;
+  return constants.SQLITE_OK;
+ });
+ statementCaches.get(db)?.clear();
+ projectionWrites.set(db,watcher);
+}
+export function projectionWriteGeneration(db:DatabaseSync){return projectionWrites.get(db)?.generation;}
 
 /** FTS5 contentless deletions can leave a 64-bit internal rowid on the
  * connection. Even UPDATE/DELETE run() reads that unrelated lastInsertRowid.
@@ -146,13 +175,21 @@ export class StoreDatabase extends DatabaseSync {
  override exec(sql:string):void{
   if(SCHEMA_DDL_PATTERN.test(sql))statementCaches.get(this)?.clear();
   const wasInTx=this.isTransaction;
+  const watcher=projectionWrites.get(this);
+  if(watcher)watcher.compilingWrite=false;
   try{super.exec(sql);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}
+  finally{if(watcher?.compilingWrite)watcher.generation++;}
   dispatchTxSql(this,sql,wasInTx);
  }
 
  override prepare(sql:string):StatementSync {
   const cache=cacheFor(this);
-  const compile=()=>super.prepare(sql);
+  const watcher=projectionWrites.get(this);
+  const compile=():CachedStatement=>{
+   if(watcher)watcher.compilingWrite=false;
+   const statement=super.prepare(sql);
+   return {statement,activeIterators:0,projectionWrite:watcher?.compilingWrite??false};
+  };
   let entry:CachedStatement;
   let dedicated=false;
   if(sql.length<=MAX_CACHED_SQL_LENGTH){
@@ -162,25 +199,25 @@ export class StoreDatabase extends DatabaseSync {
     cache.set(sql,cached);
     entry=cached;
    }else if(!cached){
-    entry={statement:compile(),activeIterators:0};
+    entry=compile();
     if(cache.size>=MAX_CACHED_STATEMENTS){
      const oldest=cache.keys().next().value;
      if(oldest!==undefined)cache.delete(oldest);
     }
     cache.set(sql,entry);
    }else{
-    entry={statement:compile(),activeIterators:0};
+    entry=compile();
     dedicated=true;
    }
   }else{
-   entry={statement:compile(),activeIterators:0};
+   entry=compile();
    dedicated=true;
   }
   let target=entry;
   let readBigInts=false;
   const ensureDedicated=()=>{
    if(dedicated)return;
-   target={statement:compile(),activeIterators:0};
+   target=compile();
    dedicated=true;
   };
   const closeDedicated=()=>{
@@ -204,14 +241,16 @@ export class StoreDatabase extends DatabaseSync {
     st.setReadBigInts(true);
     try{
      const result=st.run(...args);
+     if(target.projectionWrite&&result.changes)watcher!.generation++;
      return readBigInts?result:{changes:safeInteger(result.changes),lastInsertRowid:safeInteger(result.lastInsertRowid)};
     }catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}finally{st.setReadBigInts(readBigInts);}
    }) as StatementSync['run'],
-   get:((...args:Parameters<StatementSync['get']>)=>{const wasInTx=this.isTransaction;try{return target.statement.get(...args);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}}) as StatementSync['get'],
-   all:((...args:Parameters<StatementSync['all']>)=>{const wasInTx=this.isTransaction;try{return target.statement.all(...args);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}}) as StatementSync['all'],
+   get:((...args:Parameters<StatementSync['get']>)=>{const wasInTx=this.isTransaction;try{if(target.projectionWrite)watcher!.generation++;return target.statement.get(...args);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}}) as StatementSync['get'],
+   all:((...args:Parameters<StatementSync['all']>)=>{const wasInTx=this.isTransaction;try{if(target.projectionWrite)watcher!.generation++;return target.statement.all(...args);}catch(error){if(wasInTx&&!this.isTransaction)notifyTx(this,'onRollback');throw writeError(error);}}) as StatementSync['all'],
    iterate:((...args:Parameters<StatementSync['iterate']>)=>{
     if(target.activeIterators>0)return this.prepare(sql).iterate(...args);
     const active=target;
+    if(active.projectionWrite)watcher!.generation++;
     const inner=active.statement.iterate(...args);
     active.activeIterators++;
     return (function*(){

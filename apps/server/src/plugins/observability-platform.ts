@@ -77,7 +77,7 @@ export interface ObservabilitySystemView {
 }
 export interface ObservabilityRouteViews {
   readonly system:ObservabilitySystemView;
-  readonly diagnostics:()=>DiagnosticProjection;
+  readonly diagnostics:()=>DiagnosticProjection|Promise<DiagnosticProjection>;
 }
 
 /** Trusted host assembly only. Raw writer/handles never become an ordinary plugin port. */
@@ -230,7 +230,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
       if(phase!=='active'&&!(phase==='quiescing'&&(request.method==='GET'||request.method==='HEAD')))throw unavailable();
       try{routeScope.assertCurrent();}catch{throw unavailable();}
     };
-    const diagnosticSnapshot=()=>({version:1,scope:'central-safe-diagnostics',...diagnostics!.snapshot(),...views.diagnostics()});
+    const diagnosticSnapshot=async()=>({version:1,scope:'central-safe-diagnostics',...diagnostics!.snapshot(),...await views.diagnostics()});
     app.register(async child=>{
       child.addHook('onRequest',async request=>{assertCurrent(request);});
       child.get('/api/status',async()=>views.system.status());
@@ -264,7 +264,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
         const range=z.object({after:z.string().datetime().default(new Date(Date.now()-86400000).toISOString()),before:z.string().datetime().default(new Date(Date.now()+1).toISOString())}).strict().refine(v=>v.after<v.before).parse(request.query);
         diagnostics!.record('support.exported',{requestId:request.id});
         const logs=await diagnostics!.exportRange(range.after,range.before);
-        return reply.header('Content-Disposition','attachment; filename="mote-support.json"').type('application/json').send({version:1,scope:'central-safe-support',createdAt:new Date().toISOString(),snapshot:diagnosticSnapshot(),...logs});
+        return reply.header('Content-Disposition','attachment; filename="mote-support.json"').type('application/json').send({version:1,scope:'central-safe-support',createdAt:new Date().toISOString(),snapshot:await diagnosticSnapshot(),...logs});
       });
       child.get('/api/usage',async request=>{
         const day=z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(s=>Number.isFinite(Date.parse(s))&&new Date(s).toISOString().slice(0,10)===s);

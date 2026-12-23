@@ -5,6 +5,7 @@ import {realpathSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {resolveDiskSqlitePath} from './background-worker-protocol.js';
+import {blockedDependents,dependenciesSatisfied,jobCandidates,JOB_PAGE_SIZE} from './job-discovery.js';
 import {BackgroundWorkerRunner} from './background-worker-runner.js';
 import {DEFAULT_EVENT_LOOP_BUDGET_MS,scheduleNextTick,yieldTurn} from './event-loop-yield.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
@@ -80,6 +81,8 @@ export const executionSchemaInstallation={
     updated_at INTEGER NOT NULL,
     recovery_deadline INTEGER NOT NULL DEFAULT 0
   );
+  CREATE INDEX IF NOT EXISTS jobs_due ON jobs(available_at) WHERE state='waiting';
+  CREATE INDEX IF NOT EXISTS jobs_running ON jobs(state) WHERE state='running';
   CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(pool,state,available_at,created_at);
   CREATE INDEX IF NOT EXISTS jobs_ready_schedule ON jobs(pool,state,available_at,operation_id,created_at);
   CREATE INDEX IF NOT EXISTS jobs_operation ON jobs(operation_id,active,created_at);
@@ -192,7 +195,7 @@ export class JobQueue {
   if(this.quiescing){const assert=this.continuation.getStore();if(!assert)throw new StoreError('Execution engine is quiescing',503);assert();}
  }
 
- private pumping=false;
+ private pumping?:Promise<{error?:unknown}>;
  private pumpAgain=false;
  private scheduled:(()=>void)|undefined;
  private failureReceiptWriteFailures=0;
@@ -553,7 +556,15 @@ export class JobQueue {
      const step=this.get(id);
      if(step?.state!=='waiting'||step.availableAt>this.now()||!this.handlers.has(step.kind))return false;
      const lane=this.lane(step);return this.activeCount(step.pool,lane)<this.limit(step.pool,lane);
-    })){await yieldTurn();continue;}
+    })){
+     // Wait for admission, not for every running job. A handler may drain
+     // children in a different pool while its own job remains active.
+     if(this.pumping){
+      const outcome=await this.pumping;
+      if(outcome.error)throw outcome.error;
+     }else await yieldTurn();
+     continue;
+    }
     return;
    }
    await Promise.all(tasks);
@@ -564,7 +575,7 @@ export class JobQueue {
   const db=this.store.db,now=this.now();
   if(!this.startupRecovered){
    this.startupRecovered=true;
-   for(const row of db.prepare("SELECT * FROM jobs WHERE state='running'").all() as Row[]){
+   for(const row of db.prepare("SELECT * FROM jobs WHERE state='running'").iterate() as Iterable<Row>){
     if(this.isActiveStep(row.id))continue;
     if(row.kind.startsWith('embedding.query.')){
      publishStepOperationChanges(db,row.id);
@@ -577,8 +588,9 @@ export class JobQueue {
   }
   const registeredKinds=[...this.handlers.keys()];
   const expiredRows=(registeredKinds.length
-   ?db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%' OR kind IN (SELECT value FROM json_each(?)))").all(now,JSON.stringify(registeredKinds))
-   :db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%')").all(now)) as Row[];
+   ?db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%' OR kind IN (SELECT value FROM json_each(?))) LIMIT 128").all(now,JSON.stringify(registeredKinds))
+   :db.prepare("SELECT * FROM jobs WHERE state='waiting' AND recovery_deadline>0 AND recovery_deadline<=? AND (active=0 OR kind LIKE 'embedding.query.%') LIMIT 128").all(now)) as Row[];
+  if(expiredRows.length===128)this.pumpAgain=true;
   for(const row of expiredRows){
    if(row.kind.startsWith('embedding.query.')){
     publishStepOperationChanges(db,row.id);
@@ -598,67 +610,23 @@ export class JobQueue {
   }
  }
 
- private findBlockedDependentJobs():string[]{
-  const waiting=this.store.db.prepare("SELECT id,depends_on FROM jobs WHERE state='waiting' AND depends_on!='[]'").all() as {id:string;depends_on:string}[];
-  if(!waiting.length)return [];
-  const waitingIds=new Set<string>();
-  const dependents=new Map<string,string[]>();
-  const externalParents=new Set<string>();
-  for(const row of waiting)waitingIds.add(row.id);
-  for(const row of waiting){
-   let deps:unknown;
-   try{deps=JSON.parse(row.depends_on);}catch{continue;}
-   if(!Array.isArray(deps))continue;
-   for(const raw of deps){
-    if(typeof raw!=='string')continue;
-    let list=dependents.get(raw);
-    if(!list){list=[];dependents.set(raw,list);}
-    list.push(row.id);
-    if(!waitingIds.has(raw))externalParents.add(raw);
-   }
-  }
-  if(!externalParents.size)return [];
-  const blockedParents=this.store.db.prepare("SELECT id FROM jobs WHERE state IN ('failed','blocked','cancelled','superseded') AND id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...externalParents])) as {id:string}[];
-  if(!blockedParents.length)return [];
-  const queue=blockedParents.map(row=>row.id);
-  const blockedWaiting=new Set<string>();
-  for(let i=0;i<queue.length;i++){
-   const children=dependents.get(queue[i]!);
-   if(!children)continue;
-   for(const childId of children){
-    if(blockedWaiting.has(childId))continue;
-    blockedWaiting.add(childId);
-    queue.push(childId);
-   }
-  }
-  return [...blockedWaiting];
- }
-
- private async findBlockedDependentJobsAsync():Promise<string[]>{
-  const worker=this.backgroundWorker;
-  const dbPath=worker&&!worker.isClosed?resolveDiskSqlitePath(this.store.db):undefined;
-  if(worker&&dbPath){
-   try{
-    const res=await worker.run({type:'jobs.findBlockedDependents',dbPath});
-    return res.blockedIds;
-   }catch{
-    // Fall back cleanly to inline scan when the worker is restarting or closing.
-   }
-  }
-  return this.findBlockedDependentJobs();
- }
-
  async tick(){
   if(this.stopping||this.quiescing)return;
   if(this.startup){this.startup.tickRequested=true;return;}
   if(this.pumping){this.pumpAgain=true;return;}
-  this.pumping=true;const started:Promise<void>[]=[];
+  let finishAdmission!:(result:{error?:unknown})=>void;
+  this.pumping=new Promise(resolve=>{finishAdmission=resolve;});
+  const started:Promise<void>[]=[];
   let turnStarted=performance.now();
   try{
+   const db=this.store.db,worker=this.backgroundWorker,first=!this.startupRecovered;
+   const dbPath=worker?resolveDiskSqlitePath(db):undefined;
    this.recover();
-   const blocked=this.backgroundWorker&&!this.backgroundWorker.isClosed
-    ?await this.findBlockedDependentJobsAsync()
-    :this.findBlockedDependentJobs();
+   // No timer-only wakeup should have to enumerate all jobs or all pools.
+   const hasDependencies=db.prepare("SELECT 1 FROM jobs WHERE state='waiting' AND depends_on!='[]' LIMIT 1").get();
+   const blocked=!hasDependencies&&!first?[]:worker&&dbPath
+    ?(await worker.run({type:'jobs.findBlockedDependents',dbPath})).blockedIds
+    :blockedDependents(db);
    if(this.stopping||this.quiescing)return;
    for(const id of blocked){
     if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!this.store.db.isTransaction){
@@ -666,9 +634,21 @@ export class JobQueue {
      if(this.stopping||this.quiescing)return;
      turnStarted=performance.now();
     }
-    if(this.store.db.prepare("UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=? WHERE id=? AND state='waiting'").run(this.now(),id).changes)publishStepOperationChanges(this.store.db,id);
-    this.project(id);
+    // An owner may have retried the failed parent during discovery. Process
+    // the graph in parent-first order and recheck each edge on the writer.
+    if(db.prepare(`UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=? WHERE id=? AND state='waiting'
+      AND EXISTS(SELECT 1 FROM json_each(jobs.depends_on) d JOIN jobs p ON p.id=d.value
+       WHERE p.state IN ('failed','blocked','cancelled','superseded'))`).run(this.now(),id).changes){
+     publishStepOperationChanges(db,id);
+     this.project(id);
+    }
    }
+   if(performance.now()-turnStarted>=DEFAULT_EVENT_LOOP_BUDGET_MS&&!db.isTransaction){
+    await yieldTurn();
+    if(this.stopping||this.quiescing)return;
+    turnStarted=performance.now();
+   }
+   if(!db.prepare("SELECT 1 FROM jobs WHERE state='waiting' AND available_at<=? LIMIT 1").get(this.now()))return;
    const pools=[...new Set([...this.handlers.values()].map(h=>h.pool))];
    admission:for(const pool of pools){
     const lanes:ExecutionLane[]=this.admissions.has(pool)?['background','interactive']:['background'];
@@ -682,13 +662,9 @@ export class JobQueue {
      if(!handlers.length)continue;
      const limit=this.limit(pool,lane);
      if(this.activeCount(pool,lane)>=limit)continue;
+     if(!db.prepare("SELECT 1 FROM jobs WHERE pool=? AND state='waiting' AND available_at<=? LIMIT 1").get(pool,this.now()))continue;
      const now=this.now(),settlements=handlers.flatMap(handler=>(handler.readyToSettle?.(now)??[]).map(entry=>({...entry,kind:handler.kind})));
-     const poolFairness=this.fairnessLast.get(pool),hasFairness=Boolean(poolFairness&&poolFairness.size);
-     const hasSettlements=settlements.length>0;
-     const kindFilter=handlers.length===1?'e.kind=?':'e.kind IN (SELECT value FROM json_each(?))';
-     const kindParam=handlers.length===1?handlers[0]!.kind:JSON.stringify(handlers.map(h=>h.kind));
-     const depsSatisfied=`(e.depends_on='[]' OR NOT EXISTS(SELECT 1 FROM json_each(e.depends_on) d JOIN jobs parent ON parent.id=d.value WHERE parent.state!='succeeded'))`;
-     const held=this.heldResourceMap();
+     const query={pool,now,kinds:handlers.map(handler=>handler.kind),fairness:[...this.fairnessLast.get(pool)??[]],settlements,offset:0};
      const isEligible=(candidate:Row):Row|undefined=>{
       const id=String(candidate.id);
       if(this.active.has(id)||this.isVaultActiveStep(id))return undefined;
@@ -696,7 +672,7 @@ export class JobQueue {
       if(this.lane(step)!==lane)return undefined;
       const candidateHandler=this.handlers.get(step.kind);
       if(!candidateHandler)return undefined;
-      if(held?.size){
+      if(this.heldResourceMap()?.size){
        let keys:string[];
        try{keys=this.resourceKeysFor(step,candidateHandler);}
        catch{keys=[];}
@@ -704,133 +680,18 @@ export class JobQueue {
       }
       return candidate;
      };
-     const firstEligible=(rows:Iterable<Row>,skip?:(r:Row)=>boolean):Row|undefined=>{
-      for(const candidate of rows){
-       if(skip?.(candidate))continue;
-       const ok=isEligible(candidate);
-       if(ok)return ok;
-      }
-      return undefined;
-     };
+     const current=db.prepare(`SELECT e.* FROM jobs e WHERE e.id=? AND e.pool=? AND e.state='waiting'
+       AND e.available_at<=? AND ${dependenciesSatisfied}`);
      let row:Row|undefined;
-     if(!hasFairness&&!hasSettlements){
-      const baseSql=`SELECT e.* FROM jobs e
-        WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND ${kindFilter}
-          AND ${depsSatisfied}
-        ORDER BY e.available_at,e.created_at,e.rowid`;
-      row=firstEligible(this.store.db.prepare(baseSql).iterate(pool,now,kindParam) as Iterable<Row>);
-     }else{
-      const db=this.store.db;
-      const preferredOps:string[]=[];
-      if(hasFairness)for(const [opId,last] of poolFairness!)if(last===-1)preferredOps.push(opId);
-      const preferredSet=preferredOps.length?new Set(preferredOps):undefined;
-      // Rank 0: explicitly preferred operations (fairnessLast === -1).
-      if(preferredOps.length){
-       row=firstEligible(db.prepare(`SELECT e.* FROM jobs e
-         WHERE e.pool=? AND e.state='waiting' AND e.available_at<=? AND e.operation_id IN (SELECT value FROM json_each(?)) AND ${kindFilter}
-           AND ${depsSatisfied}
-         ORDER BY e.available_at,e.created_at,e.rowid`).iterate(pool,now,JSON.stringify(preferredOps),kindParam) as Iterable<Row>);
+     for(;;){
+      const ids=worker&&dbPath?(await worker.run({type:'jobs.candidates',dbPath,query})).ids:jobCandidates(db,query);
+      if(this.stopping||this.quiescing)break admission;
+      for(const id of ids){
+       const candidate=current.get(id,pool,now) as Row|undefined;
+       if(candidate&&(row=isEligible(candidate)))break;
       }
-      // Rank 1 & 2: ready settlement parents (failed child first, then succeeded).
-      const settlementRankByKey=hasSettlements?new Map<string,number>():undefined;
-      if(settlementRankByKey){
-       for(const entry of settlements){
-        const key=`${entry.kind}\0${entry.id}`;
-        const rank=entry.childState==='failed'?1:2;
-        const prev=settlementRankByKey.get(key);
-        if(prev===undefined||rank<prev)settlementRankByKey.set(key,rank);
-       }
-      }
-      if(!row&&settlementRankByKey&&settlementRankByKey.size){
-       const settlementIds=[...new Set(settlements.map(entry=>entry.id))];
-       const settlementRows=(db.prepare(`SELECT e.* FROM jobs e
-         WHERE e.id IN (SELECT value FROM json_each(?)) AND e.pool=? AND e.state='waiting' AND e.available_at<=? AND ${kindFilter}
-           AND ${depsSatisfied}
-         ORDER BY e.available_at,e.created_at,e.rowid`).all(JSON.stringify(settlementIds),pool,now,kindParam) as Row[])
-         .filter(r=>!preferredSet?.has(r.operation_id)&&settlementRankByKey.has(`${r.kind}\0${r.id}`));
-       if(settlementRows.length>1){
-        settlementRows.sort((a,b)=>{
-         const ra=settlementRankByKey.get(`${a.kind}\0${a.id}`)!,rb=settlementRankByKey.get(`${b.kind}\0${b.id}`)!;
-         if(ra!==rb)return ra-rb;
-         const la=hasFairness?(poolFairness!.get(a.operation_id)??0):0,lb=hasFairness?(poolFairness!.get(b.operation_id)??0):0;
-         return la-lb;
-        });
-       }
-       row=firstEligible(settlementRows);
-      }
-      // Rank 3 (available_at=0) then Rank 4 (0<available_at<=now), ordered by
-      // fairnessLast ascending (unseen ops=0 first, then seen ops by unique last),
-      // avoiding full-table SELECT e.* scans on large queues.
-      const alreadyChecked=(r:Row)=>Boolean(preferredSet?.has(r.operation_id)||settlementRankByKey?.has(`${r.kind}\0${r.id}`));
-      for(const deferred of [false,true]){
-       if(row)break;
-       const ops=deferred
-        ?(db.prepare(`SELECT operation_id, MIN(available_at) AS min_avail, MIN(created_at) AS min_created FROM jobs
-            WHERE pool=? AND state='waiting' AND available_at>0 AND available_at<=?
-            GROUP BY operation_id`).all(pool,now) as {operation_id:string;min_avail:number;min_created:number}[])
-        :(db.prepare(`SELECT operation_id, 0 AS min_avail, MIN(created_at) AS min_created FROM jobs
-            WHERE pool=? AND state='waiting' AND available_at=0
-            GROUP BY operation_id`).all(pool) as {operation_id:string;min_avail:number;min_created:number}[]);
-       if(!ops.length)continue;
-       const unseen:{operation_id:string;min_avail:number;min_created:number}[]=[];
-       const seen:{operation_id:string;last:number}[]=[];
-       for(const op of ops){
-        if(preferredSet?.has(op.operation_id))continue;
-        const last=hasFairness?(poolFairness!.get(op.operation_id)??0):0;
-        if(last===0)unseen.push(op);
-        else if(last>0)seen.push({operation_id:op.operation_id,last});
-       }
-       const opStmt=deferred
-        ?db.prepare(`SELECT e.* FROM jobs e
-           WHERE e.pool=? AND e.state='waiting' AND e.available_at>0 AND e.available_at<=? AND e.operation_id=? AND ${kindFilter}
-             AND ${depsSatisfied}
-           ORDER BY e.available_at,e.created_at,e.rowid`)
-        :db.prepare(`SELECT e.* FROM jobs e
-           WHERE e.pool=? AND e.state='waiting' AND e.available_at=0 AND e.operation_id=? AND ${kindFilter}
-             AND ${depsSatisfied}
-           ORDER BY e.created_at,e.rowid`);
-       const iterOp=(opId:string)=>deferred
-        ?(opStmt.iterate(pool,now,opId,kindParam) as Iterable<Row>)
-        :(opStmt.iterate(pool,opId,kindParam) as Iterable<Row>);
-       if(unseen.length){
-        unseen.sort((a,b)=>(a.min_avail-b.min_avail)||(a.min_created-b.min_created));
-        if(unseen.length===1){
-         row=firstEligible(iterOp(unseen[0]!.operation_id),alreadyChecked);
-        }else{
-         // Fast path: check earliest unseen operation's first row; if strictly
-         // earlier than the second unseen operation, it is guaranteed global #1.
-         const second=unseen[1]!;
-         let fastResolved=false;
-         for(const candidate of iterOp(unseen[0]!.operation_id)){
-          const strictlyEarlier=candidate.available_at<second.min_avail||(candidate.available_at===second.min_avail&&candidate.created_at<second.min_created);
-          if(!strictlyEarlier)break;
-          if(alreadyChecked(candidate))continue;
-          const ok=isEligible(candidate);
-          if(ok){row=ok;fastResolved=true;break;}
-         }
-         if(!fastResolved){
-          const unseenSet=new Set(unseen.map(u=>u.operation_id));
-          const tierIter=deferred
-           ?(db.prepare(`SELECT e.* FROM jobs e
-              WHERE e.pool=? AND e.state='waiting' AND e.available_at>0 AND e.available_at<=? AND ${kindFilter}
-                AND ${depsSatisfied}
-              ORDER BY e.available_at,e.created_at,e.rowid`).iterate(pool,now,kindParam) as Iterable<Row>)
-           :(db.prepare(`SELECT e.* FROM jobs e
-              WHERE e.pool=? AND e.state='waiting' AND e.available_at=0 AND ${kindFilter}
-                AND ${depsSatisfied}
-              ORDER BY e.created_at,e.rowid`).iterate(pool,kindParam) as Iterable<Row>);
-          row=firstEligible(tierIter,r=>!unseenSet.has(r.operation_id)||alreadyChecked(r));
-         }
-        }
-       }
-       if(!row&&seen.length){
-        seen.sort((a,b)=>a.last-b.last);
-        for(const op of seen){
-         row=firstEligible(iterOp(op.operation_id),alreadyChecked);
-         if(row)break;
-        }
-       }
-      }
+      if(row||ids.length<JOB_PAGE_SIZE)break;
+      query.offset+=ids.length;
      }
      if(!row)continue;
      const handler=this.handlers.get(row.kind)!;
@@ -844,7 +705,14 @@ export class JobQueue {
      this.scheduleTick();
     }
    }
-  }finally{this.pumping=false;if(this.pumpAgain){this.pumpAgain=false;this.scheduleTick();}}
+  }catch(error){
+   finishAdmission({error});
+   throw error;
+  }finally{
+   finishAdmission({});
+   this.pumping=undefined;
+   if(this.pumpAgain){this.pumpAgain=false;this.scheduleTick();}
+  }
   await Promise.all(started);
  }
 

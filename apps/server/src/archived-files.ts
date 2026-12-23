@@ -1,4 +1,4 @@
-import {installSchemaPlan} from './schema-installation.js';
+import {isQueryOnly,installSchemaPlan} from './schema-installation.js';
 import {unifiedStorageSchemaInstallation} from './unified-storage.js';
 import {archivedFilesSchemaInstallation} from './asset-evidence-schema.js';
 import {randomUUID} from 'node:crypto';
@@ -32,7 +32,9 @@ export function listArchivedFilesForCapture(store:Store,captureId:string):Archiv
 export class ArchivedFileStore {
   readonly directory:string;
   constructor(public store:Store){
-    this.directory=join(store.directory,'files');privateDirectory(this.directory);
+    this.directory=join(store.directory,'files');
+    if(isQueryOnly(store.db))return;
+    privateDirectory(this.directory);
     installSchemaPlan(store.db,[unifiedStorageSchemaInstallation,archivedFilesSchemaInstallation]);
   }
   put(input:{name:string;mimeType?:string;bytes:Buffer;relativePath?:string}):ArchivedFile {

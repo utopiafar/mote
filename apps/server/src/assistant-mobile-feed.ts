@@ -56,18 +56,25 @@ export function mobileFeedDisposition(db:DatabaseSync,card:Card,visibleIds:reado
    AND json_extract(o.metadata_json,'$.confidence')>=?
   WHERE i.platform IN ('android','ios') AND i.source_kind IN ('activity','device_event','ui_page','screen','notification','media','message')
    AND ${captureItemSql('i')} AND i.id IN (SELECT value FROM json_each(?))`)
-  .all(JSON.stringify(quoted),MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,JSON.stringify(visibleIds)) as Capture[];
+  .iterate(JSON.stringify(quoted),MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD,JSON.stringify(visibleIds)) as Iterable<Capture>;
  // Strongest citation comes first. An independently cited note, recording
  // or Coding session is still a main event even if a screen is also linked.
- if(!rows.some(row=>row.proof===quoted[0]))return {track:'main'};
+ let mobileFirst=false,primary:Capture|undefined;
+ const content=new Set<string>();
+ for(const row of rows){
+  if(row.proof===quoted[0])mobileFirst=true;
+  if(row.source==='activity'||row.source==='device_event')continue;
+  const text=row.text??(row.source==='screen'?card.evidence.find(proof=>proof.id===row.proof)?.quote??'':'');
+  if(!hasContent(text,row.app))continue;
+  content.add(row.proof);
+  if(!primary||primary.proof!==quoted[0]&&row.proof===quoted[0])primary=row;
+ }
+ if(!mobileFirst)return {track:'main'};
  const headline=[card.title,card.gist,card.action].join(' ');
- const content=rows.filter(row=>row.source!=='activity'&&row.source!=='device_event'&&
-  hasContent(row.text??(row.source==='screen'?card.evidence.find(proof=>proof.id===row.proof)?.quote??'':''),row.app));
- if(!content.length||mobileStatusOnly(headline,card.body))return {track:'noise'};
- const excerpts=card.evidence.filter(proof=>content.some(row=>row.proof===proof.id)).map(proof=>proof.quote).join('\n');
+ if(!primary||mobileStatusOnly(headline,card.body))return {track:'noise'};
+ const excerpts=card.evidence.filter(proof=>content.has(proof.id)).map(proof=>proof.quote).join('\n');
  if(navigation.test(excerpts.trim()))return {track:'noise'};
  const summary=headline+'\n'+card.body;
- const primary=content.find(row=>row.proof===quoted[0])??content[0]!;
  // Preserve the parser's content/transaction distinction even when a quoted
  // author uses first-person language. An ordinary chat still needs an outcome.
  const fact=primary.fact;

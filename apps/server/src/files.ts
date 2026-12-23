@@ -12,6 +12,7 @@ import type {StatementSync} from 'node:sqlite';
 import {fileRevisionSchema,fileViewSchema,sourceItemSchema,FILE_MAX_BYTES,FILE_PART_BYTES,FILE_PART_RECEIPTS,executionEnvelope,transcriptSchema,type FileCoverage,type SourceItem,type Transcript,type FileRevision,type CaptureRecord,type ArchivedFile,type FileProcessingJobView,type ExecutionEnvelope,fileEvidenceSchema} from '@mote/shared';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import type {ContextRecord,ContextRange} from '@mote/agent';
+import {isQueryOnly} from './schema-installation.js';
 import {EvidenceStore as Store,StoreError,sha256,type Range} from './evidence-store.js';
 import {SourceStore} from './sources.js';
 import {privateDirectory,writeContentFile} from './private-storage.js';
@@ -52,8 +53,9 @@ export class FileStore {
   private closed=false;
   private admitting=true;
   constructor(readonly store:Store,readonly sources:SourceStore){
-    const root=join(store.directory,'files');privateDirectory(root);
-    this.objects=join(root,'objects');this.uploads=join(root,'uploads');privateDirectory(this.objects);privateDirectory(this.uploads);
+    const root=join(store.directory,'files');
+    this.objects=join(root,'objects');this.uploads=join(root,'uploads');
+    if(!isQueryOnly(store.db)){privateDirectory(root);privateDirectory(this.objects);privateDirectory(this.uploads);}
   }
   capabilities(){return {version:1,manifestBatch:100,modes:['archive','reference','index'],partBytes:FILE_PART_BYTES,maxFileBytes:FILE_MAX_BYTES,initialSync:['all','new_only'],deletionPolicy:'retain_central'};}
   async serialize<T>(key:string,action:()=>Promise<T>):Promise<T>{const prior=this.pending.get(key)??Promise.resolve();const next=prior.catch(()=>{}).then(action);this.pending.set(key,next);try{return await next;}finally{if(this.pending.get(key)===next)this.pending.delete(key);}}
@@ -656,9 +658,12 @@ export class FileStore {
     const selected=rows.slice(0,limit),last=selected.at(-1);
     return {items:this.chunkRecords(selected),nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({t:last.context_at,id:last.id})).toString('base64url'):null};
   }
-  pendingIndex(model:string){
-    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND COALESCE(json_extract(c.metadata_json,'$.index_skipped'),0)=0 AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all() as {rowid:number;id:string;text:string}[];
-    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND COALESCE(json_extract(c.metadata_json,'$.index_skipped'),0)=0 AND c.embedding IS NOT NULL AND (json_extract(c.metadata_json,'$.embedding_model')<? OR json_extract(c.metadata_json,'$.embedding_model')>?) ORDER BY c.rowid LIMIT 8`).all(model,model) as {rowid:number;id:string;text:string}[];
+  pendingIndex(model:string,ids?:readonly string[]){
+    if(ids&&!ids.length)return [];
+    const scope=ids?'c.id IN (SELECT value FROM json_each(?)) AND ':'';
+    const values=ids?[JSON.stringify(ids)]:[];
+    const unembedded=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${scope}${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND COALESCE(json_extract(c.metadata_json,'$.index_skipped'),0)=0 AND c.embedding IS NULL ORDER BY c.rowid LIMIT 8`).all(...values) as {rowid:number;id:string;text:string}[];
+    const staleModel=this.store.db.prepare(`SELECT c.rowid,c.id,c.text FROM item_chunks c JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' JOIN pipeline_work_queue j ON j.id='fj:'||c.item_id AND j.kind='file_job' WHERE ${scope}${activeChunks} AND json_extract(c.metadata_json,'$.index_error') IS NULL AND COALESCE(json_extract(c.metadata_json,'$.index_skipped'),0)=0 AND c.embedding IS NOT NULL AND (json_extract(c.metadata_json,'$.embedding_model')<? OR json_extract(c.metadata_json,'$.embedding_model')>?) ORDER BY c.rowid LIMIT 8`).all(...values,model,model) as {rowid:number;id:string;text:string}[];
     return [...unembedded,...staleModel].sort((a,b)=>a.rowid-b.rowid).slice(0,8).map(({id,text})=>({id,text}));
   }
   indexed(id:string,vector:number[],model:string){this.store.db.prepare("UPDATE item_chunks SET embedding=?,metadata_json=json_set(metadata_json,'$.embedding_model',?,'$.index_error',null) WHERE id=? AND json_extract(metadata_json,'$.artifact_id') IN (SELECT id FROM item_outputs WHERE kind='file_artifact' AND current=1)").run(encodeVector(vector),model,id);}

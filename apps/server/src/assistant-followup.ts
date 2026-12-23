@@ -32,7 +32,10 @@ import {TaskRecords,type AssertTaskCurrent,type TaskRecord} from './task-records
 import {addTaskEvidence,taskEvidenceIds} from './task-evidence.js';
 import type {EventFields,ServerDiagnostics} from './diagnostics.js';
 import type {OwnerQuestionsPort} from './plugins/central-contracts.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,readProjectionRevision} from './projection-revisions.js';
+import {readLanes} from './read-lanes.js';
+import {pendingFollowups,retryCandidates} from './assistant-discovery.js';
+import {readFollowupStatus,type FollowupPolicy} from './assistant-followup-status.js';
+import {ASSISTANT_REVISION} from './projection-revisions.js';
 
 // The transport ceiling is not a packing target. Leave room for small context
 // changes while the complete provider request keeps its own budget gate.
@@ -285,7 +288,6 @@ export class AssistantFollowup {
  private polling?:Promise<void>;
  private rerun=false;
  private closed=false;
- private feedStatusCache?:{key:string;value:FeedFollowupStatus};
  constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
   private readonly cards:AssistantCards,private readonly commitments:AssistantCommitments,private readonly matters:AssistantMatters,
   private readonly batch:BatchProcessing,private readonly assertCurrent:AssertTaskCurrent,private readonly now=()=>new Date().toISOString(),private readonly control?:BackgroundModelAuthorization,
@@ -934,112 +936,115 @@ export class AssistantFollowup {
   const active=()=>{if(this.closed)throw new StoreError('Assistant consumer is closed',409);};
   // A completed analysis may have committed immediately before a restart.
   // The saved result completes the change records without another model request or publication.
-  const pending=this.store.db.prepare(`SELECT f.id,b.id batch_id,COUNT(DISTINCT w.item_id) work_count FROM pipeline_work_queue w JOIN task_records c ON c.id=w.item_id
-   JOIN task_records b ON b.id=w.revision AND w.revision!='' JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE w.kind='assistant_change_work' AND c.state IN ('running','blocked') AND f.kind='assistant.followup'
-   GROUP BY f.id,b.id`).all() as {id:string;batch_id:string;work_count:number}[];
-  // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
-  // run before reopening the batch and follow-up evidence in a fresh read.
-  if(pending.length){await yieldTurn();active();}
-  let running=false;
-  for(const row of pending){
-   const task=this.tasks.get(String(row.id)),batchId=String(row.batch_id);
-   // An accepted owner retry returns a blocked analysis to waiting.
-   // Legacy multi-item blocked batches (from before split-retry existed) split
-   // once into isolated singleton items while single-item blocked batches wait
-   // for explicit owner retry without reopening a writer transaction every poll.
-   if(task.state==='blocked'){
-    if(Number(row.work_count)>1&&this.control?.view().state==='on'){
-     const released=changes.releaseForSplit(batchId,()=>{
-      this.batch.supersede(batchId);
-      const refreshed=this.tasks.get(task.id);
-      if(refreshed.state==='blocked')this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+  const pool=readLanes(this.store.db);
+  let running=false,after:[string,string]=['',''],pendingCount=0;
+  while(this.store.db.prepare("SELECT 1 FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision!='' LIMIT 1").get()){
+   const pending=pool?(await pool.background.run({type:'assistant.pending',dbPath:pool.dbPath,after})).rows:pendingFollowups(this.store.db,after);
+   active();pendingCount+=pending.length;
+   // Batch commit schedules this poll in a microtask. Let lease timers and HTTP
+   // run before reopening the batch and follow-up evidence in a fresh read.
+   if(pending.length){await yieldTurn();active();}
+   for(const row of pending){
+    const task=this.tasks.get(String(row.id)),batchId=String(row.batch_id);
+    // An accepted owner retry returns a blocked analysis to waiting.
+    // Legacy multi-item blocked batches (from before split-retry existed) split
+    // once into isolated singleton items while single-item blocked batches wait
+    // for explicit owner retry without reopening a writer transaction every poll.
+    if(task.state==='blocked'){
+     if(Number(row.work_count)>1&&this.control?.view().state==='on'){
+      const released=changes.releaseForSplit(batchId,()=>{
+       this.batch.supersede(batchId);
+       const refreshed=this.tasks.get(task.id);
+       if(refreshed.state==='blocked')this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+      });
+      for(const id of released){
+       if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
+       this.isolatedWorkIds.add(id);
+      }
+     }
+     await yieldTurn();active();continue;
+    }
+    if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);this.pruneSettledAutomaticFollowup(task.operationId);await yieldTurn();active();continue;}
+    const progress=this.batch.progress(batchId);
+    if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
+     const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='superseded')?'stale':'blocked';
+     const released=state==='blocked'?changes.releaseForSplit(batchId):[];
+     if(state==='blocked')this.diagnostics?.record('agent.followup_rejected',{jobId:task.id,batchId,rejectReason:'batch_failed',
+      sizes:{workItems:Number(row.work_count),released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
+       blockedSteps:progress.items.filter(step=>step.state==='blocked').length}},'warn');
+     this.transaction(()=>{
+      const nextTaskState=released.length?'cancelled':state;
+      if(task.state!==nextTaskState)this.tasks.setState(task.id,task.revision,nextTaskState);
+      if(!released.length)changes.settle(batchId,state);
      });
+     if(released.length||state==='cancelled'||state==='stale')this.pruneSettledAutomaticFollowup(task.operationId);
+     for(const id of released){
+      if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
+      this.isolatedWorkIds.add(id);
+     }
+     await yieldTurn();active();continue;
+    }
+    if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
+    try{
+     const completedWorkIds=(this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId) as {task_id:string}[]).map(entry=>entry.task_id);
+     const result=await this.finish(task.id,active);
+     await yieldTurn();active();
+     changes.complete(batchId,result);
+     for(const id of completedWorkIds)this.conflictRetries.delete(id);
+     this.pruneSettledAutomaticFollowup(task.operationId);
+     this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
+      sizes:{workItems:Number(row.work_count),cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
+    }
+    catch(error){active();this.reportFailure(task.id,error,undefined,'save',{batchId});
+     const current=this.tasks.get(task.id);
+     const canSplit=!['stale','cancelled','succeeded','blocked'].includes(current.state);
+     let released=canSplit?changes.releaseForSplit(batchId):[];
+     let conflictRetried=false;
+     // Bounded automatic retry for single-item state-drift 409 conflicts so
+     // concurrent card/memory updates don't leave valid work stranded in blocked.
+     if(!released.length&&canSplit&&this.control?.view().state==='on'&&error instanceof StoreError&&error.statusCode===409){
+      const reason=followupRejectReason(error);
+      if(recoverableConflictReasons.has(reason)){
+       const workRow=this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").get(batchId) as {task_id:string}|undefined;
+       const used=workRow?(this.conflictRetries.get(workRow.task_id)??0):automaticConflictMaxRetries;
+       if(workRow&&used<automaticConflictMaxRetries){
+        const retriedIds=changes.releaseBlockedBatch(batchId,()=>{
+         this.batch.supersede(batchId);
+         const refreshed=this.tasks.get(task.id);
+         if(!['stale','cancelled','succeeded'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
+        });
+        if(retriedIds.length){
+         if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workRow.task_id)){
+          const first=this.conflictRetries.keys().next().value;if(first!==undefined)this.conflictRetries.delete(first);
+         }
+         this.conflictRetries.set(workRow.task_id,used+1);
+         released=retriedIds;conflictRetried=true;
+         this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,attempt:used+1,
+          sizes:{conflictAutoRetry:1,released:retriedIds.length}},'info');
+        }
+       }
+      }
+     }
+     if(!conflictRetried){
+      this.transaction(()=>{
+       const refreshed=this.tasks.get(task.id);
+       const nextTaskState=released.length?'cancelled':'blocked';
+       if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
+       if(!released.length)changes.settle(batchId,'blocked');
+      });
+      this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
+       sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
+     }
+     if(released.length)this.pruneSettledAutomaticFollowup(task.operationId);
      for(const id of released){
       if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
       this.isolatedWorkIds.add(id);
      }
     }
-    await yieldTurn();active();continue;
-   }
-   if(task.state==='stale'||task.state==='cancelled'){changes.settle(batchId,task.state);this.pruneSettledAutomaticFollowup(task.operationId);await yieldTurn();active();continue;}
-   const progress=this.batch.progress(batchId);
-   if(['cancelled','stale'].includes(progress.task.state)||progress.items.some(step=>['failed','blocked','cancelled','stale'].includes(step.state))){
-    const state=progress.task.state==='cancelled'?'cancelled':progress.task.state==='stale'||progress.items.some(step=>step.state==='superseded')?'stale':'blocked';
-    const released=state==='blocked'?changes.releaseForSplit(batchId):[];
-    if(state==='blocked')this.diagnostics?.record('agent.followup_rejected',{jobId:task.id,batchId,rejectReason:'batch_failed',
-     sizes:{workItems:Number(row.work_count),released:released.length,failedSteps:progress.items.filter(step=>step.state==='failed').length,
-      blockedSteps:progress.items.filter(step=>step.state==='blocked').length}},'warn');
-    this.transaction(()=>{
-     const nextTaskState=released.length?'cancelled':state;
-     if(task.state!==nextTaskState)this.tasks.setState(task.id,task.revision,nextTaskState);
-     if(!released.length)changes.settle(batchId,state);
-    });
-    if(released.length||state==='cancelled'||state==='stale')this.pruneSettledAutomaticFollowup(task.operationId);
-    for(const id of released){
-     if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
-     this.isolatedWorkIds.add(id);
-    }
-    await yieldTurn();active();continue;
-   }
-   if(progress.task.state!=='succeeded'){running=true;await yieldTurn();active();continue;}
-   try{
-    const completedWorkIds=(this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").all(batchId) as {task_id:string}[]).map(entry=>entry.task_id);
-    const result=await this.finish(task.id,active);
     await yieldTurn();active();
-    changes.complete(batchId,result);
-    for(const id of completedWorkIds)this.conflictRetries.delete(id);
-    this.pruneSettledAutomaticFollowup(task.operationId);
-    this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-     sizes:{workItems:Number(row.work_count),cards:result.cardIds.length,commitments:result.commitmentIds.length}},'debug');
    }
-   catch(error){active();this.reportFailure(task.id,error,undefined,'save',{batchId});
-    const current=this.tasks.get(task.id);
-    const canSplit=!['stale','cancelled','succeeded','blocked'].includes(current.state);
-    let released=canSplit?changes.releaseForSplit(batchId):[];
-    let conflictRetried=false;
-    // Bounded automatic retry for single-item state-drift 409 conflicts so
-    // concurrent card/memory updates don't leave valid work stranded in blocked.
-    if(!released.length&&canSplit&&this.control?.view().state==='on'&&error instanceof StoreError&&error.statusCode===409){
-     const reason=followupRejectReason(error);
-     if(recoverableConflictReasons.has(reason)){
-      const workRow=this.store.db.prepare("SELECT item_id AS task_id FROM pipeline_work_queue WHERE kind='assistant_change_work' AND revision=?").get(batchId) as {task_id:string}|undefined;
-      const used=workRow?(this.conflictRetries.get(workRow.task_id)??0):automaticConflictMaxRetries;
-      if(workRow&&used<automaticConflictMaxRetries){
-       const retriedIds=changes.releaseBlockedBatch(batchId,()=>{
-        this.batch.supersede(batchId);
-        const refreshed=this.tasks.get(task.id);
-        if(!['stale','cancelled','succeeded'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,'cancelled');
-       });
-       if(retriedIds.length){
-        if(this.conflictRetries.size>=10000&&!this.conflictRetries.has(workRow.task_id)){
-         const first=this.conflictRetries.keys().next().value;if(first!==undefined)this.conflictRetries.delete(first);
-        }
-        this.conflictRetries.set(workRow.task_id,used+1);
-        released=retriedIds;conflictRetried=true;
-        this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,attempt:used+1,
-         sizes:{conflictAutoRetry:1,released:retriedIds.length}},'info');
-       }
-      }
-     }
-    }
-    if(!conflictRetried){
-     this.transaction(()=>{
-      const refreshed=this.tasks.get(task.id);
-      const nextTaskState=released.length?'cancelled':'blocked';
-      if(!['stale','cancelled','succeeded','blocked'].includes(refreshed.state))this.tasks.setState(refreshed.id,refreshed.revision,nextTaskState);
-      if(!released.length)changes.settle(batchId,'blocked');
-     });
-     this.diagnostics?.record('agent.followup_lifecycle',{jobId:task.id,batchId,
-      sizes:{workItems:Number(row.work_count),released:released.length,blocked:released.length?0:1}},'debug');
-    }
-    if(released.length)this.pruneSettledAutomaticFollowup(task.operationId);
-    for(const id of released){
-     if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
-     this.isolatedWorkIds.add(id);
-    }
-   }
-   await yieldTurn();active();
+   if(pending.length<64)break;
+   after=[pending.at(-1)!.id,pending.at(-1)!.batch_id];
   }
   if(running||!this.control||this.control.view().state!=='on')return;
   const excluded=new Set(this.control.view().excludedSourceIds),all:QueryScope={kind:'all'};
@@ -1094,7 +1099,7 @@ export class AssistantFollowup {
   const nextSelection=(pool:typeof reviewable)=>!pool.length?[]:isIsolated(pool[0])?[pool[0]]:pool.filter(candidate=>!isIsolated(candidate));
   let selected=nextSelection(reviewable),includeCatalog=selected.length>0&&!isIsolated(selected[0]);
   this.diagnostics?.record('agent.followup_lifecycle',{jobId:selected[0]?.task.id,
-   sizes:{pending:pending.length,ready:reviewable.length,selected:selected.length,includeCatalog:includeCatalog?1:0,isolated:selected[0]&&isIsolated(selected[0])?1:0}},'debug');
+   sizes:{pending:pendingCount,ready:reviewable.length,selected:selected.length,includeCatalog:includeCatalog?1:0,isolated:selected[0]&&isIsolated(selected[0])?1:0}},'debug');
   while(selected.length){
    try{await this.consumeGroup(changes,selected,excluded,all,active,includeCatalog);for(const item of selected)this.isolatedWorkIds.delete(item.task.id);return;}
    catch(error){active();
@@ -1946,75 +1951,31 @@ export class AssistantFollowup {
  }
  /** Bounded owner-facing count of eligible recent change-feed items still
   * waiting/running or blocked from publishing Dynamics cards. */
- feedStatus():FeedFollowupStatus {
+ followupPolicy():FollowupPolicy{
   const control=this.control?.view();
-  const revision=[readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,IDEAS_BASE_REVISION)];
-  const key=canonicalRecipeJson({revision,control:control??null,timeZone:this.resolveTimeZone()??null,backfillMaxAgeMs:this.backfillMaxAgeMs()});
-  if(this.feedStatusCache?.key===key)return this.feedStatusCache.value;
-  const excluded=new Set(control?.excludedSourceIds??[]);
-  const autoOn=control?.state==='on';
-  const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,json_extract(w.metadata_json,'$.capture_id') AS capture_id,json_extract(w.metadata_json,'$.material_id') AS material_id,NULLIF(w.revision,'') AS started_batch,t.state task_state,
-   f.state followup_state,
-   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
-   COALESCE(c.occurred_at,h.created_at,'') ingested_at,
-   s.kind source_kind,
-   COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-   json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
-   json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone,
-   CASE WHEN h.id IS NOT NULL THEN 1 ELSE 0 END material_exists,
-   CASE WHEN h.id IS NOT NULL AND h.current=0 THEN 1 ELSE 0 END material_retired,
-   CASE WHEN h.id IS NOT NULL AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER) THEN 1 ELSE 0 END material_visible,
-   CASE WHEN json_extract(w.metadata_json,'$.capture_id') IS NOT NULL AND c.id IS NULL THEN 1 ELSE 0 END capture_missing
-   FROM pipeline_work_queue w
-   JOIN task_records t ON t.id=w.item_id
-   LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-   LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-   LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
-   LEFT JOIN task_records b ON b.id=w.revision AND w.revision!=''
-   LEFT JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
-   WHERE w.kind='assistant_change_work' AND w.current=1 AND t.state IN ('waiting','running','blocked')`).all() as {
-    task_id:string;source_id:string;capture_id:string|null;material_id:string|null;started_batch:string|null;
-    task_state:string;followup_state:string|null;content_at:string;ingested_at:string;source_kind:string|null;
-    title_hint:string|null;modified_at:string|null;device_time_zone:string|null;
-    material_exists:number;material_retired:number;material_visible:number;capture_missing:number;
-   }[];
-  let pendingCount=0,blockedCount=0;
-  const seen=new Set<string>();
-  for(const row of rows){
-   if(seen.has(row.task_id))continue;
-   seen.add(row.task_id);
-   if(row.capture_missing)continue;
-   if(!row.material_id||!row.material_exists||row.material_retired||!row.material_visible)continue;
-   if(excluded.has(row.source_id))continue;
-   if(row.source_kind==='upload'||this.isHistoricalItem({contentAt:row.content_at,ingestedAt:row.ingested_at,title:row.title_hint,modifiedAt:row.modified_at,timeZone:row.device_time_zone}))continue;
-   if(row.task_state==='blocked'||row.followup_state==='blocked'){blockedCount++;continue;}
-   if(row.followup_state==='stale'||row.followup_state==='cancelled'||row.followup_state==='succeeded')continue;
-   if(row.task_state==='running'||(row.task_state==='waiting'&&autoOn))pendingCount++;
-  }
-  const value={pendingCount,blockedCount,canRetry:Boolean(autoOn&&blockedCount>0)};
-  this.feedStatusCache={key,value};
-  return value;
+  return {autoOn:control?.state==='on',excludedSourceIds:control?.excludedSourceIds??[],
+    timeZone:this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
+ }
+ feedStatus():FeedFollowupStatus {
+  return readFollowupStatus(this.store.db,this.followupPolicy());
  }
  /** Explicit owner action: release blocked automatic follow-up batches and
   * deferred items for isolated single-item re-analysis, newest content first. */
- retryBlocked(changes:AssistantChangeFeed):FeedFollowupRetryResult {
+ async retryBlocked(changes:AssistantChangeFeed,assertActive:()=>void):Promise<FeedFollowupRetryResult> {
   if(this.closed)throw new StoreError('Assistant consumer is closed',409);
   if(!this.control||this.control.view().state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
-  const excluded=new Set(this.control.view().excludedSourceIds);
+  const pool=readLanes(this.store.db);
   const addIsolated=(id:string)=>{
    this.deferredBackoff.delete(id);
    this.conflictRetries.delete(id);
    if(this.isolatedWorkIds.size>=10000){const first=this.isolatedWorkIds.values().next().value;if(first!==undefined)this.isolatedWorkIds.delete(first);}
    this.isolatedWorkIds.add(id);
   };
-  let retried=0;
-  const blockedBatches=this.store.db.prepare(`SELECT DISTINCT f.id followup_id,b.id batch_id FROM pipeline_work_queue w
-   JOIN task_records c ON c.id=w.item_id
-   JOIN task_records b ON b.id=w.revision AND w.revision!=''
-   JOIN task_records f ON f.operation_id=b.operation_id
-   WHERE w.kind='assistant_change_work' AND w.current=1 AND f.kind='assistant.followup' AND (c.state='blocked' OR f.state='blocked')`).all() as {followup_id:string;batch_id:string}[];
-  for(const row of blockedBatches){
-   const workItems=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
+  let retried=0,blockedBatches=0,blockedDeferred=0,eligibleDeferred=0;
+  // Revalidate each discovered batch or page of task IDs on the writer.
+  // No grant, active lease or task state is assumed to survive an await.
+  const eligible=(claimed:boolean,ids:string[],excluded:Set<string>)=>{
+   const rows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
     COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
     COALESCE(c.occurred_at,h.created_at,'') ingested_at,
     s.kind source_kind,
@@ -2025,45 +1986,62 @@ export class AssistantFollowup {
     LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
     LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
     LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
-    WHERE w.kind='assistant_change_work' AND w.revision=?`).all(row.batch_id) as {task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;title_hint:string|null;modified_at:string|null;device_time_zone:string|null}[];
-   const eligibleIds=new Set(workItems
-    .filter(item=>!excluded.has(item.source_id)&&item.source_kind!=='upload'&&!this.isHistoricalItem({contentAt:item.content_at,ingestedAt:item.ingested_at,title:item.title_hint,modifiedAt:item.modified_at,timeZone:item.device_time_zone}))
-    .map(item=>item.task_id));
-   if(!eligibleIds.size)continue;
-   const released=changes.releaseBlockedBatch(row.batch_id,()=>{
-    this.batch.supersede(row.batch_id);
-    const current=this.tasks.get(row.followup_id);
-    if(!['stale','cancelled','succeeded'].includes(current.state))this.tasks.setState(current.id,current.revision,'cancelled');
-   },eligibleIds);
-   for(const id of released){addIsolated(id);retried++;}
+    WHERE w.kind='assistant_change_work' AND ${claimed?'w.revision=?':`w.revision='' AND w.current=1
+      AND w.item_id IN (SELECT value FROM json_each(?))`}`).iterate(claimed?ids[0]!:JSON.stringify(ids));
+   const selected=new Set<string>();
+   for(const row of rows){
+    if(excluded.has(String(row.source_id))||row.source_kind==='upload'||this.isHistoricalItem({
+     contentAt:String(row.content_at),ingestedAt:String(row.ingested_at),title:row.title_hint as string|null,
+     modifiedAt:row.modified_at as string|null,timeZone:row.device_time_zone as string|null}))continue;
+    selected.add(String(row.task_id));
+   }
+   return selected;
+  };
+  for(const claimed of [true,false]){
+   let after='';
+   for(;;){
+    const query={claimed,after};
+    const page=pool?(await pool.interactive.run({type:'assistant.retryPage',dbPath:pool.dbPath,query})).rows:
+      retryCandidates(this.store.db,query);
+    assertActive();
+    const control=this.control.view();
+    if(this.closed||control.state!=='on')throw new StoreError('Automatic background assistant is not enabled',409);
+    const excluded=new Set(control.excludedSourceIds);
+    if(claimed){
+     blockedBatches+=page.length;
+     for(const {id,followup} of page){
+      if(!followup||!this.store.db.prepare(`SELECT 1 FROM pipeline_work_queue w
+       JOIN task_records c ON c.id=w.item_id JOIN task_records b ON b.id=w.revision
+       JOIN task_records f ON f.operation_id=b.operation_id AND f.kind='assistant.followup'
+       WHERE w.kind='assistant_change_work' AND w.current=1 AND w.revision=? AND f.id=?
+        AND (c.state='blocked' OR f.state='blocked') LIMIT 1`).get(id,followup))continue;
+      const ids=eligible(true,[id],excluded);
+      if(!ids.size)continue;
+      const released=changes.releaseBlockedBatch(id,()=>{
+       this.batch.supersede(id);
+       const current=this.tasks.get(followup);
+       if(!['stale','cancelled','succeeded'].includes(current.state))this.tasks.setState(current.id,current.revision,'cancelled');
+      },ids);
+      for(const taskId of released){addIsolated(taskId);retried++;}
+     }
+    }else if(page.length){
+     blockedDeferred+=page.length;
+     const ids=eligible(false,page.map(row=>row.id),excluded);
+     eligibleDeferred+=ids.size;
+     for(const id of changes.requeueBlockedWork([...ids])){addIsolated(id);retried++;}
+    }
+    if(page.length<64)break;
+    after=page.at(-1)!.id;
+   }
   }
-  const deferredRows=this.store.db.prepare(`SELECT w.item_id AS task_id,w.content_text AS source_id,
-   COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',COALESCE(json_extract(h.metadata_json,'$.last_at'),c.context_at,c.occurred_at)),'') content_at,
-   COALESCE(c.occurred_at,h.created_at,'') ingested_at,
-   s.kind source_kind,
-   COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) title_hint,
-   json_extract(c.payload_json,'$.provenance.modifiedAt') modified_at,
-   json_extract(c.payload_json,'$.metadata.deviceTimeZone') device_time_zone
-   FROM pipeline_work_queue w
-   JOIN task_records t ON t.id=w.item_id
-   LEFT JOIN material_state h ON h.id='mh:'||json_extract(w.metadata_json,'$.material_id') AND h.kind='material_head'
-   LEFT JOIN items c ON c.id=json_extract(w.metadata_json,'$.capture_id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-   LEFT JOIN sources s ON s.id=w.content_text AND json_extract(s.config_json,'$.id') IS NOT NULL
-   WHERE w.kind='assistant_change_work' AND w.revision='' AND w.current=1 AND t.state='blocked'`).all() as {
-    task_id:string;source_id:string;content_at:string;ingested_at:string;source_kind:string|null;
-    title_hint:string|null;modified_at:string|null;device_time_zone:string|null;
-   }[];
-  const eligibleDeferred=deferredRows
-   .filter(row=>!excluded.has(row.source_id)&&row.source_kind!=='upload'&&!this.isHistoricalItem({contentAt:row.content_at,ingestedAt:row.ingested_at,title:row.title_hint,modifiedAt:row.modified_at,timeZone:row.device_time_zone}))
-   .map(row=>row.task_id);
-  for(const id of changes.requeueBlockedWork(eligibleDeferred)){addIsolated(id);retried++;}
   if(retried>0){
    this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
    void this.tick(changes).catch(()=>{});
   }
-  const status=this.feedStatus();
-  this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches:blockedBatches.length,blockedDeferred:deferredRows.length,
-   eligibleDeferred:eligibleDeferred.length,blockedAfter:status.blockedCount,pendingAfter:status.pendingCount}},'info');
+  const status=pool?(await pool.interactive.run({type:'assistant.followupStatus',dbPath:pool.dbPath,policy:this.followupPolicy()})).status:this.feedStatus();
+  assertActive();
+  this.diagnostics?.record('agent.followup_retry',{count:retried,sizes:{retried,blockedBatches,blockedDeferred,
+   eligibleDeferred,blockedAfter:status.blockedCount,pendingAfter:status.pendingCount}},'info');
   return {retried,...status};
  }
 }

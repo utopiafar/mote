@@ -16,7 +16,7 @@ function scheduleBucketTask(intervalMs: number, work: () => unknown | Promise<un
   const tick = () => {
     if (!active || running) return;
     running = true;
-    void Promise.resolve().then(work).catch(() => {}).finally(() => { running = false; });
+    void Promise.resolve().then(() => active ? work() : undefined).catch(() => {}).finally(() => { running = false; });
   };
   let bucket = buckets.get(intervalMs);
   if (!bucket) {
@@ -48,8 +48,9 @@ export const periodicPoller = {
   schedule: scheduleBucketTask,
 };
 
-export function schedulePeriodicTask(intervalMs: number, work: () => unknown | Promise<unknown>): () => void {
-  return periodicPoller.schedule(intervalMs, work);
+/** Re-evaluate cheap, live readiness before submitting any discovery RPC. */
+export function schedulePeriodicTask(intervalMs: number, work: () => unknown | Promise<unknown>, whenDue?: () => boolean): () => void {
+  return periodicPoller.schedule(intervalMs, () => !whenDue || whenDue() ? work() : undefined);
 }
 
 /** Diagnostic/test helper reporting active interval buckets and task counts. */

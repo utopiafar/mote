@@ -92,7 +92,7 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
       },
     });
   const boundIndex=materials.bindIndexEngine(executor);
-  let stopIndexTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>indexer.tick());
+  let stopIndexTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>indexer.tick(),()=>indexer.configured);
   resources.beforeClose(()=>{stopIndexTimer?.();stopIndexTimer=undefined;});
   resources.defer(async()=>{
     stopIndexTimer?.();stopIndexTimer=undefined;
