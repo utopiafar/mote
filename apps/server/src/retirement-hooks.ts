@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {BROWSING_FOOTPRINT_PLUGIN_ID} from '@mote/shared/browsing-footprint';
 import {
   EVIDENCE_LINK_OWNER,
   EVIDENCE_LINK_ROLE,
@@ -798,6 +799,22 @@ export interface PreparedCaptureDeletion {
   readonly observationKeys:string[];
 }
 
+/** Purge derived copies even if the owning Cordis plugin is disabled.
+ * The digest can also cite an input that produced no individual item. */
+export function retireBrowsingFootprints(db:DatabaseSync,captureIds:readonly string[]):void {
+  if(!captureIds.length||!hasTable(db,'plugin_kv'))return;
+  const plugin=BROWSING_FOOTPRINT_PLUGIN_ID,ids=JSON.stringify(captureIds);
+  const removed=db.prepare(`DELETE FROM plugin_kv WHERE plugin_id=? AND namespace='items'
+    AND json_extract(value_json,'$.evidenceId') IN (SELECT value FROM json_each(?))
+    RETURNING json_extract(value_json,'$.id') AS id,json_extract(value_json,'$.date') AS date`).all(plugin,ids);
+  if(removed.length)db.prepare("DELETE FROM plugin_kv WHERE plugin_id=? AND namespace='item_index' AND key IN (SELECT value FROM json_each(?))")
+    .run(plugin,JSON.stringify(removed.map(row=>row.id)));
+  db.prepare(`DELETE FROM plugin_kv WHERE plugin_id=? AND namespace='digests' AND (
+    key IN (SELECT value FROM json_each(?)) OR EXISTS(
+      SELECT 1 FROM json_each(value_json,'$.evidenceIds') WHERE value IN (SELECT value FROM json_each(?))))`)
+    .run(plugin,JSON.stringify(removed.map(row=>row.date)),ids);
+}
+
 /** Run explicit pre-delete hooks before executing `DELETE FROM items` inside
  * the caller's transaction. */
 export function prepareCaptureDeletion(
@@ -808,6 +825,7 @@ export function prepareCaptureDeletion(
   const unique=[...new Set(captureIds)];
   const emptyMat:PreparedMaterialDeletion={materialIds:[],pendingChangeTasks:[],blockVersionIds:[],payloadHashes:[]};
   if(!unique.length)return {captureIds:[],chunkIds:[],fileArtifactIds:[],materialPlan:emptyMat,anchorIds:[],observationKeys:[]};
+  retireBrowsingFootprints(db,unique);
   const encoded=JSON.stringify(unique);
   const observationKeys=hasTable(db,'items')&&hasColumn(db,'items','observation_key')
     ?db.prepare('SELECT COALESCE(observation_key,mote_observation_key(payload_json)) AS k FROM items WHERE fingerprint IS NOT NULL AND id IN (SELECT value FROM json_each(?))').all(encoded).map(r=>r.k==null?'':String(r.k)).filter(Boolean)

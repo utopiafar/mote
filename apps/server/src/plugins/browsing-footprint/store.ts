@@ -33,6 +33,8 @@ export interface BrowsingDigestDraft {
 }
 
 interface StoredDigest {
+  // The narrative can mention inputs omitted from the selected items.
+  evidenceIds?: string[];
   date: string;
   timeZone: string;
   headline: string;
@@ -102,6 +104,20 @@ export class BrowsingFootprintStore {
     // Backed by host-managed `moteStorage`; no plugin-owned SQLite schema.
   }
 
+  private async visibleIds(ids: readonly string[]): Promise<Set<string>> {
+    const unique = [...new Set(ids)];
+    const visible = new Set<string>();
+    for (let i = 0; i < unique.length; i += 500) {
+      const batch = unique.slice(i, i + 500);
+      const rows = await this.context.queryVisibleCaptures({
+        after: '0001-01-01T00:00:00.000Z', before: '9999-12-31T23:59:59.999Z',
+        ids: batch, limit: batch.length, includeText: false,
+      });
+      for (const row of rows) visible.add(row.id);
+    }
+    return visible;
+  }
+
   async gatherDayFacts(
     date: string,
     timeZone: string,
@@ -152,12 +168,16 @@ export class BrowsingFootprintStore {
 
   async getDigest(date: string): Promise<BrowsingDayDigest | null> {
     const row = await this.storage.get<StoredDigest>(date, NS_DIGESTS);
-    if (!row) return null;
+    // Legacy digests lack a complete input list. Allow fresh analysis instead
+    // of treating unverifiable prose as an already completed day.
+    if (!row?.evidenceIds) return null;
     const dayItems = await this.storage.list<BrowsingFootprintItem>({
       namespace: NS_ITEMS,
       prefix: `${date}/`,
       limit: 5_000,
     });
+    const visible = await this.visibleIds(row.evidenceIds);
+    if (row.evidenceIds.some(id => !visible.has(id))) return null;
     return {
       date: String(row.date),
       timeZone: String(row.timeZone),
@@ -175,6 +195,7 @@ export class BrowsingFootprintStore {
     timeZone: string,
     items: readonly BrowsingFootprintItemDraft[],
     digest: BrowsingDigestDraft,
+    inputIds: readonly string[] = [],
   ): Promise<BrowsingFootprintItem[]> {
     const now = new Date().toISOString();
     const existing = await this.storage.list<BrowsingFootprintItem>({
@@ -215,7 +236,9 @@ export class BrowsingFootprintStore {
       ops.push({ type: 'set', namespace: NS_ITEM_INDEX, key: id, value: date });
       saved.push(record);
     }
+    const evidenceIds = [...new Set([...inputIds, ...items.flatMap(item => item.evidenceId ? [item.evidenceId] : [])])];
     const storedDigest: StoredDigest = {
+      evidenceIds,
       date,
       timeZone: normalizeTimeZone(timeZone),
       headline: digest.headline,
@@ -225,6 +248,8 @@ export class BrowsingFootprintStore {
       updatedAt: now,
     };
     ops.push({ type: 'set', namespace: NS_DIGESTS, key: date, value: storedDigest });
+    const visible = await this.visibleIds(evidenceIds);
+    if (evidenceIds.some(id => !visible.has(id))) throw new Error('Browsing evidence changed during analysis');
     await this.storage.batch(ops);
     return saved;
   }
@@ -233,9 +258,12 @@ export class BrowsingFootprintStore {
     if (!id) return false;
     const date = await this.storage.get<string>(id, NS_ITEM_INDEX);
     if (!date) return false;
-    const deleted = await this.storage.delete(`${date}/${id}`, NS_ITEMS);
-    await this.storage.delete(id, NS_ITEM_INDEX);
-    return deleted;
+    await this.storage.batch([
+      { type: 'delete', namespace: NS_ITEMS, key: `${date}/${id}` },
+      { type: 'delete', namespace: NS_ITEM_INDEX, key: id },
+      { type: 'delete', namespace: NS_DIGESTS, key: date },
+    ]);
+    return true;
   }
 
   async listItems(args: { from: string; to: string; appId?: string; kind?: BrowsingItemKind; limit?: number }): Promise<BrowsingFootprintItem[]> {
@@ -252,8 +280,10 @@ export class BrowsingFootprintStore {
         lte: `${args.to}/\uffff`,
         limit: pageSize,
       });
+      const visible = await this.visibleIds(entries.flatMap(entry => entry.value.evidenceId ? [entry.value.evidenceId] : []));
       for (const entry of entries) {
         const item = normalizeItem(entry.value);
+        if (item.evidenceId && !visible.has(item.evidenceId)) continue;
         if (args.appId && item.appId !== args.appId) continue;
         if (args.kind && item.kind !== args.kind) continue;
         filtered.push(item);
@@ -298,7 +328,10 @@ export class BrowsingFootprintStore {
     for (const item of items) {
       countsByDate.set(item.date, (countsByDate.get(item.date) ?? 0) + 1);
     }
-    const digests: BrowsingDayDigest[] = digestEntries.map(({ value: row }) => ({
+    const visible = await this.visibleIds(digestEntries.flatMap(entry => entry.value.evidenceIds ?? []));
+    const digests: BrowsingDayDigest[] = digestEntries
+      .filter(({ value }) => value.evidenceIds?.every(id => visible.has(id)))
+      .map(({ value: row }) => ({
       date: String(row.date),
       timeZone: String(row.timeZone),
       headline: String(row.headline ?? ''),

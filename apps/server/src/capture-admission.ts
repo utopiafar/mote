@@ -1,10 +1,12 @@
 import type {CaptureInput} from '@mote/shared';
-import {StoreError} from './evidence-store.js';
+import {assertActivityMetadata,StoreError} from './evidence-store.js';
 import type {FileStore} from './files.js';
 import type {ConnectionCredential} from './connections.js';
+
 /** Correction provenance is minted only by the owner's reviewed Memory service. */
 export function assertExternalCaptures(inputs:CaptureInput[],owner=false){
  for(const input of inputs){
+  assertActivityMetadata(input);
   if(input.metadata?.memoryCorrection)throw new StoreError('Memory correction provenance is reserved for the host review service',400);
   if(input.metadata?.ownerDescription!==undefined&&!owner)throw new StoreError('Only the owner may declare record context',403);
  }

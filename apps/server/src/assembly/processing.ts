@@ -150,6 +150,14 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     const execute=async(authorizedSignal:AbortSignal)=>{
       const assertCurrent=()=>{
         authorizedSignal.throwIfAborted();modelAuthorization.assertCurrent(request.connection);
+        if(request.stage==='file-review'){
+          if(!request.ownerIntentId||!request.connection)throw new StoreError('Owner authorization required for file review',403);
+          const ids=new Set([request.captureId,...request.reviewEvidenceIds??[]]),records=store.evidenceMetadata([...ids]);
+          if(records.length!==ids.size||store.currentEvidenceIds([...ids]).size!==ids.size)throw new StoreError('Review evidence changed',409);
+          const excluded=new Set(modelAuthorization.view().excludedSourceIds);
+          if(records.some(r=>excluded.has(r.provenance?.sourceId??'device:'+r.deviceId)))throw new StoreError('Source excluded from model processing',403);
+          return;
+        }
         if(!store.isCurrentEvidence(request.captureId))throw new StoreError('Media original is no longer available',409);
         const records=store.evidence([request.captureId]);if(!records.length)throw new StoreError('Media original is unavailable',409);
         modelAuthorization.assertDisclosure(records.map(record=>({sourceId:record.provenance?.sourceId??'device:'+record.deviceId})));
@@ -184,6 +192,9 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     const meter=admittedUsage(selected.provider,selected.model,'file-analysis',{agentId:'file-analysis',moduleId:'files',skillId:null,...host});
     let model:QueryAgent|undefined;
     const request:QueryInput={question:prompt,language:requestLocale.getStore()??'zh-CN',signal,traceContext:host,onUsage:meter.update,validateOutput,
+      // Deliver the owner's bounded review page as untrusted evidence on the
+      // first turn. A valid empty proposal need not perform a tool read.
+      ...(options?.reviewAuthority?{evidenceIds:records.map(record=>record.id),assertContextAuthority:options.reviewAuthority}:{}),
       ...(options?.responseMode?{responseMode:options.responseMode}:{}),
       ...(options?.structuredAnswer?{structuredAnswer:options.structuredAnswer}:{}),
       onSourceContextDependencies:pins=>{

@@ -360,3 +360,21 @@ test('an empty or blank query browses instead of scoring',async t=>{
   assert.equal(store.searchPage({query:'不存在的词',limit:8}).items.length,0);
   assert.equal(store.searchPage({query:'不存在的词',limit:8}).totalCount,0);
 });
+
+test('an existing vault repairs orphan Coding rows and missing OCR search entries once on reopen',async t=>{
+  const store=await fixture(t),id=randomUUID(),orphan=randomUUID(),term='LegacyCentralOCR';
+  const image=await sharp({create:{width:8,height:8,channels:3,background:'#709591'}}).png().toBuffer();
+  await store.ingest({id,deviceId:'screen',deviceName:'Screen',platform:'android',capturedAt:at(10),durationMs:0,source:'screen',imageMime:'image/png',imageBase64:image.toString('base64'),ocrText:''});
+  store.savePerception(id,'ocr',{id:randomUUID(),text:term,fingerprint:'e'.repeat(64)});
+  store.db.prepare("UPDATE items_fts SET body='' WHERE item_id=? AND kind='capture'").run(id);
+  const row=store.db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'coding-agent','','LegacyCodingOrphan')").run(orphan);
+  store.db.prepare("INSERT INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('coding-agent',?,?)").run(orphan,Number(row.lastInsertRowid));
+  store.db.prepare("DELETE FROM runtime_state WHERE key='fts-coding-and-ocr-v1'").run();
+  assert.equal(store.search({query:term}).length,0);
+  const reopened=new Store(store.directory);
+  try{
+    assert.deepEqual(reopened.search({query:term}).map(row=>row.id),[id]);
+    assert.equal(reopened.db.prepare("SELECT 1 FROM items_fts WHERE items_fts MATCH 'LegacyCodingOrphan'").get(),undefined);
+    assert.equal(reopened.db.prepare('SELECT 1 FROM items_fts_keys WHERE item_id=?').get(orphan),undefined);
+  }finally{reopened.close();}
+});

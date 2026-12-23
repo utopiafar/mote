@@ -283,3 +283,22 @@ test('revalidating a rebuilt long transcript remains bounded with invalidated hi
   assert.equal(rebuilt.get(current.ref)?.coverage.reason,'source_evidence_changed','indexing must preserve live revocation');
   assert.equal(rebuilt.get(first.ref)?.revision,first.revision,'the immutable historical revision remains addressable');
 });
+
+test('normal hide fences pinned revisions immediately and permits a clean rebuild from remaining members',async t=>{
+  const {store,materials}=fixture(t),a=randomUUID(),b=randomUUID();
+  for(const id of [a,b])await store.ingest({id,deviceId:'fixture-device',deviceName:'Generated device',platform:'import',source:'note',
+    capturedAt:'2026-09-24T01:00:00.000Z',durationMs:0,ocrText:'Generated '+id});
+  const base=draft('fixture-source','hide-dependent');
+  base.members=[a,b].map(id=>({id,kind:'capture',ref:'capture:'+id}));
+  base.blocks=[a,b].map(id=>({id,kind:'text',format:'plain',text:'Generated '+id,memberIds:[id]}));
+  const first=materials.publish(base),anchor=materials.evidenceIds(first.ref)[0]!;
+  assert.ok(materials.read(first.ref).text.includes(a));
+  store.normalDelete(a);
+  assert.equal(materials.list({sourceId:'fixture-source'}).items.length,0);
+  assert.equal(materials.isCurrentEvidence(anchor),false);
+  assert.throws(()=>materials.read(first.ref),{statusCode:404});
+  assert.throws(()=>materials.publish(base,{expectedRevision:first.revision}),{statusCode:409});
+  const rebuilt=materials.publish({...base,members:base.members.slice(1),blocks:base.blocks.slice(1)},{expectedRevision:first.revision});
+  assert.equal(materials.read(rebuilt.ref).text,'Generated '+b+'\n');
+  assert.throws(()=>materials.read(first.ref),{statusCode:404});
+});

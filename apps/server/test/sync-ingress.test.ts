@@ -50,10 +50,32 @@ test('blob PUT and HEAD form the content-addressed upload lifecycle',async t=>{
   const duplicate=await node.putBlob(image);
   assert.equal(duplicate.statusCode,200);
   assert.deepEqual(duplicate.json(),{sha256:hash,size:image.length,duplicate:true});
+  const wrong=Buffer.from(image);
+  wrong[0]^=1;
+  for(const payload of [wrong,Buffer.concat([wrong,image])]){
+    const replay=await app.inject({method:'PUT',url:`/api/sync/blobs/${hash}`,headers:{...auth(),'content-type':'application/octet-stream'},payload});
+    assert.equal(replay.statusCode,400,replay.body);
+    assert.deepEqual(node.store.assets.read(hash),image);
+  }
   const mismatched=await app.inject({method:'PUT',url:`/api/sync/blobs/${sha256(Buffer.from('other bytes'))}`,headers:{...auth(),'content-type':'application/octet-stream'},payload:image});
   assert.equal(mismatched.statusCode,400,mismatched.body);
   assert.equal(mismatched.json().error,'validation','a digest mismatch is a caller error, never a silent write');
   assert.equal((await app.inject({method:'HEAD',url:`/api/sync/blobs/${sha256(Buffer.from('other bytes'))}`,headers:auth()})).statusCode,404,'mismatched uploads leave no asset behind');
+});
+
+test('duration-only captures reject content metadata on every capture transport',async t=>{
+  const {app,store}=await fixture(t);
+  for(const url of ['/api/captures','/api/captures/batch','/api/sync/batch']){
+    for(const extra of [{},{rawUiTree:{text:'private tree'}},{ownerDescription:'private description'},{attachments:[randomUUID()]}]){
+      const row={id:randomUUID(),deviceId:'usage',deviceName:'Usage',platform:'android',capturedAt:at,appId:'usage.app',appName:'Usage',durationMs:500,source:'activity',privacy:{collection:'activity'},metadata:{version:1,observedAt:at,collector:{method:'usage_stats'},capture:{intervalMs:500},...extra}};
+      const payload=url==='/api/captures'?row:url==='/api/captures/batch'?{captures:[row]}:{items:[{kind:'capture',...row}]};
+      const response=await app.inject({method:'POST',url,headers:auth(),payload});
+      const valid=!Object.keys(extra).length;
+      assert.equal(response.statusCode,valid?(url==='/api/captures'?201:200):400,response.body);
+      if(!valid)await assert.rejects(store.ingest(row),{statusCode:400});
+      assert.equal(store.evidence([row.id]).length,valid?1:0);
+    }
+  }
 });
 
 test('batch accepts inline captures, acknowledges idempotent resends and reports cursors',async t=>{

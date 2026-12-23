@@ -114,7 +114,14 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
   app.get('/api/files/:id/export',async(req,reply)=>{const {id:currentId}=fileAccess(req);return reply.header('Content-Disposition',`attachment; filename="mote-recording-${currentId}.tar.gz"`).type('application/gzip').send(exportTar(fileExportEntries(files,currentId)));});
   app.get('/api/files/:id/assets',async(req,reply)=>{const {id:currentId}=fileAccess(req);const q=z.object({artifactId:z.string().uuid(),name:z.string().max(100)}).strict().parse(req.query);const asset=files.asset(currentId,q.artifactId,q.name);return reply.header('Cache-Control','no-store').type(asset.mime).send(asset.bytes);});
   app.get('/api/files/:id/reviews',async req=>{const {id:currentId}=fileAccess(req);return reviews.list(currentId);});
-  app.post('/api/files/:id/reviews',{bodyLimit:16384},async req=>{const {id:currentId}=fileAccess(req);return reviews.propose(currentId,req.body);});
+  app.post('/api/files/:id/reviews',{bodyLimit:16384},async req=>{
+    if(device(req))throw new StoreError('Owner access required',403);
+    const {id:currentId}=fileAccess(req);
+    return withOwnerIntent(currentId,()=>reviews.propose(currentId,req.body,ids=>{
+      fileAccess(req);
+      if(!reader.contextDependenciesAllowed(ids))throw new StoreError('Review evidence is no longer available',409);
+    }));
+  });
   app.post('/api/files/:id/reviews/:reviewId',{bodyLimit:65536},async req=>{const {id:currentId}=fileAccess(req);return reviews.confirm(currentId,(req.params as {reviewId:string}).reviewId,req.body);});
   app.post('/api/files/:id/corrections',{bodyLimit:131072},async req=>{if(device(req))throw new StoreError('Owner access required',403);const {id:currentId}=fileAccess(req);return reviews.correct(currentId,req.body,entry=>processing.onHotwordCaptured?.(entry));});
   app.post('/api/files/:id/speakers',{bodyLimit:16384},async req=>{const {id:currentId}=fileAccess(req);return reviews.nameSpeakers(currentId,req.body);});

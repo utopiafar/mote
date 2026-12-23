@@ -220,7 +220,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
             signal,
           });
           if (!active || signal.aborted) return;
-          await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest);
+          await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest, dayFacts.map(f => f.id));
           const cutoff = shiftDateKey(localDateKey(new Date(), timeZone), -retentionDays);
           await dataStore.pruneOlderThan(cutoff);
         },
@@ -278,7 +278,7 @@ export function createBrowsingFootprintCordisPlugin(overrides?: {
                   })
                 : inferBrowsingHeuristic(dayFacts);
               if (!active || controller.signal.aborted) break;
-              const saved = await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest);
+              const saved = await dataStore.replaceDayAnalysis(date, timeZone, output.items, output.digest, dayFacts.map(f => f.id));
               itemsSaved += saved.length;
               analyzedDates.push(date);
               autoReg.markAnalyzed(

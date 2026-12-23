@@ -7,7 +7,7 @@ import {openMemoryDeletions} from './plugins/memory-deletions.js';
 
 /** A release receipt is host scope metadata, never an original or an extraction
  * grant. It lives in the existing evidence-revocation outbox and only names
- * cards already published when the original was still present. */
+ * existing cards. Normal hides also preserve unpublished cards. */
 export type ReleasedMemoryOriginal={version:1;releasedAt:string;restoredArchive?:true;memoryFingerprints:Record<string,string>;record:CaptureRecord;sourceKind:string;sourceRegistered:boolean;representation:'capture'|'material';phase:'pending'|'partial'|'complete';materialId?:string;file?:{sourceId:string;externalId:string};identity:{origins:string[];originKeys:string[];lineageKeys:string[];sourceIds:string[]}};
 const table=(store:EvidenceStore,name:string)=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 export function releasedMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:string):ReleasedMemoryOriginal|undefined {
@@ -17,10 +17,10 @@ export function releasedMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:string)
 
 /** Called before invalidation/cascades, inside the actual release transaction.
  * Missing originals cannot acquire a release receipt after the fact. */
-export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string):ReleasedMemoryOriginal|undefined {
+export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string,mode:'release'|'hide'='release'):ReleasedMemoryOriginal|undefined {
  if(!store.db.isTransaction)throw Error('Memory original release requires a transaction');
  const existing=releasedMemoryOriginal(store,id);if(existing)return existing;
- const db=store.db,rows=db.prepare("SELECT m.json FROM memories m JOIN evidence_links d ON d.owner_id=m.id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.target_id=? AND json_extract(m.json,'$.status')='published'").all(id),cards=rows.map(row=>JSON.parse(String(row.json)) as Memory);
+ const db=store.db,rows=db.prepare("SELECT m.json FROM memories m JOIN evidence_links d ON d.owner_id=m.id WHERE d.owner_type='memory' AND d.target_type IN ('item','capture') AND d.role='evidence' AND d.target_id=? AND (? OR json_extract(m.json,'$.status')='published')").all(id,Number(mode==='hide')),cards=rows.map(row=>JSON.parse(String(row.json)) as Memory);
  const rejection=table(store,'evidence_links')&&db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=? LIMIT 1").get(id);
  if(!cards.length&&!rejection)return;
  const proof=cards.flatMap(card=>card.evidence).find(e=>e.id===id),chunk=db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id),raw=scopeRecord(store,chunk?String(chunk.capture_id):id);
@@ -47,12 +47,22 @@ export function prepareMemoryOriginalRelease(store:EvidenceStore,id:string):Rele
 
 export function memoryOriginalWasReleased(store:EvidenceStore,id:string,memory:Pick<Memory,'id'|'fingerprint'>){return releasedMemoryOriginal(store,id)?.memoryFingerprints[memory.id]===memory.fingerprint;}
 
+/** Older normal deletions have no release receipt. Check original, chunk and
+ * anchor dependencies without ever reading the hidden body for presentation. */
+export function hiddenMemoryOriginal(store:Pick<EvidenceStore,'db'>,id:string):boolean {
+ return Boolean(store.db.prepare(`WITH RECURSIVE origins(id) AS (
+  SELECT ? UNION SELECT c.item_id FROM item_chunks c JOIN origins o ON c.id=o.id
+  UNION SELECT l.target_id FROM evidence_links l JOIN origins o ON l.owner_id=o.id
+   WHERE l.owner_type='material_anchor' AND l.target_type='item' AND l.role='evidence'
+ ) SELECT 1 FROM origins o JOIN items i ON i.id=o.id WHERE i.deleted_at IS NOT NULL LIMIT 1`).get(id));
+}
+
 /** Presentation follows current host release facts after provider digest checks.
  * Stored immutable provider records are never rewritten as new originals. */
 export function memoryWithOriginalAvailability(store:EvidenceStore,memory:Memory):Memory {
  return {...memory,evidence:memory.evidence.map(reference=>{
   const {originalAvailable:_,...proof}=reference;
-  if(!memoryOriginalWasReleased(store,reference.id,memory))return proof;
+  if(!memoryOriginalWasReleased(store,reference.id,memory)&&!hiddenMemoryOriginal(store,reference.id))return proof;
   const {quote:__,offset:___,length:____,image:_____,fileEvidence:______,fileIndex:_______,...metadata}=proof;
   return {...metadata,originalAvailable:false};
  })};

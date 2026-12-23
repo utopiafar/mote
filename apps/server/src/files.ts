@@ -39,6 +39,7 @@ export class FileStore {
   private currentEvidenceBatchStatement?:StatementSync;
   private readableFileStatement?:StatementSync;
   /** Processing owns input authority and the transition after bounded resupply. */
+  validateProcessingProfile?:(input:FileRevision)=>void;
   processingReceiptCurrent?:(input:Record<string,unknown>,phase:'pipeline'|'summary')=>boolean;
   snapshotInputResupplied?:(id:string)=>void;
   /** The retrieval service supplies its currently active model, not a grant. */
@@ -76,6 +77,7 @@ export class FileStore {
     if(source.retention!=='archive'&&input.item.layer==='original')throw new StoreError('Source must explicitly select original archive retention',409);
     if(this.store.db.prepare("SELECT 1 FROM connector_sync_state WHERE id=? AND kind='file_forgotten'").get(`ffg:${input.sourceId}:${input.item.externalId}`))throw new StoreError('File was forgotten; explicitly allow this file before syncing again',410);
     const version=this.store.db.prepare("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=? AND revision=? AND json_extract(metadata_json,'$.revision')=?").get(input.sourceId,input.item.externalId,input.item.revision) as {capture_id:string}|undefined;
+    if(!version&&input.processingProfileId&&!input.item.deleted)this.validateProcessingProfile?.(input);
     if(version&&!this.store.evidence([version.capture_id]).length)throw new StoreError('Revision was deleted',410);
   }
   async manifestBatch(raw:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){

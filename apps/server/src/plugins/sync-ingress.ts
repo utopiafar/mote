@@ -286,7 +286,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
       if(!Buffer.isBuffer(req.body))throw new StoreError('Blob upload requires a binary body',415);
       let existing:Asset|undefined;
       try{existing=assets.get(sha256);}catch{}
-      if(existing)return reply.code(200).send({sha256,size:existing.bytes,duplicate:true});
+      if(existing){
+        if(req.body.length!==existing.bytes||sha256Hex(req.body)!==sha256)throw new StoreError('Blob checksum does not match the URL digest',400);
+        return reply.code(200).send({sha256,size:existing.bytes,duplicate:true});
+      }
       const controller=new AbortController();
       const abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
       req.raw.once('aborted',abort);reply.raw.once('close',abort);
