@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { LIFE_PULSE_BUILD_ID } from '@mote/shared/life-pulse';
 import { ProviderFailure, type QueryResult } from '@mote/shared';
 import type { QueryInput } from '@mote/agent';
 import { CLIMATE_MAP_BUILD_ID, CLIMATE_MAP_PLUGIN_ID } from '@mote/shared/climate-map';
@@ -87,7 +88,7 @@ test('P1-01 bundled insight builds expose declarative settings, validate model-p
   assert.equal(buildsRes.statusCode, 200);
   const builds = buildsRes.json() as Array<Record<string, unknown>>;
 
-  for (const buildId of [CLIMATE_MAP_BUILD_ID, SPENDING_LEDGER_BUILD_ID, TIME_ALLOCATION_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID]) {
+  for (const buildId of [CLIMATE_MAP_BUILD_ID, SPENDING_LEDGER_BUILD_ID, TIME_ALLOCATION_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID, LIFE_PULSE_BUILD_ID]) {
     const build = builds.find(b => b.id === buildId);
     assert.ok(build, `build ${buildId} is present`);
     assert.equal(build.sourceConnector, false, `${buildId} is not a source connector`);
@@ -228,7 +229,7 @@ test('P1-02 read-only Agent tools mount for enabled insight plugins, return untr
 
   const toolNames = () => node.featureServices.archiveReader.contextTools!({}).flatMap(pack => pack.descriptors.map(d => d.name));
   const names = toolNames();
-  for (const expected of ['climate_map_summary', 'spending_ledger_summary', 'time_allocation_summary', 'browsing_footprint_summary']) {
+  for (const expected of ['climate_map_summary', 'spending_ledger_summary', 'time_allocation_summary', 'browsing_footprint_summary', 'life_pulse_summary']) {
     assert.ok(names.includes(expected), `read-only tool ${expected} is mounted`);
   }
 
@@ -280,8 +281,8 @@ test('P1-03 InsightAutoAnalyzer enforces default 30d backfill, background author
 
   const { node, headers, queries } = await startHost(t, dir, { modelConfigured: true });
 
-  // Turn OFF the other 3 insight plugins so we test Climate Map cleanly in isolation
-  for (const id of [SPENDING_LEDGER_BUILD_ID, TIME_ALLOCATION_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID]) {
+  // Turn OFF the other 4 insight plugins so we test Climate Map cleanly in isolation
+  for (const id of [SPENDING_LEDGER_BUILD_ID, TIME_ALLOCATION_BUILD_ID, BROWSING_FOOTPRINT_BUILD_ID, LIFE_PULSE_BUILD_ID]) {
     const b = (await node.app.inject({ url: `/api/plugin-builds/${encodeURIComponent(id)}`, headers })).json() as { revision: number };
     await node.app.inject({
       method: 'PATCH',

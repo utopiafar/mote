@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { LIFE_PULSE_BUILD_ID, LIFE_PULSE_PLUGIN_ID, LIFE_PULSE_PAGE_ID } from '@mote/shared/life-pulse';
 import { Context } from '@deepseek-ai/cordis';
 import { moteAgentPlugin, type QueryInput } from '@mote/agent';
 import type { QueryResult } from '@mote/shared';
@@ -203,11 +204,12 @@ test('P2-02 bundled insight plugins run as real Cordis fibers with atomic route/
     assert.ok(ctx.get(serviceName), `backendContext exposes Cordis service ${serviceName}`);
   }
 
-  // 2. All 4 insight plugins mounted as active Cordis fibers
+  // 2. All 5 insight plugins mounted as active Cordis fibers
   const expectedPlugins = [
     { id: CLIMATE_MAP_PLUGIN_ID, buildId: CLIMATE_MAP_BUILD_ID, pageId: CLIMATE_MAP_PAGE_ID, tool: 'climate_map_summary', url: '/api/climate-map/month?year=2026&month=12' },
     { id: BROWSING_FOOTPRINT_PLUGIN_ID, buildId: BROWSING_FOOTPRINT_BUILD_ID, pageId: BROWSING_FOOTPRINT_PAGE_ID, tool: 'browsing_footprint_summary', url: '/api/plugins/browsing-footprint/summary' },
     { id: SPENDING_LEDGER_PLUGIN_ID, buildId: SPENDING_LEDGER_BUILD_ID, pageId: SPENDING_LEDGER_PAGE_ID, tool: 'spending_ledger_summary', url: '/api/plugins/spending-ledger/summary' },
+    { id: LIFE_PULSE_PLUGIN_ID, buildId: LIFE_PULSE_BUILD_ID, pageId: LIFE_PULSE_PAGE_ID, tool: 'life_pulse_summary', url: '/api/plugins/life-pulse/summary' },
     { id: TIME_ALLOCATION_PLUGIN_ID, buildId: TIME_ALLOCATION_BUILD_ID, pageId: TIME_ALLOCATION_PAGE_ID, tool: 'time_allocation_summary', url: '/api/plugins/time-allocation/summary' },
   ];
 
@@ -228,20 +230,12 @@ test('P2-02 bundled insight plugins run as real Cordis fibers with atomic route/
   // 3. Seed one capture on 2026-12-16 and trigger an in-flight Climate Map analysis, then disable the plugin
   const capId = randomUUID();
   const capTs = '2026-12-16T04:00:00.000Z';
-  node.store.db.prepare(
-    'INSERT INTO captures(id, device_id, captured_at, received_at, json, fingerprint, blob_hash, mime, index_status, context_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-  ).run(
-    capId,
-    'fixture-dev',
-    capTs,
-    capTs,
-    JSON.stringify({ id: capId, source: 'note', appName: 'Notes', windowTitle: 'P2 note', ocrText: 'Generated P2 note text', capturedAt: capTs, privacy: { collection: 'content', excluded: false } }),
-    'fp-p2-1',
-    null,
-    null,
-    'indexed',
-    capTs,
-  );
+  await node.store.ingest({
+    id: capId, deviceId: 'fixture-dev', deviceName: 'Fixture', platform: 'macos',
+    source: 'note', appName: 'Notes', windowTitle: 'P2 note', ocrText: 'Generated P2 note text',
+    capturedAt: capTs, durationMs: 0,
+    privacy: { collection: 'content', excluded: false, redacted: false, mode: 'none' },
+  });
 
   const inFlightAnalyze = node.app.inject({
     method: 'POST',

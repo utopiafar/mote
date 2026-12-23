@@ -41,7 +41,7 @@ test('GET /api/ui/plugin-pages projects enabled bundled plugin pages and pinnedP
   const unauth = await node.app.inject({ method: 'GET', url: '/api/ui/plugin-pages' });
   assert.equal(unauth.statusCode, 401);
 
-  // Initial snapshot lists all 4 bundled insight plugin pages as enabled.
+  // Initial snapshot lists all 5 bundled insight plugin pages as enabled.
   const res1 = await node.app.inject({ method: 'GET', url: '/api/ui/plugin-pages', headers });
   assert.equal(res1.statusCode, 200, res1.body);
   const body1 = res1.json() as {
@@ -53,7 +53,7 @@ test('GET /api/ui/plugin-pages projects enabled bundled plugin pages and pinnedP
   assert.equal(body1.schemaVersion, 1);
   assert.deepEqual(body1.pinnedPages, []);
   const ids = body1.pages.map(p => p.pageId).sort();
-  assert.deepEqual(ids, ['browsing-footprint', 'climate-map', 'spending-ledger', 'time-allocation']);
+  assert.deepEqual(ids, ['browsing-footprint', 'climate-map', 'life-pulse', 'spending-ledger', 'time-allocation']);
   assert.ok(body1.pages.every(p => p.enabled && p.pinnable && p.route.startsWith('#/')));
   // Each insight page declares a rail-sized short name and a closed-set icon.
   const compact = Object.fromEntries(body1.pages.map(p => [p.pageId, [p.navLabel, p.icon]]));
@@ -61,6 +61,7 @@ test('GET /api/ui/plugin-pages projects enabled bundled plugin pages and pinnedP
     'browsing-footprint': ['足迹', 'footprints'],
     'climate-map': ['心情', 'cloud-sun'],
     'spending-ledger': ['账本', 'receipt'],
+    'life-pulse': ['看板', 'chart-pie'],
     'time-allocation': ['时间', 'clock'],
   });
   assert.ok(body1.pages.every(p => p.label.length > (p.navLabel ?? '').length));

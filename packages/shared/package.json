@@ -136,6 +136,12 @@
       "require": "./dist/time-allocation.js",
       "default": "./dist/time-allocation.js"
     },
+    "./life-pulse": {
+      "types": "./dist/life-pulse.d.ts",
+      "import": "./dist/life-pulse.js",
+      "require": "./dist/life-pulse.js",
+      "default": "./dist/life-pulse.js"
+    },
     "./execution": {
       "types": "./dist/execution.d.ts",
       "import": "./dist/execution.js",
@@ -300,6 +306,9 @@
       ],
       "time-allocation": [
         "dist/time-allocation.d.ts"
+      ],
+      "life-pulse": [
+        "dist/life-pulse.d.ts"
       ],
       "execution": [
         "dist/execution.d.ts"

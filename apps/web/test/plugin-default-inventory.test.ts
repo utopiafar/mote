@@ -16,7 +16,7 @@ const expectedPages = [
   'search', 'ask', 'vault', 'statistics', 'sourceCatalog', 'sources',
   'lark', 'imports', 'activity', 'actions', 'processing', 'extensions', 'usage', 'usageStatistics', 'insights',
   'settings', 'archive', 'connections', 'deviceConnections', 'developer', 'climate-map',
-  'browsing-footprint', 'spending-ledger', 'time-allocation',
+  'browsing-footprint', 'spending-ledger', 'life-pulse', 'time-allocation',
 ];
 const expectedCollections = ['materials', 'records', 'segments', 'sources', 'files', 'activity', 'media', 'coding-status'];
 const expectedHomes = ['agent-view'];
@@ -69,7 +69,7 @@ test('default Web inventory owns every current page, collection, home and view e
   }
   for (const page of expectedPages)
     assert.ok(contributions.has(`page:${page}`), `page ${page} has no default plugin owner`);
-  for (const pageId of ['ask', 'archive', 'assistantGoals', 'assistantFeed', 'assistantIdeas', 'assistantMemory', 'extensions', 'sources', 'about']) {
+  for (const pageId of ['ask', 'archive', 'assistantGoals', 'assistantFeed', 'assistantIdeas', 'assistantMemory', 'extensions', 'sources', 'about', 'life-pulse']) {
     assert.equal(typeof webFeatures.page(pageId)?.preload, 'function', `page ${pageId} exposes a preload hook`);
   }
   for (const collection of expectedCollections)
