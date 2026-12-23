@@ -16,6 +16,14 @@ import {shapeVector,vectorDigest} from './vector-codec.js';
 const EMBEDDING_INPUT_CODE_UNITS=20000;
 const QWEN3_QUERY_INSTRUCTION='Instruct: Given a personal context search query, retrieve relevant activity episodes and records\nQuery: ';
 
+// Only the owner HTTP route supplies a new query operation. The executor binds
+// query:* steps to the owner's selected model connections. A symbol keeps this
+// out of serialized filters, MCP arguments and persisted inputs.
+const ownerQueryOperation=Symbol('ownerQueryOperation');
+export function forOwnerRetrieval<T extends object>(scope:T){
+  return {...scope,[ownerQueryOperation]:'query:'+randomUUID()};
+}
+
 class EmbeddingError extends ProviderFailure {
   constructor(readonly code:'embedding_http'|'embedding_invalid'|'embedding_transport',readonly httpStatus?:number,retryAfter?:string|null) {
     super(code==='embedding_http'?providerHttpFailure(httpStatus!,retryAfter):{category:code==='embedding_invalid'?'permanent':'transient',code},code==='embedding_http'?`Embedding provider returned HTTP ${httpStatus}`:code==='embedding_invalid'?'Embedding provider returned an invalid vector':'Embedding transport failed',code==='embedding_http'?{source:'http',httpStatus}:{source:code==='embedding_transport'?'transport':'runtime',code:'unknown'});
@@ -160,7 +168,7 @@ export class Indexer {
     if(ids.length||snapshotKey!==this.lastSnapshotKey){this.lastSnapshotKey=snapshotKey;this.diagnostics?.record('queue.snapshot',{pending:counts.pending,failed:counts.failed});}
   }
   close() {return this.closePromise??=(async()=>{this.closing=true;if(this.files?.embeddingConfiguration===this.fileEmbeddingConfiguration)this.files.embeddingConfiguration=undefined;this.abort.abort();const results=await Promise.allSettled(this.unregister.splice(0).map(stop=>stop()));if(this.owned)await this.engine.close();await Promise.allSettled([this.current,...this.requests]);const errors=results.flatMap(result=>result.status==='rejected'?[result.reason]:[]);if(errors.length)throw new AggregateError(errors,'Indexer disposal failed');})();}
-  async search(args:Range&{query?:string;signal?:AbortSignal}) {
+  async search(args:Range&{query?:string;signal?:AbortSignal;[ownerQueryOperation]?:string}) {
     args.signal?.throwIfAborted();
     // A completed vector scan is not full-text semantic coverage. Preserve this
     // distinction in the tool envelope, including empty and degraded results.
@@ -175,8 +183,11 @@ export class Indexer {
       const signal=AbortSignal.any([controller.signal,this.abort.signal,...(args.signal?[args.signal]:[])]);
       let scanning=false;
       try{
-        const key=sha256(JSON.stringify([this.embedding.model,this.embedding.baseUrl,this.embedding.apiKey]))+"\n"+args.query,cached=this.queryCache.get(key);
-        const vector=cached&&Date.now()-cached.at<60000?cached.vector:await this.embed(args.query,1200,signal);
+        const key=this.modelFingerprint()+"\n"+args.query,cached=this.queryCache.get(key);
+        const ownerOperation=args[ownerQueryOperation],fresh=cached&&Date.now()-cached.at<60000;
+        // A cached owner query cannot confer model authority on other callers.
+        if(fresh&&!ownerOperation)this.options.assertModel?.();
+        const vector=fresh?cached.vector:await this.embed(args.query,1200,signal,ownerOperation);
         if(!cached||cached.vector!==vector){if(this.queryCache.size>=128)this.queryCache.delete(this.queryCache.keys().next().value!);this.queryCache.set(key,{at:Date.now(),vector});}
         const captureQuery=this.store.vectorQuery(this.embedding.model,args),fileQuery=this.files?.vectorQuery(this.embedding.model,args);
         scanning=true;
@@ -189,7 +200,13 @@ export class Indexer {
         vectorCoverage={captures:scans[0].coverage,files:scans[1]?.coverage??null};
         vectorHits=[...captureHits,...fileHits];
         vectorRecords=[this.store.evidence(captureHits.map(hit=>hit.id)),fileQuery&&scans[1]?this.files!.evidence(fileHits.map(hit=>hit.id)):[]];
-      }catch(error){if(this.closing||args.signal?.aborted)throw error;degraded=true;reason=controller.signal.aborted?'retrieval_timeout':scanning?'vector_unavailable':'embedding_unavailable';vectorCoverage={complete:false,reason};vectorHits=[];vectorRecords=[];}finally{clearTimeout(deadline);}
+      }catch(error){
+        if(this.closing||args.signal?.aborted)throw error;
+        const code=error instanceof ExecutionFailure?error.code:error instanceof ProviderFailure?error.details.code:undefined;
+        degraded=true;
+        reason=code==='background_model_authorization_required'?code:controller.signal.aborted?'retrieval_timeout':scanning?'vector_unavailable':'embedding_unavailable';
+        vectorCoverage={complete:false,reason};vectorHits=[];vectorRecords=[];
+      }finally{clearTimeout(deadline);}
     }
     // An asynchronous provider/worker may overlap deletion or source replacement.
     // Refresh bounded lexical results as well before exposing this response.

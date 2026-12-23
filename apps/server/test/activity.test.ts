@@ -227,3 +227,78 @@ test('work-activity returns 4-state counts, separates running from waiting, filt
  assert.equal(res.json().items.length,1);
  assert.deepEqual(res.json().counts,{running:0,waiting:1,attention:0,completed:0});
 });
+
+test('multi-source work IDs are stable and both routes still accept exact legacy components around 512 characters',async t=>{
+ const {store,activity}=fixture(t);
+ const groups=['a','b'].map((prefix,index)=>{
+  const members=[90,90,90,89+index].map((length,n)=>(prefix+n).padEnd(length,'x'));
+  const legacy='memory-sources:'+Buffer.from(JSON.stringify(members)).toString('base64url');
+  assert.equal(legacy.length,index===0?511:513);
+  const automaticGrants=members.map(sourceId=>({sourceId,inputKey:'fixture',scope:'memory.default'})).reverse();
+  insertJob(store,{id:prefix,evidenceIds:[],automaticGrants,status:'waiting_for_input'});
+  return {members,legacy,prefix,automaticGrants};
+ });
+ const app=Fastify({routerOptions:{maxParamLength:1024}});
+ app.setErrorHandler((error,_req,reply)=>reply.code(error.name==='ZodError'?400:(error as {statusCode?:number}).statusCode??500).send());
+ registerActivity(app,activity,req=>req.headers.authorization==='Bearer collector');t.after(()=>app.close());
+ const listed=activity.page({kind:'memory'}).items;
+ assert.equal(listed.length,2);assert.equal(new Set(listed.map(group=>group.id)).size,2);
+ assert.equal(listed[0].id.length,listed[1].id.length);assert.ok(listed[0].id.length<100);
+ for(const {members,legacy,prefix,automaticGrants} of groups){
+  const work=activity.page({sourceId:members[0]}).items[0];
+  assert.ok(listed.some(item=>item.id===work.id));
+  for(const id of [work.id,legacy]){
+   const url='/api/work-activity/'+encodeURIComponent(id);
+   const detail=await app.inject({url});assert.equal(detail.statusCode,200,detail.body);
+   assert.deepEqual(detail.json().technical.operationIds,['memory:'+prefix]);
+   assert.deepEqual((await app.inject({url:url+'/memory-results'})).json(),{ids:[],total:0,nextCursor:null});
+   for(const suffix of ['','/memory-results'])assert.equal((await app.inject({url:url+suffix,headers:{authorization:'Bearer collector'}})).statusCode,403);
+  }
+  store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.automaticGrants',json(?)) WHERE id=?").run(JSON.stringify(automaticGrants.reverse()),prefix);
+  const reopened=new ActivityProjection(store,new Operations(store));
+  assert.equal(reopened.page({sourceId:members[0]}).items[0].id,work.id);
+  assert.equal(reopened.detail(work.id).state,'needs_input');
+  assert.throws(()=>reopened.memoryResults('memory-sources:'+Buffer.from(JSON.stringify(members.slice(1))).toString('base64url'),undefined,5),{statusCode:404});
+ }
+ assert.equal((await app.inject({url:'/api/work-activity/'+'x'.repeat(513)})).statusCode,400);
+});
+
+test('question work links follow only the asking job and its descendants inside a connected group',t=>{
+ const {store,activity}=fixture(t);
+ const grants=['one','two'].map(sourceId=>({sourceId,inputKey:'generated',scope:'memory.default'}));
+ const ids=['01','02','03'].map(n=>'00000000-0000-4000-8000-0000000000'+n);
+ for(const id of ids)store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,at,JSON.stringify({id}));
+ insertJob(store,{id:'asking',evidenceIds:[],status:'waiting_for_input',automaticGrants:grants});
+ insertJob(store,{id:'unrelated',evidenceIds:[],status:'completed',automaticGrant:grants[0],memoryIds:[ids[2]]});
+ const links=['memory-family:asking','memory:asking'];
+ for(const id of links){
+  assert.equal(activity.detail(id).state,'needs_input');
+  assert.deepEqual(activity.memoryResults(id,undefined,5).ids,[]);
+ }
+ store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.status','completed') WHERE id='asking'").run();
+ insertJob(store,{id:'reply',evidenceIds:[],status:'completed',continuationOf:'asking',memoryIds:[ids[0]]});
+ insertJob(store,{id:'followup',evidenceIds:[],status:'completed',continuationOf:'reply'});
+ insertBatch(store,'followup',{id:'saved',evidenceRanges:[],status:'completed',memoryIds:[ids[1]]});
+ for(const id of links){
+  const detail=activity.detail(id);
+  assert.deepEqual(detail.technical.operationIds,['memory:asking','memory:followup','memory:reply']);
+  assert.equal(detail.artifacts[0].count,2);
+  assert.deepEqual(activity.memoryResults(id,undefined,5).ids,ids.slice(0,2));
+ }
+ store.db.prepare('DELETE FROM memories WHERE id=?').run(ids[0]);
+ assert.deepEqual(activity.memoryResults(links[0],undefined,5).ids,[ids[1]]);
+});
+
+test('question work links still follow a continuation that acquires its own source group',t=>{
+ const {store,activity}=fixture(t),id='00000000-0000-4000-8000-000000000004';
+ const automaticGrant={sourceId:'new-source',inputKey:'generated',scope:'memory.default' as const};
+ store.db.prepare('INSERT INTO memories(id,created_at,json) VALUES(?,?,?)').run(id,at,JSON.stringify({id}));
+ insertJob(store,{id:'manual',evidenceIds:[],status:'completed'});
+ insertJob(store,{id:'child',evidenceIds:[],status:'completed',continuationOf:'manual',automaticGrant,memoryIds:[id]});
+ insertJob(store,{id:'other',evidenceIds:[],status:'waiting_for_input',automaticGrant});
+ for(const link of ['memory-family:manual','memory:manual']){
+  const detail=activity.detail(link);
+  assert.deepEqual(detail.technical.operationIds,['memory:child','memory:manual']);
+  assert.deepEqual(activity.memoryResults(link,undefined,5).ids,[id]);
+ }
+});

@@ -133,3 +133,24 @@ for(const cause of ['owner','authority'] as const)test(`${cause} parent cancella
  }finally{release();}
  const child=await f.node.memoryPipeline.run(childId);assert.equal(child.status,cause==='owner'?'cancelled':'completed');assert.equal(f.node.memories.list().length,cause==='owner'?0:1,'a late review cannot save Memory after explicit parent cancellation');
 });
+
+test('an automatic owner question and its legacy link resolve pending work and the saved reply',async t=>{
+ const f=await fixture(t),question=f.pending[0];
+ assert.equal(question.workId,'memory-family:'+f.job.id);
+ const paths=[question.workId,question.operationId].map(id=>'/api/work-activity/'+encodeURIComponent(id));
+ for(const path of paths){
+  const waiting=await f.api('GET',path);assert.equal(waiting.statusCode,200,waiting.body);
+  assert.equal(waiting.json().state,'needs_input');
+  assert.deepEqual((await f.api('GET',path+'/memory-results')).json(),{ids:[],total:0,nextCursor:null});
+ }
+ const reply=await f.reply(question);assert.equal(reply.statusCode,200,reply.body);
+ assert.equal(reply.json().workId,question.workId);
+ const child=await f.node.memoryPipeline.run(reply.json().continuationId.slice('memory:'.length));
+ assert.equal(child.memoryIds.length,1);
+ for(const path of paths){
+  const detail=(await f.api('GET',path)).json();
+  assert.equal(detail.state,'needs_input','the other open question is still pending');
+  assert.ok(detail.technical.operationIds.includes(reply.json().continuationId));
+  assert.deepEqual((await f.api('GET',path+'/memory-results')).json().ids,child.memoryIds);
+ }
+});

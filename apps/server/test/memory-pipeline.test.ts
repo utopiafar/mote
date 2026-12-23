@@ -526,6 +526,10 @@ test('quote diagnostics distinguish exact failure modes without retaining source
     });
     assert.equal(memories.list().length,0);
   };
+  for(const offset of [0,1]){
+    check({quote:text[offset],offset,length:1},'quote_range');
+    check({quote:text[offset]},'quote_range');
+  }
   check({quote:'repeat',offset:0},'quote_offset_mismatch');
   check({quote:'repeat',length:2},'quote_length_mismatch');
   check({quote:'not-present'},'quote_not_found');
@@ -955,4 +959,38 @@ test('Memory tolerantly normalizes model validity datetimes, strips extra host k
   assert.equal(multiMissingEvidence.details.schemaIssues?.length,4);
   assert.equal(multiMissingEvidence.memoryRepair,undefined);
   for(let i=0;i<4;i++)assert.ok(multiMissingEvidence.feedback.includes(`memories[${i}].evidence (missing_admission_or_evidence)`));
+});
+
+test('resume can interrupt a pause and is idempotent while running, but a cancellation is final',async t=>{
+ const {store,sources,memories}=fixture(t),a=await sources.upsert('generated',item());
+ const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();let calls=0;
+ const pipeline=fixtureMemoryPipeline({store,memories,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async()=>{calls++;entered.resolve();await release.promise;return empty();}}});
+ t.after(()=>pipeline.close());
+ const job=pipeline.create({evidenceIds:[a.id]}),done=pipeline.run(job.id);
+ try{
+  await entered.promise;
+  assert.equal(pipeline.pause(job.id).status,'pausing');
+  assert.equal(pipeline.resume(job.id).status,'running');
+  assert.equal(pipeline.resume(job.id).status,'running');
+  assert.equal(pipeline.cancel(job.id).status,'cancelled');
+  assert.throws(()=>pipeline.resume(job.id),{statusCode:409});
+ }finally{release.resolve();await done;}
+ assert.equal(calls,1);assert.equal(pipeline.get(job.id).status,'cancelled');assert.equal(memories.list().length,0);
+});
+
+test('a split surrogate gets scoped repair feedback and only the corrected original can publish',async t=>{
+ const {store,sources,memories}=fixture(t),text='😀 Generated test statement',a=await sources.upsert('generated',item('unicode-repair',text));
+ const pipeline=fixtureMemoryPipeline({store,memories,models:{model:()=> 'fixture',configured:()=>true},phases:{query:async input=>{
+  const issue=await input.validateOutput!(fixtureMemoryResult(memories,result(a.id,{offset:1,quote:text[1]})));
+  assert.equal(issue?.code,'quote_range');assert.match(issue!.feedback,/surrogate pair/);
+  assert.equal(memories.list().length,0);
+  const corrected=fixtureMemoryResult(memories,result(a.id,{offset:0,quote:text}));
+  assert.equal(await input.validateOutput!(corrected),undefined);
+  return corrected;
+ }}});
+ t.after(()=>pipeline.close());
+ const job=await pipeline.run(pipeline.create({evidenceIds:[a.id]}).id);
+ assert.equal(job.status,'completed');assert.equal(job.memoryIds.length,1);
+ const [span]=memories.get(job.memoryIds[0]).evidence!;
+ assert.equal(span.quote,text);assert.equal(span.offset,0);assert.equal(span.length,text.length);
 });

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
-import { Indexer } from '../src/indexer.js';
+import { forOwnerRetrieval, Indexer } from '../src/indexer.js';
 import { decodeVector } from '../src/vector-codec.js';
 
 type EmbeddingRequest = { model: string; input: string };
@@ -116,6 +116,17 @@ test('hybrid search embeds the query and invokes both vector and lexical retriev
   assert.deepEqual(lexicalCalls, [[scope],[scope]]);
   assert.equal(calls.at(-1)?.body.input, 'needle');
   assert.equal(new Set(matches.map(record => record.id)).size, matches.length);
+});
+
+test('owner query vectors are not reused across embedding model changes',async t=>{
+  const {indexer,config,calls}=await fixture(t,()=>({body:{data:[{embedding:[1,0]}]}}));
+  const search=()=>indexer.search(forOwnerRetrieval({query:'generated model change'}));
+  const original=config.model;
+  await search();await search();
+  assert.deepEqual(calls.map(call=>call.body.model),[original]);
+  config.model='generated-replacement';
+  await search();
+  assert.deepEqual(calls.map(call=>call.body.model),[original,config.model]);
 });
 
 test('a lexical match deleted during the asynchronous query embedding is not returned',async t=>{

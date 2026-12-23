@@ -1,4 +1,5 @@
 import {StoreError} from '../evidence-store.js';
+import {readUtf16Range} from '../unicode-slice.js';
 import type {FastifyInstance} from 'fastify';
 import {z} from 'zod';
 import type {ContextReader} from '@mote/agent';
@@ -39,8 +40,9 @@ export function registerAgentViewRoutes(app:FastifyInstance,{archiveReader,diagn
     return {...page,items:page.items.flatMap(item=>{
       const artifact=typeof item.ref==='string'?evidenceReader.artifact(item.ref,range):undefined;
       if(!artifact)return [];
-      const text=artifact.text.slice(offset,offset+length);
-      return [{...item,text,textRange:{offset,total:artifact.text.length,nextOffset:offset+text.length<artifact.text.length?offset+text.length:null}}];
+      const rangeText=readUtf16Range(artifact.text,offset,length);
+      if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
+      return [{...item,...rangeText}];
     })};
   });
   app.post('/api/agent-view/startup',{bodyLimit:16384},async req=>{
@@ -57,7 +59,11 @@ export function registerAgentViewRoutes(app:FastifyInstance,{archiveReader,diagn
   app.get('/api/agent-view/evidence',async req=>{
     const {id,offset,length,...range}=z.object({...navigationScopeSchema.shape,id:z.string().min(1).max(1600),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(req.query);
     const records=await archiveReader.evidence({...range,ids:[id]});
-    return {items:records.map(record=>({...record,ocrText:record.ocrText.slice(offset,offset+length),textRange:{offset,total:record.ocrText.length,nextOffset:offset+length<record.ocrText.length?offset+length:null}}))};
+    return {items:records.map(record=>{
+      const rangeText=readUtf16Range(record.ocrText,offset,length);
+      if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
+      return {...record,ocrText:rangeText.text,textRange:rangeText.textRange};
+    })};
   });
   app.get('/api/agent-view/runs',async()=>{
     const snapshot=diagnostics.snapshot(),runs=new Map<string,{runId:string;at:string;type:string;firstSeq:number}>();

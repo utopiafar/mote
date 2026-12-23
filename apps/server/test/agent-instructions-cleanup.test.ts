@@ -328,3 +328,22 @@ test('localImageUnderstanding forwards requestLocale language to the local VLM w
  assert.deepEqual(receivedLanguages,['en']);
  assert.equal(output.text,'Generated English observation.');
 });
+
+test('memory quotes require whole Unicode scalars for explicit, unique and canonical matches',()=>{
+ const text='😀“🌱”😀',ranges=[{offset:0,length:text.length}];
+ const locate=(quote:string,offset?:number,allowed=ranges)=>locateMemoryQuote(text,quote,offset,quote.length,allowed);
+ const rejected=(match:ReturnType<typeof locate>,code:string)=>{
+  assert.ok('code' in match);assert.equal(match.code,code);
+ };
+ for(const start of [0,1,3,4]){
+  const half=text[start];
+  rejected(locate(half,start),'quote_range');
+  rejected(locate(half),'quote_range');
+ }
+ assert.deepEqual(locate('🌱'),{offset:3,length:2,quote:'🌱'});
+ assert.deepEqual(locate('😀',6),{offset:6,length:2,quote:'😀'});
+ assert.deepEqual(locate('"🌱"'),{offset:2,length:4,quote:'“🌱”'});
+ assert.deepEqual(locate('"🌱"',2),{offset:2,length:4,quote:'“🌱”'});
+ rejected(locate('😀'),'quote_ambiguous');
+ for(const offset of [3,undefined])rejected(locate('🌱',offset,[{offset:3,length:1}]),'quote_range');
+});
