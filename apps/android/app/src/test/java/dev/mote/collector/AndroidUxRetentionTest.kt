@@ -72,6 +72,47 @@ class AndroidUxRetentionTest {
         await("mounted $name") { activity.uxText("$name 1") != null && activity.uxPull().isEnabled }
     }
 
+    @Test fun foregroundStreamKeepsIdleTabsQuietAndFiltersPluginReads() {
+        val nav = "/api/nav-state"
+        val pages = "/api/ui/plugin-pages"
+        fun count(path: String) = fixture.requests.count { it == path }
+        fun totals() = listOf(nav, pages, AndroidUxFixture.FEED, "/api/events").map(::count)
+        val stream = java.util.concurrent.atomic.AtomicReference<java.io.OutputStream>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        fun send(domain: String) {
+            val body = JSONObject().put("revisions", JSONObject().put(domain, 2))
+                .put("domains", org.json.JSONArray().put(domain))
+            stream.get().apply { write("event: revision\ndata: $body\n\n".toByteArray()); flush() }
+        }
+        try {
+            // The fixture starts with a non-streaming proxy. Reconnect without
+            // changing counters so the initial reconciliation is observable.
+            await("boot index") { count(pages) > 0 }
+            val boot = count(pages)
+            fixture.onEvents = { socket ->
+                val output = socket.getOutputStream()
+                output.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".toByteArray())
+                output.write("event: ready\ndata: {\"revisions\":{\"nav\":1,\"assistant-followup\":1,\"plugin-builds\":1}}\n\n".toByteArray())
+                output.flush()
+                stream.set(output)
+                check(release.await(20, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            await("stream recovery") { stream.get() != null && count(pages) > boot && count(AndroidUxFixture.FEED) >= 2 }
+            val idle = totals()
+            main.idleFor(Duration.ofMinutes(5))
+            send("assistant-followup")
+            await("follow-up only") { count(AndroidUxFixture.FEED) == idle[2] + 1 }
+            assertEquals(idle.toMutableList().apply { set(2, idle[2] + 1) }, totals())
+            send("nav")
+            await("navigation hint") { count(nav) == idle[0] + 1 }
+            send("plugin-builds")
+            await("only the plugin hint reloads the index") { count(pages) == idle[1] + 1 && count(nav) == idle[0] + 2 }
+            assertEquals(idle[3], count("/api/events"))
+        } finally {
+            release.countDown()
+        }
+    }
+
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test fun narrowBannerWrapsAndSearchFieldHasPanelInsets() {
         val message = "A pending task needs more information. ".repeat(4)

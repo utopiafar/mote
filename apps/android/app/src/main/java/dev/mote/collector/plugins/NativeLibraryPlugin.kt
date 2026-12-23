@@ -277,6 +277,8 @@ internal class LibrarySourceBar(
     private var accessGeneration: Pair<String, Long>? = null
     private var lastReadAt: Long? = null
     private var sourceRevision: String? = null
+    private var refreshPending = false
+    private val contactDeadline = Runnable { connectionsChanged() }
     private var active = false
     private var loadingSources = false
     private var face: LibraryCaptureFace? = null
@@ -313,14 +315,21 @@ internal class LibrarySourceBar(
         render()
     }
 
-    fun resume() { active = true; refresh() }
+    fun resume() { active = true; refresh(force = refreshPending) }
     fun pause() { active = false }
-    fun close() { pause(); task.close() }
+    fun close() { pause(); removeCallbacks(contactDeadline); task.close() }
 
-    fun sourcesRevision(revision: String) {
+    fun connectionsChanged() {
+        refreshPending = true
+        if (active && !task.busy) refresh(force = true)
+    }
+
+    fun sourcesRevision(revision: String, online: Boolean = false) {
         val previous = sourceRevision
         sourceRevision = revision
-        refresh(force = previous != null && previous != revision)
+        // Live connection hints already cover source writes. Unrelated badge
+        // updates must not restart the devices and sources fallback.
+        if (!online) refresh(force = previous != null && previous != revision)
     }
 
     fun refresh(force: Boolean = false) {
@@ -340,6 +349,7 @@ internal class LibrarySourceBar(
         if (task.busy) return
         val now = SystemClock.elapsedRealtime()
         if (!force && lastReadAt?.let { now - it < 30_000 } == true) return
+        refreshPending = false
         val prior = lastReadAt
         lastReadAt = now
         status.removeAllViews()
@@ -354,13 +364,16 @@ internal class LibrarySourceBar(
             val services = read("/api/sources").mapCatching(SourceProviderPlugin::libraryServices)
             val devices = runCatching { SourceProviderPlugin.libraryDevices(reports.getOrNull(), connections.getOrNull(), settings.deviceId) }
             val failures = listOf(reports, connections, services, devices).mapNotNull { it.exceptionOrNull() }
-            (devices.getOrDefault(emptyList()) + services.getOrDefault(emptyList())) to failures
+            Triple(devices.getOrDefault(emptyList()) + services.getOrDefault(emptyList()), failures, reports.getOrNull()?.optLong("nextRefreshAt"))
         }) { result ->
             loadingSources = false
             if (!active) { lastReadAt = null; return@start }
             val current = CentralAccess.resolve(activity)
             if (accessGeneration != identity || identity != (current.server to current.generation)) { refresh(); return@start }
-            val (values, errors) = result.getOrElse { emptyList<LibrarySourceChoice>() to listOf(it) }
+            val (values, errors, deadline) = result.getOrElse { Triple(emptyList<LibrarySourceChoice>(), listOf(it), null) }
+            removeCallbacks(contactDeadline)
+            if (deadline != null && deadline > 0L) postDelayed(contactDeadline, (deadline - System.currentTimeMillis()).coerceAtLeast(1_000L))
+            if (refreshPending) post { if (active && refreshPending) refresh(force = true) }
             centralChoices = values
             if (errors.isEmpty() && selected !in values.map { it.filter } && (selected is LibrarySourceFilter.Device || selected is LibrarySourceFilter.Service)) {
                 select(LibrarySourceFilter.All)

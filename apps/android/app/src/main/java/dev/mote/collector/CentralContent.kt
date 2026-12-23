@@ -217,6 +217,40 @@ internal class CentralContent(
     private var downloadPath: String? = null
     private var downloadOrigin: String? = null
     private var downloadGeneration = -1L
+    internal var assistantUpdates: ((ProjectionUpdate) -> Unit)? = null
+    private val updates = ForegroundEvents(::onProjection)
+    internal val eventsOnline get() = updates.online
+    private val refreshProjection = object : Runnable {
+        override fun run() {
+            if (!resumed || client == null) return
+            if (isWorking) { handler.postDelayed(this, 250); return }
+            when (page) {
+                "plugins", "extensions" -> screens?.resume()
+                "ask" -> screens?.manualRefresh()
+                "activity" -> screens?.pollWorkActivity()
+                "memories" -> screens?.pollMemoryTopics()
+                "insights" -> screens?.pollInsight()
+            }
+        }
+    }
+    private fun onProjection(update: ProjectionUpdate) {
+        if (!resumed || client == null) return
+        assistantUpdates?.invoke(update)
+        val affected = when (page) {
+            "plugins", "extensions" -> update.affects("plugin-builds")
+            "ask" -> update.affects("query", "ideas-started", "actions")
+            "activity" -> update.affects("operations", "query", "assistant", "owner-questions", "memory-results", "library", "actions")
+            "memories" -> update.affects("memory-results", "operations", "library")
+            "insights" -> update.affects("operations", "library", "assistant")
+            else -> return
+        }
+        if (update.online && page != "insights" && page != "ask") handler.removeCallbacks(refreshRun)
+        if (affected || !update.online && page != "ask") {
+            handler.removeCallbacks(refreshProjection)
+            handler.post(refreshProjection)
+        }
+    }
+
     private val refreshRun = Runnable { if (resumed) when (page) { "ask" -> screens?.pollAsk(); "activity" -> screens?.pollWorkActivity(); "memories" -> screens?.pollMemoryTopics(); "insights" -> screens?.pollInsight() } }
     // Work and discovery polling belongs to the plugin: only a visible page
     // keeps a refresh armed, and leaving either page cancels it.
@@ -347,6 +381,8 @@ internal class CentralContent(
     }
 
     private fun dropPrivateContent() {
+        updates.close()
+        handler.removeCallbacks(refreshProjection)
         revision++
         pending.clear()
         cancelRefresh()
@@ -402,7 +438,11 @@ internal class CentralContent(
                 val requested = (page == "activity" && activity.intent.hasExtra("workId")) ||
                     (page == "ask" && activity.intent.hasExtra("conversationId"))
                 if (changed || requested) applyAccess(selected)
-                else if (returning) pluginView?.resume()
+                else if (returning) {
+                    updates.observe(selected)
+                    pluginView?.resume()
+                    if (page == "activity" || page == "memories") handler.post(refreshProjection)
+                }
             }.onFailure {
                 AssistantPlugin.observeAccess(this, null)
                 dropPrivateContent()
@@ -433,6 +473,7 @@ internal class CentralContent(
 
     private fun applyAccess(selected: CentralAccess.Selection) {
         if (selected.generation < accessGeneration) return
+        if (resumed) updates.observe(selected)
         AssistantPlugin.observeAccess(this, selected)
         connectionStamp = Settings(this).connectionGeneration()
         val web = webAccess(selected)
@@ -491,6 +532,8 @@ internal class CentralContent(
         if (!resumed) return
         screens?.rememberAskScroll()
         resumed = false
+        updates.close()
+        handler.removeCallbacks(refreshProjection)
         foregroundRevision++
         accessReady = false
         pending.clear()
@@ -648,6 +691,7 @@ internal class CentralContent(
         cancelAdvancedWeb()
         if (remember && next != page) pageHistory.add(page)
         insightMoreAction = null
+        handler.removeCallbacks(refreshProjection)
         page = next; revision++; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshRun); disposePluginView(); screens?.close(); body.removeAllViews();body.visibility=View.VISIBLE; composer.removeAllViews(); composer.visibility = View.GONE
         localChatOrigin = null
         if (next != "ask") speechText = null
@@ -948,7 +992,7 @@ internal class CentralContent(
         linkNotice = MoteI18n.text(key)
         notice(linkNotice!!)
     }
-    internal fun enterDetail() { cancelRefresh(); cancelAdvancedWeb(); clearAssistantTabAction(); backButton.visibility = View.VISIBLE; revision++; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshRun); composer.removeAllViews(); composer.visibility = View.GONE }
+    internal fun enterDetail() { handler.removeCallbacks(refreshProjection); cancelRefresh(); cancelAdvancedWeb(); clearAssistantTabAction(); backButton.visibility = View.VISIBLE; revision++; pending.clear(); workPolling.stop(); handler.removeCallbacks(refreshRun); composer.removeAllViews(); composer.visibility = View.GONE }
     internal fun requestFailure(error: Throwable, generation: Long = accessGeneration) {
         val offline = page == "ask" && networkFailure(error)
         // The composer's own notice already says what happened; a raw transport
@@ -984,9 +1028,9 @@ internal class CentralContent(
         }
     }
     internal fun scheduleAskPoll(delay: Long = 1500) { handler.removeCallbacks(refreshRun); if (resumed && page == "ask") handler.postDelayed(refreshRun, delay) }
-    internal fun scheduleMemoryTopicsPoll() { handler.removeCallbacks(refreshRun); if (resumed && page == "memories") handler.postDelayed(refreshRun, 5000) }
-    internal fun scheduleActivityPoll(delay: Long = 3000) { workPolling.rearm(delay) }
-    internal fun scheduleInsightPoll(delay: Long = 5000) { workPolling.rearm(delay) }
+    internal fun scheduleMemoryTopicsPoll() { handler.removeCallbacks(refreshRun); if (resumed && !eventsOnline && page == "memories") handler.postDelayed(refreshRun, 5000) }
+    internal fun scheduleActivityPoll(delay: Long = 3000) { if (!eventsOnline) workPolling.rearm(delay) }
+    internal fun scheduleInsightPoll(delay: Long = 5000) { if (!eventsOnline || delay < 5000) workPolling.rearm(delay) }
     private data class WorkValue<T>(val value: T, val generation: Long)
     internal fun <T> work(label: String, job: (UiTask.Progress) -> T, done: (T) -> Unit) = work(label, job, false, done)
     private fun <T> work(label: String, job: (UiTask.Progress) -> T, allowSessionChange: Boolean, done: (T) -> Unit) {

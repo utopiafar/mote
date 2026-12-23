@@ -108,6 +108,25 @@ class MainActivity : MoteActivity() {
     private var selectedTabId = MoteNavigation.initialTabId()
     private val badgeGate = TabReadGate(steadyMs = 30_000, maxBackoffMs = 120_000)
     private var badgeLoading = false
+    private var badgeRequested = false
+    private var badgeRetry = false
+    private var pagesRevision: String? = null
+    private var pagesRequested = false
+    private val badgeDeadline = Runnable { refreshBadges(force = true) }
+    private val badgeEvents = ForegroundEvents { update ->
+        if (update.affects("plugin-builds")) pagesRequested = true
+        if (update.affects("connections")) libraryView?.connectionsChanged()
+        if (currentPage == Page.SERVICES && update.affects("connections", "plugin-builds")) {
+            servicesSection?.load()
+        }
+        // Hidden sibling tabs retain their views but remember missed hints.
+        tabCentrals.forEach { (page, central) ->
+            if (page != currentPage) central.assistantUpdates?.invoke(update)
+        }
+        if (update.affects("nav", "assistant", "library", "ideas-base", "owner-questions", "memory-results", "connections", "plugin-builds")) {
+            refreshBadges(force = true)
+        }
+    }
     private val tabCentrals = linkedMapOf<Page, CentralContent>()
     private val tabCentralStates = mutableMapOf<Page, Bundle>()
     private var localBadgeObserver: (() -> Unit)? = null
@@ -480,12 +499,13 @@ class MainActivity : MoteActivity() {
     }
 
     /**
-     * NV2 badges share the tab read cadence. A 403 stops reads until the session or
+     * NV2 reads on push, resume and snooze expiry. The gate bounds offline
+     * recovery and local session checks. A 403 stops reads until the session or
      * authorization generation changes; any other failure keeps the last rendered
      * values, so an offline phone still shows the previous counts.
      */
     private fun refreshBadges(force: Boolean = false) {
-        if (!::tabBar.isInitialized || !::settings.isInitialized || isFinishing || isDestroyed) return
+        if (!resumed || !::tabBar.isInitialized || !::settings.isInitialized || isFinishing || isDestroyed) return
         val now = SystemClock.elapsedRealtime()
         if (!force && !badgeGate.due(now)) return
         val selection = runCatching { CentralAccess.resolve(this) }.getOrNull()
@@ -493,8 +513,12 @@ class MainActivity : MoteActivity() {
         centralContent?.discardStaleAccess(selection)
         activityContent?.discardStaleAccess(selection)
         tabCentrals.values.forEach { it.discardStaleAccess(selection) }
+        badgeEvents.observe(selection)
         val client = selection?.client
         if (client == null) {
+            handler.removeCallbacks(badgeDeadline)
+            pagesRevision = null
+            badgeGate.invalidate()
             if (pluginPagesSnapshot != null) {
                 pluginPagesSnapshot = null
                 pluginPagesOrigin = ""
@@ -504,24 +528,52 @@ class MainActivity : MoteActivity() {
             badgeGate.failure(now, null)
             return
         }
-        badgeGate.adopt(selection.generation, selection.server)
+        val changed = badgeGate.adopt(selection.generation, selection.server)
+        if (changed) {
+            pagesRevision = null
+            pluginPagesSnapshot = null
+            handler.removeCallbacks(badgeDeadline)
+        }
+        if (badgeLoading) {
+            if (force || changed) badgeRequested = true
+            return
+        }
         if (force) badgeGate.wake()
         val at = SystemClock.elapsedRealtime()
-        if (badgeLoading || !badgeGate.due(at)) return
+        if (!badgeGate.due(at)) return
+        if (!force && !changed && badgeEvents.online && !badgeRetry) {
+            badgeGate.success(at) // still the same local credential, no HTTP needed
+            return
+        }
+        badgeRequested = false
         badgeLoading = true
         val stamp = badgeGate.begin(at)
+        val knownPages = if (pagesRequested) null else pagesRevision
+        pagesRequested = false
         statusExecutor.execute {
             val result = runCatching { client.get("/api/nav-state") }
-            val pagesResult = runCatching { CentralPluginPagesSnapshot.parse(client.get("/api/ui/plugin-pages")) }.getOrNull()
+            val plugins = result.getOrNull()?.optJSONObject("revisions")?.optString("plugins")
+            val needPages = result.isSuccess && (knownPages == null || plugins != knownPages)
+            val pagesResult = if (needPages) runCatching { CentralPluginPagesSnapshot.parse(client.get("/api/ui/plugin-pages")) }.getOrNull() else null
             handler.post {
                 badgeLoading = false
-                if (isDestroyed || isFinishing) return@post
-                if (!badgeGate.current(stamp)) { refreshBadges(); return@post }
+                if (!resumed || isDestroyed || isFinishing) return@post
+                if (!badgeGate.current(stamp)) { refreshBadges(force = true); return@post }
                 val end = SystemClock.elapsedRealtime()
                 result.onSuccess { state ->
                     badgeGate.success(end)
+                    badgeRetry = false
+                    // A missing plugin endpoint must not start a second nav loop.
+                    // Retry it on the next index change or reconnect.
+                    if (needPages) pagesRevision = plugins
+                    handler.removeCallbacks(badgeDeadline)
+                    val deadline = state.optLong("nextRefreshAt", 0L)
+                    if (deadline > 0L) {
+                        val delay = deadline - System.currentTimeMillis()
+                        handler.postDelayed(badgeDeadline, if (delay > 0L) delay else 1_000L)
+                    }
                     if (badgeGate.current(stamp)) {
-                        if (pagesResult != null) {
+                        if (needPages) {
                             pluginPagesSnapshot = pagesResult
                             pluginPagesOrigin = selection.server
                             pluginPagesGeneration = selection.generation
@@ -534,13 +586,16 @@ class MainActivity : MoteActivity() {
                             val cards = revisions.optString("cards")
                             tabCentrals[Page.FEED]?.assistantRevisionChanged?.invoke(cards to null)
                             tabCentrals[Page.IDEAS]?.assistantRevisionChanged?.invoke(cards to navBadges.ideas)
-                            libraryView?.centralRevisions(revisions.optString("library"), revisions.optString("sources"))
+                            libraryView?.centralRevisions(revisions.optString("library"), revisions.optString("sources"), badgeEvents.online)
                         }
                     }
                 }.onFailure { error ->
+                    badgeRetry = true
+                    if (knownPages == null) pagesRequested = true
                     badgeGate.failure(end, (error as? CentralFailure)?.status)
                     navBadges = NavBadgeRules.keep(navBadges)
                 }
+                if (badgeRequested) refreshBadges(force = true)
             }
         }
     }
@@ -2522,9 +2577,16 @@ class MainActivity : MoteActivity() {
     }
     override fun onPause() {
         resumed = false
+        badgeEvents.close()
+        badgeGate.wake()
+        handler.removeCallbacks(badgeDeadline)
         centralContent?.pause()
         activityContent?.pause()
-        tabCentrals.values.forEach { it.pause() }
+        tabCentrals.values.forEach {
+            it.pause()
+            // A background gap can miss follow-up-only writes (no cards badge).
+            it.assistantUpdates?.invoke(ProjectionUpdate(false))
+        }
         libraryView?.pause()
         (pages[currentPage] as? MotePullToRefreshLayout)?.reset()
         localStateJob?.cancel(); localStateJob = null
@@ -2645,8 +2707,7 @@ class MainActivity : MoteActivity() {
             if (resumed && currentPage == Page.IDEAS) {
                 navBadges = navBadges.copy(ideas = count)
                 renderBadges()
-                badgeGate.wake()
-                refreshBadges()
+                refreshBadges(force = true)
             }
         }
         tabCentrals[page] = central

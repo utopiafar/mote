@@ -127,6 +127,7 @@ class NativeAskHostTest {
         val incoming = ByteArray(size).also(input::readFully)
         requests += method to path
         val body = when (path) {
+            "/api/events" -> JSONObject() // Non-streaming response exercises the existing fallback.
             "/api/conversations/main" -> JSONObject().put("id", conversation)
             "/api/conversations/messages" -> {
                 assertEquals("POST", method)

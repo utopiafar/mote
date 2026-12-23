@@ -123,6 +123,7 @@ class AssistantHostTest {
             requests += path to body
             val result = synchronized(this) {
                 when {
+                    path == "/api/events" -> JSONObject() // Simulate a proxy without SSE.
                     path == "/api/assistant-cards" -> {
                         val kinds = query.getValue("kinds").split(',')
                         val matching = if (withdrawn) emptyList() else cards.filter { it.getString("kind") in kinds }

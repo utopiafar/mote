@@ -208,8 +208,9 @@ internal class LibraryCaptureView(
         }
     }
     fun updateSourceStatus() { sourceBar.updatePhone() }
-    fun centralRevisions(library: String, sources: String) {
-        sourceBar.sourcesRevision(sources)
+    fun connectionsChanged() { sourceBar.connectionsChanged() }
+    fun centralRevisions(library: String, sources: String, online: Boolean) {
+        sourceBar.sourcesRevision(sources, online)
         val previous = libraryRevision
         libraryRevision = library
         if (previous != null && previous != library && selectedSource != LibrarySourceFilter.Phone) {

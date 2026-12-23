@@ -113,7 +113,7 @@ class CentralProducerContractTest : GeneratedSyncStores() {
         assertEquals(current.getInt("memoryConcurrency"), saved.getInt("memoryConcurrency"))
     }
 
-    @Test fun syncDiscoveryRequiresOwnerAndDoesNotAdvertiseLoopback() {
+    @Test fun syncDiscoveryAllowsCollectorsButProjectionEventsRemainOwnerOnly() {
         val discovery = checkNotNull(EndpointRouter.discoverEndpoints(origin, owner))
         assertTrue(discovery.serverVersion.isNotBlank())
         assertTrue(discovery.lanUrls.isEmpty())
@@ -121,15 +121,21 @@ class CentralProducerContractTest : GeneratedSyncStores() {
         var rejected = false
         try {
             HttpJson.onUnauthorized = { _, _ -> rejected = true }
-            assertNull(EndpointRouter.discoverEndpoints(origin, collector))
+            // A paired collector may discover sync routes and upload its own
+            // records. It cannot read the owner's foreground projections.
+            assertEquals(discovery, EndpointRouter.discoverEndpoints(origin, collector))
+            SyncHttpClient.newCall("GET", "$origin/api/events", mapOf("Authorization" to "Bearer $collector")).execute().use {
+                assertEquals(403, it.code)
+            }
             val sync = SyncBatchClient()
             val head = SyncHttpClient.head("$origin/api/sync/blobs/${"0".repeat(64)}",
                 mapOf("Authorization" to "Bearer $collector"))
-            assertEquals(403, head.first)
-            assertFalse("A HEAD scope denial without a response body must not sign out", rejected)
+            assertEquals(404, head.first)
+            assertFalse("An unknown blob must not sign out an active collector", rejected)
             val id = UUID.randomUUID().toString()
             val data = JSONObject().put("id", id).put("kind", "capture").put("source", "note")
-                .put("deviceId", device).put("capturedAt", java.time.Instant.now().toString())
+                .put("deviceId", "generated-other-phone").put("deviceName", "Generated other phone")
+                .put("capturedAt", java.time.Instant.now().toString()).put("durationMs", 0)
                 .put("platform", "android").put("ocrText", "Generated scope probe").put("privacy",JSONObject().put("excluded",false))
             val denied = assertThrows(SyncHttpFailure::class.java) {
                 sync.postBatch(origin, collector, listOf(SyncQueueItem(id, "capture", data.toString())))
@@ -137,7 +143,7 @@ class CentralProducerContractTest : GeneratedSyncStores() {
             assertEquals(403, denied.status)
             assertEquals("connection_scope_denied", denied.code)
             assertFalse(credentialRejected(denied.status,denied.code))
-            assertFalse("Discovery, blob and batch scope denials must preserve an active collector", rejected)
+            assertFalse("Discovery, missing blobs and scope denials must preserve an active collector", rejected)
         } finally { HttpJson.onUnauthorized = previous }
     }
 
