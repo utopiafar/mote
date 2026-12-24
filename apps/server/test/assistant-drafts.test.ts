@@ -39,7 +39,7 @@ test('a model draft can be previewed without creating a task and unoffered comma
   assert.deepEqual(draft.scope,{kind:'all'});
   assert.deepEqual(draft.capabilities,['assistant.task.start','assistant.task.preview']);
   assert.match(draft.requestId,/^[0-9a-f-]{36}$/);
-  assert.equal(f.store.db.prepare('SELECT count(*) AS count FROM task_records').get().count,0);
+  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records')).count,0);
 
   const command={conversationId:body.conversationId,turnId:body.turnId,requestId:draft.requestId,expectedRevision:1,
     capability:'assistant.task.preview',goal:draft.goal,scope:draft.scope};
@@ -48,26 +48,26 @@ test('a model draft can be previewed without creating a task and unoffered comma
   assert.deepEqual((await f.post(command)).json(),first.json(),'a retried command keeps the same request identity');
   // A saved preview-only draft is still a valid capability subset. An owner
   // cannot add start to that stored command merely by changing the request.
-  f.store.db.prepare("UPDATE conversation_turns SET json=json_set(json,'$.result.draft.capabilities',json('[\"assistant.task.preview\"]')) WHERE id=?").run(body.turnId);
+  await f.store.db.run("UPDATE conversation_turns SET json=jsonb_set(json,'{result,draft,capabilities}','[\"assistant.task.preview\"]'::jsonb) WHERE id=$1", [body.turnId]);
   assert.equal((await f.post({...command,capability:'assistant.task.start'})).statusCode,403,'an unoffered capability is rejected');
   assert.equal((await f.post({...command,capability:'assistant.task.send'})).statusCode,400,'unknown capabilities are not wire commands');
   assert.equal((await f.post({...command,scope:{kind:'all',after:'2026-01-01T00:00:00Z'}})).statusCode,409,'scope cannot be widened');
   assert.equal((await f.post({...command,expectedRevision:3})).statusCode,409,'a stale draft version is rejected');
   assert.equal((await f.post({...command,goal:'Generated changed goal'})).statusCode,409,'an unchanged version cannot silently change its goal');
   assert.equal((await f.post({...command,requestId:randomUUID()})).statusCode,409,'an unchanged draft keeps its request identity');
-  assert.equal(f.store.db.prepare('SELECT count(*) AS count FROM task_records').get().count,0,'K5 preview has no task side effect');
+  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records')).count,0,'K5 preview has no task side effect');
 });
 
 test('a source-only conversation keeps its source reader grant on the offered draft without creating a task',async t=>{
   const f=await fixture(t);
-  f.sources.register({id:'generated-selected-source',name:'Generated selected source',kind:'custom',deviceId:'generated-device',platform:'import'});
-  const id=f.conversations.main().id;
+  await f.sources.register({id:'generated-selected-source',name:'Generated selected source',kind:'custom',deviceId:'generated-device',platform:'import'});
+  const id=(await f.conversations.main()).id;
   const admitted=await f.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{conversationId:id,clientRequestId:randomUUID(),question:'Generated source-only draft',scope:{kind:'selection',sourceIds:['generated-selected-source']}}});assert.equal(admitted.statusCode,202,admitted.body);
   let message:any;const deadline=Date.now()+10000;
-  do{message=f.conversations.message(admitted.json().id);if(['completed','failed'].includes(message.status))break;await new Promise(resolve=>setTimeout(resolve,10));}while(Date.now()<deadline);
+  do{message=await f.conversations.message(admitted.json().id);if(['completed','failed'].includes(message.status))break;await new Promise(resolve=>setTimeout(resolve,10));}while(Date.now()<deadline);
   assert.equal(message.status,'completed',JSON.stringify(message));
   assert.deepEqual(message.result.draft.scope,{kind:'selection',sourceIds:['generated-selected-source']});
-  assert.equal(f.store.db.prepare('SELECT count(*) AS count FROM task_records').get().count,0);
+  assert.equal((await f.store.db.get('SELECT count(*) AS count FROM task_records')).count,0);
 });
 
 test('an explicit edit starts a distinct immutable task and retries keep their identity',async t=>{
@@ -98,7 +98,7 @@ test('an explicit edit starts a distinct immutable task and retries keep their i
   const path=`/api/conversations/${body.conversationId}/messages/${body.turnId}/assistant-tasks?`+new URLSearchParams({scope:JSON.stringify(draft.scope)});
   const saved=await f.app.inject({url:path,headers});assert.equal(saved.statusCode,200,saved.body);
   assert.deepEqual(saved.json().items.map((item:any)=>[item.expectedRevision,item.task.goal]),[[1,'Generated follow-up'],[2,'Generated edited goal'],[3,'Generated second edit'],[4,'Generated follow-up']]);
-  assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM task_records WHERE kind='assistant.task'").get().count,4);
+  assert.equal((await f.store.db.get("SELECT count(*) AS count FROM task_records WHERE kind='assistant.task'")).count,4);
 });
 
 test('selected-evidence drafts keep their exact source scope and fail after evidence deletion',async t=>{
@@ -123,7 +123,7 @@ test('selected-evidence drafts keep their exact source scope and fail after evid
 });
 
 test('a retired note stays in dialogue lineage but never becomes a read grant for a later task',async t=>{
-  const id=randomUUID(),readIds=[id],f=await fixture(t,{readIds}),conversationId=f.conversations.main().id;
+  const id=randomUUID(),readIds=[id],f=await fixture(t,{readIds}),conversationId=(await f.conversations.main()).id;
   await f.store.ingest({id,deviceId:'generated-device',deviceName:'Generated device',platform:'import',source:'note',
     capturedAt:'2026-11-01T00:00:00Z',durationMs:0,ocrText:'Generated retired note'});
   const ask=async(question:string)=>{
@@ -131,10 +131,10 @@ test('a retired note stays in dialogue lineage but never becomes a read grant fo
       payload:{conversationId,clientRequestId:randomUUID(),question,scope:{kind:'all'}}});
     assert.equal(accepted.statusCode,202,accepted.body);
     const turnId=accepted.json().id,deadline=Date.now()+10000;
-    let turn=f.conversations.message(turnId);
+    let turn=await f.conversations.message(turnId);
     while(!['completed','failed'].includes(turn.status)&&Date.now()<deadline){
       await new Promise(resolve=>setTimeout(resolve,10));
-      turn=f.conversations.message(turnId);
+      turn=await f.conversations.message(turnId);
     }
     assert.equal(turn.status,'completed',JSON.stringify(turn.error));
     assert.ok(turn.result?.evidenceDependencies?.ids.includes(id));
@@ -155,19 +155,19 @@ test('a retired note stays in dialogue lineage but never becomes a read grant fo
   const ambiguous=await ask('No proof that the deletion preceded this run');
   const unproven=await ask('Prepare another independent checklist');
   const fresh=await ask('Prepare an unrelated checklist');
-  f.store.db.prepare("UPDATE query_runs SET json=json_set(json,'$.evidenceRevision',0) WHERE id=?").run(ambiguous.turnId);
+  await f.store.db.run("UPDATE query_runs SET json=jsonb_set(json,'{evidenceRevision}',to_jsonb(0)) WHERE id=$1", [ambiguous.turnId]);
   assert.equal((await f.post(ambiguous)).statusCode,409,'overlap alone cannot prove a history-only read');
-  f.store.db.prepare('DELETE FROM conversation_retired_turn_roots WHERE turn_id=? AND evidence_id=?').run(unproven.turnId,id);
+  await f.store.db.run('DELETE FROM conversation_retired_turn_roots WHERE turn_id=$1 AND evidence_id=$2', [unproven.turnId,id]);
   assert.equal((await f.post(unproven)).statusCode,409,'a global retired root alone is insufficient');
   const started=await f.post(fresh);
   assert.equal(started.statusCode,200,started.body);
   const taskId=started.json().taskId;
-  assert.equal((await f.post(fresh)).json().taskId,taskId);
-  const link=f.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=?");
-  assert.equal(link.get(taskId,id),undefined);
-  assert.ok(link.get(taskId,liveId),'the live evidence is still pinned to the task');
-  assert.equal(f.conversations.referenceAvailability(conversationId,id).available,false);
-  f.store.invalidateConversationAnswers([id],true);
-  assert.ok(f.conversations.message(fresh.turnId).evidenceDeleted);
+  const replay=await f.post(fresh);assert.equal(replay.statusCode,200,replay.body);assert.equal(replay.json().taskId,taskId);
+  const link=(target:string)=>f.store.db.get("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=$1 AND target_id=$2",[taskId,target]);
+  assert.equal(await link(id),undefined);
+  assert.ok(await link(liveId),'the live evidence is still pinned to the task');
+  assert.equal((await f.conversations.referenceAvailability(conversationId,id)).available,false);
+  await f.store.invalidateConversationAnswers([id],true);
+  assert.ok((await f.conversations.message(fresh.turnId)).evidenceDeleted);
   assert.ok([404,409].includes((await f.post(fresh)).statusCode));
 });
