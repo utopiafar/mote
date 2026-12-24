@@ -940,17 +940,17 @@ export class EvidenceStore {
   async stats(options?:{maxAgeMs?:number}){
     const counts=await this.db.get<{captures:number;imageCaptures:number;activityEvents:number;mediaEvents:number;first:Date|null;last:Date|null;
       blobs:number;imageBytes:number;fileBytes:number;assetBytes:number;indexing:{status:string;count:number}[]}>(`
-      WITH captures AS MATERIALIZED (SELECT occurred_at,asset_hash,capture_source,index_status FROM items
+      WITH visible_items AS MATERIALIZED (SELECT occurred_at,asset_hash,capture_source,index_status FROM items
         WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded),
-      images AS (SELECT bytes FROM assets WHERE hash IN (SELECT asset_hash FROM captures))
+      images AS (SELECT bytes FROM assets WHERE hash IN (SELECT asset_hash FROM visible_items))
       SELECT count(*) captures,count(*) FILTER(WHERE asset_hash IS NOT NULL) "imageCaptures",
         count(*) FILTER(WHERE capture_source='activity') "activityEvents",count(*) FILTER(WHERE capture_source='media') "mediaEvents",
         min(occurred_at) first,max(occurred_at) last,(SELECT count(*) FROM images) blobs,
         (SELECT coalesce(sum(bytes),0)::bigint FROM images) "imageBytes",
         (SELECT coalesce(sum(bytes),0)::bigint FROM assets WHERE hash IN (SELECT asset_hash FROM items WHERE kind='archived_file')) "fileBytes",
         (SELECT coalesce(sum(bytes),0)::bigint FROM assets) "assetBytes",
-        coalesce((SELECT jsonb_agg(idx) FROM (SELECT index_status status,count(*) count FROM captures GROUP BY index_status) idx),'[]') indexing
-      FROM captures`);
+        coalesce((SELECT jsonb_agg(idx) FROM (SELECT index_status status,count(*) count FROM visible_items GROUP BY index_status) idx),'[]') indexing
+      FROM visible_items`);
     const physical=await this.db.get<{value:string}>("SELECT value FROM runtime_state WHERE key='physical-storage-snapshot'");
     const snapshot:{bytes:number;asOf:string|null}=physical?JSON.parse(physical.value):{bytes:0,asOf:null};
     const {first,last,...totals}=counts!;

@@ -40,17 +40,21 @@ export async function onAssistantCardFeedbackInserted(db:PgDatabase,cardId:strin
 
 /** The version owning a link, the current head, and private corrections
  * have different lifetimes. A withdrawn old version cannot hide its successor. */
-export async function retireCardEvidence(db:PgDatabase,ids:readonly string[],sources:readonly string[],erase:boolean){
+export async function retireCardEvidence(db:PgDatabase,ids:readonly string[],sources:readonly string[],erase:boolean,remindersOnly=false){
  if(!ids.length&&!sources.length)return [];
  return db.transaction(async tx=>{
   const versions=await tx.all<{card_id:string;version:string}>(`UPDATE assistant_card_versions v
     SET stale=true,private_json=CASE WHEN $3 THEN NULL ELSE private_json END
-    WHERE (NOT v.stale OR ($3 AND v.private_json IS NOT NULL)) AND EXISTS(
+    WHERE (NOT v.stale OR ($3 AND v.private_json IS NOT NULL))
+    AND (NOT $4 OR (v.private_json IS NOT NULL AND EXISTS(
+      SELECT 1 FROM assistant_cards c WHERE c.id=v.card_id AND c.current_version=v.version AND c.state='open'
+      AND (c.kind IN ('question','reminder') OR v.private_json->>'reminderReason' IS NOT NULL))))
+    AND EXISTS(
       SELECT 1 FROM evidence_links e WHERE e.owner_type='assistant_card' AND e.owner_id=v.card_id
       AND ((e.target_type IN ('item','capture') AND e.role='evidence:'||v.version AND e.target_id=ANY($1))
         OR (e.target_type='source' AND e.role='context:'||v.version AND e.target_id=ANY($2))))
-    RETURNING card_id,version`,[ids,sources,erase]);
-  const feedback=await tx.all<{card_id:string}>(`UPDATE assistant_card_feedback
+    RETURNING card_id,version`,[ids,sources,erase,remindersOnly]);
+  const feedback=remindersOnly?[]:await tx.all<{card_id:string}>(`UPDATE assistant_card_feedback
     SET stale=true,private_json=CASE WHEN $3 THEN NULL ELSE private_json END
     WHERE (NOT stale OR ($3 AND private_json IS NOT NULL)) AND seq IN (
       SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1)

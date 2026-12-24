@@ -1,3 +1,4 @@
+import {assertNativeSearchIndexes,checkOldEpochRefusal} from './helpers/pg-catalog.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -8,7 +9,7 @@ import { buildApp } from '../src/app.js';
 import type { ConfigurationPlatformOptions } from '../src/config.js';
 import { EvidenceStore as Store } from '../src/evidence-store.js';
 import { materialId } from '../src/materials.js';
-import { RETIRED_U4_1_TABLES, RETIRED_U4_2_TABLES } from '../src/unified-storage.js';
+import { RETIRED_U4_1_TABLES, RETIRED_U4_2_TABLES } from './fixtures/retired-tables.js';
 
 const inactive = {
   configured: false,
@@ -54,27 +55,17 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
   // 1. All 14 U4-2 + 8 U4-1 retired tables are absent on a fresh vault.
   for (const retired of [...RETIRED_U4_1_TABLES, ...RETIRED_U4_2_TABLES]) {
     assert.equal(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(retired),
+      await db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname=$1", [retired]),
       undefined,
       `retired table ${retired} must not exist`,
     );
   }
-  const triggers = (
-    db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name").all() as { name: string }[]
-  ).map(r => r.name);
-  assert.deepEqual(triggers, [
-    'items_v2_fts_ad',
-    'items_v2_fts_ai',
-    'items_v2_fts_au',
-    'memories_fts_unified_delete',
-    'memories_fts_unified_insert',
-    'memories_fts_unified_update',
-  ]);
-  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  await assertNativeSearchIndexes(db);
+  assert.deepEqual(await db.all('SELECT conname FROM pg_constraint WHERE connamespace=current_schema()::regnamespace AND contype=\'f\' AND NOT convalidated'), []);
 
-  // 2. Provider transcript revision writes into file_control_state, item_outputs, item_chunks, pipeline_work_queue, and items_fts (without triggers).
+  // 2. Provider transcript revision writes into file_control_state, item_outputs, item_chunks, pipeline_work_queue, and indexed text (without triggers).
   const now = '2026-12-18T02:00:00.000Z';
-  node.sources.register({ id: 'src-u42', name: 'U4-2 Source', kind: 'upload', deviceId: 'dev-u42', platform: 'import', retention: 'archive' });
+  await node.sources.register({ id: 'src-u42', name: 'U4-2 Source', kind: 'upload', deviceId: 'dev-u42', platform: 'import', retention: 'archive' });
   const uniqueChunkText = 'Generated zero-copy transcript alpha-zeta-90421';
   const saved = await node.files.transcriptRevision(
     'src-u42',
@@ -86,18 +77,18 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
   assert.equal(saved.duplicate, false);
   const captureId = saved.id;
 
-  const chunkRow = db.prepare('SELECT id, item_id, text FROM item_chunks WHERE item_id=?').get(captureId) as { id: string; item_id: string; text: string } | undefined;
+  const chunkRow = await db.get('SELECT id, item_id, content_text AS text FROM item_chunks WHERE item_id=$1', [captureId]) as { id: string; item_id: string; text: string } | undefined;
   assert.ok(chunkRow);
   assert.equal(chunkRow.text, uniqueChunkText);
-  assert.ok(db.prepare("SELECT 1 FROM file_control_state WHERE id=? AND kind='file_version'").get(`fv:${captureId}`));
-  assert.ok(db.prepare("SELECT 1 FROM file_control_state WHERE item_id=? AND kind='file_head'").get(captureId));
-  assert.ok(db.prepare("SELECT 1 FROM item_outputs WHERE item_id=? AND kind='file_artifact' AND revision='transcript' AND current=1").get(captureId));
+  assert.ok(await db.get("SELECT 1 FROM file_control_state WHERE id=$1 AND kind='file_version'", [`fv:${captureId}`]));
+  assert.ok(await db.get("SELECT 1 FROM file_control_state WHERE item_id=$1 AND kind='file_head'", [captureId]));
+  assert.ok(await db.get("SELECT 1 FROM item_outputs WHERE item_id=$1 AND kind='file_artifact' AND revision='transcript' AND current=true", [captureId]));
   assert.equal(
-    (db.prepare("SELECT revision FROM pipeline_work_queue WHERE id=? AND kind='file_job'").get(`fj:${captureId}`) as { revision: string }).revision,
+    (await db.get("SELECT revision FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'", [`fj:${captureId}`]) as { revision: string }).revision,
     'succeeded',
   );
-  // Lexical search via FileStore finds the chunk through items_fts.
-  const searchHits = node.files.search({ query: 'alpha-zeta-90421' });
+  // Lexical search via FileStore finds the chunk through chunks_search.
+  const searchHits = await node.files.search({ query: 'alpha-zeta-90421' });
   assert.equal(searchHits.length, 1);
   assert.equal(searchHits[0]!.id, chunkRow.id);
 
@@ -106,15 +97,15 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
   const organizedId = materialId('src-u42', 'rec-u42');
   const payloadHash = sha(uniqueChunkText);
   assert.equal(
-    db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_payload'").get(`mp:${payloadHash}`),
+    await db.get("SELECT 1 FROM material_state WHERE id=$1 AND kind='material_payload'", [`mp:${payloadHash}`]),
     undefined,
     'real organizer chunk block must not duplicate payload text into material_state',
   );
-  const organizedRead = node.materials.read(organizedId);
+  const organizedRead = await node.materials.read(organizedId);
   assert.ok(organizedRead.text.includes(uniqueChunkText));
 
   const matId = materialId('src-u42', 'rec-u42-explicit');
-  const mat = node.materials.publish({
+  const mat = await node.materials.publish({
     id: matId,
     kind: 'mote.file',
     schemaVersion: 1,
@@ -135,15 +126,15 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
     retention: { original: 'retained', policy: 'keep' },
   });
   assert.equal(
-    db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_payload'").get(`mp:${payloadHash}`),
+    await db.get("SELECT 1 FROM material_state WHERE id=$1 AND kind='material_payload'", [`mp:${payloadHash}`]),
     undefined,
     'zero-copy chunk block must not duplicate payload text into material_state',
   );
-  const blockMeta = JSON.parse(String((db.prepare("SELECT metadata_json FROM material_state WHERE kind='material_block' AND item_id=?").get(mat.id) as { metadata_json: string }).metadata_json)) as { source_chunk_id: string | null };
+  const blockMeta = JSON.parse(String((await db.get("SELECT metadata_json::text AS metadata_json FROM material_state WHERE kind='material_block' AND item_id=$1", [mat.id]) as { metadata_json: string }).metadata_json)) as { source_chunk_id: string | null };
   assert.equal(blockMeta.source_chunk_id, chunkRow.id);
 
   // Reading the material page and HTTP /api/materials route returns exact text.
-  const page = node.materials.read(mat.ref);
+  const page = await node.materials.read(mat.ref);
   assert.equal(page.text.trim(), uniqueChunkText);
   const httpRes = await node.app.inject({
     method: 'GET',
@@ -158,8 +149,8 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
   // 4. Attach a memory_input_plans row and a standalone material (to test cascade cleanup + FK-free cleanup).
   const mjId = randomUUID();
   const planId = randomUUID();
-  db.prepare('INSERT INTO memory_jobs VALUES(?,?,?)').run(mjId, now, JSON.stringify({ id: mjId, status: 'pending' }));
-  db.prepare('INSERT INTO memory_input_plans(id,job_id,material_id,json) VALUES(?,?,?,?)').run(planId, mjId, mat.id, '{}');
+  await db.run('INSERT INTO memory_jobs VALUES($1,$2,$3)', [mjId, now, JSON.stringify({ id: mjId, status: 'pending' })]);
+  await db.run('INSERT INTO memory_input_plans(id,job_id,material_id,json) VALUES($1,$2,$3,$4)', [planId, mjId, mat.id, '{}']);
 
   // Also test copy-on-delete: a second material citing a second chunk whose capture is deleted separately.
   const otherCap = await node.sources.upsert('src-u42', {
@@ -171,7 +162,7 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
     text: 'Standalone holder',
   });
   const survivingMatId = materialId('src-u42', 'note-u42-surviving');
-  node.materials.publish({
+  await node.materials.publish({
     id: survivingMatId,
     kind: 'mote.note',
     schemaVersion: 1,
@@ -192,33 +183,35 @@ test('U4-2: retires 6 file_* and 8 material_* tables + 3 file_chunk_fts triggers
   });
 
   // 5. Deleting the file cascades item_chunks, item_outputs, file_control_state, file_job, cascaded material, memory_input_plans, and FTS; surviving material preserves its text via copy-on-delete.
-  node.files.forget(captureId);
-  assert.equal(db.prepare('SELECT count(*) n FROM item_chunks WHERE item_id=?').get(captureId)!.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM item_outputs WHERE item_id=? AND kind='file_artifact'").get(captureId)!.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM file_control_state WHERE item_id=? AND kind IN ('file_version','file_head')").get(captureId)!.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM pipeline_work_queue WHERE id=?").get(`fj:${captureId}`)!.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM material_state WHERE item_id=?").get(mat.id)!.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM material_state WHERE item_id=?").get(organizedId)!.n, 0);
-  assert.equal(db.prepare('SELECT count(*) n FROM memory_input_plans WHERE material_id=?').get(mat.id)!.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM items_fts_keys WHERE kind='file_chunk' AND item_id=?").get(chunkRow.id)!.n, 0);
-  assert.equal(node.files.search({ query: 'alpha-zeta-90421' }).length, 0);
+  await node.files.forget(captureId);
+  assert.equal((await db.get('SELECT count(*) n FROM item_chunks WHERE item_id=$1', [captureId]))!.n, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM item_outputs WHERE item_id=$1 AND kind='file_artifact'", [captureId]))!.n, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM file_control_state WHERE item_id=$1 AND kind IN ('file_version','file_head')", [captureId]))!.n, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM pipeline_work_queue WHERE id=$1", [`fj:${captureId}`]))!.n, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM material_state WHERE item_id=$1", [mat.id]))!.n, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM material_state WHERE item_id=$1", [organizedId]))!.n, 0);
+  assert.equal((await db.get('SELECT count(*) n FROM memory_input_plans WHERE material_id=$1', [mat.id]))!.n, 0);
+  assert.equal((await db.get("SELECT count(*) n FROM item_chunks WHERE id=$1", [chunkRow.id]))!.n, 0);
+  assert.equal((await node.files.search({ query: 'alpha-zeta-90421' })).length, 0);
 
   // Surviving material still reads the preserved copy-on-delete text!
-  assert.equal(node.materials.read(survivingMatId).text.trim(), uniqueChunkText);
-  assert.ok(db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_payload'").get(`mp:${payloadHash}`));
+  assert.equal((await node.materials.read(survivingMatId)).text.trim(), uniqueChunkText);
+  assert.ok(await db.get("SELECT 1 FROM material_state WHERE id=$1 AND kind='material_payload'", [`mp:${payloadHash}`]));
 
   // Forgetting the surviving material GCs the materialized payload.
-  assert.equal(node.materials.forget(survivingMatId), true);
-  assert.equal(db.prepare("SELECT 1 FROM material_state WHERE id=? AND kind='material_payload'").get(`mp:${payloadHash}`), undefined);
-  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.equal(await node.materials.forget(survivingMatId), true);
+  assert.equal(await db.get("SELECT 1 FROM material_state WHERE id=$1 AND kind='material_payload'", [`mp:${payloadHash}`]), undefined);
+  assert.deepEqual(await db.all('SELECT conname FROM pg_constraint WHERE connamespace=current_schema()::regnamespace AND contype=\'f\' AND NOT convalidated'), []);
 
-  // 6. Reopening drops resurrected legacy file_* and material_* tables + triggers.
-  db.exec('CREATE TABLE file_versions(capture_id TEXT PRIMARY KEY); CREATE TABLE material_heads(id TEXT PRIMARY KEY);');
-  const reopened = new Store(dir);
+  // 6. Check old epoch refusal followed by a clean reopen.
+  await checkOldEpochRefusal(db,'CREATE TABLE file_versions(capture_id TEXT PRIMARY KEY); CREATE TABLE material_heads(id TEXT PRIMARY KEY);');
+  await node.app.close();
+  const reopened = await Store.open(dir,{databaseUrl:''});
   try {
-    assert.equal(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_versions'").get(), undefined);
-    assert.equal(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_heads'").get(), undefined);
+    await assertNativeSearchIndexes(reopened.db);
+    assert.equal(await reopened.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='file_versions'"), undefined);
+    assert.equal(await reopened.db.get("SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname='material_heads'"), undefined);
   } finally {
-    reopened.close();
+    await reopened.close();
   }
 });

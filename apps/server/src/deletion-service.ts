@@ -1,4 +1,4 @@
-import {eraseMaterialContent} from './material-retirement.js';
+import {detachMaterialChunks,eraseMaterialContent} from './material-retirement.js';
 import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {retireCardEvidence} from './assistant-card-storage.js';
 import {retireOwnerQuestions} from './owner-questions-schema.js';
@@ -154,7 +154,7 @@ export class DeletionService {
     return this.db.transaction(async tx=>this.gc(tx,await tx.all<Original>('SELECT hash AS asset_hash FROM assets')));
   }
 
-  private async remove(target:Target,mode:'hide'|'delete'|'forget',options:HardDeleteOptions={}){
+  private async remove(target:Target,mode:'hide'|'delete'|'forget',options:HardDeleteOptions&{retireReminders?:boolean}={}){
     return this.db.transaction(async tx=>{
       const sources=[...target.sourceIds??[]];
       await tx.query('SELECT id FROM sources WHERE id=ANY($1) ORDER BY id FOR UPDATE',[sources]);
@@ -214,11 +214,14 @@ export class DeletionService {
       const links=await tx.all<{owner_type:string;owner_id:string}>(`SELECT DISTINCT owner_type,owner_id FROM evidence_links
         WHERE target_id=ANY($1) OR (target_type='source' AND target_id=ANY($2))`,[[...all,...retiredMemoryIds,...materialIds],sources]);
       const owners=(...types:string[])=>[...new Set(links.filter(l=>types.includes(l.owner_type)).map(l=>l.owner_id))];
-      const retiredCardIds=owners('assistant_card'),retiredTaskIds=owners('task'),retiredQuestionIds=owners('owner_question');
+      const retiredQuestionIds=owners('owner_question');
       const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
       await retireCommitmentEvents(this.db,[...all,...retiredMemoryIds,...materialIds],sources,mode!=='hide');
-      await retireCardEvidence(this.db,[...all,...retiredMemoryIds,...materialIds],sources,mode!=='hide');
-      await retireTaskRecordsByIds(this.db,retiredTaskIds);
+      const hide=mode==='hide';
+      const cards=hide&&options.retireReminders===false?[]:await retireCardEvidence(this.db,[...all,...retiredMemoryIds,...materialIds],sources,!hide,hide);
+      const retiredCardIds=hide?cards:owners('assistant_card');
+      const tasks=await retireTaskRecordsByIds(this.db,owners('task'),{activeOnly:hide});
+      const retiredTaskIds=hide?tasks.map(row=>row.id):owners('task');
       await retireActionEvidence(this.db,tx,all);
       await retireOwnerQuestions(this.db,retiredQuestionIds);
       if(mode==='forget'){
@@ -275,6 +278,7 @@ export class DeletionService {
         await tx.run('DELETE FROM file_control_state WHERE item_id=ANY($1)',[all]);
         await tx.run("DELETE FROM file_uploads WHERE metadata_json#>>'{ack,id}'=ANY($1) OR source_id=ANY($2)",[ids,sources]);
         await eraseMaterialContent(tx,materialIds);
+        await detachMaterialChunks(tx,ids);
         await tx.run('DELETE FROM materials WHERE id=ANY($1)',[materialIds]);
         await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[all]);
         await tx.run('DELETE FROM context_annotations WHERE target_id=ANY($1)',[[...all,...sources,...materialIds]]);
@@ -310,7 +314,7 @@ export class DeletionService {
     });
   }
   async normalDelete(target:Target,options:{retireReminders?:boolean;sourceId?:string}={}):Promise<NormalDeleteResult>{
-    const result=await this.remove(target,'hide');
+    const result=await this.remove(target,'hide',options);
     return {...result,hiddenCaptureIds:result.forgottenCaptureIds,hiddenItemIds:result.deletedItemIds};
   }
   privacyForget(target:Target,options:HardDeleteOptions={}):Promise<PrivacyForgetResult>{

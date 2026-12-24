@@ -54,7 +54,6 @@ export async function forgetMaterialRows(db:PgDatabase,tx:PgTransaction,id:strin
   await tx.run("DELETE FROM context_annotations WHERE target_type='item' AND target_id=$1",[id]);
   await tx.run("DELETE FROM assistant_change_log WHERE kind='material' AND identity=$1",[id]);
   await tx.run("DELETE FROM outbound_exports WHERE kind='outbound_export_item' AND item_id=$1",[id]);
-  await tx.run("DELETE FROM memory_input_plans WHERE material_id=$1",[id]);
   await tx.run(`DELETE FROM evidence_links l USING material_state r WHERE r.item_id=$1 AND
     ((l.owner_type='material_anchor' AND r.kind='material_evidence' AND l.owner_id=r.content_text)
     OR (l.owner_type='material_rev' AND r.kind='material_revision' AND l.owner_id=r.item_id||'@'||r.revision))`,[id]);
@@ -65,6 +64,7 @@ export async function forgetMaterialRows(db:PgDatabase,tx:PgTransaction,id:strin
  * removed by deleting just the rows keyed by Material ID. */
 export async function eraseMaterialContent(tx:PgTransaction,ids:readonly string[]){
   if(!ids.length)return false;
+  await tx.run("DELETE FROM memory_input_plans WHERE material_id=ANY($1::text[])",[ids]);
   await tx.run(`DELETE FROM material_state c USING material_state a WHERE a.kind='material_evidence' AND a.item_id=ANY($1::text[])
     AND c.kind='material_evidence_ctx' AND c.id='mat_ec:'||a.content_text`,[ids]);
   const rows=await tx.all<{kind:string;content_text:string}>(`DELETE FROM material_state
@@ -76,4 +76,22 @@ export async function eraseMaterialContent(tx:PgTransaction,ids:readonly string[
       AND NOT EXISTS(SELECT FROM material_state b WHERE b.kind IN ('material_block','material_block_version') AND b.content_text=p.item_id)`,[hashes]);
   }
   return rows.some(r=>r.kind==='material_head');
+}
+
+/** A zero-copy block may also belong to an independent, surviving Material.
+ * Detach only blocks whose published hash exactly matches the disappearing
+ * chunk. Erase materials owned by the forgotten file before calling this. */
+export async function detachMaterialChunks(tx:PgTransaction,itemIds:readonly string[]){
+  const blocks=await tx.all<{id:string;hash:string}>(`SELECT b.id,b.content_text hash
+    FROM item_chunks c JOIN material_state b ON b.metadata_json->>'source_chunk_id'=c.id
+    WHERE c.item_id=ANY($1) AND b.kind IN ('material_block','material_block_version')
+      AND b.content_text=encode(sha256(convert_to(c.content_text,'UTF8')),'hex') FOR UPDATE OF b`,[itemIds]);
+  if(!blocks.length)return;
+  await lockEvidence(tx,blocks.map(row=>'material-payload:'+row.hash));
+  const ids=blocks.map(row=>row.id);
+  await tx.run(`INSERT INTO material_state(id,item_id,kind,revision,content_text)
+    SELECT 'mp:'||b.content_text,b.content_text,'material_payload','1',c.content_text
+    FROM material_state b JOIN item_chunks c ON c.id=b.metadata_json->>'source_chunk_id'
+    WHERE b.id=ANY($1) ON CONFLICT DO NOTHING`,[ids]);
+  await tx.run("UPDATE material_state SET metadata_json=metadata_json-'source_chunk_id' WHERE id=ANY($1)",[ids]);
 }

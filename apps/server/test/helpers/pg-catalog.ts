@@ -63,3 +63,30 @@ export async function checkInstallRetry(db:PgDatabase,index:string,nested:boolea
   assert.deepEqual(await schemaSnapshot(db),installed);
   assert.equal(db.inTransaction,false);
 }
+
+// The six SQLite FTS maintenance triggers and the file chunk key table
+// were replaced by transactional trigram indexes on the owning relations.
+export async function assertNativeSearchIndexes(db:PgExecutor){
+  assert.deepEqual(await db.all(`SELECT tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+    WHERE c.relnamespace=current_schema()::regnamespace AND NOT t.tgisinternal`),[]);
+  const indexes=await db.all(`SELECT c.relname AS name FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    WHERE c.relnamespace=current_schema()::regnamespace AND i.indisvalid AND i.indisready
+      AND pg_get_indexdef(c.oid) LIKE '%USING gin%gin_trgm_ops%' ORDER BY c.relname`);
+  assert.deepEqual(indexes.map(row=>row.name),['chunks_search','items_search','material_search_text','memories_search','outputs_search']);
+}
+
+// SQLite destructively dropped legacy tables on open. Epoch 8 must refuse
+// an incompatible vault without mutating it, including inside a savepoint.
+export async function checkOldEpochRefusal(db:PgDatabase,ddl:string){
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.exec(ddl);
+    await tx.run("UPDATE runtime_state SET value='7' WHERE key='backend_epoch'");
+    const before=await schemaSnapshot(tx);
+    await assert.rejects(installPgEpoch8Schema(db),{statusCode:409});
+    assert.deepEqual(await schemaSnapshot(tx),before);
+    assert.equal((await tx.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"))?.value,'7');
+    throw Error('generated rollback of incompatible vault');
+  }),/generated rollback of incompatible vault/);
+  assert.equal((await db.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"))?.value,'8');
+  await installPgEpoch8Schema(db);
+}
