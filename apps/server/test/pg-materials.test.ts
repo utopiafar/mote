@@ -192,3 +192,65 @@ test('publication deletion denies a virtual excerpt and revalidates alias identi
   assert.equal((await owner.delete(id)).deleted,1);
   assert.equal((await store.evidence([id])).length,0);
 });
+
+import {MaterialOrganizerRuntime} from '../src/material-organizers.js';
+
+test('organizer backfill and a new source change converge and preserve the exact complete authored note alias',async t=>{
+  const {store,materials,engine}=await setup(t);
+  const sources=new SourceStore(store),files=new FileStore(store,sources);
+  const id=randomUUID();
+  await store.ingest(captureSchema.parse({id,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',deviceId:'generated',
+    deviceName:'Generated',durationMs:0,ocrText:'Generated complete original'}));
+  const runtime=new MaterialOrganizerRuntime(store,materials,[],engine);
+  try{
+    await runtime.initialize();
+    await sources.register({id:'feed',name:'Generated',deviceId:'fixture',kind:'upload',platform:'import',retention:'archive',enabled:true});
+    const item={externalId:'record',revision:'1',observedAt:'2026-09-24T15:00:00Z',kind:'message',layer:'original',text:'new source'};
+    await sources.upsert('feed',item);
+    for(let i=0;i<16;i++)await runtime.tick(5);
+    const result=await materials.list();
+    const note=result.items.find(m=>m.kind==='mote.note');
+    const source=result.items.find(m=>m.origin.sourceId==='feed');
+    assert.ok(note);assert.ok(source);
+    assert.equal((await runtime.status()).pendingChanges,0);
+    const [alias]=await materials.evidenceIds(note.ref);
+    assert.ok(alias);
+    const owner=createEvidenceDeletion({captures:store,files,aliases:new MaterialNoteDeletion(store,materials)});
+    assert.deepEqual(await owner.capability(alias),{available:true,kind:'capture'});
+    await sources.upsert('feed',{...item,revision:'2',observedAt:'2026-09-25T15:00:00Z',text:'updated source'});
+    await runtime.tick();
+    const updated=await materials.get(source.id);
+    assert.ok(updated);
+    assert.notEqual(updated.ref,source.ref);
+    assert.match((await materials.read(updated.ref,{length:1000})).text,/updated source/);
+    assert.equal((await owner.delete(alias)).deleted,1);
+    assert.deepEqual(await store.evidence([id]),[]);
+    await runtime.tick();
+    assert.equal(await materials.get(note.id),undefined);
+  }finally{await runtime.close();await files.close();}
+});
+
+import {installCaptureMemoryIntake,noteCaptureSource} from '../src/capture-memory-intake.js';
+
+test('a failed original receipt rolls back capture and automatic input and a denied replay stays denied',async t=>{
+  const {store,materials}=await setup(t);
+  let enabled=false,fail=true;
+  const work=new MaterialMemoryWork(store,materials,Date.now,()=>enabled);
+  const uninstall=installCaptureMemoryIntake(store,work,async input=>{
+    await store.db.run("INSERT INTO runtime_state(key,value) VALUES ('capture-receipt',$1)",[input.id]);
+    if(fail)throw Error('original rejected');
+  });
+  const id=randomUUID(),record=captureSchema.parse({id,capturedAt:'2026-09-23T00:00:00Z',platform:'import',source:'note',
+    deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated note'});
+  try{
+    await assert.rejects(store.ingest(record),/original rejected/);
+    assert.equal((await store.evidence([id])).length,0);
+    assert.equal(await store.db.get("SELECT FROM runtime_state WHERE key='capture-receipt'"),undefined);
+    fail=false;
+    await store.ingest(record);
+    enabled=true;
+    assert.equal((await store.ingest(record)).duplicate,true);
+    const grants=await store.db.all('SELECT authorized FROM memory_input_authorizations WHERE source_id=$1 AND capture_id=$2',[noteCaptureSource('generated'),id]);
+    assert.deepEqual(grants,[{authorized:false}]);
+  }finally{uninstall();}
+});

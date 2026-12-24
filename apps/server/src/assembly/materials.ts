@@ -76,7 +76,7 @@ export interface MaterialsAssemblyDependencies extends Required<Pick<EvidenceRea
 }
 
 /** Retrieval index, material organizers and the shared evidence-context reader. */
-export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
+export async function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
   const {routes,store,embedding,diagnostics,executor,usageLedger,modelContext,modelAuthorization,modelAuthorizationHost,materials,materialMemoryWork,backendContext,resources,sources,sourcePipelines,files,fileEvidence}=dependencies;
   const indexer=new Indexer(store,embedding,diagnostics,files,
     input=>{
@@ -86,9 +86,9 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
     },
     {executor,operationId:()=>modelContext.getStore()?.traceContext?.operationId,
       assertModel:()=>modelAuthorization.assertCurrent(modelConnection('embedding:central',{model:embedding.model,baseUrl:embedding.baseUrl,apiKey:embedding.apiKey})),
-      authorize:(id,signal,task)=>{
-        const roots=modelAuthorizationHost.evidenceTriggers([id]),work='automatic-embedding:'+sha256(JSON.stringify(roots));
-        return modelAuthorizationHost.automatic(work,'embedding',roots,authorizedSignal=>{modelAuthorizationHost.assertEvidence([id]);return task(authorizedSignal);},signal);
+      authorize:async(id,signal,task)=>{
+        const roots=await modelAuthorizationHost.evidenceTriggers([id]),work='automatic-embedding:'+sha256(JSON.stringify(roots));
+        return modelAuthorizationHost.automatic(work,'embedding',roots,async authorizedSignal=>{await modelAuthorizationHost.assertEvidence([id]);return task(authorizedSignal);},signal);
       },
     });
   const boundIndex=materials.bindIndexEngine(executor);
@@ -102,6 +102,7 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
   });
 
   const materialOrganizer=new MaterialOrganizerRuntime(store,materials,[],executor,materialMemoryWork);
+  await materialOrganizer.initialize();
   let stopOrganizerTimer:(()=>void)|undefined=schedulePeriodicTask(5000,()=>materialOrganizer.tick(200));
   resources.beforeClose(()=>{stopOrganizerTimer?.();stopOrganizerTimer=undefined;materialOrganizer.quiesce();});
   resources.defer(async()=>{

@@ -80,6 +80,7 @@ const vault = `
 function evidence(embedding: string) {
   return `
   CREATE TABLE IF NOT EXISTS items (
+    ingest_seq BIGINT GENERATED ALWAYS AS IDENTITY,
     id TEXT PRIMARY KEY, kind TEXT NOT NULL,
     modality TEXT NOT NULL DEFAULT 'document' CHECK (modality IN ('event','document','conversation','blob')),
     source_id TEXT, source_kind TEXT NOT NULL DEFAULT 'unknown', external_id TEXT,
@@ -125,6 +126,7 @@ function evidence(embedding: string) {
   CREATE INDEX IF NOT EXISTS items_asset ON items (asset_hash) WHERE asset_hash IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_canonical ON items (canonical_item_id) WHERE canonical_item_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS items_semantic_fp ON items (semantic_fingerprint) WHERE semantic_fingerprint IS NOT NULL AND deleted_at IS NULL;
+  CREATE INDEX IF NOT EXISTS items_capture_backfill ON items(ingest_seq) WHERE fingerprint IS NOT NULL AND deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS items_active ON items (modality, occurred_at DESC, id DESC)
     WHERE deleted_at IS NULL AND canonical_item_id IS NULL AND NOT privacy_excluded;
   CREATE INDEX IF NOT EXISTS items_capture_source ON items (capture_source, provenance_source_id, occurred_at DESC) WHERE deleted_at IS NULL;

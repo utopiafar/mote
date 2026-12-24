@@ -10,7 +10,7 @@ import {navigationScopeSchema} from './context-navigation.js';
 import {StoreError,sha256} from './evidence-store.js';
 import {formatEvidenceRef} from '@mote/shared';
 export type TreeMemoryRead=Pick<MemoryRead,'memoryPageAsync'> & {
-  memoryListStillPresent(items:Memory[],ownerArchive:boolean):Memory[];
+  memoryListStillPresent(items:Memory[],ownerArchive:boolean):Promise<Memory[]>;
 };
 
 const identity=z.string().regex(/^[a-z][a-z0-9.-]{0,99}$/);
@@ -141,7 +141,7 @@ export class ContextTreeRegistry {
         nextCursor=encode('');
       }
     }finally{if(automatic&&!(await this.automaticTrees(reader,navigation,treeId))?.some(current=>JSON.stringify(current)===JSON.stringify(tree)))throw new StoreError('Automatic topic inputs changed; restart browsing',409);}
-    return {items:reader.memoryListStillPresent(items,ownerArchive),nextCursor};
+    return {items:await reader.memoryListStillPresent(items,ownerArchive),nextCursor};
   }
 }
 /** Fixed read-only capability for the context plugin. The registry instance is
