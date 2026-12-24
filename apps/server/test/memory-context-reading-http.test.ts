@@ -1,3 +1,4 @@
+import {escapeLiteral} from 'pg';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
@@ -59,13 +60,13 @@ async function fixture(t:TestContext,scenario:Scenario){
  },createModelAgent:async(_settings,reader)=>({configured:true,close:async()=>{},query:async(input:QueryInput):Promise<QueryResult>=>{
   if(input.traceContext?.phase==='review'&&input.traceContext.batchId){
    const batch=input.traceContext.batchId;
-   const draft=node.store.db.prepare("SELECT id,metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").get(batch) as {id:string;json:string}|undefined;
+   const draft=await node.store.db.get("SELECT id,metadata_json::text AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 AND revision='extract'", [batch]) as {id:string;json:string}|undefined;
    if(draft)reviewedDrafts.set(batch,[...(reviewedDrafts.get(batch)??[]),draft]);
   }
   const targets=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members;
   if((scenario==='unused-context-correction'||scenario==='unused-context-deletion')&&targets.length===1&&targets[0].offset===256&&targets[0].length===256&&input.traceContext?.phase==='extract'&&!corrected){
    corrected=true;
-   if(scenario==='unused-context-correction'){const other=node.materials.get(otherMaterialRef)!;node.materials.correctContext(other.id,other.revision,'third_party');}
+   if(scenario==='unused-context-correction'){const other=(await node.materials.get(otherMaterialRef))!;await node.materials.correctContext(other.id,other.revision,'third_party');}
    else{const deleted=await node.app.inject({method:'DELETE',url:'/api/captures/'+otherCaptureId,headers:{authorization:'Bearer '+token}});assert.equal(deleted.statusCode,200,deleted.body);}
   }
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js');
@@ -128,7 +129,7 @@ async function fixture(t:TestContext,scenario:Scenario){
      throw new ProviderFailure({category:'permanent',code:'processing_limit'});
     }
     if(scenario==='corrected-during-read'&&input.traceContext?.phase==='review'&&!corrected){
-     corrected=true;const material=node.materials.get(materialRef)!;node.materials.correctContext(material.id,material.revision,'third_party');
+     corrected=true;const material=(await node.materials.get(materialRef))!;await node.materials.correctContext(material.id,material.revision,'third_party');
     }
    }
    const answer=JSON.stringify({memories,coverage:members.map(targetMember=>({key:targetMember.key,state:memories.length&&targetMember.key===member.key?'checked':'no_candidates',candidateIndexes:targetMember.key===member.key?memories.map((_memory,index)=>index):[]}))});
@@ -146,11 +147,11 @@ async function fixture(t:TestContext,scenario:Scenario){
  const confirmation=await api('POST','/api/imports/'+importId+'/confirm');assert.equal(confirmation.statusCode,202,confirmation.body);
  const imported=await until(async()=>(await api('GET','/api/imports/'+importId)).json(),job=>job.status==='completed');
  await node.materialOrganizer.tick(100);await node.sourcePipelines.tick(100);
- const material=node.materials.get(materialId(imported.sourceId,'generated-diary'))!;assert.ok(material);materialRef=material.ref;
- const other=node.materials.get(materialId(imported.sourceId,'generated-unselected'))!;assert.ok(other);otherMaterialRef=other.ref;otherId=node.materials.input(other.ref,['source-body'])!.evidenceIds[0];
- otherCaptureId=node.store.evidence(imported.captureIds).find(record=>record.provenance?.externalId==='generated-unselected')!.id;
+ const material=(await node.materials.get(materialId(imported.sourceId,'generated-diary')))!;assert.ok(material);materialRef=material.ref;
+ const other=(await node.materials.get(materialId(imported.sourceId,'generated-unselected')))!;assert.ok(other);otherMaterialRef=other.ref;otherId=(await node.materials.input(other.ref,['source-body']))!.evidenceIds[0];
+ otherCaptureId=(await node.store.evidence(imported.captureIds)).find(record=>record.provenance?.externalId==='generated-unselected')!.id;
  const source=await api('GET',`/api/materials/${material.id}/read?offset=0&length=1024`);assert.equal(source.statusCode,200,source.body);assert.equal(source.json().text,diary);assert.equal(source.json().material.attributionContext.itemAnnotations[0].note,instruction);
- const selected=[...node.materials.input(material.ref,['source-body'])!.evidenceIds,...(selectedOther?[otherId]:[])];
+ const selected=[...(await node.materials.input(material.ref,['source-body']))!.evidenceIds,...(selectedOther?[otherId]:[])];
  const start=await api('POST','/api/memory-jobs',{evidenceIds:selected,recipes:[{id:'mote.personal-memory',version:'5'}]});assert.equal(start.statusCode,202,start.body);
  const done=await until(async()=>(await api('GET','/api/memory-jobs/'+start.json().id)).json(),job=>['completed','failed','cancelled','superseded'].includes(job.status));
  return {get node(){return node;},api,done,calls,reviewedDrafts,rejections,material,selected,spyFailures,otherId,otherCaptureId,otherMaterialRef,importId,async restart(){await node.app.close();node=await buildApp(config,{backgroundWorker:false,agent:{configured:false,async query(){throw Error('No model in import-deletion restart');},async close(){}}});}};
@@ -163,8 +164,8 @@ test('Central shares exact authorized pages on the first independent review and 
  assert.equal(f.done.status,'failed',failureSummary(f));
  const failed=f.done.batches.find((batch:any)=>batch.phase==='review'&&batch.errorCode==='processing_limit');
  assert.ok(failed,failureSummary(f));
- const extraction=()=>f.node.store.db.prepare("SELECT id,json_extract(metadata_json,'$.output_hash') AS output_hash FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=? AND revision='extract'").all(failed.id);
- const saved=extraction();
+ const extraction=async ()=>await f.node.store.db.all("SELECT id,(metadata_json#>>'{output_hash}') AS output_hash FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1 AND revision='extract'", [failed.id]);
+ const saved=await extraction();
  assert.equal(saved.length,1);
  const retry=await f.api('POST','/api/memory-jobs/'+f.done.id+'/retry');
  assert.equal(retry.statusCode,202,retry.body);
@@ -177,7 +178,7 @@ test('Central shares exact authorized pages on the first independent review and 
   assert.equal(id,saved[0].id);
   assert.equal(JSON.parse(json).output_hash,saved[0].output_hash);
  }
- assert.deepEqual(extraction(),[],'successful settlement purges the private draft');
+ assert.deepEqual(await extraction(),[],'successful settlement purges the private draft');
  const reviewed=done.batches.find((batch:any)=>batch.id===failed.id);
  assert.deepEqual(reviewed.evidenceRanges,failed.evidenceRanges);
  assert.equal(reviewed.reviewReceipt.decision,'independent');
@@ -186,7 +187,7 @@ test('Central shares exact authorized pages on the first independent review and 
  assert.deepEqual(middle.map(call=>call.phase),['extract','review','review']);
  assert.equal(middle[0].contextReads.length,3);
  for(const call of middle.slice(1))assert.deepEqual(call.contextReads,[{id:middle[0].target[0].id,offset:480,length:cat.length}]);
- const memory=done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((value:any)=>value.title==='Generated bicycle repair');
+ const memory=(await Promise.all(done.memoryIds.map(async (id:string)=>await f.node.memories.get(id)))).find((value:any)=>value.title==='Generated bicycle repair');
  assert.ok(memory.evidence.some((span:any)=>span.id===f.otherId&&span.quote===otherText));
 });
 
@@ -213,19 +214,19 @@ test('HTTP diary import preserves model-selected retrospective and continuation 
  assert.deepEqual(draft.evidenceReadRanges,middle[0].readRanges,'private phase recovery preserves actual delivery, not the broader authorization catalog');
  assert.equal(f.done.memoryIds.length,2);
  for(const id of f.done.memoryIds){const response=await f.api('GET','/api/memories/'+id);assert.equal(response.statusCode,200,response.body);const memory=response.json();assert.equal(memory.reviewReceipt.decision,'independent');assert.notEqual(memory.reviewReceipt.draftRunId,memory.reviewReceipt.reviewRunId);assert.ok(memory.evidence.every((span:any)=>span.externalId===f.material.id&&span.revision===f.material.revision&&diary.slice(span.offset,span.offset+span.length)===span.quote));}
- const saved=f.done.memoryIds.map((id:string)=>f.node.memories.get(id));assert.ok(saved.some((memory:any)=>memory.statement.includes('2024-04-20')));assert.ok(saved.some((memory:any)=>memory.evidence.some((span:any)=>span.offset===480&&span.quote===cat)));
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,4,'only exact independently reviewed leaf targets are checkpointed');
+ const saved=await Promise.all(f.done.memoryIds.map(async (id:string)=>await f.node.memories.get(id)));assert.ok(saved.some((memory:any)=>memory.statement.includes('2024-04-20')));assert.ok(saved.some((memory:any)=>memory.evidence.some((span:any)=>span.offset===480&&span.quote===cat)));
+ assert.equal((await f.node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,4,'only exact independently reviewed leaf targets are checkpointed');
 });
 
 for(const scenario of ['unread-quote','context-only-candidate'] as const)test(`HTTP configured-range Memory rejects ${scenario} before saving the corrected independently reviewed target`,{timeout:30000},async t=>{
  const f=await fixture(t,scenario);assert.equal(f.done.status,'completed',failureSummary(f));assert.equal(f.rejections.length,1);assert.equal(f.done.memoryIds.length,2);
  assert.ok(f.done.batches.some((batch:any)=>batch.validationFailures?.some((failure:any)=>failure.phase==='extract')));
- assert.ok(f.done.memoryIds.every((id:string)=>!f.node.memories.get(id).title.includes('Unread')&&!f.node.memories.get(id).title.includes('Context-only')));
+ assert.ok((await Promise.all(f.done.memoryIds.map(async (id:string)=>!(await f.node.memories.get(id)).title.includes('Unread')&&!(await f.node.memories.get(id)).title.includes('Context-only')))).every(Boolean));
 });
 
 test('HTTP configured-range Memory cannot publish context read before an owner correction supersedes the selected Material',{timeout:30000},async t=>{
- const f=await fixture(t,'corrected-during-read');assert.notEqual(f.done.status,'completed');assert.equal(f.done.memoryIds.length,0);assert.equal(f.node.memories.list().length,0);assert.equal(f.node.materials.get(f.material.ref),undefined);
- assert.equal(f.node.materials.get(f.material.id)!.attributionContext?.ownerRelation,'third_party');
+ const f=await fixture(t,'corrected-during-read');assert.notEqual(f.done.status,'completed');assert.equal(f.done.memoryIds.length,0);assert.equal((await f.node.memories.list()).length,0);assert.equal(await f.node.materials.get(f.material.ref),undefined);
+ assert.equal((await f.node.materials.get(f.material.id))!.attributionContext?.ownerRelation,'third_party');
 });
 
 test('HTTP selected originals allow cross-original context citations after the reviewer reads its own authorized pages',{timeout:30000},async t=>{
@@ -234,23 +235,23 @@ test('HTTP selected originals allow cross-original context citations after the r
  assert.ok(!middle[0].seedIds.includes(f.otherId),'cross-original context is not an extraction seed');assert.ok(!middle[1].seedIds.includes(f.otherId),'background stays outside the initial independent review');
  assert.ok(middle[1].contextReads.some(range=>range.id===f.otherId),'the reviewer independently reads the linked original from its existing grant');
  for(const call of middle)assert.ok(call.readRanges.some(range=>range.id===f.otherId&&range.offset===0&&range.length===otherText.length));
- const memory=f.done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((memory:any)=>memory.title==='Generated bicycle repair')!;
+ const memory=(await Promise.all(f.done.memoryIds.map(async (id:string)=>await f.node.memories.get(id)))).find((memory:any)=>memory.title==='Generated bicycle repair')!;
  assert.deepEqual(new Set(memory.evidenceIds),new Set(f.selected));assert.ok(memory.evidence.some((span:any)=>span.id===f.otherId&&span.quote===otherText));
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges.length===1&&batch.evidenceRanges[0].offset===256&&batch.evidenceRanges[0].length===256);
  assert.deepEqual(leaf.coverage.map((member:any)=>member.id),[f.selected[0]],'context-original support does not enlarge target coverage');
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,5,'the context original gets only its own separately reviewed checkpoint');
+ assert.equal((await f.node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,5,'the context original gets only its own separately reviewed checkpoint');
 });
 
 test('releasing a read context original purges its private draft; explicit Material forgetting still removes published dependent Memory',{timeout:30000},async t=>{
  const f=await fixture(t,'cross-original-context');assert.equal(f.done.status,'completed',failureSummary(f));
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges.length===1&&batch.evidenceRanges[0].offset===256&&batch.evidenceRanges[0].length===256);
  const prior=f.reviewedDrafts.get(leaf.id)![0];assert.ok(String(prior.json).includes(otherText),'the private stage really contains the additional original');
- const dependent=f.done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;
+ const dependent=(await Promise.all(f.done.memoryIds.map(async (id:string)=>await f.node.memories.get(id)))).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;
  const deleted=await f.api('DELETE','/api/captures/'+f.otherCaptureId);assert.equal(deleted.statusCode,200,deleted.body);
- assert.equal(f.node.store.db.prepare("SELECT metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(leaf.id),undefined,'a retired context original cannot remain in a reusable private target phase output');
+ assert.equal(await f.node.store.db.get("SELECT metadata_json::text AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1", [leaf.id]),undefined,'a retired context original cannot remain in a reusable private target phase output');
  const withdrawn=await f.api('GET','/api/memories/'+dependent.id);assert.equal(withdrawn.statusCode,410,withdrawn.body);assert.ok(!withdrawn.body.includes(dependent.statement));assert.equal((await f.api('GET','/api/captures/'+f.otherCaptureId)).statusCode,404);
- f.node.materials.forget(f.otherMaterialRef.split('@')[0].replace('material:',''));const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);
- assert.ok(f.node.memories.list().some(memory=>memory.title==='Generated toy-cat reaction'&&memory.status==='published'),'the separately supported target event remains available');
+ await f.node.materials.forget(f.otherMaterialRef.split('@')[0].replace('material:',''));const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);
+ assert.ok((await f.node.memories.list()).some(memory=>memory.title==='Generated toy-cat reaction'&&memory.status==='published'),'the separately supported target event remains available');
 });
 
 test('a reviewer-only context read gains durable dependencies; ordinary deletion and import forgetting have distinct outcomes',{timeout:30000},async t=>{
@@ -260,16 +261,24 @@ test('a reviewer-only context read gains durable dependencies; ordinary deletion
  assert.ok(!middle[0].readRanges.some(range=>range.id===f.otherId));assert.ok(middle[1].readRanges.some(range=>range.id===f.otherId));
  const leaf=f.done.batches.find((batch:any)=>batch.evidenceRanges.length===1&&batch.evidenceRanges[0].offset===256&&batch.evidenceRanges[0].length===256);
  const draft=f.reviewedDrafts.get(leaf.id)![0];assert.ok(!String(draft.json).includes(otherText),'extraction did not preserve a body it never read');
- assert.ok(f.node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=? AND target_id=? AND role='evidence'").get(leaf.id,f.otherId),'review-only disclosure becomes a durable batch dependency');
- const dependent=f.done.memoryIds.map((id:string)=>f.node.memories.get(id)).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;assert.ok(dependent);
+ assert.ok(await f.node.store.db.get("SELECT 1 FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=$1 AND target_id=$2 AND role='evidence'", [leaf.id,f.otherId]),'review-only disclosure becomes a durable batch dependency');
+ const dependent=(await Promise.all(f.done.memoryIds.map(async (id:string)=>await f.node.memories.get(id)))).find((memory:any)=>memory.evidenceIds.includes(f.otherId))!;assert.ok(dependent);
  const deleted=await f.api('DELETE','/api/captures/'+f.otherCaptureId);assert.equal(deleted.statusCode,200,deleted.body);
- assert.equal(f.node.store.db.prepare("SELECT metadata_json AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=?").get(leaf.id),undefined);
+ assert.equal(await f.node.store.db.get("SELECT metadata_json::text AS json FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=$1", [leaf.id]),undefined);
  const withdrawn=await f.api('GET','/api/memories/'+dependent.id);assert.equal(withdrawn.statusCode,410,withdrawn.body);assert.ok(!withdrawn.body.includes(dependent.statement));assert.equal((await f.api('GET','/api/captures/'+f.otherCaptureId)).statusCode,404);
- assert.equal(f.node.memories.get(dependent.id).id,dependent.id);
- f.node.store.db.exec(`CREATE TEMP TRIGGER generated_import_source_failure BEFORE DELETE ON sources WHEN old.id='${f.material.origin.sourceId}' BEGIN SELECT RAISE(ABORT,'generated import source failure');END;`);assert.notEqual((await f.api('DELETE','/api/imports/'+f.importId)).statusCode,200);assert.equal(f.node.memories.get(dependent.id).id,dependent.id,'failed source withdrawal rolls back Memory with the source');assert.equal(f.node.sources.getSource(f.material.origin.sourceId).enabled,true);f.node.store.db.exec('DROP TRIGGER generated_import_source_failure');
+ assert.equal((await f.node.memories.get(dependent.id)).id,dependent.id);
+ await f.node.store.db.exec(`
+   CREATE FUNCTION generated_import_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN RAISE EXCEPTION 'generated import source failure'; END $$;
+   CREATE TRIGGER generated_import_source_failure BEFORE DELETE ON sources FOR EACH ROW
+     WHEN (OLD.id=${escapeLiteral(f.material.origin.sourceId)}) EXECUTE FUNCTION generated_import_failure()`);
+ assert.notEqual((await f.api('DELETE','/api/imports/'+f.importId)).statusCode,200);
+ assert.equal((await f.node.memories.get(dependent.id)).id,dependent.id,'failed source withdrawal rolls back Memory with the source');
+ assert.equal((await f.node.sources.getSource(f.material.origin.sourceId)).enabled,true);
+ await f.node.store.db.exec('DROP TRIGGER generated_import_source_failure ON sources; DROP FUNCTION generated_import_failure()');
  const forgotten=await f.api('DELETE','/api/imports/'+f.importId);assert.equal(forgotten.statusCode,200,forgotten.body);assert.equal(forgotten.json().retainedSharedSource,false);const removed=await f.api('GET','/api/memories/'+dependent.id);assert.equal(removed.statusCode,404,removed.body);
- assert.throws(()=>f.node.memories.get(dependent.id),{statusCode:404});
- assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);await f.restart();assert.equal((await f.api('GET','/api/memories/'+dependent.id)).statusCode,404);assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);assert.throws(()=>f.node.memories.publish(dependent.id,dependent.version),{statusCode:404});
+ await assert.rejects(async ()=>await f.node.memories.get(dependent.id),{statusCode:404});
+ assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);await f.restart();assert.equal((await f.api('GET','/api/memories/'+dependent.id)).statusCode,404);assert.equal((await f.node.featureServices.evidenceReader.agent({diagnostics:f.node.diagnostics}).memories!({id:dependent.id})).items.length,0);await assert.rejects(async ()=>await f.node.memories.publish(dependent.id,dependent.version),{statusCode:404});
 });
 
 for(const scenario of ['unused-context-correction','unused-context-deletion'] as const)test(`HTTP Memory rejects already-disclosed catalog metadata after ${scenario} before a possible body read`,{timeout:30000},async t=>{

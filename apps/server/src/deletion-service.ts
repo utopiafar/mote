@@ -184,10 +184,8 @@ export class DeletionService {
               OR json#>>'{releasedOriginal,materialId}'=ANY($2))`,[ids,materialIds,requested,sources,mode==='forget']);
       const all=[...new Set([...ids,...related.map(r=>r.id)])];
       const anchors=await materialAnchors(tx,all);
-      if(anchors.length){
-        const anchorIds=anchors.map(r=>r.id);
-        await tx.run(`UPDATE material_state SET current=false,updated_at=now()
-          WHERE kind='material_evidence' AND content_text=ANY($1)`,[anchorIds]);
+      const anchorIds=anchors.map(r=>r.id);
+      if(anchorIds.length){
         const known=new Set(all);
         all.push(...anchorIds.filter(id=>!known.has(id)));
       }
@@ -205,6 +203,11 @@ export class DeletionService {
       }else{
         retiredMemoryIds=await revokeMemoryEvidence(this.db,all,true);
       }
+      // A release receipt must bind to a still-current Material revision.
+      // Retire its anchors only after collecting the permitted fingerprints,
+      // in the same transaction as the removal and provider revocation.
+      if(anchorIds.length)await tx.run(`UPDATE material_state SET current=false,updated_at=now()
+        WHERE kind='material_evidence' AND content_text=ANY($1)`,[anchorIds]);
       await invalidateEvidenceHistory(this.db,[...all,...retiredMemoryIds,...materialIds],
         preserveDialogue?'retired':true,retained);
       const links=await tx.all<{owner_type:string;owner_id:string}>(`SELECT DISTINCT owner_type,owner_id FROM evidence_links
