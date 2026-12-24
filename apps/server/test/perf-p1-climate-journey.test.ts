@@ -1,3 +1,5 @@
+import {observeRowWrites} from './fixtures/pg-writer.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -28,16 +30,6 @@ const FAILED_DAYS = ['2026-11-13', '2026-11-15', '2026-11-16'];
 const STEADY_DAY = '2026-11-14';
 const QUIET_DAY = '2026-11-30';
 
-function totalChanges(store: EvidenceStore): number {
-  const pragma = store.db.prepare('PRAGMA total_changes').get() as { total_changes: number } | undefined;
-  if (pragma) return Number(pragma.total_changes);
-  return Number((store.db.prepare('SELECT total_changes() AS total_changes').get() as { total_changes: number }).total_changes);
-}
-
-function planDetails(store: EvidenceStore, sql: string): string[] {
-  return (store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map(row => row.detail);
-}
-
 async function seedRealisticCleanV2Data(store: EvidenceStore): Promise<void> {
   const dates = Array.from({ length: 60 }, (_, index) => new Date(Date.UTC(2026, 9, 1 + index)).toISOString().slice(0, 10));
   const sources = ['note', 'screen', 'calendar', 'file', 'message', 'note', 'screen', 'file'] as const;
@@ -59,19 +51,19 @@ async function seedRealisticCleanV2Data(store: EvidenceStore): Promise<void> {
         durationMs: source === 'note' ? 0 : 60_000,
         privacy: { collection: 'content', excluded: false },
       });
-      if (index % sources.length === 7) store.db.prepare("UPDATE items SET mime = 'audio/ogg' WHERE id = ?").run(id);
+      if (index % sources.length === 7) await store.db.run("UPDATE items SET mime = 'audio/ogg' WHERE id = $1", [id]);
       if (index < 4) {
-        store.db.prepare("UPDATE items SET content_text = '', payload_json = json_set(payload_json, '$.ocrText', '') WHERE id = ?").run(id);
-        store.db.prepare(`
+        await store.db.run("UPDATE items SET content_text = '', payload_json = jsonb_set(payload_json,'{ocrText}',to_jsonb(''::text)) WHERE id = $1", [id]);
+        await store.db.run(`
           INSERT INTO item_outputs(id, item_id, kind, revision, content_text, metadata_json, current, created_at, updated_at)
-          VALUES(?, ?, 'summary', '1', ?, '{}', 1, ?, ?)
-        `).run(`generated-output-${id}`, id, `Derived summary for ${date} item ${index}`, capturedAt, capturedAt);
+          VALUES($1, $2, 'summary', '1', $3, '{}',true, $4, $5)
+        `, [`generated-output-${id}`, id, `Derived summary for ${date} item ${index}`, capturedAt, capturedAt]);
       }
     }
     for (let index = 0; index < 4; index++) {
       const id = randomUUID();
       const at = new Date(Date.parse(`${date}T14:00:00.000Z`) + index * 15 * 60_000).toISOString();
-      insertMemoryRow(store.db, id, at, {
+      await insertMemoryRow(store.db, id, at, {
         id,
         title: `Generated memory ${dayIndex}-${index}`,
         statement: `Generated durable fact for ${date} memory ${index}`,
@@ -92,14 +84,14 @@ async function seedRealisticCleanV2Data(store: EvidenceStore): Promise<void> {
     durationMs: 0,
     privacy: { collection: 'content', excluded: false },
   });
-  store.db.prepare('UPDATE items SET context_end = ? WHERE id = ?').run('2026-11-10T00:30:00.000Z', spanningId);
+  await store.db.run('UPDATE items SET context_end = $1 WHERE id = $2', ['2026-11-10T00:30:00.000Z', spanningId]);
 
-  const records = store.db.prepare(`
+  const records = await store.db.get(`
     SELECT
       (SELECT COUNT(*) FROM items) AS captures,
       (SELECT COUNT(*) FROM memories) AS memories,
       (SELECT COUNT(*) FROM item_outputs) AS outputs
-  `).get() as { captures: number; memories: number; outputs: number };
+  `) as { captures: number; memories: number; outputs: number };
   assert.equal(records.captures, 1_921);
   assert.equal(records.memories, 240);
   assert.equal(records.outputs, 240);
@@ -108,7 +100,7 @@ async function seedRealisticCleanV2Data(store: EvidenceStore): Promise<void> {
 
 test('mock big-data climate map user journey is read-only, cached, immediately fresh and index-backed', { timeout: 120_000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-perf-p1-climate-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   await seedRealisticCleanV2Data(store);
   const executor = new ExecutionEngine(store);
   let configured = false;
@@ -143,13 +135,13 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
     },
   });
   t.after(async () => {
-    plugin.close();
+    await plugin.close();
     await analyzer.close();
     await routes.close();
     await app.close();
     await root.fiber.dispose();
     await executor.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   await routes.install(plugin.route);
@@ -168,26 +160,37 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
     activityMix: { create: 50, collab: 20, life: 30, chores: 0 }, activities: [],
   }, TIME_ZONE);
   const jobInput = (date: string) => ({ pluginId: CLIMATE_MAP_PLUGIN_ID, date, timeZone: TIME_ZONE, inputHash: `generated-${date}` });
-  executor.enqueue('generated-pending', 'plugin.insight.analyze', jobInput(PENDING_DAY), { id: 'generated-pending-day' });
+  await executor.enqueue('generated-pending', 'plugin.insight.analyze', jobInput(PENDING_DAY), { id: 'generated-pending-day' });
   for (const date of FAILED_DAYS) {
     const id = `generated-failed-${date}`;
-    executor.enqueue('generated-failed', 'plugin.insight.analyze', jobInput(date), { id });
-    executor.fail(id, 'generated_failure');
-    store.db.prepare('INSERT INTO plugin_insight_auto_retries(step_id, retry_count, next_retry_at) VALUES(?, 3, 0)').run(id);
+    await executor.enqueue('generated-failed', 'plugin.insight.analyze', jobInput(date), { id });
+    await executor.fail(id, 'generated_failure');
+    await store.db.run('INSERT INTO plugin_insight_auto_retries(step_id, retry_count, next_retry_at) VALUES($1, 3, 0)', [id]);
   }
   const spanningDay = await plugin.store.getDay('2026-11-09', TIME_ZONE);
   assert.equal(spanningDay.evidenceCount, 37, 'cross-midnight evidence remains on its start day');
 
   const countSpy = t.mock.method(plugin.store, 'countEvidenceByDate');
   const gatherSpy = t.mock.method(plugin.store, 'gatherDayContext');
-  const prepareSpy = t.mock.method(store.db, 'prepare');
+  // Replace total_changes with a database-wide count, including rolled-back
+  // writes and writes through other pool sessions during a request.
+  await observeRowWrites(store);
+  const totalChanges = async ()=>(await store.db.get('SELECT CASE WHEN is_called THEN last_value ELSE 0 END n FROM generated_reads'))!.n;
+  await store.db.exec('ANALYZE items');
+  const prepareSpy = t.mock.method(store.db,'all');
+  async function plan(match:string) {
+    const call=prepareSpy.mock.calls.find(({arguments:[sql]})=>sql.includes(match));
+    assert.ok(call,'missing query '+match);
+    const [sql,params]=call.arguments;
+    return (await store.db.all('EXPLAIN (ANALYZE, BUFFERS) '+sql,params)).map(row=>row['QUERY PLAN']).join('\n');
+  }
 
   const monthStarted = performance.now();
-  const writesBeforeMonth = totalChanges(store);
+  const writesBeforeMonth = await totalChanges();
   const monthResponse = await app.inject('/api/climate-map/month?year=2026&month=11&tz=UTC');
   const coldMonthMs = performance.now() - monthStarted;
   assert.equal(monthResponse.statusCode, 200, monthResponse.body);
-  assert.equal(totalChanges(store), writesBeforeMonth, 'month GET performs zero SQLite writes');
+  assert.equal(await totalChanges(), writesBeforeMonth, 'month GET performs zero PostgreSQL writes');
   const month = monthResponse.json() as ClimateMonthResponse;
   const november = new Map(month.days.map(day => [day.date, day]));
   assert.equal(november.get(DAY_A)?.analysisState, 'analyzed');
@@ -200,11 +203,11 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
 
   const readDay = async (date: string) => {
     const started = performance.now();
-    const writesBefore = totalChanges(store);
+    const writesBefore = await totalChanges();
     const response = await app.inject(`/api/climate-map/day/${date}?tz=UTC`);
     const elapsed = performance.now() - started;
     assert.equal(response.statusCode, 200, response.body);
-    assert.equal(totalChanges(store), writesBefore, `day ${date} GET performs zero SQLite writes`);
+    assert.equal(await totalChanges(), writesBefore, `day ${date} GET performs zero PostgreSQL writes`);
     return { day: response.json() as ClimateDayRecord, elapsed };
   };
   const coldA = await readDay(DAY_A);
@@ -226,11 +229,9 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
   const externallyRefreshedA = await readDay(DAY_A);
   assert.equal(externallyRefreshedA.day.evidenceCount, 37, 'the revision token invalidates a warm day after ingest');
 
-  const captureCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('FROM items') && String(call.arguments[0]).includes('COALESCE(context_at, occurred_at) < ?'));
-  assert.ok(captureCall, 'captured the real queryVisibleCaptures SQL');
-  const capturePlan = planDetails(store, String(captureCall.arguments[0]));
-  assert.ok(capturePlan.some(detail => detail.includes('items_cap_effective_time')), capturePlan.join('\n'));
-  assert.ok(!capturePlan.some(detail => detail === 'SCAN items'), capturePlan.join('\n'));
+  const capturePlan = await plan('i.capture_source source');
+  assert.match(capturePlan,/Index .*items_context/);
+  assert.doesNotMatch(capturePlan,/Seq Scan on items i\b/);
 
   const octoberBefore = (await app.inject('/api/climate-map/month?year=2026&month=10&tz=UTC')).json() as ClimateMonthResponse;
   assert.ok(octoberBefore.days.every(day => day.analysisState === 'unscanned'));
@@ -266,29 +267,30 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
   assert.equal(freshB.day.energy, 55);
   assert.equal(freshB.day.ownerNote, 'Generated owner reflection');
   assert.equal(freshB.day.source, 'owner');
-  const writesBeforeFreshMonth = totalChanges(store);
+  const writesBeforeFreshMonth = await totalChanges();
   const freshMonthResponse = await app.inject('/api/climate-map/month?year=2026&month=11&tz=UTC');
-  assert.equal(totalChanges(store), writesBeforeFreshMonth, 'fresh month GET performs zero SQLite writes');
+  assert.equal(await totalChanges(), writesBeforeFreshMonth, 'fresh month GET performs zero PostgreSQL writes');
   const freshMonth = freshMonthResponse.json() as ClimateMonthResponse;
   const freshMonthB = freshMonth.days.find(day => day.date === DAY_B);
   assert.equal(freshMonthB?.weather, 'calm');
   assert.equal(freshMonthB?.source, 'owner');
   assert.equal(freshMonthB?.analysisState, 'analyzed');
 
+  // Older dates for the same plugin distinguish date-key lookup from a
+  // scan of every job of this kind.
+  await store.db.run(`INSERT INTO jobs(id,operation_id,kind,state,input)
+    SELECT 'past-'||i,'archive','plugin.insight.analyze','succeeded',
+      jsonb_build_object('pluginId',$1::text,'date',date '2025-01-01'-i) FROM generate_series(1,5000) i`,[CLIMATE_MAP_PLUGIN_ID]);
+  await store.db.exec('ANALYZE jobs');
   prepareSpy.mock.resetCalls();
-  const states = analyzer.getDateStates(CLIMATE_MAP_PLUGIN_ID, [PENDING_DAY, ...FAILED_DAYS]);
+  const states = await analyzer.getDateStates(CLIMATE_MAP_PLUGIN_ID, [PENDING_DAY, ...FAILED_DAYS]);
   assert.equal(states.get(PENDING_DAY), 'pending');
   for (const date of FAILED_DAYS) assert.equal(states.get(date), 'failed');
-  const jobsCall = prepareSpy.mock.calls.find(call => String(call.arguments[0]).includes('FROM jobs'));
-  assert.ok(jobsCall, 'captured the real getDateStates SQL');
-  const jobsPlan = planDetails(store, String(jobsCall.arguments[0]));
-  assert.ok(jobsPlan.some(detail => detail.includes('jobs_insight_auto_lookup')), jobsPlan.join('\n'));
-  assert.ok(!jobsPlan.some(detail => detail === 'SCAN jobs'), jobsPlan.join('\n'));
-  assert.equal(
-    prepareSpy.mock.calls.filter(call => String(call.arguments[0]).includes('FROM plugin_insight_auto_retries')).length,
-    1,
-    'all exhausted retry states are fetched in one batch',
-  );
+  assert.equal(prepareSpy.mock.calls.filter(({arguments:[sql]})=>sql.includes('plugin_insight_auto_retries')).length,1,
+    'one joined lookup supplies all exhausted retry states');
+  const jobsPlan=await plan('FROM jobs j LEFT JOIN plugin_insight_auto_retries');
+  assert.match(jobsPlan,/Index .*jobs_insight_auto_lookup/);
+  assert.doesNotMatch(jobsPlan,/Seq Scan on jobs/);
 
   t.diagnostic(`climate journey timings ${JSON.stringify({
     records: 2_401,
@@ -302,7 +304,7 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
 
 test('auto analysis reuses the execution plan snapshot instead of gathering the day four times', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-perf-p1-auto-snapshot-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const executor = new ExecutionEngine(store);
   const analyzer = new InsightAutoAnalyzer({
     db: store.db,
@@ -328,10 +330,10 @@ test('auto analysis reuses the execution plan snapshot instead of gathering the 
     },
   });
   t.after(async () => {
-    plugin.close();
+    await plugin.close();
     await analyzer.close();
     await executor.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true, force: true });
   });
   await plugin.build.enable();
@@ -343,7 +345,7 @@ test('auto analysis reuses the execution plan snapshot instead of gathering the 
   const gatherSpy = t.mock.method(plugin.store, 'gatherDayContext');
   const ensured = await analyzer.ensureDates(CLIMATE_MAP_PLUGIN_ID, ['2026-12-01']);
   assert.deepEqual(ensured.queuedDates, ['2026-12-01']);
-  const job = executor.list({ kind: 'plugin.insight.analyze' }).items[0];
+  const job = (await executor.list({ kind: 'plugin.insight.analyze' })).items[0];
   assert.ok(job);
   await executor.drain([job.id]);
   assert.equal(modelCalls, 1);

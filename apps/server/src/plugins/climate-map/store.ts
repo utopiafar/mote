@@ -289,7 +289,7 @@ export class ClimateMapStore {
       await this.storage.set(META_TIMEZONE_KEY, normalized, NS_META);
     }
     this.invalidateReadCache();
-    if (Object.keys(configPatch).length || patch.timeZone !== undefined) this.onChanged?.();
+    if (Object.keys(configPatch).length || patch.timeZone !== undefined) await this.onChanged?.();
     return this.getSettings();
   }
 
@@ -328,7 +328,7 @@ export class ClimateMapStore {
       if (inferred && ownerControlsDay(await this.getStoredDay(day.date))) return false;
       await this.storage.set(day.date, day, NS_DAYS);
       this.invalidateReadCache();
-      this.onChanged?.();
+      await this.onChanged?.();
       return true;
     });
     this.dayWrites = write.then(() => {}, () => {});

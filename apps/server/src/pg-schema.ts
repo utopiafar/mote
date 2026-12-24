@@ -437,6 +437,8 @@ const execution = `
   CREATE INDEX IF NOT EXISTS jobs_operation ON jobs (operation_id, active, created_at);
   CREATE INDEX IF NOT EXISTS jobs_subject ON jobs (subject_item_id) WHERE subject_item_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_kind_state ON jobs (kind, state, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS jobs_insight_auto_lookup ON jobs ((input->>'pluginId'), (input->>'date'), queue_seq DESC)
+    WHERE kind='plugin.insight.analyze';
   CREATE INDEX IF NOT EXISTS jobs_ancestors ON jobs USING gin (ancestors_json jsonb_path_ops);
   CREATE TABLE IF NOT EXISTS operation_changes (
     seq BIGINT PRIMARY KEY, operation_id TEXT NOT NULL
