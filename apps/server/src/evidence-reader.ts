@@ -1255,8 +1255,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'
       JOIN material_state r ON r.id='mr:'||e.item_id||'@'||e.revision AND r.kind='material_revision'
       WHERE h.current AND ${historical?'TRUE':"CAST((r.metadata_json#>>'{sequence}') AS INTEGER)>=CAST(COALESCE((h.metadata_json#>>'{min_visible_sequence}'),'1') AS INTEGER)"} AND (
-        EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id'))
-        OR EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json#>>'{anchor_id}')=e.content_text))`,[encoded]) as {id:string;material_id:string;revision:string;block_id:string}[]:[];
+        EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json->>'anchor_id')=e.content_text)
+        OR EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND b.item_id=e.item_id AND b.revision=e.revision AND (b.metadata_json->>'block_id')=(e.metadata_json->>'block_id') AND (b.metadata_json->>'anchor_id')=e.content_text))`,[encoded]) as {id:string;material_id:string;revision:string;block_id:string}[]:[];
     const fileChunks=this.files?await db.all(`SELECT c.id,c.item_id AS capture_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN item_chunks c ON c.id=wanted.value
       JOIN item_outputs a ON a.id=(c.metadata_json#>>'{artifact_id}') AND a.kind='file_artifact'
       JOIN file_control_state v ON v.id='fv:'||c.item_id AND v.kind='file_version' WHERE a.current`,[encoded]) as {id:string;capture_id:string}[]:[];

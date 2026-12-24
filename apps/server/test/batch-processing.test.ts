@@ -93,6 +93,26 @@ test('an item authority check revalidates its frozen originals once per check',a
   assert.deepEqual(checked,[1,2],'each fresh grant validates the current frozen input once');
 });
 
+test('a matching block name cannot authorize or disclose a different Material anchor',async t=>{
+  const f=await fixture(t,async()=>assert.fail('No model work is authorized'),false);
+  const id=await f.note('anchor mismatch');
+  await f.node.materialOrganizer.tick(100);
+  const {materials,store,featureServices:{evidenceReader}}=f.node;
+  const note=(await materials.list({kind:'mote.note',limit:10})).items.find(item=>item.origin.externalId===id);
+  assert.ok(note);
+  const [anchor]=await materials.evidenceIds(note.ref);
+  assert.ok(anchor);
+  assert.deepEqual((await materials.evidence([anchor])).map(record=>record.id),[anchor]);
+  assert.equal(await evidenceReader.contextDependenciesAllowed([anchor]),true);
+  // Simulate a stale binding while the revision and block name still match.
+  const changed=await store.db.run(`UPDATE material_state SET metadata_json=jsonb_set(metadata_json,'{anchor_id}',to_jsonb($1::text))
+    WHERE kind='material_block' AND item_id=$2 AND revision=$3 AND metadata_json->>'anchor_id'=$4`,
+    [randomUUID(),note.id,note.revision,anchor]);
+  assert.equal(changed.changes,1);
+  const bodies=await materials.evidence([anchor]),allowed=await evidenceReader.contextDependenciesAllowed([anchor]);
+  assert.deepEqual({bodies:bodies.map(record=>record.id),allowed},{bodies:[],allowed:false});
+});
+
 test('batch admission retains all original pins for a long Material',async t=>{
   const f=await fixture(t,async()=>assert.fail('The model is deliberately unavailable'),false);
   const id=await f.note('x'.repeat(14_200));

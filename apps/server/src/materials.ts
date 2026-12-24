@@ -786,7 +786,7 @@ export class MaterialStore {
        SELECT e.content_text AS id,${metadataOnly?"''":BLOCK_TEXT} AS text,
        CASE WHEN $2='material_block_version' THEN b.metadata_json->>'locator' END AS locator,c.metadata_json::text AS evidence_context
        FROM material_state e JOIN material_state b ON b.kind=$2 AND b.item_id=e.item_id AND b.revision=e.revision
-          AND b.metadata_json->>'block_id'=e.metadata_json->>'block_id'
+          AND b.metadata_json->>'anchor_id'=e.content_text AND b.metadata_json->>'block_id'=e.metadata_json->>'block_id'
        ${metadataOnly?'':BLOCK_TEXT_JOIN}
        LEFT JOIN material_state c ON c.id='mat_ec:'||e.content_text AND c.kind='material_evidence_ctx'
        WHERE e.kind='material_evidence' AND e.content_text=ANY($1::text[])`,[wanted,kind]);
