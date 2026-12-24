@@ -13,17 +13,18 @@ const token='generated-retrieval-benchmark-token';let dimensions=768;
 const provider=createServer(async(req,res)=>{for await(const _chunk of req){};res.setHeader('content-type','application/json');res.end(JSON.stringify({data:[{embedding:Array.from({length:dimensions},(_,i)=>i===0?1:0)}]}));});
 await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
 const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:token,tokenPath:'generated'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'generated',baseUrl:`http://127.0.0.1:${(provider.address() as {port:number}).port}`,apiKey:''}}}};
-const fixture=await buildApp(config,{agent:{configured:false,query:async()=>{throw Error('No live model in this benchmark');},close:async()=>{}}});
+const fixture=await buildApp(config,{backgroundWorker:false,agent:{configured:false,query:async()=>{throw Error('No live model in this benchmark');},close:async()=>{}}});
 const {store,app,indexer}=fixture,rows=9000,reports:unknown[]=[];
 const record=(n:number)=>({id:randomUUID(),deviceId:'generated-persona',deviceName:'Generated Persona',platform:'import',source:'note',durationMs:0,capturedAt:new Date(Date.parse('2026-07-01')+Math.floor(n/200)*86400000+n%200*60000).toISOString(),ocrText:`Generated record ${n}; retrieval responsiveness fixture.`});
 try{
  assert.ok(indexer,'Generated embedding configuration must enable the retrieval indexer');
- for(let start=0;start<rows;start+=100)await store.ingestBatch(Array.from({length:100},(_,i)=>record(start+i)));
+ const records=Array.from({length:rows},(_,i)=>record(i));
+ for(let start=0;start<rows;start+=100)await store.ingestBatch(records.slice(start,start+100));
  const base=await app.listen({host:'127.0.0.1',port:0}),headers={authorization:'Bearer '+token,'content-type':'application/json'};
  for(const size of [768,1536]){
   dimensions=size;
-  const vector=JSON.stringify(Array.from({length:size},(_,i)=>Number(((i%13+1)/14).toFixed(5))));
-  store.db.prepare("UPDATE captures SET embedding=?,embedding_model='generated',index_status='indexed'").run(vector);
+  const vector=Array.from({length:size},(_,i)=>Number(((i%13+1)/14).toFixed(5)));
+  for(const row of records)await store.indexed(row.id,vector,'generated');
   let done=false;const latencies:{route:string;ms:number}[]=[],start=performance.now();
   const search=indexer.search({query:`generated-dimension-${size}`,limit:10}).finally(()=>{done=true;});
   const probe=async()=>{do{for(const path of ['/api/health','/api/captures?limit=10']){const begin=performance.now(),response=await fetch(base+path,{headers});assert.equal(response.status,200);await response.arrayBuffer();latencies.push({route:path,ms:performance.now()-begin});}const begin=performance.now(),response=await fetch(base+'/api/captures',{method:'POST',headers,body:JSON.stringify({...record(8999),ocrText:'Generated concurrent upload'})});assert.equal(response.status,201);await response.arrayBuffer();latencies.push({route:'POST /api/captures',ms:performance.now()-begin});await new Promise(r=>setTimeout(r,10));}while(!done);};

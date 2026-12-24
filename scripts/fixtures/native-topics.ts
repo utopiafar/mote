@@ -19,16 +19,16 @@ node.app.post('/api/__fixture/hold-detail',async()=>{holdNextDetail=true;return 
 node.app.post('/api/__fixture/release-detail',async()=>{releaseDetail?.();releaseDetail=undefined;return {ok:true};});
 node.app.post('/api/__fixture/mode',async req=>{mode=String((req.body as any).mode);return {mode};});
 node.app.get('/api/__fixture/state',async()=>({...state,held:!!releaseDetail}));
-node.app.post('/api/__fixture/empty',async()=>{for(const id of ids)node.memories.delete(id);return {ok:true};});
-node.app.post('/api/__fixture/invalidate',async()=>{node.memories.delete(ids[0]);return {ok:true};});
+node.app.post('/api/__fixture/empty',async()=>{for(const id of ids)await node.memories.delete(id);return {ok:true};});
+node.app.post('/api/__fixture/invalidate',async()=>{await node.memories.delete(ids[0]);return {ok:true};});
 node.app.post('/api/__fixture/reset',async()=>{
- mode='online';detailMode='online';holdNextDetail=false;holdNextOriginal=false;releaseDetail?.();releaseDetail=undefined;for(const row of node.store.db.prepare('SELECT id FROM memories').all())try{node.memories.delete(String(row.id));}catch{}ids=[];
+ mode='online';detailMode='online';holdNextDetail=false;holdNextOriginal=false;releaseDetail?.();releaseDetail=undefined;for(const id of ids)await node.memories.delete(id);ids=[];
  const notes:string[]=[];const at=new Date().toISOString();
  for(let i=0;i<32;i++){
   const id=randomUUID(),text='Synthetic native topic original '+i;notes.push(id);
   await node.store.ingest({id,deviceId:'generated-topics-device',deviceName:'Synthetic native fixture',platform:'import',capturedAt:at,durationMs:0,source:'note',appId:'mote.note',appName:'Synthetic topic note',ocrText:text,privacy:{excluded:false,redacted:false,mode:'none'}});
-  const result=fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Synthetic topic memory '+i,statement:text+' ['+id+']',uncertainty:'Synthetic fixture only',evidenceIds:[id]}]}),citations:[{id,capturedAt:at,appName:'Synthetic topic note',excerpt:text}],trace:[],runId:randomUUID()});
-  const saved=node.memories.extract(result,'fixture',{reviewReceipt:{policy:'bounded-exact-review@1',decision:'independent',draftRunId:result.runId!,reviewRunId:randomUUID(),checkedAt:at,deletionSnapshot:node.memories.deletions.snapshot()}}).items[0];node.memories.publish(saved.id);ids.push(saved.id);
+  const result=await fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Synthetic topic memory '+i,statement:text+' ['+id+']',uncertainty:'Synthetic fixture only',evidenceIds:[id]}]}),citations:[{id,capturedAt:at,appName:'Synthetic topic note',excerpt:text}],trace:[],runId:randomUUID()});
+  const saved=(await node.memories.extract(result,'fixture',{reviewReceipt:{policy:'bounded-exact-review@1',decision:'independent',draftRunId:result.runId!,reviewRunId:randomUUID(),checkedAt:at,deletionSnapshot:await node.memories.deletions.snapshot()}})).items[0];await node.memories.publish(saved.id);ids.push(saved.id);
  }
  await node.featureServices.contextTrees.automatic!.classify({operationId:randomUUID(),classifierId:'fixture',memoryIds:ids},{admissionId:'generated-only-admission',signal:new AbortController().signal,assertCurrent:()=>{}});
  const trees=await node.featureServices.contextTrees.automatic!.trees();

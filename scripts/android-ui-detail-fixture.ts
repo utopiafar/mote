@@ -13,28 +13,29 @@ import {reviewMemory,memoryReviewReceipt} from '../apps/server/src/memory-review
 
 /** Isolated populated detail pages. Every original, package and model result is generated. */
 export async function prepareAndroidDetailFixture(node:Awaited<ReturnType<typeof buildApp>>,directory:string) {
-  node.memoryAutomation.command('pause',{operationId:randomUUID(),expectedRevision:node.memoryAutomation.state().revision});
+  await node.memoryAutomation.command('pause',{operationId:randomUUID(),expectedRevision:(await node.memoryAutomation.state()).revision});
   const at=new Date().toISOString(),sourceId='generated-android-detail-source',text='Generated owner statement · 中文 🐾. Preserve this exact original evidence. Generated appointment: September 18, 2099, 15:00–16:00 Asia/Shanghai.';
-  node.sources.register({id:sourceId,name:'Generated detail source',kind:'local-files',deviceId:'generated-detail-device',platform:'import',retention:'archive'});
-  node.sources.updateContext(sourceId,{expectedVersion:0,description:'Generated source ownership description. All originals belong to this fixture.'});
-  const bytes=Buffer.from(text),begun=node.files.begin({sourceId,item:{externalId:'generated-original.txt',revision:'1',observedAt:at,title:'Generated original.txt',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
-  node.files.part(begun.uploadId,0,bytes,()=>{});const ack=await node.files.commit(begun.uploadId,()=>{});
+  await node.sources.register({id:sourceId,name:'Generated detail source',kind:'local-files',deviceId:'generated-detail-device',platform:'import',retention:'archive'});
+  await node.sources.updateContext(sourceId,{expectedVersion:0,description:'Generated source ownership description. All originals belong to this fixture.'});
+  const bytes=Buffer.from(text),begun=await node.files.begin({sourceId,item:{externalId:'generated-original.txt',revision:'1',observedAt:at,title:'Generated original.txt',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});
+  await node.files.part(begun.uploadId,0,bytes,()=>{});const ack=await node.files.commit(begun.uploadId,()=>{});
   await node.processing.runtime.ready;
   const processing={...node.processing.view().settings,enabled:true,summarize:false};
-  node.processing.update({revision:node.processing.view().revision,settings:processing,policy:fixtureFilePolicy(processing,node.processing.runtime.registry)});
+  await node.processing.update({revision:node.processing.view().revision,settings:processing,policy:fixtureFilePolicy(processing,node.processing.runtime.registry)});
   await node.processing.tick();
-  if(!node.files.chunks(ack.id).length)throw new Error('Generated original must finish actual native text processing');
+  const chunks=await node.files.chunks(ack.id);
+  if(!chunks.length)throw new Error('Generated original must finish actual native text processing');
   const memberId='generated-detail-member';
-  const material=node.materials.publish({id:materialId(sourceId,'generated-detail-material'),kind:'mote.file',schemaVersion:1,title:'Generated detail material',origin:{sourceId,externalId:'generated-detail-material'},members:[{id:memberId,kind:'capture',ref:'capture:'+ack.id}],blocks:[{id:'generated-detail-block',kind:'text',format:'plain',text,memberIds:[memberId]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
-  const evidence=node.files.chunks(ack.id)[0];
-  const draft=fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated detail memory',statement:`Generated owner statement [${evidence.id}]`,uncertainty:'Generated fixture only',evidenceIds:[evidence.id]}]}),citations:[{id:evidence.id,capturedAt:evidence.capturedAt,appName:evidence.appName,excerpt:evidence.ocrText}],trace:[],runId:'generated-detail-memory'});
+  const material=await node.materials.publish({id:materialId(sourceId,'generated-detail-material'),kind:'mote.file',schemaVersion:1,title:'Generated detail material',origin:{sourceId,externalId:'generated-detail-material'},members:[{id:memberId,kind:'capture',ref:'capture:'+ack.id}],blocks:[{id:'generated-detail-block',kind:'text',format:'plain',text,memberIds:[memberId]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+  const evidence=chunks[0];
+  const draft=await fixtureMemoryResult(node.memories,{answer:JSON.stringify({memories:[{title:'Generated detail memory',statement:`Generated owner statement [${evidence.id}]`,uncertainty:'Generated fixture only',evidenceIds:[evidence.id]}]}),citations:[{id:evidence.id,capturedAt:evidence.capturedAt,appName:evidence.appName,excerpt:evidence.ocrText}],trace:[],runId:'generated-detail-memory'});
   const reviewed=await reviewMemory({question:'Review generated fixture evidence',skill:'memory-extraction',responseMode:'memory-extraction',evidenceIds:[evidence.id]},draft,async()=>({...draft,runId:'generated-independent-detail-review'}),{deletions:node.memories.deletions});
-  const memory=node.memories.publish(node.memories.extract(reviewed,'generated-no-live-model',{reviewReceipt:memoryReviewReceipt(reviewed)}).items[0]!.id);
+  const memory=await node.memories.publish((await node.memories.extract(reviewed,'generated-no-live-model',{reviewReceipt:memoryReviewReceipt(reviewed)})).items[0]!.id);
   // A deterministic generated model proposes the known fixture appointment;
   // the real host validates its literal quote and persists the proposal gate.
   const calendar=new Actions(node.store,node.files,async input=>({answer:JSON.stringify({actions:input.evidenceIds?.includes(evidence.id)?[{kind:'calendar.create',event:{title:'Generated calendar review',start:'2099-09-18T15:00:00+08:00',end:'2099-09-18T16:00:00+08:00',allDay:false,timeZone:'Asia/Shanghai',location:'Generated room',description:'Generated fixture only'},uncertainty:'Generated schedule fixture',sameAs:null,evidence:[{id:evidence.id,quote:text}]}]:[]}),citations:[{id:evidence.id,capturedAt:evidence.capturedAt,appName:evidence.appName,excerpt:text}],trace:[],runId:'generated-calendar-proposal'}),()=>true);
-  calendar.configure({enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]});await calendar.tick();
-  if(!calendar.list().some(item=>item.event.title==='Generated calendar review'))throw new Error('Generated calendar proposal must pass actual host evidence validation');
+  await calendar.configure({enabled:true,timeZone:'Asia/Shanghai',reviewDeviceIds:[]});await calendar.tick();
+  if(!(await calendar.list()).some(item=>item.event.title==='Generated calendar review'))throw new Error('Generated calendar proposal must pass actual host evidence validation');
   await calendar.close();
   const generatedPixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==';
   const imported=await node.imports.create({name:'Generated preview import',processing:'preview',files:[{name:'generated-preview.png',mimeType:'image/png',dataBase64:generatedPixel}]});
@@ -63,15 +64,15 @@ export async function prepareAndroidDetailFixture(node:Awaited<ReturnType<typeof
   };
   Object.defineProperty(node.pluginCenter.releases,'transport',{value:transport});
   const release=await node.pluginCenter.resolve({repository,tag});
-  node.pluginCenter.install({operationId:randomUUID(),expectedRevision:node.pluginCenter.revision(),previewId:release.id});
+  await node.pluginCenter.install({operationId:randomUUID(),expectedRevision:await node.pluginCenter.revision(),previewId:release.id});
   const until=Date.now()+10000;
-  while(node.pluginCenter.view().packages[0]?.state==='installing'&&Date.now()<until){await node.executor.tick();await new Promise(resolve=>setTimeout(resolve,20));}
-  const installed=node.pluginCenter.view().packages[0];if(installed?.state!=='installed')throw new Error('Generated release installation did not finish');
-  const instance=node.pluginCenter.configure(undefined,{operationId:randomUUID(),expectedRevision:node.pluginCenter.revision(),packageId:installed.id,name:'Generated UI memory plan',scope:'default',configuration:{recordFile:join(directory,'generated-memory-records.json'),controlFile:join(directory,'generated-memory-control.json'),label:'generated-UI-only'}});
-  node.pluginCenter.action(instance.id,'check',{operationId:randomUUID(),expectedRevision:instance.revision});
-  while(node.pluginCenter.instanceView(instance.id).observed==='checking'&&Date.now()<until){await node.executor.tick();await new Promise(resolve=>setTimeout(resolve,20));}
-  const checked=node.pluginCenter.instanceView(instance.id);if(checked.observed!=='ready')throw new Error('Generated executable provider capability check did not finish');
-  node.pluginCenter.action(instance.id,'enable',{operationId:randomUUID(),expectedRevision:checked.revision});
-  node.pluginCenter.configure(undefined,{operationId:randomUUID(),expectedRevision:node.pluginCenter.revision(),packageId:installed.id,name:'Generated editable instance',scope:'default',configuration:{recordFile:join(directory,'generated-editable-records.json'),controlFile:join(directory,'generated-editable-control.json'),label:'generated-disabled-UI-only'}});
+  while((await node.pluginCenter.view()).packages[0]?.state==='installing'&&Date.now()<until){await node.executor.tick();await new Promise(resolve=>setTimeout(resolve,20));}
+  const installed=(await node.pluginCenter.view()).packages[0];if(installed?.state!=='installed')throw new Error('Generated release installation did not finish');
+  const instance=await node.pluginCenter.configure(undefined,{operationId:randomUUID(),expectedRevision:await node.pluginCenter.revision(),packageId:installed.id,name:'Generated UI memory plan',scope:'default',configuration:{recordFile:join(directory,'generated-memory-records.json'),controlFile:join(directory,'generated-memory-control.json'),label:'generated-UI-only'}});
+  await node.pluginCenter.action(instance.id,'check',{operationId:randomUUID(),expectedRevision:instance.revision});
+  while((await node.pluginCenter.instanceView(instance.id)).observed==='checking'&&Date.now()<until){await node.executor.tick();await new Promise(resolve=>setTimeout(resolve,20));}
+  const checked=await node.pluginCenter.instanceView(instance.id);if(checked.observed!=='ready')throw new Error('Generated executable provider capability check did not finish');
+  await node.pluginCenter.action(instance.id,'enable',{operationId:randomUUID(),expectedRevision:checked.revision});
+  await node.pluginCenter.configure(undefined,{operationId:randomUUID(),expectedRevision:await node.pluginCenter.revision(),packageId:installed.id,name:'Generated editable instance',scope:'default',configuration:{recordFile:join(directory,'generated-editable-records.json'),controlFile:join(directory,'generated-editable-control.json'),label:'generated-disabled-UI-only'}});
   return {generatedOnly:true,sourceId,fileId:ack.id,materialId:material.id,memoryId:memory.id,importId:imported.id,repository,tag,pluginInstanceId:instance.id};
 }

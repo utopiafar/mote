@@ -4,7 +4,7 @@ import {EvidenceStore as Store} from '../apps/server/src/evidence-store.js';
 /** Entirely fictional. Stable scenario labels are test annotations, not product dispatch. */
 export async function seedMemoryFixtures(store:Store,count=480){
   const sources=new SourceStore(store),ids:string[]=[],anchors:Record<string,string>={};
-  for(let device=0;device<4;device++)sources.register({id:'fixture-source-'+device,name:'合成档案 '+device,kind:'custom',deviceId:'fixture-device-'+device,platform:'import'});
+  for(let device=0;device<4;device++)await sources.register({id:'fixture-source-'+device,name:'合成档案 '+device,kind:'custom',deviceId:'fixture-device-'+device,platform:'import'});
   const special=[
     ['preference-old','作者陈禾，2026年3月1日：我为项目青岚选择 SQLite；当时偏好本地单文件数据库。'],
     ['preference-new','作者陈禾，2026年8月28日：青岚项目已迁移到 PostgreSQL，取代3月的 SQLite 方案，原因是现在需要多用户并发。该决定只适用于青岚。'],
@@ -28,13 +28,14 @@ export async function seedMemoryFixtures(store:Store,count=480){
     const item={externalId:'fixture-record-'+i,revision:'1',observedAt:i===9?'2026-08-29T08:00:00.000Z':recordedAt,title:scenario?.[0]??`合成资料 ${i}`,text,kind:'file',layer:'original',document:{recordedAt:actualDate,timeBasis:'recorded',contentRole:'authored'}};
     const ack=await sources.upsert('fixture-source-'+device,item);ids.push(ack.id);records.push({source:'fixture-source-'+device,item,id:ack.id});if(scenario)anchors[scenario[0]]=ack.id;
   }
-  const cursor=store.updates(0,1000).nextCursor;
+  const cursor=(await store.updates(0,1000)).nextCursor;
   for(const entry of records.slice(20,32))await sources.upsert(entry.source,entry.item);
-  if(store.updates(0,1000).nextCursor!==cursor)throw Error('Duplicate uploads changed the journal');
+  if((await store.updates(0,1000)).nextCursor!==cursor)throw Error('Duplicate uploads changed the journal');
   const revised:string[]=[],deleted:string[]=[];
   for(const entry of records.slice(40,64)){
     const ack=await sources.upsert(entry.source,{...entry.item,revision:'2',observedAt:'2026-09-01T09:00:00.000Z',text:entry.item.text+' 更正：前一版本的数量不准确；以本版本为准。'});revised.push(ack.id);
   }
-  for(const entry of records.slice(70,78)){store.delete(entry.id);deleted.push(entry.id);}
-  return {ids,anchors,revised,deleted,counts:{originals:count,revisions:24,duplicateUploads:12,privacyDeletes:8,spanDays:180,devices:4,speakers:3,projects:4},currentIds:[...ids.filter(id=>store.isCurrentEvidence(id)),...revised]};
+  for(const entry of records.slice(70,78)){await store.delete(entry.id);deleted.push(entry.id);}
+  const current=await store.currentEvidenceIds(ids);
+  return {ids,anchors,revised,deleted,counts:{originals:count,revisions:24,duplicateUploads:12,privacyDeletes:8,spanDays:180,devices:4,speakers:3,projects:4},currentIds:[...ids.filter(id=>current.has(id)),...revised]};
 }
