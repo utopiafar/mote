@@ -11,13 +11,11 @@ import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type Query
 import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
-import {isQueryOnly,installSchemaPlan} from './schema-installation.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
 import type {FileStore} from './files.js';
 import {insertMemoryRow,updateMemoryRowJson} from './memory-storage-schema.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,addEvidenceLinks,insertEvidenceLink} from './evidence-links.js';
 import {onMemoriesUpdated} from './retirement-hooks.js';
-import {memorySearchSchemaInstallation} from './memory-search-schema.js';
 import {CODING_MEMORY_CONTRACT,codingMemorySchema,memorySchema,memoryAdmissionSchema,memoryRelationSchema,memoryReviewReceiptSchema,type Memory,type MemoryEvidence,type EvidenceRange,type MemoryReviewReceipt} from './memory-schema.js';
 import {memoryImageReadReceipts,memoryImageSelectorSchema} from './memory-image-proof.js';
 import {memoryImageInterpretation,memoryImageLocator} from './memory-image-grants.js';
@@ -111,18 +109,7 @@ export class MemoryStore {
   constructor(public store:Store,public readEvidence:(ids:string[],options?:EvidenceReadOptions)=>MemoryRecord[]=ids=>store.evidence(ids),
     private currentEvidence:(id:string)=>boolean=id=>store.isCurrentEvidence(id),
     private currentEvidenceBatch?:(ids:readonly string[])=>ReadonlySet<string>){
-    if(isQueryOnly(store.db)){
-      this.deletions=openMemoryDeletions(store,{records:{read:ids=>this.readEvidence([...ids])}});
-      return;
-    }
-    let deletions:MemoryDeletions|undefined;
-    installSchemaPlan(store.db,[{...memorySearchSchemaInstallation,install:db=>{
-      // Initialize the deletion ledger before search triggers, while the
-      // common plan checks external facts before either collaborator writes.
-      deletions=openMemoryDeletions(store,{records:{read:ids=>this.readEvidence([...ids])}});
-      memorySearchSchemaInstallation.install(db);
-    }}]);
-    this.deletions=deletions!;
+    this.deletions=openMemoryDeletions(store,{records:{read:ids=>this.readEvidence([...ids])}});
   }
   /** Native card inventory, including stale cards retained in the owner archive. */
   count(){return Number(this.store.db.prepare('SELECT COUNT(*) AS n FROM memories').get()!.n);}

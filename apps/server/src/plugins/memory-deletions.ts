@@ -3,12 +3,10 @@ import type {DatabaseSync} from 'node:sqlite';
 import {z} from 'zod';
 import type {QueryInput} from '@mote/agent';
 import {sourceContentTime,sourceIdSchema,type CaptureRecord,type QueryResult} from '@mote/shared';
-import {isQueryOnly} from '../schema-installation.js';
 import {StoreError,sha256} from '../evidence-store.js';
 
 import {memoryRelationSchema,type Memory} from '../memory-schema.js';
 import {hiddenMemoryOriginal,releasedMemoryOriginal} from '../memory-original-retention.js';
-import {EVIDENCE_LINKS_DDL} from '../unified-storage.js';
 import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,insertEvidenceLink} from '../evidence-links.js';
 import {onMemoriesDeleted,onMemoriesUpdated} from '../retirement-hooks.js';
 
@@ -36,12 +34,6 @@ export class MemoryDeletions {
   private readonly read:(ids:string[])=>CaptureRecord[];
   constructor(private store:MemoryDeletionStore,ports:MemoryDeletionPorts){
     this.read=ids=>ports.records.read(ids);
-    if(isQueryOnly(store.db))return;
-    store.db.exec(`${EVIDENCE_LINKS_DDL}
-      CREATE TABLE IF NOT EXISTS memory_deletions(id TEXT PRIMARY KEY,json TEXT NOT NULL);
-      DROP TRIGGER IF EXISTS memory_deletion_original_removed;
-      DROP TRIGGER IF EXISTS memory_deletion_anchor_removed;
-      DROP TABLE IF EXISTS memory_deletion_dependencies;`);
   }
   export(){return this.store.db.prepare('SELECT json FROM memory_deletions ORDER BY id').all().map(row=>memoryDeletionSchema.parse(JSON.parse(String(row.json))));}
   restore(raw:unknown){

@@ -1,6 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {FastifyRequest} from 'fastify';
-import {watchProjectionWrites} from './sqlite-database.js';
 import {BackgroundWorkerRunner} from './background-worker-runner.js';
 import {resolveDiskSqlitePath} from './background-worker-protocol.js';
 
@@ -19,7 +18,6 @@ export class ReadLanes {
 
 const lanes=new WeakMap<DatabaseSync,ReadLanes>();
 export function openReadLanes(db:DatabaseSync){
-  watchProjectionWrites(db);
   const path=resolveDiskSqlitePath(db);
   if(!path)return;
   const pool=new ReadLanes(path,db);

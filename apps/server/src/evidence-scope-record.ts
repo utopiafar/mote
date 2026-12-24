@@ -1,3 +1,4 @@
+import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {resolveCaptureEventTime,type CaptureRecord} from '@mote/shared';
 import type {EvidenceStore as Store,Range} from './evidence-store.js';
 
@@ -29,8 +30,16 @@ export async function scopeRecords(store:Store,ids:readonly string[],fullProvena
  return rows.map(row=>row.scope);
 }
 
-export function withinEvidenceScope(record:CaptureRecord,scope:Range={}) {
-  const p=record.provenance,coding=p?.document?.coding,eventTime=resolveCaptureEventTime(record);
+export function withinEvidenceScope(record:CaptureRecord|ReleasedMemoryOriginal["record"],scope:Range={}) {
+  const p=record.provenance,coding=p?.document?.coding,eventTime=resolveCaptureEventTime('ocrText' in record?record:{
+    capturedAt:record.capturedAt,source:record.source,durationMs:record.durationMs,
+    stateSeries:{samples:record.stateSeries?.samples.map(sample=>({at:sample.at??undefined}))},
+    provenance:{
+      calendar:p?.calendar?{start:p.calendar.start??undefined,end:p.calendar.end??undefined,allDay:p.calendar.allDay??undefined}:undefined,
+      document:{timeBasis:p?.document?.timeBasis==='occurred'?'occurred':p?.document?.timeBasis==='recorded'?'recorded':'unknown',
+        occurredAt:p?.document?.occurredAt??undefined,recordedAt:p?.document?.recordedAt??undefined,inferredAt:p?.document?.inferredAt??undefined}
+    }
+  });
   if(scope.deviceId&&record.deviceId!==scope.deviceId||scope.source&&record.source!==scope.source||scope.sourceId&&p?.sourceId!==scope.sourceId)return false;
   if(scope.sourceIds!==undefined&&!scope.sourceIds.includes(p?.sourceId??''))return false;
   const correction=record.source==='note'?record.metadata?.memoryCorrection:undefined;
