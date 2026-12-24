@@ -16,16 +16,16 @@ test('source revisions and Material revisions retain distinct identities and exa
   node.materialOrganizer.tick=async()=>0;
   t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
   const at='2026-10-01T10:00:00.000Z',externalId='generated-shared-name';
-  for(const id of ['generated-source-a','generated-source-b'])node.sources.register({id,name:'Same generated title',kind:'custom',deviceId:'generated-phone',platform:'android',retention:'snapshot'});
+  for(const id of ['generated-source-a','generated-source-b'])await node.sources.register({id,name:'Same generated title',kind:'custom',deviceId:'generated-phone',platform:'android',retention:'snapshot'});
   const item=(revision:string,text:string)=>({externalId,revision,observedAt:at,title:'Same generated title',kind:'message',layer:'snapshot',text,deleted:false});
   const first=await node.sources.upsert('generated-source-a',item('source-v1','Generated original v1'));
   const other=await node.sources.upsert('generated-source-b',item('source-v1','Generated original v1'));
   assert.notEqual(first.id,other.id,'equal title, time and body do not join different source identities');
   const draft=(captureId:string,text:string):MaterialDraft=>({id:materialId('generated-source-a',externalId),kind:'mote.message',schemaVersion:1,title:'Same generated title',origin:{sourceId:'generated-source-a',externalId,deviceId:'generated-phone',firstAt:at,lastAt:at},members:[{id:'original',kind:'capture',ref:'capture:'+captureId}],blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:['original']}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  const material1=node.materials.publish(draft(first.id,'Generated organized v1'));
+  const material1=await node.materials.publish(draft(first.id,'Generated organized v1'));
   const second=await node.sources.upsert('generated-source-a',item('source-v2','Generated original v2'));
   assert.notEqual(first.id,second.id,'a new source revision must not reuse the old original');
-  const material2=node.materials.publish(draft(second.id,'Generated organized v2'),{expectedRevision:material1.revision});
+  const material2=await node.materials.publish(draft(second.id,'Generated organized v2'),{expectedRevision:material1.revision});
   assert.equal(material1.id,material2.id);assert.notEqual(material1.revision,material2.revision);
   assert.notEqual(material2.revision,'source-v2','source and Material versions are different domains');
   const get=async(url:string)=>{const response=await node.app.inject({url,headers});assert.equal(response.statusCode,200,response.body);return response.json();};
@@ -65,7 +65,7 @@ test('source revisions and Material revisions retain distinct identities and exa
   const dated=await node.sources.upsert('generated-source-a',{...item('dated-v1','Generated old authored text'),externalId:'dated',modifiedAt:'2020-01-01T00:00:00Z'});
   const datedPage=await project({...request,limit:20});assert.ok(datedPage.items.some((row:any)=>row.captureId===dated.id));
   const fallbackDraft={...draft(second.id,'Generated fallback time'),id:materialId('generated-source-a','fallback'),origin:{sourceId:'generated-source-a',externalId:'fallback',deviceId:'generated-phone'}};
-  const fallback=node.materials.publish(fallbackDraft);
+  const fallback=await node.materials.publish(fallbackDraft);
   const fallbackPage=await project({...request,stream:'materials',after:new Date(Date.now()-60000).toISOString(),before:new Date(Date.now()+60000).toISOString(),limit:20});
   assert.equal(fallbackPage.items.find((row:any)=>row.id===fallback.id)?.sortAt,fallback.updatedAt);
   await project({...request,candidates:Array.from({length:21},()=>({sourceId:'generated-source-a',externalId,revision:'source-v1',deviceId:'generated-phone'}))},400);
