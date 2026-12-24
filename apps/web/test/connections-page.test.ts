@@ -510,7 +510,7 @@ test('BundledConnector inline enable resets busy state when connector identity c
     throw new Error('Unexpected request ' + path);
   }} as Api;
 
-  await render(React.createElement(BundledConnector, {api, id: 'gmail'}, React.createElement('span', null, 'ok')));
+  await render(React.createElement(BundledConnector, {api, id: 'gmail', children: React.createElement('span', null, 'ok')}));
   await until(() => Boolean(document.querySelector('button.button')));
   const firstBtn = find<HTMLButtonElement>(document, 'button.button');
   assert.equal(firstBtn.disabled, false);
@@ -518,7 +518,7 @@ test('BundledConnector inline enable resets busy state when connector identity c
   assert.equal(find<HTMLButtonElement>(document, 'button.button').disabled, true, 'busy while gmail enable is pending');
 
   // Switch connector identity while previous request is in flight.
-  await render(React.createElement(BundledConnector, {api, id: 'lark'}, React.createElement('span', null, 'ok')));
+  await render(React.createElement(BundledConnector, {api, id: 'lark', children: React.createElement('span', null, 'ok')}));
   assert.equal(find<HTMLButtonElement>(document, 'button.button').disabled, false, 'new identity must not inherit stuck busy state');
   // Late settlement of old promise cannot corrupt new identity state or surface stale error.
   await act(async () => {rejectBuild(new Error('stale gmail failure'));});

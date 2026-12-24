@@ -36,7 +36,7 @@ const readingPageId=readerInstance.id+'/generated-reading-list',settingsPageId=r
 const pages=[{id:readingPageId,label:'Generated reading list',featureId:readerPackage.id},{id:settingsPageId,label:'Generated reader settings',featureId:readerPackage.id},{id:'generated-uninstalled-page',label:'Generated uninstalled page',featureId:'mote.generated-uninstalled'}];
 
 function configuration(pinnedPages:string[]=[]):ServerConfiguration{
- return {version:1,revision:3,configFile:'generated',domains:[{id:'ui',saved:{pinnedPages},effective:{pinnedPages},fields:[{path:'pinnedPages',effect:'immediate'}],status:'applied'}],lastError:null,profile:'fixture',runtime:'native',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},baseDir:'/generated',readOnly:false,restartRequired:false,description:'Generated fixture configuration',storage:{dataDir:'/generated/data',assetDir:'/generated/assets',logDir:'/generated/logs',kind:'local-directory',source:null,mountPath:null,description:'Generated fixture storage'}};
+ return {version:1,revision:3,configFile:'generated',domains:[{id:'ui',saved:{pinnedPages},effective:{pinnedPages},fields:[{path:'pinnedPages',effect:'immediate'}],status:'applied'}],lastError:null,profile:'fixture',runtime:'native',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},baseDir:'/generated',readOnly:false,restartRequired:false,description:'shared-configuration',storage:{dataDir:'/generated/data',assetDir:'/generated/assets',logDir:'/generated/logs',kind:'local-directory',source:null,mountPath:null,description:'host-storage'}};
 }
 
 function state(pinnedPages:string[]=[]){

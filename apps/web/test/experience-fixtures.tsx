@@ -66,7 +66,7 @@ export async function experienceApp(t: TestContext, options: ExperienceOptions =
                 const generated = options.query
                     ? await options.query(input, node)
                     : {answer: 'Generated answer', citations: [], trace: [], runId: randomUUID()};
-                return {runId: generated.runId ?? randomUUID(), ...generated};
+                return {...generated, runId: generated.runId ?? randomUUID()};
             },
             close: async () => {},
         },

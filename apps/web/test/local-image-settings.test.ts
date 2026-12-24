@@ -23,6 +23,7 @@ import {registerPluginControlHttp} from '../../server/src/plugins/plugin-control
 import {createLocalImageProcessing,LOCAL_IMAGE_PROCESSING_INSTANCE,localImageProcessingSelection} from '../../server/src/plugins/local-image-processing.js';
 import {LOCAL_IMAGE_MODEL,localImagePluginStateSchema} from '../../server/src/local-image-contract.js';
 import {MediaAssets,MEDIA_CATALOG} from '../../server/src/media-assets.js';
+import {FeatureScope} from '../../server/src/features/index.js';
 import {mediaModelsFeature} from '../../server/src/features/media.js';
 import {testPluginControl,testPluginStorage} from '../../server/test/fixtures/plugin-storage.js';
 
@@ -159,18 +160,18 @@ test('real plugin and asset producers drive missing-model recovery, stop drainag
     const local=createLocalImageProcessing({desired:()=>committed?.()?.desired,modelStatus:async()=>({...assets.status('local-image'),runtimeReady:running}),createWorker:()=>({prepare(){if(failStart)throw Error('Generated startup failure');},start(){running=true;},quiesce(){},async stop(){stopStarted.release();await stopGate?.promise;running=false;},dispose(){running=false;}})});
     const platform=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'releases')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
     const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:platform.factory});
-    const app=Fastify(),serverErrors:Error[]=[];
-    t.after(async()=>{await ui?.unmount();stopGate?.release();await app.close();await handle.close('shutdown');await host.close();await executor.close();await store.close();await assets.close();MEDIA_CATALOG['local-image']=prior;await rm(directory,{recursive:true,force:true});});
+    const app=Fastify(),scope=new FeatureScope(),serverErrors:Error[]=[];
+    t.after(async()=>{await ui?.unmount();stopGate?.release();await app.close();await scope.close();await handle.close('shutdown');await host.close();await executor.close();await store.close();await assets.close();MEDIA_CATALOG['local-image']=prior;await rm(directory,{recursive:true,force:true});});
     center=platform.assembly;
     // CORE-03 seeds the optional registered build's existing stopped record.
     await center.control.saveBuild({id:control.instanceId,packageId:control.selection.packageId,version:control.selection.version,installationId:randomUUID(),revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:randomUUID()});
     committed=await center.control.observeBuild(control.instanceId);
     await platform.startBuilds();
     const owner=(request:{headers:{authorization?:string}})=>{if(request.headers.authorization!=='Bearer generated-image-settings-owner')throw new StoreError('Owner required',401);};
-    app.setErrorHandler((error,_request,reply)=>{serverErrors.push(error);return reply.code(error instanceof StoreError?error.statusCode:500).send({error:error.message});});
+    app.setErrorHandler((cause,_request,reply)=>{const error=cause instanceof Error?cause:new Error(String(cause));serverErrors.push(error);return reply.code(error instanceof StoreError?error.statusCode:500).send({error:error.message});});
     app.addHook('onRequest',async request=>owner(request));
     registerPluginControlHttp(app,{plugins:center,bindings:{} as never,automation:{} as never,owner});
-    await mediaModelsFeature({mediaAssets:assets,runtimeStatus:async role=>({runtimeReady:role==='local-image'&&running})}).mount(app);
+    mediaModelsFeature({mediaAssets:assets,runtimeStatus:async role=>({runtimeReady:role==='local-image'&&running})}).mount(app,scope);
     // Test-only mount of the production state serializer, not a product route
     // introduced by IMG-07. The statePath prop lets CORE-03 choose its own URL.
     const states:unknown[]=[];

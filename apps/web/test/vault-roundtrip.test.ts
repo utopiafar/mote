@@ -35,7 +35,7 @@ test('the actual Vault component imports its current v2 JSON download with origi
  const capture=await sources.upsert('generated-upload',{externalId:'1',revision:'1',observedAt:'2026-10-05T00:00:00Z',kind:'file',layer:'original',text:'Generated portable text',document:{fileId:file.id,contentRole:'authored'}});await originals.attach(capture.id,[file.id]);
  const downloads:Blob[]=[],imports:unknown[]=[];let changed=0,downloadName='';
  const objectURL=URL.createObjectURL,revokeURL=URL.revokeObjectURL,click=domAnchorClick(d);
- URL.createObjectURL=blob=>{downloads.push(blob);return 'blob:generated-vault';};URL.revokeObjectURL=()=>{};
+ URL.createObjectURL=blob=>{assert.ok(blob instanceof Blob);downloads.push(blob);return 'blob:generated-vault';};URL.revokeObjectURL=()=>{};
  d.defaultView!.HTMLAnchorElement.prototype.click=function(){downloadName=this.download;};
  t.after(()=>{URL.createObjectURL=objectURL;URL.revokeObjectURL=revokeURL;d.defaultView!.HTMLAnchorElement.prototype.click=click;});
  let transfer=Promise.withResolvers<void>();

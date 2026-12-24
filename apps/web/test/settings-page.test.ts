@@ -35,7 +35,7 @@ const status={profile:'fixture',agent:{configured:true,model:'generated-model',p
 test('ST1-01 the settings landing groups destinations without sending a model probe',async t=>{
  const {root,d,w}=await fixture(t),reads:string[]=[],destinations:string[]=[];
  const api={request:async(path:string)=>{reads.push(path);if(path==='/api/configuration')return configuration({enabled:true,timeZone:'Asia/Shanghai',quietHours:{start:'22:00',end:'08:00'}});if(path==='/api/model-authorization')return {authorization:{revision:2,state:'on',excludedSourceIds:[]}};if(path.startsWith('/api/work-activity?'))return {items:[],nextCursor:null,counts:{running:2,waiting:3,attention:1,completed:12}};return {};}} as Api;
- await act(async()=>root.render(React.createElement(SettingsDirectory,{api,status,onPage:page=>destinations.push(page)} as never)));
+ await act(async()=>root.render(React.createElement(SettingsDirectory,{api,status,onPage:(page:string)=>destinations.push(page)} as never)));
  assert.equal(reads.some(path=>path.endsWith('/models')||path.endsWith('/test')),false,'the landing must not probe model providers');
  const labels=Array.from(d.querySelectorAll('.processing-entry-row strong')).map(value=>value.textContent);
  assert.deepEqual(labels,['模型','后台任务','后台处理','插件与扩展','外观','语言','通知','存储','使用统计','诊断','关于与更新']);

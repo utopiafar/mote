@@ -234,10 +234,9 @@ for(const provider of ['notion','slack','feishu-session'] as const)test(`${provi
  const current=await f.request('/api/connectors/'+provider),selected=current.selected[0];assert.equal(selected.sourceId,source.id);assert.equal(selected.initialSync,'new_only');await f.request('/api/connectors/'+provider+'/select',{selected:[{id:selected.id,type:selected.type}]});assert.equal((await f.node.sources.getSource(source.id)).initialSync,'new_only','an existing consumer omitting policy preserves the host-owned policy');f.assertPrivate();
 });
 
-for(const provider of ['notion','slack','feishu-session'] as const)for(const failure of ['mode','selection','enable'])test(`${provider} ${failure} write failure never starts a new selection with an unconfirmed history policy`,async t=>{
+for(const provider of ['notion','slack','feishu-session'] as const)for(const failure of ['mode','selection','enable'] as const)test(`${provider} ${failure} write failure never starts a new selection with an unconfirmed history policy`,async t=>{
  const f=await fixture(t,provider);await open(f);await choose(f,'new_only');
- const stateKey=provider==='feishu-session'?'feishu-session':provider;
- const recover=await failSourceWrite(f.node.store,f.definition.kind,stateKey,failure);
+ const recover=await failSourceWrite(f.node.store,f.definition.kind,provider,failure);
  await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]')));
  const sources=(await f.node.sources.listSources()).filter(value=>value.kind===f.definition.kind);assert.equal(sources.length,1);assert.equal(sources[0]!.enabled,false);assert.equal(sources[0]!.initialSync,'new_only');assert.equal((await f.node.sources.getItem(sources[0]!.id,f.definition.externalId)),undefined);assert.equal(f.dom.window.document.body.textContent!.includes('同步范围已保存。'),false);assert.notEqual(sources[0]!.status?.coverage?.state,'complete');
  const status=await f.request('/api/connectors/'+provider);assert.equal(status.selected.length,failure==='enable'?1:0,'failed durable selection cannot remain as a new in-memory scan range');
@@ -291,9 +290,9 @@ test('a pending Feishu read authorization is recoverable from real status after 
 
 for(const provider of ['notion','slack','feishu-session'] as const)test(`${provider} failed selection persistence pauses an existing source whose requested history policy changed`,async t=>{
  const f=await fixture(t,provider);await open(f);await choose(f);await f.click('保存并同步');await f.until(async()=>(await f.node.sources.listSources()).some(value=>value.kind===f.definition.kind&&value.status?.coverage?.state==='complete'));await f.refresh();await f.until(()=>!f.button('保存并同步').closest('fieldset')!.disabled);
- const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!,stateKey=provider==='feishu-session'?'feishu-session':provider;
+ const source=(await f.node.sources.listSources()).find(value=>value.kind===f.definition.kind)!;
  await act(async()=>{const select=f.dom.window.document.querySelector<HTMLSelectElement>('.official-source-connector select')!;select.value='new_only';select.dispatchEvent(new f.dom.window.Event('change',{bubbles:true}));});
- const recover=await failSourceWrite(f.node.store,f.definition.kind,stateKey,'selection');
+ const recover=await failSourceWrite(f.node.store,f.definition.kind,provider,'selection');
  await f.click('保存并同步');await f.until(()=>Boolean(f.dom.window.document.querySelector('.official-source-connector [role=alert]')));assert.equal((await f.node.sources.getSource(source.id)).enabled,false,'a failed selection cannot leave its staged new history policy scanning on the old enabled range');assert.equal((await f.node.sources.ownerHistory(source.id,f.definition.externalId)).length,1,'the retained original is not removed or rewritten');
  await recover();await f.click('保存并同步');await f.until(async()=>(await f.node.sources.getSource(source.id)).enabled&&(await f.node.sources.getSource(source.id)).status?.coverage?.state==='complete');assert.equal((await f.node.sources.getSource(source.id)).initialSync,'new_only');f.assertPrivate();
 });

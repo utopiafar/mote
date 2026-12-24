@@ -1,3 +1,4 @@
+import type {InjectOptions} from 'fastify';
 import type {TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -36,7 +37,7 @@ export async function currentInstructionFixture(t:TestContext,respond?:(input:Mo
  t.after(async()=>{await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(directory,{recursive:true,force:true});});
  const post=async(question=instruction,clientRequestId=randomUUID(),extra:Record<string,unknown>={})=>{const payload={conversationId,clientRequestId,question,scope:{kind:'all'},...extra},response=await node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});assert.equal(response.statusCode,202,response.body);return{message:response.json(),payload};};
  const settled=(id:string)=>until(async ()=>{const message=await node.conversations.message(id);return ['completed','failed','cancelled'].includes(message.status)?message:undefined;},'owner message '+id);
- const api=(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:unknown)=>node.app.inject({method,url,headers,payload});
+ const api=(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:InjectOptions['payload'])=>node.app.inject({method,url,headers,payload});
  const task=async (id:string)=>(await node.store.db.get('SELECT * FROM task_records WHERE id=$1', [id]))!;
  const taskFor=async(id:string)=>String((await until(async ()=>await node.store.db.get("SELECT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_task_turn' AND (metadata_json#>>'{turn_id}')=$1", [id]),'Task linked to owner turn')).task_id);
  const read=async(id:string)=>{const message=await node.conversations.message(id),response=await api('GET',`/api/conversations/${conversationId}/messages/${id}/assistant-tasks?`+new URLSearchParams({scope:JSON.stringify(message.result!.draft!.scope)}));assert.equal(response.statusCode,200,response.body);return response.json().items;};

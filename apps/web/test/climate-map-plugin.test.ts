@@ -421,8 +421,8 @@ test('climate-map registers as a standalone page and exposes toggle + pin contro
     baseDir: '/generated',
     readOnly: false,
     restartRequired: false,
-    description: 'Generated',
-    storage: { dataDir: '/generated', assetDir: '/generated/a', logDir: '/generated/l', kind: 'local-directory', source: null, mountPath: null, description: 'Generated' },
+    description: 'shared-configuration',
+    storage: { dataDir: '/generated', assetDir: '/generated/a', logDir: '/generated/l', kind: 'local-directory', source: null, mountPath: null, description: 'host-storage' },
   };
   const plugins: PluginCenterView = {
     revision: 1,

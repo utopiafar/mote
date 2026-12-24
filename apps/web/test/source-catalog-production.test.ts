@@ -93,7 +93,7 @@ test('production connector inventory opens built-in and third-party recording ca
     Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
   }
   root=createRoot(dom.window.document.getElementById('root')!);
-  const props:PageProps={api,status:null,devices:[],activity:{apps:[],devices:[],totalDurationMs:0,captures:0},recent:[],insights:[],onPage:page=>navigation.push(page),onOpen:()=>{},range:{},archiveTab:'materials',setArchiveTab:()=>{},timelineRevision:0,refresh:()=>{},disconnect:()=>{},sessionLifetime:'session',changeSessionLifetime:()=>{}};
+  const props:PageProps={api,status:null,devices:[],activity:{apps:[],devices:[],totalDurationMs:0,captures:0},insights:[],onPage:page=>navigation.push(page),onOpen:()=>{},range:{},archiveTab:'materials',setArchiveTab:()=>{},timelineRevision:0,refresh:()=>{},disconnect:()=>{},sessionLifetime:'session',changeSessionLifetime:()=>{}};
   const render=async(entry:PageEntry,key=entry.id)=>{await act(async()=>root!.render(React.createElement(React.Suspense,{fallback:'Generated route loading'},React.createElement(React.Fragment,{key},entry.render(props)))));};
   const providerLink=(provider:string)=>Array.from(dom!.window.document.querySelectorAll<HTMLAnchorElement>('.discovery-source-catalog a[href]')).find(link=>new URLSearchParams(link.hash.split('?')[1]).get('recordings')===provider);
   for(const provider of ['feishu','dingtalk','generated']){

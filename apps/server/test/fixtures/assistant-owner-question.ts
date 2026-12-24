@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type {TestContext} from 'node:test';
+import type {InjectOptions} from 'fastify';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -55,7 +56,7 @@ export async function assistantQuestionFixture(t:TestContext){
  };
  let node=await build();
  t.after(async()=>{release();await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dataDir,{recursive:true,force:true});});
- const api=(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:unknown)=>node.app.inject({method,url,headers,payload});
+ const api=(method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:InjectOptions['payload'])=>node.app.inject({method,url,headers,payload});
  const note=async(text=original)=>{
   const id=randomUUID(),response=await api('POST','/api/notes',{id,deviceId:'generated-a10-device',deviceName:'Generated',platform:'android',capturedAt:'2026-11-01T00:00:00Z',text});
   assert.equal(response.statusCode,201,response.body);return id;

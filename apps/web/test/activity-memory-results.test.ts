@@ -143,9 +143,9 @@ test('Activity passes work state and updatedAt to result refreshes without rerea
  await act(async()=>root.render(React.createElement(Activity,{api,onOpen:()=>{},onNavigate:()=>{}})));assert.equal(c.reads.length,22);
  const update=(value:Partial<WorkActivity>)=>act(async()=>{work={...work,...value};resources(api).get(path).refresh();});
  await update({updatedAt:'two'});assert.equal(c.reads.length,44,'the parent propagates updatedAt');
- for(const state of ['needs_input','completed','failed','cancelled','stale','excluded'] satisfies WorkState[]){await update({state});const count=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,state+' does not poll results');}
- for(const [index,state] of (['running','waiting'] satisfies WorkState[]).entries()){await update({state});const count=c.reads.length;const waitMs=index===0?15000:30000;await act(async()=>{t.mock.timers.tick(waitMs);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,count+1,state+' performs lightweight membership check');}
- await update({state:'completed',updatedAt:'three'});const count=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,'entering a terminal state clears an existing live timer');assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,20);
+ for(const state of ['needs_input','completed','failed','cancelled','stale','excluded'] satisfies WorkState[]){await update({state});const count:number=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,state+' does not poll results');}
+ for(const [index,state] of (['running','waiting'] satisfies WorkState[]).entries()){await update({state});const count:number=c.reads.length;const waitMs=index===0?15000:30000;await act(async()=>{t.mock.timers.tick(waitMs);await new Promise(resolve=>setImmediate(resolve));});assert.equal(c.reads.length,count+1,state+' performs lightweight membership check');}
+ await update({state:'completed',updatedAt:'three'});const count:number=c.reads.length;await act(async()=>t.mock.timers.tick(60000));assert.equal(c.reads.length,count,'entering a terminal state clears an existing live timer');assert.equal(d.querySelectorAll('[data-activity-memory-id]').length,20);
 });
 
 test('the manual refresh button rereads Memory results while the work receipt stays unchanged',async t=>{
