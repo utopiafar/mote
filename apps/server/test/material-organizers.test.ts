@@ -239,7 +239,7 @@ test('a transcript committed after the build supersedes the snapshot and the nex
   // commit guard repeats it. Both checks run against real PostgreSQL rows.
   const ready=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const boundary=organizers as unknown as {valid(step:unknown):Promise<boolean>},valid=boundary.valid.bind(organizers);
-  t.mock.method(boundary,'valid',async step=>{
+  t.mock.method(boundary,'valid',async (step:unknown)=>{
     const current=await valid(step);
     if(built&&store.db.inTransaction){ready.resolve();await release.promise;}
     return current;
