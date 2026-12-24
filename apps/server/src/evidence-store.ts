@@ -366,7 +366,7 @@ export class EvidenceStore {
         title:input.windowTitle,modifiedAt:prov?.modifiedAt,timeZone:input.metadata&&'deviceTimeZone' in input.metadata&&typeof input.metadata.deviceTimeZone==='string'?input.metadata.deviceTimeZone:undefined},(this.options.backfillDays??30)*86400000)
     };
     const columns=Object.keys(fields);
-    await tx.query(`INSERT INTO items(${columns}) VALUES(${columns.map((_,i)=>'$'+(i+1))})`,Object.values(fields),'capture_insert');
+    await tx.query(`INSERT INTO items(${columns}) VALUES(${columns.map((_,i)=>'$'+(i+1))})`,Object.values(fields),batch?'capture_insert':undefined);
     await writeRawUiTree(tx,id,p.tree,at);
     await this.layouts.enqueue(input,fingerprint);
     await dirtyObservationGroups(tx,[key]);
