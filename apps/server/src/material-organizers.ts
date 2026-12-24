@@ -1,5 +1,6 @@
 import {asyncMap,asyncFlatMap,asyncFind,asyncSome,asyncFilter} from './async-collections.js';
 import {lockEvidence} from './pg-evidence.js';
+import {publishOperations} from './operation-journal.js';
 import {organizerRepairs} from './job-discovery.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {codingProjectContext} from './coding-project.js';
@@ -16,7 +17,7 @@ import {CaptureRawReader,captureRawRef} from './capture-raw-reader.js';
 import {SourceItemRecipeCatalog,type SourceItemRecipePin} from './source-item-recipe.js';
 import type {MaterialMemoryWork} from './material-memory-work.js';
 import {readFileSpeakerAttributions} from './file-speaker-attribution.js';
-import {fileAttachmentAvailable,fileAttachmentChildren,fileAttachmentParent} from './file-attachments.js';
+import {fileAttachmentAvailable,fileAttachmentChildren,fileAttachmentParent,fileAttachmentVersions} from './file-attachments.js';
 import {imageMaterialProjection,type ImageMaterialProjection} from './image-materials.js';
 import {mediaActivity} from './media-activity.js';
 import {observationKey} from './evidence-archive.js';
@@ -811,7 +812,7 @@ export class MaterialOrganizerRuntime {
   private closing?:Promise<void>;
   readonly sourceItemRecipes:SourceItemRecipeCatalog;
   private readonly failures=new Map<string,unknown>();
-  private running=false;
+  private running?:Promise<void>;
   private afterTick?:()=>void|Promise<void>;
   private closed=false;
   private accepting=true;
@@ -909,13 +910,23 @@ export class MaterialOrganizerRuntime {
       await lockEvidence(tx,['material:organizers']);
       await tx.run(`INSERT INTO runtime_state(key,value)
         SELECT 'material-organizer-cursor',coalesce(max(seq),0)::text FROM changes ON CONFLICT DO NOTHING`);
+      // Restore missing projection membership from the durable generation.
+      // Preserve execution receipts and never resurrect a scrubbed input.
+      if(!this.initialized){
+        const repaired=await tx.all<{operation_id:string}>(`UPDATE jobs j SET slot='organize',
+          generation=j.input->>'generation',active=(j.input->>'generation'=g.metadata_json->>'generation')
+          FROM pipeline_work_queue g WHERE g.kind='mo_group' AND g.content_text=j.input->>'groupKey'
+            AND j.kind=$1 AND j.slot='' AND j.generation='' AND j.input->>'generation' IS NOT NULL
+            AND j.operation_id='material-organizer:'||g.content_text RETURNING j.operation_id`,[ORGANIZER_STEP]);
+        if(repaired.length)await publishOperations(this.store.db,repaired.map(row=>row.operation_id));
+      }
       const fresh=await this.cursor()===0;
       const pending=[...this.registrations];
       for(const organizer of pending){
         if(this.registry.get(organizer.id)!==organizer)continue;
         await tx.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,current)
           VALUES($1,$2,'mo_backfill',$3,'0',$4) ON CONFLICT(id) DO UPDATE SET
-          revision=excluded.revision,content_text='0',current=excluded.current,updated_at=now()
+          revision=excluded.revision,content_text='0',current=excluded.current,metadata_json='{"rebuild":true}',updated_at=now()
           WHERE pipeline_work_queue.revision<>excluded.revision`,
           ['mo_bf:'+organizer.id,organizer.id,organizer.version,fresh]);
       }
@@ -940,7 +951,7 @@ export class MaterialOrganizerRuntime {
   private async hasBacklog(){
     const db=this.store.db;
     return await db.get('SELECT 1 FROM changes WHERE seq>$1 LIMIT 1',[await this.cursor()])||
-      await db.get("SELECT 1 FROM pipeline_work_queue WHERE kind='mo_backfill' AND current=false LIMIT 1");
+      await db.get("SELECT 1 FROM pipeline_work_queue WHERE kind IN ('mo_backfill','mo_digest') AND current=false LIMIT 1");
   }
   private async repairStale({signature,ids}:Awaited<ReturnType<typeof organizerRepairs>>){
     const db=this.store.db;
@@ -976,7 +987,7 @@ export class MaterialOrganizerRuntime {
         committedRepairs.push(attempt,`${prior.group_key}:${input.generation}`);
         await db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{generation}',to_jsonb($1::bigint)),updated_at=$2 WHERE id=$3 AND kind='mo_group'",[input.generation,nowIso,`mo_grp:${prior.group_key}`]);
         await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'mo_digest',$3,$4,'{}',true,$5,$6)
-          ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`,[`mo_dig:${prior.group_key}`,prior.group_key,String(input.generation),replayDigest,nowIso,nowIso]);
+          ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,current=true,updated_at=excluded.updated_at`,[`mo_dig:${prior.group_key}`,prior.group_key,String(input.generation),replayDigest,nowIso,nowIso]);
         await this.executor.enqueue(`material-organizer:${prior.group_key}`,ORGANIZER_STEP,input,{id:digest([ORGANIZER_STEP,prior.group_key,input.generation]),generation:{slot:'organize',version:String(input.generation)}});
       }
       tx.afterCommit(()=>{
@@ -988,6 +999,9 @@ export class MaterialOrganizerRuntime {
   private async selectedFor(captureId:string){
     const record=await capture(this.store,captureId);
     if(!record||!await current(this.store,record.id)||!await fileAttachmentAvailable(this.store,record.id))return [];
+    return this.selectRecord(record);
+  }
+  private async selectRecord(record:CaptureRecord){
     return await asyncMap((await asyncFilter(this.registry.select(record),async ({organizer,group})=>organizer!==sourceItem||!await this.materials.isHostDerived(group.sourceId!,group.externalId!))),async ({organizer,group})=>{
       if(organizer===screenGroup)group.groupKey=observationKey(record);
       if(organizer===sourceItem){const parent=(await fileAttachmentParent(this.store,record.id))?.record.provenance;if(parent)group={sourceId:parent.sourceId,externalId:parent.externalId};}
@@ -1035,12 +1049,19 @@ export class MaterialOrganizerRuntime {
       }catch{return false;}
     }
     const mapped=await db.all("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='mo_input' AND revision=$1 AND content_text=$2",[input.organizerId,row.group_json]) as {capture_id:string}[];
-    let selected=0;
-    for(const {capture_id:id} of mapped){
-      const matches=(await this.selectedFor(id)).some(value=>value.organizer.id===input.organizerId&&JSON.stringify(value.group)===row.group_json);
-      if(matches)selected++;else return false;
+    if(Boolean(mapped.length)!==input.active)return false;
+    // Revalidate the current evidence at each fence. Read bounded pages so
+    // long sessions do not spend their lease on per-event round trips.
+    for(let offset=0;offset<mapped.length;offset+=250){
+      const ids=mapped.slice(offset,offset+250).map(entry=>entry.capture_id);
+      const records=await this.store.evidence(ids);
+      if(records.length!==ids.length)return false;
+      const attachments=await fileAttachmentVersions(this.store,ids);
+      for(const record of records){
+        if(attachments.has(record.id)&&!await fileAttachmentAvailable(this.store,record.id))return false;
+        if(!(await this.selectRecord(record)).some(value=>value.organizer.id===input.organizerId&&JSON.stringify(value.group)===row.group_json))return false;
+      }
     }
-    if(Boolean(selected)!==input.active)return false;
     // A new capture, tombstone or file artifact may arrive before discovery.
     // Reject only changes that could alter this group; unrelated writes proceed.
     if(await db.get(`SELECT 1 FROM changes c JOIN pipeline_work_queue m ON m.item_id=c.id AND m.kind='mo_input'
@@ -1083,7 +1104,8 @@ export class MaterialOrganizerRuntime {
       const stepIds:string[]=[];
       const cursor=await this.cursor();
       const rows=await db.all<{seq:number;id:string}>('SELECT seq,id FROM changes WHERE seq>$1 ORDER BY seq LIMIT $2',[cursor,batchSize]);
-      const backfills=await db.all<{id:string;version:string;cursorRowid:number}>(`SELECT item_id AS id,revision AS version,
+      const backfills=await db.all<{id:string;version:string;cursorRowid:number;rebuild:boolean}>(`SELECT item_id AS id,revision AS version,
+        metadata_json @> '{"rebuild":true}' AS rebuild,
         content_text::bigint AS "cursorRowid" FROM pipeline_work_queue WHERE kind='mo_backfill' AND NOT current ORDER BY item_id`);
       const backfill=backfills.find(row=>this.registry.get(row.id)?.version===row.version);
       const backfillRows=backfill?await db.all<{seq:number;id:string}>(`SELECT ingest_seq AS seq,id FROM items WHERE ingest_seq>$1
@@ -1097,7 +1119,12 @@ export class MaterialOrganizerRuntime {
           JOIN unnest($1::text[]) WITH ORDINALITY changed(id,ordinal) ON attached.value=changed.id
           WHERE note.fingerprint IS NOT NULL AND note.deleted_at IS NULL AND note.capture_source='note'
           ORDER BY changed.ordinal,note.ingest_seq`,[changedIds]);
-        changedIds=[...new Set([...changedIds,...noteParents.map(row=>String(row.id))])];
+        // A new head can withdraw an attachment without changing the file
+        // itself. Re-select its previous children before validating the group.
+        const children=await db.all<{target_id:string}>(`SELECT target_id FROM evidence_links
+          WHERE owner_type='file' AND role='file_evidence' AND target_type='item'
+          AND owner_id=ANY($1::text[]) ORDER BY target_id`,[changedIds]);
+        changedIds=[...new Set([...changedIds,...noteParents.map(row=>String(row.id)),...children.map(row=>row.target_id)])];
       }
       const changedSourceIds=new Set(rows.map(row=>row.id));
       const touched=new Map<string,{organizerId:string;group:Record<string,string>;priorMaterialId:string|null;sourceChanged:boolean}>();
@@ -1107,6 +1134,12 @@ export class MaterialOrganizerRuntime {
         touched.set(key,{organizerId,group,priorMaterialId:prior?.priorMaterialId??priorMaterialId,sourceChanged:Boolean(prior?.sourceChanged||sourceChanged)});
       };
       const nowIso=new Date().toISOString();
+      const invalidated=await db.all<{metadata_json:OrganizerGroupRow}>(`SELECT g.metadata_json
+        FROM pipeline_work_queue d JOIN pipeline_work_queue g ON g.id='mo_grp:'||d.item_id
+        WHERE d.kind='mo_digest' AND NOT d.current AND g.kind='mo_group' ORDER BY d.id LIMIT $1`,[batchSize]);
+      for(const {metadata_json:row} of invalidated){
+        touch(row.organizer_id,canonicalGroup(JSON.parse(row.group_json)),row.material_id,true);
+      }
       for(const captureId of changedIds){
         const previous=await db.all("SELECT revision AS organizer_id,content_text AS group_json,(metadata_json#>>'{material_id}') AS material_id FROM pipeline_work_queue WHERE kind='mo_input' AND item_id=$1",[captureId]) as {organizer_id:string;group_json:string;material_id:string|null}[];
         for(const row of previous)touch(row.organizer_id,canonicalGroup(JSON.parse(row.group_json) as Record<string,string>),row.material_id);
@@ -1129,7 +1162,7 @@ export class MaterialOrganizerRuntime {
       // backlog must still invalidate a group before its fenced commit.
       const checkpoint=rows.at(-1)?.seq??await this.cursor();
       const prepared:{key:string;input:OrganizerJobInput;id:string}[]=[];
-      for(const [key,{organizerId,group,priorMaterialId,sourceChanged}] of touched){
+      for(const [key,{organizerId,group,priorMaterialId,sourceChanged:changed}] of touched){
         const rawPrior=await db.get("SELECT metadata_json::text FROM pipeline_work_queue WHERE id=$1 AND kind='mo_group'",[`mo_grp:${key}`]) as {metadata_json:string}|undefined;
         const organizer=this.registry.get(organizerId),prior=rawPrior?JSON.parse(rawPrior.metadata_json) as OrganizerGroupRow:undefined;
         const materialId=organizer?.identity(group)??priorMaterialId??prior?.material_id;
@@ -1139,6 +1172,10 @@ export class MaterialOrganizerRuntime {
         const active=Boolean(organizer&&await asyncSome(mapped,async row=>(await this.selectedFor(row.capture_id)).some(value=>value.organizer.id===organizerId&&JSON.stringify(value.group)===groupJson)));
         const version=organizer?.version??prior?.version??'retired';
         const recipe=active&&organizerId===sourceItem.id?await this.sourceItemRecipes.resolveForSourceId(group.sourceId):undefined;
+        const priorStep=prior?await this.executor.get(digest([ORGANIZER_STEP,key,prior.generation])):undefined;
+        // A backfill revisiting this exact checkpoint must preserve its
+        // original source-change flag when recomputing the replay digest.
+        const sourceChanged=changed||Boolean(!backfill?.rebuild&&prior?.checkpoint===checkpoint&&(priorStep?.input as OrganizerJobInput|undefined)?.sourceChanged);
         // A replayed change range or backfill page names the same inputs. Reuse
         // its generation instead of organizing and notifying Memory again; a
         // changed recipe epoch, membership, material identity or activity state
@@ -1146,15 +1183,14 @@ export class MaterialOrganizerRuntime {
         const replayDigest=digest([organizerId,groupJson,materialId,version,active,checkpoint,recipe??null,sourceChanged?true:false,
           mapped.map(row=>row.capture_id).sort()]);
         const priorDigest=await db.get("SELECT CAST(revision AS INTEGER) AS generation,content_text AS digest FROM pipeline_work_queue WHERE id=$1 AND kind='mo_digest'",[`mo_dig:${key}`]) as {generation:number;digest:string}|undefined;
-        const priorStep=prior?await this.executor.get(digest([ORGANIZER_STEP,key,prior.generation])):undefined;
-        const replay=Boolean(prior&&priorDigest?.generation===prior.generation&&priorDigest.digest===replayDigest&&
+        const replay=Boolean(prior?.version===version&&priorDigest?.generation===prior.generation&&priorDigest.digest===replayDigest&&
           priorStep&&!['stale','cancelled'].includes(priorStep.state));
         const generation=replay?prior!.generation:(prior?.generation??0)+1;
         const groupRow:OrganizerGroupRow={group_key:key,organizer_id:organizerId,version,group_json:groupJson,material_id:materialId,generation,checkpoint,active:Number(active)};
         await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'mo_group',$3,$4,$5,$6,$7,$8)
           ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=excluded.current,updated_at=excluded.updated_at`,[`mo_grp:${key}`,materialId,organizerId,key,JSON.stringify(groupRow),active,nowIso,nowIso]);
         await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'mo_digest',$3,$4,'{}',true,$5,$6)
-          ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,updated_at=excluded.updated_at`,[`mo_dig:${key}`,key,String(generation),replayDigest,nowIso,nowIso]);
+          ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,current=true,updated_at=excluded.updated_at`,[`mo_dig:${key}`,key,String(generation),replayDigest,nowIso,nowIso]);
         const input:OrganizerJobInput={groupKey:key,organizerId,version,group,materialId,generation,checkpoint,active,sourceChanged,...(recipe?{recipe}:{})};
         prepared.push({key,input,id:digest([ORGANIZER_STEP,key,generation])});
       }
@@ -1166,7 +1202,7 @@ export class MaterialOrganizerRuntime {
       }
       if(rows.length)await db.run("INSERT INTO runtime_state(key,value,updated_at) VALUES('material-organizer-cursor',$1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[String(rows.at(-1)!.seq),new Date().toISOString()]);
       if(backfill)await db.run("UPDATE pipeline_work_queue SET content_text=$1,current=$2,updated_at=$3 WHERE id=$4 AND kind='mo_backfill' AND revision=$5",[String(backfillRows.at(-1)?.seq??backfill.cursorRowid),backfillRows.length<batchSize,nowIso,`mo_bf:${backfill.id}`,backfill.version]);
-      return {count:changedIds.length,stepIds};
+      return {count:changedIds.length||invalidated.length,stepIds};
     });
   }
   /** Fence every accepted generation while leaving readers and durable history. */
@@ -1179,7 +1215,12 @@ export class MaterialOrganizerRuntime {
   }
   setAfterTick(callback:(()=>void|Promise<void>)|undefined){this.afterTick=callback;}
   async tick(limit=100){
-    if(this.closed||this.running||!this.accepting)return 0;this.running=true;
+    // A timer may already be organizing a different snapshot. A concurrent
+    // drain must inspect its own change range before reporting an empty queue.
+    while(this.running)await this.running;
+    if(this.closed||!this.accepting)return 0;
+    let release!:()=>void;
+    this.running=new Promise<void>(resolve=>{release=resolve;});
     try{
       await this.initialize();
       if(!await this.hasBacklog()&&await this.store.db.get("SELECT 1 FROM jobs WHERE kind=$1 AND state='superseded' LIMIT 1",[ORGANIZER_STEP])){
@@ -1195,7 +1236,7 @@ export class MaterialOrganizerRuntime {
       for(const id of stepIds){const failure=this.failures.get(id);if(failure)throw failure;}
       await this.materials.index?.tick();
       return count;
-    }finally{this.running=false;if(this.accepting&&!this.closed)await this.afterTick?.();}
+    }finally{this.running=undefined;release();if(this.accepting&&!this.closed)await this.afterTick?.();}
   }
   async stop(){
     this.quiesce();

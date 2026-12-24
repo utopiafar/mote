@@ -238,16 +238,17 @@ export class DeletionService {
       // The source head timestamp orders producer observations. Deletion
       // must not replace that time with the server clock.
       await tx.run("UPDATE connector_sync_state SET current=false WHERE kind='source_head' AND content_text=ANY($1)",[ids]);
-      // Forget the removed member's queue payload immediately. Rediscover
-      // each affected group through one remaining, readable member.
-      const regroup=await tx.all<Id>(`SELECT min(peer.item_id) id FROM pipeline_work_queue gone
-        JOIN pipeline_work_queue peer ON peer.kind='mo_input' AND peer.revision=gone.revision AND peer.content_text=gone.content_text
-        JOIN items i ON i.id=peer.item_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded
-        WHERE gone.kind='mo_input' AND gone.item_id=ANY($1) AND peer.item_id<>ALL($1)
-        GROUP BY peer.revision,peer.content_text`,[all]);
+      // Invalidate the group's digest before removing its last original.
+      // Discovery can retire an empty group without retaining the removed
+      // member's private queue payload or requiring a surviving member.
+      await tx.run(`UPDATE pipeline_work_queue d SET current=false
+        FROM pipeline_work_queue g JOIN pipeline_work_queue gone
+          ON gone.kind='mo_input' AND gone.revision=g.revision
+          AND gone.content_text=g.metadata_json->>'group_json'
+        WHERE gone.item_id=ANY($1) AND g.kind='mo_group'
+          AND d.kind='mo_digest' AND d.item_id=g.content_text`,[all]);
       await tx.run(`DELETE FROM pipeline_work_queue WHERE item_id=ANY($1)
         OR (kind='material_index_request' AND item_id=ANY($2))`,[all,materialIds]);
-      if(regroup.length)await writeChanges(tx,[...new Set(regroup.map(row=>row.id))],'upsert');
       await tx.run("DELETE FROM runtime_state WHERE key=ANY($1)",[ids.map(id=>'mobile-layout:'+id)]);
       await tx.run("UPDATE memory_input_authorizations SET authorized=false,revoked_at=now() WHERE capture_id=ANY($1)",[ids]);
       await tx.run("UPDATE jobs SET active=false,state='superseded',fence=NULL,payload_json=NULL,result_json=NULL,input='{}' WHERE subject_item_id=ANY($1)",[all]);
