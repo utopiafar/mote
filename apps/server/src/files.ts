@@ -12,7 +12,7 @@ import type {StatementSync} from 'node:sqlite';
 import {fileRevisionSchema,fileViewSchema,sourceItemSchema,FILE_MAX_BYTES,FILE_PART_BYTES,FILE_PART_RECEIPTS,executionEnvelope,transcriptSchema,type FileCoverage,type SourceItem,type Transcript,type FileRevision,type CaptureRecord,type ArchivedFile,type FileProcessingJobView,type ExecutionEnvelope,fileEvidenceSchema} from '@mote/shared';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import type {ContextRecord,ContextRange} from '@mote/agent';
-import {isQueryOnly} from './schema-installation.js';
+
 import {EvidenceStore as Store,StoreError,sha256,type Range} from './evidence-store.js';
 import {SourceStore} from './sources.js';
 import {privateDirectory,writeContentFile} from './private-storage.js';
@@ -55,7 +55,7 @@ export class FileStore {
   constructor(readonly store:Store,readonly sources:SourceStore){
     const root=join(store.directory,'files');
     this.objects=join(root,'objects');this.uploads=join(root,'uploads');
-    if(!isQueryOnly(store.db)){privateDirectory(root);privateDirectory(this.objects);privateDirectory(this.uploads);}
+    privateDirectory(root);privateDirectory(this.objects);privateDirectory(this.uploads);
   }
   capabilities(){return {version:1,manifestBatch:100,modes:['archive','reference','index'],partBytes:FILE_PART_BYTES,maxFileBytes:FILE_MAX_BYTES,initialSync:['all','new_only'],deletionPolicy:'retain_central'};}
   async serialize<T>(key:string,action:()=>Promise<T>):Promise<T>{const prior=this.pending.get(key)??Promise.resolve();const next=prior.catch(()=>{}).then(action);this.pending.set(key,next);try{return await next;}finally{if(this.pending.get(key)===next)this.pending.delete(key);}}

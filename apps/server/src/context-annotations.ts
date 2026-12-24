@@ -1,3 +1,4 @@
+import {lockEvidence} from './pg-evidence.js';
 import {createHash} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import type {DatabaseSync} from 'node:sqlite';
@@ -37,7 +38,7 @@ type AnnotationRow={
   owner_relation:string;
   note:string;
   revision:number;
-  updated_at:string;
+  updated_at:Date;
 };
 
 /** Transport prose is removed before canonical evidence, search or heartbeat storage. */
@@ -74,7 +75,7 @@ function rowToAnnotation(row:AnnotationRow):ContextAnnotation {
     ownerRelation,
     note:String(row.note),
     revision:Number(row.revision),
-    updatedAt:String(row.updated_at),
+    updatedAt:row.updated_at.toISOString(),
   };
 }
 
@@ -97,106 +98,65 @@ function toItemEntry(annotation:ContextAnnotation,open:boolean):ItemAnnotationEn
 /** Unified plaintext owner annotations (`context_annotations`), replacing the
  * 5 legacy declaration stores (source/record/material/import/capture-import). */
 export class ContextAnnotationStore {
-  constructor(readonly store:Store){
-    if(!isQueryOnly(store.db))installSchemaPlan(store.db,[contextAnnotationsSchemaInstallation]);
-  }
-  get(targetType:AnnotationTargetType,targetId:string):ContextAnnotation|undefined {
+  constructor(readonly store:Store){}
+  async get(targetType:AnnotationTargetType,targetId:string){
     annotationTargetTypeSchema.parse(targetType);
     annotationTargetIdSchema.parse(targetId);
-    const row=this.store.db.prepare(
-      'SELECT target_type,target_id,owner_relation,note,revision,updated_at FROM context_annotations WHERE target_type=? AND target_id=?',
-    ).get(targetType,targetId) as AnnotationRow|undefined;
+    const row=await this.store.db.get<AnnotationRow>('SELECT * FROM context_annotations WHERE target_type=$1 AND target_id=$2',[targetType,targetId]);
     return row?rowToAnnotation(row):undefined;
   }
-  set(
-    targetType:AnnotationTargetType,
-    targetId:string,
-    input:{ownerRelation?:OwnerRelation|null;note?:string},
-  ):{annotation:ContextAnnotation|undefined;changed:boolean} {
-    annotationTargetTypeSchema.parse(targetType);
-    annotationTargetIdSchema.parse(targetId);
+  async set(targetType:AnnotationTargetType,targetId:string,input:{ownerRelation?:OwnerRelation|null;note?:string}){
     const patch=contextAnnotationUpdateSchema.parse(input);
-    const existing=this.get(targetType,targetId);
-    const nextRelation:OwnerRelation|null=patch.ownerRelation!==undefined?patch.ownerRelation:(existing?.ownerRelation??null);
-    const nextNote:string=patch.note!==undefined?patch.note:(existing?.note??'');
-    if(nextRelation===null&&nextNote===''){
-      if(!existing)return {annotation:undefined,changed:false};
-      this.store.db.prepare('DELETE FROM context_annotations WHERE target_type=? AND target_id=?').run(targetType,targetId);
-      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
-      return {annotation:undefined,changed:true};
-    }
-    if(existing&&existing.ownerRelation===nextRelation&&existing.note===nextNote){
-      return {annotation:existing,changed:false};
-    }
-    const revision=(existing?.revision??0)+1;
-    const updatedAt=new Date().toISOString();
-    const relationColumn=nextRelation??'';
-    this.store.db.prepare(`INSERT INTO context_annotations(target_type,target_id,owner_relation,note,revision,updated_at)
-      VALUES(?,?,?,?,?,?)
-      ON CONFLICT(target_type,target_id) DO UPDATE SET
-        owner_relation=excluded.owner_relation,
-        note=excluded.note,
-        revision=excluded.revision,
-        updated_at=excluded.updated_at`).run(targetType,targetId,relationColumn,nextNote,revision,updatedAt);
-    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
-    return {
-      annotation:{targetType,targetId,ownerRelation:nextRelation,note:nextNote,revision,updatedAt},
-      changed:true,
-    };
+    return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,[JSON.stringify(['annotation',targetType,targetId])]);
+      const existing=await this.get(targetType,targetId);
+      const ownerRelation=patch.ownerRelation===undefined?existing?.ownerRelation??null:patch.ownerRelation;
+      const note=patch.note??existing?.note??'';
+      if(ownerRelation===null&&!note)return {annotation:undefined,changed:await this.delete(targetType,targetId)};
+      if(existing&&existing.ownerRelation===ownerRelation&&existing.note===note)return {annotation:existing,changed:false};
+      const revision=(existing?.revision??0)+1,updatedAt=new Date().toISOString();
+      await tx.run(`INSERT INTO context_annotations(target_type,target_id,owner_relation,note,revision,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(target_type,target_id) DO UPDATE SET
+        owner_relation=excluded.owner_relation,note=excluded.note,revision=excluded.revision,updated_at=excluded.updated_at`,
+        [targetType,targetId,ownerRelation??'',note,revision,updatedAt]);
+      await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+      return {annotation:{targetType,targetId,ownerRelation,note,revision,updatedAt},changed:true};
+    });
   }
-  delete(targetType:AnnotationTargetType,targetId:string):boolean {
-    annotationTargetTypeSchema.parse(targetType);
-    annotationTargetIdSchema.parse(targetId);
-    const result=this.store.db.prepare('DELETE FROM context_annotations WHERE target_type=? AND target_id=?').run(targetType,targetId);
-    if(Number(result.changes)>0)bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
-    return Number(result.changes)>0;
+  async delete(targetType:AnnotationTargetType,targetId:string){
+    return this.store.db.transaction(async tx=>{
+      const result=await tx.run('DELETE FROM context_annotations WHERE target_type=$1 AND target_id=$2',[targetType,targetId]);
+      if(result.changes)await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+      return !!result.changes;
+    });
   }
-  /** Bind or update a capture's owner description during ingress (duplicates allowed; no 409). */
-  bindCaptureDescription(captureId:string,description:string|undefined):boolean {
+  async bindCaptureDescription(id:string,description?:string){
     if(description===undefined)return false;
-    const exists=this.store.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(captureId);
-    if(!exists)throw new StoreError('Record description has no original capture',409);
-    const text=z.string().max(12000).parse(description);
-    if(!text&&!this.get('item',captureId))return false;
-    return this.set('item',captureId,{note:text}).changed;
+    return this.store.db.transaction(async tx=>{
+      if(!await tx.get('SELECT 1 FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL FOR SHARE',[id]))
+        throw new StoreError('Record description has no original capture',409);
+      return (await this.set('item',id,{note:z.string().max(12000).parse(description)})).changed;
+    });
   }
-  /** Attach an import batch instruction onto a newly imported capture item. */
-  setImportNote(captureId:string,instruction:string|undefined):boolean {
-    if(!instruction||!instruction.trim())return false;
-    const text=z.string().max(12000).parse(instruction);
-    return this.set('item',captureId,{note:text}).changed;
+  async setImportNote(id:string,instruction?:string){
+    return !!instruction?.trim()&&(await this.set('item',id,{note:instruction})).changed;
   }
-  /** Sync `owner_relation` from legacy `SourceStore.register`/`update` without
-   * bumping `revision` (keeps `source_connections.sourceContext.version` aligned). */
-  syncOwnerRelation(targetType:AnnotationTargetType,targetId:string,ownerRelation:OwnerRelation|null):void {
-    annotationTargetTypeSchema.parse(targetType);
-    annotationTargetIdSchema.parse(targetId);
-    const existing=this.get(targetType,targetId);
-    const relationColumn=ownerRelation??'';
-    if(!existing){
-      if(ownerRelation===null)return;
-      this.store.db.prepare(
-        'INSERT INTO context_annotations(target_type,target_id,owner_relation,note,revision,updated_at) VALUES(?,?,?,?,0,?)',
-      ).run(targetType,targetId,relationColumn,'',new Date().toISOString());
-      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
-      return;
-    }
-    if(existing.ownerRelation===ownerRelation)return;
-    if(ownerRelation===null&&existing.note===''&&existing.revision===0){
-      this.store.db.prepare('DELETE FROM context_annotations WHERE target_type=? AND target_id=?').run(targetType,targetId);
-      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
-      return;
-    }
-    this.store.db.prepare(
-      'UPDATE context_annotations SET owner_relation=?,updated_at=? WHERE target_type=? AND target_id=?',
-    ).run(relationColumn,new Date().toISOString(),targetType,targetId);
-    bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
+  async syncOwnerRelation(type:AnnotationTargetType,id:string,relation:OwnerRelation|null){
+    await this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,[JSON.stringify(['annotation',type,id])]);
+      const existing=await this.get(type,id);
+      if((existing?.ownerRelation??null)===relation)return;
+      if(!relation&&!existing?.note&&!existing?.revision){await this.delete(type,id);return;}
+      await tx.run(`INSERT INTO context_annotations(target_type,target_id,owner_relation,revision)
+        VALUES($1,$2,$3,0) ON CONFLICT(target_type,target_id) DO UPDATE SET owner_relation=excluded.owner_relation,updated_at=now()`,[type,id,relation??'']);
+      await bumpProjectionRevision(this.store.db,'ideas-base','library');
+    });
   }
   /** Merge an answered owner question into an item's unified annotation note,
    * preserving exact leading/trailing whitespace of the owner's reply. */
-  appendItemNote(targetId:string,entry:string):{annotation:ContextAnnotation|undefined;changed:boolean} {
-    if(!entry.trim())return {annotation:this.get('item',targetId),changed:false};
-    const existing=this.get('item',targetId);
+  async appendItemNote(targetId:string,entry:string){
+    if(!entry.trim())return {annotation:await this.get('item',targetId),changed:false};
+    const existing=await this.get('item',targetId);
     const prior=existing?.note??'';
     if(prior===entry||prior.split('\n\n').includes(entry)){
       return {annotation:existing,changed:false};
@@ -205,54 +165,31 @@ export class ContextAnnotationStore {
     return this.set('item',targetId,{note:combined.slice(0,12000)});
   }
   /** Resolve effective annotation with `item > source > default` precedence. */
-  resolveForItem(itemId:string,sourceId?:string):ResolvedContextAnnotation {
-    const item=this.get('item',itemId)??null;
-    const source=sourceId?this.get('source',sourceId)??null:null;
+  async resolveForItem(itemId:string,sourceId?:string):Promise<ResolvedContextAnnotation> {
+    const item=await this.get('item',itemId)??null;
+    const source=sourceId?await this.get('source',sourceId)??null:null;
     const ownerRelation:OwnerRelation=item?.ownerRelation??source?.ownerRelation??'unknown';
     const basis=item?.ownerRelation!=null?'item':source?.ownerRelation!=null?'source':'default';
     const note=item?.note.length?item.note:(source?.note??'');
     return {ownerRelation,basis,note,item,source};
   }
   /** Read item annotation entries for exact target IDs (sorted by `targetId`). */
-  itemEntries(targetIds:readonly string[],open=true):ItemAnnotationEntry[] {
-    const unique=[...new Set(targetIds.filter(Boolean))];
-    if(!unique.length)return [];
-    const rows=this.store.db.prepare(
-      `SELECT target_type,target_id,owner_relation,note,revision,updated_at
-       FROM context_annotations
-       WHERE target_type='item' AND target_id IN (SELECT value FROM json_each(?))
-       ORDER BY target_id`,
-    ).all(JSON.stringify(unique)) as AnnotationRow[];
+  async itemEntries(ids:readonly string[],open=true){
+    const rows=await this.store.db.all<AnnotationRow>("SELECT * FROM context_annotations WHERE target_type='item' AND target_id=ANY($1) ORDER BY target_id",[ids]);
     return rows.map(row=>toItemEntry(rowToAnnotation(row),open));
   }
-  /** Read item annotation entries for a material and its ancestor captures (via `evidence_links`). */
-  itemEntriesWithLineage(materialId:string|undefined,captureIds:readonly string[],open=true):ItemAnnotationEntry[] {
-    const ids=new Set<string>();
-    if(materialId)ids.add(materialId);
-    if(captureIds.length){
-      const hasLinks=Boolean(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get());
-      if(hasLinks){
-        const rows=this.store.db.prepare(`WITH RECURSIVE originals(id) AS (
-          SELECT value FROM json_each(?)
-          UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence'
-        ) SELECT DISTINCT id FROM originals`).all(JSON.stringify([...new Set(captureIds)])) as {id:string}[];
-        for(const row of rows)ids.add(String(row.id));
-      }else{
-        for(const id of captureIds)ids.add(id);
-      }
-    }
-    return this.itemEntries([...ids],open);
+  async itemEntriesWithLineage(materialId:string|undefined,ids:readonly string[],open=true){
+    const rows=await this.store.db.all<{id:string}>(`WITH RECURSIVE originals(id) AS (
+      SELECT unnest($1::text[]) UNION SELECT l.owner_id FROM evidence_links l JOIN originals o ON l.target_id=o.id
+      WHERE l.owner_type='file' AND l.target_type='item' AND l.role='file_evidence') SELECT id FROM originals`,[ids]);
+    return this.itemEntries([...rows.map(r=>r.id),...(materialId?[materialId]:[])],open);
   }
-  list(targetType?:AnnotationTargetType):ContextAnnotation[] {
-    const rows=targetType
-      ?this.store.db.prepare('SELECT target_type,target_id,owner_relation,note,revision,updated_at FROM context_annotations WHERE target_type=? ORDER BY target_type,target_id').all(annotationTargetTypeSchema.parse(targetType)) as AnnotationRow[]
-      :this.store.db.prepare('SELECT target_type,target_id,owner_relation,note,revision,updated_at FROM context_annotations ORDER BY target_type,target_id').all() as AnnotationRow[];
-    return rows.map(rowToAnnotation);
+  async list(targetType?:AnnotationTargetType){
+    return (await this.store.db.all<AnnotationRow>('SELECT * FROM context_annotations WHERE $1::text IS NULL OR target_type=$1 ORDER BY target_type,target_id',[targetType])).map(rowToAnnotation);
   }
-  export():ContextAnnotation[] {
-    return this.list();
-  }
-  restore(rows:readonly ContextAnnotation[]):void {
+  export(){return this.list();}
+  async restore(rows:readonly ContextAnnotation[]){
+    await this.store.db.transaction(async tx=>{
     const parsed=z.array(contextAnnotationSchema).parse(rows);
     const seen=new Set<string>();
     for(const row of parsed){
@@ -260,28 +197,20 @@ export class ContextAnnotationStore {
       if(seen.has(key))throw new StoreError('Duplicate portable context annotation');
       seen.add(key);
       if(row.revision<1)continue;
-      const existing=this.get(row.targetType,row.targetId);
+      const existing=await this.get(row.targetType,row.targetId);
       if(existing){
         if(existing.revision===row.revision&&(existing.ownerRelation!==row.ownerRelation||existing.note!==row.note)){
           throw new StoreError('Portable context annotation conflicts with destination',409);
         }
         if(existing.revision>=row.revision)continue;
       }
-      this.store.db.prepare(`INSERT INTO context_annotations(target_type,target_id,owner_relation,note,revision,updated_at)
-        VALUES(?,?,?,?,?,?)
-        ON CONFLICT(target_type,target_id) DO UPDATE SET
-          owner_relation=excluded.owner_relation,
-          note=excluded.note,
-          revision=excluded.revision,
-          updated_at=excluded.updated_at`).run(
-        row.targetType,
-        row.targetId,
-        row.ownerRelation??'',
-        row.note,
-        row.revision,
-        row.updatedAt??new Date().toISOString(),
-      );
+      await tx.run(`INSERT INTO context_annotations(target_type,target_id,owner_relation,note,revision,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(target_type,target_id) DO UPDATE SET
+        owner_relation=excluded.owner_relation,note=excluded.note,revision=excluded.revision,updated_at=excluded.updated_at`,
+        [row.targetType,row.targetId,row.ownerRelation??'',row.note,row.revision,row.updatedAt??new Date()]);
     }
+    await bumpProjectionRevision(this.store.db,'library','ideas-base');
+    });
   }
 }
 

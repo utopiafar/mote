@@ -440,7 +440,7 @@ export class EvidenceStore {
     try{return z.object({t:z.string().datetime(),id:z.string().uuid()}).strict().parse(JSON.parse(Buffer.from(value,'base64url').toString()));}
     catch{throw new StoreError('Invalid capture cursor');}
   }
-  private async records(ids:readonly string[],metadataOnly=false):Promise<CaptureRecord[]>{
+  private async records(ids:readonly string[],metadataOnly=false,history=false):Promise<CaptureRecord[]>{
     if(!ids.length)return [];
     const rows=await this.db.all<CaptureRow>(`SELECT i.id,i.created_at,i.asset_hash,i.mime,i.index_status,i.central_ocr_status,
       ${metadataOnly?"(i.payload_json-'ocrText'-'summary')||jsonb_build_object('ocrText',CASE WHEN i.payload_json->>'ocrText'<>'' THEN 'x' ELSE '' END) AS payload_json,NULL AS summary":"i.payload_json,i.summary"},
@@ -450,7 +450,7 @@ export class EvidenceStore {
         ((kind='perception_result' AND revision='ocr') OR (kind='image_product' AND metadata_json->>'kind'='ocr'))
         ORDER BY kind='perception_result' DESC,updated_at DESC LIMIT 1) o ON true
       LEFT JOIN item_outputs f ON f.id='fsx:'||i.id AND f.kind='file_snapshot_index'
-      WHERE i.id=ANY($1) AND ${this.scope({},new PgParams()).where}`,[ids]);
+      WHERE i.id=ANY($1) AND ${history?"i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL AND EXISTS(SELECT 1 FROM sources s WHERE s.id=i.source_id AND s.enabled AND NOT s.excluded)":this.scope({},new PgParams()).where}`,[ids]);
     const byId=new Map(rows.map(row=>[row.id,row]));
     return ids.flatMap(id=>{
       const row=byId.get(id);
@@ -468,6 +468,7 @@ export class EvidenceStore {
         ...(row.summary?{summary:row.summary}:{})}];
     });
   }
+  historicalEvidence(ids:readonly string[]){return this.records(ids,false,true);}
   evidence(ids:readonly string[]){return this.records(ids);}
   evidenceMetadata(ids:readonly string[]){return this.records(ids,true);}
   async existingCaptureIds(ids:readonly string[]){
