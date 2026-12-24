@@ -318,9 +318,21 @@ export class FileStore {
       await tx.run(`INSERT INTO file_control_state(id,item_id,kind,revision,content_text,metadata_json)
         VALUES($1,$2,'file_version',$3,$4,$5)`,[fileVersionId(id),id,revision,hash??'',
           {source_id:sourceId,external_id:externalId,revision,manifest:input,object_hash:hash}]);
+      const pointer=fileHeadId(sourceId,externalId);
+      // The file predecessor chain is authoritative even across an origin
+      // tombstone or a backwards clock. Revoke the retained predecessor if
+      // ordinary source-head advancement did not already supersede it.
+      if(!item.deleted){
+        const prior=await tx.get<{item_id:string}>(`SELECT f.item_id FROM file_control_state f
+          JOIN connector_sync_state h ON h.id=$2 WHERE f.id=$1 AND f.kind='file_head'
+          AND (NOT f.current OR h.content_text<>$3) FOR UPDATE OF f`,[pointer,sourceHeadId(sourceId,externalId),id]);
+        if(prior){
+          await this.store.invalidateMemoryEvidence(prior.item_id);
+          await writeChanges(tx,[prior.item_id],'supersede');
+        }
+      }
       await tx.run(`UPDATE connector_sync_state SET content_text=$2,current=$3,updated_at=$4 WHERE id=$1`,
         [sourceHeadId(sourceId,externalId),id,!item.deleted,item.observedAt]);
-      const pointer=fileHeadId(sourceId,externalId);
       if(item.deleted)await tx.run('UPDATE file_control_state SET current=false,updated_at=now() WHERE id=$1',[pointer]);
       else await tx.run(`INSERT INTO file_control_state(id,item_id,kind,revision,content_text)
         VALUES($1,$2,'file_head',$3,$4) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,current=true,updated_at=now()`,
