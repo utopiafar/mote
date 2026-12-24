@@ -917,18 +917,18 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     ambientContext,
   });
   await assistantFollowup.initialize();
-  const runAssistantLifecycleSweep=(nowIso?:string)=>{
+  const runAssistantLifecycleSweep=async(nowIso?:string)=>{
     const cfg=configService.current(assistantConfigDomain);
     const timeZone=ownerDefaultTimeZone();
-    const cardsResult=assistantCards.autoArchiveExpired({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
-    const commitmentsResult=goalsAndIdeas.goals.autoArchiveExpiredCommitments({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
+    const cardsResult=await assistantCards.autoArchiveExpired({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
+    const commitmentsResult=await goalsAndIdeas.goals.autoArchiveExpiredCommitments({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
     return {archivedCardIds:cardsResult.archivedCardIds,archivedCommitmentIds:commitmentsResult.archivedCommitmentIds};
   };
   if(dependencies?.backgroundWorker!==false){
     let initialSweepTimer:ReturnType<typeof setTimeout>|undefined;
-    const stopSweep=schedulePeriodicTask(6*3_600_000,()=>{runAssistantLifecycleSweep();});
+    const stopSweep=schedulePeriodicTask(6*3_600_000,()=>runAssistantLifecycleSweep());
     app.addHook('onReady',async()=>{
-      initialSweepTimer=setTimeout(()=>{try{runAssistantLifecycleSweep();}catch{}},15_000);
+      initialSweepTimer=setTimeout(()=>{void runAssistantLifecycleSweep().catch(()=>{});},15_000);
       initialSweepTimer.unref?.();
     });
     resources.beforeClose(()=>{

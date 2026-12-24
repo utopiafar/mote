@@ -21,7 +21,7 @@ export function registerAssistantGoalRoutes(app:FastifyInstance,deps:{goals:Pick
  app.get('/api/assistant/goals',async(request,reply)=>{
   owner(request);
   const query=z.object({group:z.enum(['matter','person']),scope:scopeParam,tz:timeZone.optional()}).strict().parse(request.query);
-  return sendConditionalJson(request,reply,goals.view({group:query.group,scope:query.scope,...(query.tz?{timeZone:query.tz}:{})}));
+  return sendConditionalJson(request,reply,await goals.view({group:query.group,scope:query.scope,...(query.tz?{timeZone:query.tz}:{})}));
  });
  app.get('/api/assistant/goals/todos/:id',async(request,reply)=>{
   owner(request);
@@ -29,26 +29,26 @@ export function registerAssistantGoalRoutes(app:FastifyInstance,deps:{goals:Pick
   return goals.todoReference(id(request));
  });
  app.post('/api/assistant/goals',{bodyLimit:16384},async(request,reply)=>{
-  owner(request);return reply.code(201).send(goals.create(goalCreateInputSchema.parse(request.body)));
+  owner(request);return reply.code(201).send(await goals.create(goalCreateInputSchema.parse(request.body)));
  });
  app.post('/api/assistant/goals/:id/follow',{bodyLimit:16384},async(request,reply)=>{
   owner(request);
   const body=z.object({expectedRevision:revision,scope:queryScopeSchema.optional()}).strict().parse(request.body);
-  const result=goals.follow({id:id(request),...body});
+  const result=await goals.follow({id:id(request),...body});
   return reply.header('Cache-Control','no-store').send(result);
  });
  app.post('/api/assistant/goals/:id/action',{bodyLimit:16384},async(request,reply)=>{
   owner(request);
   const body=z.object({kind:z.enum(['commitment','todo','event']),action:z.enum(['complete','dismiss','reject']),
    expectedRevision:revision,scope:queryScopeSchema.optional()}).strict().parse(request.body);
-  const result=goals.correct({id:id(request),...body});
+  const result=await goals.correct({id:id(request),...body});
   return reply.header('Cache-Control','no-store').send(result);
  });
  if(goals.restoreAutoArchived){
   const restore=goals.restoreAutoArchived.bind(goals);
   app.post('/api/assistant/goals/auto-archived/:id/restore',{bodyLimit:1024},async(request,reply)=>{
    owner(request);
-   return reply.header('Cache-Control','no-store').send(restore(id(request)));
+   return reply.header('Cache-Control','no-store').send(await restore(id(request)));
   });
  }
 }

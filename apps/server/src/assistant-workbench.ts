@@ -1,16 +1,17 @@
+import {asyncFilter,asyncSome,asyncFlatMap,asyncMap} from './async-collections.js';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import {formatEvidenceRef,sourceContentTime,workspaceRequestSchema,workspaceCommandSchema,
   type QueryScope,type WorkspaceBlock,type WorkspaceRequest,type WorkspaceView,type WorkspaceCommandReference} from '@mote/shared';
 import {AssistantMatters,type Matter,type MatterAuthority} from './assistant-matters.js';
 import type {AssistantCommitments} from './assistant-commitments.js';
-import {readCurrentMemoryPage} from './current-memory.js';
+import {readCurrentMemoryDetails} from './current-memory.js';
 import {EvidenceExposurePolicy} from './evidence-exposure.js';
 import type {EvidenceReader} from './evidence-reader.js';
 import type {Memory} from './memory-schema.js';
 import type {MemoryOwnerPublication} from './features/memory/publication.js';
 import {StoreError,sha256,type EvidenceStore as Store} from './evidence-store.js';
-import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,readProjectionRevision} from './projection-revisions.js';
+import {ASSISTANT_REVISION,projectionFence} from './projection-revisions.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 
 const LIMIT=20;
@@ -49,53 +50,58 @@ export class AssistantWorkbench {
     return scope.kind==='selection'&&scope.sourceIds!==undefined?
       new EvidenceExposurePolicy([],context=>scope.sourceIds!.includes(context.sourceId??'')):new EvidenceExposurePolicy();
   }
-  private selected(id:string,scope:QueryScope){
+  private async selected(id:string,scope:QueryScope){
     if(scope.evidenceIds===undefined||scope.evidenceIds.includes(id))return true;
-    const roots=this.reader.memories.dependencyIds(id).filter(parent=>parent!==id&&
-      Boolean(this.store.db.prepare('SELECT 1 FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(parent)));
+    const roots=await asyncFilter((await this.reader.memories.dependencyIds(id)),async parent=>parent!==id&&
+      Boolean(await this.store.db.get('SELECT 1 FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[parent])));
     return roots.length>0&&roots.every(parent=>scope.evidenceIds!.includes(parent));
   }
-  private evidence(ids:readonly string[],scope:QueryScope){
+  private async evidence(ids:readonly string[],scope:QueryScope){
     if(emptyScope(scope))return [];
     const policy=this.policy(scope);
-    return this.reader.evidence(ids.map(id=>formatEvidenceRef('capture',id)),scope).filter(record=>
-      !record.privacy.excluded&&this.selected(record.id,scope)&&this.reader.memories.isCurrentEvidence(record.id)&&
-      this.reader.contextDependenciesAllowed([record.id],policy));
+    return await asyncFilter((await this.reader.evidence(ids.map(id=>formatEvidenceRef('capture',id)),scope)),async record=>
+      !record.privacy.excluded&&await this.selected(record.id,scope)&&await this.reader.memories.isCurrentEvidence(record.id)&&
+      await this.reader.contextDependenciesAllowed([record.id],policy));
   }
-  private visible(matter:Matter,scope:QueryScope){
+  private async visible(matter:Matter,scope:QueryScope){
     if(emptyScope(scope)||!containsScope(scope,matter.scope))return false;
-    if(matter.scope.kind==='selection'&&matter.scope.sourceIds?.some(id=>{
-      try{this.reader.sources.getSource(id);return false;}catch{return true;}
+    if(matter.scope.kind==='selection'&&await asyncSome(matter.scope.sourceIds??[],async id=>{
+      try{await this.reader.sources.getSource(id);return false;}catch{return true;}
     }))return false;
-    return this.evidence(matter.evidenceIds,scope).length===matter.evidenceIds.length;
+    return (await this.evidence(matter.evidenceIds,scope)).length===matter.evidenceIds.length;
   }
-  private matter(id:string,scope:QueryScope){
-    try{const value=this.matters.get(id);return this.visible(value,scope)?value:undefined;}
+  private async matter(id:string,scope:QueryScope){
+    try{const value=await this.matters.get(id);return await this.visible(value,scope)?value:undefined;}
     catch(error){if(error instanceof StoreError&&error.statusCode===404)return;throw error;}
   }
-  private memoryCurrent(memory:Memory,scope:QueryScope){
+  private async memoryCurrent(memory:Memory,scope:QueryScope){
     const {kind,...bounds}=scope;
-    const current=this.reader.memoryPage({...bounds,id:formatEvidenceRef('memory',memory.id),status:'published',
-      layer:'memory',includeHistory:false,includeStale:false,limit:1},false).items[0];
-    return current?.id===memory.id&&this.reader.memories.get(memory.id).version===memory.version;
+    const current=(await this.reader.memoryPage({...bounds,id:formatEvidenceRef('memory',memory.id),status:'published',
+      layer:'memory',includeHistory:false,includeStale:false,limit:1},false)).items[0];
+    return current?.id===memory.id&&(await this.reader.memories.get(memory.id)).version===memory.version;
   }
-  private memorySources(memory:Memory){
-    return [...new Set(memory.evidence.flatMap(proof=>{
+  private async memorySources(memory:Memory){
+    return [...new Set(await asyncFlatMap(memory.evidence,async proof=>{
       if(!proof.sourceId)return [];
-      try{return [this.reader.sources.getSource(proof.sourceId).name];}catch{return [];}
+      try{return [(await this.reader.sources.getSource(proof.sourceId)).name];}catch{return [];}
     }))].join(', ');
   }
 
   async read(raw:unknown):Promise<WorkspaceView>{
     const request=workspaceRequestSchema.parse(raw);
-    const revision=[readProjectionRevision(this.store.db,ASSISTANT_REVISION),readProjectionRevision(this.store.db,IDEAS_BASE_REVISION)];
-    const key=sha256(canonicalRecipeJson({request,revision}));
-    const cached=this.views.get(key);
-    if(cached){this.rememberView(key,cached);return cached;}
-    const pending=this.build(request);
-    this.rememberView(key,pending);
-    try{return await pending;}
-    catch(error){if(this.views.get(key)===pending)this.views.delete(key);throw error;}
+    const key=async()=>sha256(canonicalRecipeJson({request,revision:await projectionFence(this.store.db),
+      deletion:await this.store.deletionRevision(),authority:this.reader.authorityEpoch()}));
+    if(this.store.db.inTransaction)return await this.build(request);
+    for(let attempt=0;attempt<3;attempt++){
+      const before=await key(),pending=this.views.get(before)??this.build(request);
+      this.rememberView(before,pending);
+      try{
+        const value=await pending;
+        if(before===await key())return value;
+      }catch(error){if(this.views.get(before)===pending)this.views.delete(before);throw error;}
+      if(this.views.get(before)===pending)this.views.delete(before);
+    }
+    throw new StoreError('Workspace changed during read',409);
   }
 
   private async build(request:WorkspaceRequest):Promise<WorkspaceView>{
@@ -110,17 +116,17 @@ export class AssistantWorkbench {
 
     if(!emptyScope(scope)){
       try{
-        target=request.matterId?this.matter(request.matterId,scope):undefined;
+        target=request.matterId?await this.matter(request.matterId,scope):undefined;
         if(target)readScope=target.scope;
         if(request.matterId&&!target)unavailable();
       }catch{failed();}
 
       if(!request.matterId||target){
         try{
-          const page=await readCurrentMemoryPage(this.reader,readScope,{id:request.personMemoryId,level:'detail',limit:LIMIT});
+          const page=await readCurrentMemoryDetails(this.reader,readScope,{id:request.personMemoryId,level:'detail',limit:LIMIT});
           // The provider read is asynchronous. Check all cards once more after
           // it settles, so a withdrawal/correction cannot retain an early body.
-          memories=page.items.filter(memory=>this.memoryCurrent(memory,readScope));
+          memories=await asyncFilter(page.items,async memory=>await this.memoryCurrent(memory,readScope));
           person=request.personMemoryId?memories.find(memory=>memory.id===request.personMemoryId):undefined;
           if(request.personMemoryId&&!person)unavailable();
           if(page.nextCursor)limited();
@@ -128,11 +134,11 @@ export class AssistantWorkbench {
       }
       const targetAvailable=(!request.matterId||target)&&(!request.personMemoryId||person);
       if(targetAvailable){
-        // Recheck synchronous target authority after the asynchronous read.
-        if(target&&this.matter(target.id,scope)?.revision!==target.revision){target=undefined;memories=[];unavailable();}
+        // Recheck target authority after the asynchronous read.
+        if(target&&(await this.matter(target.id,scope))?.revision!==target.revision){target=undefined;memories=[];unavailable();}
         else{
-          data.memories=memories.map(memory=>({id:memory.id,title:memory.title,statement:memory.statement,
-            uncertainty:memory.uncertainty,state:memory.status,source:this.memorySources(memory)}));
+          data.memories=await asyncMap(memories,async memory=>({id:memory.id,title:memory.title,statement:memory.statement,
+            uncertainty:memory.uncertainty,state:memory.status,source:await this.memorySources(memory)}));
           if(target){
             Object.assign(data,{goal:target.goal,state:target.state});
             if(target.state!=='archived')commands.push(
@@ -145,7 +151,7 @@ export class AssistantWorkbench {
             commands.push({id:'memory.correct',apiVersion:'1',memoryId:person.id,version:person.version});
           }
           try{
-            const page=this.commitments.page({scope:readScope,matterId:target?.id,personMemoryId:person?.id,limit:LIMIT});
+            const page=await this.commitments.page({scope:readScope,matterId:target?.id,personMemoryId:person?.id,limit:LIMIT});
             data.commitments=page.items.map(item=>({id:item.id,title:item.title,state:item.status,
               deadline:item.deadline?.text??null,dueState:item.dueState}));
             data.progress=page.items.flatMap(item=>item.timeline.map(event=>({summary:event.summary,
@@ -153,18 +159,18 @@ export class AssistantWorkbench {
             if(page.nextCursor||page.items.reduce((count,item)=>count+item.timeline.length,0)>LIMIT)limited();
           }catch{failed();}
           const related=target?.evidenceIds.length?new Set(target.evidenceIds):person?
-            new Set(person.evidenceIds.flatMap(id=>this.reader.memories.dependencyIds(id))):undefined;
+            new Set(await asyncFlatMap(person.evidenceIds,async id=>await this.reader.memories.dependencyIds(id))):undefined;
           try{
             const files=this.reader.files;
             if(!files)unavailable();
             else{
               const sourceId=readScope.kind==='selection'&&readScope.sourceIds?.length===1?readScope.sourceIds[0]:undefined;
-              const page=files.list({after:readScope.after,before:readScope.before,deviceId:readScope.deviceId,sourceId,limit:100});
+              const page=await files.list({after:readScope.after,before:readScope.before,deviceId:readScope.deviceId,sourceId,limit:100});
               const candidates=page.items.filter(item=>!related||related.has(item.captureId));
-              const readable=new Set(this.evidence(candidates.map(item=>item.captureId),readScope).map(record=>record.id));
+              const readable=new Set((await this.evidence(candidates.map(item=>item.captureId),readScope)).map(record=>record.id));
               const visible=candidates.filter(item=>readable.has(item.captureId));
-              data.files=visible.slice(0,LIMIT).map(item=>{
-                const view=files.fileView(item.captureId);
+              data.files=await asyncMap(visible.slice(0,LIMIT),async item=>{
+                const view=await files.fileView(item.captureId);
                 // Keep FileView coverage, independent original availability
                 // and locators; never embed item.text or an executable URI.
                 return {id:view.captureId,title:view.item.title,source:view.sourceId,retention:view.retention,
@@ -178,7 +184,7 @@ export class AssistantWorkbench {
           }catch{data.files=[];failed();}
           try{
             const ids=related?[...related]:memories.flatMap(memory=>memory.evidenceIds);
-            data.evidence=this.evidence([...new Set(ids)],readScope).slice(0,LIMIT).map(record=>({
+            data.evidence=(await this.evidence([...new Set(ids)],readScope)).slice(0,LIMIT).map(record=>({
               ref:formatEvidenceRef('capture',record.id),title:record.windowTitle||record.appName,observedAt:record.capturedAt,
               recordedAt:record.provenance?.document?.recordedAt??null,occurredAt:record.provenance?.document?.occurredAt??null,
             }));
@@ -190,7 +196,7 @@ export class AssistantWorkbench {
     // Enumerate choices after all asynchronous provider reads. A choice label
     // has the same current disclosure rules as the detail it opens.
     if(!emptyScope(scope)&&request.template!=='person'&&(!request.matterId||target))try{
-      const page=this.matters.page({limit:100}),visible=page.items.filter(item=>this.visible(item,scope));
+      const page=await this.matters.page({limit:100}),visible=await asyncFilter(page.items,async item=>await this.visible(item,scope));
       data.matters=visible.slice(0,LIMIT).map(item=>({id:item.id,title:item.goal,state:item.state}));
       if(visible.length>LIMIT)limited();
     }catch{failed();}
@@ -221,20 +227,20 @@ export class AssistantWorkbench {
     if(command.id==='memory.correct'){
       const values=z.object({title:z.string().trim().min(1).max(500),statement:z.string().trim().min(1).max(8000)}).strict().parse(input);
       const corrected=await this.memoryOwner.withOwnerWork(async()=>{
-        const current=(await readCurrentMemoryPage(this.reader,request.scope,{id:command.memoryId,level:'detail',limit:1})).items[0];
-        if(!current||current.version!==command.version||!this.memoryCurrent(current,request.scope))throw new StoreError('Workspace command changed; reload before continuing',409);
-        return this.memoryOwner.correct(command.memoryId,{...values,version:command.version});
+        const current=(await readCurrentMemoryDetails(this.reader,request.scope,{id:command.memoryId,level:'detail',limit:1})).items[0];
+        if(!current||current.version!==command.version||!await this.memoryCurrent(current,request.scope))throw new StoreError('Workspace command changed; reload before continuing',409);
+        return await this.memoryOwner.correct(command.memoryId,{...values,version:command.version});
       });
-      return this.read({...request,personMemoryId:corrected.id});
+      return await this.read({...request,personMemoryId:corrected.id});
     }
     if(command.id.startsWith('matter.')&&'matterId' in command){
-      if(this.matter(command.matterId,request.scope)?.revision!==command.expectedRevision)throw new StoreError('Workspace command changed; reload before continuing',409);
+      if((await this.matter(command.matterId,request.scope))?.revision!==command.expectedRevision)throw new StoreError('Workspace command changed; reload before continuing',409);
       const values=command.id==='matter.edit'?z.object({goal:z.string().trim().min(1).max(8000)}).strict().parse(input):z.object({}).strict().parse(input??{});
-      const authority:MatterAuthority={currentEvidence:ids=>this.evidence(ids,request.scope).map(record=>({id:record.id,
+      const authority:MatterAuthority={currentEvidence:async ids=>(await this.evidence(ids,request.scope)).map(record=>({id:record.id,
         title:record.windowTitle,sourceId:record.provenance?.sourceId,deviceId:record.deviceId,at:sourceContentTime(record)})),currentTask:()=>undefined};
-      this.matters.command({type:command.id.slice('matter.'.length),matterId:command.matterId,expectedRevision:command.expectedRevision,...values},authority);
-      this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
+      await this.matters.command({type:command.id.slice('matter.'.length),matterId:command.matterId,expectedRevision:command.expectedRevision,...values},authority);
+      await this.store.invalidation.bumpProjection(ASSISTANT_REVISION);
     }else z.object({}).strict().parse(input??{});
-    return this.read(request);
+    return await this.read(request);
   }
 }

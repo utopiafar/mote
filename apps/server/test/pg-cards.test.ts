@@ -190,3 +190,37 @@ test('ideas and navigation share a live revision fence and withdraw a cached car
     assert.doesNotMatch(withdrawn.body,/Generated first/);
   }finally{unregister();}
 });
+
+import {AssistantGoals} from '../src/assistant-goals.js';
+import {AssistantMatters} from '../src/assistant-matters.js';
+import {AssistantRoutines} from '../src/assistant-routines.js';
+import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
+test('goals join current commitments and todos, serialize auto-archive and restore and follow once',async t=>{
+  const {store,reader,cards,first}=await fixture(t);
+  const control=new BackgroundModelAuthorization(store,()=>[]);
+  t.after(()=>control.close());
+  const clock=()=>Date.parse('2026-12-14T01:00:00Z');
+  const routines=new AssistantRoutines(store,control,async()=>{throw Error('Unexpected task');},()=>undefined,()=>true,clock);
+  const commitments=new AssistantCommitments(store,reader,now);
+  const goals=new AssistantGoals(store,commitments,new AssistantMatters(store),routines,reader,()=>undefined,clock,cards);
+  const event:CommitmentProposal={commitmentId:randomUUID(),eventId:randomUUID(),kind:'commitment',occurredAt:null,
+    summary:first.quote,changes:{title:'Generated commitment',status:'pending_confirmation'},evidence:[{id:first.id,quote:first.quote,offset:0}],
+    evidenceDependencies:{version:1,complete:true,ids:[first.id]}};
+  const item=await commitments.publish(event,undefined,scope,async()=>{});
+  const manual=await goals.create({title:'Generated goal'});
+  assert.equal((await goals.todoReference(manual.id)).title,'Generated goal');
+  const page=()=>goals.view({group:'matter',scope});
+  assert.equal((await page()).groups.flatMap(group=>group.unconfirmed).length,1);
+  const sweep=()=>goals.autoArchiveExpiredCommitments({maxAgeDays:10,nowIso:new Date(clock()).toISOString()});
+  const results=await Promise.all([sweep(),sweep()]);
+  assert.deepEqual(results.flatMap(result=>result.archivedCommitmentIds),[item.id]);
+  assert.equal((await page()).groups.flatMap(group=>group.unconfirmed).length,0);
+  await goals.restoreAutoArchived(item.id);
+  assert.deepEqual((await sweep()).archivedCommitmentIds,[]);
+  const follow=()=>goals.follow({id:item.id,expectedRevision:item.revision});
+  const [one,two]=await Promise.all([follow(),follow()]);
+  assert.deepEqual(one,two);
+  assert.equal((await store.db.all('SELECT id FROM assistant_routines')).length,1);
+  await store.forget(first.id);
+  assert.doesNotMatch(JSON.stringify(await page()),/Generated commitment/);
+});

@@ -19,9 +19,30 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   close=()=>app.close();
   await app.ready();
   assert.equal((await app.inject({url:'/api/export'})).statusCode,401);
-  for(const url of ['/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity','/api/owner-identity/reprocess-candidates','/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify({kind:'all'})}),'/api/nav-state']){
+  const scope={kind:'all'};
+  for(const url of [
+    '/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
+    '/api/owner-identity/reprocess-candidates','/api/nav-state',
+    '/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(scope)}),
+    '/api/assistant/goals?'+new URLSearchParams({group:'matter',scope:JSON.stringify(scope)}),
+    '/api/assistant/workbench?'+new URLSearchParams({request:JSON.stringify({template:'project',scope})}),
+  ]){
     const response=await app.inject({url,headers});
     assert.equal(response.statusCode,200,url+' '+response.body);
     assert.ok(response.json());
   }
+  const {AssistantMatters}=await import('../src/assistant-matters.js');
+  const matter=await new AssistantMatters(store).command({type:'create',requestId:randomUUID(),goal:'Generated project',scope,evidenceIds:[]},
+    {currentTask:()=>undefined,currentEvidence:()=>[]});
+  const request={template:'project',scope,matterId:matter.id};
+  const read=async()=>app.inject({url:'/api/assistant/workbench?'+new URLSearchParams({request:JSON.stringify(request)}),headers});
+  const view=(await read()).json();
+  assert.equal(view.data.goal,'Generated project');
+  const command=view.commands.find((value:{id:string})=>value.id==='matter.edit');
+  assert.ok(command);
+  const edit=()=>app.inject({url:'/api/assistant/workbench/commands',method:'POST',headers,payload:{request,command,input:{goal:'Updated project'}}});
+  const saved=await edit();
+  assert.equal(saved.statusCode,200,saved.body);
+  assert.equal((await read()).json().data.goal,'Updated project');
+  assert.equal((await edit()).statusCode,409);
 });
