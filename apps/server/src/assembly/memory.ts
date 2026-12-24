@@ -226,8 +226,9 @@ export async function memoryRuntime(dependencies:MemoryRuntimeDependencies){
       return sha256(JSON.stringify([modelSettings.select('memory',input.modelProfileId).settings,records]));
     }},ownerQuestions,materials,
     scheduling:{automatic:lifecycleRuntime.automatic,drain:async()=>{await sourcePipelines.drainMemory(memoryPipeline,agent.configured);await memoryPipeline.tickInputs();}}});
-  memoryPhasePipeline.prepare();memoryPhasePipeline.start();
   resources.defer(()=>memoryPhasePipeline.close());
+  await memoryPhasePipeline.prepare();
+  await memoryPhasePipeline.start();
   const memoryPipeline=memoryPhasePipeline.pipeline,reviewExtraction=memoryPhasePipeline.review;
   const conversationMemory=createConversationMemory({store,pipeline:memoryPipeline,modelAuthorizationHost,diagnostics,
     enabled:async()=>dependencies.conversationAvailable()&&await memoryBindingControl.accepting()&&agent.configuredFor(modelSettings.select('memory').id)});
