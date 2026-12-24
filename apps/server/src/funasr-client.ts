@@ -26,7 +26,7 @@ const headers=(input:ProcessorInput):Record<string,string>=>input.settings.apiKe
 const unavailableIdentity=()=>new ProviderFailure({category:'blocked',code:'processor_not_configured',executionStarted:false});
 
 async function identity(input:ProcessorInput):Promise<FunasrIdentity>{
-  input.signal.throwIfAborted();input.authorizeModel?.();
+  input.signal.throwIfAborted();await input.authorizeModel?.();
   let raw:unknown;
   try{raw=await requestLocalJson(endpoint(input,'/health'),{headers:headers(input),signal:input.signal,limit:64*1024,requireOfflineExecution:true});}
   catch(error){
@@ -82,14 +82,14 @@ export async function runFunasr(input:ProcessorInput,operation:FunasrRequest['op
       Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="${FUNASR_HTTP.audioPart}"; filename="audio"\r\nContent-Type: application/octet-stream\r\n\r\n`)]),
     end=Buffer.from(`\r\n--${boundary}--\r\n`);
   const body=(async function*(){yield start;let size=0;for await(const part of input.readOriginal()){
-    input.signal.throwIfAborted();input.authorizeModel?.();size+=part.length;
+    input.signal.throwIfAborted();await input.authorizeModel?.();size+=part.length;
     if(size>input.file.sizeBytes)throw new StoreError('Original audio size changed',409);yield part;
   }if(size!==input.file.sizeBytes)throw new StoreError('Original audio size changed',409);yield end;})();
   const raw=await requestLocalJson(endpoint(input,operation==='recognize'?FUNASR_HTTP.recognize:FUNASR_HTTP.diarize),{
     method:'POST',headers:{...headers(input),'Content-Type':`multipart/form-data; boundary=${boundary}`,'Content-Length':String(start.length+input.file.sizeBytes+end.length),
       'X-Mote-Offline':'1','X-Mote-Max-Audio-Ms':String(input.maxAudioMs),'X-Mote-Processing-Timeout-Ms':String(input.settings.timeoutMs),
       ...(input.request?{'X-Mote-Request-Id':input.request.requestId,'X-Mote-Request-Scope':input.request.requestScope}:{})},body,signal:input.signal,
-    limit:FUNASR_LIMITS.wireBytes,requireOfflineExecution:true,onRequest:()=>{input.signal.throwIfAborted();input.authorizeModel?.();input.request?.onRequest();},
+    limit:FUNASR_LIMITS.wireBytes,requireOfflineExecution:true,onRequest:async()=>{input.signal.throwIfAborted();await input.authorizeModel?.();await input.request?.onRequest();},
     onResponseHeaders:response=>input.request?.onExecutionFacts?.(response['x-mote-receipt-id']===input.request.requestId),
   });
   const response=parseFunasrResponse(raw,request);

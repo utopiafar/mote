@@ -20,9 +20,9 @@ import {FUNASR_PINS,funasrTranscriptOutput,type FunasrArchive} from './funasr-co
 import {runFunasr} from './funasr-client.js';
 import type {FileDialogueCleanup} from './file-recipes.js';
 
-export type MediaRequestIdentity={requestId:string;requestScope:string;onRequest:()=>void;onExecutionFacts?:(supported:boolean)=>void};
+export type MediaRequestIdentity={requestId:string;requestScope:string;onRequest:()=>void|Promise<void>;onExecutionFacts?:(supported:boolean)=>void|Promise<void>};
 export interface TranscriptionProvider {
-  transcribe(input:{body:AsyncIterable<Buffer>;sizeBytes:number;mimeType:string;settings:FileProcessingSettings;localOnly?:boolean;maxAudioMs:number;signal:AbortSignal;request?:MediaRequestIdentity;authorizeModel?:()=>void}):Promise<Transcript>;
+  transcribe(input:{body:AsyncIterable<Buffer>;sizeBytes:number;mimeType:string;settings:FileProcessingSettings;localOnly?:boolean;maxAudioMs:number;signal:AbortSignal;request?:MediaRequestIdentity;authorizeModel?:()=>void|Promise<void>}):Promise<Transcript>;
 }
 export {isLoopback} from './local-http.js';
 export async function readProcessorJson(response:Response,limit=32*1024*1024){
@@ -33,15 +33,15 @@ export async function readProcessorJson(response:Response,limit=32*1024*1024){
   finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
-const postLocalProcessor=(endpoint:string,headers:Record<string,string>,body:AsyncIterable<Buffer>,signal:AbortSignal,requireOfflineExecution=true,request?:MediaRequestIdentity,authorizeModel?:()=>void)=>requestLocalJson(endpoint,{method:'POST',headers:{...headers,...(request?{'X-Mote-Request-Id':request.requestId,'X-Mote-Request-Scope':request.requestScope}:{})},body,signal,requireOfflineExecution,
-  onRequest:()=>{authorizeModel?.();request?.onRequest();},...(request?{onResponseHeaders:headers=>request.onExecutionFacts?.(headers['x-mote-receipt-id']===request.requestId)}:{})});
+const postLocalProcessor=(endpoint:string,headers:Record<string,string>,body:AsyncIterable<Buffer>,signal:AbortSignal,requireOfflineExecution=true,request?:MediaRequestIdentity,authorizeModel?:()=>void|Promise<void>)=>requestLocalJson(endpoint,{method:'POST',headers:{...headers,...(request?{'X-Mote-Request-Id':request.requestId,'X-Mote-Request-Scope':request.requestScope}:{})},body,signal,requireOfflineExecution,
+  onRequest:async()=>{await authorizeModel?.();await request?.onRequest();},...(request?{onResponseHeaders:headers=>request.onExecutionFacts?.(headers['x-mote-receipt-id']===request.requestId)}:{})});
 export class HttpTranscriptionProvider implements TranscriptionProvider {
   async transcribe(input:Parameters<TranscriptionProvider['transcribe']>[0]){
     const {settings,signal,localOnly=false}=input;
     if(localOnly&&!isLoopback(settings.endpoint))throw new StoreError('Local dialogue requires a loopback worker',409);
     const headers={'Content-Type':'application/octet-stream','Content-Length':String(input.sizeBytes),'X-Mote-Max-Audio-Ms':String(input.maxAudioMs),...(isLoopback(settings.endpoint)?{'X-Mote-Processing-Timeout-Ms':String(settings.timeoutMs)}:{}),...(localOnly?{'X-Mote-Offline':'1'}:{}),...(settings.apiKey?{Authorization:`Bearer ${settings.apiKey}`}:{})};
     if(localOnly||isLoopback(settings.endpoint))return transcriptSchema.parse(await postLocalProcessor(settings.endpoint,headers,input.body,signal,localOnly,input.request,input.authorizeModel));
-    signal.throwIfAborted();input.authorizeModel?.();
+    signal.throwIfAborted();await input.authorizeModel?.();
     const response=await fetch(settings.endpoint,{method:'POST',headers,body:input.body as unknown as BodyInit,duplex:'half',redirect:'error',signal} as RequestInit);
     return transcriptSchema.parse(await readProcessorJson(response));
   }
@@ -62,7 +62,7 @@ export interface ProcessorInput {
   settingsFingerprint?:string;recognition?:FunasrArchive;
   /** Bounded dynamic hotwords (<=30) injected for ASR recognition only. */
   hotwords?:readonly string[];
-  request?:MediaRequestIdentity;authorizeModel?:()=>void;
+  request?:MediaRequestIdentity;authorizeModel?:()=>void|Promise<void>;
   readOriginal():AsyncIterable<Buffer>;
 }
 export interface FileProcessor {
@@ -165,7 +165,7 @@ function builtinFileProcessors(provider:TranscriptionProvider):FileProcessor[]{
     builtin({id:'image.http',version:'2',name:builtinCopy.imageExtraction,stage:'extract',mediaTypes:['image/'],serviceKind:'image',awaitResponseOnCancel:true,reuseByContent:true,dependencies:{settings:['imageEndpoint','apiKey','allowRemote']},async process(input){
       if(!input.settings.imageEndpoint)throw new StoreError('Image processing service is not configured',409);
       const headers={'Content-Type':'application/octet-stream','Content-Length':String(input.file.sizeBytes),'X-Mote-Media-Type':input.file.mimeType,...(input.settings.apiKey?{Authorization:`Bearer ${input.settings.apiKey}`}:{})};
-      input.signal.throwIfAborted();input.authorizeModel?.();
+      input.signal.throwIfAborted();await input.authorizeModel?.();
       const value=isLoopback(input.settings.imageEndpoint)?await postLocalProcessor(input.settings.imageEndpoint,headers,input.readOriginal(),input.signal,false,input.request,input.authorizeModel):await readProcessorJson(await fetch(input.settings.imageEndpoint,{method:'POST',headers,body:input.readOriginal() as unknown as BodyInit,duplex:'half',signal:input.signal,redirect:'error'} as RequestInit));
       const transcript=transcriptSchema.parse(value);if(transcript.durationMs!==0)throw new StoreError('Image text cannot have audio duration',502);return transcript;
     }}),

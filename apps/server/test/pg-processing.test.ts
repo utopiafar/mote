@@ -135,3 +135,25 @@ test('concurrent DAG replay and workflow reactivation retain one durable result'
   assert.equal(jobs.length,1);
   assert.equal(jobs[0].outputs?.length,1);
 });
+
+import {MediaExecutionCalls} from '../src/plugins/media-execution-facts.js';
+test('competing media receipts preserve one terminal observation and a stable replay scope',async t=>{
+  const {store}=await setup(t);
+  const calls=new MediaExecutionCalls(store),other=new MediaExecutionCalls(store);
+  const requestId=randomUUID(),captureId=randomUUID(),generation='generated';
+  const step={id:randomUUID(),operationId:randomUUID(),input:{captureId},attempts:1,state:'running' as const,availableAt:0,pool:'files.pipeline',kind:'files.pipeline'};
+  const [a,b]=await Promise.all([calls.scope(step.id,generation,requestId),other.scope(step.id,generation,requestId)]);
+  assert.equal(a,b);
+  const call=await calls.begin({requestId,captureId,generation,step,configuration:'generated',stage:'ocr'});
+  assert.equal(call.scope,a);
+  const base={version:1 as const,stage:'ocr' as const,requestId,incarnation:randomUUID(),acceptedAt:1,startedAt:2,finishedAt:3};
+  const success={...base,state:'succeeded' as const},failure={...base,state:'failed' as const,failureCode:'processing_failed' as const};
+  const observed=await Promise.all([calls.observe(requestId,success),other.observe(requestId,failure)]);
+  assert.equal(observed.filter(Boolean).length,1);
+  assert.deepEqual((await calls.pending())[0].fact,observed[0]?success:failure);
+  await calls.settle(requestId);
+  assert.equal(await calls.observe(requestId,success),false);
+  await calls.cleanup(requestId);
+  await calls.erased(requestId);
+  assert.equal(await other.get(requestId),undefined);
+});
