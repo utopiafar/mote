@@ -36,7 +36,7 @@ export function withinEvidenceScope(record:CaptureRecord|ReleasedMemoryOriginal[
     stateSeries:{samples:record.stateSeries?.samples.map(sample=>({at:sample.at??undefined}))},
     provenance:{
       calendar:p?.calendar?{start:p.calendar.start??undefined,end:p.calendar.end??undefined,allDay:p.calendar.allDay??undefined}:undefined,
-      document:{timeBasis:p?.document?.timeBasis==='occurred'?'occurred':p?.document?.timeBasis==='recorded'?'recorded':'unknown',
+      document:{timeBasis:p?.document?.timeBasis??undefined,
         occurredAt:p?.document?.occurredAt??undefined,recordedAt:p?.document?.recordedAt??undefined,inferredAt:p?.document?.inferredAt??undefined}
     }
   });
