@@ -1,6 +1,5 @@
 import {asyncMap} from './async-collections.js';
 import {withQueryAuthority} from './query-authority.js';
-import {lockEvidence} from './pg-evidence.js';
 import type {QueryInput} from '@mote/agent';
 import type {EvidenceDependencies,QueryResult} from '@mote/shared';
 import {DEFAULT_EVENT_LOOP_BUDGET_MS,yieldTurn} from './event-loop-yield.js';
@@ -83,14 +82,8 @@ export class BatchProcessing {
     this.unbindStop=this.control.bindBatchStop(async ()=>await this.stopAutomatic());
     // Reconcile persisted steps too: an invalidated admission may never have
     // entered execute(), including across a process restart.
-    return this.initializing=this.transaction(async()=>{
-      for(const row of await this.store.db.all("SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND state IN ('failed','blocked','cancelled','superseded')"))await this.project((await this.engine.get(String(row.id)))!);
-    });
-  }
-  private async transaction<T>(write:()=>Promise<T>):Promise<T>{
-    return await this.store.db.transaction(async tx=>{
-      await lockEvidence(tx,['batch:records']);
-      return await write();
+    return this.initializing=this.engine.publishBatch(async()=>{
+      for(const step of await this.engine.interruptedBatchSteps())await this.project(step);
     });
   }
   private current(taskId:string):AssertTaskCurrent{return async ids=>{
@@ -156,7 +149,7 @@ export class BatchProcessing {
   }
   private async valid(step:ExecutionStep){
     if(this.closed)return false;
-    try{return await this.transaction(async()=>{
+    try{return await this.engine.readBatch(async()=>{
       const parent=await this.parent(step),input=step.input as StepInput;
       const authority=this.readAuthority(parent);
       await this.tasks.evidenceDependencies(parent.id,parent.revision,authority.parent);
@@ -165,7 +158,13 @@ export class BatchProcessing {
         await this.pins(await this.itemInput(step,item,authority.item(item)),authority.verifiedCurrent());
       }
       return await this.product?.valid(step)??true;
-    });}catch{return false;}
+    });}catch(error){
+      if(error instanceof ExecutionFailure&&error.category==='stale')return false;
+      if(error instanceof StoreError&&[403,404,409,410].includes(error.statusCode))return false;
+      // Storage and authorization service faults are not evidence changes.
+      // The queue owns retries. Do not publish a permanent withdrawal.
+      throw error;
+    }
   }
   private async project(step:ExecutionStep){
     const input=step.input as StepInput;
@@ -173,7 +172,7 @@ export class BatchProcessing {
       const task=await this.tasks.get(id);if(!terminal(task.state)&&task.state!==state)await this.tasks.setState(id,task.revision,state);
     };
     if(input.itemId&&step.state!=='succeeded')await update(input.itemId,step.state==='superseded'?'stale':step.state);
-    const steps=await this.steps(input.batchId);
+    const steps=await this.engine.batchSteps(input.batchId);
     const state=steps.some(value=>value.state==='superseded')?'stale':steps.some(value=>value.state==='cancelled')?'cancelled':
       steps.some(value=>value.state==='failed')?'failed':steps.some(value=>value.state==='blocked')?'blocked':steps.some(value=>value.state==='running')?'running':'waiting';
     await update(input.batchId,state);
@@ -185,7 +184,7 @@ export class BatchProcessing {
     await yieldTurn();signal.throwIfAborted();
     const started=performance.now(),input=step.input as StepInput;
     if(input.itemId)await this.product?.prepareEvidence?.(step,signal,assertGrant);
-    const {parent,plan,itemInput}=await this.transaction(async()=>{
+    const {parent,plan,itemInput}=await this.engine.readBatch(async()=>{
       const parent=await this.parent(step),authority=this.readAuthority(parent);
       const plan=await this.tasks.input<Plan>(parent.id,parent.revision,authority.parent),item=input.itemId?await this.tasks.get(input.itemId):undefined;
       return {parent,plan,itemInput:item&&await this.itemInput(step,item,authority.item(item))};
@@ -254,7 +253,7 @@ export class BatchProcessing {
     await this.initializing;
     if(!request.items.length||request.items.length>1000||admission.kind==='automatic'&&request.items.some(item=>!item.evidenceIds.length)||request.items.length>1&&request.reduce===undefined||
       request.reduce!==undefined&&(typeof request.reduce!=='string'||!request.reduce.trim()||request.reduce.length>8000))throw new StoreError('Invalid batch',400);
-    const batch=await this.transaction(async()=>{
+    const batch=await this.engine.publishBatch(async()=>{
       const items=await asyncMap(request.items,async (input,index)=>{
         const frozen=await this.frozen(input);
         return await this.tasks.create({operationId:request.operationId,kind:'batch.item',requestId:'batch-item:'+sha256(JSON.stringify([request.requestId,index])),input:frozen,evidenceDependencies:deps(frozen.evidenceIds)},this.assertCurrent,{maxInputBytes:BATCH_TASK_INPUT_MAX_BYTES});
@@ -280,44 +279,30 @@ export class BatchProcessing {
     this.engine.localEffect(()=>queueMicrotask(()=>{if(!this.closed)void this.engine.tick().catch(()=>{});}));
     return batch;
   }
-  async progress(id:string){
-    const parent=await this.batch(id),steps=await this.steps(id),items=steps.filter(step=>step.kind==='batch.item');
-    return {task:parent,completed:items.filter(step=>step.state==='succeeded').length,total:items.length,items,reduce:steps.find(step=>step.kind==='batch.reduce')};
+  progress(id:string){
+    return this.engine.readBatch(async()=>{
+      const task=await this.batch(id),steps=await this.engine.batchSteps(id),items=steps.filter(step=>step.kind==='batch.item');
+      return {task,completed:items.filter(step=>step.state==='succeeded').length,total:items.length,items,reduce:steps.find(step=>step.kind==='batch.reduce')};
+    });
   }
   async state(id:string){return (await this.batch(id)).state;}
-  private async steps(id:string){return await asyncMap((await this.store.db.all("SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce') AND (input->>'batchId')=$1 ORDER BY queue_seq",[id])),async row=>(await this.engine.get(String(row.id)))!);}
   async result(id:string){const task=await this.batch(id),result=await this.tasks.result<QueryResult>(id,task.revision,this.current(id));if(result)await this.assertResultCurrent(result);return result;}
-  async cancel(id:string){
-    // A caller-owned transaction cannot safely abort local work before it
-    // commits. The stop command uses the private transactional path below.
-    if(this.store.db.inTransaction)throw new StoreError('Batch cancellation requires its own transaction',409);
-    await this.cancelBatch(id,true);
-  }
-  /** A product owner has already installed its replacement in this write.
-   * Abort only committed retired steps; a failed surrounding write must leave
-   * the original local work alive as well as retaining its durable records. */
-  async supersede(id:string){
-    if(!this.store.db.inTransaction)throw new StoreError('Batch replacement requires its owner transaction',409);
-    const steps=await this.steps(id);await this.cancelBatch(id,false);
-    this.engine.localEffect(()=>{if(!this.closed)for(const step of steps)this.engine.abortLocal(step.id);});
-  }
-  private async cancelBatch(id:string,abortLocal:boolean){
-    const steps=await this.steps(id);
-    await this.transaction(async()=>{
-      const parent=await this.batch(id);if(terminal(parent.state))return;
+  cancel(id:string){return this.cancelBatch(id,'cancel');}
+  supersede(id:string){return this.cancelBatch(id,'replace');}
+  private cancelBatch(id:string,reason:'cancel'|'replace'|'stop'){
+    return this.engine.cancelBatch(id,reason,async()=>{
+      const parent=await this.batch(id);
+      if(terminal(parent.state))return false;
       await this.tasks.setState(id,parent.revision,'cancelled');
-      for(const step of steps){await this.engine.cancel(step.id,false);const itemId=(step.input as StepInput).itemId;if(itemId){const item=await this.tasks.get(itemId);if(!terminal(item.state))await this.tasks.setState(item.id,item.revision,'cancelled');}}
+      return true;
     });
-    if(abortLocal)for(const step of steps)this.engine.abortLocal(step.id);
   }
   private async stopAutomatic(){
-    const rows=await this.store.db.all(`SELECT DISTINCT (input->>'batchId') AS id FROM jobs
-      WHERE kind IN ('batch.item','batch.reduce') AND state NOT IN ('succeeded','cancelled','superseded') AND input->'automatic'='true'::jsonb`);
-    for(const row of rows)await this.cancelBatch(String(row.id),false);
+    for(const id of await this.engine.pendingAutomaticBatches())await this.cancelBatch(id,'stop');
   }
   async retry(id:string){
     const task=await this.batch(id);if(terminal(task.state))throw new StoreError('Batch is already finished',409);
-    for(const step of await this.steps(id))if(step.state==='failed'||step.state==='blocked')await this.engine.retry(step.id,true);
+    for(const step of await this.engine.batchSteps(id))if(step.state==='failed'||step.state==='blocked')await this.engine.retry(step.id,true);
     this.engine.localEffect(()=>queueMicrotask(()=>{if(!this.closed)void this.engine.tick().catch(()=>{});}));
   }
   async close(){if(this.closed)return;this.closed=true;await this.initializing?.catch(()=>{});this.unbindStop?.();await Promise.all(this.unregister.map(async dispose=>await dispose()));}

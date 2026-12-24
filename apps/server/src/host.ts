@@ -517,8 +517,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       assertDependencies:(id,ids)=>late.assistantFollowup?.assertBatchDependencies(id,ids)??false,
       prepareEvidence:async(step,signal,assertGrant)=>{await late.assistantTasks?.prepareEvidence(step,signal,assertGrant);},
       frozenEvidence:step=>late.assistantTasks?.frozenEvidence(step),
-      valid:step=>late.assistantTasks?.valid(step)??true,project:step=>late.assistantTasks?.project(step),commit:async(step,result)=>{
-        await late.assistantTasks?.commit(step,result);executor.localEffect(()=>queueMicrotask(()=>late.tickAssistantFollowup()));
+      valid:step=>late.assistantTasks?.valid(step)??true,
+      commit:(step,result)=>late.assistantTasks?.commit(step,result),
+      project:async step=>{
+        await late.assistantTasks?.project(step);
+        // Results, stops and permanent failures all publish through the same
+        // projection. A rolled-back transition must never wake the consumer.
+        if(step.input.automatic&&step.state!=='waiting'&&step.state!=='running')
+          executor.localEffect(late.tickAssistantFollowup);
       },
     });
   const automaticEvidenceAllowed=async(ids:readonly string[])=>{

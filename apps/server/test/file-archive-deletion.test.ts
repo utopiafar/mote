@@ -183,13 +183,13 @@ test('a competing real source head cannot be overwritten after a null-history ad
  let entered!:()=>void,release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve),ready=new Promise<void>(resolve=>entered=resolve);
  // Publication locks the source before checking the predecessor. Admit the
  // competing head just before that lock so the later check sees its commit.
- const getSource=f.node.sources.getSource.bind(f.node.sources);
+ const sourceForUpdate=f.node.sources.sourceForUpdate.bind(f.node.sources);
  let held=false;
- f.node.sources.getSource=async(id,lock)=>{
-  if(!held&&id==='visible'&&lock){held=true;entered();await gate;}
-  return getSource(id,lock);
+ f.node.sources.sourceForUpdate=async id=>{
+  if(!held&&id==='visible'){held=true;entered();await gate;}
+  return sourceForUpdate(id);
  };
- const cleanup=()=>{f.node.sources.getSource=getSource;release();};f.cleanup.add(cleanup);
+ const cleanup=()=>{f.node.sources.sourceForUpdate=sourceForUpdate;release();};f.cleanup.add(cleanup);
  const writing=f.request('PUT','/api/file-sync/v1/revisions',incoming,f.collectorHeaders);await Promise.race([ready,writing.then(response=>{throw Error('Write did not reach its predecessor gate: '+response.body);})]);
  const concurrent=await f.request('PUT','/api/sources/visible/items',{...incoming.item,revision:'concurrent',observedAt:'2026-11-17T01:00:00Z'},f.collectorHeaders);assert.equal(concurrent.statusCode,200,concurrent.body);
  cleanup();f.cleanup.delete(cleanup);const refused=await writing;assert.equal(refused.statusCode,409,refused.body);assert.equal((await f.node.files.syncHead('visible','generated-report')).revision,'concurrent');assert.equal((await f.node.store.db.get("SELECT count(*) n FROM connector_sync_state WHERE kind='source_version' AND item_id='visible' AND metadata_json->>'revision'='waiting'"))!.n,0);

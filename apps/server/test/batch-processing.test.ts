@@ -437,3 +437,20 @@ test('restart recovers interrupted batch and conversation-backed owner query whi
  assert.ok([...times.values()].every(values=>values.size===1),'each accepted consumer retains its semantic time through recovery');
  assert.equal((await f.node.queryRuns.get(queryId)).status,'completed');assert.equal((await f.node.app.inject({url:'/api/conversations/'+mainId,headers})).json().turnCount,1);
 });
+
+test('a failed authority read rejects without turning a valid batch into stale evidence',async t=>{
+  const entered=gate(),resume=gate();
+  const f=await fixture(t,async input=>{entered.release();await resume.promise;return answer(input);});
+  const id=await f.note('authorization read failure');
+  const batch=await f.batch.submit(request([id]),manual(f.node));
+  try{
+    await reached(entered.promise);
+    const [item]=(await f.batch.progress(batch.id)).items;
+    const reader=t.mock.method(f.node.featureServices.evidenceReader.memories,'readCurrentEvidence',async()=>{throw Error('Generated storage fault');});
+    try{await assert.rejects(f.node.executor.isCurrentInputAuthority(item.id),/Generated storage fault/);}
+    finally{reader.mock.restore();}
+    assert.equal(await f.node.executor.isCurrentInputAuthority(item.id),true);
+    await f.batch.cancel(batch.id);
+    assert.equal((await f.batch.progress(batch.id)).task.state,'cancelled');
+  }finally{resume.release();}
+});

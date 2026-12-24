@@ -307,6 +307,45 @@ export class JobQueue {
   });
  }
 
+ // A batch and its task projections share the queue's commit. Never take
+ // the projection lock before claiming existing jobs. A worker already owns
+ // its job when it validates or publishes the parent.
+ async publishBatch<T>(write:()=>Promise<T>){
+  return this.store.db.transaction(async tx=>{
+   await lockEvidence(tx,['batch:records']);
+   return write();
+  });
+ }
+ readBatch<T>(read:()=>Promise<T>){
+  return this.store.db.transaction(read,{isolation:'repeatable read'});
+ }
+ async batchSteps(id:string){
+  return (await this.store.db.all<Row>(`SELECT * FROM jobs WHERE kind IN ('batch.item','batch.reduce')
+    AND input->>'batchId'=$1 ORDER BY queue_seq`,[id])).map(view);
+ }
+ async interruptedBatchSteps(){
+  return (await this.store.db.all<Row>(`SELECT * FROM jobs WHERE kind IN ('batch.item','batch.reduce')
+    AND state IN ('failed','blocked','cancelled','superseded') ORDER BY queue_seq`)).map(view);
+ }
+ async pendingAutomaticBatches(){
+  const rows=await this.store.db.all<{id:string}>(`SELECT DISTINCT input->>'batchId' AS id FROM jobs
+    WHERE kind IN ('batch.item','batch.reduce') AND state NOT IN ('succeeded','cancelled','superseded')
+      AND input->'automatic'='true'::jsonb ORDER BY id`);
+  return rows.map(row=>row.id);
+ }
+ async cancelBatch(id:string,reason:'cancel'|'replace'|'stop',project:()=>Promise<boolean>){
+  const db=this.store.db;
+  if(reason==='cancel'&&db.inTransaction)throw new StoreError('Batch cancellation requires its own transaction',409);
+  if(reason==='replace'&&!db.inTransaction)throw new StoreError('Batch replacement requires its owner transaction',409);
+  await db.transaction(async tx=>{
+   const steps=await tx.all<{id:string}>(`SELECT id FROM jobs WHERE kind IN ('batch.item','batch.reduce')
+     AND input->>'batchId'=$1 ORDER BY queue_seq FOR UPDATE`,[id]);
+   if(!await project())return;
+   // cancel() projects the item and registers aborts only after the outer
+   // commit. The owner stop command aborts all granted work together.
+   for(const step of steps)await this.cancel(step.id,reason!=='stop');
+  });
+ }
  async get(id:string){const row=await this.store.db.get<Row>('SELECT * FROM jobs WHERE id=$1',[id]);return row?view(row):undefined;}
  async failure(id:string):Promise<ExecutionFailureReceipt|undefined> {
   return (await this.store.db.get<{failure_json:ExecutionFailureReceipt|null}>('SELECT failure_json FROM jobs WHERE id=$1',[id]))?.failure_json??undefined;
