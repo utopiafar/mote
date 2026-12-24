@@ -76,7 +76,10 @@ function removeEmptySocketDir(path: string) {
 
 // PGHOSTADDR, PGSERVICE, etc. must not redirect private libpq commands to TCP.
 function localEnv() {
-  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PG')));
+  // With no inherited locale (LaunchAgents), macOS locale discovery can start
+  // threads before the postmaster forks. initdb sets the database CTYPE separately.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PG')));
+  return {...env, LC_ALL: 'C'};
 }
 
 async function withClient<T>(config: PgPoolConfig, fn: (client: Client) => Promise<T>) {
@@ -229,7 +232,7 @@ export class ManagedPostgresRuntime {
           '-D', this.pgdata, '-E', 'UTF8', '--locale=C', '--lc-ctype=' + locale,
           '--auth-local=trust', '--auth-host=reject', '-U', userInfo().username,
           ...(this.options.fastTestMode ? ['--no-sync'] : []),
-        ], {env: {...localEnv(), LC_ALL: 'C'}});
+        ], {env: localEnv()});
         chmodSync(this.pgdata, 0o700);
         return;
       } catch (error) {

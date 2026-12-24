@@ -46,7 +46,18 @@ test('private PostgreSQL 18 survives long Unicode paths, adoption, stale PID rec
     await runtime.stop();
     rmSync(root, {recursive: true, force: true});
   });
-  await runtime.start();
+  // A macOS LaunchAgent starts without the locale normally set by Terminal.
+  const locale = ['LANG', 'LC_ALL', 'LC_CTYPE'].map(key => [key, process.env[key]] as const);
+  try {
+    for (const [key] of locale) delete process.env[key];
+    await runtime.start();
+    for (const [key] of locale) assert.equal(process.env[key], undefined);
+  } finally {
+    for (const [key, value] of locale) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
   assert.equal(runtime.hasPgVector, true);
   assert.equal(await runtime.isReady(), true);
   const socket = runtime.socketDir;
@@ -59,6 +70,7 @@ test('private PostgreSQL 18 survives long Unicode paths, adoption, stale PID rec
   }
   const db = new PgDatabase(runtime.poolConfig);
   try {
+    assert.ok((await db.get("SELECT cardinality(show_trgm('中文测试')) AS n"))!.n > 0);
     const settings = await db.get(`SELECT current_setting('server_version_num')::int / 10000 AS major,
       current_setting('listen_addresses') AS addresses, inet_server_addr() AS tcp,
       current_setting('unix_socket_directories') AS socket, current_setting('shared_buffers') AS buffers,
