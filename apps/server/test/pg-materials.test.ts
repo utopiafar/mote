@@ -335,3 +335,42 @@ test('memory questions repin the exact authorized range to the annotated materia
     assert.equal(await handler.pending(job.id),false);
   }finally{await remove();}
 });
+
+import {AssistantUnderstandingReader} from '../src/assistant-understanding.js';
+import {EvidenceReader} from '../src/evidence-reader.js';
+
+test('assistant material windows enforce the exact version, membership, original range and disclosure scope',async t=>{
+  const {store,materials}=await setup(t);
+  const sources=new SourceStore(store);
+  await sources.register({id:'fixture-source',name:'Generated',deviceId:'generated',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  const body='Generated activity detail';
+  const origin=await sources.upsert('fixture-source',{externalId:'generated',revision:'1',observedAt:'2026-09-24T01:03:00Z',kind:'message',layer:'original',text:body});
+  const input={...draft(body),kind:'mote.note',members:[{id:'member',kind:'capture' as const,ref:'capture:'+origin.id}]};
+  const published=await materials.publish(input);
+  const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
+  const understanding=new AssistantUnderstandingReader(store,materials,reader);
+  const [id]=await materials.evidenceIds(published.ref);
+  const args={ref:published.ref,scope:{kind:'all' as const}};
+  const page=await understanding.read(args);
+  assert.ok(page.disclosureDependencies.ids.includes(origin.id));
+  assert.deepEqual(page.products,[]);
+  const range={id,offset:10,length:8};
+  assert.equal((await understanding.readOriginal({...args,...range})).quote,'activity');
+  const [visible,denied]=await understanding.readOriginals({...args,ranges:[range,{...range,id:randomUUID()}]});
+  assert.equal(visible?.quote,'activity');
+  assert.equal(denied,undefined);
+  await assert.rejects(understanding.readOriginal({...args,...range,scope:{kind:'selection',sourceIds:[]}}),{statusCode:404});
+  const contexts=materials.contextsForEvidence.bind(materials);
+  let revoked=false;
+  materials.contextsForEvidence=async rows=>{
+    const values=await contexts(rows);
+    if(!revoked){revoked=true;await sources.update('fixture-source',{enabled:false});}
+    return values;
+  };
+  await assert.rejects(understanding.readOriginal({...args,...range}),{statusCode:404});
+  assert.equal(revoked,true);
+  materials.contextsForEvidence=contexts;
+  await sources.update('fixture-source',{enabled:true});
+  await materials.publish({...input,title:'Changed title'},{expectedRevision:published.revision});
+  await assert.rejects(understanding.readOriginal({...args,...range}),{statusCode:404});
+});

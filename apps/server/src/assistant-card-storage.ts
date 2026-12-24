@@ -1,3 +1,4 @@
+import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import type {PgDatabase} from './pg-database.js';
 import {retireTaskRecordsByIds} from './task-evidence.js';
 import {bumpProjectionRevision,IDEAS_BASE_REVISION,ASSISTANT_REVISION} from './projection-revisions.js';
@@ -94,9 +95,12 @@ export async function onSourceConnectionChangedForCards(db:PgDatabase,sourceId:s
  previous:Record<string,unknown>,next:Record<string,unknown>){
  if(!sourceContextFieldsChanged(previous,next))return;
  const ids=isSourceAccessRevoked(previous,next)?await sourceEvidenceIds(db,sourceId):[];
+ await retireCommitmentEvents(db,ids,[sourceId],false);
  await retireCardEvidence(db,ids,[sourceId],false);
 }
 
 export async function onSourceConnectionDeletedForCards(db:PgDatabase,sourceId:string){
- await retireCardEvidence(db,await sourceEvidenceIds(db,sourceId),[sourceId],true);
+ const ids=await sourceEvidenceIds(db,sourceId);
+ await retireCommitmentEvents(db,ids,[sourceId],true);
+ await retireCardEvidence(db,ids,[sourceId],true);
 }

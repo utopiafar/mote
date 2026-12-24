@@ -1,3 +1,4 @@
+import {asyncEvery,asyncSome,asyncMap,asyncFilter} from './async-collections.js';
 import {z} from 'zod';
 import {evidenceRefId,formatArtifactRef,formatEvidenceRef,parseArtifactRef,queryScopeSchema,sourceContextPins,type CaptureRecord,type EvidenceDependencies,type FileCoverage,type QueryScope,type SourceContextDeclaration} from '@mote/shared';
 import {EvidenceExposurePolicy,defaultEvidenceExposurePolicy} from './evidence-exposure.js';
@@ -5,7 +6,7 @@ import type {EvidenceReader} from './evidence-reader.js';
 import {parseMaterialRef,type MaterialRecord,type MaterialStore} from './materials.js';
 import {MAX_EXPANDED_SEMANTIC_BYTES,parseSemanticProducts} from './semantic-extraction.js';
 import {validateConversationClaims} from './conversation-understanding.js';
-import {combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
+import {assertSourceContextDependencies,combineSourceContextDependencies,liveSourceContextPins} from './source-context-lineage.js';
 import {StoreError,type EvidenceStore as Store} from './evidence-store.js';
 
 type Range={id:string;offset:number;length:number};
@@ -102,91 +103,97 @@ export class AssistantUnderstandingReader {
   constructor(private readonly store:Store,private readonly materials:MaterialStore,private readonly reader:EvidenceReader,
     private readonly policy:EvidenceExposurePolicy=defaultEvidenceExposurePolicy){}
 
-  private selectionAllows(id:string,selection:ReadonlySet<string>,seen=new Set<string>()):boolean {
+  private async selectionAllows(id:string,selection:ReadonlySet<string>,seen=new Set<string>()):Promise<boolean> {
     if(selection.has(id))return true;
     if(seen.has(id))return false;
     seen.add(id);
-    const deps=this.store.db.prepare("SELECT target_id id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=? AND target_type='item' AND role='evidence'").all(id).map(row=>String(row.id));
-    const chunk=this.store.db.prepare('SELECT item_id id FROM item_chunks WHERE id=?').get(id);
+    const deps=(await this.store.db.all("SELECT target_id id FROM evidence_links WHERE owner_type='material_anchor' AND owner_id=$1 AND target_type='item' AND role='evidence'",[id])).map(row=>String(row.id));
+    const chunk=await this.store.db.get('SELECT item_id id FROM item_chunks WHERE id=$1',[id]);
     const parents=deps.length?deps:chunk?[String(chunk.id)]:[];
-    return parents.length>0&&parents.every(parent=>this.selectionAllows(parent,selection,new Set(seen)));
+    return parents.length>0&&await asyncEvery(parents,async parent=>await this.selectionAllows(parent,selection,new Set(seen)));
   }
-  private authorized(ids:readonly string[],scope:QueryScope,currentAnchors?:ReadonlySet<string>){
+  private async authorized(ids:readonly string[],scope:QueryScope,currentAnchors?:ReadonlySet<string>){
     if(scope.evidenceIds!==undefined){
       const selected=new Set(scope.evidenceIds);
-      if(ids.some(id=>!this.selectionAllows(id,selected)))return false;
+      if(await asyncSome(ids,async id=>!await this.selectionAllows(id,selected)))return false;
     }
-    const current=currentAnchors??this.materials.currentEvidenceIds(ids);
-    if(ids.some(id=>!current.has(id)&&!this.reader.files?.isCurrentEvidence(id)&&!this.store.isCurrentEvidence(id)))return false;
-    if(!this.reader.contextDependenciesAllowed(ids,this.policy))return false;
+    const current=currentAnchors??await this.materials.currentEvidenceIds(ids);
+    if(await asyncSome(ids,async id=>!current.has(id)&&!await this.reader.files?.isCurrentEvidence(id)&&!await this.store.isCurrentEvidence(id)))return false;
+    if(!await this.reader.contextDependenciesAllowed(ids,this.policy))return false;
     if(scope.kind==='selection'&&scope.sourceIds!==undefined){
       const sources=new Set(scope.sourceIds),restriction=new EvidenceExposurePolicy([],context=>sources.has(context.sourceId??''));
-      if(!this.reader.contextDependenciesAllowed(ids,restriction))return false;
+      if(!await this.reader.contextDependenciesAllowed(ids,restriction))return false;
     }
     return true;
   }
-  private material(ref:string,scope:QueryScope){
+  private async material(ref:string,scope:QueryScope){
     let parsed:ReturnType<typeof parseMaterialRef>;
     try{parsed=parseMaterialRef(ref);}catch{throw unavailable();}
-    if(!parsed.revision||!this.reader.queryMaterialReference(ref,scope,this.policy))throw unavailable();
-    const material=this.materials.get(ref);
-    if(!material||material.ref!==ref||this.materials.get(material.id)?.ref!==ref||
+    if(!parsed.revision||!await this.reader.queryMaterialReference(ref,scope,this.policy))throw unavailable();
+    const material=await this.materials.get(ref);
+    if(!material||material.ref!==ref||(await this.materials.get(material.id))?.ref!==ref||
       scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(material.origin.sourceId))throw unavailable();
     const members:string[]=[];let archiveMember=false;
     for(let offset=0;offset<material.memberCount;offset+=200){
-      const page=this.materials.members(ref,{offset,limit:200});
+      const page=await this.materials.members(ref,{offset,limit:200});
       for(const member of page.items){
         if(member.kind==='archive'){archiveMember=true;continue;}
         const id=member.kind==='capture'?evidenceRefId(member.ref,'capture'):undefined;
         if(!id)throw unavailable();members.push(id);
       }
     }
-    const anchors=this.materials.evidenceIds(ref),ids=[...members,...anchors],current=this.materials.currentEvidenceIds(ids);
-    if(anchors.some(id=>!current.has(id))||!this.authorized(ids,scope,current))throw unavailable();
+    const anchors=await this.materials.evidenceIds(ref),ids=[...members,...anchors],current=await this.materials.currentEvidenceIds(ids);
+    if(anchors.some(id=>!current.has(id))||!await this.authorized(ids,scope,current))throw unavailable();
     return {material,members,anchors,complete:material.memberCount>0&&(!archiveMember||anchors.length>0)};
   }
-  private candidates(material:MaterialRecord,members:string[]){
-    return this.store.db.prepare(`WITH RECURSIVE related(id) AS (
-      SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id IN (SELECT value FROM json_each(?))
-      UNION SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type='material' AND e.target_id=? AND e.role='material:'||?
-      UNION SELECT e.owner_id FROM related r CROSS JOIN evidence_links e ON e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact' AND e.role='parent' AND e.target_id=r.id
-    ) SELECT a.id,a.revision FROM related r CROSS JOIN item_outputs a ON a.id=r.id
-      WHERE +a.kind='ctx_artifact' AND json_extract(a.metadata_json,'$.kind')='semantic' ORDER BY a.id`).all(JSON.stringify(members),material.id,material.revision) as {id:string;revision:string}[];
+  private async revalidate(context:Awaited<ReturnType<AssistantUnderstandingReader['material']>>,scope:QueryScope,pins:SourceContextDeclaration[]){
+    const {material,members,anchors}=context;
+    await assertSourceContextDependencies(this.reader.sources.contexts,pins);
+    if(!await this.authorized([...members,...anchors],scope)||
+       !await this.reader.queryMaterialReference(material.ref,scope,this.policy)||
+       (await this.materials.get(material.id))?.ref!==material.ref)throw unavailable();
   }
-  private originalAllowed(context:ReturnType<AssistantUnderstandingReader['material']>,id:string){
+  private async candidates(material:MaterialRecord,members:string[]){
+    return await this.store.db.all(`WITH RECURSIVE related(id) AS (
+      SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type IN ('item','capture') AND e.role='input' AND e.target_id=ANY($1)
+      UNION SELECT e.owner_id FROM evidence_links e WHERE e.owner_type='ctx_artifact' AND e.target_type='material' AND e.target_id=$2 AND e.role='material:'||$3
+      UNION SELECT e.owner_id FROM related r JOIN evidence_links e ON e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact' AND e.role='parent' AND e.target_id=r.id
+    ) SELECT a.id,a.revision FROM related r JOIN item_outputs a ON a.id=r.id
+      WHERE a.kind='ctx_artifact' AND a.current AND a.metadata_json->>'kind'='semantic' ORDER BY a.id`,[members,material.id,material.revision]) as {id:string;revision:string}[];
+  }
+  private async originalAllowed(context:Awaited<ReturnType<AssistantUnderstandingReader['material']>>,id:string){
     if(!context.anchors.includes(id))return true;
-    const row=this.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence' AND item_id=?").get(id,context.material.id);
+    const row=await this.store.db.get("SELECT metadata_json->>'block_id' AS block_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence' AND item_id=$2",[id,context.material.id]);
     // Organizer metadata describes the source; it is not a passage from it.
     return Boolean(row&&!['source-metadata','record-metadata'].includes(String(row.block_id)));
   }
-  private contextPins(ids:readonly string[],material:MaterialRecord){
-    const unique=[...new Set(ids)],encoded=JSON.stringify(unique);
-    const chunks=new Map(this.store.db.prepare('SELECT c.id,c.item_id AS capture_id FROM item_chunks c JOIN json_each(?) selected ON selected.value=c.id')
-      .all(encoded).map(row=>[String(row.id),String(row.capture_id)]));
-    const captures=new Map(this.store.evidenceMetadata([...unique,...chunks.values()]).map(record=>[record.id,record]));
+  private async contextPins(ids:readonly string[],material:MaterialRecord){
+    const unique=[...new Set(ids)];
+    const chunks=new Map((await this.store.db.all('SELECT c.id,c.item_id AS capture_id FROM item_chunks c WHERE c.id=ANY($1)',[unique])).map(row=>[String(row.id),String(row.capture_id)]));
+    const captures=new Map((await this.store.evidenceMetadata([...unique,...chunks.values()])).map(record=>[record.id,record]));
     const metadata=unique.map(id=>({...captures.get(id)??captures.get(chunks.get(id)??''),id,ocrText:''}) as CaptureRecord);
-    return liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([sourceContextPins(material.attributionContext),
-      ...this.materials.contextsForEvidence(metadata).map(context=>sourceContextPins(context))]));
+    return await liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([sourceContextPins(material.attributionContext),
+      ...(await this.materials.contextsForEvidence(metadata)).map(context=>sourceContextPins(context))]));
   }
-  private records(ids:readonly string[],scope:QueryScope,context:ReturnType<AssistantUnderstandingReader['material']>){
-    if(!this.authorized(ids,scope))throw unavailable();
+  private async records(ids:readonly string[],scope:QueryScope,context:Awaited<ReturnType<AssistantUnderstandingReader['material']>>){
+    if(!await this.authorized(ids,scope))throw unavailable();
     // The whole pinned Material has already passed the reader's time/device
     // gate. Its archive anchors can carry an import observation time rather
     // than the source's authored time, so do not reclassify that observation as
     // an event time. Other originals still use their own full range checks.
     const anchors=new Set(context.anchors),materialIds=ids.filter(id=>anchors.has(id)),otherIds=ids.filter(id=>!anchors.has(id));
-    const records=[...this.reader.evidence(otherIds.map(id=>formatEvidenceRef('capture',id)),scope),
-      ...this.reader.evidence(materialIds.map(id=>formatEvidenceRef('capture',id)),{...scope,after:undefined,before:undefined})];
+    const records=[...await this.reader.evidence(otherIds.map(id=>formatEvidenceRef('capture',id)),scope),
+      ...await this.reader.evidence(materialIds.map(id=>formatEvidenceRef('capture',id)),{...scope,after:undefined,before:undefined})];
     const byId=new Map(records.map(record=>[record.id,record]));
-    const current=new Set(this.reader.memories.readCurrentEvidence(ids).map(record=>record.id));
+    const current=new Set((await this.reader.memories.readCurrentEvidence(ids)).map(record=>record.id));
     if(ids.some(id=>!byId.has(id)||!current.has(id)))throw unavailable();
     return byId;
   }
-  private product(ref:string,scope:QueryScope,context:ReturnType<AssistantUnderstandingReader['material']>):AssistantUnderstandingProduct|undefined {
+  private async product(ref:string,scope:QueryScope,context:Awaited<ReturnType<AssistantUnderstandingReader['material']>>):Promise<AssistantUnderstandingProduct|undefined> {
     if(originalBodyUnavailable(context.material))return;
     const parsed=parseArtifactRef(ref);if(!parsed)throw unavailable();
-    const artifact=this.reader.artifact(ref,scope),lineage=this.reader.artifactDependencies(ref,scope);
-    if(!artifact||!lineage||artifact.kind!=='semantic'||!this.authorized(lineage.members,scope))throw unavailable();
+    const artifact=await this.reader.artifact(ref,scope),lineage=await this.reader.artifactDependencies(ref,scope);
+    if(!artifact||!lineage||artifact.kind!=='semantic'||!await this.authorized(lineage.members,scope))throw unavailable();
     if(!['mote.segment-understanding','mote.coding-conversation-understanding'].includes(artifact.processor))return;
     const metadata=artifact.metadata;
     if(metadata.complete!==true)return;
@@ -196,7 +203,7 @@ export class AssistantUnderstandingReader {
       const cited=citations.parse(metadata.citations),ids=[...new Set([...ranges,...support].map(item=>item.id))];
       const allowed=new Set([...lineage.members,...context.anchors]);
       if(ids.some(id=>!allowed.has(id))||cited.some(id=>!ids.includes(id))||ids.some(id=>!cited.includes(id)&&support.some(item=>item.id===id)))throw invalid();
-      const records=this.records(ids,scope,context);
+      const records=await this.records(ids,scope,context);
       for(const range of [...ranges,...support]){
         const text=records.get(range.id)!.ocrText;
         if(!Number.isSafeInteger(range.offset+range.length)||range.offset+range.length>text.length||splitPair(text,range.offset)||splitPair(text,range.offset+range.length))throw invalid();
@@ -211,7 +218,7 @@ export class AssistantUnderstandingReader {
         for(const [index,input] of inputs.entries()){
           const range=declared.ranges[index];
           if(input.ref!==context.material.ref||range.ref!==input.ref||range.offset!==input.offset||range.length>input.length||range.total!==context.material.textLength||range.offset+range.length>range.total)throw invalid();
-          const page=this.reader.materialRead({ref:input.ref,...scope,offset:input.offset,length:input.length});
+          const page=await this.reader.materialRead({ref:input.ref,...scope,offset:input.offset,length:input.length});
           if(page.text.length!==range.length)throw invalid();
           let cursor=0;
           for(const span of page.spans){
@@ -235,27 +242,28 @@ export class AssistantUnderstandingReader {
         const ids=candidate.evidenceIds?.length?candidate.evidenceIds:[...new Set((candidate.evidence??[]).map(span=>span.id))];
         if(!candidate.admission||!candidate.evidence||!ids.length||ids.some(id=>!candidate.evidence!.some(span=>span.id===id))||candidate.evidence.some(span=>!ids.includes(span.id)))throw invalid();
       }
-      const sourceEvidence=support.map(range=>{
+      const sourceEvidence=await asyncMap(support,async range=>{
         const record=records.get(range.id)!;
-        if(record.provenance?.document?.contentRole==='summary'||record.provenance?.layer==='reference'||!this.originalAllowed(context,record.id))throw invalid();
+        if(record.provenance?.document?.contentRole==='summary'||record.provenance?.layer==='reference'||!await this.originalAllowed(context,record.id))throw invalid();
         return {deviceId:record.deviceId,capturedAt:record.capturedAt,receivedAt:record.receivedAt,
           provenance:record.provenance,attributionContext:record.attributionContext,...range,quote:record.ocrText.slice(range.offset,range.offset+range.length)};
       });
       const disclosureDependencies:EvidenceDependencies={version:1,complete:context.complete,ids:[...new Set([...context.members,...context.anchors,...lineage.members,...ids])]};
-      const sourceContextDependencies=this.contextPins(disclosureDependencies.ids,context.material);
+      const sourceContextDependencies=await this.contextPins(disclosureDependencies.ids,context.material);
+      await this.revalidate(context,scope,sourceContextDependencies);
       return {ref,generatedAt:artifact.generatedAt,summary:output.summary,events:output.events,workRecords:output.workRecords??[],memoryCandidates:output.memoryCandidates,sourceEvidence,coverage,disclosureDependencies,sourceContextDependencies};
     }catch(error){if(error instanceof StoreError&&(error.statusCode===404||error.statusCode===409))throw error;throw invalid();}
   }
   /** Read one bounded product page. Missing products and omitted pages never
    * imply that the unprocessed source contains no events or other claims. */
-  read(input:{ref:string;scope:QueryScope;cursor?:string;limit?:number}):AssistantUnderstandingInput {
-    const scope=queryScopeSchema.parse(input.scope),context=this.material(input.ref,scope),limit=input.limit??25;
+  async read(input:{ref:string;scope:QueryScope;cursor?:string;limit?:number}):Promise<AssistantUnderstandingInput> {
+    const scope=queryScopeSchema.parse(input.scope),context=await this.material(input.ref,scope),limit=input.limit??25;
     if(!Number.isSafeInteger(limit)||limit<1||limit>100||input.cursor!==undefined&&!/^[a-f0-9]{64}$/.test(input.cursor))throw new StoreError('Invalid semantic product page');
     const products:AssistantUnderstandingProduct[]=[];let nextCursor:string|null=null;
-    for(const item of this.candidates(context.material,context.members)){
+    for(const item of await this.candidates(context.material,context.members)){
       if(input.cursor&&item.id<=input.cursor)continue;
       let value:AssistantUnderstandingProduct|undefined;
-      try{value=this.product(formatArtifactRef(item.id,item.revision),scope,context);}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
+      try{value=await this.product(formatArtifactRef(item.id,item.revision),scope,context);}catch(error){if(error instanceof StoreError&&error.statusCode===404)continue;throw error;}
       if(!value)continue;
       if(products.length===limit){nextCursor=parseArtifactRef(products.at(-1)!.ref)!.id;break;}
       products.push(value);
@@ -265,15 +273,16 @@ export class AssistantUnderstandingReader {
     const complete=!input.cursor&&!nextCursor&&context.material.textLength>0&&end===context.material.textLength;
     const semantic:FileCoverage=complete?{status:'ready',reason:'available_material_text_only'}:products.length?{status:'partial',reason:'bounded_or_unknown_semantic_coverage'}:{status:'pending'};
     const disclosureDependencies:EvidenceDependencies={version:1,complete:context.complete&&products.every(product=>product.disclosureDependencies.complete),ids:[...new Set([...context.members,...context.anchors,...products.flatMap(product=>product.disclosureDependencies.ids)])]};
-    const sourceContextDependencies=combineSourceContextDependencies([this.contextPins([...context.members,...context.anchors],context.material),...products.map(product=>product.sourceContextDependencies)]);
+    const sourceContextDependencies=combineSourceContextDependencies([await this.contextPins([...context.members,...context.anchors],context.material),...products.map(product=>product.sourceContextDependencies)]);
+    await this.revalidate(context,scope,sourceContextDependencies);
     return {material:context.material,coverage:{extraction:extractionCoverage(context.material),semantic,semanticRanges:ranges},products,nextCursor,disclosureDependencies,sourceContextDependencies};
   }
   /** Explicit references are rejected rather than redirected to another version
    * or silently accepted outside this Material's authorized lineage. */
-  readProduct(input:{ref:string;artifactRef:string;scope:QueryScope}){
-    const scope=queryScopeSchema.parse(input.scope),context=this.material(input.ref,scope),parsed=parseArtifactRef(input.artifactRef);
-    if(!parsed||!this.candidates(context.material,context.members).some(item=>item.id===parsed.id&&item.revision===parsed.revision))throw unavailable();
-    return this.product(input.artifactRef,scope,context)??null;
+  async readProduct(input:{ref:string;artifactRef:string;scope:QueryScope}){
+    const scope=queryScopeSchema.parse(input.scope),context=await this.material(input.ref,scope),parsed=parseArtifactRef(input.artifactRef);
+    if(!parsed||!(await this.candidates(context.material,context.members)).some(item=>item.id===parsed.id&&item.revision===parsed.revision))throw unavailable();
+    return await this.product(input.artifactRef,scope,context)??null;
   }
   private originalWindow(id:string,offset:number,length:number,record:CaptureRecord):Original {
     if(record.provenance?.document?.contentRole==='summary'||record.provenance?.layer==='reference')throw unavailable();
@@ -282,26 +291,29 @@ export class AssistantUnderstandingReader {
   }
   /** Re-read one exact original window under the current scope; a product or
    * Material locator alone never authorizes a different original. */
-  readOriginal(input:{ref:string;scope:QueryScope;id:string;offset:number;length:number}):Original & {disclosureDependencies:EvidenceDependencies;sourceContextDependencies:SourceContextDeclaration[]} {
-    const scope=queryScopeSchema.parse(input.scope),context=this.material(input.ref,scope),id=z.string().uuid().parse(input.id);
+  async readOriginal(input:{ref:string;scope:QueryScope;id:string;offset:number;length:number}):Promise<Original & {disclosureDependencies:EvidenceDependencies;sourceContextDependencies:SourceContextDeclaration[]}> {
+    const scope=queryScopeSchema.parse(input.scope),context=await this.material(input.ref,scope),id=z.string().uuid().parse(input.id);
     if(originalBodyUnavailable(context.material))throw unavailable();
-    if(!context.members.includes(id)&&!context.anchors.includes(id)||!this.originalAllowed(context,id))throw unavailable();
-    const record=this.records([id],scope,context).get(id)!;
+    if(!context.members.includes(id)&&!context.anchors.includes(id)||!await this.originalAllowed(context,id))throw unavailable();
+    const record=(await this.records([id],scope,context)).get(id)!;
     const {offset,length}=input;
+    const sourceContextDependencies=await this.contextPins([...context.members,...context.anchors,id],context.material);
+    await this.revalidate(context,scope,sourceContextDependencies);
     return {...this.originalWindow(id,offset,length,record),
       disclosureDependencies:{version:1,complete:context.complete,ids:[...new Set([...context.members,...context.anchors,id])]},
-      sourceContextDependencies:this.contextPins([...context.members,...context.anchors,id],context.material)};
+      sourceContextDependencies};
   }
-  /** One synchronous preview batch keeps the same exact-window checks without
+  /** One preview batch keeps the same exact-window checks without
    * revalidating the full Material for every span. Unavailable/invalid windows
    * are omitted in place, as the follow-up preview's individual reads were. */
-  readOriginals(input:{ref:string;scope:QueryScope;ranges:readonly Range[]}):Array<ReturnType<AssistantUnderstandingReader['readOriginal']>|undefined> {
-    const scope=queryScopeSchema.parse(input.scope),context=this.material(input.ref,scope);
+  async readOriginals(input:{ref:string;scope:QueryScope;ranges:readonly Range[]}):Promise<Array<Awaited<ReturnType<AssistantUnderstandingReader['readOriginal']>>|undefined>> {
+    const scope=queryScopeSchema.parse(input.scope),context=await this.material(input.ref,scope);
     if(originalBodyUnavailable(context.material))throw unavailable();
     const ranges=input.ranges.map(range=>({...range,id:z.string().uuid().parse(range.id)}));
-    const ids=[...new Set(ranges.map(range=>range.id))].filter(id=>(context.members.includes(id)||context.anchors.includes(id))&&this.originalAllowed(context,id));
+    const ids=await asyncFilter([...new Set(ranges.map(range=>range.id))],async id=>(context.members.includes(id)||context.anchors.includes(id))&&await this.originalAllowed(context,id));
     if(!ids.length)return ranges.map(()=>undefined);
-    const records=this.records(ids,scope,context),dependencies={version:1 as const,complete:context.complete,ids:[...new Set([...context.members,...context.anchors])]},pins=this.contextPins(dependencies.ids,context.material);
+    const records=await this.records(ids,scope,context),dependencies={version:1 as const,complete:context.complete,ids:[...new Set([...context.members,...context.anchors])]},pins=await this.contextPins(dependencies.ids,context.material);
+    await this.revalidate(context,scope,pins);
     return ranges.map(range=>{
       const record=records.get(range.id);if(!record)return;
       try{return {...this.originalWindow(range.id,range.offset,range.length,record),disclosureDependencies:dependencies,sourceContextDependencies:pins};}

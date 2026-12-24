@@ -140,3 +140,27 @@ test('feed HTTP snapshots, conditional reads and reminder output expire with the
     assert.deepEqual((await app.inject({url:'/api/assistant-notifications'+query})).json().items,[]);
   }finally{await app.close();}
 });
+
+import {AssistantCommitments,type CommitmentProposal} from '../src/assistant-commitments.js';
+test('concurrent commitment replay, targeted owner correction and erasure of the dependent timeline',async t=>{
+  const {store,first,later,reader}=await fixture(t);
+  const commitments=new AssistantCommitments(store,reader,now),peer=new AssistantCommitments(store,reader,now);
+  const event:CommitmentProposal={commitmentId:randomUUID(),eventId:randomUUID(),kind:'commitment',occurredAt:null,
+    summary:first.quote,changes:{title:'Generated commitment',status:'confirmed'},evidence:[{id:first.id,quote:first.quote,offset:0}],
+    evidenceDependencies:{version:1,complete:true,ids:[first.id]}};
+  const [one,two]=await Promise.all([commitments,peer].map(writer=>writer.publish(event,undefined,scope,async()=>{})));
+  assert.deepEqual(one,two);
+  const correction={commitmentId:one.id,eventId:randomUUID(),targetEventId:event.eventId,occurredAt:null,summary:later.quote,
+    changes:{deadline:{text:'Friday',at:'2026-10-16T10:00:00Z'}},evidence:[{id:later.id,quote:later.quote,offset:0}],
+    evidenceDependencies:{version:1 as const,complete:true,ids:[later.id]}};
+  await assert.rejects(peer.correct(correction,one.revision,scope,async()=>{
+    if(await store.db.get('SELECT 1 FROM assistant_commitment_events WHERE target_event_id=$1',[event.eventId]))throw Error('revoked');
+  }),/revoked/);
+  const updated=await commitments.correct(correction,one.revision,scope,async()=>{});
+  assert.equal(updated.timeline.length,2);
+  assert.equal((await peer.get(one.id,scope)).deadline?.text,'Friday');
+  assert.deepEqual((await commitments.page({scope:{kind:'selection',evidenceIds:[later.id]}})).items,[]);
+  await store.delete(first.id);
+  assert.deepEqual((await commitments.page({scope})).items,[]);
+  assert.doesNotMatch(JSON.stringify(await store.db.all('SELECT private_json FROM assistant_commitment_events')),/Generated (first|later)/);
+});

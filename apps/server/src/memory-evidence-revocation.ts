@@ -1,3 +1,4 @@
+import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {retireCardEvidence} from './assistant-card-storage.js';
 import {recordMemoryOperationChange} from './memory-storage-schema.js';
 import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
@@ -93,12 +94,7 @@ export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],d
     const rows=await tx.all<{owner_type:string;owner_id:string;role:string}>(`SELECT owner_type,owner_id,role FROM evidence_links
       WHERE target_type='item' AND target_id=ANY($1) AND owner_type IN ('task','assistant_card','assistant_commitment_event')`,[ids]);
     const owners=(kind:string)=>rows.filter(r=>r.owner_type===kind).map(r=>r.owner_id);
-    const events=owners('assistant_commitment_event');
-    if(events.length){
-      await tx.run(`WITH changed AS (UPDATE assistant_commitment_events SET stale=true,
-        private_json=CASE WHEN $2 THEN NULL ELSE private_json END WHERE event_id=ANY($1) RETURNING commitment_id)
-        UPDATE assistant_commitments SET revision=revision+1,updated_at=now() WHERE id IN (SELECT commitment_id FROM changed)`,[events,deleted]);
-    }
+    await retireCommitmentEvents(db,ids,[],deleted);
     await retireCardEvidence(db,ids,[],deleted);
     if(deleted){
       await tx.run(`UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,

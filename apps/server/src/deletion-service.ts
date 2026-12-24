@@ -1,3 +1,4 @@
+import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {retireCardEvidence} from './assistant-card-storage.js';
 import {retireOwnerQuestions} from './owner-questions-schema.js';
 import {deleteTaskRecordsByIds,retireTaskRecordsByIds} from './task-evidence.js';
@@ -211,6 +212,7 @@ export class DeletionService {
       const owners=(...types:string[])=>[...new Set(links.filter(l=>types.includes(l.owner_type)).map(l=>l.owner_id))];
       const retiredCardIds=owners('assistant_card'),retiredTaskIds=owners('task'),retiredQuestionIds=owners('owner_question');
       const retiredCommitmentEventIds=owners('assistant_commitment_event','assistant_commitment');
+      await retireCommitmentEvents(this.db,[...all,...retiredMemoryIds,...materialIds],sources,mode!=='hide');
       await retireCardEvidence(this.db,[...all,...retiredMemoryIds,...materialIds],sources,mode!=='hide');
       await retireTaskRecordsByIds(this.db,retiredTaskIds);
       await retireActionEvidence(this.db,tx,all);
@@ -227,7 +229,6 @@ export class DeletionService {
         await tx.run("DELETE FROM assistant_card_feedback WHERE seq IN (SELECT feedback_seq FROM assistant_card_feedback_evidence WHERE evidence_id=ANY($1))",[all]);
       }else{
         if(mode==='delete'&&options.retireMemories!==false)await pruneRejections(tx,all);
-        await tx.run('UPDATE assistant_commitment_events SET stale=true,private_json=NULL WHERE event_id=ANY($1)',[retiredCommitmentEventIds]);
       }
       const promotedItemIds=await this.promote(tx,ids);
       await dirtyObservationGroups(tx,rows.flatMap(r=>r.observation_key?[r.observation_key]:[]));
