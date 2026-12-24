@@ -52,6 +52,14 @@ export class Actions {
     });
   }
   async initialize(){
+    try{await this.prepareStorage();}
+    catch(error){
+      try{await this.close();}
+      catch(cleanup){throw new AggregateError([error,cleanup],'Actions initialization and disposal failed',{cause:error});}
+      throw error;
+    }
+  }
+  private async prepareStorage(){
     await this.store.db.transaction(async tx=>{
       await lockEvidence(tx,['actions:discovery']);
       if(!await this.meta('chunksInitialized',false)){
