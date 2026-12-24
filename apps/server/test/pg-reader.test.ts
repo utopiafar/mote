@@ -71,3 +71,40 @@ test('agent expansion checks async grants and drops results when the reader is d
   reader.dispose();
   await assert.rejects(reading,{statusCode:503});
 });
+
+import {CaptureRawReader,captureCollectionRef} from '../src/capture-raw-reader.js';
+
+test('raw source snapshots retain revision identity and deny both bytes and page after in-flight revocation',async t=>{
+  const {sources,peer,store,id}=await setup(t);
+  const collectionRef=captureCollectionRef('generated','message');
+  let permitted=true;
+  const reader=new CaptureRawReader(store,{mayReadSource:()=>true,mayReadGroup:async()=>{
+    await store.db.get('SELECT 1');
+    return permitted;
+  },mayListKind:()=>true});
+  const snapshot=await reader.snapshotForItem('generated','record');
+  assert.ok(snapshot);
+  assert.equal(snapshot.capture.id,id);
+  assert.equal(snapshot.item.text,'generated body');
+  assert.equal(await reader.refForItem('generated','record'),snapshot.ref);
+  const result=await reader.read(snapshot.ref,{offset:0,length:16000});
+  assert.equal(result.status,'available');
+  if(result.status==='available')assert.equal(JSON.parse(Buffer.from(result.bytes).toString()).captureId,id);
+  const page=await reader.page({collectionRef});
+  assert.equal(page.status,'available');
+  if(page.status==='available')assert.deepEqual(page.items.map(item=>item.ref),[snapshot.ref]);
+  permitted=false;
+  assert.equal((await reader.read(snapshot.ref,{offset:0,length:8})).status,'unavailable');
+  permitted=true;
+  const racing=new CaptureRawReader(store,{mayReadSource:()=>true,mayListKind:()=>true,mayReadGroup:async()=>{
+    await peer.update('generated',{enabled:false});
+    return true;
+  }});
+  assert.equal((await racing.read(snapshot.ref,{offset:0,length:8})).status,'unavailable');
+  assert.equal((await reader.page({collectionRef})).status,'unavailable');
+  assert.equal(await reader.snapshotForItem('generated','record'),undefined);
+  await sources.update('generated',{enabled:true});
+  await sources.upsert('generated',{externalId:'record',revision:'2',observedAt:'2026-09-17T00:00:00Z',kind:'message',layer:'original',text:'new body'});
+  assert.equal((await reader.read(snapshot.ref,{offset:0,length:8})).status,'unavailable');
+  assert.equal((await reader.snapshotForItem('generated','record'))?.item.text,'new body');
+});
