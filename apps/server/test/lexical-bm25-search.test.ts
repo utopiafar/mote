@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -11,11 +12,11 @@ import {isCjk,isCjkText,cjkContentRuns,broadenCjkTerm,queryTerms,literalTerms,br
 
 const BASE=Date.parse('2026-09-18T00:00:00.000Z');
 const at=(seconds:number)=>new Date(BASE+seconds*1000).toISOString();
-const index={id:'items.id',text:"mote_search_text(items.payload_json)",trigrams:'items_fts',kind:'capture'} as const;
+const index={text:'items.search_text'};
 
 async function fixture(t:any){
-  const directory=await mkdtemp(join(tmpdir(),'mote-lexical-bm25-')),store=new Store(join(directory,'vault'));
-  t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+  const directory=await mkdtemp(join(tmpdir(),'mote-lexical-bm25-')),store=await openTestStore(join(directory,'vault'));
+  t.after(async()=>{await store.close();await rm(directory,{recursive:true,force:true});});
   return store;
 }
 function note(store:Store,seconds:number,ocrText:string,extra:Record<string,unknown>={}){
@@ -72,29 +73,29 @@ test('broadened scoring terms are exactly the broadened recall terms',()=>{
   const query='昨天看过的退票规则帖子';
   const recall=broadenedTextSearch(query,index);
   const scored=broadenedTerms(query);
-  const recallTerms=new Set(recall.values.filter(value=>value!=='capture').map(value=>value.replace(/^"|"$/g,'').toLowerCase()));
+  const recallTerms=new Set(recall.values.map(value=>value.slice(1,-1).toLowerCase()));
   assert.deepEqual(new Set(scored.map(value=>value.text)),recallTerms);
   assert.ok(scored.length<=LEXICAL_MAX_TERMS);
   assert.equal(new Set(scored.map(value=>value.text)).size,scored.length);
 });
 
-test('literal recall keeps hard AND, trigram quoting and the short-term substring fallback',()=>{
+test('literal recall keeps hard AND and binds literal substrings, quotes and LIKE metacharacters',()=>{
   const literal=textSearch('qwen3 价格',index);
-  assert.equal(literal.sql,"items.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ? AND kind=?) AND instr(lower(mote_search_text(items.payload_json)),lower(?))>0");
-  assert.deepEqual(literal.values,['"qwen3"','capture','价格']);
-  assert.deepEqual(textSearch('',index),{sql:'1',values:[]});
-  assert.deepEqual(textSearch('   ',index),{sql:'1',values:[]});
+  assert.equal(literal.sql,'items.search_text ILIKE $1 AND items.search_text ILIKE $2');
+  assert.deepEqual(literal.values,['%qwen3%','%价格%']);
+  for(const query of ['', '   '])assert.deepEqual(textSearch(query,index),{sql:'TRUE',values:[],terms:[]});
   const quoted=textSearch('say "hi"',index);
-  assert.deepEqual(quoted.values,['"say"','capture','"""hi"""','capture']);
-  const unkind=textSearch('qwen3',{id:'items.id',text:'body',trigrams:'items_fts'});
-  assert.equal(unkind.sql,'items.id IN (SELECT id FROM items_fts WHERE items_fts MATCH ?)');
+  assert.deepEqual(quoted.values,['%say%','%"hi"%']);
+  const escaped=textSearch('50%_off',{text:'body'});
+  assert.equal(escaped.sql,'body ILIKE $1');
+  assert.deepEqual(escaped.values,['%50\\%\\_off%']);
 });
 
 test('broadened recall keeps short explicit terms required and ORs only long CJK grams',()=>{
   const broadened=broadenedTextSearch('价格 昨天看过的退票规则帖子',index);
-  assert.ok(broadened.sql.startsWith('instr(lower(mote_search_text(items.payload_json)),lower(?))>0 AND ('));
+  assert.ok(broadened.sql.startsWith('items.search_text ILIKE $1 AND ('));
   assert.ok(broadened.sql.includes(' OR '));
-  assert.equal(broadened.values[0],'价格');
+  assert.equal(broadened.values[0],'%价格%');
   assert.equal(textSearch('价格 昨天看过的退票规则帖子',index).sql.includes(' OR '),false,'the literal plan never broadens');
   assert.deepEqual(broadenedTextSearch('qwen3',index),textSearch('qwen3',index));
 });
@@ -181,7 +182,7 @@ test('a natural Chinese sentence recalls the record it describes instead of zero
   await note(store,30,'订单价格已经确认，等待发货。');
   const literal=textSearch('昨天看过的退票规则帖子',index);
   assert.equal(literal.values.filter(value=>value!=='capture').length,1,'the baseline treats the whole sentence as one phrase');
-  const page=store.searchPage({query:'昨天看过的退票规则帖子',limit:8});
+  const page=await store.searchPage({query:'昨天看过的退票规则帖子',limit:8});
   assert.ok(page.items.length>=1,'the sentence must not degenerate into an impossible phrase');
   assert.equal(page.items[0]!.id,target);
   assert.equal(page.totalCount,1);
@@ -193,12 +194,12 @@ test('two-character Chinese content words recall without a trigram index entry',
   const dense=await note(store,10,'价格比较：价格区间与价格波动都需要记录。');
   const sparse=await note(store,20,'这次价格略有变化。');
   await note(store,30,'完全无关的生成内容。');
-  const page=store.searchPage({query:'价格',limit:8});
+  const page=await store.searchPage({query:'价格',limit:8});
   assert.deepEqual(page.items.map(item=>item.id),[dense,sparse]);
   assert.equal(page.totalCount,2);
   for(const word of ['订单','约好']){
     const id=await note(store,40,`这里讨论${word}的细节。`);
-    assert.equal(store.searchPage({query:word,limit:8}).items[0]!.id,id,`${word} must stay recallable`);
+    assert.equal((await store.searchPage({query:word,limit:8})).items[0]!.id,id,`${word} must stay recallable`);
   }
 });
 
@@ -206,9 +207,9 @@ test('ASCII and number tokens stay lowercase and literal',async t=>{
   const store=await fixture(t);
   const target=await note(store,10,'Qwen3 评测：2999 元的 iPhone 15 值得考虑。');
   await note(store,20,'iPhone 16 的发布消息。');
-  const page=store.searchPage({query:'qwen3 2999',limit:8});
+  const page=await store.searchPage({query:'qwen3 2999',limit:8});
   assert.deepEqual(page.items.map(item=>item.id),[target]);
-  assert.equal(store.searchPage({query:'QWEN3',limit:8}).items[0]!.id,target);
+  assert.equal((await store.searchPage({query:'QWEN3',limit:8})).items[0]!.id,target);
 });
 
 test('an exact literal query keeps hard AND semantics and never broadens',async t=>{
@@ -216,10 +217,10 @@ test('an exact literal query keeps hard AND semantics and never broadens',async 
   const both=await note(store,10,'退票规则与价格说明。');
   await note(store,20,'只有退票规则，没有别的。');
   await note(store,30,'只有价格，没有别的。');
-  const page=store.searchPage({query:'退票规则 价格',limit:8});
+  const page=await store.searchPage({query:'退票规则 价格',limit:8});
   assert.deepEqual(page.items.map(item=>item.id),[both]);
   assert.equal(page.totalCount,1);
-  assert.equal(store.searchPage({query:'退票规则 不存在词',limit:8}).items.length,0,'a literal AND miss stays empty');
+  assert.equal((await store.searchPage({query:'退票规则 不存在词',limit:8})).items.length,0,'a literal AND miss stays empty');
 });
 
 test('a literal hit set is never widened by the broadened fallback',async t=>{
@@ -227,7 +228,7 @@ test('a literal hit set is never widened by the broadened fallback',async t=>{
   const exact=await note(store,10,'退票规则帖子内容。');
   await note(store,20,'规则讨论区。');
   await note(store,30,'帖子集合。');
-  const page=store.searchPage({query:'退票规则帖子',limit:8});
+  const page=await store.searchPage({query:'退票规则帖子',limit:8});
   assert.deepEqual(page.items.map(item=>item.id),[exact]);
   assert.equal(page.totalCount,1);
 });
@@ -238,7 +239,7 @@ test('app-name metadata cannot flood Top-K ahead of a body-content match',async 
   const noise:string[]=[];
   for(let index=0;index<60;index++)noise.push(await note(store,100+index,'完全无关的生成内容。',{appId:'generated.refund',appName:'退票规则助手'}));
   for(let index=0;index<60;index++)await note(store,300+index,'另一段无关生成内容。',{appId:'generated.unrelated',appName:'Generated Unrelated'});
-  const page=store.searchPage({query:'退票规则',limit:8});
+  const page=await store.searchPage({query:'退票规则',limit:8});
   assert.equal(page.items[0]!.id,body,'a newer app-name-only match must not outrank body content');
   assert.ok(page.items.length<=8);
   assert.equal(page.totalCount,61,'app identity still recalls its records, but at metadata weight');
@@ -250,10 +251,10 @@ test('an explicit appId filter still narrows recall and total',async t=>{
   const store=await fixture(t);
   const wanted=await note(store,10,'价格说明。',{appId:'generated.want',appName:'Generated Want'});
   await note(store,20,'价格说明。',{appId:'generated.other',appName:'Generated Other'});
-  const page=store.searchPage({query:'价格',appId:'generated.want',limit:8});
+  const page=await store.searchPage({query:'价格',appId:'generated.want',limit:8});
   assert.deepEqual(page.items.map(item=>item.id),[wanted]);
   assert.equal(page.totalCount,1);
-  const device=store.searchPage({query:'价格',deviceId:'absent-device',limit:8});
+  const device=await store.searchPage({query:'价格',deviceId:'absent-device',limit:8});
   assert.equal(device.items.length,0);
   assert.equal(device.totalCount,0);
 });
@@ -262,32 +263,32 @@ test('relevance ordering survives pagination with a stable total and no duplicat
   const store=await fixture(t);
   const ids:string[]=[];
   for(let index=0;index<12;index++)ids.push(await note(store,index,`alpha ${'alpha '.repeat(index%4)}discussion ${index}`));
-  const first=store.searchPage({query:'alpha',limit:5});
+  const first=await store.searchPage({query:'alpha',limit:5});
   assert.equal(first.items.length,5);
   assert.equal(first.totalCount,12);
   assert.ok(first.nextCursor);
-  const second=store.searchPage({query:'alpha',limit:5,cursor:first.nextCursor!});
+  const second=await store.searchPage({query:'alpha',limit:5,cursor:first.nextCursor!});
   assert.equal(second.items.length,5);
   assert.equal(second.totalCount,12);
-  const third=store.searchPage({query:'alpha',limit:5,cursor:second.nextCursor!});
+  const third=await store.searchPage({query:'alpha',limit:5,cursor:second.nextCursor!});
   assert.equal(third.items.length,2);
   assert.equal(third.nextCursor,null);
   const seen=[...first.items,...second.items,...third.items].map(item=>item.id);
   assert.equal(new Set(seen).size,12,'paging never repeats or drops a record');
   assert.deepEqual([...seen].sort(),[...ids].sort());
-  const whole=store.searchPage({query:'alpha',limit:50});
+  const whole=await store.searchPage({query:'alpha',limit:50});
   assert.deepEqual(whole.items.map(item=>item.id),seen,'page size does not change the relevance order');
-  assert.throws(()=>store.searchPage({query:'alpha',cursor:'not-a-cursor'}),/Invalid search cursor/);
+  await assert.rejects(async ()=>await store.searchPage({query:'alpha',cursor:'not-a-cursor'}),{statusCode:400,message:'Invalid capture cursor'});
 });
 
 test('a cursor whose record left the result set yields an empty page, not a restart',async t=>{
   const store=await fixture(t);
   const first=await note(store,10,'alpha one');
   await note(store,20,'alpha two');
-  const page=store.searchPage({query:'alpha',limit:1});
-  assert.equal(page.items[0]!.id,store.searchPage({query:'alpha',limit:2}).items[0]!.id);
+  const page=await store.searchPage({query:'alpha',limit:1});
+  assert.equal(page.items[0]!.id,(await store.searchPage({query:'alpha',limit:2})).items[0]!.id);
   const stale=Buffer.from(JSON.stringify({t:at(0),id:first})).toString('base64url');
-  const resumed=store.searchPage({query:'alpha',limit:5,cursor:stale});
+  const resumed=await store.searchPage({query:'alpha',limit:5,cursor:stale});
   assert.ok(resumed.items.length<=2);
   assert.ok(!resumed.items.some(item=>item.id===first),'the cursor record is never delivered twice');
 });
@@ -301,11 +302,11 @@ test('the candidate pool stays bounded while the total still reports every match
       capturedAt:at(offset+position),durationMs:0,ocrText:`POOL_ANCHOR generated record ${offset+position}`,
     })));
   }
-  const page=store.searchPage({query:'POOL_ANCHOR',limit:20});
+  const page=await store.searchPage({query:'POOL_ANCHOR',limit:20});
   assert.equal(page.items.length,20);
   assert.equal(page.totalCount,total,'the bounded pool never shrinks the reported match count');
   assert.ok(page.nextCursor);
-  const next=store.searchPage({query:'POOL_ANCHOR',limit:20,cursor:page.nextCursor!});
+  const next=await store.searchPage({query:'POOL_ANCHOR',limit:20,cursor:page.nextCursor!});
   assert.equal(next.items.length,20);
   assert.ok(!next.items.some(item=>page.items.some(previous=>previous.id===item.id)));
 });
@@ -315,21 +316,21 @@ test('a completed screenshot OCR stays discoverable and expands to its exact ori
   const image=(await sharp({create:{width:8,height:8,channels:3,background:'#806b96'}}).png().toBuffer()).toString('base64');
   const id=randomUUID();
   await store.ingest({id,deviceId:'generated-screen',deviceName:'Generated screen',platform:'android',capturedAt:at(10),durationMs:0,appId:'generated.app',appName:'Generated App',windowTitle:'Generated window',source:'screen',imageMime:'image/png',imageBase64:image,ocrText:'',ocr:{status:'pending'},privacy:{collection:'content',mode:'none'}});
-  assert.equal(store.searchPage({query:'退票手续费',limit:8}).items.length,0,'pending OCR is not yet searchable text');
-  store.savePerception(id,'ocr',{id:randomUUID(),text:'退票手续费按票价百分之五收取。',fingerprint:'a'.repeat(64)});
-  const fingerprint=()=>store.db.prepare('SELECT fingerprint,original_fingerprint FROM items WHERE id=?').get(id) as {fingerprint:string;original_fingerprint:string};
-  const before=fingerprint();
-  const page=store.searchPage({query:'退票手续费',limit:8});
+  assert.equal((await store.searchPage({query:'退票手续费',limit:8})).items.length,0,'pending OCR is not yet searchable text');
+  await store.savePerception(id,'ocr',{id:randomUUID(),text:'退票手续费按票价百分之五收取。',fingerprint:'a'.repeat(64)});
+  const fingerprint=async ()=>await store.db.get('SELECT fingerprint,original_fingerprint FROM items WHERE id=$1', [id]) as {fingerprint:string;original_fingerprint:string};
+  const before=await fingerprint();
+  const page=await store.searchPage({query:'退票手续费',limit:8});
   assert.deepEqual(page.items.map(item=>item.id),[id]);
   assert.equal(page.totalCount,1);
-  const completed=store.searchPage({query:'退票手续费',ocrStatus:'completed',limit:8});
+  const completed=await store.searchPage({query:'退票手续费',ocrStatus:'completed',limit:8});
   assert.deepEqual(completed.items.map(item=>item.id),[id]);
-  assert.equal(store.searchPage({query:'退票手续费',ocrStatus:'pending',limit:8}).items.length,0);
-  const [record]=store.evidence([id]);
+  assert.equal((await store.searchPage({query:'退票手续费',ocrStatus:'pending',limit:8})).items.length,0);
+  const [record]=await store.evidence([id]);
   assert.equal(record!.id,id,'the discovered id expands to the same original');
   assert.ok(record!.ocrText.includes('退票手续费'));
-  assert.deepEqual(fingerprint(),before,'discovery and expansion are read-only for evidence fingerprints');
-  assert.ok(store.imageReference(id)?.blobHash,'the screenshot asset reference survives retrieval');
+  assert.deepEqual(await fingerprint(),before,'discovery and expansion are read-only for evidence fingerprints');
+  assert.ok((await store.imageReference(id))?.blobHash,'the screenshot asset reference survives retrieval');
 });
 
 test('the cached relevance corpus size follows inserts and deletes instead of going stale',async t=>{
@@ -338,15 +339,15 @@ test('the cached relevance corpus size follows inserts and deletes instead of go
   const noise:string[]=[];
   for(let index=0;index<40;index++)noise.push(await note(store,100+index,'完全无关的生成内容。',{appId:'generated.refund',appName:'退票规则助手'}));
   for(let index=0;index<60;index++)await note(store,200+index,'第三种无关生成内容。',{appId:'generated.neutral',appName:'Generated Neutral'});
-  const relevance=()=>store.searchPage({query:'退票规则',limit:8});
-  assert.equal(relevance().items[0]!.id,body);
-  const cached=relevance();
-  assert.deepEqual(cached.items.map(item=>item.id),relevance().items.map(item=>item.id),'an unchanged collection reuses its corpus size');
+  const relevance=async ()=>await store.searchPage({query:'退票规则',limit:8});
+  assert.equal((await relevance()).items[0]!.id,body);
+  const cached=await relevance();
+  assert.deepEqual(cached.items.map(item=>item.id),(await relevance()).items.map(item=>item.id),'an unchanged collection reuses its corpus size');
   for(let index=0;index<120;index++)await note(store,300+index,'另一段无关生成内容。',{appId:'generated.unrelated',appName:'Generated Unrelated'});
-  assert.equal(relevance().items[0]!.id,body,'growing the collection must not leave a stale IDF denominator');
-  assert.equal(relevance().totalCount,41);
-  for(const id of noise)store.delete(id);
-  const shrunk=relevance();
+  assert.equal((await relevance()).items[0]!.id,body,'growing the collection must not leave a stale IDF denominator');
+  assert.equal((await relevance()).totalCount,41);
+  for(const id of noise)await store.delete(id);
+  const shrunk=await relevance();
   assert.deepEqual(shrunk.items.map(item=>item.id),[body],'deleting the app-name matches removes them from recall and ranking');
   assert.equal(shrunk.totalCount,1);
 });
@@ -355,26 +356,35 @@ test('an empty or blank query browses instead of scoring',async t=>{
   const store=await fixture(t);
   await note(store,10,'内容一');
   await note(store,20,'内容二');
-  assert.equal(store.searchPage({limit:8}).items.length,2);
-  assert.equal(store.searchPage({query:'   ',limit:8}).items.length,2);
-  assert.equal(store.searchPage({query:'不存在的词',limit:8}).items.length,0);
-  assert.equal(store.searchPage({query:'不存在的词',limit:8}).totalCount,0);
+  assert.equal((await store.searchPage({limit:8})).items.length,2);
+  assert.equal((await store.searchPage({query:'   ',limit:8})).items.length,2);
+  assert.equal((await store.searchPage({query:'不存在的词',limit:8})).items.length,0);
+  assert.equal((await store.searchPage({query:'不存在的词',limit:8})).totalCount,0);
 });
 
-test('an existing vault repairs orphan Coding rows and missing OCR search entries once on reopen',async t=>{
+test('reopen rebuilds the missing GIN index once without reviving deleted Coding text or altering OCR',async t=>{
   const store=await fixture(t),id=randomUUID(),orphan=randomUUID(),term='LegacyCentralOCR';
   const image=await sharp({create:{width:8,height:8,channels:3,background:'#709591'}}).png().toBuffer();
   await store.ingest({id,deviceId:'screen',deviceName:'Screen',platform:'android',capturedAt:at(10),durationMs:0,source:'screen',imageMime:'image/png',imageBase64:image.toString('base64'),ocrText:''});
-  store.savePerception(id,'ocr',{id:randomUUID(),text:term,fingerprint:'e'.repeat(64)});
-  store.db.prepare("UPDATE items_fts SET body='' WHERE item_id=? AND kind='capture'").run(id);
-  const row=store.db.prepare("INSERT INTO items_fts(item_id,kind,title,body) VALUES(?,'coding-agent','','LegacyCodingOrphan')").run(orphan);
-  store.db.prepare("INSERT INTO items_fts_keys(kind,item_id,fts_rowid) VALUES('coding-agent',?,?)").run(orphan,Number(row.lastInsertRowid));
-  store.db.prepare("DELETE FROM runtime_state WHERE key='fts-coding-and-ocr-v1'").run();
-  assert.equal(store.search({query:term}).length,0);
-  const reopened=new Store(store.directory);
+  await store.savePerception(id,'ocr',{id:randomUUID(),text:term,fingerprint:'e'.repeat(64)});
+  // PostgreSQL maintains postings with the base row. Delete a real indexed
+  // original, then remove the physical index to exercise startup repair.
+  await note(store,11,'LegacyCodingOrphan',{id:orphan,source:'message',appId:'coding-agent',appName:'Coding Agent'});
+  assert.deepEqual((await store.search({query:'LegacyCodingOrphan'})).map(row=>row.id),[orphan]);
+  await store.delete(orphan);
+  await store.db.exec('DROP INDEX items_search');
+  const indexIdentity=async(db:Store['db'])=>db.get(`SELECT indexrelid::text id,indisvalid,pg_get_indexdef(indexrelid) definition
+    FROM pg_index WHERE indexrelid=to_regclass('items_search')`);
+  assert.equal(await indexIdentity(store.db),undefined);
+  const reopened=await openTestStore(store.directory);
   try{
-    assert.deepEqual(reopened.search({query:term}).map(row=>row.id),[id]);
-    assert.equal(reopened.db.prepare("SELECT 1 FROM items_fts WHERE items_fts MATCH 'LegacyCodingOrphan'").get(),undefined);
-    assert.equal(reopened.db.prepare('SELECT 1 FROM items_fts_keys WHERE item_id=?').get(orphan),undefined);
-  }finally{reopened.close();}
+    const installed=await indexIdentity(reopened.db);
+    assert.equal(installed?.indisvalid,true);
+    assert.match(String(installed?.definition),/USING gin .*search_text gin_trgm_ops/);
+    assert.deepEqual((await reopened.search({query:term})).map(row=>row.id),[id]);
+    assert.deepEqual(await reopened.search({query:'LegacyCodingOrphan'}),[]);
+    assert.deepEqual(await reopened.evidence([orphan]),[]);
+    const again=await openTestStore(store.directory);
+    try{assert.deepEqual(await indexIdentity(again.db),installed);}finally{await again.close();}
+  }finally{await reopened.close();}
 });
