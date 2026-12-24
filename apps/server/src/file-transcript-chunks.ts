@@ -1,8 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import type {Transcript,TranscriptionEvidence} from '@mote/shared';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {recordActionChunkChanges,recordUpsertChange} from './retirement-hooks.js';
-import {syncFileChunkFtsInsert} from './unified-storage.js';
+import {allocateSequence} from './pg-database.js';
+import {writeChanges} from './pg-evidence.js';
+import {canonicalRecipeJson} from './recipe-contract.js';
+import {visibleCaptureSql} from './file-access.js';
 
 type ChunkRow={id:string;text:string;start_ms:number|null;end_ms:number|null;metadata:string};
 
@@ -25,22 +27,25 @@ function noticesBySegment(transcript:Transcript){
 
 /** Called in the artifact publication transaction. Reusing a chunk moves its
  * current container, not its immutable evidence; historical transcript JSON stays intact. */
-export function writeFileTranscriptChunks(store:Store,captureId:string,artifactId:string,transcript:Transcript,
+export async function writeFileTranscriptChunks(store:Store,captureId:string,artifactId:string,transcript:Transcript,
   reuse:{kind:string}|{artifactId:string}){
   const db=store.db,correction='artifactId' in reuse;
-  const rows=db.prepare(`SELECT c.id,c.text,c.start_offset AS start_ms,c.end_offset AS end_ms,COALESCE(json_extract(c.metadata_json,'$.metadata'),'{}') AS metadata FROM item_chunks c
-    JOIN item_outputs a ON a.id=json_extract(c.metadata_json,'$.artifact_id') AND a.kind='file_artifact' WHERE c.item_id=? AND ${correction?'a.id=?':'a.revision=?'}
-    ORDER BY a.created_at DESC,c.start_offset,c.seq,c.rowid`).all(captureId,correction?reuse.artifactId:reuse.kind) as ChunkRow[];
+  return db.transaction(async tx=>{
+  if(!await tx.get(`SELECT 1 FROM items i JOIN item_outputs a ON a.item_id=i.id WHERE i.id=$1
+      AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND a.id=$2 AND a.kind='file_artifact' AND a.current
+      AND ${visibleCaptureSql(db)} FOR UPDATE OF i,a`,[captureId,artifactId]))throw new StoreError('File or artifact changed',409);
+  const rows=await tx.all<ChunkRow>(`SELECT c.id,c.content_text AS text,c.start_offset AS start_ms,c.end_offset AS end_ms,
+      coalesce((c.metadata_json->'metadata')::text,'{}') AS metadata FROM item_chunks c
+    JOIN item_outputs a ON a.id=c.artifact_id AND a.item_id=c.item_id AND a.kind='file_artifact'
+    WHERE c.item_id=$1 AND ${correction?'a.id':'a.revision'}=$2
+    ORDER BY a.created_at DESC,c.start_offset NULLS FIRST,c.seq,c.id`,[captureId,correction?reuse.artifactId:reuse.kind]);
   if(correction&&rows.length!==transcript.segments.length)throw new StoreError('Transcript chunk layout changed',409);
-  const identity=(text:string,start:number|null,end:number|null,metadata:string)=>sha256(JSON.stringify([text,start,end,JSON.parse(metadata)]));
+  const identity=(text:string,start:number|null,end:number|null,metadata:string)=>sha256(canonicalRecipeJson([text,start,end,JSON.parse(metadata)]));
   const prior=new Map<string,string[]>();
   for(const row of rows){const key=identity(row.text,row.start_ms,row.end_ms,row.metadata);prior.set(key,[...(prior.get(key)??[]),row.id]);}
-  const move=db.prepare("UPDATE item_chunks SET seq=?,metadata_json=json_set(metadata_json,'$.artifact_id',?) WHERE id=?");
-  const insert=db.prepare('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,text,embedding,metadata_json,created_at) VALUES(?,?,?,?,?,?,NULL,?,?)');
-  const now=new Date().toISOString();
+  const inserts:object[]=[],moves:object[]=[];
   const notices=noticesBySegment(transcript);
   const addedIds:string[]=[];
-  let touched=false;
   for(const [ordinal,segment] of transcript.segments.entries()){
     const original=correction?rows[ordinal]:undefined;
     const {speaker,uncertain,overlap,documentLocation,imageLocation}=segment;
@@ -51,14 +56,26 @@ export function writeFileTranscriptChunks(store:Store,captureId:string,artifactI
     const metadataObj=original?JSON.parse(original.metadata):{speaker,uncertain,overlap,documentLocation,imageLocation,transcription};
     const metadata=JSON.stringify(metadataObj);
     const existing=prior.get(identity(segment.text,start,end,metadata))?.shift();
-    if(existing){move.run(ordinal,artifactId,existing);touched=true;}
+    if(existing)moves.push({id:existing,seq:ordinal});
     else{
       const id=randomUUID();
-      insert.run(id,captureId,ordinal,start,end,segment.text,JSON.stringify({artifact_id:artifactId,embedding_model:null,index_error:null,metadata:metadataObj}),now);
-      syncFileChunkFtsInsert(db,id,segment.text);
-      addedIds.push(id);touched=true;
+      inserts.push({id,seq:ordinal,start_ms:start,end_ms:end,body:segment.text,metadata:metadataObj});
+      addedIds.push(id);
     }
   }
-  if(addedIds.length)recordActionChunkChanges(db,addedIds);
-  if(touched)recordUpsertChange(db,captureId);
+  if(moves.length)await tx.run(`UPDATE item_chunks c SET seq=m.seq,
+      metadata_json=c.metadata_json||jsonb_build_object('artifact_id',$2::text)
+      FROM jsonb_to_recordset($1::jsonb) m(id text,seq int) WHERE c.id=m.id AND c.item_id=$3`,
+      [JSON.stringify(moves),artifactId,captureId]);
+  if(inserts.length){
+    await tx.run(`INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,content_text,metadata_json)
+      SELECT id,$1,seq,start_ms,end_ms,body,jsonb_build_object('artifact_id',$2::text,'metadata',metadata)
+      FROM jsonb_to_recordset($3::jsonb) r(id text,seq int,start_ms bigint,end_ms bigint,body text,metadata jsonb)`,
+      [captureId,artifactId,JSON.stringify(inserts)]);
+    const last=await allocateSequence(tx,'action_chunk_changes',addedIds.length);
+    await tx.run(`INSERT INTO action_chunk_changes(seq,id) SELECT $1::bigint+n,id
+      FROM unnest($2::text[]) WITH ORDINALITY r(id,n)`,[last-addedIds.length,addedIds]);
+  }
+  if(moves.length||inserts.length)await writeChanges(tx,[captureId],'upsert');
+  });
 }

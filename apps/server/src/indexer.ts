@@ -40,11 +40,13 @@ export class Indexer {
     this.engine=options.executor??new ExecutionEngine(store);this.owned=!options.executor;
     if(files)files.embeddingConfiguration=this.fileEmbeddingConfiguration;
     for(const kind of ['capture','file'] as const)this.unregister.push(this.engine.register({kind:'embedding.'+kind,pool:'embedding',concurrency:()=>2,policy:EXECUTION_POLICIES.modelCall,timeoutMs:300000,
-      validate:step=>this.valid(step),admit:()=>this.closing?new ExecutionFailure('blocked','indexer_closed'):!this.configured?new ExecutionFailure('blocked','embedding_not_configured'):undefined,
+      validate:step=>step.input.modelFingerprint===this.modelFingerprint(),admit:()=>this.closing?new ExecutionFailure('blocked','indexer_closed'):!this.configured?new ExecutionFailure('blocked','embedding_not_configured'):undefined,
       execute:async(step,signal)=>{
         const combined=AbortSignal.any([signal,this.abort.signal]);
         const task=(authorizedSignal:AbortSignal)=>withExecutionCancellation(authorizedSignal,async()=>{
+          if(!await this.valid(step))throw new ExecutionFailure('permanent','evidence_changed');
           const text=await this.inputText(step);
+          if(!await this.valid(step))throw new ExecutionFailure('permanent','evidence_changed');
           return this.performEmbedding(text,45000,authorizedSignal,step.operationId);
         });
         const run=()=>this.options.authorize?this.options.authorize(String(step.input.evidenceId),combined,task):task(combined);

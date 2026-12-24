@@ -58,8 +58,11 @@ export class IngressService {
    * becomes an ordinary service. */
   usesRepositories(store:Store,sources:SourceStore,files:FileStore){return this.store===store&&this.sources===sources&&this.files===files;}
   async capture(input:CaptureInput,authorize?:()=>void){
-    const ack=await this.store.ingest(withoutOwnerDescription(input),result=>{authorize?.();this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);});
-    this.store.captureReceived(input.deviceId);
+    const ack=await this.store.ingest(withoutOwnerDescription(input),async result=>{
+      await authorize?.();
+      await this.annotations.bindCaptureDescription(result.id,input.metadata?.ownerDescription);
+      await this.store.captureReceived(input.deviceId);
+    });
     return {...ack,receipt:captureReceipt(ack)};
   }
   async captureSettled(inputs:CaptureInput[],authorize?:(start:number,end:number)=>void){
@@ -93,17 +96,17 @@ export class IngressService {
     return fileAcknowledgement(ack);
   }
   async fileBegin(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
-    const upload=this.files.begin(input,authorize,admitUpload);
+    const upload=await this.files.begin(input,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
   async fileRecovery(id:string,authorize:(sourceId:string)=>void,admitUpload?:()=>void){
-    const upload=this.files.beginSnapshotRecovery(id,authorize,admitUpload);
+    const upload=await this.files.beginSnapshotRecovery(id,authorize,admitUpload);
     const ack=upload.ack??await this.files.reuse(upload.uploadId,authorize);
     return {...upload,ack:ack?fileAcknowledgement(ack as FileAck):null};
   }
-  fileUpload(id:string,authorize:(sourceId:string)=>void,afterPart=-1){
-    const upload=this.files.upload(id,authorize,afterPart);
+  async fileUpload(id:string,authorize:(sourceId:string)=>void,afterPart=-1){
+    const upload=await this.files.upload(id,authorize,afterPart);
     return {...upload,ack:upload.ack?fileAcknowledgement(upload.ack as FileAck):null};
   }
   async fileManifests(input:unknown,authorize:(sourceId:string)=>void,admitUpload?:()=>void){

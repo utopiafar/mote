@@ -175,7 +175,7 @@ export class SourceStore {
         if(transaction)throw new StoreError('Record transaction callbacks are unavailable for conversation sources',409);
         return (await this.pipelines.receiveAsync(source,items,()=>{authorize?.();}))!;
       }
-      const plans=[];
+      const plans:{item:SourceItem;hash:string;id:string;prior:Version|undefined;capture:unknown}[]=[];
       for(const item of items){
         const {observedAt,...semantic}=item,hash=sha256(JSON.stringify(semantic));
         const prior=await tx.get<Version>("SELECT content_text capture_id,metadata_json->>'hash' hash FROM connector_sync_state WHERE id=$1",

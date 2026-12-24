@@ -415,7 +415,7 @@ export class EvidenceStore {
     return results;
   }
 
-  private scope(range:Range,p:PgParams){
+  captureScope(range:Range,p:PgParams){
     const clauses=['i.fingerprint IS NOT NULL','i.deleted_at IS NULL','NOT i.privacy_excluded','i.canonical_item_id IS NULL',visibleCaptureSql(this.db)];
     const order=range.capturedOrder?'i.occurred_at':'i.context_at';
     if(range.after)clauses.push((range.capturedOrder?order:'i.context_end')+'>='+p.bind(range.after));
@@ -450,7 +450,7 @@ export class EvidenceStore {
         ((kind='perception_result' AND revision='ocr') OR (kind='image_product' AND metadata_json->>'kind'='ocr'))
         ORDER BY kind='perception_result' DESC,updated_at DESC LIMIT 1) o ON true
       LEFT JOIN item_outputs f ON f.id='fsx:'||i.id AND f.kind='file_snapshot_index'
-      WHERE i.id=ANY($1) AND ${history?"i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL AND EXISTS(SELECT 1 FROM sources s WHERE s.id=i.source_id AND s.enabled AND NOT s.excluded)":this.scope({},new PgParams()).where}`,[ids]);
+      WHERE i.id=ANY($1) AND ${history?"i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL AND EXISTS(SELECT 1 FROM sources s WHERE s.id=i.source_id AND s.enabled AND NOT s.excluded)":this.captureScope({},new PgParams()).where}`,[ids]);
     const byId=new Map(rows.map(row=>[row.id,row]));
     return ids.flatMap(id=>{
       const row=byId.get(id);
@@ -475,11 +475,11 @@ export class EvidenceStore {
     return (await this.db.all<{id:string}>('SELECT id FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[ids])).map(r=>r.id);
   }
   async currentEvidenceIds(ids:readonly string[]){
-    return new Set((await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND ${this.scope({},new PgParams()).where}`,[ids])).map(r=>r.id));
+    return new Set((await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE i.id=ANY($1) AND ${this.captureScope({},new PgParams()).where}`,[ids])).map(r=>r.id));
   }
   async isCurrentEvidence(id:string){return (await this.currentEvidenceIds([id])).has(id);}
   async list(range:Range={}){
-    const p=new PgParams(),{where,order}=this.scope(range,p),limit=Math.max(1,Math.min(200,range.limit??50));
+    const p=new PgParams(),{where,order}=this.captureScope(range,p),limit=Math.max(1,Math.min(200,range.limit??50));
     const cursor=this.cursor(range.cursor);
     const totalCount=range.includeTotal===false?undefined:(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,p.values))!.n;
     const seek=cursor?`AND (${order},i.id)<(${p.bind(cursor.t)},${p.bind(cursor.id)})`:'';
@@ -493,7 +493,7 @@ export class EvidenceStore {
     if(!range.query?.trim())return {...await this.list(range),retrieval};
     const query=range.query,cursor=this.cursor(range.cursor),limit=Math.max(1,Math.min(200,range.limit??50));
     const recall=async(broaden:boolean)=>{
-      const p=new PgParams(),{where}=this.scope(range,p);
+      const p=new PgParams(),{where}=this.captureScope(range,p);
       const terms=broaden?broadenedTerms(query):literalTerms(query);
       const corpus=(await this.db.get<{n:number}>(`SELECT count(*) n FROM items i WHERE ${where}`,p.values))!.n;
       const predicate=terms.map(t=>'i.search_text ILIKE '+p.bind(substringPattern(t.text))).join(broaden?' OR ':' AND ');
@@ -517,11 +517,11 @@ export class EvidenceStore {
   }
   async search(range:Range&{query?:string}){return (await this.searchPage({...range,includeTotal:false})).items;}
   vectorQuery(model:string,range:Range={}){
-    const p=new PgParams(),{where}=this.scope(range,p);
+    const p=new PgParams(),{where}=this.captureScope(range,p);
     return {sql:`SELECT i.id,i.embedding FROM items i WHERE ${where} AND i.embedding_model=${p.bind(model)} AND i.embedding IS NOT NULL`,values:p.values};
   }
   async pending(limit=10){
-    const ids=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${this.scope({},new PgParams()).where}
+    const ids=await this.db.all<{id:string}>(`SELECT i.id FROM items i WHERE ${this.captureScope({},new PgParams()).where}
       AND i.index_status='pending' AND i.indexable_capture_text AND NOT EXISTS(SELECT FROM file_control_state
         WHERE item_id=i.id AND kind='file_version') ORDER BY i.created_at,i.id LIMIT $1`,[limit]);
     return this.records(ids.map(r=>r.id));
@@ -546,7 +546,7 @@ export class EvidenceStore {
   }
   async indexed(id:string,embedding:number[],model:string,expectedText?:string){
     const result=await this.db.run(`UPDATE items i SET embedding=$2,embedding_model=$3,index_status='indexed',index_error=NULL
-      WHERE i.id=$1 AND ${this.scope({},new PgParams()).where} AND ($4::text IS NULL OR i.search_text=$4)`,
+      WHERE i.id=$1 AND ${this.captureScope({},new PgParams()).where} AND ($4::text IS NULL OR i.search_text=$4)`,
       [id,this.runtime.hasPgVector?JSON.stringify(embedding):embedding,model,expectedText]);
     return result.changes>0;
   }

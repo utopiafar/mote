@@ -30,3 +30,83 @@ test('source revisions protect receipts, context version and authorization under
   assert.equal((await store.evidence([current.id])).length,0);
   await assert.rejects(sources.upsert('generated',item),{statusCode:409});
 });
+
+import {scanVectors} from '../src/vector-work.js';
+import {writeFileTranscriptChunks} from '../src/file-transcript-chunks.js';
+import {transcriptSchema} from '@mote/shared';
+
+test('file parts survive restart, scope changes fence commit, chunks use model-scoped vectors',async t=>{
+  const {store,sources,files}=await setup(t),bytes=Buffer.from('generated recording');
+  const manifest={sourceId:'generated',previousRevision:null,item:{externalId:'generated.wav',revision:'1',
+    observedAt:'2026-01-01T00:00:00.000Z',title:'Generated',text:'',kind:'file',layer:'original',mimeType:'audio/wav',
+    deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes),relativePath:'generated.wav'};
+  const allow=()=>{};
+  const first=await files.begin(manifest,allow);
+  await files.part(first.uploadId,0,bytes,allow);
+  await sources.resetCoverage('generated');
+  await assert.rejects(files.commit(first.uploadId,allow),{statusCode:409});
+  const upload=await files.begin(manifest,allow);
+  await files.part(upload.uploadId,0,bytes,allow);
+  await assert.rejects(files.part(upload.uploadId,0,Buffer.alloc(bytes.length),allow),{statusCode:409});
+  await files.close();await store.close();
+  const reopened=await EvidenceStore.open(store.directory,{databaseUrl:''});
+  const f=new FileStore(reopened,new SourceStore(reopened));
+  try{
+    assert.equal((await f.upload(upload.uploadId,allow)).parts.length,1);
+    const ack=await f.commit(upload.uploadId,allow);
+    assert.equal((await f.commit(upload.uploadId,allow)).id,ack.id);
+    assert.deepEqual(await reopened.assets.read(manifest.sha256),bytes);
+    const transcript=transcriptSchema.parse({durationMs:1000,segments:[{startMs:0,endMs:1000,text:'中文测试'}]});
+    await reopened.db.transaction(async tx=>{
+      await tx.run("INSERT INTO item_outputs(id,item_id,kind,revision) VALUES('056e12d3-7f35-45d7-88a8-0707db3a346a',$1,'file_artifact','transcript')",[ack.id]);
+      await writeFileTranscriptChunks(reopened,ack.id,'056e12d3-7f35-45d7-88a8-0707db3a346a',transcript,{kind:'transcript'});
+    });
+    const hits=await f.search({query:'中文'});
+    assert.equal(hits.length,1);
+    assert.equal(hits[0].ocrText,'中文测试');
+    assert.equal(await f.indexed(hits[0].id,[1,0],'model'),true);
+    const [correct,wrong]=await scanVectors({db:reopened.db,queries:['model','other'].map(m=>f.vectorQuery(m,{})),vector:[1,0],limit:10},new AbortController().signal);
+    assert.equal(correct.candidates[0].id,hits[0].id);
+    assert.equal(wrong.candidates.length,0);
+    assert.equal((await f.list({query:'generated'})).items[0].captureId,ack.id);
+    assert.equal((await f.fileView(ack.id)).coverage.embedding.status,'unsupported');
+    assert.equal(await f.readableHistoricalFile(ack.id),true);
+    const reader=f.bytesAsync(ack.id);
+    await f.sources.update('generated',{enabled:false});
+    await assert.rejects(reader.next(),{statusCode:404});
+    assert.equal(await f.indexed(hits[0].id,[0,1],'model'),false);
+    await f.sources.update('generated',{enabled:true});
+    const active=f.bytesAsync(ack.id);
+    assert.deepEqual((await active.next()).value,bytes);
+    await f.forget(ack.id);
+    assert.equal(await f.indexed(hits[0].id,[0,1],'model'),false);
+    assert.equal(await reopened.assets.retained(manifest.sha256),true);
+    await active.return(undefined);
+    await f.sweep();
+    await assert.rejects(reopened.assets.get(manifest.sha256),{statusCode:404});
+    assert.deepEqual(await f.search({query:'中文'}),[]);
+    await assert.rejects(f.begin(manifest,allow),{statusCode:410});
+  }finally{await f.close();await reopened.close();}
+});
+
+test('provider file, chunks, processing receipt and speaker sample publish under the same source grant',async t=>{
+  const {files,store}=await setup(t);
+  const item={externalId:'transcript',title:'Generated',kind:'file' as const,observedAt:'2026-02-01T00:00:00.000Z',deleted:false};
+  const transcript=transcriptSchema.parse({durationMs:1000,coverage:'full',segments:[{startMs:0,endMs:1000,text:'音频记录'}]});
+  const send=()=>files.transcriptRevision('generated',item,'raw',transcript,()=>{});
+  await assert.rejects(store.db.transaction(async()=>{
+    await send();
+    throw new Error('roll back publication');
+  }),/roll back publication/);
+  assert.deepEqual(await files.search({query:'音'}),[]);
+  const ack=await send();
+  assert.equal((await send()).duplicate,true);
+  const detail=await files.detail(ack.id);
+  assert.equal(detail.job?.state,'succeeded');
+  const artifact=detail.artifacts[0].id,name='speaker_samples/SPEAKER_01.wav';
+  await files.saveAsset(artifact,name,'audio/wav',Buffer.from('sample'));
+  assert.equal((await files.asset(ack.id,artifact,name)).bytes.toString(),'sample');
+  assert.equal((await files.chunks(ack.id))[0].ocrText,'音频记录');
+  await files.forget(ack.id);
+  await assert.rejects(files.asset(ack.id,artifact,name),{statusCode:404});
+});
