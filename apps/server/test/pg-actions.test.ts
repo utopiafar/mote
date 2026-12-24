@@ -70,3 +70,58 @@ test('generated action extraction validates original ranges and retires proposal
   assert.equal(stale.status,'stale');assert.equal(stale.evidence.length,0);
   assert.doesNotMatch(JSON.stringify(stale),/Generated appointment/);
 });
+
+test('command receipts pin the connector build and owner scope, with revocation visible to new reads',async t=>{
+  const {store,actions}=await setup(t);
+  const {Connections}=await import('../src/connections.js');
+  const {ActionCapabilities}=await import('../src/plugins/action-capabilities.js');
+  const {messageSendPluginCapabilitySchema}=await import('@mote/shared');
+  const {sha256}=await import('../src/evidence-store.js');
+  const sources=new SourceStore(store),connections=new Connections(store,sources);
+  await connections.init();t.after(()=>connections.close());
+  await sources.register({id:'generated-source',kind:'custom',name:'Generated source',deviceId:'generated-input',platform:'import'});
+  const capability=messageSendPluginCapabilitySchema.parse({id:'message.send',version:1,inputSchema:'message.send.v1',outputSchema:'message.receipt.v1',
+    operations:['message.send'],executionLocation:'central-connector',risk:'message-send',constraints:{confirmsEveryMessage:true,currentEvidence:true}});
+  const plugin={packageId:target.packageId,instanceId:target.instanceId,instanceRevision:1,releaseDigest:'c'.repeat(64),capabilityDigest:sha256(JSON.stringify(capability))};
+  let revision=1;
+  const capabilities=new ActionCapabilities(store,sources,connections,()=>[{name:'Generated',identity:{...plugin,instanceRevision:revision},capability}]);
+  const request={operationId:randomUUID(),expectedRevision:0,id:randomUUID(),capability:{id:'message.send',version:1},target,
+    inputs:{sources:[{sourceId:'generated-source',kind:'custom',deviceId:'generated-input',platform:'import'}],existingArchived:true,futureInputs:true}};
+  const [draft,replay]=await Promise.all([capabilities.saveDraft(request),capabilities.saveDraft(request)]);
+  assert.deepEqual(draft,replay);
+  assert.equal((await capabilities.inventory()).executionEnabled,false);
+  const grant={id:randomUUID(),operationId:randomUUID(),expectedRevision:0,draftId:draft.id,draftRevision:draft.revision,plugin,acknowledgeMessageSends:true};
+  await assert.rejects(store.db.transaction(async()=>{await capabilities.authorize(grant);throw Error('failed receipt');}),/failed receipt/);
+  assert.equal(await capabilities.messageSendGranted(target),false);
+  await capabilities.authorize(grant);
+  assert.equal(await capabilities.messageSendGranted(target),true);
+  const {ManagedCalendar}=await import('../src/managed-calendar.js');
+  let executed=0;
+  const managed=new ManagedCalendar(store,actions,capabilities,connections,async({request})=>{
+    assert.equal(store.db.inTransaction,false);
+    assert.ok(request.input.actionId);
+    assert.equal((await actions.get(request.input.actionId)).status,'executing');
+    executed++;
+    return {status:'succeeded',externalId:'generated-receipt'};
+  });
+  const propose=async(expectedRevision:number)=>{
+    const {proposal}=await actions.proposeMessage({operationId:randomUUID(),expectedRevision,target,message});
+    await actions.confirm(proposal.id,{version:1,message,target});
+    return proposal.id;
+  };
+  const id=await propose(0);
+  await Promise.all([managed.dispatchApprovedAction(id),managed.dispatchApprovedAction(id)]);
+  assert.equal(executed,1);
+  assert.equal((await actions.get(id)).status,'succeeded');
+  const later=await propose(1);
+  revision=2;
+  assert.equal(await capabilities.messageSendGranted(target),false);
+  assert.equal((await capabilities.inventory()).executionEnabled,false);
+  revision=1;
+  await capabilities.revokeGrant(grant.id,{operationId:randomUUID(),expectedRevision:1});
+  assert.equal(await capabilities.messageSendGranted(target),false);
+  assert.equal((await capabilities.grant(grant.id))?.state,'revoked');
+  await managed.dispatchApprovedAction(later);
+  assert.equal(executed,1);
+  assert.equal((await actions.get(later)).status,'approved');
+});
