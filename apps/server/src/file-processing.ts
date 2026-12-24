@@ -640,7 +640,7 @@ export class FileProcessing {
     });
   }
   private async semanticContextFingerprint(id:string){const sourceId=(await this.files.version(id)).source_id,pin=await this.files.sources.contexts.identity(sourceId);return pin?sha256(JSON.stringify(pin)):undefined;}
-  async retry(id:string,stage:'transcribe'|'diarize'|'summary'='transcribe',reuseMatchingSteps=false,confirmUnknown=false,override?:{artifactId:string;options:FileDiarizationOptions|null}){
+  async retry(id:string,stage:'transcribe'|'diarize'|'summary'='transcribe',reuseMatchingSteps=false,confirmUnknown=false,override?:{artifactId:string;options:FileDiarizationOptions|null},waitForInput=false){
     this.assertOpen();
     const image=this.imageControl;
     if(image&&await image.owns(id))return image.retry(id,!reuseMatchingSteps,confirmUnknown);
@@ -677,6 +677,9 @@ export class FileProcessing {
       if(!reuseMatchingSteps){await db.run("DELETE FROM item_outputs WHERE kind='file_summary_page' AND item_id=$1",[id]);if(!intentChanged)for(const row of await db.all("SELECT id FROM jobs WHERE operation_id=$1 AND slot='file-summary' AND active=true AND kind LIKE 'file-step.%'",['file:'+id]))await this.engine.retry(String(row.id),true);}
     }
     else {const nowIso=new Date().toISOString();if(stage==='transcribe')await db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('policy_json',null,'config_revision',null,'reuse_allowed',$1::int),updated_at=$2 WHERE id=$3 AND kind='file_job'",[Number(reuseMatchingSteps&&!retired),nowIso,fileJobId(id)]);this.membershipVersion++;const prevRetryState=(await db.get("SELECT revision AS state FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'",[fileJobId(id)]))?.state;await db.run("UPDATE pipeline_work_queue SET revision='waiting',current=true,metadata_json=metadata_json||jsonb_build_object('attempts',0,'available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[nowIso,fileJobId(id)]);if(prevRetryState&&prevRetryState!=='waiting')await recordUpsertChange(db,id);if(!reuseMatchingSteps||retired)await db.run("DELETE FROM pipeline_work_queue WHERE kind='file_step' AND item_id=$1 AND ($2 OR revision!='extract')",[id,stage==='transcribe']);}
+    // Maintenance may need the original snapshot again. Only resupply can
+    // wake its pipeline, otherwise a live retry overwrites the blocked state.
+    if(waitForInput)return;
     // An explicit retry also clears an unfinished child's provider backoff.
     if(!intentChanged&&stage!=='summary')for(const row of await db.all("SELECT id FROM jobs WHERE operation_id=$1 AND slot='file-pipeline' AND active=true AND generation=$2 AND kind LIKE 'file-step.%' AND state NOT IN ('succeeded','running') AND ($3=0 OR (input#>>'{name}')!='extract')",['file:'+id,(await this.configuration(id,'pipeline')).fingerprint,Number(stage==='diarize')]))await this.engine.retry(String(row.id),true);
     const prior=await asyncFind((await this.engine.list({operationId:'file:'+id,kind:stage==='summary'?'files.summary':'files.pipeline',limit:100})).items,async step=>await this.validStep(step,stage==='summary'?'summary':'pipeline'));if(prior&&!intentChanged)await this.engine.retry(prior.id,true);
@@ -813,7 +816,7 @@ export class FileProcessing {
       const task=await tasks.create({operationId:'file-reprocess:'+token+':'+ids.length,kind:'file-reprocess',requestId:'file-reprocess:'+token,input:{scope:preview.scope,ids,revision:preview.revision},evidenceDependencies:dependencies},current);
       for(const item of preview.items){
         if(this.options.modelAuthority&&!this.options.modelAuthority.ownerIntent?.(item.id))throw new StoreError('Explicit model processing intent is required',409);
-        const queued=await this.retry(item.id,'transcribe',!await this.imageControl?.owns(item.id));
+        const queued=await this.retry(item.id,'transcribe',!await this.imageControl?.owns(item.id),false,undefined,item.requiresOriginal);
         if(!queued.queued)throw new StoreError('Selected file cannot be processed',409);
         if(item.requiresOriginal&&(await db.run("UPDATE pipeline_work_queue SET revision='blocked',metadata_json=metadata_json||jsonb_build_object('error','snapshot_input_expired'),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(item.id)])).changes)await recordUpsertChange(db,item.id);
       }

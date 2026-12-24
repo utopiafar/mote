@@ -94,11 +94,11 @@ export class FileStore {
     return {id,captureId:id,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,
       objectId:input.item.layer==='original'?input.sha256??null:null,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate};
   }
-  private async committed(input:FileRevision){
+  private async committed(input:FileRevision,metadataOnly=false){
     const prior=await this.prior(input.sourceId,input.item.externalId,input.item.revision);
     if(!prior)return;
     if(!isDeepStrictEqual(JSON.parse(prior.manifest),JSON.parse(JSON.stringify(input))))throw new StoreError('Revision content conflicts',409);
-    if(!await this.needsSnapshotInput(prior))return this.ack(input,prior.capture_id,true);
+    if(metadataOnly||!await this.needsSnapshotInput(prior))return this.ack(input,prior.capture_id,true);
   }
 
   async manifestBatch(raw:unknown,authorize:Authorize,admitUpload?:()=>void){
@@ -138,11 +138,20 @@ export class FileStore {
       const scope=await this.allowed(input,authorize);
       const ack=await this.committed(input);
       if(ack)return {uploadId:ack.id,partBytes:FILE_PART_BYTES,parts:[],nextPart:null,ack};
-      const existing=await tx.get<{id:string}>(`SELECT id FROM file_uploads WHERE state='uploading' AND source_id=$1
-        AND external_id=$2 AND metadata_json->'manifest'=$3::jsonb AND metadata_json->>'scope'=$4`,
-        [input.sourceId,input.item.externalId,input,String(scope)]);
-      if(existing)return this.upload(existing.id,authorize);
+      const existing=await tx.get<{id:string;state:string}>(`SELECT id,state FROM file_uploads
+        WHERE source_id=$1 AND external_id=$2 AND metadata_json->'manifest'=$3::jsonb AND metadata_json->>'scope'=$4
+          AND (state='uploading' OR state='committed' AND $5) AND (expires_at IS NULL OR expires_at>now())
+        ORDER BY state='uploading' DESC,created_at DESC LIMIT 1 FOR UPDATE`,
+        [input.sourceId,input.item.externalId,input,String(scope),input.item.layer==='snapshot']);
+      if(existing?.state==='uploading')return this.upload(existing.id,authorize);
       if(input.sizeBytes>FILE_PART_BYTES)await admitUpload?.();
+      if(existing){
+        // Reopen only this exact manifest and grant. A completed transport
+        // has no parts on disk, so its old receipts cannot authorize resupply.
+        await tx.run('DELETE FROM file_parts WHERE upload_id=$1',[existing.id]);
+        await tx.run(`UPDATE file_uploads SET state='uploading',metadata_json=metadata_json-'ack',updated_at=now() WHERE id=$1`,[existing.id]);
+        return this.upload(existing.id,authorize);
+      }
       const id=randomUUID();
       await tx.run(`INSERT INTO file_uploads(id,source_id,external_id,mime,bytes,expected_hash,state,metadata_json)
         VALUES($1,$2,$3,$4,$5,$6,'uploading',$7)`,
@@ -281,7 +290,7 @@ export class FileStore {
   private async publish(tx:PgTransaction,input:FileRevision,authorize:Authorize,verified:boolean,onCommit?:(id:string)=>unknown){
     const scope=await this.allowed(input,authorize);
     const {sourceId,item}=input,{externalId,revision}=item;
-    const ack=await this.committed(input);
+    const ack=await this.committed(input,!verified);
     if(ack)return ack;
     if(input.sha256){
       if(!verified)throw new StoreError('Original bytes require an upload commit');
@@ -353,9 +362,9 @@ export class FileStore {
     if(input.item.layer!=='snapshot'||!input.sha256||(await this.sources.getItem(v.source_id,v.external_id))?.revision!==v.revision)return false;
     return !!await this.store.db.get(`SELECT 1 FROM pipeline_work_queue j WHERE j.id=$1 AND j.revision NOT IN ('succeeded','cancelled')
       AND NOT EXISTS(SELECT FROM file_control_state WHERE id=$2)
-      AND NOT EXISTS(SELECT FROM pipeline_work_queue s JOIN item_outputs a ON a.id=s.metadata_json->>'artifact_id'
+      AND (j.metadata_json->>'error'='snapshot_input_expired' OR NOT EXISTS(SELECT FROM pipeline_work_queue s JOIN item_outputs a ON a.id=s.metadata_json->>'artifact_id'
         WHERE s.id=$3 AND s.content_text='succeeded' AND a.content_text=j.metadata_json->>'config_revision'
-          AND a.metadata_json->>'snapshot'='true')`,[fileJobId(v.capture_id),'fsi:'+v.capture_id,'fstp:'+v.capture_id+':extract']);
+          AND a.metadata_json->>'snapshot'='true'))`,[fileJobId(v.capture_id),'fsi:'+v.capture_id,'fstp:'+v.capture_id+':extract']);
   }
   async version(id:string){
     const v=await this.store.db.get<Version>(`SELECT ${FV_COLS} FROM file_control_state v WHERE v.id=$1 AND v.kind='file_version'`,[fileVersionId(id)]);
@@ -727,11 +736,17 @@ export class FileStore {
     return {items};
   }
   async beginSnapshotRecovery(id:string,authorize:Authorize,admitUpload?:()=>void){
-    const v=await this.version(id),manifest=JSON.parse(v.manifest) as FileRevision;
-    await authorize(v.source_id);
-    if((await this.sources.getSource(v.source_id)).retention!=='snapshot'||!await this.needsSnapshotInput(v))
-      throw new StoreError('Snapshot input recovery is not current or authorized',409);
-    return this.begin(manifest,authorize,admitUpload);
+    return this.store.db.transaction(async()=>{
+      const v=await this.version(id),manifest=JSON.parse(v.manifest) as FileRevision;
+      await authorize(v.source_id);
+      // A worker can complete or cancel between discovery and this request.
+      // Only the live snapshot head may return its existing admission receipt.
+      const source=await this.sources.getSource(v.source_id,true);
+      if(!source.enabled||source.retention!=='snapshot'||manifest.item.layer!=='snapshot'||
+        (await this.sources.getItem(v.source_id,v.external_id))?.captureId!==id)
+        throw new StoreError('Snapshot input recovery is not current or authorized',409);
+      return this.begin(manifest,authorize,admitUpload);
+    });
   }
   async releaseSnapshotInput(id:string){
     await this.store.db.transaction(async tx=>{
