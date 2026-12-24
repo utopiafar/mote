@@ -450,6 +450,19 @@ export class BackgroundModelAuthorization {
     if(!id||!work)throw pending();
     await this.assert(work);this.bindStep(childId,id);
   }
+  async bindImportPhase(step:ExecutionStep,ownerRetry:boolean){
+    if(!this.ownerIntent(step.operationId))return;
+    if(!['imports.prepare','imports.commit'].includes(step.kind)||step.kind!=='imports.'+step.input.phase||
+       step.operationId!=='import:'+step.input.jobId)throw new StoreError('Invalid import authority',409);
+    await this.store.db.transaction(async tx=>{
+      if(!await this.stepAuthority(step.id))await this.bindCurrentStep(step);
+      else if(ownerRetry)await this.renewOwnerRetryAuthority(step);
+      const result=await tx.run(`UPDATE jobs SET payload_json=coalesce(payload_json,'{}'::jsonb)
+        ||jsonb_build_object('ownerOperationId',operation_id) WHERE id=$1 AND operation_id=$2 AND kind=$3`,
+        [step.id,step.operationId,step.kind]);
+      if(result.changes!==1)throw new StoreError('Import phase is no longer available',409);
+    });
+  }
   async bindCurrentStep(step:ExecutionStep){return await this.store.db.transaction(async ()=>await this.captureStep(step));}
   private async markMemoryOwnerRetry(operationId:string){
     if(!operationId.startsWith('memory:'))return;

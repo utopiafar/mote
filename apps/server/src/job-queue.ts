@@ -365,6 +365,20 @@ export class JobQueue {
   }
  }
 
+ async failedSemanticWork(operationId:string){
+  type Work={processor?:string;config?:{artifactId?:string;modelFingerprint?:string};artifactInputs?:{id:string;revision:string}[]};
+  return this.store.db.all<{id:string;job:Work}>(`SELECT id,payload_json AS job FROM jobs
+    WHERE kind='context-dag.semantic' AND payload_json IS NOT NULL AND state IN ('failed','blocked')
+      AND (operation_id=$1 OR ancestors_json @> jsonb_build_array(jsonb_build_object('op',$1::text)))`,[operationId]);
+ }
+
+ async retryableMemorySteps(operationId:string){
+  const rows=await this.store.db.all<Row>(`SELECT * FROM jobs WHERE operation_id=$1 AND
+    (kind='memory.batch' OR kind='memory.phase' OR kind LIKE 'memory.phase.%' OR kind='memory.input')
+    AND state IN ('waiting','blocked','failed')`,[operationId]);
+  return rows.map(view);
+ }
+
  async list(args:{operationId?:string;kind?:string;state?:ExecutionState;cursor?:number;limit?:number}={}){
   const limit=Math.max(1,Math.min(args.limit??50,100));
   const p=new PgParams(),where:string[]=[];

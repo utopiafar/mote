@@ -1403,6 +1403,20 @@ export class MemoryPipeline {
         AND e.state IN ('waiting','running') ORDER BY e.available_at LIMIT 1`,[batchId,jobId,batchId,modelFingerprint]);
   }
   /** HTTP authority renewal and batch re-entry use the same model selection rules. */
+  async retryCandidates(includeModelWait:boolean){
+    return this.store.db.all<{id:string;hasInputPlan:boolean}>(`
+      SELECT j.id, EXISTS (
+        SELECT 1 FROM memory_input_plans p JOIN jobs step ON step.id=p.id
+        WHERE p.job_id=j.id AND p.json->>'batchIds' IS NULL AND step.state IN ('waiting','blocked','failed')
+      ) AS "hasInputPlan" FROM memory_jobs j
+      WHERE j.status='failed'
+        OR (j.status IN ('completed','queued') AND EXISTS (
+          SELECT 1 FROM memory_batches b WHERE b.job_id=j.id AND b.status='failed'
+        ))
+        OR ($1 AND j.status='waiting_for_model')
+      ORDER BY COALESCE((j.json->>'updatedAt')::timestamptz,j.created_at) DESC, j.id ASC`,[includeModelWait]);
+  }
+
   async retrySelectsModel(job:MemoryJob,batch:MemoryBatch,provider:ModelConfiguration['provider'],quotaOnly=false){
     if(batch.status==='failed')return !quotaOnly&&batch.errorCode!=='memory_context_required';
     if(batch.status!=='pending')return false;

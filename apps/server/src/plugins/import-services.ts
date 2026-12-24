@@ -82,14 +82,7 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       if(phase!=='created')throw unavailable();
       uploads=new ImportUploads(store,archivedFiles);
       imports=new ImportStore(store,archivedFiles,sources,{executor,intake:processing.runtime.intake,fileStore:files,
-        bindPhaseAuthority:async(step,ownerRetry)=>{
-          if(!modelAuthorization.ownerIntent(step.operationId))return;
-          if(!await modelAuthorization.stepAuthority(step.id))await modelAuthorization.bindCurrentStep(step);
-          else if(ownerRetry)await modelAuthorization.renewOwnerRetryAuthority(step);
-          await store.db.run(`UPDATE jobs SET payload_json=coalesce(payload_json,'{}'::jsonb)
-            ||jsonb_build_object('ownerOperationId',operation_id) WHERE id=$1 AND operation_id=$2 AND kind=$3`,
-            [step.id,step.operationId,step.kind]);
-        },
+        bindPhaseAuthority:(step,ownerRetry)=>modelAuthorization.bindImportPhase(step,ownerRetry),
         prepare:dependencies.prepareImport??(input=>importHost.prepare(input)),
         onImported:async()=>({}),
       });
@@ -151,10 +144,9 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
       if(phase==='active')return;
       if(!imports||phase!=='prepared'&&phase!=='stopped')throw unavailable();
       if(phase==='stopped')await imports.resume();
-      const queued=await store.db.all<{id:string}>(`SELECT substr(key,12) AS id FROM runtime_state
-        WHERE starts_with(key,'import_job:') AND value::jsonb->>'status'='queued'`);
+      const queued=await imports.queuedIds();
       phase='active';
-      for(const row of queued)launchImport(row.id,()=>imports!.prepare(row.id));
+      for(const id of queued)launchImport(id,()=>imports!.prepare(id));
     },
     quiesce(_reason?:StopReason){if(phase==='active')phase='quiescing';},
     async stop(_reason?:StopReason){

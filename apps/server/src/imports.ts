@@ -173,6 +173,12 @@ export class ImportStore {
     return {items,counts};
   }
   async get(id:string):Promise<ImportJob>{await this.ready;return await this.public(await this.load(id));}
+  async queuedIds(){
+    await this.ready;
+    const queued=await this.store.db.all<{id:string}>(`SELECT substr(key,12) AS id FROM runtime_state
+      WHERE starts_with(key,'import_job:') AND value::jsonb->>'status'='queued'`);
+    return queued.map(row=>row.id);
+  }
   async list():Promise<ImportJob[]>{await this.ready;return await asyncMap((await this.store.db.all("SELECT value AS json FROM runtime_state WHERE starts_with(key,'import_job:') ORDER BY value::jsonb->>'createdAt' DESC LIMIT 100") as {json:string}[]),async r=>await this.public(JSON.parse(r.json)));}
   private async createdRequest(requestId:string,fingerprint:string):Promise<ImportJob|undefined> {
     const receipt=await this.store.db.get('SELECT fingerprint,job_id FROM import_create_requests WHERE request_id=$1',[requestId]) as {fingerprint:string;job_id:string}|undefined;

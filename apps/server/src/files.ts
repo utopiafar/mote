@@ -409,6 +409,15 @@ export class FileStore {
     return `c.id,c.item_id capture_id,c.artifact_id,c.start_offset start_ms,c.end_offset end_ms,
       ${metadataOnly?"''":'c.content_text'} AS text,coalesce((c.metadata_json->'metadata')::text,'{}') AS metadata`;
   }
+  async memoryFileHeads(ids:readonly string[]){
+    const rows=await this.store.db.all<{id:string;current:boolean}>(`
+      SELECT v.item_id AS id, EXISTS(SELECT 1 FROM file_control_state h
+        WHERE h.item_id=v.item_id AND h.kind='file_head') AS current
+      FROM file_control_state v WHERE v.kind='file_version' AND v.item_id=ANY($1)`,[ids]);
+    const indexed=new Set((await this.store.evidenceMetadata(rows.map(row=>row.id)))
+      .filter(row=>row.provenance?.document?.fileIndex?.mode==='index').map(row=>row.id));
+    return new Map(rows.filter(row=>!indexed.has(row.id)).map(row=>[row.id,row.current]));
+  }
   async currentEvidenceIds(ids:readonly string[],allowPaused=false){
     const rows=await this.store.db.all<{id:string}>(`SELECT c.id ${this.chunkScope({},new PgParams(),allowPaused)} AND c.id=ANY($1)`,[ids],
       allowPaused?'archive_chunk_ids':'current_chunk_ids');

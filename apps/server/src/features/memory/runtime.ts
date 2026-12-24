@@ -59,16 +59,13 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
           // checkpoint; unrelated jobs retain their terminal receipts.
           if(child.status==='failed'&&child.importJobId==='lifecycle:'+window.id){const accepted=await pipeline.acceptRetry(child.id,true);void accepted.completion.catch(()=>{});}
         }
-        const rows=await dependencies.store.db.all<{id:string;json:string}>(`SELECT id,payload_json::text AS json FROM jobs
-          WHERE kind='context-dag.semantic' AND payload_json IS NOT NULL AND state IN ('failed','blocked')
-            AND (operation_id=$1 OR ancestors_json @> jsonb_build_array(jsonb_build_object('op',$1::text)))`,['workflow:lifecycle:'+window.id]);
+        const rows=await pipeline.engine.failedSemanticWork('workflow:lifecycle:'+window.id);
         if(!rows.length)return;
         const selected=dependencies.modelSettings.select('memory'),fingerprint=modelConfiguration(selected.id,selected.settings,dependencies.modelSettings.view().revision).fingerprint,inputs=new Set(window.ids);
-        for(const row of rows){
-          const job=JSON.parse(row.json) as {processor?:string;config?:{artifactId?:string;modelFingerprint?:string};artifactInputs?:{id:string;revision:string}[]};
+        for(const {id,job} of rows){
           const artifactId=job.config?.artifactId,source=job.artifactInputs?.[0];
           if(job.processor!=='mote.segment-understanding'||!artifactId||!inputs.has(artifactId)||job.config?.modelFingerprint!==fingerprint||!source||source.id!==artifactId||await dependencies.store.archive.revision(source.id)!==source.revision)continue;
-          await pipeline.engine.retry(row.id,true);
+          await pipeline.engine.retry(id,true);
         }
       });
       void lifecycle.tick().catch(()=>{});return reply.code(202).send(result);
@@ -116,10 +113,11 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       // Typed originals have their text in separately archived transcript chunks.
       // Expand their preferred artifacts deterministically before creating batches.
       const expanded=new Set<string>();
+      const heads=await dependencies.files.memoryFileHeads(ids);
       for(const id of ids){
-        if(await dependencies.store.db.get("SELECT 1 FROM file_control_state WHERE id='fv:'||$1 AND kind='file_version'",[id])&&(await dependencies.store.evidence([id]))[0]?.provenance?.document?.fileIndex?.mode!=='index'){
-          if(!await dependencies.store.db.get("SELECT 1 FROM file_control_state WHERE item_id=$1 AND kind='file_head'",[id]))throw new StoreError('Selected file revision is superseded',409);
-          for(let offset=0;;offset+=200){const chunks=await dependencies.files.chunks(id,offset,200);for(const chunk of chunks)if(await dependencies.files.isCurrentEvidence(chunk.id))expanded.add(chunk.id);if(expanded.size>20000)throw new StoreError('Choose a smaller range for memory extraction',413);if(chunks.length<200)break;}
+        if(heads.has(id)){
+          if(!heads.get(id))throw new StoreError('Selected file revision is superseded',409);
+          for(let offset=0;;offset+=200){const chunks=await dependencies.files.chunks(id,offset,200);const current=await dependencies.files.currentEvidenceIds(chunks.map(chunk=>chunk.id));for(const chunk of chunks)if(current.has(chunk.id))expanded.add(chunk.id);if(expanded.size>20000)throw new StoreError('Choose a smaller range for memory extraction',413);if(chunks.length<200)break;}
         }else expanded.add(id);
         if(expanded.size>20000)throw new StoreError('Choose a smaller range for memory extraction',413);
       }
@@ -142,9 +140,7 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       const id=job.id,operationId='memory:'+id,control=dependencies.modelAuthorizationHost.control;
       const batches=new Map(job.batches.map(batch=>[batch.id,batch]));
       return await control.manualCommand('owner-memory-retry:'+randomUUID(),[operationId],dependencies.availableModelConnections(),async ()=>{
-        for(const row of await dependencies.store.db.all("SELECT id FROM jobs WHERE operation_id=$1 AND (kind='memory.batch' OR kind='memory.phase' OR kind LIKE 'memory.phase.%' OR kind='memory.input') AND state IN ('waiting','blocked','failed')",[operationId])){
-          const step=await pipeline.engine.get(String(row.id));
-          if(!step)continue;
+        for(const step of await pipeline.engine.retryableMemorySteps(operationId)){
           const parent=step.kind==='memory.batch';
           const batch=batches.get(parent?step.id:String(step.input.batchId??''));
           if(options.batchId&&batch?.id!==options.batchId)continue;
@@ -169,31 +165,23 @@ export function registerMemoryRuntimeRoutes(app:FastifyInstance,dependencies:Mem
       }).strict().parse(req.body??{});
       const errorCodeSet=errorCodes?new Set(errorCodes):undefined;
       const includeModelWait=Boolean(errorCodeSet&&(errorCodeSet.has('configuration_changed')||errorCodeSet.has('model_unconfigured')));
-      const candidates=await dependencies.store.db.all<{id:string}>(
-        `SELECT j.id FROM memory_jobs j
-         WHERE j.status='failed'
-            OR (j.status IN ('completed','queued') AND EXISTS (
-              SELECT 1 FROM memory_batches b WHERE b.job_id=j.id AND b.status='failed'
-            ))
-            ${includeModelWait?"OR j.status='waiting_for_model'":''}
-         ORDER BY COALESCE((j.json->>'updatedAt')::timestamptz,j.created_at) DESC, j.id ASC`,
-      );
+      const candidates=await pipeline.retryCandidates(includeModelWait);
       const jobIds:string[]=[];
       const skippedReasons:Record<string,number>={};
       let skipped=0;
       const recordSkip=(reason:string)=>{skipped++;skippedReasons[reason]=(skippedReasons[reason]??0)+1;};
-      const hasInputPlan=async (id:string)=>await dependencies.store.db.get(
-        "SELECT 1 FROM memory_input_plans p JOIN jobs j ON j.id=p.id WHERE p.job_id=$1 AND p.json->>'batchIds' IS NULL AND j.state IN ('waiting','blocked','failed') LIMIT 1",[id],
-      );
       for(const candidate of candidates){
         if(jobIds.length>=limit)break;
         // Yield between candidate inspections so bulk retries never starve HTTP requests.
         await yieldTurn();
         let job:Awaited<ReturnType<MemoryPipeline['get']>>;
-        try{job=await pipeline.get(candidate.id);}catch{continue;}
+        try{job=await pipeline.get(candidate.id);}catch(error){
+          if(error instanceof StoreError&&error.statusCode===404)continue;
+          throw error;
+        }
         const failedBatches=job.batches.filter(batch=>batch.status==='failed');
         const retryableBatches=failedBatches.filter(batch=>batch.errorCode!=='memory_context_required');
-        const hasRetryableInputPlan=Boolean(await hasInputPlan(job.id));
+        const hasRetryableInputPlan=candidate.hasInputPlan;
         const isRetryableModelWait=Boolean(
           includeModelWait&&job.status==='waiting_for_model'&&job.errorCode&&errorCodeSet!.has(job.errorCode)&&
           job.batches.some(batch=>batch.status==='pending'||batch.status==='failed'),
