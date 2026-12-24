@@ -12,7 +12,7 @@ import {retireOwnerQuestionsForAssistantTaskOperations} from './owner-questions-
  * A stale task cannot be resumed by a late worker or an idempotent retry. */
 export function retireTaskRecordsSql(selection:string){
   return `UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,
-    updated_at=now() WHERE state!='stale' AND id IN (${selection});`;
+    updated_at=now() WHERE (state!='stale' OR input_json IS NOT NULL OR result_json IS NOT NULL) AND id IN (${selection});`;
 }
 
 /** Non-destructive updates retire only active/uncompleted tasks (and child batch
