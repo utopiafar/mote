@@ -31,12 +31,13 @@ export async function scopeRecords(store:Store,ids:readonly string[],fullProvena
 }
 
 export function withinEvidenceScope(record:CaptureRecord|ReleasedMemoryOriginal["record"],scope:Range={}) {
-  const p=record.provenance,coding=p?.document?.coding,eventTime=resolveCaptureEventTime('ocrText' in record?record:{
+  const p=record.provenance,coding=p?.document?.coding,basis=p?.document?.timeBasis;
+  const eventTime=resolveCaptureEventTime('ocrText' in record?record:{
     capturedAt:record.capturedAt,source:record.source,durationMs:record.durationMs,
     stateSeries:{samples:record.stateSeries?.samples.map(sample=>({at:sample.at??undefined}))},
     provenance:{
       calendar:p?.calendar?{start:p.calendar.start??undefined,end:p.calendar.end??undefined,allDay:p.calendar.allDay??undefined}:undefined,
-      document:{timeBasis:p?.document?.timeBasis??undefined,
+      document:{timeBasis:basis==null?undefined:basis==='occurred'||basis==='recorded'?basis:'unknown',
         occurredAt:p?.document?.occurredAt??undefined,recordedAt:p?.document?.recordedAt??undefined,inferredAt:p?.document?.inferredAt??undefined}
     }
   });
