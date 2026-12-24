@@ -862,6 +862,11 @@ export class JobQueue {
   options.signal.addEventListener('abort',abort,{once:true});
   try{
    await this.enqueue(options.operationId,kind,options.input,{id:options.id,generation:options.generation,optional:options.optional,initial:{state:options.cached?'succeeded':'waiting',attempts:options.initialAttempts??0,availableAt:0}});
+   // Cancellation can arrive before the enqueue transaction becomes visible.
+   if(options.signal.aborted){
+    if(!this.stopping&&options.signal.reason!==interrupted)await this.cancel(options.id);
+    options.signal.throwIfAborted();
+   }
    const current=(await this.get(options.id))!;
    if(current.state==='succeeded'&&options.missingDurableResultCode&&await options.read()===undefined)throw new ExecutionFailure('permanent',options.missingDurableResultCode);
    if(current.state==='blocked'||current.state==='succeeded'&&await options.read()===undefined||current.state==='superseded'&&(current.error==='superseded'||current.error==='orphaned'))await this.retry(options.id,false);

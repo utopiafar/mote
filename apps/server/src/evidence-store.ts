@@ -581,7 +581,10 @@ export class EvidenceStore {
     await this.db.run("UPDATE items SET index_status='text_ready',index_error=NULL WHERE id=$1 AND index_status='pending' AND deleted_at IS NULL",[id]);
   }
   async indexFailed(id:string,error:string){
-    await this.db.run("UPDATE items SET index_status='failed',index_error=$2,attempts=attempts+1 WHERE id=$1 AND deleted_at IS NULL",[id,error.slice(0,500)]);
+    // A queue completion and a caller draining the same step may both
+    // project its failure. An explicit retry resets the status to pending.
+    await this.db.run(`UPDATE items SET index_status='failed',index_error=$2,attempts=attempts+1
+      WHERE id=$1 AND deleted_at IS NULL AND (index_status,index_error) IS DISTINCT FROM ('failed',$2::text)`,[id,error.slice(0,500)]);
   }
   retryIndex(){
     return this.db.transaction(async tx=>{

@@ -29,6 +29,8 @@ class EmbeddingError extends ProviderFailure {
   }
 }
 
+type EmbeddingReceipt={finish:(usage?:TokenUsage,failed?:boolean)=>void|Promise<void>};
+
 export class Indexer {
   private current?:Promise<void>;
   private draining?:{requestId:string;stepIds:Set<string>};
@@ -36,7 +38,7 @@ export class Indexer {
   private abort=new AbortController();
   private readonly fileEmbeddingConfiguration=()=>({configured:this.configured,model:this.embedding.model});
   readonly engine:ExecutionEngine;private owned:boolean;private unregister:(()=>Promise<void>)[]=[];private closePromise?:Promise<void>;private requests=new Set<Promise<unknown>>();
-  constructor(private store:Store,private embedding:Readonly<ModelDomain['embedding']>,private diagnostics?:ServerDiagnostics,private files?:FileStore,private admission?:(input:{bytes:number;operationId?:string})=>{finish:(usage?:TokenUsage,failed?:boolean)=>void},private options:{executor?:ExecutionEngine;operationId?:()=>string|undefined;authorize?:<T>(evidenceId:string,signal:AbortSignal,task:(signal:AbortSignal)=>Promise<T>)=>Promise<T>;assertModel?:()=>void;targetDimensions?:number}={}) {
+  constructor(private store:Store,private embedding:Readonly<ModelDomain['embedding']>,private diagnostics?:ServerDiagnostics,private files?:FileStore,private admission?:(input:{bytes:number;operationId?:string})=>EmbeddingReceipt|Promise<EmbeddingReceipt>,private options:{executor?:ExecutionEngine;operationId?:()=>string|undefined;authorize?:<T>(evidenceId:string,signal:AbortSignal,task:(signal:AbortSignal)=>Promise<T>)=>Promise<T>;assertModel?:()=>void|Promise<void>;targetDimensions?:number}={}) {
     this.engine=options.executor??new ExecutionEngine(store);this.owned=!options.executor;
     if(files)files.embeddingConfiguration=this.fileEmbeddingConfiguration;
     for(const kind of ['capture','file'] as const)this.unregister.push(this.engine.register({kind:'embedding.'+kind,pool:'embedding',concurrency:()=>2,policy:EXECUTION_POLICIES.modelCall,timeoutMs:300000,
@@ -131,9 +133,9 @@ export class Indexer {
   private queryInput(text:string){return /qwen3-embedding/i.test(this.embedding.model)?`${QWEN3_QUERY_INSTRUCTION}${text}`:text;}
   private async performEmbedding(text:string,timeoutMs:number,signal:AbortSignal,operationId:string):Promise<number[]>{
     const task=async()=>{
-    this.options.assertModel?.();
-    const receipt=this.admission?.({bytes:Buffer.byteLength(text.slice(0,EMBEDDING_INPUT_CODE_UNITS)),operationId});
-    try{const result=await this.requestEmbedding(text,timeoutMs,signal);this.options.assertModel?.();await receipt?.finish(result.usage);return this.options.targetDimensions===undefined?result.vector:shapeVector(result.vector,this.options.targetDimensions);}catch(error){await receipt?.finish(undefined,true);throw error;}
+    await this.options.assertModel?.();
+    const receipt=await this.admission?.({bytes:Buffer.byteLength(text.slice(0,EMBEDDING_INPUT_CODE_UNITS)),operationId});
+    try{const result=await this.requestEmbedding(text,timeoutMs,signal);await this.options.assertModel?.();await receipt?.finish(result.usage);return this.options.targetDimensions===undefined?result.vector:shapeVector(result.vector,this.options.targetDimensions);}catch(error){await receipt?.finish(undefined,true);throw error;}
     };
     return this.diagnostics?this.diagnostics.measure('index','embedding',task,()=>({count:1})):task();
   }
@@ -209,7 +211,7 @@ export class Indexer {
         const key=this.modelFingerprint()+"\n"+args.query,cached=this.queryCache.get(key);
         const ownerOperation=args[ownerQueryOperation],fresh=cached&&Date.now()-cached.at<60000;
         // A cached owner query cannot confer model authority on other callers.
-        if(fresh&&!ownerOperation)this.options.assertModel?.();
+        if(fresh&&!ownerOperation)await this.options.assertModel?.();
         const vector=fresh?cached.vector:await this.embed(args.query,1200,signal,ownerOperation);
         if(!cached||cached.vector!==vector){if(this.queryCache.size>=128)this.queryCache.delete(this.queryCache.keys().next().value!);this.queryCache.set(key,{at:Date.now(),vector});}
         const captureQuery=this.store.vectorQuery(this.embedding.model,args),fileQuery=this.files?.vectorQuery(this.embedding.model,args);
