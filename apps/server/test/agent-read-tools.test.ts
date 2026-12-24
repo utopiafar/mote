@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
@@ -84,13 +85,13 @@ test('the formal evidence factory feeds the actual Host sender and owner stop re
   const {ServerDiagnostics}=await import('../src/diagnostics.js'),{createEvidenceReaderForAssembly}=await import('../src/evidence-reader.js');
   const {startBridge}=await import('../../../packages/agent/dist/bridge.js'),{pinContextTools}=await import('../../../packages/agent/dist/tool-contributions.js');
   const {hostFixture}=await import('../../../packages/agent/test/fixtures/read-pack-host.mjs');
-  const directory=mkdtempSync(join(tmpdir(),'mote-a08-factory-')),store=new Store(directory),sources=new SourceStore(store),materials=new MaterialStore(store),diagnostics=new ServerDiagnostics({directory:directory+'/logs',enabled:false}),root=new Context();
+  const directory=mkdtempSync(join(tmpdir(),'mote-a08-factory-')),store=await openTestStore(directory),sources=new SourceStore(store),materials=new MaterialStore(store),diagnostics=new ServerDiagnostics({directory:directory+'/logs',enabled:false}),root=new Context();
   const bridges:Awaited<ReturnType<typeof startBridge>>[]=[];
-  await diagnostics.init();t.after(async()=>{for(const bridge of bridges)try{await bridge.close();}catch(error){if((error as {code?:string}).code!=='ERR_SERVER_NOT_RUNNING')throw error;}await root.fiber.dispose();await diagnostics.close();store.close();rmSync(directory,{recursive:true,force:true});assert.equal(existsSync(directory),false);});
+  await diagnostics.init();t.after(async()=>{for(const bridge of bridges)try{await bridge.close();}catch(error){if((error as {code?:string}).code!=='ERR_SERVER_NOT_RUNNING')throw error;}await root.fiber.dispose();await diagnostics.close();await store.close();rmSync(directory,{recursive:true,force:true});assert.equal(existsSync(directory),false);});
   const deferred=()=>{let resolve!:()=>void;const promise=new Promise<void>(done=>{resolve=done;});return {promise,resolve};},completed=()=>({terminal:{kind:'completed' as const},candidate:{text:JSON.stringify({answer:'Generated factory answer',citationIds:[]})}});
   const id=randomUUID(),text='Generated scoped original 😀';await store.ingest({id,deviceId:'generated',deviceName:'Generated device',platform:'import',source:'note',capturedAt:'2026-11-01T01:00:00.000Z',durationMs:0,ocrText:text});
-  let material=materials.publish({id:materialId('generated','item'),kind:'mote.note',schemaVersion:1,title:'Generated material',origin:{sourceId:'generated',externalId:'item',deviceId:'generated'},blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:[id]}],members:[{id,kind:'capture',ref:'capture:'+id}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  material=materials.declareContext(material.id,material.revision,{id:randomUUID(),question:'Generated private question',answer:'PRIVATE OWNER PROSE'});
+  let material=await materials.publish({id:materialId('generated','item'),kind:'mote.note',schemaVersion:1,title:'Generated material',origin:{sourceId:'generated',externalId:'item',deviceId:'generated'},blocks:[{id:'body',kind:'text',format:'plain',text,memberIds:[id]}],members:[{id,kind:'capture',ref:'capture:'+id}],coverage:{state:'complete'},fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
+  material=await materials.declareContext(material.id,material.revision,{id:randomUUID(),question:'Generated private question',answer:'PRIVATE OWNER PROSE'});
   let factory!:ReturnType<typeof createEvidenceReaderForAssembly>,features!:Awaited<ReturnType<typeof installAgentReadTools>>;
   const owner=root.plugin(async(ctx:Context)=>{factory=createEvidenceReaderForAssembly({store,sources,materials});ctx.effect(()=>()=>factory.dispose());features=await installAgentReadTools(ctx,factory.agent({diagnostics}));});await owner;
   const input=pinContextTools({question:'Generated factory read',deviceId:'generated',hostContextToolMode:'all-native'},features.reader),bridge=await startBridge(features.reader,input);bridges.push(bridge);
@@ -102,5 +103,5 @@ test('the formal evidence factory feeds the actual Host sender and owner stop re
   const nextInput=pinContextTools({question:'Generated stopped factory',hostContextToolMode:'all-native'},features.reader),next=await startBridge(features.reader,nextInput);bridges.push(next);const waiting=deferred(),late=deferred();
   const stopped=await hostFixture(next,nextInput,async(host,attempt)=>{await host.tools.deliver(attempt,{callId:'late',name:'material_catalog',arguments:{}},async()=>{waiting.resolve();await late.promise;});return completed();});
   const stopping=stopped.execute(),refused=assert.rejects(stopping);await Promise.race([waiting.promise,refused.then(()=>{throw Error('Premature Host failure');})]);assert.deepEqual(next.evidenceDependencies.ids,[]);await owner.dispose();late.resolve();await refused;
-  assert.equal(factory.disposed,true);assert.equal(next.records.size,0);assert.deepEqual(next.evidenceDependencies.ids,[]);assert.equal((store.db.prepare('SELECT 1 AS ok').get() as {ok:number}).ok,1,'borrowed Store remains owned by the fixture');
+  assert.equal(factory.disposed,true);assert.equal(next.records.size,0);assert.deepEqual(next.evidenceDependencies.ids,[]);assert.equal((await store.db.get('SELECT 1 AS ok') as {ok:number}).ok,1,'borrowed Store remains owned by the fixture');
 });

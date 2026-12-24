@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -24,12 +25,12 @@ const layoutInput = (packageName: string): AppLayoutParseInput => ({packageName,
 
 async function fixture(t: import('node:test').TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'mote-agent-facts-'));
-  const store = new EvidenceStore(directory);
+  const store = await openTestStore(directory);
   const sources = new SourceStore(store);
   const diagnostics = new ServerDiagnostics({directory: directory + '/logs', enabled: false});
   await diagnostics.init();
   const root = new Context();
-  t.after(async () => { await root.fiber.dispose(); await diagnostics.close(); store.close(); rmSync(directory, {recursive: true, force: true}); });
+  t.after(async () => { await root.fiber.dispose(); await diagnostics.close(); await store.close(); rmSync(directory, {recursive: true, force: true}); });
 
   const insert = async (capturedAt: string, payload: Partial<CaptureInput>) => {
     const id = randomUUID();
@@ -44,7 +45,7 @@ async function fixture(t: import('node:test').TestContext) {
   };
   const structured = async (capturedAt: string, payload: Partial<CaptureInput>, fact: StructuredMobileFact, confidence = 0.95) => {
     const id = await insert(capturedAt, {ocrText: '合成结构化页面文本', ...payload});
-    publishMobileLayoutOutputs(store.db, id, layoutInput(fact.app), {matched: true, parserId: 'generated-fixture', parserVersion: '1', confidence, fact});
+    await publishMobileLayoutOutputs(store.db, id, layoutInput(fact.app), {matched: true, parserId: 'generated-fixture', parserVersion: '1', confidence, fact});
     return id;
   };
   const screen = (appId: string, appName: string) => ({source: 'screen' as const, appId, appName});
@@ -196,13 +197,13 @@ test('only delivered facts anchors expand screenshots in their own reader and ru
   await assert.rejects(stage('read_image', {id: receiptId, view: 'metadata'}), /image access for queries is off/i);
   for (denied of ['discover', 'expand'] as const) assert.deepEqual(await expand(), [], denied);
   denied = undefined;
-  store.db.prepare('UPDATE items SET privacy_excluded=1 WHERE id=?').run(receiptId);
+  await store.db.run('UPDATE items SET privacy_excluded=true WHERE id=$1', [receiptId]);
   assert.deepEqual(await expand(), []);
-  store.db.prepare('UPDATE items SET privacy_excluded=0,canonical_item_id=? WHERE id=?').run(ids.receiptId, receiptId);
+  await store.db.run('UPDATE items SET privacy_excluded=false,canonical_item_id=$1 WHERE id=$2', [ids.receiptId, receiptId]);
   assert.deepEqual(await expand(), []);
-  store.db.prepare('UPDATE items SET canonical_item_id=NULL WHERE id=?').run(receiptId);
+  await store.db.run('UPDATE items SET canonical_item_id=NULL WHERE id=$1', [receiptId]);
   assert.equal((await expand())[0]?.id, receiptId);
-  store.delete(receiptId);
+  await store.delete(receiptId);
   assert.deepEqual(await expand(), []);
 });
 

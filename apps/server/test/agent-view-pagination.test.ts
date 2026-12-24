@@ -11,11 +11,11 @@ import type {ConfigurationPlatformOptions} from '../src/config.js';
 test('owner Agent inspector reads long segments page by page through the scoped Agent guard',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-agent-pagination-'));
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-fixture-token',tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
- const node=await buildApp(config,{backgroundWorker:false});t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
+ const node=await buildApp(config,{backgroundWorker:false,deferBackgroundStart:true});t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const captureId=randomUUID(),deviceId='generated-device',at='2026-10-12T00:00:00.000Z';
  await node.store.ingest({id:captureId,deviceId,deviceName:'Generated device',platform:'import',source:'note',capturedAt:at,durationMs:0,appId:'generated.note',appName:'Generated note',ocrText:'Generated original evidence'});
  const text='A'.repeat(4000)+'B'.repeat(4000)+'C'.repeat(4000),id='a'.repeat(64),revision='b'.repeat(64);
- node.store.archive.save(id,id,revision,{kind:'segment',text,metadata:{complete:true}},[{id:captureId,fingerprint:node.store.archive.fingerprint(captureId)!}],'generated','1','generated');
+ await node.store.archive.save(id,id,revision,{kind:'segment',text,metadata:{complete:true}},[{id:captureId,fingerprint:(await node.store.archive.fingerprint(captureId))!}],'generated','1','generated');
  const ref=`artifact:${id}:${revision}`,url='/api/agent-view/segments?id='+encodeURIComponent(ref),headers={authorization:'Bearer '+config.privateCredential!.token};
  await setAgentView(node.app,headers);
  assert.equal((await node.app.inject(url)).statusCode,401);
@@ -30,7 +30,7 @@ test('owner Agent inspector reads long segments page by page through the scoped 
  assert.equal((await node.app.inject({url:url+'&length=4001',headers})).statusCode,400);
  const old=url.replace(encodeURIComponent(revision),encodeURIComponent('c'.repeat(64)));
  assert.deepEqual((await node.app.inject({url:old,headers})).json().items,[]);
- node.store.delete(captureId);assert.deepEqual((await node.app.inject({url,headers})).json().items,[]);
+ await node.store.delete(captureId);assert.deepEqual((await node.app.inject({url,headers})).json().items,[]);
  await node.diagnostics.configure({enabled:true,debug:false,traceEnabled:true,level:'info'});
  node.diagnostics.agentTrace({type:'context.assembled',runId:'generated-retained-run',payload:{generatedOnly:true,modelCalled:false}});
  const traceSeq=node.diagnostics.snapshot().lastSeq;
@@ -43,7 +43,7 @@ test('owner Agent inspector reads long segments page by page through the scoped 
 
 for(const endpoint of ['context/read','agent-view/evidence'] as const)test(endpoint+' returns resumable UTF-16 ranges without widening the request',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-utf16-')),token='generated-unicode-owner',id=randomUUID(),deviceId='generated-utf16';
- const node=await buildApp({path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory},server:{host:'127.0.0.1',port:0},models:{embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false});
+ const node=await buildApp({path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture-only'},initialDocument:{version:1,revision:0,storage:{dataDir:directory},server:{host:'127.0.0.1',port:0},models:{embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false,deferBackgroundStart:true});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const value='😀a🌱';
  await node.store.ingest({id,deviceId,deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-10-12T00:00:00.000Z',durationMs:0,ocrText:value});
@@ -72,7 +72,7 @@ test('run filter scans unrelated windows and resumes exactly at the byte budget'
  const directory=mkdtempSync(join(tmpdir(),'mote-run-pages-')),token=randomUUID(),headers={authorization:'Bearer '+token};
  const node=await buildApp({path:join(directory,'mote.yaml'),privateCredential:{token,tokenPath:'fixture'},initialDocument:{
   version:1,revision:0,storage:{dataDir:directory},server:{host:'127.0.0.1',port:0},
- }},{backgroundWorker:false});
+ }},{backgroundWorker:false,deferBackgroundStart:true});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await setAgentView(node.app,headers);
  await node.diagnostics.configure({enabled:true,debug:false,traceEnabled:true,level:'info'});

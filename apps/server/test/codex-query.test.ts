@@ -126,8 +126,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       await until(async () => { try { await access(dirname(event.home)); return false; } catch { return true; } }, `private runtime ${dirname(event.home)} to be removed`);
     }
   };
-  const completedTurns = () => node.store.db.prepare("SELECT count(*) n FROM conversation_turns WHERE json_extract(json,'$.result') IS NOT NULL").get()!.n;
-  const receipts = () => (node.store.db.prepare('SELECT json FROM model_usage ORDER BY created_at,id').all() as {json:string}[]).map(row => JSON.parse(row.json) as {id:string;status:string;operation:string});
+  const completedTurns = async () => (await node.store.db.get("SELECT count(*) n FROM conversation_turns WHERE (json#>>'{result}') IS NOT NULL"))!.n;
+  const receipts = async () => (await node.store.db.all('SELECT json::text AS json FROM model_usage ORDER BY created_at,id') as {json:string}[]).map(row => JSON.parse(row.json) as {id:string;status:string;operation:string});
   return {node, headers, setMode, start, wait, released, completedTurns, receipts, events};
 }
 
@@ -140,8 +140,8 @@ test('a refused Codex speed acknowledgement retains a fixed startup cause withou
   assert.equal(run.error.diagnostic.stage, 'startup');
   assert.equal(run.error.diagnostic.code, 'service_tier_mismatch');
   assert.deepEqual(f.events().map(event=>event.type), ['started']);
-  assert.equal(f.completedTurns(), 0);
-  assert.equal(f.receipts().length, 0);
+  assert.equal(await f.completedTurns(), 0);
+  assert.equal((await f.receipts()).length, 0);
   await f.released();
 });
 
@@ -157,11 +157,11 @@ test('authenticated HTTP selects Codex, reads generated evidence, and saves the 
   assert.equal(turn.result.answer, `Generated Codex HTTP answer [${record.id}]`);
   assert.deepEqual(turn.result.citations.map((citation: any) => citation.id), [record.id]);
   assert.ok(turn.result.evidenceDependencies.ids.includes(record.id));
-  assert.equal(f.completedTurns(), 1);
+  assert.equal(await f.completedTurns(), 1);
   const events = f.events();
   assert.deepEqual(events.map(event => event.type), ['started', 'turn', 'answer']);
   assert.equal(events.find(event => event.type === 'answer').id, record.id);
-  const receipts = f.receipts();
+  const receipts = await f.receipts();
   assert.equal(receipts.length, 1, 'one completed Codex run owns exactly one receipt');
   assert.equal(receipts[0].status, 'completed');
   assert.equal(receipts[0].operation, 'query');
@@ -193,8 +193,8 @@ test('selected HTTP queries satisfy Codex strict output schemas with or without 
       assert.equal(turn.result.draft.goal,'Generated metadata follow-up');
       assert.deepEqual(turn.result.draft.scope,{kind:'selection',evidenceIds,timeZone:'Asia/Shanghai'});
     }
-    assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,0,'a model response never starts an assistant task');
-    assert.equal(f.receipts().length,1,'a schema-valid response needs no repair or replay');
+    assert.equal((await f.node.store.db.get("SELECT count(*) n FROM task_records WHERE kind='assistant.task'"))!.n,0,'a model response never starts an assistant task');
+    assert.equal((await f.receipts()).length,1,'a schema-valid response needs no repair or replay');
     await f.released();
   });
 });
@@ -207,18 +207,18 @@ test('authenticated Codex cancellation commits no half answer and releases the c
   const cancelled = await f.node.app.inject({method: 'POST', url: '/api/query-runs/' + id + '/cancel', headers: f.headers});
   assert.equal(cancelled.statusCode, 200, cancelled.body);
   await f.wait(id, 'cancelled');
-  assert.equal(f.completedTurns(), 0);
-  assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM memories').get()!.n, 0);
+  assert.equal(await f.completedTurns(), 0);
+  assert.equal((await f.node.store.db.get('SELECT count(*) n FROM memories'))!.n, 0);
   await f.released();
-  const cancelledReceipts = f.receipts();
+  const cancelledReceipts = await f.receipts();
   assert.equal(cancelledReceipts.length, 1, 'one cancelled Codex run owns exactly one receipt');
   assert.equal(cancelledReceipts[0].status, 'failed');
   // A later authenticated query proves the session and tool queue were released.
   f.setMode('success');
   const next = await f.start();
   await f.wait(next, 'completed');
-  assert.equal(f.completedTurns(), 1);
-  const receipts = f.receipts();
+  assert.equal(await f.completedTurns(), 1);
+  const receipts = await f.receipts();
   assert.equal(receipts.length, 2);
   assert.equal(new Set(receipts.map(receipt => receipt.id)).size, 2, 'each Codex run keeps a unique receipt');
   assert.deepEqual(receipts.map(receipt => receipt.status), ['failed', 'completed']);
@@ -233,17 +233,17 @@ test('an App Server crash commits no half answer and a later authenticated Codex
   assert.ok(run.error?.code, JSON.stringify(run));
   assert.ok(f.events().some(event => event.type === 'crash'));
   assert.ok(!f.events().some(event => event.type === 'answer'));
-  assert.equal(f.completedTurns(), 0);
+  assert.equal(await f.completedTurns(), 0);
   await f.released();
-  const failedReceipts = f.receipts();
+  const failedReceipts = await f.receipts();
   assert.ok(failedReceipts.length >= 1, 'each failed Codex attempt owns a receipt');
   assert.ok(failedReceipts.every(receipt => receipt.status === 'failed'));
   assert.equal(new Set(failedReceipts.map(receipt => receipt.id)).size, failedReceipts.length, 'failed receipts stay unique');
   f.setMode('success');
   const next = await f.start();
   await f.wait(next, 'completed');
-  assert.equal(f.completedTurns(), 1);
-  const receipts = f.receipts();
+  assert.equal(await f.completedTurns(), 1);
+  const receipts = await f.receipts();
   assert.equal(new Set(receipts.map(receipt => receipt.id)).size, receipts.length, 'each Codex run keeps a unique receipt');
   assert.equal(receipts.filter(receipt => receipt.status === 'completed').length, 1);
   await f.released();

@@ -49,9 +49,9 @@ test('Gmail can stop and restart independently without losing its credentials, a
   assert.equal(callback.statusCode,200,callback.body);
   const sync=await node.app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers,payload:{}});
   assert.equal(sync.statusCode,200,sync.body);assert.equal(sync.json().imported,1);
-  const source=node.sources.listSources().find(value=>value.kind==='gmail')!;
-  const original=node.sources.getItem(source.id,'generated-mail:0')!;
-  const archive=node.archivedFiles.read(original.document!.fileId!);
+  const source=(await node.sources.listSources()).find(value=>value.kind==='gmail')!;
+  const original=(await node.sources.getItem(source.id,'generated-mail:0'))!;
+  const archive=await node.archivedFiles.read(original.document!.fileId!);
   const siblings=node.pluginCenter.connectorHost!.inventory().filter(value=>value.id!=='gmail'&&value.active).map(value=>value.id);
   holdHistory=true;
   const entered=new Promise<void>(resolve=>{historyEntered=resolve;}),aborted=new Promise<void>(resolve=>{historyAborted=resolve;});
@@ -66,8 +66,8 @@ test('Gmail can stop and restart independently without losing its credentials, a
   holdHistory=false;
   const pausedRequests=requests.length;
   assert.equal((await node.app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers,payload:{}})).statusCode,404);
-  assert.deepEqual(node.sources.getItem(source.id,'generated-mail:0'),original);
-  assert.deepEqual(node.archivedFiles.read(original.document!.fileId!),archive);
+  assert.deepEqual(await node.sources.getItem(source.id,'generated-mail:0'),original);
+  assert.deepEqual(await node.archivedFiles.read(original.document!.fileId!),archive);
   assert.deepEqual(node.pluginCenter.connectorHost!.inventory().filter(value=>value.active).map(value=>value.id),siblings);
   await node.app.close();node=await start();
   assert.equal((await read()).desired,null);assert.equal((await read()).observed,'stopped');
@@ -78,7 +78,7 @@ test('Gmail can stop and restart independently without losing its credentials, a
   assert.equal(status.json().gmail.connected,true,'re-enabling reuses the saved authorization');
   const resumed=await node.app.inject({method:'POST',url:'/api/connectors/gmail/sync',headers,payload:{}});
   assert.equal(resumed.statusCode,200,resumed.body);assert.equal(requests.at(-1),'history','sync continues from the saved checkpoint');
-  assert.deepEqual(node.sources.getItem(source.id,'generated-mail:0'),original);
+  assert.deepEqual(await node.sources.getItem(source.id,'generated-mail:0'),original);
   for(const connector of ['google-calendar','lark','feishu-recordings','dingtalk-recordings']){
     const siblingPath='/api/plugin-builds/'+encodeURIComponent('bundled:'+connector);
     const initial=(await node.app.inject({url:siblingPath,headers})).json<PluginBuildView>();

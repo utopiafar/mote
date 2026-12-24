@@ -97,19 +97,19 @@ test('normal buildApp rejects unauthenticated and unconfigured queries without p
   assert.equal((await node.app.inject({method:'POST',url:'/api/query',payload})).statusCode,401);
   const unavailable=await node.app.inject({method:'POST',url:'/api/query',headers:f.headers,payload});
   assert.equal(unavailable.statusCode,503,unavailable.body);
-  const history=new Conversations(node.store).list();
+  const history=await new Conversations(node.store).list();
   for(const summary of history.items){const conversation=(await node.app.inject({url:'/api/conversations/'+summary.id,headers:f.headers})).json();assert.ok(conversation.turns.every((turn:any)=>!turn.result),'failure records are allowed; successful empty answers are not');}
 });
 
 test('runtime adapter startup failure rolls back buildApp resources and never publishes a running app',async t=>{
   const f=profile(t,{model:settings.model,provider:'custom',protocol:'deepseek',baseUrl:settings.baseUrl,apiKey:settings.apiKey}),primary=Error('Generated private adapter startup failure');
   await assert.rejects(buildApp(f.config,{configService:f.configService,backgroundWorker:false,createModelAgent:async()=>{throw primary;}}));
-  const reopened=new Store(f.config.initialDocument!.storage.dataDir);
-  try{assert.equal(reopened.stats().captures,0);if(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_turns'").get())assert.equal(reopened.db.prepare("SELECT count(*) n FROM conversation_turns WHERE json_extract(json,'$.result') IS NOT NULL").get()!.n,0);}
-  finally{reopened.close();}
+  const reopened=await Store.open(f.config.initialDocument!.storage.dataDir,{databaseUrl:''});
+  try{assert.equal((await reopened.stats()).captures,0);assert.equal((await reopened.db.get("SELECT count(*) n FROM conversation_turns WHERE (json#>>'{result}') IS NOT NULL"))!.n,0);}
+  finally{await reopened.close();}
 });
 
-test('selected A06 journey: owner HTTP query traverses default Host and real DSH, then saves cited output and configuration receipts', {skip:!manual,timeout:60000},async t=>{
+test('selected A06 journey: owner HTTP query traverses default Host and in-process HTTP runtime, then saves cited output and configuration receipts', {skip:!manual,timeout:60000},async t=>{
   const id=randomUUID(),fixtureModel=`generated-startup-${id}`,original='Generated observatory release was approved on Sunday.',requests:any[]=[],children=new Map<number,string>(),privateRoots=new Set<string>();
   const provider=createServer(async(req,res)=>{
     let raw='';for await(const part of req)raw+=part;
@@ -148,9 +148,13 @@ test('selected A06 journey: owner HTTP query traverses default Host and real DSH
   assert.equal(turn.result.configuration.fingerprint,modelConfiguration(selected.id,selected.settings,models.view().revision).fingerprint);
   assert.equal(turn.result.modelSelection.profileId,selected.id);assert.equal(turn.result.modelSelection.model,fixtureModel);
   assert.equal(requests.length,3);assert.ok(JSON.stringify(requests[2]).includes(original),'the actual tool delivery reaches the following model request');
-  assert.ok(children.size>0,'actual DSH subprocess observed at model boundary');assert.ok(privateRoots.size>0,'actual private generated runtime observed');
+  // The HTTP adapter now runs in the host. Verify each request used this
+  // generated profile without spawning a CLI or staging its private settings.
+  assert.ok(requests.every(request=>request.model===fixtureModel));
+  assert.equal(children.size,0);
+  assert.equal(privateRoots.size,0);
   await node.app.close();
-  for(const pid of children.keys())assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
-  for(const root of privateRoots)assert.equal(existsSync(root),false,'private runtime removed after Host cleanup');
-  t.diagnostic(JSON.stringify({dshPids:[...children.keys()],privateRoots:[...privateRoots],requests:requests.length,runId,turnId:run.turnId}));
+  await assert.rejects(node.store.db.get('SELECT 1'),/closed|end/i);
+  assert.equal(requests.length,3);
+  t.diagnostic(JSON.stringify({requests:requests.length,runId,turnId:run.turnId}));
 });

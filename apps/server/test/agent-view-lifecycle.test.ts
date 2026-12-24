@@ -28,7 +28,7 @@ test('Agent View is optional, owner-only, hot-switchable and restored independen
   }});
   assert.equal(note.statusCode,201,note.body);
   await node.materialOrganizer.tick(100);
-  const material=node.materials.list({kind:'mote.note'}).items.find(value=>value.origin.externalId===id)!;
+  const material=(await node.materials.list({kind:'mote.note'})).items.find(value=>value.origin.externalId===id)!;
   assert.ok(material);
   const paths=[
     'catalog','materials','material-read?ref='+encodeURIComponent(material.ref),'memories',
@@ -36,7 +36,7 @@ test('Agent View is optional, owner-only, hot-switchable and restored independen
   ];
   const {invitation}=node.connections.invite({serverUrl:'https://generated.invalid',label:'Generated collector'},'collector');
   const collector=await node.connections.redeem({code:invitation.code,deviceId:'generated-collector',deviceName:'Generated collector',platform:'android'});
-  const projection=()=>readProjectionRevision(node.store.db,PLUGIN_BUILDS_REVISION);
+  const projection=async ()=>await readProjectionRevision(node.store.db,PLUGIN_BUILDS_REVISION);
   async function check(enabled:boolean){
     const builds=await get('/api/plugin-builds') as PluginBuildView[];
     const build=builds.find(row=>row.id===AGENT_VIEW_BUILD_ID)!;
@@ -72,17 +72,17 @@ test('Agent View is optional, owner-only, hot-switchable and restored independen
     for(const url of ['/api/health','/api/materials','/api/work-activity','/api/conversations/main','/api/memories','/api/connections','/api/connections/mcp/calendar'])await get(url);
   }
   await check(false);
-  const before=projection();
+  const before=await projection();
   await setAgentView(node.app,headers);
-  assert.ok(projection()>before);
+  assert.ok(await projection()>before);
   await check(true);
   await node.app.close();
   node=await boot();
   await check(true);
   await node.diagnostics.configure({enabled:true,debug:false,traceEnabled:true,level:'info'});
-  const restored=projection();
+  const restored=await projection();
   await setAgentView(node.app,headers,false);
-  assert.ok(projection()>restored);
+  assert.ok(await projection()>restored);
   await check(false);
   const runId=randomUUID();
   node.diagnostics.agentTrace({type:'run.started',runId,payload:{generated:true}});
