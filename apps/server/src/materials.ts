@@ -733,7 +733,7 @@ export class MaterialStore {
   async evidence(ids:string[],includeRetired=false,metadataOnly=false):Promise<CaptureRecord[]>{
     if(!ids.length)return [];
     const db=this.store.db;
-    const anchors=await db.all("SELECT e.content_text AS id,e.item_id AS material_id,e.revision,(e.metadata_json->>'block_id') AS block_id FROM jsonb_array_elements_text($1::jsonb) wanted JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'",[JSON.stringify([...new Set(ids)])]) as EvidenceAnchorRow[];
+    const anchors=await db.all("SELECT e.content_text AS id,e.item_id AS material_id,e.revision,(e.metadata_json->>'block_id') AS block_id FROM unnest($1::text[]) wanted(value) JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence'",[[...new Set(ids)]]) as EvidenceAnchorRow[];
     const materials=new Map<string,{material:MaterialRecord;coding:boolean}|undefined>();
     const selected=new Map<string,{anchor:EvidenceAnchorRow;material:MaterialRecord}>(),snapshotIds:string[]=[],codingIds:string[]=[];
     for(const anchor of anchors){
