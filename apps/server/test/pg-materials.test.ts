@@ -56,6 +56,28 @@ test('immutable revisions serialize competing publishers and retire every origin
   assert.equal(await store.db.get("SELECT 1 FROM material_state WHERE kind IN ('material_payload','material_revision','material_evidence','material_head')"),undefined);
 });
 
+test('material publication takes the assistant projection before follow-up, in change-feed order',async t=>{
+  const {materials,store:{db}}=await setup(t);
+  const locked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const peer=db.transaction(async tx=>{
+    await tx.get("SELECT name FROM projection_revisions WHERE name='assistant' FOR UPDATE");
+    locked.resolve();
+    await release.promise;
+  });
+  await locked.promise;
+  const publication=materials.publish(draft('Generated concurrent change'));
+  try{
+    await t.waitFor(async()=>assert.ok(await db.get(`SELECT 1 FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%projection_revisions%'`)));
+    // A competing change-feed write can now finish without a cycle.
+    assert.ok(await db.get("SELECT name FROM projection_revisions WHERE name='assistant-followup' FOR UPDATE NOWAIT"));
+  }finally{
+    release.resolve();
+    await peer;
+    assert.equal((await publication).changed,true);
+  }
+});
+
 test('Memory resolves the current image locator and its exact capture membership in one snapshot',async t=>{
   const {materials,store}=await setup(t),id=randomUUID(),other=randomUUID();
   for(const capture of [id,other])await store.ingest(captureSchema.parse({id:capture,capturedAt:'2026-09-24T01:03:00Z',

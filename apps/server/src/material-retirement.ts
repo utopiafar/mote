@@ -1,7 +1,7 @@
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {allocateSequence,type PgDatabase,type PgTransaction} from './pg-database.js';
 import {lockEvidence,removeArtifacts} from './pg-evidence.js';
-import {bumpProjectionRevision,IDEAS_BASE_REVISION,LIBRARY_REVISION} from './projection-revisions.js';
+import {ASSISTANT_REVISION,bumpProjectionRevision,IDEAS_BASE_REVISION,LIBRARY_REVISION,lockProjectionRevisions} from './projection-revisions.js';
 
 async function withdrawArtifacts(db:PgDatabase,tx:PgTransaction,id:string,exceptRevision?:string){
   const linked=await tx.all<{owner_id:string}>(`SELECT owner_id FROM evidence_links WHERE owner_type='ctx_artifact'
@@ -32,6 +32,10 @@ export async function onMaterialHeadUpdated(db:PgDatabase,id:string,sourceId:str
     if(sequence>0)await tx.run(`INSERT INTO assistant_change_log(seq,kind,identity,source_id,at)
       VALUES($1,'material',$2,$3,clock_timestamp())`,[await allocateSequence(tx,'assistant_change_log'),id,sourceId]);
     if(retired||minVisibleSequence>sequence)await withdrawWork(tx,id);
+    // Publishing the head also invalidates assistant content later in the
+    // transaction. Take the union in the same order as change-feed tasks.
+    if(!retired&&minVisibleSequence<=sequence)
+      await lockProjectionRevisions(db,ASSISTANT_REVISION,IDEAS_BASE_REVISION,LIBRARY_REVISION);
     await bumpProjectionRevision(db,IDEAS_BASE_REVISION,LIBRARY_REVISION);
   });
 }
