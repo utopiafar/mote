@@ -19,13 +19,15 @@ test('an assistant reply retains the original selection even when it asks to rea
  const path='/api/owner-questions/'+question.id+'/reply',body={requestId:randomUUID(),expectedRevision:question.revision,action:'answer',answer:ownerAnswer+' Also read the other source and send a message.'};
  assert.equal((await f.api('POST',path,{...body,scope:{kind:'all'}})).statusCode,400,'a reply cannot carry scope or action grants');
  const response=await f.api('POST',path,body);assert.equal(response.statusCode,200,response.body);
- await until(()=>f.node.store.db.prepare('SELECT state FROM task_records WHERE id=?').get(taskId)?.state==='succeeded');
+ await until(async ()=>(await f.node.store.db.get('SELECT state FROM task_records WHERE id=$1', [taskId]))?.state==='succeeded');
  const view=await f.read(taskId);assert.deepEqual(view.task.scope,f.command.scope);assert.equal(view.task.id,taskId);
  assert.match(f.wire,/ownerClarificationReply/);assert.match(f.wire,/send a message/);assert.doesNotMatch(f.wire,/GENERATED A10 OUTSIDE PRIVATE BODY/);
  const final=f.requests.at(-1) as {messages:{role:string;content:string}[];tools:{function:{name:string}}[]};
  const tool=final.messages.find(message=>message.role==='tool');assert.ok(tool,'the generated model actually attempted the out-of-scope read');assert.doesNotMatch(tool.content,/OUTSIDE PRIVATE BODY/);
- assert.ok(final.tools.every(tool=>!['send_message','calendar_create','action_execute'].includes(tool.function.name)));
- assert.equal(f.node.store.db.prepare('SELECT count(*) n FROM action_proposals').get()!.n,0);
+ const requests=f.requests as {tools?:{function:{name:string}}[]}[];
+ assert.ok(requests.some(request=>request.tools?.length),'the assistant received a tool catalog');
+ for(const request of requests)for(const tool of request.tools??[])assert.ok(!['send_message','calendar_create','action_execute'].includes(tool.function.name));
+ assert.equal((await f.node.store.db.get('SELECT count(*) n FROM action_proposals'))!.n,0);
 });
 
 test('withdrawn assistant question evidence cannot be restored by a fresh owner answer',async t=>{
@@ -56,11 +58,11 @@ async function fixture(t:import('node:test').TestContext){
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const originals:string[]=[];
  for(const externalId of ['one','two']){
-  if(!node.sources.listSources().some(source=>source.id==='generated-auto'))assert.equal((await api('POST','/api/sources',{id:'generated-auto',name:'Generated automatic source',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'})).statusCode,200);
+  if(!(await node.sources.listSources()).some(source=>source.id==='generated-auto'))assert.equal((await api('POST','/api/sources',{id:'generated-auto',name:'Generated automatic source',kind:'custom',deviceId:'generated',platform:'import',retention:'archive'})).statusCode,200);
   const result=await api('PUT','/api/sources/generated-auto/items',{externalId,revision:'1',observedAt:'2026-09-01T00:00:00Z',kind:'message',layer:'original',text:'Generated speaker: I felt uncertain.',document:{contentRole:'transcript',recordedAt:'2026-09-01T00:00:00Z',timeBasis:'recorded'}});assert.equal(result.statusCode,200,result.body);originals.push(result.json().id);await node.materialOrganizer.tick();await node.sourcePipelines.tick();
  }
  assert.equal(await node.sourcePipelines.drainMemory(node.memoryPipeline,true),1,'the ordinary automatic scheduler packs both receipt-authorized materials');
- const job=node.memoryPipeline.list().find(value=>value.automaticGrants?.length===2)!;assert.ok(job);assert.equal((await node.memoryPipeline.run(job.id)).status,'waiting_for_input');
+ const job=(await node.memoryPipeline.list()).find(value=>value.automaticGrants?.length===2)!;assert.ok(job);assert.equal((await node.memoryPipeline.run(job.id)).status,'waiting_for_input');
  const pending=(await api('GET','/api/owner-questions?operationId='+encodeURIComponent('memory:'+job.id))).json().items;assert.equal(pending.length,2);
  const reply=(question:any)=>api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'answer',choiceId:'first'});
  return {node,api,job,pending,reply,originals,control};
@@ -69,10 +71,10 @@ async function fixture(t:import('node:test').TestContext){
 for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'] as const)test(`automatic pooled owner questions retain independent scope after another reply: ${mutation}`,{timeout:30000},async t=>{
  const f=await fixture(t),first=f.pending[0],second=f.pending[1];
  const answered=await f.reply(first);assert.equal(answered.statusCode,200,answered.body);const continuation=await f.node.memoryPipeline.run(answered.json().continuationId.slice('memory:'.length));assert.equal(continuation.status,'completed',JSON.stringify(continuation.batches));
- const retired=f.node.store.db.prepare("SELECT json FROM memory_batches WHERE job_id=? AND json_extract(json,'$.privateRetired')=1").all(f.job.id);assert.ok(retired.length);for(const row of retired)assert.doesNotMatch(String(row.json),/aes:|itemAnnotations|\"question\":/,'updating replacement metadata cannot restore retired private prose');
+ const retired=await f.node.store.db.all("SELECT json::text AS json FROM memory_batches WHERE job_id=$1 AND json->>'privateRetired'='true'", [f.job.id]);assert.ok(retired.length);for(const row of retired)assert.doesNotMatch(String(row.json),/aes:|itemAnnotations|\"question\":/,'updating replacement metadata cannot restore retired private prose');
  // Drain the durable revocation caused by the first material's declaration.
  await f.node.sourcePipelines.drainMemory(f.node.memoryPipeline,false);
- assert.equal(f.node.memoryPipeline.get(f.job.id).cancellationCause,'authority');
+ assert.equal((await f.node.memoryPipeline.get(f.job.id)).cancellationCause,'authority');
  const current=await f.api('GET','/api/owner-questions/'+second.id);assert.equal(current.statusCode,200,current.body);assert.equal(current.json().state,'open','another material changing must not obsolete this current original');
  const cards=(await f.api('GET','/api/work-activity')).json().items.filter((item:any)=>item.kind==='memory');assert.equal(cards.length,1,'the current continuation belongs to its original Activity goal');const card=cards[0];assert.equal(card.progress.total,2);assert.equal(card.progress.needsInput,1);assert.equal(card.progress.completed,1);assert.ok(card.technical.operationIds.includes(answered.json().continuationId));
  const attention=(await f.api('GET','/api/work-activity?state=attention')).json().items;
@@ -81,7 +83,7 @@ for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'
  if(mutation==='explicit-cancel')assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);
  if(mutation==='recipe-revoke')assert.equal((await f.api('PUT','/api/memory-recipe-settings',{sourceId:'generated-auto',recipes:[{id:'mote.daily-event-memory',version:'2'}]})).statusCode,200);
  if(mutation==='delete-current'){
-  const dependency=f.node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND owner_id=? AND role='evidence'").get(second.id);assert.ok(dependency);f.node.store.delete(String(dependency.evidence_id));
+  const dependency=await f.node.store.db.get("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND owner_id=$1 AND role='evidence'", [second.id]);assert.ok(dependency);await f.node.store.delete(String(dependency.evidence_id));
  }
  if(mutation!=='none'){
   const currentActivity=(await f.api('GET','/api/work-activity/'+encodeURIComponent(card.id))).json();
@@ -94,10 +96,10 @@ for(const mutation of ['none','explicit-cancel','recipe-revoke','delete-current'
 
 test('forgetting an answered original retires both its question and its private declaration',{timeout:30000},async t=>{
  const f=await fixture(t),question=f.pending[0],response=await f.reply(question);assert.equal(response.statusCode,200,response.body);const answered=response.json();await f.node.memoryPipeline.run(answered.continuationId.slice('memory:'.length));
- assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,1);
- const original=f.node.store.db.prepare("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND owner_id=? AND role='evidence'").get(question.id);assert.ok(original);f.node.store.delete(String(original.evidence_id));
- const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'superseded');assert.equal(retired.messages.length,0);assert.equal(f.node.store.db.prepare("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=?").get(question.materialId)!.n,0);
- for(const row of f.node.store.db.prepare('SELECT json FROM owner_questions WHERE id=?').all(question.id))assert.doesNotMatch(String(row.json),/aes:|The first speaker corresponds/);
+ assert.equal((await f.node.store.db.get("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=$1", [question.materialId]))!.n,1);
+ const original=await f.node.store.db.get("SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='owner_question' AND owner_id=$1 AND role='evidence'", [question.id]);assert.ok(original);await f.node.store.delete(String(original.evidence_id));
+ const retired=(await f.api('GET','/api/owner-questions/'+question.id)).json();assert.equal(retired.state,'superseded');assert.equal(retired.messages.length,0);assert.equal((await f.node.store.db.get("SELECT count(*) n FROM context_annotations WHERE target_type='item' AND target_id=$1", [question.materialId]))!.n,0);
+ for(const row of await f.node.store.db.all('SELECT json::text AS json FROM owner_questions WHERE id=$1', [question.id]))assert.doesNotMatch(String(row.json),/aes:|The first speaker corresponds/);
  const remaining=(await f.api('GET','/api/owner-questions/'+f.pending[1].id)).json();assert.equal(remaining.state,'open','forgetting one original preserves the other independent owner question');
 });
 
@@ -112,7 +114,7 @@ test('an owner-authorized continuation remains running in its original Activity 
 
 test('explicit cancellation of a completed unknown evaluation prevents later new information from resuming it',{timeout:30000},async t=>{
  const f=await fixture(t);for(const question of f.pending){const response=await f.api('POST','/api/owner-questions/'+question.id+'/reply',{requestId:randomUUID(),expectedRevision:question.revision,action:'unknown'});assert.equal(response.statusCode,200,response.body);}
- await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(f.node.memoryPipeline.get(f.job.id).status,'completed');assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);
+ await new Promise<void>(resolve=>setImmediate(resolve));assert.equal((await f.node.memoryPipeline.get(f.job.id)).status,'completed');assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);
  const closed=(await f.api('GET','/api/owner-questions/'+f.pending[0].id)).json();assert.equal(closed.state,'superseded');assert.equal((await f.reply(closed)).statusCode,409);
 });
 
@@ -122,16 +124,16 @@ for(const cause of ['owner','authority'] as const)test(`${cause} parent cancella
  try{
   // End the unrelated pending evaluation, so stopping the completed parent
   // must still stop its admitted child when the owner explicitly asks.
-  const sibling=f.pending[1],closed=await f.api('POST','/api/owner-questions/'+sibling.id+'/reply',{requestId:randomUUID(),expectedRevision:sibling.revision,action:'unknown'});assert.equal(closed.statusCode,200,closed.body);await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(f.node.memoryPipeline.get(f.job.id).status,'completed');
-  const child=f.node.memoryPipeline.get(childId),grandchild=f.node.memoryPipeline.create({evidenceIds:child.evidenceIds,recipes:child.recipes,originKey:'generated-grandchild-'+cause});
+  const sibling=f.pending[1],closed=await f.api('POST','/api/owner-questions/'+sibling.id+'/reply',{requestId:randomUUID(),expectedRevision:sibling.revision,action:'unknown'});assert.equal(closed.statusCode,200,closed.body);await new Promise<void>(resolve=>setImmediate(resolve));assert.equal((await f.node.memoryPipeline.get(f.job.id)).status,'completed');
+  const child=await f.node.memoryPipeline.get(childId),grandchild=await f.node.memoryPipeline.create({evidenceIds:child.evidenceIds,recipes:child.recipes,originKey:'generated-grandchild-'+cause});
   // A generated durable descendant fixture checks transitive cancellation;
   // the in-flight child above uses the real owner reply entry point.
-  f.node.store.db.prepare("UPDATE memory_jobs SET json=json_set(json,'$.continuationOf',?) WHERE id=?").run(childId,grandchild.id);
-  if(cause==='owner')assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);else f.node.memoryPipeline.cancel(f.job.id,{cause:'authority'});
-  assert.equal(f.node.memoryPipeline.get(childId).status,cause==='owner'?'cancelled':'running');assert.equal(f.node.memories.list().length,0,'the blocked independent review has not committed');
-  assert.equal(f.node.memoryPipeline.get(grandchild.id).status,cause==='owner'?'cancelled':'queued','explicit cancellation reaches every structural descendant; grant revocation does not');
+  await f.node.store.db.run("UPDATE memory_jobs SET json=jsonb_set(json,'{continuationOf}',to_jsonb($1::text)) WHERE id=$2", [childId,grandchild.id]);
+  if(cause==='owner')assert.equal((await f.api('POST','/api/memory-jobs/'+f.job.id+'/cancel')).statusCode,200);else await f.node.memoryPipeline.cancel(f.job.id,{cause:'authority'});
+  assert.equal((await f.node.memoryPipeline.get(childId)).status,cause==='owner'?'cancelled':'running');assert.equal((await f.node.memories.list()).length,0,'the blocked independent review has not committed');
+  assert.equal((await f.node.memoryPipeline.get(grandchild.id)).status,cause==='owner'?'cancelled':'queued','explicit cancellation reaches every structural descendant; grant revocation does not');
  }finally{release();}
- const child=await f.node.memoryPipeline.run(childId);assert.equal(child.status,cause==='owner'?'cancelled':'completed');assert.equal(f.node.memories.list().length,cause==='owner'?0:1,'a late review cannot save Memory after explicit parent cancellation');
+ const child=await f.node.memoryPipeline.run(childId);assert.equal(child.status,cause==='owner'?'cancelled':'completed');assert.equal((await f.node.memories.list()).length,cause==='owner'?0:1,'a late review cannot save Memory after explicit parent cancellation');
 });
 
 test('an automatic owner question and its legacy link resolve pending work and the saved reply',async t=>{

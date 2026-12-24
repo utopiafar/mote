@@ -260,7 +260,7 @@ export class DeletionService {
         await tx.run('DELETE FROM material_state WHERE item_id=ANY($1)',[materialIds]);
         await tx.run('DELETE FROM materials WHERE id=ANY($1)',[materialIds]);
         await tx.run('DELETE FROM asset_references WHERE owner_id=ANY($1)',[all]);
-        await tx.run('DELETE FROM context_annotations WHERE target_id=ANY($1)',[[...all,...sources]]);
+        await tx.run('DELETE FROM context_annotations WHERE target_id=ANY($1)',[[...all,...sources,...materialIds]]);
         removedExports=(await tx.run('DELETE FROM outbound_exports WHERE item_id=ANY($1)',[[...all,...sources,...materialIds]])).changes;
         // A normal release retains the ID-only task lineage for later
         // erasure. Its input and result bodies have already been cleared.
