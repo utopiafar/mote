@@ -164,3 +164,17 @@ test('ordinary chats respect the background switch, source exclusion and selecte
   assert.equal((await fixture.node.memoryPipeline.list()).length,0);
   assert.deepEqual(await fixture.node.store.evidence([disabled.id,excluded.id,scoped.id]),[]);
 });
+
+test('a capture claiming chat provenance without its owner turn cannot enter the owner archive',async t=>{
+  const {node}=await setup(t,async()=>assert.fail('No model request expected'));
+  const id=randomUUID();
+  await node.store.ingest({
+    id,source:'message',deviceId:moteConversationSourceId,deviceName:'Mote',platform:'import',
+    capturedAt:new Date().toISOString(),durationMs:0,appId:moteConversationSourceId,appName:'Mote',ocrText:statement,
+    provenance:{sourceId:moteConversationSourceId,externalId:id,revision:'1',layer:'original',deleted:false},
+  });
+  assert.equal((await node.store.evidence([id]))[0].ocrText,statement);
+  const response=await node.app.inject({url:'/api/captures/'+id,headers:{authorization:'Bearer '+token}});
+  assert.equal(response.statusCode,404);
+  assert.ok(!response.body.includes(statement));
+});

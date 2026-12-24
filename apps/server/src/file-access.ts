@@ -1,3 +1,5 @@
+import {moteConversationSourceId} from '@mote/shared';
+import {escapeLiteral} from 'pg';
 import {centralOcrStatusSql} from './plugins/central-ocr-state.js';
 import type {PgParams} from './pg-evidence.js';
 import type {Range} from './evidence-store.js';
@@ -41,9 +43,14 @@ function authorizedSourceSql(alias:string){
 
 /** Source history may use older versions, but never an old authorization. */
 export function historicalCaptureSql(db:PgDatabase,ownerArchive=false){
+  // The owner's selected message is stored by Conversations, without a
+  // connector registration. An untrusted source label alone proves nothing.
+  const chat=ownerArchive?`OR (i.source_id=${escapeLiteral(moteConversationSourceId)} AND i.device_id=i.source_id
+    AND i.capture_source='message' AND i.external_id=i.id AND EXISTS(
+      SELECT FROM conversation_turns t WHERE t.id=i.id AND t.json->>'question'=i.body_text))`:'';
   return `i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL
     AND ((i.source_id IS NULL AND i.provenance_source_id IS NULL AND i.payload_json#>>'{provenance,sourceId}' IS NULL)
-      OR EXISTS(SELECT FROM sources s WHERE s.id=i.source_id AND ${sourceRegisteredSql('s')}))
+      OR EXISTS(SELECT FROM sources s WHERE s.id=i.source_id AND ${sourceRegisteredSql('s')}) ${chat})
     AND ${ownerArchive?'NOT EXISTS(SELECT FROM sources s WHERE s.id=i.source_id AND s.excluded)':authorizedSourceSql('i')} AND ${availableFileAttachmentSql(db,'i.id')}`;
 }
 
