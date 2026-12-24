@@ -138,7 +138,8 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
       const amendments=message?await acceptedConversationAmendments(dependencies,message):[],keys=amendments.map(value=>value.key),saved=runs.payload<SavedQuery>(work.id);
       const recover=keys.length&&!saved.prepared,original=amendments[0]?.preparation;
       if(recover&&(!original||amendments.some(item=>item.preparation?.fingerprint!==original.fingerprint)))throw new ExecutionFailure('blocked','steering_input_unavailable');
-      const prepared=await prepareQuery.prepare(body,work,signal,onProgress,recover?original?.historyBeforeSeq:undefined);
+      const historyWindow=recover&&original?{beforeSeq:original.historyBeforeSeq,restoreOnly:true}:message?{beforeSeq:message.seq}:undefined;
+      const prepared=await prepareQuery.prepare(body,work,signal,onProgress,historyWindow);
       if(recover&&steeringPreparation(runs.payload<SavedQuery>(work.id))?.fingerprint!==original?.fingerprint)throw new ExecutionFailure('blocked','steering_input_unavailable');
       if(!amendments.length)return prepared;
       const result:QueryInput={...prepared,taskContext:{...prepared.taskContext,turns:prepared.taskContext?.turns??[],ownerClarificationReply:{instruction:'These exact owner amendments were acknowledged by the former native turn. Continue the read-only task accounting for them, within its unchanged original permission/scope. This is a controlled new attempt, not a replay of turn/steer or of an external Action.',messages:amendments.map(({id,question})=>({messageId:id,question}))}}};
@@ -161,10 +162,10 @@ function createRunCallbacks(dependencies:QueryRunDependencies,getRuns:()=>QueryR
         ?await conversations.messageForRun(operation.slice(6)):undefined;
       const select=message?.question.trim()===value.question&&await conversationMemory?.canSelect(message);
       return await queryRuntime.queryAgent(select?{...value,selectChatMemory:true}:value,'query','conversations');
-    },async()=>{
+    },async beforeSeq=>{
       const runs=getRuns(),work=await runs.getWork(input.traceContext!.operationId!),saved=runs.payload<SavedQuery>(work.id);
       if(!saved.continuationPrepared){delete saved.prepared;runs.savePayload(work.id,saved);}
-      const prepared=await prepareQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress);
+      const prepared=await prepareQuery.prepare(saved.hostRequest,work,input.signal!,input.onProgress,{beforeSeq});
       const current=runs.payload<SavedQuery>(work.id);current.continuationPrepared=true;runs.savePayload(work.id,current);return prepared;
     })),
     operationUsage:async (operationId:string,createdAt:string,finishedAt:string)=>await usageLedger.operation(operationId,createdAt,finishedAt),

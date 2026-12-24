@@ -49,7 +49,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     if(!(await store.evidence([id])).length||!await fileAttachmentAvailable(store,id)||(await store.db.get("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[version.source_id,version.external_id]))?.current===false)throw new StoreError('Query attachment is no longer available',409);
     return {id,name:detail.item.title||'Attached image',mimeType:mimeType!,hash:version.object_hash,sizeBytes:detail.sizeBytes};
   });
-  async function prepare(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'],restoreBeforeSeq?:number):Promise<QueryInput>{
+  async function prepare(body:unknown,work:QueryWork,signal:AbortSignal,onProgress:QueryInput['onProgress'],historyWindow?:{beforeSeq:number;restoreOnly?:boolean}):Promise<QueryInput>{
     signal.throwIfAborted();if(!configured())throw new AgentNotConfiguredError();
     const runStore=runs();
     const saved=runStore.payload<SavedQuery>(work.id);
@@ -62,8 +62,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     }
     const {conversationId,question,modelProfileId,modelOverride,sourceIds:requestedSources,evidenceIds:selectedIds,anchorEvidenceIds:anchorIds,anchorMaterialRef,attachmentIds=[],...selected}=parseQueuedQuery(body);
     const sourceIds=requestedSources===undefined?undefined:await authority.selectedQuerySources(requestedSources);
-    const current=conversationId?await conversations.get(conversationId):undefined;
-    const previous=current&&restoreBeforeSeq!==undefined?{...current,turns:current.turns.filter(turn=>turn.seq<restoreBeforeSeq)}:current;
+    const previous=conversationId?await conversations.get(conversationId,historyWindow?.beforeSeq):undefined;
     const historyBeforeSeq=previous?.turns.reduce((before,turn)=>Math.max(before,turn.seq+1),0);
     const scope:QueryScope={};for(const key of ['after','before','deviceId','timeZone'] as const){const value=key==='timeZone'&&selected.timeZone===undefined?previous?.scope.timeZone:selected[key];if(value!==undefined&&value!==null)scope[key]=value;}
     insightSchema.parse(scope);
@@ -158,7 +157,7 @@ export function createQueryPreparation(dependencies:QueryPreparationDependencies
     };
     const conversation=!previous?.turns.length?undefined:scopedPrevious?await scopedConversation():await working.prepare(previous,lifecycleSettings(),question,async input=>{
       return await query({...input,modelBudget,contextTime,traceContext:{...input.traceContext,operationId:work.operationId},executionLane:'interactive',modelProfileId:profile.id,modelOverride:model,signal});
-    },{signal,commit,restoreOnly:restoreBeforeSeq!==undefined},budget);
+    },{signal,commit,...historyWindow},budget);
     const history=historyTokens(conversation),totalTokens=budget.reserves.total+history;
     if(totalTokens>budget.contextWindow){
       const standingLeadCount=opening.leads.filter(lead=>lead.contextPriority==='standing').length;

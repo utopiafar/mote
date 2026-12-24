@@ -86,16 +86,18 @@ export class WorkingMemory {
     const coveredTurns=conversation.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq<=through).length;
     return {...context,historyContext:this.conversations.historyContext(conversation,disclosed),...(evidenceDependencies?{evidenceDependencies}:{}),...(sourceContextDependencies.length?{sourceContextDependencies}:{}),...(summary?.text?{workingMemory:{text:summary.text,coveredTurns,generatedAt:summary.generatedAt}}:{})};
   }
-  async prepare(conversation:Conversation,settings:LifecycleSettings,question:string,query:(input:QueryInput)=>Promise<QueryResult>,execution?:Execution&{restoreOnly?:boolean},budget?:ContextBudgetResult){
+  async prepare(conversation:Conversation,settings:LifecycleSettings,question:string,query:(input:QueryInput)=>Promise<QueryResult>,execution?:Execution&{restoreOnly?:boolean;beforeSeq?:number},budget?:ContextBudgetResult){
     // Keep the existing bounded tail independently of the model's token estimate.
     const available=Math.max(settings.summaryCharacters+1000,settings.contextCharacters-question.length);
     const scoped={...settings,contextCharacters:available};let reducing=false;
     // An acknowledged turn must reproduce its original history prefix before
     // any new model call. Its caller verifies the complete preparation pin.
     if(execution?.restoreOnly)return await this.context(conversation,scoped);
+    // A parallel, later turn may already have finished. Every reload must
+    // observe the same upper bound as the accepted message, including fallback.
     for(let attempt=0;attempt<=conversation.turns.length;attempt++){
       execution?.signal.throwIfAborted();
-      const current=await this.conversations.get(conversation.id),state=await this.state(current.id),summary=await this.get(current),context=await this.context(current,scoped);
+      const current=await this.conversations.get(conversation.id,execution?.beforeSeq),state=await this.state(current.id),summary=await this.get(current),context=await this.context(current,scoped);
       const through=summary?.coveredThroughSeq??state.startSeq-1;
       const pending=current.turns.filter(turn=>turn.seq>=state.startSeq&&turn.seq>through&&turn.status!=='failed'&&turn.result);
       const used=historyTokens(context);
@@ -120,11 +122,11 @@ export class WorkingMemory {
         await this.compact(conversation.id,{...settings,recentTurns:0},query,target,execution);
       }catch(error){
         if(!(error instanceof CompactionInputLimit))throw error;
-        return await this.context(await this.conversations.get(conversation.id),scoped);
+        return await this.context(await this.conversations.get(conversation.id,execution?.beforeSeq),scoped);
       }
-      if(((await this.get(await this.conversations.get(conversation.id)))?.coveredThroughSeq??state.startSeq-1)<=before)throw new StoreError('Unable to compact conversation within context budget',502);
+      if(((await this.get(await this.conversations.get(conversation.id,execution?.beforeSeq)))?.coveredThroughSeq??state.startSeq-1)<=before)throw new StoreError('Unable to compact conversation within context budget',502);
     }
-    return await this.context(await this.conversations.get(conversation.id),scoped);
+    return await this.context(await this.conversations.get(conversation.id,execution?.beforeSeq),scoped);
   }
   /** targetThroughSeq, when provided, is an inclusive absolute sequence, never an array index. */
   async compact(id:string,settings:LifecycleSettings,query:(input:QueryInput)=>Promise<QueryResult>,targetThroughSeq?:number,execution?:Execution){

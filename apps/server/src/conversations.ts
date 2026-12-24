@@ -99,7 +99,7 @@ export class Conversations {
     return {items:page.map(row=>({id:row.id,title:row.title,createdAt:row.created_at.toISOString(),updatedAt:row.updated_at.toISOString(),scope:row.scope,turnCount:row.turn_count,status:['failed','accepted','queued','running','cancelled'].includes(row.last_turn_status??'')?row.last_turn_status:'completed'}) as ConversationSummary),nextCursor:rows.length>limit&&last?Buffer.from(JSON.stringify({at:last.updated_at,id:last.id})).toString('base64url'):null};
   }
 
-  async get(id:string):Promise<Conversation> {return await this.read(id);}
+  async get(id:string,beforeSeq?:number):Promise<Conversation> {return await this.read(id,undefined,beforeSeq);}
   /** Storage-level helper for generated fixtures; no HTTP admission creates a
    * side conversation any more. */
   async create():Promise<{id:string}> {return await this.transaction(async()=>await this.createEmpty());}
