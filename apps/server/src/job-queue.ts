@@ -384,6 +384,18 @@ export class JobQueue {
       AND (operation_id=$1 OR ancestors_json @> jsonb_build_array(jsonb_build_object('op',$1::text)))`,[operationId]);
  }
 
+ /** Retry, automatic recovery and draining have different eligibility.
+  * The caller still invokes retry/drain to revalidate the current step. */
+ async actionSteps(purpose:'retry'|'resume'|'drain'){
+  const query={
+   retry:"state IN ('failed','blocked','stale','cancelled')",
+   resume:"state='blocked' AND error IN ('actions_disabled','actions_closed','model_not_configured')",
+   drain:"state IN ('waiting','running') ORDER BY queue_seq LIMIT 200",
+  }[purpose];
+  const rows=await this.store.db.all<{id:string}>("SELECT id FROM jobs WHERE kind='actions.extract' AND "+query);
+  return rows.map(row=>row.id);
+ }
+
  async retryableMemorySteps(operationId:string){
   const rows=await this.store.db.all<Row>(`SELECT * FROM jobs WHERE operation_id=$1 AND
     (kind='memory.batch' OR kind='memory.phase' OR kind LIKE 'memory.phase.%' OR kind='memory.input')

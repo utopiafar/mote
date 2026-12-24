@@ -8,8 +8,7 @@ import type {ManagedCalendar} from './managed-calendar.js';
 import type {TodoStore} from './todos.js';
 import {canonicalRecipeJson} from './recipe-contract.js';
 import {sha256,StoreError,type EvidenceStore as Store} from './evidence-store.js';
-import {lockEvidence} from './pg-evidence.js';
-import {EVIDENCE_LINK_OWNER,EVIDENCE_LINK_ROLE,EVIDENCE_LINK_TARGET,listEvidenceLinkTargets} from './evidence-links.js';
+import {ActionStorage} from './action-storage.js';
 
 export function createAssistantActions(...args:ConstructorParameters<typeof AssistantActions>){
  return new AssistantActions(...args);
@@ -18,17 +17,16 @@ export function createAssistantActions(...args:ConstructorParameters<typeof Assi
 /** Links only: Todos and Actions remain the sole state/receipt authorities.
  * No model callback can reach command(), and this adapter has no sender. */
 export class AssistantActions {
- constructor(private store:Store,private tasks:Pick<AssistantTasks,'actionSource'|'actionCurrent'>,
-  private actions:Actions,private todos:TodoStore,private managed:ManagedCalendar){}
+ private readonly links:ActionStorage;
+ constructor(store:Store,private tasks:Pick<AssistantTasks,'actionSource'|'actionCurrent'>,
+  private actions:Actions,private todos:TodoStore,private managed:ManagedCalendar){this.links=new ActionStorage(store);}
  async current(id:string){
-  const link=await this.store.db.get("SELECT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_action_link' AND content_text=$1 AND metadata_json->>'kind'!='todo.create'",[id]);
+  const link=await this.links.origin(id);
   if(!link)return true;
-  const row=await this.store.db.get('SELECT json::text AS json FROM action_proposals WHERE id=$1',[id]);
-  if(!row)return false;
-  const action=JSON.parse(String(row.json)) as Awaited<ReturnType<Actions['get']>>;
+  const {proposal:action,taskId,ids}=link;
+  if(!action)return false;
   if(!['proposed','approved'].includes(action.status))return true;
-  const taskId=String(link.task_id);if(!await this.tasks.actionCurrent(taskId))return false;
-  const ids=await listEvidenceLinkTargets(this.store.db,EVIDENCE_LINK_OWNER.task,taskId,EVIDENCE_LINK_TARGET.item,EVIDENCE_LINK_ROLE.evidence);
+  if(!await this.tasks.actionCurrent(taskId))return false;
   const records=(await this.actions.read(ids)).filter(record=>record.provenance?.layer!=='derived');
   return Boolean(records.length===ids.length&&action.target&&await this.managed.proposalGranted(action.kind,action.target,records));
  }
@@ -43,10 +41,11 @@ export class AssistantActions {
  }
  async get(taskId:string,scope:QueryScope):Promise<AssistantActionResults>{
   const source=await this.tasks.actionSource(taskId,scope);
+  const links=await this.links.linkedDrafts(taskId);
   const result:AssistantActionResults={taskId,revision:source.task.revision,matterId:source.matterId,drafts:await asyncMap(source.output.actions,async (draft,index)=>{
-   const link=await this.store.db.get("SELECT content_text AS object_id FROM assistant_control_state WHERE id=$1 AND kind='assistant_action_link'",[`aal:${taskId}:${index}`]);
+   const id=links.get(index);
    let linked:AssistantActionResults['drafts'][number]['linked'];
-   if(link){const id=String(link.object_id);
+   if(id){
     if(draft.kind==='todo.create'){const todo=await this.todos.get(id);linked={id,kind:draft.kind,status:todo.status};}
     else{const action=await this.actions.get(id);linked={id,kind:draft.kind,status:action.status,...(action.operationId?{operationId:action.operationId}:{}),...(action.externalId?{externalId:action.externalId}:{}),...(action.error?{error:action.error}:{})};}
    }
@@ -56,29 +55,25 @@ export class AssistantActions {
   return result;
  }
  async byMatter(id:string,scope:QueryScope){
-  const rows=await this.store.db.all("SELECT DISTINCT item_id AS task_id FROM assistant_control_state WHERE kind='assistant_action_link' AND metadata_json->>'matter_id'=$1 ORDER BY item_id",[id]);
+  const taskIds=await this.links.matterTasks(id);
   const items:AssistantActionResults[]=[];
-  for(const row of rows)try{items.push(await this.get(String(row.task_id),scope));}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
+  for(const taskId of taskIds)try{items.push(await this.get(taskId,scope));}catch(error){if(!(error instanceof StoreError&&[404,409].includes(error.statusCode)))throw error;}
   return {items};
  }
  async command(raw:unknown){
-  const input=assistantActionCommandSchema.parse(raw),db=this.store.db;
+  const input=assistantActionCommandSchema.parse(raw);
   // Validation can durably retire an obsolete origin before a rejected command.
   await this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision);
-  return await db.transaction(async tx=>{
-   await lockEvidence(tx,['actions:proposals','assistant-action:'+input.taskId]);
+  return this.links.linkDraft(input.taskId,input.index,sha256(canonicalRecipeJson(input)),async()=>{
    const source=await this.tasks.actionSource(input.taskId,input.scope,input.expectedRevision),draft=source.output.actions[input.index];
    if(!draft)throw new StoreError('Assistant action draft not found',404);
-   const hash=sha256(canonicalRecipeJson(input));
-   const prior=await db.get("SELECT metadata_json->>'command_hash' AS command_hash FROM assistant_control_state WHERE id=$1 AND kind='assistant_action_link'",[`aal:${input.taskId}:${input.index}`]);
-   if(prior){if(prior.command_hash!==hash)throw new StoreError('Assistant action command conflicts with its original request',409);}
-   else{
+   return async()=>{
     let id:string;
     if(draft.kind==='todo.create'){
      if(input.target)throw new StoreError('A Todo has no external target',400);
      // TodoStore references original captures; chunks/Material evidence remain
      // in the task lineage rather than being copied into another task body.
-     const evidenceIds=(await asyncFilter(source.records,async record=>Boolean(await db.get('SELECT 1 FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[record.id])))).map(record=>record.id);
+     const evidenceIds=await this.links.originalIds(source.records.map(record=>record.id));
      if(evidenceIds.length>30)throw new StoreError('Choose a smaller task scope for this Todo',413);
      id=(await this.todos.create({...draft.todo,evidenceIds:[...new Set(evidenceIds)]})).id;
     }else{
@@ -86,11 +81,9 @@ export class AssistantActions {
       throw new StoreError('The action grant does not cover this task and target',403);
      id=(await this.actions.proposeAssistant(draft,input.target)).id;
     }
-    const now=new Date().toISOString();
-    await db.run("INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'assistant_action_link',$3,$4,$5,true,$6,$7)",[`aal:${input.taskId}:${input.index}`,input.taskId,String(input.index),id,JSON.stringify({matter_id:source.matterId,kind:draft.kind,command_hash:hash}),now,now]);
-   }
-   return await this.get(input.taskId,input.scope);
-  });
+    return {id,matterId:source.matterId,kind:draft.kind};
+   };
+  },()=>this.get(input.taskId,input.scope));
  }
 }
 

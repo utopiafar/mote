@@ -1,5 +1,5 @@
 import {asyncEvery,asyncSome,asyncFilter,asyncFlatMap} from './async-collections.js';
-import {lockEvidence} from './pg-evidence.js';
+import {ActionStorage} from './action-storage.js';
 import {calendarEventSchema,calendarExpired,isCentralConnectorActionTarget,type ActionConnectorChoice,type ActionGrant,type ActionProposal,type ActionProposalTarget,type CentralConnectorActionTarget,type ConnectorActionExecution,type ConnectorActionReceipt} from '@mote/shared';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import type {Actions} from './actions.js';
@@ -11,7 +11,8 @@ type ConnectorDispatch=(input:{target:CentralConnectorActionTarget;request:Conne
 /** Central dispatches only validated proposals; models cannot create grants or choose authority. */
 export class ManagedCalendar {
  private cursor=0;
- constructor(private store:Store,private actions:Actions,private capabilities:ActionCapabilities,private connections:Connections,private connectorAction?:ConnectorDispatch){}
+ private readonly persistence:ActionStorage;
+ constructor(store:Store,private actions:Actions,private capabilities:ActionCapabilities,private connections:Connections,private connectorAction?:ConnectorDispatch){this.persistence=new ActionStorage(store);}
  private sameTarget(a:ActionProposalTarget,b:ActionProposalTarget){
   if(isCentralConnectorActionTarget(a)||isCentralConnectorActionTarget(b))return isCentralConnectorActionTarget(a)&&isCentralConnectorActionTarget(b)&&a.packageId===b.packageId&&a.instanceId===b.instanceId&&a.instanceRevision===b.instanceRevision&&a.capabilityId===b.capabilityId&&a.capabilityVersion===b.capabilityVersion&&a.calendarId===b.calendarId;
   return a.deviceId===b.deviceId&&a.calendarId===b.calendarId;
@@ -33,14 +34,15 @@ export class ManagedCalendar {
  async proposalGranted(kind:ActionProposal['kind'],target:ActionProposalTarget,records:Awaited<ReturnType<Actions['read']>>){
   const capability=kind==='message.send'?'message.send':'calendar.manage';
   return records.length>0&&await asyncSome((await this.capabilities.grants()),async grant=>grant.capability.id===capability&&
-   await this.capabilities.available(grant)&&this.sameTarget(this.grantTarget(grant),target)&&
-   await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record)));
+   this.sameTarget(this.grantTarget(grant),target)&&
+   await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record))&&
+   await this.capabilities.available(grant));
  }
  async tick(){
   const grants=await asyncFilter((await this.capabilities.grants()),async grant=>await this.capabilities.available(grant));
   if(grants.length){
-   const rows=await this.store.db.all("SELECT proposal_seq AS rowid,id FROM action_proposals WHERE proposal_seq>$1 AND json->>'status'='proposed' ORDER BY proposal_seq LIMIT 50",[this.cursor]);
-   for(const row of rows){this.cursor=Number(row.rowid);const action=await this.actions.get(String(row.id));
+   const rows=await this.persistence.proposedAfter(this.cursor);
+   for(const row of rows){this.cursor=row.cursor;const action=await this.actions.get(String(row.id));
     if(action.status!=='proposed'||action.managed||action.resolution||action.uncertainty)continue;
     if(['calendar.create','calendar.update'].includes(action.kind)&&(!calendarEventSchema.safeParse(action.event).success||calendarExpired(action.event)))continue;
     if(action.kind!=='calendar.create'&&!action.related)continue;
@@ -69,7 +71,7 @@ export class ManagedCalendar {
   await this.dispatchApproved();
  }
  private async admit(action:ActionProposal,grant:ActionGrant,target:ActionProposalTarget|undefined,state:'waiting_device'|'executing'){
-  return await this.atomic(async()=>{
+  return await this.persistence.write(async()=>{
    const current=await this.actions.get(action.id);
    if(current.status!=='proposed'||current.version!==action.version)throw new StoreError('Action changed',409);
    const records=await this.actions.read(current.evidence.map(item=>item.id));
@@ -92,9 +94,7 @@ export class ManagedCalendar {
   if(confirmed.status==='approved')await this.dispatch(confirmed);
  }
  private async dispatchApproved(){
-  for(const row of await this.store.db.all("SELECT id FROM action_proposals WHERE json->>'status'='approved' AND json#>>'{target,executionLocation}'='central-connector' ORDER BY proposal_seq LIMIT 20") as {id:string}[]){
-   await this.dispatchApprovedAction(row.id);
-  }
+  for(const id of await this.persistence.dispatchable())await this.dispatchApprovedAction(id);
  }
  async dispatchApprovedAction(id:string){
   const action=await this.actions.get(id);
@@ -103,12 +103,12 @@ export class ManagedCalendar {
  private async dispatch(action:ActionProposal){
   const target=action.target,operationId=action.operationId;
   if(!target||!isCentralConnectorActionTarget(target)||!operationId||!this.connectorAction)return;
-  if(this.store.db.inTransaction)throw new StoreError('Connector execution requires a committed claim',409);
+  this.persistence.assertDispatchReady();
   const choice:ActionConnectorChoice|undefined=(await this.capabilities.centralConnectors()).find(value=>this.sameTarget(value.target,target));
   if(!choice)return;
   let claimed:ActionProposal|undefined;
   try{
-   claimed=await this.atomic(async()=>{
+   claimed=await this.persistence.write(async()=>{
     const current=await this.actions.get(action.id);
     if(current.status!=='approved'||current.operationId!==operationId||!current.target||!this.sameTarget(current.target,target))return;
     if(current.kind==='message.send'&&!await this.capabilities.messageSendGranted(target))return;
@@ -123,7 +123,7 @@ export class ManagedCalendar {
    });
   }catch(error){if(error instanceof StoreError&&[403,404,409].includes(error.statusCode))return;throw error;}
   if(!claimed)return;
-  const complete=async (status:'succeeded'|'uncertain',externalId?:string)=>await this.atomic(async()=>{
+  const complete=async (status:'succeeded'|'uncertain',externalId?:string)=>await this.persistence.write(async()=>{
    const saved=await this.actions.connectorReceipt(action.id,operationId,{operationId,status,externalId});
    if(saved.managed)await this.actions.bindManaged(action.id,{...saved.managed,state:status});
   });
@@ -150,29 +150,25 @@ export class ManagedCalendar {
   if(related&&(isCentralConnectorActionTarget(related)||related.deviceId!==grant.target.deviceId||related.calendarId!==grant.target.calendarId))return false;
   return records.length>0&&records.length===action.evidence.length&&await asyncEvery(records,async record=>await this.actions.current(record.id)&&await this.capabilities.inputs.allows(grant,record));
  }
- private async atomic<T>(work:()=>Promise<T>){
-  return await this.store.db.transaction(async tx=>{
-   await lockEvidence(tx,['actions:proposals']);
-   return await work();
-  });
- }
  manualReviewAllowed(credential:ConnectionCredential){return this.connections.isOwner(credential);}
  async deliveries(credential:ConnectionCredential){
   this.connections.assertActive(credential);await this.tick();this.connections.assertActive(credential);
-  return await asyncFlatMap((await this.store.db.all("SELECT id FROM action_proposals WHERE json#>>'{managed,connectionId}'=$1 AND json->>'status' IN ('approved','executing','uncertain') ORDER BY proposal_seq LIMIT 50",[credential.id])),async row=>{
-   const action=await this.own(String(row.id),credential);if(action.status==='approved'&&!await this.authorized(action))return [];
+  const deliveries=await asyncFlatMap(await this.persistence.dispatchable(credential.id),async id=>{
+   const action=await this.own(id,credential);if(action.status==='approved'&&!await this.authorized(action))return [];
    // In-flight metadata permits a retained receipt to reach Central after grant withdrawal.
    return [{id:action.id,operationId:action.operationId,state:action.managed!.state}];
   });
+  this.connections.assertActive(credential);
+  return deliveries;
  }
- async claim(id:string,credential:ConnectionCredential){return await this.atomic(async ()=>{
+ async claim(id:string,credential:ConnectionCredential){return await this.persistence.write(async ()=>{
   const action=await this.own(id,credential);
   if(!await this.authorized(action)||action.managed!.state==='cancelled'||action.managed!.state==='cancel_requested')throw new StoreError('Action execution authorization is unavailable; only retained receipts may be sent',403);
   const claimed=await this.actions.claim(id,credential.deviceId!,true);
   await this.actions.bindManaged(id,{...action.managed!,state:claimed.status==='succeeded'?'succeeded':'executing'});
   return {...claimed,managed:{...action.managed!,state:claimed.status==='succeeded'?'succeeded':'executing'},evidence:[],uncertainty:''};
  });}
- async receipt(id:string,credential:ConnectionCredential,raw:unknown){return await this.atomic(async ()=>{
+ async receipt(id:string,credential:ConnectionCredential,raw:unknown){return await this.persistence.write(async ()=>{
   const action=await this.own(id,credential),result=await this.actions.receipt(id,credential.deviceId!,raw,true);
   const state=result.status==='succeeded'?'succeeded':action.managed!.state==='cancel_requested'?'cancel_requested':'uncertain';
   const updated=await this.actions.bindManaged(id,{...action.managed!,state});return {id:updated.id,status:updated.status,managed:updated.managed,operationId:updated.operationId,externalId:updated.externalId};

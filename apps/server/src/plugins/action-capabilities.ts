@@ -42,9 +42,9 @@ export class ActionCapabilities {
   * connector declaration. A grant never makes a send automatic. */
  async messageSendGranted(target:CentralConnectorActionTarget){
   return target.capabilityId==='message.send'&&target.capabilityVersion===1&&await asyncSome((await this.grants()),async grant=>
-   grant.state==='active'&&grant.capability.id==='message.send'&&grant.capability.version===1&&await this.available(grant)&&
+   grant.state==='active'&&grant.capability.id==='message.send'&&grant.capability.version===1&&
    'executionLocation' in grant.target&&grant.target.packageId===target.packageId&&grant.target.instanceId===target.instanceId&&
-   grant.target.instanceRevision===target.instanceRevision&&grant.target.capabilityId===target.capabilityId&&grant.target.capabilityVersion===target.capabilityVersion);
+   grant.target.instanceRevision===target.instanceRevision&&grant.target.capabilityId===target.capabilityId&&grant.target.capabilityVersion===target.capabilityVersion&&await this.available(grant));
  }
  /** Owner-safe projection of device-published capabilities. `installed` comes
   * from actual enabled plugin providers, `available` from the live declaration,
@@ -99,6 +99,13 @@ export class ActionCapabilities {
   return await asyncEvery(grant.inputs.sources,async identity=>await this.inputs.valid(identity));
  }
  async available(grant:ActionGrant){
+  if(!await this.eligible(grant))return false;
+  // Provider and evidence checks can yield to an owner withdrawal. Only the
+  // same live grant can authorize delivery or a claim after those reads.
+  const current=await this.grant(grant.id);
+  return current?.state==='active'&&current.revision===grant.revision;
+ }
+ private async eligible(grant:ActionGrant){
   if(!await this.scopeValid(grant))return false;
   if('executionLocation' in grant.target)return true;
   const declaration=await this.declaration(grant.target.deviceId);
@@ -119,7 +126,7 @@ export class ActionCapabilities {
   }
   const at=new Date().toISOString();
   const value:ActionGrant={...draft,id:input.id,draftId:draft.id,draftRevision:draft.revision,revision:input.expectedRevision+1,plugin:input.plugin,connectionId,inputCursor:await this.store.changeCursor(),state:'active',executionEnabled:true,createdAt:previous?.createdAt??at,updatedAt:at};
-  if(!await this.available(value))throw new StoreError('Plugin, device declaration, or source scope changed; review before authorizing',409);
+  if(!await this.eligible(value))throw new StoreError('Plugin, device declaration, or source scope changed; review before authorizing',409);
   await this.records.save('grant',value.id,value);return value;
  });}
  async revokeGrant(id:string,raw:unknown){const input=actionCapabilityCommandSchema.parse(raw);return await this.records.command('revoke-grant:'+id,input,async ()=>{

@@ -7,6 +7,7 @@ import {EvidenceStore} from '../src/evidence-store.js';
 import {FileStore} from '../src/files.js';
 import {SourceStore} from '../src/sources.js';
 import {Actions} from '../src/actions.js';
+import {contextFailure} from '../src/model-evidence-authority.js';
 
 const target={executionLocation:'central-connector' as const,packageId:'generated-connector',instanceId:'connector',instanceRevision:1,capabilityId:'message.send',capabilityVersion:1};
 const message={conversationId:'generated',text:'Generated draft only'};
@@ -83,8 +84,10 @@ test('command receipts pin the connector build and owner scope, with revocation 
   const capability=messageSendPluginCapabilitySchema.parse({id:'message.send',version:1,inputSchema:'message.send.v1',outputSchema:'message.receipt.v1',
     operations:['message.send'],executionLocation:'central-connector',risk:'message-send',constraints:{confirmsEveryMessage:true,currentEvidence:true}});
   const plugin={packageId:target.packageId,instanceId:target.instanceId,instanceRevision:1,releaseDigest:'c'.repeat(64),capabilityDigest:sha256(JSON.stringify(capability))};
-  let revision=1;
+  let revision=1,suspend=false;
+  const reading=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
   const capabilities=new ActionCapabilities(store,sources,connections,async()=>{
+    if(suspend){suspend=false;reading.resolve();await resume.promise;}
     await store.db.get('SELECT 1');
     return [{name:'Generated',identity:{...plugin,instanceRevision:revision},capability}];
   });
@@ -113,6 +116,9 @@ test('command receipts pin the connector build and owner scope, with revocation 
     return proposal.id;
   };
   const id=await propose(0);
+  await assert.rejects(store.db.transaction(async()=>managed.dispatchApprovedAction(id)),/committed claim/);
+  assert.equal(executed,0);
+  assert.equal((await actions.get(id)).status,'approved');
   await Promise.all([managed.dispatchApprovedAction(id),managed.dispatchApprovedAction(id)]);
   assert.equal(executed,1);
   assert.equal((await actions.get(id)).status,'succeeded');
@@ -121,7 +127,16 @@ test('command receipts pin the connector build and owner scope, with revocation 
   assert.equal(await capabilities.messageSendGranted(target),false);
   assert.equal((await capabilities.inventory()).executionEnabled,false);
   revision=1;
-  await capabilities.revokeGrant(grant.id,{operationId:randomUUID(),expectedRevision:1});
+  const prior=await capabilities.grant(grant.id);
+  assert.ok(prior);
+  suspend=true;
+  const pending=capabilities.messageSendGranted(target);
+  try{
+    await reading.promise;
+    await capabilities.revokeGrant(grant.id,{operationId:randomUUID(),expectedRevision:1});
+  }finally{resume.resolve();}
+  assert.equal(await pending,false,'the owner withdrew the grant during provider discovery');
+  assert.equal(await capabilities.available(prior),false,'a retained descriptor cannot restore a revoked grant');
   assert.equal(await capabilities.messageSendGranted(target),false);
   assert.equal((await capabilities.grant(grant.id))?.state,'revoked');
   await managed.dispatchApprovedAction(later);
@@ -147,7 +162,7 @@ async function calendarFixture(t:import('node:test').TestContext){
   const capabilities=new ActionCapabilities(store,sources,connections,()=>[{name:'Generated calendar',calendarId:'generated',identity,capability}]);
   const chat=new Conversations(store);
   const wakes:string[]=[];
-  let owner:InstanceType<typeof OwnerCalendarInstructions>,external:InstanceType<typeof ExternalCalendarActions>,revoked=false;
+  let owner:InstanceType<typeof OwnerCalendarInstructions>,external:InstanceType<typeof ExternalCalendarActions>,revoked=false,unavailable=false;
   const actions=new Actions(store,files,async()=>{throw Error('unexpected query');},()=>false,{
     connectorTargets:()=>capabilities.centralConnectors(),ownerInstructionCurrent:action=>owner.current(action),externalCalendarCurrent:action=>external.current(action)
   });
@@ -155,15 +170,16 @@ async function calendarFixture(t:import('node:test').TestContext){
   owner=new OwnerCalendarInstructions(store,actions,{conversations:chat,assertContext:async input=>{
     assert.ok(input.historyContext);
     await chat.assertHistoryContext(input.historyContext);
-    if(revoked)throw Error('revoked');
+    if(unavailable)throw Error('generated context reader unavailable');
+    if(revoked)throw contextFailure('context_evidence_restricted');
   }},async current=>(await capabilities.resolveCentralTarget(current))?.identity);
   external=new ExternalCalendarActions(store,actions,capabilities,connections,{enabled:()=>true},id=>wakes.push(id));
   t.after(async()=>{await external.close();await actions.close();await files.close();await connections.close();await store.close();await rm(dir,{recursive:true,force:true});});
-  return {store,actions,chat,owner,external,wakes,withdraw:()=>{revoked=true;}};
+  return {store,actions,chat,owner,external,wakes,outage:(value:boolean)=>{unavailable=value;},withdraw:()=>{revoked=true;}};
 }
 
 test('the exact owner instruction and history must survive through the conversation and calendar commit',async t=>{
-  const {store,chat,owner,actions,withdraw}=await calendarFixture(t);
+  const {store,chat,owner,actions,withdraw,outage}=await calendarFixture(t);
   const message=await chat.receive({question:'Create the generated appointment'}),runId=randomUUID();
   const queued=await chat.attachRun(message.id,runId,{expectedVersion:message.version});
   const running=await chat.running(message.id,{expectedVersion:queued.version});
@@ -178,6 +194,11 @@ test('the exact owner instruction and history must survive through the conversat
   assert.equal((await actions.page()).total,0);
   await accept();
   assert.equal(await owner.accepted(reference.id),true);
+  outage(true);
+  await assert.rejects(owner.accepted(reference.id),/generated context reader unavailable/);
+  await assert.rejects(actions.get(reference.id),/generated context reader unavailable/);
+  outage(false);
+  assert.equal((await actions.get(reference.id)).status,'approved');
   withdraw();
   assert.equal(await owner.accepted(reference.id),false);
   assert.equal((await actions.get(reference.id)).status,'stale');
