@@ -22,7 +22,7 @@ async function rank(task:VectorTask,signal:AbortSignal){
           AND vector_norm(embedding)>0 THEN embedding <=> ${param}::vector END distance
         FROM (${query.sql}) visible
       ), best AS (
-        SELECT id,1-distance AS score,md5(embedding::text) AS "embeddingHash"
+        SELECT id,1-distance AS score,encode(sha256(convert_to(embedding::text,'UTF8')),'hex') AS "embeddingHash"
         FROM scored WHERE distance IS NOT NULL ORDER BY distance,id LIMIT $${query.values.length+2}
       )
       SELECT count(*) scanned,count(*) FILTER(WHERE distance IS NULL) invalid,
@@ -43,7 +43,7 @@ export async function scanVectors(task:VectorTask,signal:AbortSignal){
 
 export async function revalidateCandidates(db:PgDatabase,query:VectorQuery,scan:VectorScan){
   if(!scan.candidates.length)return [];
-  const rows=await db.all<{id:string;hash:string}>(`SELECT id,md5(embedding::text) hash FROM (${query.sql}) scoped
+  const rows=await db.all<{id:string;hash:string}>(`SELECT id,encode(sha256(convert_to(embedding::text,'UTF8')),'hex') hash FROM (${query.sql}) scoped
     WHERE id=ANY($${query.values.length+1}::text[])`,[...query.values,scan.candidates.map(c=>c.id)]);
   const current=new Map(rows.map(r=>[r.id,r.hash]));
   return scan.candidates.filter(c=>current.get(c.id)===c.embeddingHash).map(({id,score})=>({id,score}));

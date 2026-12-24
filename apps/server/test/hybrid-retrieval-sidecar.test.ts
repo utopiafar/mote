@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
@@ -10,7 +11,7 @@ import {EvidenceStore as Store, hasHighSignalVectorText} from '../src/evidence-s
 import {Indexer} from '../src/indexer.js';
 import {LEXICAL_EMPTY_MIN_VECTOR_SCORE, RRF_DEFAULT_K, fuseRrfHybrid} from '../src/hybrid-retrieval.js';
 import {decodeVector, encodeVector, normalizeVector, shapeVector, truncateMrlVector, vectorDigest} from '../src/vector-codec.js';
-import {scanVectors} from '../src/vector-work.js';
+import {scanVectors, revalidateCandidates} from '../src/vector-work.js';
 
 type EmbeddingRequest = {model: string; input: string};
 type ProviderCall = {path: string; method: string; body: EmbeddingRequest};
@@ -46,7 +47,7 @@ async function fixture(
     provider.listen(0, '127.0.0.1', () => { provider.off('error', reject); resolve(); });
   });
   const directory = mkdtempSync(join(tmpdir(), 'mote-sidecar-fixture-'));
-  const store = new Store(directory, {embeddingEnabled: true});
+  const store = await openTestStore(directory, {embeddingEnabled: true});
   const config = {
     model: options.model ?? 'generated-embedding-fixture',
     baseUrl: `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,
@@ -55,7 +56,7 @@ async function fixture(
   const indexer = new Indexer(store, config, undefined, undefined, undefined, options.targetDimensions === undefined ? {} : {targetDimensions: options.targetDimensions});
   t.after(async () => {
     await indexer.close();
-    store.close();
+    await store.close();
     provider.closeAllConnections();
     await new Promise<void>((resolve, reject) => provider.close(error => error ? reject(error) : resolve()));
     rmSync(directory, {recursive: true, force: true});
@@ -98,10 +99,10 @@ test('MRL truncation and L2 normalization shape a query and a document identical
   assert.deepEqual(normalizeVector([3, 4]), [0.6, 0.8]);
 });
 
-test('the vector scan scores compact BLOBs and legacy JSON rows with the same exact cosine', async t => {
+test('pgvector scores vectors from compact and legacy JSON codecs with the same exact cosine', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-sidecar-scan-'));
-  const store = new Store(directory);
-  t.after(() => { store.close(); rmSync(directory, {recursive: true, force: true}); });
+  const store = await openTestStore(directory);
+  t.after(async () => { await store.close(); rmSync(directory, {recursive: true, force: true}); });
   const ids = {blobExact: randomUUID(), jsonExact: randomUUID(), blobOrthogonal: randomUUID()};
   const records = [
     {id: ids.blobExact, ocrText: 'Generated sidecar blob row'},
@@ -109,19 +110,25 @@ test('the vector scan scores compact BLOBs and legacy JSON rows with the same ex
     {id: ids.blobOrthogonal, ocrText: 'Generated sidecar orthogonal row'},
   ].map(record => ({...record, deviceId: 'generated-sidecar-device', deviceName: 'Generated', platform: 'import', capturedAt: '2026-09-12T01:00:00.000Z', durationMs: 0, source: 'note'}));
   await store.ingestBatch(records);
-  const set = store.db.prepare("UPDATE items SET embedding=?,embedding_model='fixture',index_status='indexed' WHERE id=?");
-  set.run(encodeVector([3, 4]), ids.blobExact);
-  set.run('[3,4]', ids.jsonExact);
-  set.run(encodeVector([4, -3]), ids.blobOrthogonal);
-  const scan = (await scanVectors({path: join(directory, 'mote.sqlite'), queries: [store.vectorQuery('fixture', {deviceId: 'generated-sidecar-device'})], vector: [0.6, 0.8], limit: 3}, AbortSignal.timeout(5000)))[0]!;
+  // Both accepted encodings must decode to real PG vectors before storage.
+  const set = (source: Uint8Array | string, id: string) =>
+    store.db.run("UPDATE items SET embedding=$1::vector,embedding_model='fixture',index_status='indexed' WHERE id=$2", [JSON.stringify(Array.from(decodeVector(source)!)),id]);
+  await set(encodeVector([3, 4]), ids.blobExact);
+  await set('[3,4]', ids.jsonExact);
+  await set(encodeVector([4, -3]), ids.blobOrthogonal);
+  const scan = (await scanVectors({db: store.db, queries: [store.vectorQuery('fixture', {deviceId: 'generated-sidecar-device'})], vector: [0.6, 0.8], limit: 3}, AbortSignal.timeout(5000)))[0]!;
   assert.equal(scan.coverage.scanned, 3);
   assert.equal(scan.coverage.invalid, 0);
-  assert.deepEqual(scan.candidates.map(candidate => candidate.id).slice(0, 2).sort(), [ids.blobExact, ids.jsonExact].sort(), 'the BLOB row and the legacy JSON row score identically');
+  assert.deepEqual(scan.candidates.map(candidate => candidate.id).slice(0, 2).sort(), [ids.blobExact, ids.jsonExact].sort(), 'compact and legacy inputs score identically');
   assert.equal(scan.candidates[2]!.id, ids.blobOrthogonal);
   assert.ok(Math.abs(scan.candidates[0]!.score - 1) < 1e-6);
   assert.ok(Math.abs(scan.candidates[1]!.score - 1) < 1e-6);
   assert.ok(Math.abs(scan.candidates[2]!.score) < 1e-6);
   assert.ok(scan.candidates.every(candidate => candidate.embeddingHash.length === 64));
+  assert.equal(scan.candidates[0]!.embeddingHash,scan.candidates[1]!.embeddingHash);
+  const query=store.vectorQuery('fixture',{deviceId:'generated-sidecar-device'});
+  await set('[4,3]',ids.jsonExact);
+  assert.deepEqual((await revalidateCandidates(store.db,query,scan)).map(row=>row.id),[ids.blobExact,ids.blobOrthogonal]);
 });
 
 test('an instruction-tuned model prefixes queries only and never indexed documents', async t => {
@@ -153,7 +160,7 @@ test('MRL target dimensions shape every stored and queried vector to the configu
   const document = capture('Generated MRL body wide enough to exercise truncation.');
   await store.ingest(document);
   await indexer.tick();
-  const row = store.db.prepare('SELECT embedding FROM items WHERE id=?').get(document.id) as {embedding: Uint8Array};
+  const row = await store.db.get('SELECT embedding FROM items WHERE id=$1', [document.id]) as {embedding: Uint8Array};
   const stored = decodeVector(row.embedding)!;
   assert.equal(stored.length, 512);
   assert.ok(Math.abs(Math.hypot(...stored) - 1) < 1e-6);
@@ -208,7 +215,7 @@ test('the dual gate blocks low-cosine vector hits when the lexical channel is em
   await store.ingest(weak);
   await indexer.tick();
   const negative = {query: 'qzxqzx-absent'};
-  assert.deepEqual(store.search(negative), [], 'the negative query has zero lexical hits, so the gate is what decides');
+  assert.deepEqual(await store.search(negative), [], 'the negative query has zero lexical hits, so the gate is what decides');
   const blocked = await indexer.search(negative);
   assert.deepEqual(blocked.map(record => record.id), [], 'a lexical-zero-hit query admits no hit below the cosine gate');
   assert.equal(blocked.retrieval.mode, 'hybrid');
@@ -219,8 +226,8 @@ test('the dual gate blocks low-cosine vector hits when the lexical channel is em
 
 test('an unconfigured embedding degrades to the Cap-2 lexical path without throwing', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-sidecar-degraded-'));
-  const store = new Store(directory);
-  t.after(() => { store.close(); rmSync(directory, {recursive: true, force: true}); });
+  const store = await openTestStore(directory);
+  t.after(async () => { await store.close(); rmSync(directory, {recursive: true, force: true}); });
   const indexer = new Indexer(store, {model: '', baseUrl: '', apiKey: ''});
   t.after(() => indexer.close());
   const event = capture('Generated lexical-only evidence for degradation.');
@@ -268,10 +275,10 @@ test('high-signal gating keeps body-less fragments and desktop noise out of the 
   await indexer.tick();
   assert.equal(calls.length, 1, 'only the substantive capture reaches the embedding provider');
   assert.equal(calls[0]!.body.input.includes('substantive episode body'), true);
-  const status = (id: string) => (store.db.prepare('SELECT index_status FROM items WHERE id=?').get(id) as {index_status: string}).index_status;
-  assert.equal(status(substantive.id), 'indexed');
-  assert.equal(status(desktopNoise.id), 'text_ready');
-  assert.equal(status(punctuationOnly.id), 'text_ready');
+  const status = async (id: string) => (await store.db.get('SELECT index_status FROM items WHERE id=$1', [id]) as {index_status: string}).index_status;
+  assert.equal(await status(substantive.id), 'indexed');
+  assert.equal(await status(desktopNoise.id), 'text_ready');
+  assert.equal(await status(punctuationOnly.id), 'text_ready');
   // A skipped row leaves the queue, so a later tick is not starved by it.
   await indexer.tick();
   assert.equal(calls.length, 1);
