@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginStorage} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -84,12 +85,12 @@ async function fixture(t:TestContext,options:{installed?:boolean;prepareFailure?
     };
   };
   async function open(){
-    const store=new Store(join(directory,'control')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
-    let plugins:PluginCenter|undefined;
-    const local=createLocalImageProcessing({desired:()=>plugins?.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,modelStatus:status,createWorker});
+    const store=await openTestStore(join(directory,'control')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
+    let committed:Awaited<ReturnType<PluginCenter['control']['observeBuild']>>|undefined;
+    const local=createLocalImageProcessing({desired:()=>committed?.()?.desired,modelStatus:status,createWorker});
     const control=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
     const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-control-build',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:control.factory});
-    plugins=control.assembly;await control.startBuilds();
+    const plugins=control.assembly;committed=await plugins.control.observeBuild(LOCAL_IMAGE_PROCESSING_INSTANCE);await control.startBuilds();
     const app=Fastify();
     app.setErrorHandler((error,_req,reply)=>reply.code(error instanceof StoreError?error.statusCode:500).send({error:error.message}));
     registerPluginControlHttp(app,{plugins,bindings:{} as never,automation:{} as never,owner:req=>{
@@ -100,7 +101,7 @@ async function fixture(t:TestContext,options:{installed?:boolean;prepareFailure?
     return {store,executor,host,plugins,local,app,async close(){
       if(closed)return;closed=true;
       try{await app.close();await handle.close('shutdown');}
-      finally{try{await host.close();}finally{await executor.close();store.close();}}
+      finally{try{await host.close();}finally{await executor.close();await store.close();}}
     }};
   }
   runtime=await open();
@@ -109,8 +110,9 @@ async function fixture(t:TestContext,options:{installed?:boolean;prepareFailure?
     try{while(cleanups.length)await cleanups.pop()!();await runtime?.close();}
     finally{await Promise.all(workers.map(worker=>worker.close()));await rm(directory,{recursive:true,force:true});}
   });
-  const desired=()=>runtime!.plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE);
-  const request=async(enabled:boolean,input={...command(desired()?.revision??runtime!.plugins.revision()),selection:enabled?localImageProcessingSelection:null})=>{
+  const desired=async ()=>await runtime!.plugins.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE);
+  const request=async(enabled:boolean,prior?:unknown)=>{
+    const input=prior??{...command((await desired())?.revision??await runtime!.plugins.revision()),selection:enabled?localImageProcessingSelection:null};
     const response=await runtime!.app.inject({method:'PATCH',url:'/api/plugin-builds/'+LOCAL_IMAGE_PROCESSING_INSTANCE,headers:{authorization:'Bearer generated-owner'},payload:input});
     assert.equal(response.statusCode,200,response.body);return {body:response.json() as PluginBuildView,input};
   };
@@ -172,7 +174,7 @@ test('desired enablement survives missing or damaged weights and discovers insta
 test('worker preparation failure disposes partial resources, retains local intent and retries only on explicit refresh',async t=>{
   const f=await fixture(t,{installed:true,prepareFailure:true});await f.request(true);
   assert.deepEqual(f.runtime.local.port.state(),{enabled:true,state:'failed',reason:'worker_unavailable'});
-  assert.ok(f.runtime.local.selection());assert.ok(f.desired()!.desired);assert.equal(f.counts.resources,0);assert.equal(f.counts.disposed,1);assert.equal(f.counts.live,0);
+  assert.ok(f.runtime.local.selection());assert.ok((await f.desired())!.desired);assert.equal(f.counts.resources,0);assert.equal(f.counts.disposed,1);assert.equal(f.counts.live,0);
   await assert.rejects(call(f),localFailure('image_worker_unavailable'));assert.equal(f.counts.created,1);
   f.setPrepareFailure(false);await f.runtime.local.port.refresh();await call(f);
   assert.equal(f.counts.created,2);assert.equal(f.counts.live,1);assert.equal(f.counts.maxLive,1);
@@ -183,9 +185,10 @@ test('re-enable during stop waits for physical cleanup, cancels accepted calls a
   const held=f.worker.transport!.holdNext();t.after(()=>held.release());
   const pending=call(f),rejected=assert.rejects(pending);await held.started;
   const stopped=f.holdStop(),disabling=f.request(false);await stopped.started;
-  // selectBuild commits synchronously before its first lifecycle await. Hold
-  // that exact committed state instead of racing Fastify's request dispatch.
-  const enabling=f.runtime.plugins.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{...command(f.desired()!.revision),selection:localImageProcessingSelection});await rejected;
+  // Hold physical stop while the independent PostgreSQL command commits.
+  const enabling=f.runtime.plugins.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{...command((await f.desired())!.revision),selection:localImageProcessingSelection});await rejected;
+  for(const deadline=Date.now()+3000;Date.now()<deadline&&!(await f.desired())?.desired;)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual((await f.desired())?.desired,localImageProcessingSelection);
   assert.equal(f.runtime.local.port.state().enabled,true,'the newly committed intent is distinct from the still-stopping worker');
   assert.equal(f.counts.started,1);assert.equal(f.counts.live,1);
   await assert.rejects(call(f),localFailure('image_worker_unavailable'));
@@ -209,7 +212,7 @@ test('a task ignoring cancellation drains before worker disposal and its late va
   const pending=f.runtime.local.port.run(async signal=>{
     signal.addEventListener('abort',aborted,{once:true});await held.wait();return 'Generated late success';
   },new AbortController().signal),rejected=assert.rejects(pending);
-  await held.started;const disabling=f.runtime.plugins.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{...command(f.desired()!.revision),selection:null});await revoked;
+  await held.started;const disabling=f.runtime.plugins.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{...command((await f.desired())!.revision),selection:null});await revoked;
   assert.equal(f.counts.live,1);assert.equal(f.counts.disposed,0);
   held.release();await rejected;await disabling;
   assert.equal(f.counts.live,0);assert.equal(f.counts.disposed,1);assert.equal(f.runtime.local.selection(),undefined);
@@ -228,21 +231,21 @@ test('graceful replacement withdraws admission and drains accepted HTTP work bef
 
 test('shutdown during preparation disposes the partial activation and cannot launch a late worker',async t=>{
   const f=await fixture(t,{installed:true}),held=f.holdPrepare();
-  const input={...command(f.desired()?.revision??f.runtime.plugins.revision()),selection:localImageProcessingSelection};
+  const input={...command((await f.desired())?.revision??await f.runtime.plugins.revision()),selection:localImageProcessingSelection};
   const enabling=f.runtime.app.inject({method:'PATCH',url:'/api/plugin-builds/'+LOCAL_IMAGE_PROCESSING_INSTANCE,headers:{authorization:'Bearer generated-owner'},payload:input});
   await held.started;
   const closing=f.runtime.host.close();held.release();const interrupted=await enabling;await closing;
   assert.equal(interrupted.statusCode,503,interrupted.body);
   assert.equal(f.counts.started,0);assert.equal(f.counts.resources,0);assert.equal(f.counts.disposed,1);
   await f.restart();
-  assert.equal(f.desired()?.operationId,input.operationId,'restart restores the exact recorded owner choice');
+  assert.equal((await f.desired())?.operationId,input.operationId,'restart restores the exact recorded owner choice');
   assert.equal(f.runtime.local.port.state().enabled,true);assert.equal(f.runtime.local.port.state().state,'stopped');assert.equal(f.counts.started,0);
   await f.request(true);assert.equal(f.runtime.local.port.state().state,'ready');assert.equal(f.counts.started,1);
 });
 
 test('a stopped Central restores the durable choice exactly once, and a dead worker stays locally unavailable until explicit recovery',async t=>{
-  const f=await fixture(t,{installed:true});await f.request(true);const installation=f.desired()!.installationId;
-  await f.restart();assert.equal(f.desired()!.installationId,installation);assert.equal(f.counts.started,2);assert.equal(f.counts.maxLive,1);
+  const f=await fixture(t,{installed:true});await f.request(true);const installation=(await f.desired())!.installationId;
+  await f.restart();assert.equal((await f.desired())!.installationId,installation);assert.equal(f.counts.started,2);assert.equal(f.counts.maxLive,1);
   await f.worker.close();await assert.rejects(call(f),localFailure('image_worker_unavailable'));
   assert.deepEqual(f.runtime.local.port.state(),{enabled:true,state:'failed',reason:'worker_unavailable'});assert.ok(f.runtime.local.selection());
   await assert.rejects(call(f),localFailure('image_worker_unavailable'));assert.equal(f.counts.started,2);
@@ -296,7 +299,7 @@ async function intake(t:TestContext,options:{installed?:boolean;authorize?:boole
     ocrCalls++;const parts:Buffer[]=[];for await(const part of input.readOriginal())parts.push(part);
     const image=f.images.find(image=>sha256(image.bytes)===sha256(Buffer.concat(parts)))!;assert.ok(image);return structuredClone(image.ocr);
   };
-  const sourceId='generated-local-image-plugin';central.sources.register({id:sourceId,name:'Generated image plugin input',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
+  const sourceId='generated-local-image-plugin';await central.sources.register({id:sourceId,name:'Generated image plugin input',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
   await setFixtureModelProcessing(central,options.authorize===false?'off':'on');
   return {...f,get worker(){return f.worker;},get runtime(){return f.runtime;},node:central,calls:()=>({configured:configuredCalls,local:localCalls,ocr:ocrCalls}),async upload(image=f.images[1]){
     const headers={authorization:'Bearer '+config.privateCredential!.token};
@@ -308,25 +311,26 @@ async function intake(t:TestContext,options:{installed?:boolean;authorize?:boole
 }
 
 test('local enable, unavailability and disable preserve archive/OCR/products and all Memory, Ask, ASR and image settings',async t=>{
-  const f=await intake(t,{installed:true}),models=f.node.modelSettings.view(),settings=f.node.perception.settings(),processing=f.node.processing.currentSettings(),authorization=f.node.modelAuthorization.view();
+  const f=await intake(t,{installed:true}),models=f.node.modelSettings.view(),settings=f.node.perception.settings(),processing=f.node.processing.currentSettings(),authorization=await f.node.modelAuthorization.view();
   const prior=await f.upload();await f.settle();assert.equal(f.calls().configured,1);
-  const priorProducts=f.node.perception.detail(prior).products;await f.request(true);
+  const priorProducts=(await f.node.perception.detail(prior)).products;await f.request(true);
   const local=await f.upload();await f.settle();assert.equal(f.calls().local,1);assert.equal(f.calls().configured,1);
-  const localProducts=f.node.perception.detail(local).products;assert.ok(localProducts.some(product=>product.kind==='understanding'));
+  const localProducts=(await f.node.perception.detail(local)).products;assert.ok(localProducts.some(product=>product.kind==='understanding'));
   await f.worker.close();const failed=await f.upload();await f.settle();
-  assert.equal(f.node.perception.detail(failed).jobs.find(job=>job.name==='understanding')?.error,'image_worker_unavailable');
+  assert.equal((await f.node.perception.detail(failed)).jobs.find(job=>job.name==='understanding')?.error,'image_worker_unavailable');
   assert.equal(f.calls().configured,1,'failed local availability never falls back to the configured model');
-  assert.ok(f.node.perception.detail(failed).products.some(product=>product.kind==='ocr'));assert.equal(f.node.files.detail(failed).hasOriginal,true);
+  assert.ok((await f.node.perception.detail(failed)).products.some(product=>product.kind==='ocr'));assert.equal((await f.node.files.detail(failed)).hasOriginal,true);
   await f.request(false);const configured=await f.upload();await f.settle();assert.equal(f.calls().configured,2);
-  assert.ok(f.node.perception.detail(configured).products.some(product=>product.kind==='understanding'));
-  assert.deepEqual(f.node.perception.detail(prior).products,priorProducts);assert.deepEqual(f.node.perception.detail(local).products,localProducts);
+  assert.equal((await f.node.perception.detail(failed)).jobs.find(job=>job.name==='understanding')?.error,'image_worker_unavailable','a new upload must not resubmit the previously blocked local input');
+  assert.ok((await f.node.perception.detail(configured)).products.some(product=>product.kind==='understanding'));
+  assert.deepEqual((await f.node.perception.detail(prior)).products,priorProducts);assert.deepEqual((await f.node.perception.detail(local)).products,localProducts);
   for(const id of [prior,local,failed,configured]){
-    assert.equal(f.node.files.detail(id).hasOriginal,true);assert.equal(f.node.files.detail(id).sha256,sha256(f.images[1].bytes));
-    assert.equal(f.node.perception.detail(id).products.find(product=>product.kind==='ocr')?.text,f.images[1].ocr.segments.map(segment=>segment.text).join('\n'));
+    assert.equal((await f.node.files.detail(id)).hasOriginal,true);assert.equal((await f.node.files.detail(id)).sha256,sha256(f.images[1].bytes));
+    assert.equal((await f.node.perception.detail(id)).products.find(product=>product.kind==='ocr')?.text,f.images[1].ocr.segments.map(segment=>segment.text).join('\n'));
   }
-  assert.deepEqual(f.node.modelSettings.view(),models);assert.deepEqual(f.node.perception.settings(),settings);assert.deepEqual(f.node.processing.currentSettings(),processing);assert.deepEqual(f.node.modelAuthorization.view(),authorization);
+  assert.deepEqual(f.node.modelSettings.view(),models);assert.deepEqual(f.node.perception.settings(),settings);assert.deepEqual(f.node.processing.currentSettings(),processing);assert.deepEqual(await f.node.modelAuthorization.view(),authorization);
   assert.equal(f.node.modelSettings.select('memory').settings.model,'generated-memory-model');assert.equal(f.node.modelSettings.select('chat').settings.model,'generated-chat-model');
-  assert.equal(f.node.memories.list().length,0);
+  assert.equal((await f.node.memories.list()).length,0);
   assert.equal(f.calls().ocr,1,'the existing same-original OCR cache is reused across all four uploads and plugin toggles');
 });
 
@@ -334,22 +338,23 @@ test('disabling in-flight local intake rejects its late interpretation and leave
   const f=await intake(t,{installed:true});await f.request(true);
   const held=f.worker.transport!.holdNext();f.defer(()=>held.release());const id=await f.upload(),running=f.node.perception.tick();
   await held.started;await f.request(false);await running;held.release();await f.settle();
-  const detail=f.node.perception.detail(id);
+  const detail=await f.node.perception.detail(id);
   assert.equal(detail.products.some(product=>product.kind==='understanding'),false);assert.ok(detail.products.some(product=>product.kind==='ocr'));
-  assert.notEqual(detail.jobs.find(job=>job.name==='understanding')?.state,'succeeded');assert.equal(f.node.files.detail(id).hasOriginal,true);
+  assert.notEqual(detail.jobs.find(job=>job.name==='understanding')?.state,'succeeded');assert.equal((await f.node.files.detail(id)).hasOriginal,true);
   assert.equal(f.calls().configured,0);assert.equal(f.counts.live,0);
-  const next=await f.upload();await f.settle();assert.equal(f.calls().configured,1);assert.ok(f.node.perception.detail(next).products.some(product=>product.kind==='understanding'));
-  assert.equal(f.node.perception.detail(id).products.some(product=>product.kind==='understanding'),false,'new uploads do not automatically rerun the interrupted original');
+  const next=await f.upload();await f.settle();assert.equal(f.calls().configured,1);assert.ok((await f.node.perception.detail(next)).products.some(product=>product.kind==='understanding'));
+  assert.equal((await f.node.perception.detail(id)).products.some(product=>product.kind==='understanding'),false,'new uploads do not automatically rerun the interrupted original');
 });
 
 test('missing weights keep new intake locally blocked; an enabled ready plugin cannot open background authorization or original-image access',async t=>{
   const f=await intake(t,{authorize:false});await f.request(true);const id=await f.upload();await f.settle();
-  assert.deepEqual(f.calls(),{configured:0,local:0,ocr:0});assert.equal(f.node.modelAuthorization.view().state,'off');
-  assert.equal(f.node.perception.settings().allowQueryImages,false);assert.equal(f.node.files.detail(id).hasOriginal,true);
+  assert.deepEqual(f.calls(),{configured:0,local:0,ocr:0});assert.equal((await f.node.modelAuthorization.view()).state,'off');
+  assert.equal(f.node.perception.settings().allowQueryImages,false);assert.equal((await f.node.files.detail(id)).hasOriginal,true);
   await assert.rejects(f.node.featureServices.archiveReader.readImage!({id}),{code:'image_disclosure_disabled'});
   await authorizeFixtureModels(f.node);const missing=await f.upload();await f.settle();
-  assert.equal(f.node.perception.detail(missing).jobs.find(job=>job.name==='understanding')?.error,'model_missing');
+  assert.equal((await f.node.perception.detail(missing)).jobs.find(job=>job.name==='understanding')?.error,'model_missing');
   assert.equal(f.calls().configured,0);assert.equal(f.calls().local,0);assert.equal(f.calls().ocr,1);
   await f.install();await f.runtime.local.port.refresh();const ready=await f.upload();await f.settle();assert.equal(f.calls().local,1);
-  assert.equal(f.node.perception.settings().allowQueryImages,false);assert.equal(f.node.files.detail(ready).hasOriginal,true);
+  assert.equal((await f.node.perception.detail(missing)).jobs.find(job=>job.name==='understanding')?.error,'model_missing');
+  assert.equal(f.node.perception.settings().allowQueryImages,false);assert.equal((await f.node.files.detail(ready)).hasOriginal,true);
 });

@@ -468,6 +468,11 @@ export class ImageProcessing {
      await this.upsertJob(row.capture_id,stage.name,'waiting',null,Date.now(),1,true);
      const job=(await this.getJob(row.capture_id,stage.name))!;
      if(['succeeded','cancelled'].includes(job.state)||job.attempts>=4||job.available_at>Date.now())continue;
+     // An intake blocked by its local model must not silently switch to
+     // configured inference (or retry a prior upload) on a later intake.
+     // Explicit retry reopens the job in the waiting state.
+     if(stage.kind==='understanding'&&job.state==='blocked'&&
+       (job.error==='image_worker_unavailable'||job.error==='model_missing'))continue;
      if(stage.kind!=='ocr'&&understandingFingerprint!==currentUnderstanding){
       for(const prior of (await this.engine.list({operationId:'image:'+row.capture_id,limit:100})).items)if(prior.kind!=='images.ocr'&&prior.input.generation===row.generation&&!['succeeded','cancelled','superseded'].includes(prior.state))await this.engine.cancel(prior.id,true,'input_changed');
       await db.run("UPDATE pipeline_work_queue SET content_text='cancelled',metadata_json=metadata_json||jsonb_build_object('error','input_changed') WHERE id=$1 AND kind='perception_job'",[`pjob:${row.capture_id}:${stage.name}`]);continue;
