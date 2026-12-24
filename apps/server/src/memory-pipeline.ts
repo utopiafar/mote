@@ -1953,7 +1953,11 @@ export class MemoryPipeline {
           };
           const modelSessionId='memory:'+id+':'+batch.id+':'+generationContract;
           const input:MemoryPipelineQuery={...await this.modelInput(job,batch,chunks),modelSessionId:modelSessionId+':extract',signal,validateOutput,onProgress:async event=>await observe(event.stage),onTrace:async ()=>await observe(),traceContext:{operationId:'memory:'+id,jobId:id,batchId:batch.id,batchIndex:batch.index,attempt:batch.attempts,phase:'extract'}};
-          const draftKeyFor=(generation:string)=>sha256(JSON.stringify(['memory-extraction-draft@2',generation,(batch.artifactRefs??[]).map(ref=>({...ref})).sort((a,b)=>a.id.localeCompare(b.id)),summaries.slice().sort((a,b)=>a.id.localeCompare(b.id))]));
+          // The generation describes the input. Reusing a private phase output
+          // also requires the same extractor policy and model configuration.
+          // A review-only provider switch retains its pinned extraction identity.
+          const extractionFingerprint=(batch.extractionConfiguration??job.configuration)?.fingerprint;
+          const draftKeyFor=(generation:string)=>sha256(JSON.stringify(['memory-extraction-draft@3',generation,this.options.phases.skillVersion,extractionFingerprint,(batch.artifactRefs??[]).map(ref=>({...ref})).sort((a,b)=>a.id.localeCompare(b.id)),summaries.slice().sort((a,b)=>a.id.localeCompare(b.id))]));
           const draftKey=draftKeyFor(generationContract);
           const priorModel=batch.extractionConfiguration;
           const savedDraftKey=draftKey;

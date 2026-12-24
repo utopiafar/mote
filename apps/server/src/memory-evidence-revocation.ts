@@ -80,6 +80,9 @@ export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],d
         ELSE '{}'::jsonb END WHERE id=ANY($1)`,[batches,reason]);
     await tx.run(`UPDATE memory_jobs SET json=(json-'private'#-'{workPackage,goal}'#-'{workPackage,instruction}')||'{"privateRetired":true}'
       WHERE id=ANY($1) OR id IN (SELECT job_id FROM memory_batches WHERE id=ANY($2))`,[matching('memory_job'),batches]);
+    // The set-based invalidation above bypasses the per-batch save hook.
+    // Retire private drafts before releasing the evidence locks.
+    if(batches.length)await tx.run("DELETE FROM memory_phase_drafts WHERE kind='memory_phase_output' AND item_id=ANY($1)",[batches]);
     await reconcileSupersededMemoryJobs(db,batches,reason);
     if(memories.length||keep.length||batches.length)await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
     return memories;
