@@ -1,3 +1,4 @@
+import {isAbsentSource} from './sources.js';
 import {assertQueryAuthority} from './query-authority.js';
 import {asyncFilter,asyncMap,asyncSome} from './async-collections.js';
 import type {QueryInput} from '@mote/agent';
@@ -29,7 +30,7 @@ export interface ModelEvidenceAuthorityDependencies {
 export function createModelEvidenceAuthority(dependencies:ModelEvidenceAuthorityDependencies){
   const {resolveLineage,reader:evidenceReader,conversations,sourceContexts,authorization:modelAuthorization,host:modelAuthorizationHost,readEvidence}=dependencies;
   const sourceAllowed=async(id:string)=>{
-    try{const source=await evidenceReader.sources.getSource(id);return source.enabled&&source.retention!=='reference'&&(!modelAuthorization.currentId||await modelAuthorization.allowsDisclosure({sourceId:id}));}catch{return false;}
+    try{const source=await evidenceReader.sources.getSource(id);return source.enabled&&source.retention!=='reference'&&(!modelAuthorization.currentId||await modelAuthorization.allowsDisclosure({sourceId:id}));}catch(error){if(!isAbsentSource(error))throw error;return false;}
   };
   const selectedQuerySources=async (ids:readonly string[])=>await asyncFilter([...new Set(ids)],sourceAllowed);
   const policyFor=async(scope:QueryScope|undefined)=>{

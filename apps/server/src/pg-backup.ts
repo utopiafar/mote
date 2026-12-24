@@ -1,3 +1,5 @@
+import {discardImportPreview} from './import-recovery.js';
+import type {InternalJob} from './imports.js';
 import {durableAssetHashes,validateChunkMetadata,type Asset} from './assets.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -41,8 +43,13 @@ async function prepareOfflineCopy(db:PgDatabase) {
         (content_text IN ('slack','notion') OR metadata_json->>'json' ~* '"(access_?token|refresh_?token|api_?key|password|secret|client_?secret|authorization|token)"[[:space:]]*:');
       UPDATE plugin_control_state SET metadata_json=metadata_json#-'{package,directory}'
         WHERE kind='plugin_build_instance' AND metadata_json->>'kind'='package';
-      UPDATE runtime_state SET value=(value::jsonb-'workspace'-'inputs')::text WHERE starts_with(key,'import_job:');
     `);
+    for(const row of await tx.all<{key:string;value:string}>("SELECT key,value FROM runtime_state WHERE starts_with(key,'import_job:')")){
+      const job=JSON.parse(row.value) as InternalJob;
+      if(job.status!=='completed')discardImportPreview(job);
+      const {workspace,inputs,...offline}=job;
+      await tx.run('UPDATE runtime_state SET value=$2 WHERE key=$1',[row.key,JSON.stringify(offline)]);
+    }
   });
 }
 

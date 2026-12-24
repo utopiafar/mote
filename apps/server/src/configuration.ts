@@ -24,7 +24,7 @@ export function serverConfiguration(bootstrap:ConfigurationBootstrap,service:Con
     readOnly:false,restartRequired:view.domains.some(domain=>domain.status==='restart-required'),
     description:'shared-configuration',
     storage:{
-      dataDir,sqlitePath:join(dataDir,'mote.sqlite'),assetDir:join(dataDir,'files','objects'),
+      dataDir,assetDir:join(dataDir,'files','objects'),
       logDir:diagnostics.directory?resolve(baseDir,diagnostics.directory):join(dataDir,'logs'),
       kind:storage.kind==='unknown'&&runtime==='native'?'local-directory':storage.kind,
       source:storage.source||(runtime==='native'?dataDir:null),mountPath:storage.mount||null,

@@ -133,7 +133,7 @@ export class InvalidationCoordinator {
     return this.authority;
   }
 
-  private async committed(action:()=>Promise<void>){
+  async committed(action:()=>Promise<void>){
     if(this.db?.inTransaction)this.db.afterCommit(action);
     else await action();
   }

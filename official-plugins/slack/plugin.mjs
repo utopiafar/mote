@@ -149,7 +149,7 @@ const connector = {
         const id = sourceId(item.id);
         let source;
         try { source = await ctx.sources.getSource(id); }
-        catch (error) { if (error?.statusCode !== 404) throw error; }
+        catch (error) { if (error?.code !== 'source_not_found') throw error; }
         return {id: item.id, type: item.type, name: item.name, sourceId: id, initialSync: source?.initialSync ?? 'all'};
       })),
       state: closed ? 'closed' : state,
@@ -187,7 +187,7 @@ const connector = {
       for (const item of doc.selected ?? []) {
         try {
           await ctx.sources.update(sourceId(item.id), {enabled: false});
-        } catch (error) { if (error?.statusCode !== 404) throw error; }
+        } catch (error) { if (error?.code !== 'source_not_found') throw error; }
       }
     };
 
@@ -714,7 +714,7 @@ const connector = {
               await ctx.sources.update(sourceId(previous.id), {enabled: false});
             } catch (error) {
               // Only an actually missing source is already stopped.
-              if (error?.statusCode !== 404) throw error;
+              if (error?.code !== 'source_not_found') throw error;
             }
           }
           const previous = doc;

@@ -585,3 +585,23 @@ test('adapter startup installs capability once and close is idempotent',async t=
   assert.deepEqual(closed,['c','c']);
   assert.equal(f.sources.capabilities.has('generated.connector'),false);
 });
+
+test('installed connectors have no vault, deployment secrets, owner history or cross-kind source access',async t=>{
+  const f=await fixture(t),status=instanceScope('status');
+  const adapter=createConnectorHostAdapter({manifests:[],context:f.context,dispatcher:f.dispatcher,
+    statusScope:status.scope,scopeFor:m=>instanceScope(m.id)});
+  t.after(async()=>{await adapter.close();await status.close();});
+  await f.sources.register({id:'other-source',kind:'custom',name:'Other',deviceId:'generated',platform:'import',retention:'snapshot',enabled:true});
+  await adapter.start();
+  let host!:import('../src/connectors/registry.js').InstalledConnectorContext;
+  await adapter.install({...manifest('generated-restricted'),create(context){host=context as unknown as typeof host;return {};}},
+    {configuration:{},secrets:{},catalog:[{kinds:['generated.connector']}]});
+  for(const key of ['store','evidenceReader','files','ownerAuthorization'])assert.equal(key in host,false);
+  for(const key of ['token','dataDir'])assert.equal(key in host.config,false);
+  for(const key of ['store','db','ownerHistory','sourceForUpdate','capabilities'])assert.equal(key in host.sources,false);
+  await assert.rejects(host.sources.getSource('other-source'),{code:'connector_source_forbidden'});
+  await assert.rejects(host.sources.update('other-source',{enabled:false}),{code:'connector_source_forbidden'});
+  assert.equal((await f.sources.getSource('other-source')).enabled,true);
+  await adapter.stop('generated-restricted');
+  await assert.rejects(host.sources.getSource('other-source'));
+});

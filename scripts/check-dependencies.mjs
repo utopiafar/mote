@@ -179,6 +179,43 @@ function extractBlock(text, anchorRegex, openChar = '{', closeChar = '}') {
   return null;
 }
 
+// Domain consumers never receive a driver or the storage-specific host root.
+// Check package JavaScript too. TypeScript alone cannot see unhandled calls
+// made after a dynamically loaded connector crosses the Cordis boundary.
+function checkDomainConsumers(root,violations){
+  const ts=createRequire(import.meta.url)('typescript');
+  const consumers=['action-input-scope','configuration','connection-services','features/connections','library-source-view',
+    'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
+    'connectors/registry','plugins/connector-host-adapter','plugins/service-plugin-loader','plugins/agent-view-routes']
+      .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
+  const official=walkSourceFiles(join(root,'official-plugins'));
+  for(const file of [...consumers,...official]){
+    const rel=relative(root,file),raw=readFileSync(file,'utf8');
+    const tree=ts.createSourceFile(file,raw,ts.ScriptTarget.Latest,true);
+    const reject=(node,reason)=>violations.push('[gate-4:domain-boundary] '+rel+':'+(tree.getLineAndCharacterOfPosition(node.getStart()).line+1)+' '+reason);
+    function visit(node){
+      if(ts.isPropertyAccessExpression(node)&&['db','sqlitePath','pgdata','poolConfig'].includes(node.name.text))
+        reject(node,'raw storage access');
+      if(ts.isStringLiteralLike(node)||ts.isTemplateHead(node)||ts.isTemplateMiddle(node)||ts.isTemplateTail(node)){
+        if(/^(?:pg|pg-native|node:sqlite|better-sqlite3)$|(?:^|\/)pg-(?:database|runtime|schema|evidence)\b|\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b/is.test(node.text))
+          reject(node,'storage import or SQL');
+      }
+      if(official.includes(file)&&ts.isCallExpression(node)&&ts.isPropertyAccessExpression(node.expression)){
+        const call=node.expression,receiver=call.expression.getText(tree),method=call.name.text;
+        if(/^(?:ctx\.)?(?:sources|state)$/.test(receiver)||
+          (receiver==='binding'&&!['captureRead','onReadInvalidated'].includes(method))||
+          (/(?:^|\.)pin$/.test(receiver)&&method==='current')){
+          const parent=node.parent;
+          if(!ts.isAwaitExpression(parent)&&!ts.isReturnStatement(parent)&&!(ts.isArrowFunction(parent)&&parent.body===node))
+            reject(node,'await or return '+call.getText(tree));
+        }
+      }
+      ts.forEachChild(node,visit);
+    }
+    visit(tree);
+  }
+}
+
 function runArchitectureChecks(repoRoot) {
   const violations = [];
   const serverSrc = join(repoRoot, 'apps', 'server', 'src');
@@ -187,6 +224,7 @@ function runArchitectureChecks(repoRoot) {
     return violations;
   }
   const files = walkSourceFiles(serverSrc);
+  checkDomainConsumers(repoRoot,violations);
 
   // Gate 1: Zero business triggers (only explicit allowlisted pure FTS5 sync triggers).
   const triggerRe = /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_]\w*\.)?["'`[]?([A-Za-z_]\w*)["'`\]]?/gi;
@@ -299,7 +337,7 @@ if (process.argv.includes('--architecture')) {
     for (const v of violations) console.error(`  - ${v}`);
     process.exitCode = 1;
   } else {
-    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2)');
+    console.log('check:architecture ok (gates: zero-business-triggers, ambient-isolation, single-track-v2, domain-boundary)');
   }
 } else {
   // Check manifests without importing packages: workspace builds have not run yet,

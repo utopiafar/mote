@@ -1,3 +1,4 @@
+import {isAbsentSource} from './sources.js';
 import {asyncFilter,asyncSome,asyncFlatMap,asyncMap} from './async-collections.js';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
@@ -66,7 +67,7 @@ export class AssistantWorkbench {
   private async visible(matter:Matter,scope:QueryScope){
     if(emptyScope(scope)||!containsScope(scope,matter.scope))return false;
     if(matter.scope.kind==='selection'&&await asyncSome(matter.scope.sourceIds??[],async id=>{
-      try{await this.reader.sources.getSource(id);return false;}catch{return true;}
+      try{await this.reader.sources.getSource(id);return false;}catch(error){if(!isAbsentSource(error))throw error;return true;}
     }))return false;
     return (await this.evidence(matter.evidenceIds,scope)).length===matter.evidenceIds.length;
   }
@@ -83,7 +84,7 @@ export class AssistantWorkbench {
   private async memorySources(memory:Memory){
     return [...new Set(await asyncFlatMap(memory.evidence,async proof=>{
       if(!proof.sourceId)return [];
-      try{return [(await this.reader.sources.getSource(proof.sourceId)).name];}catch{return [];}
+      try{return [(await this.reader.sources.getSource(proof.sourceId)).name];}catch(error){if(!isAbsentSource(error))throw error;return [];}
     }))].join(', ');
   }
 

@@ -23,6 +23,14 @@ export function sourceRevisionHash({observedAt:_,...semantic}:SourceItem){
 }
 type Version={capture_id:string;hash:string};
 export type SourceRegistration=z.infer<typeof sourceConnectionSchema>;
+class SourceNotFound extends StoreError{
+  readonly code='source_not_found';
+  constructor(){super('Source not found',404);}
+}
+export function isAbsentSource(error:unknown){
+  return error instanceof SourceNotFound;
+}
+
 export class SourceStore {
   private readonly authorizationListeners=new Set<(id:string)=>void|Promise<void>>();
   private capabilityEpoch=0;
@@ -47,11 +55,20 @@ export class SourceStore {
   async listSources(){
     return (await this.store.db.all<{config_json:SourceConnection}>(`SELECT config_json FROM sources WHERE ${SOURCE_REGISTERED_SQL} ORDER BY id`)).map(r=>this.present(r.config_json));
   }
+  async findSource(id:string){
+    try{return await this.getSource(id);}catch(error){if(!isAbsentSource(error))throw error;}
+  }
+  async versionCapture(sourceId:string,externalId:string,revision:string){
+    const row=await this.store.db.get<{content_text:string}>(
+      "SELECT content_text FROM connector_sync_state WHERE kind='source_version' AND id=$1",
+      [sourceVersionId(sourceId,externalId,revision)]);
+    return row?.content_text;
+  }
   async getSource(id:string){return this.readSource(id,false);}
   sourceForUpdate(id:string){return this.readSource(id,true);}
   private async readSource(id:string,lock:boolean){
     const row=await this.store.db.get<{config_json:SourceConnection}>(`SELECT config_json FROM sources WHERE id=$1 AND ${SOURCE_REGISTERED_SQL} ${lock?'FOR UPDATE':''}`,[id]);
-    if(!row)throw new StoreError('Source not found',404);
+    if(!row)throw new SourceNotFound();
     return this.present(row.config_json);
   }
   async register(raw:unknown,authorize?:(source:SourceRegistration)=>void|Promise<void>){

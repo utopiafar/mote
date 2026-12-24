@@ -1,3 +1,4 @@
+import {isAbsentSource} from './sources.js';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import {fileEvidenceSchema,queryScopeSchema,type CaptureRecord,type DocumentActivity,type EvidenceDependencies,type FileCoverage,type FileRevision,type QueryScope,type SourceDocument,type SourceItem} from '@mote/shared';
@@ -53,7 +54,7 @@ export class FileObservationReader {
   private get store(){return this.reader.store;}
   private get files(){return this.reader.files;}
   private async capture(id:string){return (await this.store.evidenceMetadata([id]))[0];}
-  private async source(record:CaptureRecord){try{return await this.reader.sources.getSource(record.provenance!.sourceId);}catch{throw unavailable();}}
+  private async source(record:CaptureRecord){try{return await this.reader.sources.getSource(record.provenance!.sourceId);}catch(error){if(!isAbsentSource(error))throw error;throw unavailable();}}
   private async allowed(record:CaptureRecord,scope:QueryScope,predecessor=false){
     if(!selected(record,scope)||!(await this.source(record)).enabled)return false;
     const inline=predecessor&&record.provenance?.layer==='snapshot'&&(await this.source(record)).kind==='lark-docs'&&!await this.manifest(record.id);

@@ -664,7 +664,23 @@ export class EvidenceStore {
     const result=await this.db.run("UPDATE devices SET json=json||jsonb_build_object('lastSeenAt',$2::text),updated_at=now() WHERE id=$1",[deviceId,new Date().toISOString()]);
     if(result.changes)await bumpProjectionRevision(this.db,'connections');
   }
-  async devices(){return (await this.db.all<{json:DeviceRecord}>('SELECT json FROM devices')).map(r=>r.json);}
+  async captureTimes(ids:readonly string[]){
+    const rows=await this.db.all<{context_at:Date}>(`SELECT context_at FROM items WHERE kind='capture'
+      AND id=ANY($1::text[]) AND context_at IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded`,[[...new Set(ids)]]);
+    return rows.map(row=>row.context_at.toISOString());
+  }
+  async intakeOrigins(){
+    return this.db.all<{deviceId:string;platform:CaptureRecord['platform'];source:string}>(`SELECT DISTINCT device_id AS "deviceId",platform,capture_source AS source
+      FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND source_id IS NULL
+      ORDER BY device_id,platform,capture_source LIMIT 500`);
+  }
+  async firstIntakeSequence(captureId:string){
+    return (await this.db.get<{seq:number|null}>("SELECT MIN(seq) seq FROM changes WHERE id=$1 AND operation='upsert'",[captureId]))?.seq;
+  }
+  async hasArchivedVersion(id:string){
+    return Boolean(await this.db.get("SELECT FROM file_control_state WHERE id=$1 AND kind='file_version'",['fv:'+id]));
+  }
+  async devices(){return (await this.db.all<{json:DeviceRecord}>('SELECT json FROM devices ORDER BY id')).map(r=>r.json);}
   async updates(cursor:number,limit=100){
     const rows=await this.db.all<{seq:number;id:string;operation:string;changed_at:Date}>('SELECT seq,id,operation,changed_at FROM changes WHERE seq>$1 ORDER BY seq LIMIT $2',[cursor,limit]);
     const byId=new Map((await this.evidence(rows.filter(r=>r.operation==='upsert').map(r=>r.id))).map(r=>[r.id,r]));

@@ -1,5 +1,5 @@
 import type {FastifyInstance} from 'fastify';
-import {measureFileStorage,storageBreakdown} from '../storage-reads.js';
+import {storageBreakdown} from '../storage-reads.js';
 import type {storageStatistics} from '@mote/shared/storage-statistics';
 import {StoreError} from '../evidence-store.js';
 import type {PluginResourceScope} from '../runtime-scope.js';
@@ -47,7 +47,7 @@ export function vaultStorageRoutes(dependencies:VaultStorageRouteDependencies):S
     const measureStorage=()=>{
       if(pendingReport)return pendingReport;
       const run=(async()=>{
-        const report=await measureFileStorage(store.db,config.dataDir,files.objects);
+        const report=await files.measureStorage();
         if(!closed)cachedReport={value:report,fetchedAt:Date.now()};
         return report;
       })().finally(()=>{if(pendingReport===run)pendingReport=undefined;});

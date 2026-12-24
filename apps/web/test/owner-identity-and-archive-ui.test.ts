@@ -140,7 +140,7 @@ test('OwnerIdentitySettings confirms owner identity and saves assistant backfill
     version:1,revision:7,configFile:'/tmp/mote.yaml',lastError:null,
     domains:[{id:'assistant',saved:{backfillDays:30,autoArchiveDays:30,codingReviewIdeas:'unresolved_only',codingMaxOpenPerRepo:2,dedupCrossSourceContent:true},effective:{backfillDays:30,autoArchiveDays:30,codingReviewIdeas:'unresolved_only',codingMaxOpenPerRepo:2,dedupCrossSourceContent:true},fields:[],status:'applied'}],
     profile:'fixture',runtime:'native',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},baseDir:'/tmp',readOnly:false,restartRequired:false,description:'shared-configuration',
-    storage:{dataDir:'/tmp/data',sqlitePath:'/tmp/data/mote.sqlite',assetDir:'/tmp/assets',logDir:'/tmp/logs',kind:'local-directory',source:null,mountPath:null,description:'host-storage'},
+    storage:{dataDir:'/tmp/data',assetDir:'/tmp/assets',logDir:'/tmp/logs',kind:'local-directory',source:null,mountPath:null,description:'host-storage'},
   };
   const api={request:async(path:string,init?:RequestInit)=>{
     const method=init?.method??'GET',body=init?.body?JSON.parse(String(init.body)):undefined;

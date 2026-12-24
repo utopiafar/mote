@@ -26,7 +26,7 @@ async function fixture(t:any){
   return {root,d:dom.window.document};
 }
 function configuration(revision:number,savedSeconds=900):ServerConfiguration {
-  return {version:1,revision,configFile:'/generated/mote.yaml',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},lastError:null,profile:'test',runtime:'native',baseDir:'/generated',readOnly:false,restartRequired:savedSeconds!==300,description:'shared-configuration',storage:{dataDir:'/generated',sqlitePath:'/generated/mote.sqlite',assetDir:'/generated/files',logDir:'/generated/logs',kind:'local-directory',source:'/generated',mountPath:null,description:'host-storage'},domains:[{id:'connectors',saved:{syncIntervalMs:savedSeconds*1000},effective:{syncIntervalMs:300000},fields:[{path:'syncIntervalMs',effect:'restart'}],status:savedSeconds!==300?'restart-required':'applied'}]};
+  return {version:1,revision,configFile:'/generated/mote.yaml',hostConfigFile:null,ownerCredential:{configured:true,source:'programmatic'},lastError:null,profile:'test',runtime:'native',baseDir:'/generated',readOnly:false,restartRequired:savedSeconds!==300,description:'shared-configuration',storage:{dataDir:'/generated',assetDir:'/generated/files',logDir:'/generated/logs',kind:'local-directory',source:'/generated',mountPath:null,description:'host-storage'},domains:[{id:'connectors',saved:{syncIntervalMs:savedSeconds*1000},effective:{syncIntervalMs:300000},fields:[{path:'syncIntervalMs',effect:'restart'}],status:savedSeconds!==300?'restart-required':'applied'}]};
 }
 const button=(d:Document,label:string)=>Array.from(d.querySelectorAll<HTMLButtonElement>('button')).find(item=>item.textContent===label)!;
 

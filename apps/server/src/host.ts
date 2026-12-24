@@ -1,6 +1,6 @@
+import {isAbsentSource} from './sources.js';
 import {canonicalIngestEnvelopeSchema} from '@mote/shared';
 import {assertQueryAuthority,withQueryAuthority} from './query-authority.js';
-import {lockEvidence} from './pg-evidence.js';
 import {AssistantMatters} from './assistant-matters.js';
 import {createProcessingPackageHost} from './plugins/service-plugin-loader.js';
 import {AssistantWorkbench} from './assistant-workbench.js';
@@ -56,7 +56,6 @@ import {agentModelConnection,captureModelIdentity} from './model-authorization-h
 import {MODEL_FEATURES,DEFAULT_MODEL_MAX_TOKENS,modelProvider} from '@mote/shared/models';
 import {CODING_DIALOGUE_SCHEMA_VERSION,formatEvidenceRef} from '@mote/shared';
 import {imageOutput} from './evidence-image.js';
-import {fileAttachmentAvailable} from './file-attachments.js';
 import type {Context,Plugin} from '@deepseek-ai/cordis';
 import cors from '@fastify/cors';
 import staticFiles from '@fastify/static';
@@ -218,8 +217,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const publications=new Set<Promise<void>>();
   const failedPublications=new Set<()=>Promise<void>>();
   const publish=(work:()=>Promise<void>)=>{
-    if(store.db.inTransaction){store.db.afterCommit(work);return;}
-    const pending=work().catch(()=>{failedPublications.add(work);}).finally(()=>publications.delete(pending));
+    const pending=invalidation.committed(work).catch(()=>{failedPublications.add(work);}).finally(()=>publications.delete(pending));
     publications.add(pending);
   };
   const flushPublications=async()=>{
@@ -434,12 +432,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const archiveReader=withAmbientContextReader(agentFeatures.reader,()=>late.ambientContext);
   const directImage=(id:string)=>modelContext.getStore()?.directImages?.find(image=>image.id===id);
   const directImageAllowed=async(id:string)=>{
-    try{
-      const image=directImage(id),version=await files.version(id);
-      if(!image||version.object_hash!==image.hash||!(await store.evidence([id])).length||!await fileAttachmentAvailable(store,id))return false;
-      const head=await store.db.get("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2 AND content_text=$3",[version.source_id,version.external_id,id]);
-      return head?.current===true;
-    }catch{return false;}
+    const image=directImage(id);
+    return !!image&&await files.allowsDirectImage(id,image.hash);
   };
   const baseReader:ContextReader={...archiveReader,
     evidence:async args=>{
@@ -1046,19 +1040,14 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.beforeClose(()=>insightAutoAnalyzer.close());
   const notifyInsightCaptures=async(ids:readonly string[])=>{
     if(!ids.length)return;
-    const rows=await store.db.all<{context_at:Date}>("SELECT context_at FROM items WHERE kind='capture' AND id=ANY($1::text[]) AND context_at IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded",[[...new Set(ids)]]);
-    insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at.toISOString()));
+    insightAutoAnalyzer.notifyContentChanged(await store.captureTimes(ids));
   };
   resources.defer(store.onEvidenceInvalidated((ids,deleted)=>{if(ids&&!deleted)return notifyInsightCaptures(ids);}));
   resources.defer(invalidation.subscribe('itemUpdated',event=>{if(event.captureId)return notifyInsightCaptures([event.captureId]);}));
   resources.defer(invalidation.subscribe('contentChanged',async event=>{
     if(event.occurredAt?.length)insightAutoAnalyzer.notifyContentChanged(event.occurredAt);
     if(event.materialIds?.length){
-      const rows=await store.db.all<{context_at:Date}>(`SELECT DISTINCT i.context_at FROM items i
-        JOIN evidence_links e ON e.target_type='capture' AND e.target_id='capture:'||i.id
-        WHERE e.owner_type='material_rev' AND e.metadata_json->>'material_id'=ANY($1::text[])
-          AND i.context_at IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded`,[[...new Set(event.materialIds)]]);
-      insightAutoAnalyzer.notifyContentChanged(rows.map(row=>row.context_at.toISOString()));
+      insightAutoAnalyzer.notifyContentChanged(await materials.contextTimes(event.materialIds));
     }
   }));
   pluginCenter.onPluginStall=(pluginId,durationMs,label)=>{
@@ -1121,19 +1110,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         const batchEvidence=[...new Set(slice.flatMap(candidate=>candidate.evidenceIds))];
         if(!batchEvidence.length)continue;
         const originKey=`${IDENTITY_REPROCESS_ORIGIN_PREFIX}${fp}:${offset/IDENTITY_REPROCESS_CANDIDATES_PER_BATCH}:${runTag}`;
-        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),()=>store.db.transaction(async tx=>{
-          await lockEvidence(tx,['owner:identity']);
-          if(ownerIdentity.get().fingerprint!==identity.fingerprint)throw new StoreError('Owner identity changed',409);
-          await store.db.run('DELETE FROM memory_checkpoints WHERE evidence_id=ANY($1::text[])',[batchEvidence]);
-          const job=await memoryPipeline.create({
-            evidenceIds:batchEvidence,
-            originKey,
-            modelProfileId:profile.id,
-            modelOverride:modelSettings.view().defaultModels?.memory,
-          });
-          if(runAutomatically)store.db.afterCommit(()=>{void memoryPipeline.run(job.id).catch(()=>{});});
-          return job;
-        }));
+        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),()=>memoryPipeline.reprocessOwnerInputs({
+          evidenceIds:batchEvidence,originKey,modelProfileId:profile.id,modelOverride:modelSettings.view().defaultModels?.memory,
+        },()=>ownerIdentity.get().fingerprint===identity.fingerprint,runAutomatically));
         jobIds.push(created.id);
         queued+=slice.length;
       }
@@ -1148,7 +1127,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     refreshMaterial:async materialId=>{const ref=await materials.refreshItemAnnotation(materialId);await invalidation.onItemAnnotated({targetType:'item',targetId:materialId,materialId,changed:Boolean(ref)});return ref;},
     refreshSourceMaterials:async sourceId=>{const ids=await materials.refreshSourceAnnotation(sourceId);await invalidation.onSourceAnnotated({sourceId,materialIds:ids});return ids;},
     findMaterialsForCapture:captureId=>materials.findMaterialIdsForCapture(captureId),
-    getSourceOwnerRelation:async sourceId=>{try{return (await sources.getSource(sourceId)).ownerRelation??null;}catch{return null;}},
+    getSourceOwnerRelation:async sourceId=>{try{return (await sources.getSource(sourceId)).ownerRelation??null;}catch(error){if(!isAbsentSource(error))throw error;return null;}},
     reprocess:async({materialIds,captureIds,originKey})=>{
       const evidenceIds=new Set<string>();
       for(const matId of materialIds){
@@ -1174,7 +1153,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
               modelProfileId:profile.id,
               modelOverride:modelSettings.view().defaultModels?.memory,
             });
-            if(runAutomatically)store.db.afterCommit(()=>{void memoryPipeline.run(job.id).catch(()=>{});});
+            if(runAutomatically)memoryPipeline.startOnCommit(job.id);
             return job;
           });
           jobIds.push(created.id);

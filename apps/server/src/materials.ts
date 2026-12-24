@@ -213,6 +213,13 @@ export class MaterialStore {
     const raw=row&&JSON.parse(row.manifest).derivation;
     return raw===undefined?undefined:materialDerivationSchema.parse(raw);
   }
+  async contextTimes(ids:readonly string[]){
+    const rows=await this.store.db.all<{context_at:Date}>(`SELECT DISTINCT i.context_at FROM items i
+      JOIN evidence_links e ON e.target_type='capture' AND e.target_id='capture:'||i.id
+      WHERE e.owner_type='material_rev' AND e.metadata_json->>'material_id'=ANY($1::text[])
+        AND i.context_at IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded`,[[...new Set(ids)]]);
+    return rows.map(row=>row.context_at.toISOString());
+  }
   async isHostDerived(sourceId:string,externalId:string){
     const ref=materialId(sourceId,externalId);return Boolean(await this.derivation(ref));
   }

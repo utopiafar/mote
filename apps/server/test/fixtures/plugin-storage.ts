@@ -59,3 +59,31 @@ export async function testRegisterConnectors(app:FastifyInstance,context:Connect
   try{return await registerConnectors(app,owner,context,testPluginStorage(context.store),testing,manifests);}
   catch(error){await owner.fiber.dispose();throw error;}
 }
+
+// Exercise real committed transitions and rollback from the UI without
+// teaching the browser tests the storage layout of sources and checkpoints.
+export async function watchSourceEnables(store:Store,kind:string){
+  await store.db.exec(`CREATE TABLE generated_enable_modes(seq bigint GENERATED ALWAYS AS IDENTITY,mode text);
+    CREATE FUNCTION generated_enable_mode() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.kind=${escapeLiteral(kind)} AND NEW.enabled AND (TG_OP='INSERT' OR NOT OLD.enabled) THEN
+        INSERT INTO generated_enable_modes(mode) VALUES(NEW.config_json->>'initialSync');
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER generated_mode AFTER INSERT OR UPDATE ON sources FOR EACH ROW EXECUTE FUNCTION generated_enable_mode()`);
+  return async()=>(await store.db.all<{mode:string}>('SELECT mode FROM generated_enable_modes ORDER BY seq')).map(row=>row.mode);
+}
+
+export async function failSourceWrite(store:Store,kind:string,stateKey:string,failure:'selection'|'mode'|'enable'|'pause',id?:string){
+  const table=failure==='selection'?'plugin_control_state':'sources';
+  const condition=failure==='selection'?
+    `NEW.kind='plugin_instance_state' AND NEW.content_text=${escapeLiteral(stateKey)}
+     AND jsonb_array_length(((NEW.metadata_json->>'json')::jsonb)->'selected')>0`:
+    failure==='pause'?`NEW.id=${escapeLiteral(id!)} AND NOT NEW.enabled`:
+      `NEW.kind=${escapeLiteral(kind)} AND ${failure==='enable'?'NEW.enabled':"NEW.config_json->>'initialSync'='new_only'"}`;
+  await store.db.exec(`CREATE FUNCTION generated_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'generated write failure'; END $$;
+    CREATE TRIGGER generated_write_failure BEFORE UPDATE ON ${table} FOR EACH ROW WHEN (${condition}) EXECUTE FUNCTION generated_failure()`);
+  return ()=>store.db.exec(`DROP TRIGGER generated_write_failure ON ${table}; DROP FUNCTION generated_failure()`);
+}

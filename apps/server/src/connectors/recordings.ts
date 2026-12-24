@@ -1,3 +1,4 @@
+import {isAbsentSource} from '../sources.js';
 import {asyncMap} from '../async-collections.js';
 import {scheduler} from '../scheduler.js';
 import {EXECUTION_POLICIES} from '../execution-policy.js';
@@ -228,7 +229,7 @@ class RecordingRuntime {
   const sourceId=this.sourceId(),all=(await this.steps({limit:100,problemsFirst:true})).items;
   const counts=sourceId?await this.ctx.state.counts(sourceId):{transcripts:0,audio:0,empty:0};
   let ownerRelation:RecordingStatus['ownerRelation'];
-  if(sourceId)try{ownerRelation=(await this.ctx.sources.getSource(sourceId)).ownerRelation;}catch{}
+  if(sourceId)try{ownerRelation=(await this.ctx.sources.getSource(sourceId)).ownerRelation;}catch(error){if(!isAbsentSource(error))throw error;}
   return {provider:this.provider.id,connected:Boolean(this.saved.account),accountName:this.saved.account?.name,sourceId,...(ownerRelation?{ownerRelation}:{}),selection:this.saved.selection,
    steps:all,stepsTotal:await this.count(['waiting','running','succeeded','failed','blocked','cancelled','superseded']),
    counts:{...counts,pending:await this.count(['running','waiting']),failed:await this.count(['failed','blocked'])},...(this.error?{error:this.error}:{})};

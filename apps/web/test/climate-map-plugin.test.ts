@@ -422,7 +422,7 @@ test('climate-map registers as a standalone page and exposes toggle + pin contro
     readOnly: false,
     restartRequired: false,
     description: 'Generated',
-    storage: { dataDir: '/generated', sqlitePath: '/generated/mote.sqlite', assetDir: '/generated/a', logDir: '/generated/l', kind: 'local-directory', source: null, mountPath: null, description: 'Generated' },
+    storage: { dataDir: '/generated', assetDir: '/generated/a', logDir: '/generated/l', kind: 'local-directory', source: null, mountPath: null, description: 'Generated' },
   };
   const plugins: PluginCenterView = {
     revision: 1,
@@ -599,7 +599,7 @@ test('SkillsPage opens unified settings modal for configurable bundled builds an
       }
       if (path === '/api/plugin-builds') return [insightBuild, connectorBuild];
       if (path === '/api/configuration') {
-        return { version: 1, revision: 1, configFile: 'g', domains: [{ id: 'ui', saved: { pinnedPages: [] }, effective: { pinnedPages: [] }, fields: [], status: 'applied' }], lastError: null, profile: 'f', runtime: 'native', hostConfigFile: null, ownerCredential: { configured: true, source: 'programmatic' }, baseDir: '/g', readOnly: false, restartRequired: false, description: 'g', storage: { dataDir: '/g', sqlitePath: '/g/db', assetDir: '/g/a', logDir: '/g/l', kind: 'local-directory', source: null, mountPath: null, description: 'g' } };
+        return { version: 1, revision: 1, configFile: 'g', domains: [{ id: 'ui', saved: { pinnedPages: [] }, effective: { pinnedPages: [] }, fields: [], status: 'applied' }], lastError: null, profile: 'f', runtime: 'native', hostConfigFile: null, ownerCredential: { configured: true, source: 'programmatic' }, baseDir: '/g', readOnly: false, restartRequired: false, description: 'g', storage: { dataDir: '/g', assetDir: '/g/a', logDir: '/g/l', kind: 'local-directory', source: null, mountPath: null, description: 'g' } };
       }
       if (path === '/api/model-settings') {
         return { revision: 1, profiles: [{ id: 'prof-1', name: 'Fast Model' }] };

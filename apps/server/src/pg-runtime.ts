@@ -434,6 +434,8 @@ export class ManagedPostgresRuntime {
           revision=CASE WHEN revision='running' THEN 'waiting' ELSE revision END,
           content_text=CASE WHEN content_text='running' THEN 'waiting' ELSE content_text END
           WHERE kind='file_job' AND (revision='running' OR content_text='running');
+        UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=metadata_json||'{"state":"waiting"}'
+          WHERE kind='file_step' AND content_text='running';
       END $$`);
     });
   }

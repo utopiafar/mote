@@ -1,5 +1,5 @@
 import {asyncFlatMap,asyncMap} from './async-collections.js';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {z} from 'zod';
 import {EvidenceStore as Store,StoreError} from './evidence-store.js';
@@ -14,12 +14,13 @@ const query=z.object({after:z.string().datetime({offset:true}),before:z.string()
 
 /** Owner-only, bounded metadata projection. No ingestion, ACK or material publication. */
 export function registerLibrarySourceView(app:FastifyInstance,{store,sources,materials,evidenceReader,credential}:{store:Store;sources:SourceStore;materials:MaterialStore;evidenceReader:EvidenceReader;credential:(req:FastifyRequest)=>ConnectionCredential|undefined}){
-  const sourceName=async (id:string)=>{try{return (await sources.getSource(id)).name;}catch{return undefined;}};
+  const session=randomUUID();
+  const sourceName=async(id:string)=>(await sources.findSource(id))?.name;
   const original=async (id:string)=>{
     const record=(await evidenceReader.archivedEvidence(['capture:'+id]))[0];
     const p=record?.provenance;
     if(!record||!p?.sourceId||!p.externalId||!p.revision||p.deleted)return undefined;
-    const file=await store.db.get("SELECT item_id AS capture_id FROM file_control_state WHERE id=$1 AND kind='file_version'",['fv:'+id]);
+    const file=await store.hasArchivedVersion(id);
     const materialRef=await evidenceReader.currentMemoryMaterialRef(record);
     const result={type:'original' as const,captureId:id,deviceId:record.deviceId,sourceId:p.sourceId,sourceName:await sourceName(p.sourceId),externalId:p.externalId,revision:p.revision,libraryVersion:await storedCaptureLibraryVersion(store,id),sortAt:record.capturedAt,title:record.windowTitle,kind:record.source,layer:p.layer,metadata:p.metadata,attribution:record.attributionContext,...(file?{fileArchive:{captureId:id}}:{}),...(materialRef?{materialRef}:{})};
     if(!(await evidenceReader.archivedEvidence(['capture:'+id]))[0])return;
@@ -28,7 +29,7 @@ export function registerLibrarySourceView(app:FastifyInstance,{store,sources,mat
   app.post('/api/library/source-view',{bodyLimit:131072},async req=>{
     if(credential(req))throw new ConnectionError('connection_scope_denied',403,'Owner access required');
     const q=query.parse(req.body);
-    const scope=createHash('sha256').update(JSON.stringify([store.directory,q.stream,q.after,q.before,q.sourceId??null,q.kind??null,q.limit])).digest('hex');
+    const scope=createHash('sha256').update(JSON.stringify([session,q.stream,q.after,q.before,q.sourceId??null,q.kind??null,q.limit])).digest('hex');
     let cursor:string|undefined;
     if(q.cursor)try{const decoded=z.object({scope:z.string(),position:z.string()}).strict().parse(JSON.parse(Buffer.from(q.cursor,'base64url').toString()));if(decoded.scope!==scope)throw Error();cursor=decoded.position;}catch{throw new StoreError('Invalid library cursor',409);}
     let items:unknown[],nextCursor:string|null;
@@ -38,10 +39,10 @@ export function registerLibrarySourceView(app:FastifyInstance,{store,sources,mat
       }else{
         const page=await materials.list({...q,cursor,order:'library'});items=await asyncMap(page.items,async item=>({...item,type:'material',sourceName:await sourceName(item.origin.sourceId),sortAt:item.origin.lastAt??item.updatedAt}));nextCursor=page.nextCursor;
       }
-    }catch(error){if(q.cursor&&error instanceof StoreError)throw new StoreError('Invalid library cursor',409);throw error;}
+    }catch(error){if(q.cursor&&error instanceof StoreError&&error.statusCode===400)throw new StoreError('Invalid library cursor',409);throw error;}
     const matches=await asyncMap(q.candidates,async candidate=>{
-      const version=await store.db.get("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_version' AND item_id=$1 AND revision=$2 AND metadata_json->>'revision'=$3",[candidate.sourceId,candidate.externalId,candidate.revision]);
-      const row=version&&(!candidate.captureId||candidate.captureId===version.capture_id)?await original(String(version.capture_id)):undefined;
+      const version=await sources.versionCapture(candidate.sourceId,candidate.externalId,candidate.revision);
+      const row=version&&(!candidate.captureId||candidate.captureId===version)?await original(String(version)):undefined;
       const exact=row&&row.sourceId===candidate.sourceId&&row.externalId===candidate.externalId&&row.revision===candidate.revision&&row.deviceId===candidate.deviceId;
       return {...candidate,state:exact?'readable':'unavailable',...(exact?{original:row}:{})};
     });

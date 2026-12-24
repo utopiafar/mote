@@ -654,6 +654,20 @@ export class MemoryPipeline {
     if(!ranges.length)return undefined;
     return await this.create({evidenceIds:[...new Set(ranges.map(r=>r.id))],evidenceRanges:ranges,artifactRefs:artifacts.map(a=>({id:a!.id,revision:a!.revision})),importJobId,batchCharacters});
   }
+  startOnCommit(id:string){
+    this.store.db.afterCommit(()=>{void this.run(id).catch(()=>{});});
+  }
+  async reprocessOwnerInputs(input:Parameters<MemoryPipeline['create']>[0],current:()=>boolean,start:boolean){
+    return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['owner:identity']);
+      if(!current())throw new StoreError('Owner identity changed',409);
+      await tx.run('DELETE FROM memory_checkpoints WHERE evidence_id=ANY($1::text[])',[input.evidenceIds]);
+      const job=await this.create(input);
+      if(!current())throw new StoreError('Owner identity changed',409);
+      if(start)this.startOnCommit(job.id);
+      return job;
+    });
+  }
   async create(raw:{manualPlans?:ManualMemoryInputPlanRequest[];automaticGrant?:AutomaticMemoryGrant;automaticGrants?:AutomaticMemoryGrant[];workPackage?:MemoryWorkPackage;contextTime?:string;recipes?:MemoryStrategyRef[];artifactRefs?:{id:string;revision:string}[];evidenceRanges?:EvidenceRange[];contextEvidenceRanges?:EvidenceRange[];modelProfileId?:string;modelOverride?:string;evidenceIds:string[];importJobId?:string;originKey?:string;timeZone?:string;batchCharacters?:number},options:{activateAutomatically?:(jobId:string,enqueue:()=>Promise<void>)=>Promise<void>}={}):Promise<MemoryJobDetail> {
     this.assertAdmission();
     const input=z.object({manualPlans:z.array(manualMemoryInputPlanSchema).min(1).max(2000).optional(),automaticGrant:automaticMemoryGrantSchema.optional(),automaticGrants:z.array(automaticMemoryGrantSchema).min(1).max(8).optional(),workPackage:memoryWorkPackageSchema.optional(),contextTime:z.string().datetime({offset:true}).optional(),recipes:z.array(memoryStrategyRefSchema).min(1).max(10).refine(values=>new Set(values.map(v=>v.id+'@'+v.version)).size===values.length,'Duplicate Memory recipe').optional(),artifactRefs:z.array(z.object({id:z.string().length(64),revision:z.string().length(64)})).max(2000).optional(),evidenceRanges:z.array(z.object({id:z.string().uuid(),offset:z.number().int().min(0),length:z.number().int().min(1).max(12000)})).max(10000).optional(),contextEvidenceRanges:z.array(z.object({id:z.string().uuid(),offset:z.number().int().min(0),length:z.number().int().min(1).max(12000)})).max(10000).optional(),modelProfileId:modelProfileIdSchema.optional(),modelOverride:z.string().trim().min(1).max(512).refine(v=>!/[\u0000-\u001f\u007f]/.test(v)).optional(),originKey:z.string().max(200).optional(),batchCharacters:z.number().int().min(256).max(12000).optional(),evidenceIds:z.array(z.string().uuid()).max(20000),importJobId:z.string().max(200).optional(),timeZone:z.string().max(100).refine(value=>{try{new Intl.DateTimeFormat('en',{timeZone:value});return true;}catch{return false;}},'Invalid time zone').optional()}).strict().parse(raw);

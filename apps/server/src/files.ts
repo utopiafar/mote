@@ -1,3 +1,5 @@
+import {fileAttachmentAvailable} from './file-attachments.js';
+import {measureFileStorage} from './storage-reads.js';
 import {forgetRetiredConversationRoots,retiredConversationRoot} from './conversation-retention.js';
 import {PgParams,substringPattern,writeChanges} from './pg-evidence.js';
 import type {PgTransaction} from './pg-database.js';
@@ -55,6 +57,7 @@ export class FileStore {
   capabilities(){return {version:1,manifestBatch:100,modes:['archive','reference','index'],partBytes:FILE_PART_BYTES,maxFileBytes:FILE_MAX_BYTES,initialSync:['all','new_only'],deletionPolicy:'retain_central'};}
   async serialize<T>(key:string,action:()=>Promise<T>):Promise<T>{const prior=this.pending.get(key)??Promise.resolve();const next=prior.catch(()=>{}).then(action);this.pending.set(key,next);try{return await next;}finally{if(this.pending.get(key)===next)this.pending.delete(key);}}
   private assertOpen(){if(this.closed)throw new StoreError('File uploads are closed',503);}
+  measureStorage(){return measureFileStorage(this.store.db,this.store.directory,this.objects);}
   private assertAdmitting(){this.assertOpen();if(!this.admitting)throw new StoreError('File admissions closed',503);}
   fenceAdmissions(){this.admitting=false;}
   async close(){this.closed=true;this.admitting=false;this.closing.abort();await Promise.allSettled([...this.pending.values()]);}
@@ -377,6 +380,13 @@ export class FileStore {
       AND (j.metadata_json->>'error'='snapshot_input_expired' OR NOT EXISTS(SELECT FROM pipeline_work_queue s JOIN item_outputs a ON a.id=s.metadata_json->>'artifact_id'
         WHERE s.id=$3 AND s.content_text='succeeded' AND a.content_text=j.metadata_json->>'config_revision'
           AND a.metadata_json->>'snapshot'='true'))`,[fileJobId(v.capture_id),'fsi:'+v.capture_id,'fstp:'+v.capture_id+':extract']);
+  }
+  async allowsDirectImage(id:string,hash:string){
+    let version:Version;
+    try{version=await this.version(id);}catch(error){if(error instanceof StoreError&&error.statusCode===404)return false;throw error;}
+    if(version.object_hash!==hash||!await this.store.isCurrentEvidence(id)||!await fileAttachmentAvailable(this.store,id))return false;
+    return Boolean(await this.store.db.get("SELECT FROM connector_sync_state WHERE kind='source_head' AND id=$1 AND current AND content_text=$2",
+      [sourceHeadId(version.source_id,version.external_id),id]));
   }
   async version(id:string){
     const v=await this.store.db.get<Version>(`SELECT ${FV_COLS} FROM file_control_state v WHERE v.id=$1 AND v.kind='file_version'`,[fileVersionId(id)]);

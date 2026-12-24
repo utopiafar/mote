@@ -1,3 +1,4 @@
+import {isAbsentSource} from './sources.js';
 import {asyncFlatMap,asyncMap} from './async-collections.js';
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 import {Temporal} from '@js-temporal/polyfill';
@@ -285,7 +286,7 @@ export class AssistantCards {
    if(selected&&!selected.has(record.id))return false;
   }
   for(const sourceId of sourceIds){
-   try{if(!(await this.reader.sources.getSource(sourceId)).enabled)return false;}catch{return false;}
+   try{if(!(await this.reader.sources.getSource(sourceId)).enabled)return false;}catch(error){if(!isAbsentSource(error))throw error;return false;}
    if(scope.kind==='selection'&&scope.sourceIds!==undefined&&!scope.sourceIds.includes(sourceId))return false;
    if((scope.deviceId!==undefined||scope.after!==undefined||scope.before!==undefined||scope.evidenceIds!==undefined)&&!records.some(record=>record.provenance?.sourceId===sourceId))return false;
   }

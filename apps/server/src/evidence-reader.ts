@@ -1,3 +1,4 @@
+import {isAbsentSource} from './sources.js';
 import {projectionFence,LIBRARY_REVISION,MEMORY_RESULTS_REVISION,CONNECTIONS_REVISION,IDEAS_BASE_REVISION} from './projection-revisions.js';
 import {historicalCaptureSql} from './file-access.js';
 import {sourceCaptureCurrentSql} from './unified-storage.js';
@@ -728,7 +729,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!ownerArchive){
         const externalId=release.record.provenance?.externalId,head=sourceId&&externalId?await this.store.db.get("SELECT content_text AS capture_id FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[sourceId,externalId]):undefined;
         if(head&&!release.identity.origins.includes(String(head.capture_id)))return false;
-        if(release.file){let fileSource;try{fileSource=await this.sources.getSource(release.file.sourceId);}catch{return false;}if(!fileSource.enabled||fileSource.retention==='reference')return false;}
+        if(release.file){let fileSource;try{fileSource=await this.sources.getSource(release.file.sourceId);}catch(error){if(!isAbsentSource(error))throw error;return false;}if(!fileSource.enabled||fileSource.retention==='reference')return false;}
       }
       return ownerArchive||await this.exposureAllows({sourceKind:source?String(source.kind):release.sourceKind,sourceId,deviceId:release.record.deviceId,representation:representation??release.representation,operation:exposure.operation,phase:release.phase},exposure.policy);
     };
@@ -832,12 +833,12 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(cache){
         let ok=cache.sources.get(declaration.sourceId);
         if(ok===undefined){
-          try{await this.sources.getSource(declaration.sourceId);ok=true;}catch{ok=false;}
+          try{await this.sources.getSource(declaration.sourceId);ok=true;}catch(error){if(!isAbsentSource(error))throw error;ok=false;}
           cache.sources.set(declaration.sourceId,ok);
         }
         if(!ok)return false;
       }else{
-        try{await this.sources.getSource(declaration.sourceId);}catch{return false;}
+        try{await this.sources.getSource(declaration.sourceId);}catch(error){if(!isAbsentSource(error))throw error;return false;}
       }
     }
     return true;
@@ -1181,7 +1182,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
   private async sourceKind(sourceId:string|undefined,fallback:string,kinds?:Map<string,string>){
     if(!sourceId)return fallback;
     const known=kinds?.get(sourceId);if(known)return known;
-    try{const kind=(await this.sources.getSource(sourceId)).kind;kinds?.set(sourceId,kind);return kind;}catch{return fallback;}
+    try{const kind=(await this.sources.getSource(sourceId)).kind;kinds?.set(sourceId,kind);return kind;}catch(error){if(!isAbsentSource(error))throw error;return fallback;}
   }
   private async materialKind(material:MaterialRecord){
     const builtin=material.kind==='mote.screen-segment'?'screen':material.kind==='mote.coding-session'?'coding-agent':'material';
@@ -1197,7 +1198,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const runtime=this.sourcePipelines;
     if(!sourceId)return runtime?.registry.declared(sourceKind)?[]:undefined;
     let source;
-    try{source=await this.sources.getSource(sourceId);}catch{return runtime?.registry.declared(sourceKind)?[]:undefined;}
+    try{source=await this.sources.getSource(sourceId);}catch(error){if(!isAbsentSource(error))throw error;return runtime?.registry.declared(sourceKind)?[]:undefined;}
     try{
       const pipeline=await runtime?.selectionForRead(source);
       if(pipeline?.storage==='conversation'&&source.kind==='coding-agent')return CODING_EXPOSURE_ROUTES;
@@ -1216,8 +1217,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
       if(!await this.store.db.get("SELECT 1 FROM evidence_links WHERE owner_type='memory_deletion' AND target_type='item' AND target_id=$1 LIMIT 1",[id]))return false;
       const release=await releasedMemoryOriginal(this.store,id);if(!release||release.restoredArchive)return false;
       const sourceId=release.record.provenance?.sourceId??undefined;let kind=release.sourceKind;
-      if(release.sourceRegistered){let source;try{source=await this.sources.getSource(sourceId!);}catch{return false;}if(source.kind!==kind)return false;kind=source.kind;}
-      if(release.file){let source;try{source=await this.sources.getSource(release.file.sourceId);}catch{return false;}if(!source.enabled||source.retention==='reference')return false;}
+      if(release.sourceRegistered){let source;try{source=await this.sources.getSource(sourceId!);}catch(error){if(!isAbsentSource(error))throw error;return false;}if(source.kind!==kind)return false;kind=source.kind;}
+      if(release.file){let source;try{source=await this.sources.getSource(release.file.sourceId);}catch(error){if(!isAbsentSource(error))throw error;return false;}if(!source.enabled||source.retention==='reference')return false;}
       return await this.exposureAllows({sourceKind:kind,sourceId,deviceId:release.record.deviceId,representation:release.representation,operation:'expand',phase:release.phase},policy);
     }
     if(!await fileAttachmentAvailable(this.store,id))return false;
@@ -1343,7 +1344,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const head=await this.store.db.get("SELECT content_text AS capture_id,CASE WHEN NOT current THEN 1 ELSE 0 END AS deleted FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[p.sourceId,p.externalId]);
     if(!head||(mode==='tombstone'?head.capture_id!==id||!head.deleted:mode==='reference'?head.capture_id!==id||head.deleted:head.deleted))return false;
     let source:Awaited<ReturnType<SourceStore['getSource']>>;
-    try{source=await this.sources.getSource(p.sourceId);}catch{return false;}
+    try{source=await this.sources.getSource(p.sourceId);}catch(error){if(!isAbsentSource(error))throw error;return false;}
     if(!source.enabled||(mode==='reference'&&source.retention!=='reference'&&p.layer!=='reference'))return false;
     const context={sourceKind:source.kind,sourceId:p.sourceId,deviceId:record.deviceId,operation:'expand' as const,phase:'complete' as const};
     return await this.exposureAllows({...context,representation:'capture'},policy)&&await this.exposureAllows({...context,representation:'material'},policy);
