@@ -701,7 +701,13 @@ export class AssistantFollowup {
   for(const anchor of await this.materials.evidence(chunkIds))chunks.delete(anchor.id);
   const unresolved=otherIds.filter(id=>!chunks.has(id));
   const current=new Set((await this.reader.memories.readCurrentEvidence(unresolved)).map(record=>record.id));
-  const records=new Map((await this.reader.memories.readEvidence(unresolved.filter(id=>!current.has(id)))).map(record=>[record.id,record]));
+  const candidates=unresolved.filter(id=>!current.has(id));
+  const records=new Set((await this.reader.memories.readEvidence(candidates,{historical:true})).map(record=>record.id));
+  const fileRoots=new Set((await this.store.historicalEvidence(candidates,true)).filter(record=>record.source==='file').map(record=>record.id));
+  // Superseded chunks are absent from the current body reader. Resolve only
+  // their parent IDs, then verify the full manifest chain and policy below.
+  const chunkParents=new Map((await this.store.db.all<{id:string;item_id:string}>(
+   'SELECT id,item_id FROM item_chunks WHERE id=ANY($1::text[])',[candidates])).map(row=>[row.id,row.item_id]));
   const memories=await this.store.db.all('SELECT json::text FROM memories WHERE id =ANY($1::text[])',[ids]);
   for(const memory of memories){
    let value=JSON.parse(String(memory.json));if(value.status!=='published')return;
@@ -720,12 +726,9 @@ export class AssistantFollowup {
    if(!ids.includes(value.id)||!ids.includes(value.correction.noteId)||!await this.reader.contextDependenciesAllowed([value.id,value.correction.noteId]))return;
    historical.push(...await taskEvidenceIds(this.store,deps([predecessor])));
   }
-  for(const id of ids){
-   if(declaredAnchors.has(id))continue;
-   const record=records.get(id);
-   if(!record||current.has(id))continue;
-   let root=(await this.store.evidenceMetadata([id]))[0]?.source==='file'?id:undefined;
-   root??=(await this.store.db.get('SELECT item_id AS capture_id FROM item_chunks WHERE id=$1',[id]))?.capture_id as string|undefined;
+  for(const id of candidates){
+   if(declaredAnchors.has(id)||!records.has(id)&&!chunkParents.has(id))continue;
+   let root=fileRoots.has(id)?id:chunkParents.get(id);
    if(!root){const members=await this.store.db.all(`SELECT m.target_id AS ref FROM material_state e JOIN evidence_links m
      ON m.owner_type='material_rev' AND m.owner_id=e.item_id||'@'||e.revision WHERE e.id='me:'||$1 AND e.kind='material_evidence' AND m.target_type='capture'`,[id]);
     if(members.length===1)root=String(members[0].ref).replace(/^capture:/,'');
