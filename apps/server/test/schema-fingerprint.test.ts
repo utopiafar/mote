@@ -5,7 +5,9 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
-import type {DatabaseSync} from 'node:sqlite';
+import type {PgExecutor} from '../src/pg-database.js';
+import {createTestPgDatabase} from './helpers/pg-test-harness.js';
+import {schemaSnapshot} from './helpers/pg-catalog.js';
 import {buildApp} from '../src/app.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 
@@ -18,35 +20,24 @@ const UPDATE_ENV='MOTE_UPDATE_SCHEMA_FINGERPRINT';
  * one backend_epoch. Ephemeral job/queue/delegation tables, FTS shadow tables,
  * derived indexes, triggers and views are deliberately excluded so refactors can
  * retire obsolete derived infrastructure without wiping the user's vault. */
-export const CORE_ASSET_TABLES=new Set<string>([
-  // Vault core & capture originals
-  'settings','captures','capture_files','blobs','changes','devices',
-  // Files, archived originals & recordings
-  'archived_files','assets','asset_references','evidence_links','file_assets','file_objects',
-  'file_heads','file_versions','file_blobs','file_artifacts','file_chunks',
-  'file_evidence_links','file_forgotten','recording_media',
-  // Sources, owner context annotations & plugin state
-  'source_connections','source_heads','source_versions','source_pipeline_config',
-  'context_annotations',
-  'plugin_instance_state',
-  // Materials
-  'material_heads','material_revisions','material_members',
-  'material_blocks','material_block_payloads','material_block_versions','material_evidence',
-  // Memories & owner controls
-  'memories','memory_checkpoints','memory_deletions',
-  'memory_provider_evidence_revocations',
-  'background_model_authorization','memory_input_authorizations',
-  'memory_automation','memory_recipe_settings',
-  // Conversations, Assistant, Tasks, Actions & usage history
-  'conversations','conversation_turns','conversation_retired_roots','conversation_retired_turn_roots',
-  'working_memories','task_records','assistant_action_links',
-  'assistant_matters','assistant_cards','assistant_card_versions',
-  'assistant_card_feedback','assistant_card_feedback_evidence','assistant_card_feedback_context',
-  'assistant_commitments','assistant_commitment_events',
-  'assistant_routines','todos',
-  'action_targets','action_proposals','action_capability_grants',
-  'owner_questions','owner_question_replies','insights','model_usage','model_prices',
-]);
+// Keep the inventory independent of the installer. Epoch 8 consolidates captures,
+// files and source revisions into items and their content and evidence relations.
+export const CORE_ASSET_TABLES=new Set(`
+  runtime_state schema_meta change_sequences changes devices sources connections
+  assets asset_references files file_control_state materials material_state
+  items item_chunks item_outputs item_cold_payloads evidence_links context_annotations
+  coding_session_events coding_session_revisions connector_sync_state outbound_exports
+  memories memory_checkpoints memory_input_plans memory_input_authorizations memory_deletions
+  memory_lifecycle_events memory_provider_evidence_revocations memory_events memory_control_state
+  conversations conversation_turns conversation_messages conversation_runs conversation_retired_roots conversation_retired_turn_roots
+  task_records assistant_cards assistant_card_versions assistant_card_feedback
+  assistant_card_feedback_evidence assistant_card_feedback_context assistant_commitments assistant_commitment_events
+  assistant_matters assistant_routines assistant_routine_occurrences assistant_change_log assistant_change_state
+  assistant_control_state owner_questions owner_question_replies todos actions external_calendar_actions action_meta
+  action_proposals action_semantic_checkpoints action_targets action_chunk_changes plugin_center plugin_instance_state
+  plugin_kv plugin_control_state hotwords hotword_entries hotword_aliases voiceprints voiceprint_profiles voiceprint_samples
+  insights usage_events model_usage model_prices
+`.trim().split(/\s+/));
 
 export type SchemaObjectRow={type:string;name:string;sql:string};
 export type FingerprintedSchemaObject={type:string;name:string;fingerprint:string};
@@ -139,13 +130,20 @@ export function fingerprintSchemaObject(object:SchemaObjectRow):FingerprintedSch
   return {type:object.type,name:object.name,fingerprint};
 }
 
-export function collectSchemaSnapshot(
-  db:Pick<DatabaseSync,'prepare'>,
+export async function collectSchemaSnapshot(
+  db:PgExecutor,
   backendEpoch:string,
   guardedTables:ReadonlySet<string>=CORE_ASSET_TABLES,
-):SchemaSnapshot{
-  const rows=(db.prepare("SELECT type,name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as unknown as SchemaObjectRow[])
-    .filter(row=>guardedTables.has(row.name));
+):Promise<SchemaSnapshot>{
+  // pg_catalog supplies ordered columns, defaults, generated expressions and
+  // constraints. Keep the two supported embedding storage modes equivalent.
+  const vector=await db.get("SELECT 1 FROM pg_extension WHERE extname='vector'");
+  const rows=(await schemaSnapshot(db))
+    .filter(row=>row.type==='r'&&guardedTables.has(row.name))
+    .map(({name,columns,constraints})=>{
+      const types=columns.map((column:string)=>vector?column.replace(/^\(embedding,vector,/, '(embedding,real[],'):column);
+      return {type:'table',name,sql:JSON.stringify([types,constraints])};
+    });
   const present=new Set(rows.map(row=>row.name));
   const missing=[...guardedTables].filter(name=>!present.has(name)).sort();
   if(missing.length)throw new Error(`Guarded core asset table(s) missing from vault schema: ${missing.join(', ')}`);
@@ -237,12 +235,10 @@ test('G3-01: a newly created vault matches the committed schema fingerprint snap
   });
   t.after(async()=>{await app.app.close();rmSync(directory,{recursive:true,force:true});});
   await app.app.ready();
-  // Feature constructors own tables and quota triggers; stats() installs the
-  // remaining lazy triggers before the snapshot is taken.
-  app.store.stats();
-  const epoch=String(app.store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value??'');
-  assert.match(epoch,/\d+/,'A new vault must persist its backend_epoch');
-  const current=collectSchemaSnapshot(app.store.db,epoch);
+  await app.store.stats();
+  const epoch=(await app.store.db.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"))?.value;
+  assert.equal(epoch,'8','A new vault must persist its backend_epoch');
+  const current=await collectSchemaSnapshot(app.store.db,epoch);
   assert.equal(current.objects.length,CORE_ASSET_TABLES.size,'Every guarded core user asset table must have a fingerprint');
   assert.ok(current.objects.every(object=>object.type==='table'&&/^[a-f0-9]{64}$/.test(object.fingerprint)),'Every guarded core asset table needs a table fingerprint');
   const previous=readSchemaSnapshot(SNAPSHOT_FILE);
@@ -297,17 +293,22 @@ test('G3-05: a new object asks for a snapshot update instead of an epoch bump',(
   assert.match(error,/update the schema snapshot/);assert.doesNotMatch(error,/bump backend_epoch/);
 });
 
-test('G3-06: unguarded derived tables, indexes and triggers can evolve without forcing an epoch bump',()=>{
-  const {DatabaseSync}=process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
-  const db=new DatabaseSync(':memory:');
-  try{
-    db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY); CREATE TABLE ephemeral_queue(id TEXT PRIMARY KEY); CREATE INDEX ephemeral_idx ON ephemeral_queue(id); CREATE TRIGGER ephemeral_trg AFTER INSERT ON ephemeral_queue BEGIN SELECT 1; END;');
-    const before=collectSchemaSnapshot(db,'7',new Set(['captures']));
-    db.exec('DROP TRIGGER ephemeral_trg; DROP INDEX ephemeral_idx; DROP TABLE ephemeral_queue; CREATE TABLE new_derived_cache(id TEXT PRIMARY KEY);');
-    const after=collectSchemaSnapshot(db,'7',new Set(['captures']));
-    assert.equal(schemaComparisonError(compareSchemaSnapshots(before,after)),undefined);
-    assert.throws(()=>collectSchemaSnapshot(db,'7',new Set(['captures','missing_core_table'])),/missing_core_table/);
-  }finally{db.close();}
+test('G3-06: unguarded derived tables, indexes and triggers can evolve without forcing an epoch bump',async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});
+  t.after(close);
+  await db.exec(`CREATE TABLE captures(id TEXT PRIMARY KEY);
+    CREATE TABLE ephemeral_queue(id TEXT PRIMARY KEY);
+    CREATE INDEX ephemeral_idx ON captures(id);
+    CREATE FUNCTION generated_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER ephemeral_trg AFTER INSERT ON captures FOR EACH ROW EXECUTE FUNCTION generated_insert()`);
+  const snapshot=()=>collectSchemaSnapshot(db,'8',new Set(['captures']));
+  const before=await snapshot();
+  await db.exec('DROP TRIGGER ephemeral_trg ON captures; DROP INDEX ephemeral_idx; DROP TABLE ephemeral_queue; CREATE TABLE new_derived_cache(id TEXT PRIMARY KEY)');
+  assert.equal(schemaComparisonError(compareSchemaSnapshots(before,await snapshot())),undefined);
+  await assert.rejects(collectSchemaSnapshot(db,'8',new Set(['captures','missing_core_table'])),/missing_core_table/);
+  await db.exec('ALTER TABLE captures ADD CONSTRAINT nonempty CHECK (length(id)>0)');
+  assert.deepEqual(compareSchemaSnapshots(before,await snapshot()).changed.map(row=>row.name),['captures']);
 });
 
 test('G3-07: an epoch change ignores the old snapshot and compares against the new epoch',()=>{

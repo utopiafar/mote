@@ -1,335 +1,385 @@
 {
-  "backend_epoch": "7",
+  "backend_epoch": "8",
   "objects": [
     {
       "type": "table",
-      "name": "action_capability_grants",
-      "fingerprint": "b5a396fdb5c9d3238b3fb1b8b1475c53c554b333ed6d2879739fd79f522b0732"
+      "name": "action_chunk_changes",
+      "fingerprint": "be179bbd707389014c6e7c52abaf171b86e965c70255371f7aef4e2f2a335571"
+    },
+    {
+      "type": "table",
+      "name": "action_meta",
+      "fingerprint": "df20d4dc98a85ae09b4d85d87940d85f3eb90a63288b9c89176a5bb646861a6a"
     },
     {
       "type": "table",
       "name": "action_proposals",
-      "fingerprint": "c54da7d55af808af61e78451b24db62556d015b06ccde6eaefeaac98f312cab7"
+      "fingerprint": "fc491cb71d9098eae60019e6c5630822a9417b2628400f7830d5b12268f67af8"
+    },
+    {
+      "type": "table",
+      "name": "action_semantic_checkpoints",
+      "fingerprint": "4e434df8a7146d9b4c9e44d5ba47304dcfc831b777e241aa68175333be30397b"
     },
     {
       "type": "table",
       "name": "action_targets",
-      "fingerprint": "1a1a9d70f26da2eec6d3fb095afa8cf39fcbec209f8a0bde9b4a7f8d76a00d76"
+      "fingerprint": "be3dc8fee2ff9f75ab51fef8a7c54553cea7fa2b892429a4eea710a00d701fb1"
     },
     {
       "type": "table",
-      "name": "archived_files",
-      "fingerprint": "e1665130629fd798111a492ff5394af6e5754d3dc519cb8080be44c3affda3de"
+      "name": "actions",
+      "fingerprint": "307508cc56a0846ae43247713e1b9afd4698196b5075090027075f2d856da722"
     },
     {
       "type": "table",
       "name": "asset_references",
-      "fingerprint": "6aafa3e70398ea188216abf2f5f961936192dd58df152911d3f8602777d69bc8"
+      "fingerprint": "767bfe1e2b2d16b0a046d3e1e77aeafadb7d2590348c9bfb87decf8af4f209cd"
     },
     {
       "type": "table",
       "name": "assets",
-      "fingerprint": "e4ef114f86567e069fa3b98e9eb62eaabacaa46b7d32a46c756e0d245fd1c1b9"
-    },
-    {
-      "type": "table",
-      "name": "assistant_action_links",
-      "fingerprint": "c4408af9375d3816d6e34d7b15fdf28f056e023adc66a0d42a5a8d5b62d1e7d3"
+      "fingerprint": "c2146b926a1c030f4585dfd374106dd03f94324a288a7e3f01f9b34187538188"
     },
     {
       "type": "table",
       "name": "assistant_card_feedback",
-      "fingerprint": "106505ca77dee10825887a48348c88f87abfaec29f78d0220ae5a3a3563ae68b"
+      "fingerprint": "3e73d2af79861b179b9a1ee7baff7d67e77856356604be713f9961dbb8f31a31"
     },
     {
       "type": "table",
       "name": "assistant_card_feedback_context",
-      "fingerprint": "dec8f80a69f81c70a3ced6a80cc0626353fa180d095a241d9b35e729db585af2"
+      "fingerprint": "7bd02a3af020937bc5117539af82a4ab22982322ad1f1f61ad94d6d4c802b310"
     },
     {
       "type": "table",
       "name": "assistant_card_feedback_evidence",
-      "fingerprint": "8c8c384b23a4b2c3e72b98d3d2f900e44b2f27f2d9538af2d4659e3763bbe587"
+      "fingerprint": "05917d73720b2c85072f50e5335e24d32253ea9af8c1386078f475abd0214be9"
     },
     {
       "type": "table",
       "name": "assistant_card_versions",
-      "fingerprint": "5137973e6690f72b5fe8e4deb383bf91e973af6ebe59861687de67703a4b338f"
+      "fingerprint": "e79cebdae85853d6333592fcf05c70424750fe323eb273985c7cca73c7e522f4"
     },
     {
       "type": "table",
       "name": "assistant_cards",
-      "fingerprint": "dfee4cea2c7d453c88e21cca39f5546295bcd9e552c5c3ef0dfe025668ad1491"
+      "fingerprint": "3b91721c4083c3ed4b450696a08350ca92c19dea35bc5749f696fa9401d63e82"
+    },
+    {
+      "type": "table",
+      "name": "assistant_change_log",
+      "fingerprint": "33874a08f41b1141cbe8d51cb58fc9b14ea40793bfe690f1b7d31961c5ac3fb9"
+    },
+    {
+      "type": "table",
+      "name": "assistant_change_state",
+      "fingerprint": "a3f6791dec32ab6a320af87e3ca09940752916c87f6838e695403c166ec3547c"
     },
     {
       "type": "table",
       "name": "assistant_commitment_events",
-      "fingerprint": "8a0decd797a12d1cd369f522c9aeccc0479e37188f533b7610b29b925c154dcd"
+      "fingerprint": "b519ab731acb850cf68d23d3df5e915e357db51254ec39923e023f744a6af823"
     },
     {
       "type": "table",
       "name": "assistant_commitments",
-      "fingerprint": "8f2df75bbc92e8ce583383722f228071a5394062ee7115bfc1048842a967fd1e"
+      "fingerprint": "d1c7fe6c553b5e7678b4f64409f971a2e773608a7c2b34313ba1b8e6848d50ee"
+    },
+    {
+      "type": "table",
+      "name": "assistant_control_state",
+      "fingerprint": "023e7cdce5ab37c51548d3ccba3ab6e1c56a020ac588660bcd800f4abbad89da"
     },
     {
       "type": "table",
       "name": "assistant_matters",
-      "fingerprint": "1e59b2cddd0f3f3c2d4279edf069414f9188597aa442ada13c1e404d588feed6"
+      "fingerprint": "a25e41a0392a2cf001d4e92e86fb89776e26a65eae9874d06d97c44a8a73a61b"
+    },
+    {
+      "type": "table",
+      "name": "assistant_routine_occurrences",
+      "fingerprint": "a59240957c88ee26f5bdcbb1c783f6e8bc5d1ded541493719eb310b77987439c"
     },
     {
       "type": "table",
       "name": "assistant_routines",
-      "fingerprint": "aaee6e29201dedaa35126332bd01adc8e21ccf2cd1544f7f61bd3cfac23dd79a"
+      "fingerprint": "cf32e336546d82203f4c923269d754373ca8852a68e240997bf62af9e9da189c"
     },
     {
       "type": "table",
-      "name": "background_model_authorization",
-      "fingerprint": "4f336c2870da93b3fb0bff114c3473e7b8fb4e8668a7f9bfd589d99d6a2d7bdd"
-    },
-    {
-      "type": "table",
-      "name": "blobs",
-      "fingerprint": "1df2c186180badc6a4fd1162866b45f05d17773c16f338ce7c16d76087231fa5"
-    },
-    {
-      "type": "table",
-      "name": "capture_files",
-      "fingerprint": "95e0ce345788bc07be77b30c20cebfdbec27e1fd6ca9d0f20286cac80ee2102c"
-    },
-    {
-      "type": "table",
-      "name": "captures",
-      "fingerprint": "1d7c78d2c18fc90cf861f2b37b71259b7cf80438d2b390d4448b22827482d279"
+      "name": "change_sequences",
+      "fingerprint": "16ad491a6c2d87b0acff9da6532cb6d0b733f10a0d34bedbd7093fba5c89c6c5"
     },
     {
       "type": "table",
       "name": "changes",
-      "fingerprint": "f3080eaa96e710968dc2772e6ed159e910eb8ba8b273cb7ef48438654ab2b910"
+      "fingerprint": "9d01a602a9d391221c536cdf687be36d83544bd8a690c238aa9cf7403269ac6c"
+    },
+    {
+      "type": "table",
+      "name": "coding_session_events",
+      "fingerprint": "9dd89767691a2370e4d0513964a6211bf50346ac2a29b0f6ee64e2b50b1c43ef"
+    },
+    {
+      "type": "table",
+      "name": "coding_session_revisions",
+      "fingerprint": "4f7d6cdfd1cb64a6d6722c743da96e33d30166ace27165c1f64bf1a4a32665d0"
+    },
+    {
+      "type": "table",
+      "name": "connections",
+      "fingerprint": "240fb545f1464c58da74767a543f4b6a697b57f291193209885b31f4fbf33d2c"
+    },
+    {
+      "type": "table",
+      "name": "connector_sync_state",
+      "fingerprint": "ac04f3ab1758e58c9d74b3a24d80fe5f9c5ec9f6450a0f8c59ca7cfeef4b06db"
     },
     {
       "type": "table",
       "name": "context_annotations",
-      "fingerprint": "46af02a3e19d00ea34168fca93fae506cdd7e9f72df1906f9bb7102bf84cf9e7"
+      "fingerprint": "fc28bcff42759a009b767f84788c15d5a8696065105cb80cb602ddf11c1779fa"
+    },
+    {
+      "type": "table",
+      "name": "conversation_messages",
+      "fingerprint": "78ef955303f7f269e9d7bbf73ae0f54a0d3497f5768dc354751e6dd7bdfc10a9"
     },
     {
       "type": "table",
       "name": "conversation_retired_roots",
-      "fingerprint": "5fc55316b193fde6f270b046c84ae36056bcdf4a5628e7acc21ccfeff057404d"
+      "fingerprint": "c663dab6e97f8756a1bdd58af35b9357eb476179ca4485e87b49a8b22bd5e319"
     },
     {
       "type": "table",
       "name": "conversation_retired_turn_roots",
-      "fingerprint": "ca2916c449c5ce7b966f65ab734a489748c8910a42faed631176de5198dcb0d2"
+      "fingerprint": "c5f175c11f0c7864c77cb6fa89305d3d1d17155accc205b17d3647bc7bf01a75"
+    },
+    {
+      "type": "table",
+      "name": "conversation_runs",
+      "fingerprint": "a3d8ee17a46d711fe3e164c4712d7f37e88e46c141253c35bcb6a3ba9e994993"
     },
     {
       "type": "table",
       "name": "conversation_turns",
-      "fingerprint": "e2c0cb199cbae95cb152191b69a2c854c39c2b167e8c0d4d35b9f69a0b7bcded"
+      "fingerprint": "5503f38f37ea52ff7408c811ccb144b7900dcdcd045e96f32d3bf89d5cc67ab4"
     },
     {
       "type": "table",
       "name": "conversations",
-      "fingerprint": "2d5f81b27e5f88605542e9c2d8df4d1911ca0b13353a316326c3433775ac9c86"
+      "fingerprint": "2d28d0e89d361f567f964dc9ca940a4494091d5321e9b86fa77eba06de99379b"
     },
     {
       "type": "table",
       "name": "devices",
-      "fingerprint": "8625200eefaafa174136c4946226d06d0474999790cf9f526561388d1042bb0f"
+      "fingerprint": "c188d8a6f2986e5391f01178cd52de17f84259f703a97075f556e925e60d0002"
     },
     {
       "type": "table",
       "name": "evidence_links",
-      "fingerprint": "3219862ebbe23b358c8b78d493ef946911a2cd9dd1508afadad9e947360d2a7a"
+      "fingerprint": "86ea04b4a74e06637b3fcccac21009dc8c41a509613f4cbf5b3d1e1c93a10c33"
     },
     {
       "type": "table",
-      "name": "file_artifacts",
-      "fingerprint": "ab254dea95362dea1eba61e0e8fa1f3cf32bceb219781f28324c089077239199"
+      "name": "external_calendar_actions",
+      "fingerprint": "cc14ec554859d89103079dd7d4ef6bf5fdaeb026146501902874a028e1a78ae0"
     },
     {
       "type": "table",
-      "name": "file_assets",
-      "fingerprint": "0a10aa2d73f412088cea9c7e2adfd445c84e73a42209e92c6e4f129b45941f2e"
+      "name": "file_control_state",
+      "fingerprint": "cb5152b846a7640ea7b9761be65c0ef14c5372b737e3e113823bd358afebacb0"
     },
     {
       "type": "table",
-      "name": "file_blobs",
-      "fingerprint": "0cb79ff30bf4ced72d84a744102d0f015ff07f2f87c8962268a8eda3cfa7fe24"
+      "name": "files",
+      "fingerprint": "b6249da50c2b88ed5758706d4345da20d3dc7c3ffab89501fd90160fbb9d8f45"
     },
     {
       "type": "table",
-      "name": "file_chunks",
-      "fingerprint": "483abc56f60310fe4c9df4f88824d946ad59bfab375f5002512d553bdeb2ea27"
+      "name": "hotword_aliases",
+      "fingerprint": "1979c3e9b2254ee3ab50c03f4e4c1263f411558f7a689440c8382222620afc9c"
     },
     {
       "type": "table",
-      "name": "file_evidence_links",
-      "fingerprint": "4b2bad91ff9ffddb98352bec30e15d7734bf10f5f80deb5211220a4fbbd660bf"
+      "name": "hotword_entries",
+      "fingerprint": "e2f1118e9748102e4a585498af123c40bf0461c1f212f8a09715f0c3a10b3c1a"
     },
     {
       "type": "table",
-      "name": "file_forgotten",
-      "fingerprint": "f1cf4d2c4c3ee2085ded4c26347ef94150e954094bbb93324f1c9c1a87b75186"
-    },
-    {
-      "type": "table",
-      "name": "file_heads",
-      "fingerprint": "28c307b262ac406a8e08b112ef021cecdc5a1e3eb7c74b92ec16cea8f54f18ff"
-    },
-    {
-      "type": "table",
-      "name": "file_objects",
-      "fingerprint": "074397c03a9e5fafa78cd6303fa145f786b86ebf7c22eb35c41a14043d58a221"
-    },
-    {
-      "type": "table",
-      "name": "file_versions",
-      "fingerprint": "bed13f28505cb077e746d5da72fda3f8fc37233454f394a442e4c147791ab2fd"
+      "name": "hotwords",
+      "fingerprint": "617d704d3c3627ae6b52b14c9a4e0bdbe15c946d84f5265f5e6313e2be616e21"
     },
     {
       "type": "table",
       "name": "insights",
-      "fingerprint": "bdcc9215a0247f91d2fb85b8a8a206bbf3db80d6b10bd8f6a4125d8a2780fad5"
+      "fingerprint": "a32a2e057f3295cceb005fa373e6fe91765fa386968513c084fd5ad74440250b"
     },
     {
       "type": "table",
-      "name": "material_block_payloads",
-      "fingerprint": "994d3da027fb8fe58b21c022ff010031c09857109fd66a7d073e26e8f5531bc5"
+      "name": "item_chunks",
+      "fingerprint": "c372d5a1cceb0a48d62f975fa9796320401e77ee5d565cabf8f7a4b1b8036bc3"
     },
     {
       "type": "table",
-      "name": "material_block_versions",
-      "fingerprint": "4765b4d7109fd25f6ec621f09a9cbbea68feb71d908b5e947e1a541962589f3e"
+      "name": "item_cold_payloads",
+      "fingerprint": "a0ba5c35bb6e3e6b34ed2eba621e5663cdf736dc1dd16c098f12190ce09a3fb5"
     },
     {
       "type": "table",
-      "name": "material_blocks",
-      "fingerprint": "0dafa22664b3e5ef8dbc810c21af141198e00aff0bed1e1317e19c115a49cb97"
+      "name": "item_outputs",
+      "fingerprint": "81153874b97738749a2926086f98da508fd36a0af2bf7ec5b5a9b0c327222179"
     },
     {
       "type": "table",
-      "name": "material_evidence",
-      "fingerprint": "caffebaddd53509648606d070ea7b5e8089d8b8732baebe7aebcb4ede4c21b58"
+      "name": "items",
+      "fingerprint": "06996f16d1f8c31a289424fa02d7bf248b4c72d6d72771fc4170f22413ce1320"
     },
     {
       "type": "table",
-      "name": "material_heads",
-      "fingerprint": "b5bb9aa609818d9fb9eb7e7074e0b35a2e1965cf60f83263c7337cb4026c69f1"
+      "name": "material_state",
+      "fingerprint": "33aeb0938a7e1e473737f109934768376451a0449295c116cbce9ca36d49f7e8"
     },
     {
       "type": "table",
-      "name": "material_members",
-      "fingerprint": "f7ecc549bcd466df4dc95ad55897cb0e96f683632c91c601225c85efb685a3eb"
-    },
-    {
-      "type": "table",
-      "name": "material_revisions",
-      "fingerprint": "03bbe943e6a5f7f3594f7e4a846a274494a644d8152d499e8b8b7dcf96109eed"
+      "name": "materials",
+      "fingerprint": "1fe60ae663daf2bbbd6c319e0fdee3e3b4c460a5a36b67ccf0503e43d271127a"
     },
     {
       "type": "table",
       "name": "memories",
-      "fingerprint": "166dbfeda5fdb3e69f201b03ba2865051a22e4682f9f22fa0bd0e7aafe9b2b59"
-    },
-    {
-      "type": "table",
-      "name": "memory_automation",
-      "fingerprint": "11c901333171b3f821788c3124d3195f49fcacebe2dcf2b259ccacdd138483c0"
+      "fingerprint": "5a086d80766e1166a6323adf0304dcf8877ac027ce988f8d43d16f94783c7fa4"
     },
     {
       "type": "table",
       "name": "memory_checkpoints",
-      "fingerprint": "bef7059a9f0fd210ddd231c212a54201dd168641230459edd9190da81a4a02b8"
+      "fingerprint": "10ca43e7b804125b9e3b036b822964b54df2f4c0c6253b7a4ac0ce8c815323d8"
+    },
+    {
+      "type": "table",
+      "name": "memory_control_state",
+      "fingerprint": "9bc031ede04537f79fa379f705ba1e16f21416f6a1ae98fcf222318c884fcefd"
     },
     {
       "type": "table",
       "name": "memory_deletions",
-      "fingerprint": "d50b4b04d53c33d320948b5da569e18c74942d4d8175b6e9bf45fc2fcd29a742"
+      "fingerprint": "56c35d63114bbea553cd4e7d35cc8b36ab90814167c91920e10ed1d576c54be1"
+    },
+    {
+      "type": "table",
+      "name": "memory_events",
+      "fingerprint": "c9a63d2eec02ca1dcbcbe89e721552f36440c9ddfc8da1219dbfe5522fbb0286"
     },
     {
       "type": "table",
       "name": "memory_input_authorizations",
-      "fingerprint": "2f066a19c35108f75a74e0ad7f2eebc00b0286849d7379a4fcd9f73b95405d0e"
+      "fingerprint": "c33e8ba6c7a2e01a3954099f3a50a74dbacdaff185e7027dda11621efe895af2"
+    },
+    {
+      "type": "table",
+      "name": "memory_input_plans",
+      "fingerprint": "6907e35b4b09b67af6d3d72ef5fd8dc3ad2f6cfc7c4f30df13263a8d5d9db258"
+    },
+    {
+      "type": "table",
+      "name": "memory_lifecycle_events",
+      "fingerprint": "cdd378165dac0b439aa37d4ba6e883554350a41a99480b2cad7300ebc9f5c388"
     },
     {
       "type": "table",
       "name": "memory_provider_evidence_revocations",
-      "fingerprint": "5017204ce5e01d07d0874c8bce1dfc3927c7140694fb829d5cb02156a2d1ed99"
-    },
-    {
-      "type": "table",
-      "name": "memory_recipe_settings",
-      "fingerprint": "a78da33b691e7bd16c9458faf7bc490697a0fde0e3acf5ca14c73caa013ea8e1"
+      "fingerprint": "5ad4c3df1c52e7f7f01061f7e762f7a087fb4c3d1fb109239370082965838b7a"
     },
     {
       "type": "table",
       "name": "model_prices",
-      "fingerprint": "6c1c4a0e3a39ba5df818a83afa904a03fb9ebb0377a112131df1d06dd5988747"
+      "fingerprint": "3679f257cdeea9334dca59f66419f4193135f8d7b0a70fae3cbe16f1f3fb963d"
     },
     {
       "type": "table",
       "name": "model_usage",
-      "fingerprint": "672359b638d13f7fcd164edeae33d616c147cad4deccab466f5c7465d23ada28"
+      "fingerprint": "ed2da9105c0b3e0aa0fe5867f8e963aaaf531cd75bc6ed57210a0c3bb36a8295"
+    },
+    {
+      "type": "table",
+      "name": "outbound_exports",
+      "fingerprint": "a6d0be7dec5029aa23f862b5c310c830768f88a8429429a804e24de02d7d0a54"
     },
     {
       "type": "table",
       "name": "owner_question_replies",
-      "fingerprint": "48ab5aa089162db65437263b184c166c93c84b882cd112102b75982f1425e0ed"
+      "fingerprint": "624ce65ea45c4c0e59fef0471369a82db334c47f18b34ea914f3a85b36e93582"
     },
     {
       "type": "table",
       "name": "owner_questions",
-      "fingerprint": "d22d62d2799fb89e69d41cff2320b470d0e0aa2d758d4e136afdf345e9f034f1"
+      "fingerprint": "9d99d7e9d61806524dd6efb68ccc3c1d5ddc0f8db512656b4b6ae30703430793"
+    },
+    {
+      "type": "table",
+      "name": "plugin_center",
+      "fingerprint": "a05df975dd918533ff931da4ab884b2487ab8646ed876a6743123bda65b841f1"
+    },
+    {
+      "type": "table",
+      "name": "plugin_control_state",
+      "fingerprint": "686830b4e7033b503e1b59af94d7b037396cc4151af012975ac2504ba96a4850"
     },
     {
       "type": "table",
       "name": "plugin_instance_state",
-      "fingerprint": "dc814f18135b15289630e28bafcfda0ec61f517f174fa6760f79a7119c7063ac"
+      "fingerprint": "4bdf4f2bf9953042b5d7f448dbbd22b57030d694d3ee7462ea9f9cdce2f37e96"
     },
     {
       "type": "table",
-      "name": "recording_media",
-      "fingerprint": "6cab2c98feb8a3a9d4764014763dcd5e577f0ce3d2cce139544ac06d75dd833a"
+      "name": "plugin_kv",
+      "fingerprint": "6cf2102acdb5180cdb1f0114dea97156ab6c044dda97b9ae5feb8d9615ec1d4f"
     },
     {
       "type": "table",
-      "name": "settings",
-      "fingerprint": "a0121f28e75273e5b024e8e9f878a1e8c50cc14509ebfa75f9fbb7502609deeb"
+      "name": "runtime_state",
+      "fingerprint": "fc75a12b8e2c766849576fa59d8d7a800d975f534c1ec47b335c1ecd454a148a"
     },
     {
       "type": "table",
-      "name": "source_connections",
-      "fingerprint": "b075afc73246f1a0ab345afac4869e2397014bf55b00972f26623877b1d7358e"
+      "name": "schema_meta",
+      "fingerprint": "65898f4fbfc4bc84761aade5dfdfa32800abbbea4adb6f1a584cd02c9b6053e3"
     },
     {
       "type": "table",
-      "name": "source_heads",
-      "fingerprint": "df076b463b4a589ba3cc4a5f26664d8d2eb8ea9f51e7e0df8c2ad5059b3c7156"
-    },
-    {
-      "type": "table",
-      "name": "source_pipeline_config",
-      "fingerprint": "1b4f23ece5b254a5ea7bed797da877769c418fd51b6b517bd61cfecbd2ab9209"
-    },
-    {
-      "type": "table",
-      "name": "source_versions",
-      "fingerprint": "b21b4fa356bca87d76eb5e2d5fc71600d4ec99992c192483d65575993da732fe"
+      "name": "sources",
+      "fingerprint": "9d23f51db5da036e1637a53ea1a74748dabd559bc4d9550e876abf1baa748081"
     },
     {
       "type": "table",
       "name": "task_records",
-      "fingerprint": "7eec740865ebc136e01c773572981527085eaf39736242dfa0ff46665eaa2c12"
+      "fingerprint": "41f4b5c228fcab619bf09e3414a0bf022bd3809b923fb7f2780230793a356e79"
     },
     {
       "type": "table",
       "name": "todos",
-      "fingerprint": "c8b3560314b63f5a9b622fd40c8f9630ca979d0fe15aa3c7e7028607e99e6cdf"
+      "fingerprint": "566d4fd2d95711a2f41e21f732ef56b1521d7eed5e3380fdf424eef4a67ec087"
     },
     {
       "type": "table",
-      "name": "working_memories",
-      "fingerprint": "2d43adfd44bf893d94c86d5bb00b61fdf01d9431d251b2e517df52d52230f69b"
+      "name": "usage_events",
+      "fingerprint": "cc7b009e13bb01c3082c2d1c56c9bdfbf988f44c6dc19f55d755c6ea272105e1"
+    },
+    {
+      "type": "table",
+      "name": "voiceprint_profiles",
+      "fingerprint": "eddd40c09a1679759dc4fb49ab7bf46eb364ec9f3e013a0537b5550f9f777fb2"
+    },
+    {
+      "type": "table",
+      "name": "voiceprint_samples",
+      "fingerprint": "0b16e3bb6f411774c7b2691b5185b6c1dff7cd4c7d66f19caca7e5dc79711c19"
+    },
+    {
+      "type": "table",
+      "name": "voiceprints",
+      "fingerprint": "68b7747464bfd4b10c51d31db1cc50baa02ef8bf508dd42c200293cb8c114350"
     }
   ]
 }
