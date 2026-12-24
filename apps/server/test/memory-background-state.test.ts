@@ -47,7 +47,9 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
  await node.app.ready();await authorizeFixtureModels(node);await seedSourceMemoryBacklog(node,12);
  await node.store.db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{ready_at}','0') WHERE kind='material_memory_request' ");
- await node.sourcePipelines.drainMemory(node.memoryPipeline,true);
+ // Recovery validates eight frozen jobs per pass. Drive both pages before
+ // measuring the two held slots and ten waiting parents.
+ for(let page=0;page<2;page++)await node.sourcePipelines.drainMemory(node.memoryPipeline,true);
  const waiting=async ()=>(await node.store.db.all("SELECT id FROM jobs WHERE kind='memory.batch' AND state='waiting' AND error='semantic_processing_pending'")).map(row=>String(row.id));
  const deadline=Date.now()+10000;
  while((await waiting()).length<10&&Date.now()<deadline)await yieldTurn();
@@ -79,6 +81,12 @@ test('Memory waiting for its existing semantic preparation keeps frozen batches 
  const repairUntil=Date.now()+10000;while(!await repaired()&&Date.now()<repairUntil)await yieldTurn();
  assert.ok(await repaired(),'a previous-generation queued child cannot permanently park its current parent');
  assert.equal(Number((await node.store.db.get("SELECT count(*) n FROM jobs WHERE payload_json IS NOT NULL"))!.n),12,'rejoin retains the exact original preparation identity');
+ // Child repair commits before its parent's lease is released. Exercise
+ // revocation of a waiting parent once the scheduler has projected it.
+ await t.waitFor(async()=>{
+  const step=await node.executor.get(batchId);
+  return step?.state==='waiting'&&step.error==='semantic_processing_pending';
+ },{timeout:10000});
  await node.memoryPipeline.cancel(String(parent.job_id),{cause:'authority'});
  assert.equal((await node.memoryPipeline.state(String(parent.job_id))).status,'cancelled');assert.equal(await node.executor.isCurrentInputAuthority(batchId),false,'withdrawal revokes a waiting child even when its old execution fence remains persisted');
  const pendingChild=String((await node.store.db.get("SELECT id FROM jobs WHERE (payload_json#>>'{parentGrant,stepId}')=$1", [ids[1]]))!.id);
