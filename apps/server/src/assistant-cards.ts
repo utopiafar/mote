@@ -119,6 +119,10 @@ type IdeaCard={
 /** Only the domain caller chooses object identity and semantic updates. This
  * store handles conditional publication and disclosure; it never generates a
  * proposal, task, notification or authorization. */
+export class AssistantCardReadConflict extends StoreError {
+ constructor(){super('Assistant card evidence changed',409);}
+}
+
 export class AssistantCards {
  constructor(private readonly store:Store,private readonly reader:EvidenceReader,private readonly now=()=>new Date().toISOString()){}
  private async transaction<T>(run:(tx:PgTransaction)=>Promise<T>){
@@ -134,10 +138,14 @@ export class AssistantCards {
   return JSON.stringify([assistant,library,removed,this.reader.authorityEpoch(),this.store.invalidation.authorityVersion()]);
  }
  private async read<T>(load:()=>Promise<T>){
-  const before=await this.readFence();
-  const value=await load();
-  if(before!==await this.readFence())throw new StoreError('Assistant card evidence changed',409);
-  return value;
+  // A background publication can move a shared projection during hydration.
+  // Discard that read in full and repeat the scoped checks on fresh data.
+  for(let attempt=0;attempt<3;attempt++){
+   const before=await this.readFence();
+   const value=await load();
+   if(before===await this.readFence())return value;
+  }
+  throw new AssistantCardReadConflict();
  }
  private async row(id:string):Promise<CardRow>{
   const row=await this.store.db.get(`SELECT ${cardColumns('c')} FROM assistant_cards c WHERE id=$1`,[uuid.parse(id)]) as CardRow|undefined;

@@ -26,6 +26,10 @@ async function checkCurrent(assertCurrent:AssertTaskCurrent,ids:readonly string[
   await assertCurrent(ids);
 }
 
+export class TaskRevisionConflict extends StoreError {
+  constructor(){super('Task record changed; reload before continuing',409);}
+}
+
 /** Owner-only durable requests/products. No logging, indexing, original-evidence
  * export, authorization minting, queue, retry policy or automatic model call. */
 export class TaskRecords {
@@ -42,7 +46,7 @@ export class TaskRecords {
   private async current(id:string,expectedRevision:number,lock=false){
     const row=await this.row(id,lock);
     if(!Number.isSafeInteger(expectedRevision)||row.revision!==expectedRevision||row.state==='stale'||row.state==='cancelled')
-      throw new StoreError('Task record changed; reload before continuing',409);
+      throw new TaskRevisionConflict();
     return row;
   }
   private normalize(value:unknown,maxBytes=defaultPayloadMaxBytes){

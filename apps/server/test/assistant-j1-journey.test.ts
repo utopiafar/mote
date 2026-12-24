@@ -96,7 +96,7 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
  const saved=await post(`/api/file-sync/v1/uploads/${upload.uploadId}/commit`,{}),fileId=saved.id;
  const settings={...node.processing.view().settings,enabled:true,summarize:false};
  await node.processing.save({revision:node.processing.view().revision,settings,policy:fixtureFilePolicy(settings,node.processing.runtime.registry)});await node.processing.tick();
- const chunk=node.files.chunks(fileId).find(item=>item.ocrText.includes(allowedText));assert.ok(chunk,'the uploaded bytes were extracted');evidenceId=chunk.id;
+ const chunk=(await node.files.chunks(fileId)).find(item=>item.ocrText.includes(allowedText));assert.ok(chunk,'the uploaded bytes were extracted');evidenceId=chunk.id;
  await post('/api/notes',{id:randomUUID(),deviceId:'j1-other',deviceName:'Generated',platform:'android',capturedAt:'2026-11-01T00:00:00Z',text:excludedText});
  const conversation=await request('/api/conversations/main'),clientRequestId=randomUUID();
  const message={conversationId:conversation.id,clientRequestId,question:'Please prepare the generated reviewer work',scope:{kind:'selection',evidenceIds:[fileId]}};
@@ -109,7 +109,7 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
  assert.deepEqual(turn.result.draft.scope,message.scope);
  dom=new JSDOM('<div id="root"></div>',{url:base+'/#/ask'});
  let pendingCommand:Promise<Response>|undefined,pendingTaskRead:Promise<Response>|undefined;
- const webFetch=(path:string,init:RequestInit)=>{if(!path.startsWith('/'))return nativeFetch(path,init);const pending=nativeFetch(base+path,init);if(path==='/api/assistant/commands')pendingCommand=pending;if(path.includes('/assistant-tasks?'))pendingTaskRead=pending;return pending;};
+ const webFetch=(path:string,init:RequestInit)=>{if(!path.startsWith('/'))return nativeFetch(path,init);const pending=nativeFetch(base+path,init);if(path==='/api/assistant/commands')pendingCommand=pending.then(response=>response.clone());if(path.includes('/assistant-tasks?'))pendingTaskRead=pending.then(response=>response.clone());return pending;};
  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,fetch:webFetch})){
   prior.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});
  }
@@ -119,7 +119,7 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
  const button=()=>[...dom!.window.document.querySelectorAll<HTMLButtonElement>('button')].find(item=>item.textContent?.includes('开始'))!;
  await act(async()=>{button().click();await pendingCommand?.catch(()=>{});await pause();});
  assert.ok(dom.window.document.querySelector('[role=alert]'),'the lost command reply is visible');
- await act(async()=>{button().click();await pendingCommand?.then(response=>response.clone().json());await pause();});
+ await act(async()=>{button().click();await pendingCommand?.then(response=>response.json());await pause();});
  assert.ok(dom.window.document.querySelector('.assistant-draft-status[role=status]'),'the same command can be retried');
  assert.equal(dropped.get('/api/assistant/commands')!.status,200);
  await Promise.race([entered,new Promise<never>((_,reject)=>setTimeout(()=>reject(Error('Provider did not read evidence')),10000))]);
@@ -134,12 +134,12 @@ test('J1 uploaded evidence reaches a clicked draft once after lost replies and a
  const completed=await until(async()=>{const page=await request(readPath),item=page.items[0];return item?.task.state==='completed'?item:item?.task.state==='failed'?Promise.reject(Error(JSON.stringify(item))):undefined;},'resumed durable task');
  assert.equal(completed.task.id,taskId);assert.equal(completed.task.requestId,turn.result.draft.requestId);
  assert.equal(completed.result.answer,'Generated reviewer result');assert.deepEqual(completed.result.citations.map((item:any)=>item.id),[evidenceId]);
- assert.ok(node.store.db.prepare("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=? AND target_id=? AND role='evidence'").get(taskId,fileId));
- assert.equal(node.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='assistant.task'").get()!.n,1);
+ assert.ok(await node.store.db.get("SELECT 1 FROM evidence_links WHERE owner_type='task' AND owner_id=$1 AND target_id=$2 AND role='evidence'", [taskId,fileId]));
+ assert.equal((await node.store.db.get("SELECT count(*) n FROM task_records WHERE kind='assistant.task'"))!.n,1);
  assert.equal((await request(`/api/conversations/${conversation.id}`)).turns.length,1);
  assert.equal(taskCalls,2,'only the interrupted queue item is retried');
  await act(async()=>{root!.render(React.createElement(AssistantDraftActions,{...props,renderAnswer:(answer:any)=>React.createElement('p',null,answer.answer),onOpen:()=>{}}));});
- await act(async()=>{await pendingTaskRead?.then(response=>response.clone().json());await pause();});
+ await act(async()=>{await pendingTaskRead?.then(response=>response.json());await pause();});
  assert.match(dom.window.document.body.textContent!,/Generated reviewer result/,'the real draft component reads the durable result');
  const hidden=await request(`/api/conversations/${conversation.id}/messages/${accepted.id}/assistant-tasks?`+new URLSearchParams({scope:JSON.stringify({kind:'selection',evidenceIds:[]})}));assert.deepEqual(hidden,{items:[]});
 });
