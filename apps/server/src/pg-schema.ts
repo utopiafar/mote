@@ -454,6 +454,15 @@ const execution = `
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   ALTER TABLE task_records ADD COLUMN IF NOT EXISTS task_seq BIGINT GENERATED ALWAYS AS IDENTITY;
+  -- A runtime row belongs to one accepted task. A model selection is
+  -- written atomically, so an unselected row cannot carry a partial pin.
+  ALTER TABLE assistant_control_state ADD COLUMN IF NOT EXISTS runtime_task_id text
+    GENERATED ALWAYS AS (CASE WHEN kind='assistant_task_runtime' THEN item_id END) STORED
+    REFERENCES task_records(id) ON DELETE CASCADE
+    CHECK (kind<>'assistant_task_runtime' OR num_nonnulls(metadata_json->>'profile_id',
+      metadata_json->>'model_id',metadata_json->>'configuration_fingerprint') IN (0,3));
+  CREATE UNIQUE INDEX IF NOT EXISTS assistant_runtime_task ON assistant_control_state(runtime_task_id)
+    WHERE runtime_task_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS tasks_operation ON task_records (operation_id, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS tasks_recent ON task_records (created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS tasks_active_changes ON task_records (id, state)
