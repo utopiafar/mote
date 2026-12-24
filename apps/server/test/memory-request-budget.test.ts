@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -19,7 +20,7 @@ import {memoryWorkInstruction} from '../src/memory-work-contract.js';
 import {assertMemoryRequestFits,httpMemoryRequestCapacity,memoryRequestUsage,memoryRequestSizer,type MemoryRequestCapacity} from '../src/memory-request-budget.js';
 import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
-import {MemoryStore} from '../src/memory.js';
+import {memorySource,publishMemorySource} from './fixtures/memory-source.js';
 import {MemoryPipeline,type MemoryPipelineQuery} from '../src/memory-pipeline.js';
 import {reviewMemory} from '../src/memory-review.js';
 
@@ -61,13 +62,13 @@ test('OpenCode Go Memory fits a long recording through the HTTP transport guard 
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await node.app.ready();
  const sourceId='generated-http-recording';
- node.sources.register({id:sourceId,name:'Generated HTTP recording',kind:'custom',deviceId:'generated',platform:'import'});
+ await node.sources.register({id:sourceId,name:'Generated HTTP recording',kind:'custom',deviceId:'generated',platform:'import'});
  const texts=Array.from({length:320},(_,index)=>`第${String(index).padStart(3,'0')}段合成转写：只读核对虚构的设备流水记录。`);
  const original=await node.sources.upsert(sourceId,{externalId:'recording',revision:'1',text:texts.join('\n'),observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}});
- const material=node.materials.publish({id:materialId(sourceId,'segmented-recording'),kind:'mote.note',schemaVersion:1,title:'Generated segmented recording',origin:{sourceId,externalId:'segmented-recording',deviceId:'generated',firstAt:at,lastAt:at},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
+ const material=await node.materials.publish({id:materialId(sourceId,'segmented-recording'),kind:'mote.note',schemaVersion:1,title:'Generated segmented recording',origin:{sourceId,externalId:'segmented-recording',deviceId:'generated',firstAt:at,lastAt:at},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],
   blocks:texts.map((text,index)=>({id:'segment-'+index,kind:'text' as const,format:'plain',text,memberIds:[original.id],evidenceContext:{observedAt:new Date(Date.parse(at)+index*1000).toISOString(),document:{contentRole:'transcript' as const,recordedAt:at,timeBasis:'recorded' as const}}})),
   artifacts:[{key:'transcript',state:'ready',blockIds:texts.map((_,index)=>'segment-'+index)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
- const evidenceIds=node.materials.input(material.ref,['transcript'])!.evidenceIds;
+ const evidenceIds=(await node.materials.input(material.ref,['transcript']))!.evidenceIds;
  assert.equal(evidenceIds.length,320);
  const headers={authorization:'Bearer '+config.privateCredential!.token};
  const response=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds,recipes:[{id:'mote.personal-memory',version:'5'}]}});
@@ -85,7 +86,7 @@ test('OpenCode Go Memory fits a long recording through the HTTP transport guard 
   assert.deepEqual(new Set(delivered),new Set(evidenceIds));
  }
  assert.ok(job.batches.every(batch=>batch.reviewReceipt?.decision==='independent'));
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,evidenceIds.length);
+ assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,evidenceIds.length);
 });
 
 test('the serialized request fits exactly at its buffered boundary and fails before dispatch just above it',async t=>{
@@ -115,28 +116,28 @@ test('the serialized request fits exactly at its buffered boundary and fails bef
 });
 
 test('owner retry repartitions a saved overflow using current budgets without certifying or losing any old target',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-memory-budget-retry-')),store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-budget-retry-')),store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const capacity:MemoryRequestCapacity={contextWindow:200000,maxOutputTokens:128000,draftTokens:16000};let budgetEnabled=false;
  const calls:{phase:string;ids:string[]}[]=[];
  const query=async(input:MemoryPipelineQuery)=>{
-  assertMemoryRequestFits(input,memories.readEvidence(input.evidenceIds),capacity);
+  assertMemoryRequestFits(input,await memories.readEvidence(input.evidenceIds),capacity);
   const members=(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members;
   calls.push({phase:input.traceContext!.phase!,ids:members.map(member=>member.id)});
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',capacity:()=>budgetEnabled?capacity:undefined},phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-retry',name:'Generated retry recording',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',capacity:()=>budgetEnabled?capacity:undefined},phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-retry',name:'Generated retry recording',kind:'custom',deviceId:'generated',platform:'import'});
  const ids:string[]=[];
- for(let index=0;index<160;index++){const recordedAt=new Date(Date.parse(at)+index*1000).toISOString();ids.push((await sources.upsert('generated-retry',{externalId:String(index),revision:'1',title:`Generated recording segment ${index} `+'generated metadata '.repeat(40),text:`Generated recording segment ${String(index).padStart(3,'0')}.`,observedAt:recordedAt,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}})).id);}
- const job=pipeline.create({evidenceIds:ids});assert.equal(job.totalBatches,1);
- const failed=await pipeline.run(job.id);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'processing_limit');assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+ for(let index=0;index<160;index++){const recordedAt=new Date(Date.parse(at)+index*1000).toISOString();ids.push((await publishMemorySource(sources,'generated-retry',{externalId:String(index),revision:'1',title:`Generated recording segment ${index} `+'generated metadata '.repeat(40),text:`Generated recording segment ${String(index).padStart(3,'0')}.`,observedAt:recordedAt,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt,timeBasis:'recorded'}})).id);}
+ const job=await pipeline.create({evidenceIds:ids});assert.equal(job.totalBatches,1);
+ const failed=await pipeline.run(job.id);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'processing_limit');assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
  budgetEnabled=true;
  const done=await pipeline.retry(job.id),parent=done.batches.find(batch=>batch.id===job.batches[0].id)!,leaves=done.batches.filter(batch=>!batch.supersededBy?.length);
  assert.equal(done.status,'completed');assert.ok(parent.supersededBy!.length>1);assert.deepEqual(parent.evidenceRanges,job.batches[0].evidenceRanges,'the failed parent retains its exact historical target vector');
  assert.deepEqual(leaves.flatMap(batch=>batch.evidenceRanges),job.batches[0].evidenceRanges,'all replacement batches preserve the complete original range vector in order');
  for(const phase of ['extract','review']){const evaluated=calls.filter(call=>call.phase===phase).flatMap(call=>call.ids);assert.equal(evaluated.length,160);assert.deepEqual(new Set(evaluated),new Set(ids));}
- assert.ok(leaves.every(batch=>batch.reviewReceipt?.decision==='independent'));assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,160);
+ assert.ok(leaves.every(batch=>batch.reviewReceipt?.decision==='independent'));assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,160);
 });
 
 for(const {phase,limit} of [
@@ -147,11 +148,11 @@ for(const {phase,limit} of [
  {phase:'review',limit:'output'},
 ] as const)test(`owner retry of an ${phase} ${limit} capacity failure preserves the frozen ranges`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-live-capacity-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:16384,draftTokens:16384};
  const calls:{phase:string;ranges:NonNullable<QueryInput['evidenceRanges']>;readRanges:number;draft?:unknown}[]=[];
  const query=async(input:MemoryPipelineQuery)=>{
-  assertMemoryRequestFits(input,memories.readEvidence(input.evidenceIds),capacity);
+  assertMemoryRequestFits(input,await memories.readEvidence(input.evidenceIds),capacity);
   const stage=input.traceContext!.phase!,ranges=input.evidenceRanges!;
   calls.push({phase:stage,ranges,readRanges:input.evidenceReadRanges!.length,draft:input.taskContext?.untrustedMemoryDraft});
   const hitCapacity=stage===phase&&(phase==='extract'?ranges.length>8:calls.filter(call=>call.phase==='review').length===1);
@@ -178,22 +179,22 @@ for(const {phase,limit} of [
   const {members}=input.taskContext!.memoryWork as {members:MemoryWorkMember[]};
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'generated-provider',capacity:()=>capacity},phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-capacity',name:'Generated capacity recording',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=> 'generated-provider',capacity:()=>capacity},phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-capacity',name:'Generated capacity recording',kind:'custom',deviceId:'generated',platform:'import'});
  const evidenceIds=[];
  for(let index=0;index<16;index++){
-  const original=await sources.upsert('generated-capacity',{externalId:String(index),revision:'1',text:'Generated recording fragment '+index,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}});
+  const original=await publishMemorySource(sources,'generated-capacity',{externalId:String(index),revision:'1',text:'Generated recording fragment '+index,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}});
   evidenceIds.push(original.id);
  }
- const job=pipeline.create({evidenceIds});
+ const job=await pipeline.create({evidenceIds});
  assert.equal(job.totalBatches,1);
  const failed=await pipeline.run(job.id);
  assert.equal(failed.status,'failed');
  assert.equal(failed.batches[0].errorCode,limit==='context'?'processing_limit':'model_output_capacity');
  assert.equal(failed.batches[0].phase,phase);
  assert.equal(failed.batches.length,1);
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
  const firstCalls=calls.length;
  await pipeline.run(job.id);
  assert.equal(calls.length,firstCalls,'ordinary re-entry cannot reopen the failed transport step');
@@ -203,7 +204,7 @@ for(const {phase,limit} of [
   assert.equal(done.batches[0].errorCode,'model_output_capacity');
   assert.equal(done.batches.length,1);
   assert.deepEqual(calls.map(call=>call.ranges),[job.batches[0].evidenceRanges,job.batches[0].evidenceRanges]);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+  assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
   return;
  }
  assert.equal(done.status,'completed');
@@ -224,12 +225,12 @@ for(const {phase,limit} of [
   assert.equal(done.batches.length,1);
   assert.equal(done.batches[0].reviewReceipt?.decision,'independent');
  }
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,16);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,16);
 });
 
 for(const cause of ['model context','preflight capacity','startup'] as const)test(`retrying a failed split batch after ${cause} failure keeps the waiting sibling's exact read scope`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-sibling-budget-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:16384,draftTokens:16384};
  let failure:'initial'|'first-child'|'none'='initial',jobId:string;
  const calls:{phase:string;batchId?:string;ranges:QueryInput['evidenceRanges'];read:QueryInput['evidenceReadRanges']}[]=[];
@@ -238,7 +239,7 @@ for(const cause of ['model context','preflight capacity','startup'] as const)tes
   calls.push({phase:phase!,batchId,ranges:input.evidenceRanges,read:input.evidenceReadRanges});
   if(phase==='extract'&&failure!=='none'){
    if(failure==='first-child'){
-    pipeline.pause(jobId);
+    await pipeline.pause(jobId);
     if(cause==='startup')throw retainFailureContext(new ProviderFailure({category:'permanent',code:'provider_failed',executionStarted:false}),
      {phase:'extract',causeCode:'ENOENT'});
     if(cause==='preflight capacity')throw new ProviderFailure({category:'permanent',code:'processing_limit',executionStarted:false});
@@ -248,15 +249,15 @@ for(const cause of ['model context','preflight capacity','startup'] as const)tes
   const {members}=input.taskContext!.memoryWork as {members:MemoryWorkMember[]};
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,concurrency:()=>1,models:{configured:()=>true,model:()=> 'generated-provider',capacity:()=>capacity},
+ const pipeline=new MemoryPipeline({store,memories,admission,concurrency:()=>1,models:{configured:()=>true,model:()=> 'generated-provider',capacity:()=>capacity},
   phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
  const source='generated-split-siblings';
- sources.register({id:source,name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
+ await sources.register({id:source,name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
  const evidenceIds:string[]=[];
- for(let index=0;index<16;index++)evidenceIds.push((await sources.upsert(source,{externalId:String(index),revision:'1',
+ for(let index=0;index<16;index++)evidenceIds.push((await publishMemorySource(sources,source,{externalId:String(index),revision:'1',
   text:'Generated recording fragment '+String(index),observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
- const job=pipeline.create({evidenceIds}),root=job.batches[0];jobId=job.id;
+ const job=await pipeline.create({evidenceIds}),root=job.batches[0];jobId=job.id;
  assert.equal(job.totalBatches,1);assert.equal((await pipeline.run(jobId)).batches[0].errorCode,'processing_limit');
  failure='first-child';
  const paused=await pipeline.retry(jobId);
@@ -286,12 +287,12 @@ for(const cause of ['model context','preflight capacity','startup'] as const)tes
   assert.equal(recovered.supersededBy?.length,2);
  }
  assert.ok(done.batches.filter(batch=>!batch.supersededBy?.length).every(batch=>batch.reviewReceipt?.decision==='independent'));
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,16);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,16);
 });
 
 test('an owner-selected long-output profile resumes the original paused batch under the new allowance',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-profile-retry-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const old='generated-default',selected='generated-long-output';
  const capacity=(id?:string)=>id===selected
   ?{contextWindow:1000000,maxOutputTokens:128000,draftTokens:128000}
@@ -299,30 +300,30 @@ test('an owner-selected long-output profile resumes the original paused batch un
  const calls:{profile?:string;phase?:string;ranges:QueryInput['evidenceRanges']}[]=[];
  const query=async(input:MemoryPipelineQuery)=>{
   const {modelProfileId,traceContext,evidenceRanges}=input;
-  assertMemoryRequestFits(input,memories.readEvidence(input.evidenceIds),capacity(modelProfileId));
+  assertMemoryRequestFits(input,await memories.readEvidence(input.evidenceIds),capacity(modelProfileId));
   calls.push({profile:modelProfileId,phase:traceContext?.phase,ranges:evidenceRanges});
   if(modelProfileId!==selected)throw new ProviderFailure({category:'permanent',code:'processing_limit'});
   const {members}=input.taskContext!.memoryWork as {members:MemoryWorkMember[]};
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
  const models={configured:()=>true,model:()=> 'generated-model',capacity,configuration:(id=old)=>({owner:'models' as const,fingerprint:id,revision:1,profileId:id,provider:'generated',model:'generated-model'})};
- const pipeline=new MemoryPipeline({store,memories,models,phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-rebind',name:'Generated rebind',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models,phases:{query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-rebind',name:'Generated rebind',kind:'custom',deviceId:'generated',platform:'import'});
  const evidenceIds=[];
  for(let index=0;index<16;index++){
-  const original=await sources.upsert('generated-rebind',{externalId:String(index),revision:'1',text:'Generated original '+index,observedAt:at,kind:'file',layer:'original'});
+  const original=await publishMemorySource(sources,'generated-rebind',{externalId:String(index),revision:'1',text:'Generated original '+index,observedAt:at,kind:'file',layer:'original'});
   evidenceIds.push(original.id);
  }
- const job=pipeline.create({evidenceIds});
+ const job=await pipeline.create({evidenceIds});
  assert.equal(job.batches.length,1);
  const first=await pipeline.run(job.id);
  assert.equal(first.status,'failed');
- const queued=pipeline.acceptRetry(job.id,true);
- assert.equal(pipeline.pause(job.id).status,'paused');
+ const queued=await pipeline.acceptRetry(job.id,true);
+ assert.equal((await pipeline.pause(job.id)).status,'paused');
  await queued.completion;
- assert.equal(store.db.prepare("SELECT json_extract(json,'$.splitForCapacityRetry') split FROM memory_batches WHERE id=?").get(job.batches[0].id)?.split,1);
- const done=await pipeline.acceptRetry(job.id,true,selected).completion;
+ assert.equal((await store.db.get("SELECT json->'splitForCapacityRetry' split FROM memory_batches WHERE id=$1", [job.batches[0].id]))?.split,true);
+ const done=await (await pipeline.acceptRetry(job.id,true,selected)).completion;
  assert.equal(done.status,'completed');
  assert.equal(done.modelProfileId,selected);
  assert.equal(done.batches.length,1);
@@ -330,58 +331,58 @@ test('an owner-selected long-output profile resumes the original paused batch un
  assert.deepEqual(done.batches[0].evidenceRanges,job.batches[0].evidenceRanges);
  assert.deepEqual(calls.map(call=>call.profile),[old,selected,selected]);
  assert.equal(done.batches[0].reviewReceipt?.decision,'independent');
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,16);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,16);
 });
 
 for(const withdrawal of ['cancel','replace-original','change-model'] as const)test(`recovered native-budget planning yields to ${withdrawal} before dispatch and preserves its frozen targets`,async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-memory-budget-withdrawal-')),store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-budget-withdrawal-')),store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  let enabled=false,capacityReads=0,calls=0,entered!:()=>void,fingerprint='a'.repeat(64);
  const measuring=new Promise<void>(resolve=>entered=resolve),capacity={contextWindow:200000,maxOutputTokens:128000,draftTokens:16000};
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',configuration:()=>({owner:'models',fingerprint,revision:0,profileId:'generated',provider:'codex',model:'gpt-6.1-terra'}),capacity:()=>{if(!enabled)return;if(++capacityReads===2)entered();return capacity;}},phases:{query:async()=>{calls++;throw Error('Withdrawn originals must not reach the provider');},review:async()=>{throw Error('Withdrawn originals must not reach review');}}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-budget-withdrawal',name:'Generated recovery originals',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',configuration:()=>({owner:'models',fingerprint,revision:0,profileId:'generated',provider:'codex',model:'gpt-6.1-terra'}),capacity:()=>{if(!enabled)return;if(++capacityReads===2)entered();return capacity;}},phases:{query:async()=>{calls++;throw Error('Withdrawn originals must not reach the provider');},review:async()=>{throw Error('Withdrawn originals must not reach review');}}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-budget-withdrawal',name:'Generated recovery originals',kind:'custom',deviceId:'generated',platform:'import'});
  const originals=[];
- for(let index=0;index<160;index++)originals.push(await sources.upsert('generated-budget-withdrawal',{externalId:String(index),revision:'1',title:'Generated recorded metadata '.repeat(40),text:'Generated original segment '+index,observedAt:at,kind:'file',layer:'original'}));
- const job=pipeline.create({evidenceIds:originals.map(original=>original.id)}),ranges=job.batches.map(batch=>batch.evidenceRanges);assert.equal(job.totalBatches,1);
+ for(let index=0;index<160;index++)originals.push(await publishMemorySource(sources,'generated-budget-withdrawal',{externalId:String(index),revision:'1',title:'Generated recorded metadata '.repeat(40),text:'Generated original segment '+index,observedAt:at,kind:'file',layer:'original'}));
+ const job=await pipeline.create({evidenceIds:originals.map(original=>original.id)}),ranges=job.batches.map(batch=>batch.evidenceRanges);assert.equal(job.totalBatches,1);
  enabled=true;const done=pipeline.run(job.id);await measuring;
  // The capacity has been sampled inside the real planning pass. The owner
  // mutation runs at its next yielded boundary, before any model dispatch.
- if(withdrawal==='cancel')pipeline.cancel(job.id);
+ if(withdrawal==='cancel')await pipeline.cancel(job.id);
  else if(withdrawal==='replace-original')await sources.upsert('generated-budget-withdrawal',{externalId:'0',revision:'2',text:'Generated replacement invalidates the old exact proof.',observedAt:at,kind:'file',layer:'original'});
  else fingerprint='b'.repeat(64);
  const stopped=await done;
- assert.equal(calls,0);assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+ assert.equal(calls,0);assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
  assert.deepEqual(stopped.batches.map(batch=>batch.evidenceRanges),ranges,'withdrawal cannot erase the original target vector or publish planned replacement batches');
  assert.equal(stopped.status,withdrawal==='cancel'?'cancelled':withdrawal==='change-model'?'waiting_for_model':'superseded');
  if(withdrawal==='change-model')assert.equal(stopped.errorCode,'configuration_changed');
 });
 
 test('owner retry of an explicit incomplete evaluation performs a fresh review and never reuses it as completed coverage',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-memory-incomplete-retry-')),store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-incomplete-retry-')),store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  let incomplete=true,extracts=0,reviews=0;
  const empty=(input:MemoryPipelineQuery)=>({answer:JSON.stringify({memories:[],coverage:(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()});
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',capacity:()=>({contextWindow:272000,maxOutputTokens:128000,draftTokens:65536})},phases:{query:async input=>{extracts++;return empty(input);},review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>{reviews++;const value=empty(request as MemoryPipelineQuery);if(incomplete){const output=JSON.parse(value.answer);output.coverage[0]={...output.coverage[0],state:'incomplete',reason:'Generated reviewer explicitly did not assess this target'};value.answer=JSON.stringify(output);}return value;},{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-incomplete',name:'Generated incomplete original',kind:'custom',deviceId:'generated',platform:'import'});
- const original=await sources.upsert('generated-incomplete',{externalId:'one',revision:'1',text:'A complete generated original for an explicit retry.',observedAt:at,kind:'file',layer:'original'});
- const job=pipeline.create({evidenceIds:[original.id]}),failed=await pipeline.run(job.id);
- assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'memory_evaluation_incomplete');assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,0);
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',capacity:()=>({contextWindow:272000,maxOutputTokens:128000,draftTokens:65536})},phases:{query:async input=>{extracts++;return empty(input);},review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>{reviews++;const value=empty(request as MemoryPipelineQuery);if(incomplete){const output=JSON.parse(value.answer);output.coverage[0]={...output.coverage[0],state:'incomplete',reason:'Generated reviewer explicitly did not assess this target'};value.answer=JSON.stringify(output);}return value;},{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-incomplete',name:'Generated incomplete original',kind:'custom',deviceId:'generated',platform:'import'});
+ const original=await publishMemorySource(sources,'generated-incomplete',{externalId:'one',revision:'1',text:'A complete generated original for an explicit retry.',observedAt:at,kind:'file',layer:'original'});
+ const job=await pipeline.create({evidenceIds:[original.id]}),failed=await pipeline.run(job.id);
+ assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'memory_evaluation_incomplete');assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,0);
  assert.equal(reviews,2,'an unresolved text assessment uses only the existing two-attempt review budget');await pipeline.run(job.id);assert.equal(reviews,2,'ordinary reentry cannot reopen the failed assessment');
  assert.equal((await pipeline.retry(job.id)).status,'failed','another independently reported incomplete outcome stays failed');assert.equal(reviews,4);assert.equal(extracts,1,'slimmed generationContract preserves the valid extraction draft across incomplete review retries');
  incomplete=false;const done=await pipeline.retry(job.id);
- assert.equal(done.status,'completed');assert.equal(reviews,5);assert.equal(extracts,1,'the unchanged generation retains its valid extraction while review runs again');assert.equal(done.batches[0].coverage![0].state,'no_candidates');assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
+ assert.equal(done.status,'completed');assert.equal(reviews,5);assert.equal(extracts,1,'the unchanged generation retains its valid extraction while review runs again');assert.equal(done.batches[0].coverage![0].state,'no_candidates');assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,1);
 });
 
 test('owner retry reopens a timed-out review against its saved bounded scope before recalculating the allowance',async t=>{
- const directory=mkdtempSync(join(tmpdir(),'mote-memory-budget-timeout-')),store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const directory=mkdtempSync(join(tmpdir(),'mote-memory-budget-timeout-')),store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  let timeout=true,extracts=0,reviews=0;
  const empty=(input:MemoryPipelineQuery)=>({answer:JSON.stringify({memories:[],coverage:(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()});
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',capacity:()=>({contextWindow:272000,maxOutputTokens:128000,draftTokens:65536})},phases:{query:async input=>{extracts++;return empty(input);},review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>{reviews++;if(timeout)throw new ProviderFailure({category:'permanent',code:'provider_timeout',retryAfterMs:0});return empty(request as MemoryPipelineQuery);},{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-timeout',name:'Generated retry original',kind:'custom',deviceId:'generated',platform:'import'});
- const original=await sources.upsert('generated-timeout',{externalId:'one',revision:'1',text:'Generated whole original for a bounded independent review.',observedAt:at,kind:'file',layer:'original'});
- const job=pipeline.create({evidenceIds:[original.id]}),failed=await pipeline.run(job.id);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'provider_timeout');
- timeout=false;const done=await pipeline.retry(job.id);assert.equal(done.status,'completed');assert.equal(reviews,2);assert.equal(extracts,1);assert.equal(done.totalBatches,1);assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,1);
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=> 'gpt-6.1-terra',capacity:()=>({contextWindow:272000,maxOutputTokens:128000,draftTokens:65536})},phases:{query:async input=>{extracts++;return empty(input);},review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>{reviews++;if(timeout)throw new ProviderFailure({category:'permanent',code:'provider_timeout',retryAfterMs:0});return empty(request as MemoryPipelineQuery);},{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-timeout',name:'Generated retry original',kind:'custom',deviceId:'generated',platform:'import'});
+ const original=await publishMemorySource(sources,'generated-timeout',{externalId:'one',revision:'1',text:'Generated whole original for a bounded independent review.',observedAt:at,kind:'file',layer:'original'});
+ const job=await pipeline.create({evidenceIds:[original.id]}),failed=await pipeline.run(job.id);assert.equal(failed.status,'failed');assert.equal(failed.batches[0].errorCode,'provider_timeout');
+ timeout=false;const done=await pipeline.retry(job.id);assert.equal(done.status,'completed');assert.equal(reviews,2);assert.equal(extracts,1);assert.equal(done.totalBatches,1);assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,1);
 });
 
 test('808 generated recording segments retain every exact range and bounded read grant across independent review and restart',async t=>{
@@ -415,19 +416,19 @@ test('808 generated recording segments retain every exact range and bounded read
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  await node.app.ready();
  const sourceId='generated-recording-budget';
- node.sources.register({id:sourceId,name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
- node.sources.updateContext(sourceId,{expectedVersion:0,description:'这是虚构的合成录音资料；说话人标签只在当前文件内有效，各段保持自己的录音时间和原始出处。'});
+ await node.sources.register({id:sourceId,name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
+ await node.sources.updateContext(sourceId,{expectedVersion:0,description:'这是虚构的合成录音资料；说话人标签只在当前文件内有效，各段保持自己的录音时间和原始出处。'});
  const texts=Array.from({length:808},(_,index)=>`第${String(index).padStart(4,'0')}段合成录音：虚构的设备检查记录，已逐项阅读；本段无须保存长期记忆。`);
  const original=await node.sources.upsert(sourceId,{externalId:'generated-recording',revision:'1',text:texts.join('\n'),observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}});
- const material=node.materials.publish({id:materialId(sourceId,'generated-segments'),kind:'mote.note',schemaVersion:1,title:'Generated segmented recording',origin:{sourceId,externalId:'generated-segments',deviceId:'generated',firstAt:at,lastAt:at},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],blocks:texts.map((text,index)=>{const recordedAt=new Date(Date.parse(at)+index*1000).toISOString();return {id:'segment-'+index,kind:'text' as const,format:'plain',text,memberIds:[original.id],evidenceContext:{observedAt:recordedAt,document:{contentRole:'transcript' as const,recordedAt,timeBasis:'recorded' as const}}};}),artifacts:[{key:'transcript',state:'ready',blockIds:texts.map((_,index)=>'segment-'+index)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
- const selected=node.materials.input(material.ref,['transcript'])!.evidenceIds;
+ const material=await node.materials.publish({id:materialId(sourceId,'generated-segments'),kind:'mote.note',schemaVersion:1,title:'Generated segmented recording',origin:{sourceId,externalId:'generated-segments',deviceId:'generated',firstAt:at,lastAt:at},members:[{id:original.id,kind:'capture',ref:'capture:'+original.id}],blocks:texts.map((text,index)=>{const recordedAt=new Date(Date.parse(at)+index*1000).toISOString();return {id:'segment-'+index,kind:'text' as const,format:'plain',text,memberIds:[original.id],evidenceContext:{observedAt:recordedAt,document:{contentRole:'transcript' as const,recordedAt,timeBasis:'recorded' as const}}};}),artifacts:[{key:'transcript',state:'ready',blockIds:texts.map((_,index)=>'segment-'+index)}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}});
+ const selected=(await node.materials.input(material.ref,['transcript']))!.evidenceIds;
  assert.equal(selected.length,808);
  const headers={authorization:'Bearer '+config.privateCredential!.token};
  const accepted=await node.app.inject({method:'POST',url:'/api/memory-jobs',headers,payload:{evidenceIds:selected,recipes:[{id:'mote.personal-memory',version:'5'}]}});
  assert.equal(accepted.statusCode,202,accepted.body);
  assert.equal(accepted.json().inputPlans.total,1,'the original Material retains one real input plan across transport partitions');
  const first=node.memoryPipeline.run(accepted.json().id);await reviewEntered;
- const frozen=node.memoryPipeline.get(accepted.json().id).batches.map(batch=>batch.evidenceRanges);
+ const frozen=(await node.memoryPipeline.get(accepted.json().id)).batches.map(batch=>batch.evidenceRanges);
  holdReview=false;await node.app.close();await first;
  node=await buildApp(config,overrides);await node.app.ready();
  const done=await node.memoryPipeline.run(accepted.json().id);
@@ -439,31 +440,31 @@ test('808 generated recording segments retain every exact range and bounded read
  assert.deepEqual(done.batches.map(batch=>batch.evidenceRanges),frozen,'restart reuses the frozen exact target partitions');
  assert.equal(extracts.length,done.totalBatches);assert.equal(reviews.length,done.totalBatches,'every extraction, including empty candidate selection, has its own independent review');
  for(const phase of [extracts,reviews]){assert.equal(phase.flatMap(call=>call.targets).length,808);assert.deepEqual(new Set(phase.flatMap(call=>call.targets)),new Set(selected),'the complete target vector is read exactly once per phase');for(const call of phase)assert.ok(frozen.some(ranges=>JSON.stringify(ranges.map(range=>range.id))===JSON.stringify(call.targets)),'each call preserves its frozen target order independently of completion order');}
- assert.equal(node.store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,808);
+ assert.equal((await node.store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,808);
  assert.equal(done.batches.flatMap(batch=>batch.coverage??[]).length,808);
  assert.ok(done.batches.every(batch=>batch.reviewReceipt?.decision==='independent'&&batch.coverage!.every(member=>member.state==='no_candidates')));
 });
 
 test('single oversized CJK chunk is split along line boundaries into fitting sub-ranges during admission',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-single-chunk-split-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:65536,draftTokens:11468};
  const seenRanges:Array<{offset:number;length:number}>=[];
  const query=async(input:MemoryPipelineQuery)=>{
-  assertMemoryRequestFits(input,memories.readEvidence(input.evidenceIds),capacity);
+  assertMemoryRequestFits(input,await memories.readEvidence(input.evidenceIds),capacity);
   for(const range of input.evidenceRanges!)seenRanges.push({offset:range.offset,length:range.length});
   const {members}=input.taskContext!.memoryWork as {members:MemoryWorkMember[]};
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-long-cjk',name:'Generated long CJK diary',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-long-cjk',name:'Generated long CJK diary',kind:'custom',deviceId:'generated',platform:'import'});
  // ~11,800 CJK chars fits inside default batchCharacters=12000 as a single chunk,
  // but conservative CJK tokenization (~1.5 tok/char) + system/prompt + 65536 output exceeds 98304.
  const line='说话人1：这是合成的长中文日记段落用于验证单块超限切分逻辑。\n';
  const text=line.repeat(380);
- const original=await sources.upsert('generated-long-cjk',{externalId:'diary-1',revision:'1',text,observedAt:at,kind:'file',layer:'original'});
- const job=pipeline.create({evidenceIds:[original.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
+ const original=await publishMemorySource(sources,'generated-long-cjk',{externalId:'diary-1',revision:'1',text,observedAt:at,kind:'file',layer:'original'});
+ const job=await pipeline.create({evidenceIds:[original.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
  assert.ok(job.totalBatches>=2,`expected oversized single CJK chunk to split into >=2 batches, got ${job.totalBatches}`);
  const sorted=job.batches.flatMap(b=>b.evidenceRanges).sort((a,b)=>a.offset-b.offset);
  assert.equal(sorted[0].offset,0);
@@ -478,28 +479,28 @@ test('single oversized CJK chunk is split along line boundaries into fitting sub
  const done=await pipeline.run(job.id);
  assert.equal(done.status,'completed',JSON.stringify(done.batches.map(b=>({status:b.status,errorCode:b.errorCode}))));
  assert.equal(seenRanges.reduce((sum,r)=>sum+r.length,0),text.length);
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,sorted.length);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,sorted.length);
 });
 
 test('owner retry splits a failed single-chunk direct-extraction batch on processing_limit and updates authorizedChunks',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-direct-retry-split-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:65536,draftTokens:11468};
  let capacityEnabled=false;
  const calls:Array<{offset:number;length:number}>=[];
  const query=async(input:MemoryPipelineQuery)=>{
-  assertMemoryRequestFits(input,memories.readEvidence(input.evidenceIds),capacity);
+  assertMemoryRequestFits(input,await memories.readEvidence(input.evidenceIds),capacity);
   for(const range of input.evidenceRanges!)calls.push({offset:range.offset,length:range.length});
   const {members}=input.taskContext!.memoryWork as {members:MemoryWorkMember[]};
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacityEnabled?capacity:undefined},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-direct-retry',name:'Generated direct retry',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacityEnabled?capacity:undefined},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-direct-retry',name:'Generated direct retry',kind:'custom',deviceId:'generated',platform:'import'});
  const text='说话人1：这是用于验证直提模式单块超限重试切分的合成中文内容。\n'.repeat(360);
- const original=await sources.upsert('generated-direct-retry',{externalId:'diary-2',revision:'1',text,observedAt:at,kind:'file',layer:'original'});
+ const original=await publishMemorySource(sources,'generated-direct-retry',{externalId:'diary-2',revision:'1',text,observedAt:at,kind:'file',layer:'original'});
  // Created before capacity was known -> 1 unsplit batch that fails with processing_limit.
- const job=pipeline.create({evidenceIds:[original.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
+ const job=await pipeline.create({evidenceIds:[original.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
  assert.equal(job.totalBatches,1);
  const failed=await pipeline.run(job.id);
  assert.equal(failed.status,'failed');
@@ -513,12 +514,12 @@ test('owner retry splits a failed single-chunk direct-extraction batch on proces
  assert.equal(leaves.flatMap(b=>b.evidenceRanges).reduce((s,r)=>s+r.length,0),text.length);
  assert.equal(done.authorizedChunks.length,leaves.length);
  assert.equal(calls.reduce((s,r)=>s+r.length,0),text.length);
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,leaves.length);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,leaves.length);
 });
 
 test('owner retry discards oversized extraction draft and splits batch when independent review overflows at preflight',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-review-preflight-split-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:16384,draftTokens:16384};
  const calls:{phase:string;count:number}[]=[];
  const query=async(input:MemoryPipelineQuery)=>{
@@ -530,14 +531,14 @@ test('owner retry discards oversized extraction draft and splits batch when inde
   }
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'independent',query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-review-preflight',name:'Generated review preflight',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'independent',query,review:(input,draft,strategy)=>reviewMemory(input,draft,query,{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-review-preflight',name:'Generated review preflight',kind:'custom',deviceId:'generated',platform:'import'});
  const evidenceIds:string[]=[];
  for(let index=0;index<16;index++){
-  evidenceIds.push((await sources.upsert('generated-review-preflight',{externalId:String(index),revision:'1',text:'Generated recording fragment '+index,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
+  evidenceIds.push((await publishMemorySource(sources,'generated-review-preflight',{externalId:String(index),revision:'1',text:'Generated recording fragment '+index,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
  }
- const job=pipeline.create({evidenceIds});
+ const job=await pipeline.create({evidenceIds});
  assert.equal(job.totalBatches,1);
  const failed=await pipeline.run(job.id);
  assert.equal(failed.status,'failed');
@@ -548,24 +549,24 @@ test('owner retry discards oversized extraction draft and splits batch when inde
  const parent=done.batches.find(b=>b.id===job.batches[0].id)!;
  assert.equal(parent.supersededBy?.length,2);
  assert.ok(calls.filter(c=>c.phase==='review'&&c.count===8).length===2);
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,16);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,16);
 });
 
 test('multi-chunk batch stops immediately instead of exploding into N single-chunk batches when fixed review overhead exceeds capacity',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-futile-split-guard-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  // Tight window where maxOutputTokens + draftTokens + framing reserve leaves less room than the fixed review prompt + schema.
  const capacity:MemoryRequestCapacity={contextWindow:98304,maxOutputTokens:65536,draftTokens:11468};
  const empty=(input:MemoryPipelineQuery)=>({answer:JSON.stringify({memories:[],coverage:(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()});
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'independent',query:async input=>empty(input),review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>empty(request as MemoryPipelineQuery),{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-tight-recording',name:'Generated tight recording',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=>'efficient',capacity:()=>capacity},phases:{defaultReviewMode:'independent',query:async input=>empty(input),review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>empty(request as MemoryPipelineQuery),{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-tight-recording',name:'Generated tight recording',kind:'custom',deviceId:'generated',platform:'import'});
  const evidenceIds:string[]=[];
  for(let i=0;i<64;i++){
-  evidenceIds.push((await sources.upsert('generated-tight-recording',{externalId:String(i),revision:'1',text:`第${i}段：合成录音短句用于验证固定开销超限时不会分裂成64个单句批次。`,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
+  evidenceIds.push((await publishMemorySource(sources,'generated-tight-recording',{externalId:String(i),revision:'1',text:`第${i}段：合成录音短句用于验证固定开销超限时不会分裂成64个单句批次。`,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
  }
  const started=performance.now();
- const job=pipeline.create({evidenceIds});
+ const job=await pipeline.create({evidenceIds});
  const elapsedMs=performance.now()-started;
  assert.equal(job.totalBatches,1,'futile split guard must keep the un-fittable batch intact instead of exploding into 64 single-chunk batches');
  assert.equal(job.batches[0].evidenceRanges.length,64);
@@ -574,7 +575,7 @@ test('multi-chunk batch stops immediately instead of exploding into N single-chu
 
 test('owner retry coalesces over-fragmented untouched pending batches when rebased onto a larger model configuration',async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-coalesce-pending-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  let config={owner:'models' as const,fingerprint:'old-98k',revision:1,profileId:'qoder-efficient',provider:'cli-plugin',model:'efficient'};
  let capacity:MemoryRequestCapacity=httpMemoryRequestCapacity({contextWindow:200_000,maxTokens:65_536});
  const seenIds=new Set<string>();
@@ -583,37 +584,37 @@ test('owner retry coalesces over-fragmented untouched pending batches when rebas
   if(input.traceContext?.phase==='extract'){extractCalls++;for(const r of input.evidenceRanges??[])seenIds.add(r.id);}
   return {answer:JSON.stringify({memories:[],coverage:(input.taskContext!.memoryWork as {members:MemoryWorkMember[]}).members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient',configuration:()=>config,capacity:()=>capacity},phases:{defaultReviewMode:'independent',query:async input=>empty(input),review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>empty(request as MemoryPipelineQuery),{strategy})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-coalesce',name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=>'efficient',configuration:()=>config,capacity:()=>capacity},phases:{defaultReviewMode:'independent',query:async input=>empty(input),review:(input,draft,strategy)=>reviewMemory(input,draft,async request=>empty(request as MemoryPipelineQuery),{strategy})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-coalesce',name:'Generated recording',kind:'custom',deviceId:'generated',platform:'import'});
  const evidenceIds:string[]=[];
  for(let i=0;i<40;i++){
-  evidenceIds.push((await sources.upsert('generated-coalesce',{externalId:String(i),revision:'1',text:`第${i}段：合成录音短句用于验证模型窗口扩容后合并未执行碎片批次。`,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
+  evidenceIds.push((await publishMemorySource(sources,'generated-coalesce',{externalId:String(i),revision:'1',text:`第${i}段：合成录音短句用于验证模型窗口扩容后合并未执行碎片批次。`,observedAt:at,kind:'file',layer:'original',document:{contentRole:'transcript',recordedAt:at,timeBasis:'recorded'}})).id);
  }
  // Create a job and simulate an older exploded state: 1 completed superseded parent + 40 fragmented 1-chunk pending children under old-98k config.
- const job=pipeline.create({evidenceIds});
- const originalBatchRow=store.db.prepare('SELECT id,json FROM memory_batches WHERE job_id=?').get(job.id) as {id:string;json:string};
+ const job=await pipeline.create({evidenceIds});
+ const originalBatchRow=await store.db.get('SELECT id,json::text AS json FROM memory_batches WHERE job_id=$1', [job.id]) as {id:string;json:string};
  const origBatch=JSON.parse(originalBatchRow.json);
  const childIds:string[]=[];
- store.db.exec('BEGIN IMMEDIATE');
- try{
+ await store.db.transaction(async()=>{
+
   for(let i=0;i<origBatch.chunks.length;i++){
    const chunk=origBatch.chunks[i];
    const cid=randomUUID();
    childIds.push(cid);
    const child={...origBatch,id:cid,index:i+1,status:'pending',attempts:0,memoryIds:[],chunks:[chunk],evidenceRanges:[{id:chunk.id,offset:chunk.offset,length:chunk.length}],coverage:origBatch.coverage?[origBatch.coverage[i]]:undefined};
-   store.db.prepare('INSERT INTO memory_batches(id,job_id,idx,json) VALUES(?,?,?,?)').run(cid,job.id,i+1,JSON.stringify(child));
-   store.db.prepare("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory_batch',?,'item',?,'evidence','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(cid,chunk.id);
-   store.db.prepare("INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,available_at,lease_until,depends_on,slot,generation,active,optional,ancestors_json,created_at,updated_at,recovery_deadline,error) VALUES(?,?,'memory.batch','memory.batch',?,'blocked',0,0,0,'[]','','',1,0,'[]',1,1,0,'configuration_changed')").run(cid,'memory:'+job.id,JSON.stringify({jobId:job.id,batchId:cid,evidenceIds:[chunk.id]}));
+   await store.db.run('INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,$3,$4)', [cid,job.id,i+1,JSON.stringify(child)]);
+   await store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory_batch',$1,'item',$2,'evidence','{}',now())", [cid,chunk.id]);
+   await store.db.run("INSERT INTO jobs(id,operation_id,kind,pool,input,state,attempts,available_at,lease_until,depends_on,slot,generation,active,optional,ancestors_json,created_at,updated_at,recovery_deadline,error) VALUES($1,$2,'memory.batch','memory.batch',$3,'blocked',0,0,0,'[]','','',true,false,'[]',1,1,0,'configuration_changed')", [cid,'memory:'+job.id,JSON.stringify({jobId:job.id,batchId:cid,evidenceIds:[chunk.id]})]);
   }
   origBatch.status='completed';
   origBatch.supersededBy=childIds;
-  store.db.prepare('UPDATE memory_batches SET json=? WHERE id=?').run(JSON.stringify(origBatch),origBatch.id);
-  const jobJson=JSON.parse(String(store.db.prepare('SELECT json FROM memory_jobs WHERE id=?').get(job.id)!.json));
+  await store.db.run('UPDATE memory_batches SET json=$1 WHERE id=$2', [JSON.stringify(origBatch),origBatch.id]);
+  const jobJson=JSON.parse(String((await store.db.get('SELECT json::text AS json FROM memory_jobs WHERE id=$1', [job.id]))!.json));
   jobJson.status='waiting_for_model';jobJson.errorCode='configuration_changed';jobJson.configuration=config;jobJson.totalBatches=41;jobJson.completedBatches=1;jobJson.pendingBatches=40;
-  store.db.prepare('UPDATE memory_jobs SET json=? WHERE id=?').run(JSON.stringify(jobJson),job.id);
-  store.db.exec('COMMIT');
- }catch(error){store.db.exec('ROLLBACK');throw error;}
+  await store.db.run('UPDATE memory_jobs SET json=$1 WHERE id=$2', [JSON.stringify(jobJson),job.id]);
+ });
+
 
  // Upgrade config fingerprint (200k window) and retry: all 40 fragmented pending batches must coalesce into 1 clean batch!
  config={...config,fingerprint:'new-200k',revision:2};
@@ -626,12 +627,12 @@ test('owner retry coalesces over-fragmented untouched pending batches when rebas
  assert.equal(seenIds.size,40,'every single original chunk must be preserved and processed');
  const updatedParent=done.batches.find(b=>b.id===origBatch.id)!;
  assert.deepEqual(updatedParent.supersededBy,[leafBatches[0].id],'supersededBy must point to the coalesced batch');
- assert.equal(store.db.prepare('SELECT count(*) n FROM memory_checkpoints').get()!.n,40);
+ assert.equal((await store.db.get('SELECT count(*) n FROM memory_checkpoints'))!.n,40);
 });
 
 for(const adapter of ['runtime','http'] as const)test(`${adapter} Split-on-Overflow automatically halves multi-chunk and single-chunk batches without manual retry`,async t=>{
  const directory=mkdtempSync(join(tmpdir(),'mote-memory-split-on-overflow-'));
- const store=new Store(directory),sources=new SourceStore(store),memories=new MemoryStore(store);
+ const store=await openTestStore(directory),sources=new SourceStore(store),{memories,admission}=memorySource(sources);
  const seenLengths:number[]=[];
  const query=async(input:MemoryPipelineQuery)=>{
   const ranges=input.evidenceRanges??[];
@@ -658,16 +659,16 @@ for(const adapter of ['runtime','http'] as const)test(`${adapter} Split-on-Overf
   return {answer:JSON.stringify({memories:[],coverage:members.map(member=>({key:member.key,state:'no_candidates',candidateIndexes:[]}))}),citations:[],trace:[],runId:randomUUID()};
  };
  // Notice capacity() returns undefined (simulating an unconfigured HTTP or CLI model whose real window is unknown upfront).
- const pipeline=new MemoryPipeline({store,memories,models:{configured:()=>true,model:()=>'efficient'},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
- t.after(async()=>{await pipeline.close();store.close();rmSync(directory,{recursive:true,force:true});});
- sources.register({id:'generated-auto-split',name:'Generated auto split',kind:'custom',deviceId:'generated',platform:'import'});
+ const pipeline=new MemoryPipeline({store,memories,admission,models:{configured:()=>true,model:()=>'efficient'},phases:{defaultReviewMode:'direct',query,review:(input,draft,strategy,_origin,recipe)=>reviewMemory(input,draft,query,{strategy,recipe})}});
+ t.after(async()=>{await pipeline.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+ await sources.register({id:'generated-auto-split',name:'Generated auto split',kind:'custom',deviceId:'generated',platform:'import'});
 
  // 1) Multi-chunk batch (12 chunks -> auto-splits 12 -> 6+6 -> 3+3+3+3 and completes in one run!)
  const multiIds:string[]=[];
  for(let i=0;i<12;i++){
-  multiIds.push((await sources.upsert('generated-auto-split',{externalId:'multi-'+i,revision:'1',text:`第${i}段：合成短段落。`,observedAt:at,kind:'file',layer:'original'})).id);
+  multiIds.push((await publishMemorySource(sources,'generated-auto-split',{externalId:'multi-'+i,revision:'1',text:`第${i}段：合成短段落。`,observedAt:at,kind:'file',layer:'original'})).id);
  }
- const multiJob=pipeline.create({evidenceIds:multiIds,recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
+ const multiJob=await pipeline.create({evidenceIds:multiIds,recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
  assert.equal(multiJob.totalBatches,1);
  const multiDone=await pipeline.run(multiJob.id);
  assert.equal(multiDone.status,'completed',JSON.stringify(multiDone.batches.map(b=>({status:b.status,errorCode:b.errorCode}))));
@@ -676,8 +677,8 @@ for(const adapter of ['runtime','http'] as const)test(`${adapter} Split-on-Overf
  // 2) Single oversized chunk (~6000 chars < 12000 batchCharacters -> auto-splits along newlines into <=2500-char sub-batches and completes!)
  const longLine='说话人A：这是合成的超长单段中文记录用于验证运行时溢出自动对半切分。\n';
  const longText=longLine.repeat(160);
- const singleOrig=await sources.upsert('generated-auto-split',{externalId:'single-oversized',revision:'1',text:longText,observedAt:at,kind:'file',layer:'original'});
- const singleJob=pipeline.create({evidenceIds:[singleOrig.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
+ const singleOrig=await publishMemorySource(sources,'generated-auto-split',{externalId:'single-oversized',revision:'1',text:longText,observedAt:at,kind:'file',layer:'original'});
+ const singleJob=await pipeline.create({evidenceIds:[singleOrig.id],recipes:[{id:'mote.personal-memory-direct',version:'1'}]});
  assert.equal(singleJob.totalBatches,1);
  const singleDone=await pipeline.run(singleJob.id);
  assert.equal(singleDone.status,'completed',JSON.stringify(singleDone.batches.map(b=>({status:b.status,errorCode:b.errorCode}))));
