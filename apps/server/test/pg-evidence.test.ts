@@ -395,7 +395,7 @@ import {createMoteContextPort} from '../src/plugins/plugin-context-service.js';
 test('Cordis context reads enforce source exclusions through versioned card and memory lineage',async t=>{
   const {store}=await fixture(t),db=store.db,n=note(),excluded:string[]=[];
   const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'},getExcludedSourceIds=()=>excluded;
-  const port=createMoteContextPort({db,facts:new FactStreamReader(store,{getExcludedSourceIds}),getExcludedSourceIds});
+  const port=createMoteContextPort({db,facts:new FactStreamReader(store),getExcludedSourceIds});
   const before=await port.readRevision();
   await store.ingest(n);
   assert.notEqual(await port.readRevision(),before);
@@ -421,6 +421,9 @@ test('Cordis context reads enforce source exclusions through versioned card and 
   assert.deepEqual(await port.queryDailyEvidence({startDate:'2026-09-20',endDate:'2026-09-20',timeZone:'UTC'}),[]);
   assert.deepEqual(await port.queryAssistantCards(range),[]);
   assert.deepEqual(await port.queryFacts(range),[]);
+  assert.equal((await port.queryDayFacts({date:'2026-09-20',timeZone:'UTC'})).totalMatched,0);
+  assert.equal('db' in port,false);
+  assert.equal('facts' in port,false);
 });
 
 import {PluginStorageEngine} from '../src/plugins/plugin-storage.js';

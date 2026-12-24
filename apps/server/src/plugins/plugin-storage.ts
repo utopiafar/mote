@@ -151,14 +151,11 @@ export class PluginStorageEngine {
 /** Cordis host service exposing isolated async storage scopes to plugins.
  * Never exposes the underlying PostgreSQL connection. */
 export class MotePluginStorageService extends Service {
-  private readonly engine: PluginStorageEngine;
+  readonly scope:(pluginId:string)=>PluginStorageScope;
 
   constructor(ctx: Context, db: PgDatabase) {
     super(ctx, 'moteStorage');
-    this.engine = new PluginStorageEngine(db);
-  }
-
-  scope(pluginId: string): PluginStorageScope {
-    return this.engine.scope(pluginId);
+    const engine=new PluginStorageEngine(db);
+    this.scope=engine.scope.bind(engine);
   }
 }

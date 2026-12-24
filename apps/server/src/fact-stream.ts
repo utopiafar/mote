@@ -390,17 +390,26 @@ export class FactStreamReader {
   constructor(
     private readonly store: Pick<Store, 'db' | 'currentEvidenceIds' | 'evidence'>,
     private readonly options?: FactStreamReaderOptions,
+    private readonly additionalExclusions?:()=>readonly string[],
   ) {
     this.contextReader = new ContextReadService(store.db, {
       getExcludedSourceIds: options?.getExcludedSourceIds,
     });
   }
 
+  withExclusions(extra?:()=>readonly string[]){
+    if(!extra||extra===this.options?.getExcludedSourceIds)return this;
+    return new FactStreamReader(this.store,this.options,()=>[...(this.additionalExclusions?.()??[]),...extra()]);
+  }
+  private excluded(){
+    return this.contextReader.excludedSourceIds(this.additionalExclusions?.());
+  }
+
   /** Hydrate a bounded keyset window at a time. The same policy and event
    * timestamps govern single queries and whole civil days. */
   private async scan(args:FactStreamQuery,accept:(fact:NormalizedFact)=>void,limit?:number){
     const db=this.store.db;
-    const p=new PgParams(),excluded=p.bind([...await this.contextReader.excludedSourceIds()]);
+    const p=new PgParams(),excluded=p.bind([...await this.excluded()]);
     const order=args.timeMode==='added'?'i.occurred_at':'i.context_at';
     const source=`coalesce(i.capture_source,i.payload_json->>'kind',CASE WHEN i.modality='blob' THEN 'file'
       WHEN i.source_kind='note' THEN 'note' ELSE 'screen' END)`;
@@ -428,7 +437,7 @@ export class FactStreamReader {
       last=rows.at(-1);
       const ids=rows.map(r=>r.id);
       const shadowed=await listShadowedCaptureIds(this.store,ids);
-      const contexts=new Map((await this.contextReader.getByIds(ids)).map(c=>[c.id,c]));
+      const contexts=new Map((await this.contextReader.getByIds(ids,{excludedSourceIds:this.additionalExclusions?.()})).map(c=>[c.id,c]));
       const originals=await this.store.evidence(rows.filter(r=>r.capture).map(r=>r.id));
       const captures=new Map(originals.map(c=>[c.id,c]));
       const empty=originals.filter(r=>!r.ocrText.trim()).map(r=>r.id);
@@ -447,7 +456,7 @@ export class FactStreamReader {
 
   private async snapshot<T>(read:()=>Promise<T>){
     const state=async()=>JSON.stringify([await readProjectionRevision(this.store.db,'library'),
-      [...await this.contextReader.excludedSourceIds()].sort()]);
+      [...await this.excluded()].sort()]);
     for(let attempt=0;attempt<3;attempt++){
       const result=await this.store.db.transaction(async()=>({revision:await state(),value:await read()}),
         {isolation:'repeatable read'});
@@ -488,7 +497,7 @@ export class FactStreamReader {
         AND i.occurred_at<$2::timestamptz+interval '5 minutes' AND ${visibleCaptureSql(this.store.db)}
         AND coalesce(i.source_id,'')<>ALL($3::text[]) AND ('device:'||i.device_id)<>ALL($3)
         AND ($4::text[] IS NULL OR coalesce(i.source_id,'device:'||i.device_id)=ANY($4))
-      ORDER BY i.occurred_at,i.id,v.n`,[args.after,args.before,[...await this.contextReader.excludedSourceIds()],args.sourceIds]));
+      ORDER BY i.occurred_at,i.id,v.n`,[args.after,args.before,[...await this.excluded()],args.sourceIds]));
     for(const {duration,at,...base} of rows){
       const end=at.getTime(),lo=Math.max(afterMs,end-duration),hi=Math.min(beforeMs,end);
       if(hi>lo||duration===0&&end>=afterMs&&end<beforeMs)

@@ -101,16 +101,15 @@ export interface MoteContextPort {
 }
 
 /** Read-only, serializable Cordis service. The database stays inside the host. */
-export class MoteContextService extends Service implements MoteContextPort {
+class PgContextReader implements MoteContextPort {
   private readonly db: PgDatabase;
   private readonly facts: FactStreamReader;
   private readonly resolveTz: (explicit?: string) => string;
   private readonly reader: ContextReadService;
 
-  constructor(ctx: Context, deps: MoteContextServiceDeps) {
-    super(ctx, 'moteContext');
+  constructor(deps: MoteContextServiceDeps) {
     this.db = deps.db;
-    this.facts = deps.facts;
+    this.facts = deps.facts.withExclusions(deps.getExcludedSourceIds);
     this.resolveTz = deps.defaultTimeZone ?? (explicit => explicit?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
     this.reader = new ContextReadService(this.db, { getExcludedSourceIds: deps.getExcludedSourceIds });
   }
@@ -237,6 +236,43 @@ export class MoteContextService extends Service implements MoteContextPort {
       eventTimeBasis:normalizeBasis(event_time_basis),title:typeof body.title==='string'?body.title:'',
       statement:typeof body.statement==='string'?body.statement:'',
     }]);
+  }
+}
+
+// Bound methods keep Cordis proxy receivers independent of host-only state.
+export class MoteContextService extends Service implements MoteContextPort {
+  readonly defaultTimeZone:MoteContextPort['defaultTimeZone'];
+  readonly excludedSourceIds:MoteContextPort['excludedSourceIds'];
+  readonly readRevision:MoteContextPort['readRevision'];
+  readonly queryFacts:MoteContextPort['queryFacts'];
+  readonly queryDayFacts:MoteContextPort['queryDayFacts'];
+  readonly durationFacts:MoteContextPort['durationFacts'];
+  readonly durationFactsByDay:MoteContextPort['durationFactsByDay'];
+  readonly factWindows:MoteContextPort['factWindows'];
+  readonly summarizeFactRange:MoteContextPort['summarizeFactRange'];
+  readonly queryAssistantCards:MoteContextPort['queryAssistantCards'];
+  readonly queryDailyEvidence:MoteContextPort['queryDailyEvidence'];
+  readonly queryVisibleCaptures:MoteContextPort['queryVisibleCaptures'];
+  readonly queryConversationTurns:MoteContextPort['queryConversationTurns'];
+  readonly queryHistoricalMemories:MoteContextPort['queryHistoricalMemories'];
+
+  constructor(ctx:Context,deps:MoteContextServiceDeps){
+    super(ctx,'moteContext');
+    const reader=new PgContextReader(deps);
+    this.defaultTimeZone=reader.defaultTimeZone.bind(reader);
+    this.excludedSourceIds=reader.excludedSourceIds.bind(reader);
+    this.readRevision=reader.readRevision.bind(reader);
+    this.queryFacts=reader.queryFacts.bind(reader);
+    this.queryDayFacts=reader.queryDayFacts.bind(reader);
+    this.durationFacts=reader.durationFacts.bind(reader);
+    this.durationFactsByDay=reader.durationFactsByDay.bind(reader);
+    this.factWindows=reader.factWindows.bind(reader);
+    this.summarizeFactRange=reader.summarizeFactRange.bind(reader);
+    this.queryAssistantCards=reader.queryAssistantCards.bind(reader);
+    this.queryDailyEvidence=reader.queryDailyEvidence.bind(reader);
+    this.queryVisibleCaptures=reader.queryVisibleCaptures.bind(reader);
+    this.queryConversationTurns=reader.queryConversationTurns.bind(reader);
+    this.queryHistoricalMemories=reader.queryHistoricalMemories.bind(reader);
   }
 }
 
