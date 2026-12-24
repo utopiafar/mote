@@ -42,6 +42,9 @@ export class MemoryInputAdmission implements MemoryInputAdmissionPort {
   async rawSourceItem(id:string):Promise<boolean> {
     const record=(await this.evidence.readEvidence([id]))[0],sourceId=record?.provenance?.sourceId,externalId=record?.provenance?.externalId;
     if(!sourceId||!externalId||record.source==='screen'||record.source==='ui_page')return false;
+    // Published blocks carry the source's provenance as well. Resolve their
+    // host-owned identity before treating a source receipt as a raw input.
+    if(await this.currentMaterialRef(id))return false;
     return Boolean(await this.store.db.get("SELECT 1 FROM sources WHERE id=$1 AND config_json->>'id' IS NOT NULL",[sourceId]));
   }
   async currentMaterialRef(id:string):Promise<string|undefined> {
