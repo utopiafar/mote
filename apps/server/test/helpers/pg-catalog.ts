@@ -1,4 +1,8 @@
 import type {PgExecutor} from '../../src/pg-database.js';
+import assert from 'node:assert/strict';
+import {escapeLiteral} from 'pg';
+import type {PgDatabase} from '../../src/pg-database.js';
+import {installPgEpoch8Schema} from '../../src/pg-schema.js';
 
 // Compare public definitions across reinstallation and reopen, without depending
 // on physical relfilenodes, object IDs or statistics changed by VACUUM.
@@ -14,4 +18,48 @@ export function schemaSnapshot(db: PgExecutor) {
       ARRAY(SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal ORDER BY tgname) AS triggers
     FROM pg_class c WHERE relnamespace=current_schema()::regnamespace
     ORDER BY c.relkind,c.relname`);
+}
+
+// Replaces per-connection SQLite authorizer faults. Run only in a disposable
+// empty database. Fail *after* PostgreSQL builds the selected real index.
+export async function checkInstallRetry(db:PgDatabase,index:string,nested:boolean){
+  await db.exec(`CREATE TABLE generated_outer(value text);
+    CREATE FUNCTION generated_deny_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands() d
+        JOIN pg_class c ON c.oid=d.objid WHERE c.relname=${escapeLiteral(index)}) THEN
+        RAISE EXCEPTION 'generated index refusal' USING ERRCODE='42501';
+      END IF;
+    END $$;
+    CREATE EVENT TRIGGER generated_ddl ON ddl_command_end WHEN TAG IN ('CREATE INDEX')
+      EXECUTE FUNCTION generated_deny_index()`);
+  const before=await schemaSnapshot(db);
+  const failure=async()=>{
+    await assert.rejects(installPgEpoch8Schema(db),{code:'42501',message:'generated index refusal'});
+    assert.equal(db.inTransaction,nested);
+    assert.deepEqual(await schemaSnapshot(db),before);
+  };
+  if(nested){
+    await db.transaction(async tx=>{
+      await tx.run("INSERT INTO generated_outer VALUES('before')");
+      await failure();
+      await tx.run("INSERT INTO generated_outer VALUES('after')");
+    });
+    assert.deepEqual(await db.all('SELECT value FROM generated_outer ORDER BY value'),[{value:'after'},{value:'before'}]);
+  }else await failure();
+  await db.exec('DROP EVENT TRIGGER generated_ddl; DROP FUNCTION generated_deny_index()');
+  const rollback=new Error('generated caller rollback');
+  await assert.rejects(db.transaction(async()=>{
+    await installPgEpoch8Schema(db);
+    assert.equal(db.inTransaction,true);
+    assert.ok((await schemaSnapshot(db)).some(row=>row.name===index));
+    throw rollback;
+  }),error=>error===rollback);
+  assert.deepEqual(await schemaSnapshot(db),before);
+  await installPgEpoch8Schema(db);
+  const installed=await schemaSnapshot(db);
+  assert.ok(installed.some(row=>row.name===index));
+  await installPgEpoch8Schema(db);
+  assert.deepEqual(await schemaSnapshot(db),installed);
+  assert.equal(db.inTransaction,false);
 }

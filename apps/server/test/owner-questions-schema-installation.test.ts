@@ -3,32 +3,37 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
+import {createTestPgDatabase,openTestStore} from './helpers/pg-test-harness.js';
+import {checkInstallRetry,schemaSnapshot} from './helpers/pg-catalog.js';
 import {OwnerQuestions} from '../src/owner-questions.js';
-import {installSchemaPlan} from '../src/schema-installation.js';
-import {ownerQuestionsSchemaInstallation} from '../src/owner-questions-schema.js';
 import type {OwnerQuestionCreate,OwnerQuestionProvider} from '../src/owner-question-contract.js';
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
 
-test('a late owner-question schema failure rolls back inside the caller savepoint and retries on the same handle',async t=>{
-  const directory=mkdtempSync(join(tmpdir(),'mote-owner-questions-install-')),store=new Store(directory);
-  t.after(()=>{store.close();rmSync(directory,{force:true,recursive:true});});
-  const db=store.db,failure=new Error('Generated late owner-question installation failure');
-  db.exec('BEGIN IMMEDIATE');
-  assert.throws(()=>installSchemaPlan(db,[ownerQuestionsSchemaInstallation,{
-    owner:'generated-late-failure',
-    requires:[],
-    install:()=>{throw failure;},
-  }]),error=>error===failure);
-  assert.equal(db.isTransaction,true,'the caller savepoint keeps the outer transaction open');
-  assert.equal(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name LIKE 'owner_question%'").get()!.n),0,'the late failure rolls back the earlier owner-question tables');
-  db.exec('ROLLBACK');
+test('a late owner-question index failure rolls back to the caller savepoint and permits retry',async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  await checkInstallRetry(db,'questions_material',true);
+});
 
-  installSchemaPlan(db,[ownerQuestionsSchemaInstallation]);
+test('a question created after a rolled-back installation remains readable on the same Store',async t=>{
+  const directory=mkdtempSync(join(tmpdir(),'mote-owner-questions-install-')),store=await openTestStore(directory);
+  t.after(async()=>{await store.close();rmSync(directory,{recursive:true,force:true});});
+  const {db}=store,before=await schemaSnapshot(db);
+  await db.transaction(async tx=>{
+    await tx.exec('DROP INDEX questions_work');
+    const failure=new Error('Generated late owner-question installation failure');
+    await assert.rejects(db.transaction(async()=>{
+      await installPgEpoch8Schema(db);throw failure;
+    }),error=>error===failure);
+    assert.equal(db.inTransaction,true);
+    assert.equal((await tx.get("SELECT to_regclass('questions_work') AS idx"))!.idx,null);
+    await installPgEpoch8Schema(db);
+  });
+  assert.deepEqual(await schemaSnapshot(db),before);
   const questions=new OwnerQuestions(store);
   const provider:OwnerQuestionProvider={id:'fixture.schema-retry',version:'1',installationEpoch:'retry-install',validate:()=>true,answer:()=>({kind:'continued',continuationId:'retry:once'})};
-  questions.register(provider);
+  await questions.register(provider);
   const input:OwnerQuestionCreate={key:'retry-current',operationId:'retry:work',workId:'retry-work',title:'Generated retry question',prompt:'Confirm the retried schema.',evidence:[],choices:[],dependencyIds:[]};
-  const question=questions.create(provider,input);
-  assert.equal(questions.get(question.id).prompt,input.prompt);
-  assert.equal(Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='owner_questions'").get()!.n),1);
+  const question=await questions.create(provider,input);
+  assert.equal((await questions.get(question.id)).prompt,input.prompt);
+  assert.equal((await db.get("SELECT count(*) n FROM owner_questions"))!.n,1);
 });
