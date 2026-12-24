@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {asyncEvery,asyncFilter,asyncMap,asyncSome} from './async-collections.js';
 import {EXECUTION_POLICIES} from './execution-policy.js';
 import {MEMORY_VISUAL_EVIDENCE_CONTRACT} from './memory-image-proof.js';
@@ -1795,7 +1796,9 @@ export class MemoryPipeline {
     const artifact=await this.store.archive.get(batch.artifactRefs[0].id);
     if(!artifact||artifact.revision!==batch.artifactRefs[0].revision||artifact.metadata.productsVersion!==3||artifact.metadata.workContract!==contract||artifact.metadata.generationContract!==generationContract||artifact.metadata.complete!==true||typeof artifact.metadata.runId!=='string')return;
     const ordered=(value:EvidenceRange[])=>[...value].sort((a,b)=>a.id.localeCompare(b.id)||a.offset-b.offset);
-    if(!Array.isArray(artifact.metadata.evidenceRanges)||JSON.stringify(ordered(artifact.metadata.evidenceRanges as EvidenceRange[]))!==JSON.stringify(ordered(ranges)))return;
+    // JSONB reorders object keys. Preserve exact membership, offsets,
+    // lengths and any additional fields while ignoring key order.
+    if(!Array.isArray(artifact.metadata.evidenceRanges)||!isDeepStrictEqual(ordered(artifact.metadata.evidenceRanges as EvidenceRange[]),ordered(ranges)))return;
     const ids=members.map(member=>member.id),result:QueryResult={answer:JSON.stringify({memories:artifact.metadata.memoryCandidates,coverage:artifact.metadata.memoryCoverage}),runId:artifact.metadata.runId,trace:[],citations:await asyncMap([...new Set(ids)],async id=>{const record=(await this.options.memories.readEvidence([id]))[0];return {id,capturedAt:record.capturedAt,appName:record.appName,excerpt:''};})};
     try{const accounting=readMemoryWorkCoverage(result,members,await this.supportText(members));if(accounting.incomplete)return;}catch{return;}
     return result;
