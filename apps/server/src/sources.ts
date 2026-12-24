@@ -49,7 +49,7 @@ export class SourceStore {
     if(!row)throw new StoreError('Source not found',404);
     return this.present(row.config_json);
   }
-  async register(raw:unknown,authorize?:(source:SourceRegistration)=>void){
+  async register(raw:unknown,authorize?:(source:SourceRegistration)=>void|Promise<void>){
     const input=sourceConnectionSchema.parse(raw);
     return this.store.db.transaction(async tx=>{
     await lockEvidence(tx,['source:'+input.id]);
@@ -62,13 +62,14 @@ export class SourceStore {
     if(existing){if(existing.kind!==input.kind||existing.deviceId!==input.deviceId||existing.platform!==input.platform)throw new StoreError('Source identity cannot be changed',409);return this.present(existing);}
     const now=new Date().toISOString(),value={...input,syncScopeVersion:0,syncPolicyVersion:0,ownerRelationVersion:input.ownerRelation?1:undefined,createdAt:now,updatedAt:now};await this.save(value);
     if(input.ownerRelation)await this.contexts.annotations.syncOwnerRelation('source',input.id,input.ownerRelation);
+    await authorize?.(input);
     return this.present(value);
     });
   }
-  updateContext(id:string,patch:{expectedVersion:number;description:string},authorize?:()=>void){
+  updateContext(id:string,patch:{expectedVersion:number;description:string},authorize?:()=>void|Promise<void>){
     return this.control(async()=>(await this.contexts.set(id,patch)).snapshot,authorize);
   }
-  update(id:string,patch:{name?:string;enabled?:boolean;retention?:SourceConnection['retention'];initialSync?:'all'|'new_only';ownerRelation?:OwnerRelation|null},authorize?:(source:SourceConnection)=>void){
+  update(id:string,patch:{name?:string;enabled?:boolean;retention?:SourceConnection['retention'];initialSync?:'all'|'new_only';ownerRelation?:OwnerRelation|null},authorize?:(source:SourceConnection)=>void|Promise<void>){
     return this.store.db.transaction(async()=>{
     if('syncScopeVersion' in patch||'syncPolicyVersion' in patch)throw new StoreError('Source synchronization version is read-only',403);
     if('ownerAccount' in patch)throw new StoreError('Source owner account is host-managed metadata',403);

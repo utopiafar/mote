@@ -50,7 +50,16 @@ export async function assembleSources(dependencies:SourcesAssemblyDependencies){
   routes.add('mote.coding',app=>mountCodingRoutes(app,{runtime:sourcePipelines,sources,store,isAvailable:()=>sourcePipelines.isAccepting()}));
   let filesForAccess:FileStore|undefined;
   const filesPlatform=createFilesSource({store,sources,archivedFiles:foundation.vault.archivedFiles,registerRoutes:registerFileRoutes,rawAccess:{
-    mayReadFileVersion:(_sourceId,id)=>{try{const current=filesForAccess;if(!current)return false;const version=current.version(id);return Boolean(version.object_hash&&store.evidence([id]).length&&fileAttachmentAvailable(store,id)&&store.db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(version.source_id,version.external_id)?.current!==0);}catch{return false;}},
+    mayReadFileVersion:async(sourceId,id)=>{
+      try{
+        const current=filesForAccess;
+        if(!current)return false;
+        const version=await current.version(id);
+        if(sourceId!==version.source_id||!version.object_hash||!(await store.evidence([id])).length||!await fileAttachmentAvailable(store,id))return false;
+        const head=await store.db.get<{current:boolean}>("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=$1 AND revision=$2",[sourceId,version.external_id]);
+        return head?.current!==false;
+      }catch{return false;}
+    },
     mayReadArchivedFile:()=>false,mayListSourceFiles:()=>false,mayListArchivedFiles:()=>false,
   }});
   resources.defer(()=>filesPlatform.close());

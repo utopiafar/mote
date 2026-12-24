@@ -27,14 +27,14 @@ export type SourceControlPort={
   getSource(id:string):ReturnType<SourceStore['getSource']>;
   register(raw:unknown,authorize?:Parameters<SourceStore['register']>[1]):ReturnType<SourceStore['register']>;
   update(id:string,patch:Parameters<SourceStore['update']>[1],authorize?:Parameters<SourceStore['update']>[2]):ReturnType<SourceStore['update']>;
-  updateContext(id:string,patch:Parameters<SourceStore['updateContext']>[1],authorize?:()=>void):ReturnType<SourceStore['updateContext']>;
-  context(id:string):SourceContextSnapshot;
+  updateContext(id:string,patch:Parameters<SourceStore['updateContext']>[1],authorize?:()=>void|Promise<void>):ReturnType<SourceStore['updateContext']>;
+  context(id:string):Promise<SourceContextSnapshot>;
   listItems(args:Parameters<SourceStore['listItems']>[0]):ReturnType<SourceStore['listItems']>;
   getItem(sourceId:string,externalId:string):ReturnType<SourceStore['getItem']>;
   history(sourceId:string,externalId:string):ReturnType<SourceStore['history']>;
   summary():ReturnType<SourceStore['summary']>;
-  captureContext(deviceId:string,channel:Parameters<typeof readCaptureContext>[3]):SourceContextSnapshot;
-  updateCaptureContext(deviceId:string,channel:Parameters<typeof updateCaptureContext>[3],patch:Parameters<typeof updateCaptureContext>[4],authorize?:()=>void):SourceContextSnapshot;
+  captureContext(deviceId:string,channel:Parameters<typeof readCaptureContext>[3]):Promise<SourceContextSnapshot>;
+  updateCaptureContext(deviceId:string,channel:Parameters<typeof updateCaptureContext>[3],patch:Parameters<typeof updateCaptureContext>[4],authorize?:()=>void|Promise<void>):Promise<SourceContextSnapshot>;
 };
 
 export interface SourceIdentityPort {
@@ -58,8 +58,8 @@ export type C10AuthorizationPort={
   bindRequest(input:Parameters<AuthorizationPlatform['bindRequest']>[0]):RequestAuthority;
   releaseRequest(request:RequestAuthority):void;
   assertRequest(request:RequestAuthority):void;
-  assertOwnSource(request:RequestAuthority,sourceId:string):void;
-  assertOwnCredentialSource(credential:NonNullable<ReturnType<NonNullable<AuthorizationPlatform['assembly']['connections']>['authenticate']>>,sourceId:string):void;
+  assertOwnSource(request:RequestAuthority,sourceId:string):Promise<void>;
+  assertOwnCredentialSource(credential:NonNullable<ReturnType<NonNullable<AuthorizationPlatform['assembly']['connections']>['authenticate']>>,sourceId:string):Promise<void>;
   withSource<T>(request:RequestAuthority,sourceId:string,input:unknown,work:()=>Promise<T>):Promise<T>;
   sourceItem(sourceId:string,input:Parameters<SourceIntake['sourceItem']>[1],authority:CommitAuthority):ReturnType<SourceIntake['sourceItem']>;
   sourceBatch(sourceId:string,inputs:Parameters<SourceIntake['sourceBatch']>[1],authority:CommitAuthority):ReturnType<SourceIntake['sourceBatch']>;
@@ -142,14 +142,14 @@ export function createSourceControl(sources:SourceStore):SourceControlPort {
     getSource:(id:string)=>sources.getSource(id),
     register:(raw:unknown,authorize?:Parameters<SourceStore['register']>[1])=>sources.register(raw,authorize),
     update:(id:string,patch:Parameters<SourceStore['update']>[1],authorize?:Parameters<SourceStore['update']>[2])=>sources.update(id,patch,authorize),
-    updateContext:(id:string,patch:Parameters<SourceStore['updateContext']>[1],authorize?:()=>void)=>sources.updateContext(id,patch,authorize),
+    updateContext:(id:string,patch:Parameters<SourceStore['updateContext']>[1],authorize?:()=>void|Promise<void>)=>sources.updateContext(id,patch,authorize),
     context:(id:string)=>sources.contexts.current(id),
     listItems:(args:Parameters<SourceStore['listItems']>[0])=>sources.listItems(args),
     getItem:(sourceId:string,externalId:string)=>sources.getItem(sourceId,externalId),
     history:(sourceId:string,externalId:string)=>sources.history(sourceId,externalId),
     summary:()=>sources.summary(),
     captureContext:(deviceId:string,channel:Parameters<typeof readCaptureContext>[3])=>readCaptureContext(sources.store,sources,deviceId,channel),
-    updateCaptureContext:(deviceId:string,channel:Parameters<typeof updateCaptureContext>[3],patch:Parameters<typeof updateCaptureContext>[4],authorize?:()=>void)=>updateCaptureContext(sources.store,sources,deviceId,channel,patch,authorize),
+    updateCaptureContext:(deviceId:string,channel:Parameters<typeof updateCaptureContext>[3],patch:Parameters<typeof updateCaptureContext>[4],authorize?:()=>void|Promise<void>)=>updateCaptureContext(sources.store,sources,deviceId,channel,patch,authorize),
   });
   controlRepositories.set(control,{sources});
   return control;

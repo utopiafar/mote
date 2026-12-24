@@ -84,7 +84,7 @@ export interface RequestAuthorization {
   authenticate(authorization: string | undefined): RequestAuthority | undefined;
   assertCurrent(authority: RequestAuthority): void;
   assertCapture(authority: RequestAuthority, input: CaptureInput): Promise<void>;
-  assertOwnSource(authority: RequestAuthority, sourceId: string): void;
+  assertOwnSource(authority: RequestAuthority, sourceId: string): Promise<void>;
   assertOwnDevice(authority: RequestAuthority, input: {deviceId: string}): void;
   /** Existing collector platform identity check; this does not admit a write. */
   assertOwnPlatform(authority: RequestAuthority, platform: unknown): void;

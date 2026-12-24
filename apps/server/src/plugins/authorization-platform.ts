@@ -118,14 +118,15 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
       const value=assertRequest(request);
       if(!owner(value)){if(value.mcp)throw denied();connections!.assertPlatform(value.credential!,platform);}
     },
-    assertOwnSource(request:RequestAuthority,sourceId:string){
+    async assertOwnSource(request:RequestAuthority,sourceId:string){
       const value=assertRequest(request);
       if(value.mcp){if(!value.mcp.write||!value.mcp.sourceIds.includes(sourceId)||!configuration()?.mcpWriteSourceIds?.includes(sourceId))throw denied('mcp_write_scope_denied');}
-      else if(!owner(value))connections!.assertOwnSource(value.credential!,sourceId);
+      else if(!owner(value))await connections!.assertOwnSource(value.credential!,sourceId);
+      assertRequest(request);
     },
     async assertCapture(request:RequestAuthority,input:CaptureInput){
       const value=assertRequest(request);if(value.mcp)throw denied();
-      if(!owner(value))connections!.assertCapture(value.credential!,input);
+      if(!owner(value))await connections!.assertCapture(value.credential!,input);
       assertExternalCaptures([input],owner(value));await assertCaptureAttachments([input],repositories!.files,owner(value)?undefined:value.credential);
     },
   } satisfies RequestAuthorization;
@@ -143,7 +144,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     }else{
       const mcp=bound.route==='/mcp'&&target.kind==='source';
       if(!mcp&&!syncBatch&&(bound.method!==(target.kind==='source'?'PUT':'POST')||bound.route!==(target.kind==='source'?'/api/sources/:id/items':'/api/sources/:id/items/batch')||bound.params?.id!==target.sourceId))throw denied();
-      requestChecks.assertOwnSource(request,target.sourceId);
+      await requestChecks.assertOwnSource(request,target.sourceId);
       if(!(await repositories!.sources.getSource(target.sourceId)).enabled)throw denied();
     }
     assertRequest(request);

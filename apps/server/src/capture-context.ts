@@ -65,13 +65,13 @@ export async function readCaptureContext(store:Store,sources:SourceStore,deviceI
   if(!await matchingSource(store,source.id,source.deviceId,source.platform))throw new StoreError('Capture context source identity changed',409);
   return await sources.contexts.current(source.id);
 }
-export async function updateCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel,patch:{expectedVersion:number;description:string},authorize?:()=>void):Promise<SourceContextSnapshot> {
+export async function updateCaptureContext(store:Store,sources:SourceStore,deviceId:string,channel:Channel,patch:{expectedVersion:number;description:string},authorize?:()=>void|Promise<void>):Promise<SourceContextSnapshot> {
   return await store.db.transaction(async()=>{
-    authorize?.();
+    await authorize?.();
     const source=await sourceIdentity(store,deviceId,channel);
     await sources.register(source,()=>authorize?.());
     const result=await sources.updateContext(source.id,patch,authorize);
-    authorize?.();
+    await authorize?.();
     return result;
   });
 }

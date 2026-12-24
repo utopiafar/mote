@@ -164,3 +164,26 @@ test('developer events publish only committed scoped metadata and recheck revoca
     await assert.rejects(access.events(credential,{}));
   }finally{await access.close();await connections.close();}
 });
+
+test('collector device bindings are checked again on replay, pause and revocation during PostgreSQL lookup',async t=>{
+  const store=await setup(t),sources=new SourceStore(store),connections=new Connections(store,sources);
+  await connections.init();t.after(()=>connections.close());
+  const deviceId='generated',identity={deviceId,deviceName:'Generated',platform:'other'};
+  const invite=connections.invite({serverUrl:'http://127.0.0.1:12345',label:'Generated'},'collector');
+  const issued=await connections.redeem({...identity,code:invite.invitation.code});
+  const credential=connections.authenticate('Bearer '+issued.token)!;
+  assert.ok(credential);
+  const source={id:'generated',name:'Generated',deviceId,kind:'upload',platform:'import',retention:'archive',enabled:true};
+  await connections.assertSyncSource(credential,source.id,source);
+  await sources.register(source);
+  await connections.assertOwnSource(credential,source.id);
+  const body={id:randomUUID(),deviceId,source:'note',platform:'import'};
+  await connections.assertCapture(credential,body);
+  await store.ingest({...body,source:'note',platform:'import',deviceId:'other',deviceName:'Other',capturedAt:'2026-10-12T00:00:00Z',durationMs:0,ocrText:'private'});
+  await assert.rejects(connections.assertCapture(credential,body));
+  await sources.update(source.id,{enabled:false});
+  await assert.rejects(connections.assertSyncSource(credential,source.id,source));
+  const get=sources.getSource.bind(sources);
+  sources.getSource=async id=>{const value=await get(id);await connections.revoke(issued.credentialId);return value;};
+  await assert.rejects(connections.assertOwnSource(credential,source.id));
+});

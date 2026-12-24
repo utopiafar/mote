@@ -117,7 +117,7 @@ export class Connections {
       this.pruneInvitations();const key=digest(input.code),invitation=this.invitations.get(key);
       if(!invitation)throw new ConnectionError('invitation_invalid_or_expired',410,moteText("邀请已使用、取消或过期。在中央重新生成。"));
       if(invitation.authorizedDeviceId&&invitation.authorizedDeviceId!==input.deviceId)throw new ConnectionError('invitation_device_mismatch',403,moteText("此邀请已绑定另一台设备。在中央确认设备后重新生成。"));
-      const known=this.credentials.some(c=>c.deviceId===input.deviceId)||Boolean(this.store.db.prepare('SELECT id FROM devices WHERE id=?').get(input.deviceId))||this.sources.listSources().some(s=>s.deviceId===input.deviceId);
+      const known=this.credentials.some(c=>c.deviceId===input.deviceId)||Boolean(await this.store.db.get('SELECT id FROM devices WHERE id=$1',[input.deviceId]))||(await this.sources.listSources()).some(s=>s.deviceId===input.deviceId);
       if(known&&!invitation.authorizedDeviceId)throw new ConnectionError('device_already_registered',409,moteText("此设备 ID 已在中央登记。由所有者选择该设备并生成绑定邀请。"));
       const token=randomBytes(32).toString('base64url'),now=new Date(this.clock()).toISOString();
       const credential:ConnectionCredential={id:randomUUID(),label:invitation.label,scope:invitation.scope,createdAt:now,serverUrl:invitation.serverUrl,hash:digest(token),deviceId:input.deviceId,deviceName:input.deviceName,platform:input.platform,...(invitation.allowedSourceIds?{allowedSourceIds:[...new Set(invitation.allowedSourceIds)]}:{})};
@@ -257,26 +257,26 @@ export class Connections {
   assertOwnDevice(c:ConnectionCredential,body:unknown){this.assertActive(c);if(!body||typeof body!=='object'||(body as {deviceId?:unknown}).deviceId!==c.deviceId)throw denied();}
   assertPlatform(c:ConnectionCredential,value:unknown){if(value!==(c.platform==='other'?'import':c.platform))throw denied();}
   private sourceBinding(id:string){
-    return this.store.db.prepare(`SELECT device_id,platform,enabled,${SOURCE_REGISTERED_SQL} AS registered FROM sources WHERE id=?`).get(id);
+    return this.store.db.get(`SELECT device_id,platform,enabled,${SOURCE_REGISTERED_SQL} AS registered FROM sources WHERE id=$1`,[id]);
   }
   /** Before any staging or registration, check the persisted binding as well
    * as the proposed one. A lightweight registration may only create a new ID. */
-  assertSyncSource(c:ConnectionCredential,id:string,registration?:{deviceId:string;platform:string}){
+  async assertSyncSource(c:ConnectionCredential,id:string,registration?:{deviceId:string;platform:string}){
     this.assertActive(c);
     if(!collectorAllowsSource(c,id))throw denied();
     if(registration){this.assertOwnDevice(c,registration);this.assertPlatform(c,registration.platform);}
-    const current=this.sourceBinding(id);
+    const current=await this.sourceBinding(id);this.assertActive(c);
     if(!current){if(!registration)throw denied();return;}
     if(!current.registered||!current.enabled||current.device_id!==c.deviceId)throw denied();
     this.assertPlatform(c,current.platform);
   }
-  assertOwnSource(c:ConnectionCredential,id:string){this.assertActive(c);if(c.scope==='collector'&&!collectorAllowsSource(c,id))throw denied();const source=this.sources.getSource(id);if(source.deviceId!==c.deviceId)throw denied();if(c.scope==='collector')this.assertPlatform(c,source.platform);}
-  assertCapture(c:ConnectionCredential,body:unknown){
+  async assertOwnSource(c:ConnectionCredential,id:string){this.assertActive(c);if(c.scope==='collector'&&!collectorAllowsSource(c,id))throw denied();const source=await this.sources.getSource(id);this.assertActive(c);if(source.deviceId!==c.deviceId)throw denied();if(c.scope==='collector')this.assertPlatform(c,source.platform);}
+  async assertCapture(c:ConnectionCredential,body:unknown){
     this.assertOwnDevice(c,body);
     if(c.scope==='collector'){
       const id='device:'+c.deviceId;
       if(!collectorAllowsSource(c,id))throw denied();
-      const binding=this.sourceBinding(id);
+      const binding=await this.sourceBinding(id);this.assertActive(c);
       if(binding){
         if(!binding.enabled||binding.device_id!==c.deviceId)throw denied();
         this.assertPlatform(c,binding.platform);
@@ -287,9 +287,10 @@ export class Connections {
     if(typeof input.id==='string'){
       // Check the same immutable fields as the original record. A replay
       // needs no OCR, file snapshots or other derived evidence hydration.
-      const prior=this.store.db.prepare(`SELECT json_extract(payload_json,'$.deviceId') AS deviceId,
-        json_extract(payload_json,'$.platform') AS platform,json_type(payload_json,'$.provenance') AS provenance
-        FROM items WHERE id=? AND ${CAPTURE_ITEM_SQL}`).get(input.id);
+      const prior=await this.store.db.get(`SELECT payload_json->>'deviceId' AS "deviceId",
+        payload_json->>'platform' AS platform,payload_json ? 'provenance' AS provenance
+        FROM items WHERE id=$1 AND ${CAPTURE_ITEM_SQL}`,[input.id]);
+      this.assertActive(c);
       if(prior&&(prior.deviceId!==c.deviceId||prior.platform!==input.platform||prior.provenance))throw denied();
     }
   }

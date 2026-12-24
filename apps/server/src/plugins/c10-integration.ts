@@ -15,7 +15,7 @@ export interface C10IntegrationDependencies {
   readonly authorization:C10AuthorizationPort;
   readonly capture:CapturePort;
   readonly fileCatalog:(sourceId:string,args:Parameters<SourceFileCatalogRead['fileCatalog']>[1])=>ReturnType<SourceFileCatalogRead['fileCatalog']>;
-  readonly memoryCount:()=>number;
+  readonly memoryCount:()=>Promise<number>;
 }
 export interface C10SourceRouteBindings {
   readonly authorization:C10AuthorizationPort;
@@ -34,7 +34,7 @@ interface C10RouteActivation {
   assert(request:FastifyRequest):void;
   release(request:FastifyRequest):void;
   credential(request:FastifyRequest):ConnectionCredential|undefined;
-  sourceOwner(request:FastifyRequest,id:string):void;
+  sourceOwner(request:FastifyRequest,id:string):Promise<void>;
   writable(request:FastifyRequest):void;
   sourceItem(request:FastifyRequest,id:string,input:unknown):ReturnType<C10AuthorizationPort['sourceItem']>;
   sourceBatch(request:FastifyRequest,id:string,inputs:unknown):ReturnType<C10AuthorizationPort['sourceBatch']>;
@@ -74,10 +74,10 @@ export function createC10Integration(dependencies:C10IntegrationDependencies){
       requests.set(request,{pin,...(credential&&!fixed.authorization.isOwner(credential)?{credential:Object.freeze({...credential})}:{})});
     },
     assert:assertRequest,release,credential:request=>assertRequest(request).credential,
-    sourceOwner(request,id){const entry=assertRequest(request);if(entry.credential)activation.bindings.authorization.assertOwnSource(entry.pin,id);},
+    async sourceOwner(request,id){const entry=assertRequest(request);if(entry.credential)await activation.bindings.authorization.assertOwnSource(entry.pin,id);assertRequest(request);},
     writable(request){writable(request);},
-    sourceItem(request,id,input){const {pin}=writable(request),fixed=activation.bindings;if(!sources.getSource(id).enabled)throw new StoreError('Source is paused',409);return track(fixed.authorization.withSource(pin,id,input,()=>fixed.authorization.sourceItem(id,input,fixed.authorization.captureCommit())));},
-    sourceBatch(request,id,inputs){const {pin}=writable(request),fixed=activation.bindings;if(!sources.getSource(id).enabled)throw new StoreError('Source is paused',409);return track(fixed.authorization.withSource(pin,id,inputs,()=>fixed.authorization.sourceBatch(id,inputs,fixed.authorization.captureCommit())));},
+    async sourceItem(request,id,input){const {pin}=writable(request),fixed=activation.bindings;if(!(await sources.getSource(id)).enabled)throw new StoreError('Source is paused',409);writable(request);return track(fixed.authorization.withSource(pin,id,input,()=>fixed.authorization.sourceItem(id,input,fixed.authorization.captureCommit())));},
+    async sourceBatch(request,id,inputs){const {pin}=writable(request),fixed=activation.bindings;if(!(await sources.getSource(id)).enabled)throw new StoreError('Source is paused',409);writable(request);return track(fixed.authorization.withSource(pin,id,inputs,()=>fixed.authorization.sourceBatch(id,inputs,fixed.authorization.captureCommit())));},
   };
   const platform=Object.freeze({
     /** The sole private root bridge for source integration, authorization, files and connectors. Not a service value. */

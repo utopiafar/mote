@@ -46,7 +46,7 @@ export interface SyncRouteContext {
 }
 interface CollectorSync {
   readonly id:string;
-  assertSource(id:string,registration?:SyncSourceItem['source']):void;
+  assertSource(id:string,registration?:SyncSourceItem['source']):Promise<void>;
 }
 
 const sha256Hex=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -160,7 +160,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         if(item.kind==='capture'){await checks.assertCapture(request,item);continue;}
         if(!collector)continue;
         const declared=item.kind==='source_item'?item.source:undefined;
-        collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
+        await collector.assertSource(item.sourceId,declared??registrations.get(item.sourceId));
         if(declared)registrations.set(item.sourceId,declared);
       }
       const results=new Map<number,{ack:SyncAck}|{fail:SyncFailedItem}>();
@@ -226,9 +226,10 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
         for(const job of sourceJobs){
           const {index,item}=job;
           try{
-            if(item.source)await sources.register({id:item.sourceId,...item.source},()=>{
+            if(item.source)await sources.register({id:item.sourceId,...item.source},async()=>{
               checks.assertCurrent(request);
-              collector?.assertSource(item.sourceId,item.source);
+              await collector?.assertSource(item.sourceId,item.source);
+              checks.assertCurrent(request);
             });
             const ack=await bound().withSource(request,item.sourceId,item.item,()=>bound().sourceIntake.sourceItem(item.sourceId,item.item,bound().captureCommit()));
             results.set(index,{ack:{id:ack.id,kind:'source_item',sourceId:ack.sourceId,externalId:ack.externalId,revision:ack.revision,duplicate:ack.duplicate}});
@@ -243,7 +244,7 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           try{
             const fileAck=(captureId:string)=>({id:captureId,captureId,sourceId:input.sourceId,externalId:input.item.externalId,revision:input.item.revision,objectId:input.sha256,sha256:input.sha256,sizeBytes:input.sizeBytes,duplicate:false});
             if(job.inline){
-              checks.assertOwnSource(request,input.sourceId);
+              await checks.assertOwnSource(request,input.sourceId);
               // The wire caps inline files at 2 MiB, below one asset part.
               signal.throwIfAborted();
               const admitted=await assets.putSmall(job.inline,undefined,undefined,signal);
