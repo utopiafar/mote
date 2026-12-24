@@ -1,45 +1,84 @@
-import {testPluginControl} from './fixtures/plugin-storage.js';
-import test from 'node:test';
+import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {EvidenceStore as Store} from '../src/evidence-store.js';
-import {installSchemaPlan} from '../src/schema-installation.js';
-import {type PluginControlStore} from '../src/plugins/plugin-control-store.js';
-import {pluginControlSchemaInstallation} from '../src/plugin-control-storage.js';
-import {installInstanceStateSchema,instanceStateSchemaInstallation} from '../src/plugin-instance-state-storage.js';
-const schema=(store:Store)=>store.db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-const exists=(store:Store,name:string)=>Boolean(store.db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(name));
-function fixture(t:{after:(fn:()=>void)=>void}){const directory=mkdtempSync(join(tmpdir(),'mote-plugin-state-schema-')),store=new Store(directory);t.after(()=>{store.close();rmSync(directory,{recursive:true,force:true});});return store;}
+import {createTestPgDatabase,openTestStore} from './helpers/pg-test-harness.js';
+import {checkInstallRetry,schemaSnapshot} from './helpers/pg-catalog.js';
+import {testInstanceState,testPluginControl} from './fixtures/plugin-storage.js';
+import {createTestScope} from './fixtures/plugin-scope.js';
+import {rejectPgWrites} from './fixtures/pg-writer.js';
 
-test('plugin control and instance state keep independent installation closures',t=>{
- const store=fixture(t);installSchemaPlan(store.db,[instanceStateSchemaInstallation]);
- assert.ok(exists(store,'plugin_instance_state'));assert.equal(exists(store,'plugin_center'),false);
- store.db.exec('DROP TABLE plugin_instance_state');testPluginControl(store);
- assert.equal(exists(store,'plugin_instance_state'),false);
- assert.equal(store.db.prepare('SELECT revision FROM plugin_center WHERE id=1').get()?.revision,1);
- installInstanceStateSchema(store);const installed=schema(store);testPluginControl(store);installInstanceStateSchema(store);assert.deepEqual(schema(store),installed);
+async function fixture(t:TestContext){
+  const directory=await mkdtemp(join(tmpdir(),'mote-plugin-state-schema-'));
+  const store=await openTestStore(directory),owner=createTestScope();
+  t.after(async()=>{await owner.close();await store.close();await rm(directory,{recursive:true,force:true});});
+  const control=testPluginControl(store),state=testInstanceState(store,owner.scope);
+  const input={operationId:randomUUID(),expectedRevision:1};
+  const select=()=>control.command('select',input,()=>control.revision(),()=>{});
+  return {store,control,state,input,select};
+}
+
+// Both facades now share the epoch installer. Their row ownership and first
+// writes must remain independent even when they use the same operation ID.
+test('plugin control and instance state write independently without lazy DDL',async t=>{
+  const {store,control,state,input,select}=await fixture(t);
+  const before=await schemaSnapshot(store.db);
+  await state.compareAndSet(input.operationId,null,{generated:true});
+  assert.equal(await control.revision(),1);
+  assert.equal(await control.receipt(input.operationId),undefined);
+  assert.equal(await select(),true);
+  assert.equal(await select(),false);
+  assert.equal((await control.receipt(input.operationId))?.revision,2);
+  assert.deepEqual((await state.get(input.operationId))?.value,{generated:true});
+  assert.deepEqual(await schemaSnapshot(store.db),before);
 });
 
-for(const nested of [false,true])test(`real control seed failure preserves inputs and retries${nested?' inside the caller transaction':''}`,t=>{
- const store=fixture(t);store.db.exec("CREATE TABLE plugin_center(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL); CREATE TRIGGER generated_seed_failure BEFORE INSERT ON plugin_center BEGIN SELECT RAISE(ABORT,'generated seed refusal'); END");
- if(nested)store.db.exec("BEGIN; SAVEPOINT generated_caller; INSERT INTO settings VALUES('generated-retained','before')");
- const before=schema(store);assert.throws(()=>testPluginControl(store),/generated seed refusal/);assert.deepEqual(schema(store),before);assert.equal(store.db.isTransaction,nested);
- assert.equal(store.db.prepare('SELECT count(*) n FROM plugin_center').get()?.n,0);assert.equal(exists(store,'plugin_commands'),false);
- if(nested){store.db.exec("INSERT INTO settings VALUES('generated-after','after'); RELEASE generated_caller; COMMIT");assert.equal(store.db.prepare("SELECT count(*) n FROM settings WHERE key LIKE 'generated-%'").get()?.n,2);}
- store.db.exec('DROP TRIGGER generated_seed_failure');const control=testPluginControl(store);assert.equal(control.revision(),1);
+// The old seed is the lazy revision 1 -> 2 transition. A late receipt failure
+// must also undo that transition and the earlier command row.
+for(const nested of [false,true])for(const late of [false,true])
+test(`plugin ${late?'receipt':'revision'} failure rolls back and retries${nested?' in a caller transaction':''}`,async t=>{
+  const {store,control,input,select}=await fixture(t),{db}=store;
+  const restore=late?await rejectPgWrites(store,'plugin_control_state','INSERT','plugin_control_receipt'):await rejectPgWrites(store,'runtime_state');
+  await db.exec('CREATE TEMP TABLE generated_outer(key text PRIMARY KEY,value text)');const before=await schemaSnapshot(db);
+  const failure=async()=>{
+    await assert.rejects(select(),{code:'P0001',message:'Generated PostgreSQL write failure'});
+    assert.equal(await control.revision(),1);
+    assert.equal(await control.receipt(input.operationId),undefined);
+    assert.deepEqual(await db.all('SELECT id FROM plugin_control_state WHERE item_id=$1',[input.operationId]),[]);
+    assert.deepEqual(await db.all("SELECT value FROM runtime_state WHERE key='plugin-center-revision'"),[]);
+    assert.deepEqual(await schemaSnapshot(db),before);
+  };
+  if(nested){
+    await db.transaction(async tx=>{
+      await tx.run("INSERT INTO generated_outer(key,value) VALUES('generated-before','before')");
+      await failure();
+      await tx.run("INSERT INTO generated_outer(key,value) VALUES('generated-after','after')");
+    });
+    assert.deepEqual(await db.all("SELECT value FROM generated_outer WHERE key LIKE 'generated-%' ORDER BY value"),[{value:'after'},{value:'before'}]);
+  }else await failure();
+  await restore();
+  assert.equal(await select(),true);
+  assert.equal(await control.revision(),2);
 });
 
-test('late control DDL failure rolls back the seed and the earlier tables',t=>{
- const store=fixture(t);store.db.exec("CREATE INDEX plugin_build_instances ON settings(key)");
- const before=schema(store);assert.throws(()=>testPluginControl(store),/already an index named plugin_build_instances/i);assert.deepEqual(schema(store),before);assert.equal(exists(store,'plugin_center'),false);
- store.db.exec('DROP INDEX plugin_build_instances');testPluginControl(store);assert.ok(exists(store,'plugin_control_receipts'));
+test('late plugin DDL failure rolls back the epoch installer and retries on the same handle',async t=>{
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  await checkInstallRetry(db,'plugin_delivery',true);
 });
 
-test('outer rollback permits both real entry points to reinstall without cached success',t=>{
- const store=fixture(t),before=schema(store);store.db.exec('BEGIN');testPluginControl(store);installInstanceStateSchema(store);const installed=schema(store);store.db.exec('ROLLBACK');assert.deepEqual(schema(store),before);
- const control=testPluginControl(store);installInstanceStateSchema(store);assert.equal(control.revision(),1);assert.ok(exists(store,'plugin_instance_state'));assert.deepEqual(schema(store),installed,'Ledger triggers must also reinstall after the outer rollback');
- assert.equal(store.db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value,'7');assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
- assert.ok(Number.isFinite(store.logicalBytes()));
+test('outer rollback permits both plugin facades to repeat their first writes',async t=>{
+  const {store,control,state,input,select}=await fixture(t);
+  const write=async()=>{await state.compareAndSet('key',null,1);assert.equal(await select(),true);};
+  const rollback=new Error('generated rollback');
+  await assert.rejects(store.db.transaction(async()=>{await write();throw rollback;}),error=>error===rollback);
+  assert.equal(await control.revision(),1);
+  assert.equal(await control.receipt(input.operationId),undefined);
+  assert.deepEqual(await state.list(),[]);
+  await write();
+  assert.equal(await control.revision(),2);
+  assert.equal((await state.get('key'))?.value,1);
+  assert.equal((await store.db.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"))?.value,'8');
+  assert.ok(Number.isFinite(await store.logicalBytes()));
 });
