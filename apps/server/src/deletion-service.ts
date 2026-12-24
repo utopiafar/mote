@@ -116,6 +116,15 @@ export class DeletionService {
       await lockEvidence(tx,requested);
       const rows=await tx.all<Original>(`SELECT id,observation_key,asset_hash,fingerprint FROM items
         WHERE (id=ANY($1) OR source_id=ANY($2)) ${mode==='hide'?'AND deleted_at IS NULL':''} ORDER BY id FOR UPDATE`,[requested,sources]);
+      // Take the parent lock before looking for children. A concurrent publication must
+      // hold a parent share lock, so it either precedes this scan or sees the tombstone.
+      const parents=rows.map(r=>r.id);
+      const children=await tx.all<Original>(`WITH RECURSIVE descendants(id) AS (
+        SELECT unnest($1::text[]) UNION SELECT e.target_id FROM descendants d JOIN evidence_links e
+          ON e.owner_type='file' AND e.owner_id=d.id AND e.target_type='item' AND e.role='file_evidence'
+      ) SELECT i.id,i.observation_key,i.asset_hash,i.fingerprint FROM items i JOIN descendants d ON d.id=i.id
+        WHERE i.id<>ALL($1) ORDER BY i.id FOR UPDATE OF i`,[parents]);
+      rows.push(...children);
       const ids=rows.map(r=>r.id);
       const materialIds=(await tx.all<Id>(`SELECT item_id id FROM material_state WHERE kind='material_head' AND
         (item_id=ANY($1) OR content_text=ANY($2) OR item_id IN (SELECT metadata_json->>'material_id' FROM evidence_links

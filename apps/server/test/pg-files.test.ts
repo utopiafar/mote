@@ -139,3 +139,25 @@ test('archived attachments deduplicate, export verified bytes and honor live cap
   await archive.restorePortable(archive.preparePortable(data));
   assert.deepEqual(await archive.read(a.id),input.bytes);
 });
+
+import {FileAttachments,fileAttachmentParent,fileAttachmentChildren} from '../src/file-attachments.js';
+import {storedCaptureLibraryVersion} from '../src/capture-library-version.js';
+
+test('attachment grant and identity end when their parent is forgotten',async t=>{
+  const {store,files,sources}=await setup(t);
+  const archive=new ArchivedFileStore(store),links=new FileAttachments(files);
+  const file=await archive.put({name:'attachment.txt',mimeType:'text/plain',bytes:Buffer.from('Generated text')});
+  const item={externalId:'with-attachment',revision:'1',observedAt:'2026-09-16T00:00:00Z',kind:'message',
+    layer:'original',text:'Generated parent',document:{attachments:[{id:file.id,mimeType:file.mimeType,name:file.name}]}};
+  const parent=await sources.upsert('generated',item);
+  await archive.attach(parent.id,[file.id]);
+  assert.match((await storedCaptureLibraryVersion(store,parent.id))!,/^[a-f0-9]{64}$/);
+  const child=await links.prepare(parent.id,file.id,{},()=>{});
+  assert.equal((await fileAttachmentParent(store,child.captureId))?.record.id,parent.id);
+  assert.equal((await fileAttachmentChildren(store,parent.id))[0].record.id,child.captureId);
+  await store.forget(parent.id);
+  assert.equal(await fileAttachmentParent(store,child.captureId),undefined);
+  assert.equal(await files.readableFile(child.captureId),undefined);
+  assert.equal(await store.db.get('SELECT id FROM files WHERE id=$1',[child.captureId]),undefined);
+  assert.equal(await storedCaptureLibraryVersion(store,parent.id),undefined);
+});
