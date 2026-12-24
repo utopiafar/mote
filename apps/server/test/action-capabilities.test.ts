@@ -1,4 +1,5 @@
-import {rejectSqliteWrites} from './fixtures/sqlite-writer.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
+import {rejectPgWrites} from './fixtures/pg-writer.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -13,11 +14,11 @@ import {calendarPluginCapabilitySchema} from '@mote/shared';
 const owner='generated-action-capability-owner',mcpReadToken='generated-static-read-mcp-token-123456789',headers=(token=owner)=>({authorization:'Bearer '+token});
 const agent:QueryAgent={configured:false,query:async()=>{throw Error('Capability contracts do not call a model');},close:async()=>{}};
 async function fixture(t:TestContext){
- const directory=await mkdtemp(join(tmpdir(),'mote-action-capabilities-')),store=new Store(directory),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(directory,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,profile:'test',allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'http://127.0.0.1:1',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},connectors:{directory:join(directory,'connectors'),mcpEnabled:true,mcpReadToken,mcpWriteEnabled:false,mcpWriteToken:'',mcpWriteSourceIds:[]}}};
+ const directory=await mkdtemp(join(tmpdir(),'mote-action-capabilities-')),store=await openTestStore(directory),config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(directory,'token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1000000},server:{host:'127.0.0.1',port:0,profile:'test',allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'http://127.0.0.1:1',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},connectors:{directory:join(directory,'connectors'),mcpEnabled:true,mcpReadToken,mcpWriteEnabled:false,mcpWriteToken:'',mcpWriteSourceIds:[]}}};
  let node=await buildApp(config,{store,agent,backgroundWorker:false});
  const restart=async()=>{await node.app.close();node=await buildApp(config,{store,agent,backgroundWorker:false});return node;};
- t.after(async()=>{await node.app.close();store.close();await rm(directory,{recursive:true,force:true});});
- node.sources.register({id:'generated-source',kind:'custom',name:'Generated source',deviceId:'generated-source-device',platform:'import'});
+ t.after(async()=>{await node.app.close();await store.close();await rm(directory,{recursive:true,force:true});});
+ await node.sources.register({id:'generated-source',kind:'custom',name:'Generated source',deviceId:'generated-source-device',platform:'import'});
  const pair=async(deviceId='generated-phone')=>{const invite=await node.app.inject({method:'POST',url:'/api/connections/collector-invitations',headers:headers(),payload:{serverUrl:'https://generated.invalid',label:'Generated device'}});assert.equal(invite.statusCode,200);const result=await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invite.json().invitation.code,deviceId,deviceName:'Generated phone',platform:'android'}});assert.equal(result.statusCode,200);return result.json() as {token:string;credentialId:string};};
  return {...node,store,restart,pair};
 }
@@ -51,8 +52,8 @@ test('real transport separates paired self declarations from owner draft authori
 
 test('exact commands replay after restart; changed operation bodies and stale revisions cannot overwrite drafts',async t=>{
  const f=await fixture(t),paired=await f.pair(),decl=declaration(),input=draft();let app=f.app;
- const post=()=>app.inject({method:'POST',url:'/api/device-action-capabilities',headers:headers(paired.token),payload:decl});assert.equal((await post()).statusCode,200);const before=f.store.logicalBytes();
- const save=(payload=input)=>app.inject({method:'PUT',url:'/api/action-capability-drafts',headers:headers(),payload});const first=await save();assert.equal(first.statusCode,200);assert.ok(f.store.logicalBytes()>before,'control records and operation receipts count toward storage');
+ const post=()=>app.inject({method:'POST',url:'/api/device-action-capabilities',headers:headers(paired.token),payload:decl});assert.equal((await post()).statusCode,200);const before=await f.store.logicalBytes();
+ const save=(payload=input)=>app.inject({method:'PUT',url:'/api/action-capability-drafts',headers:headers(),payload});const first=await save();assert.equal(first.statusCode,200);assert.ok(await f.store.logicalBytes()>before,'control records and operation receipts count toward storage');
  app=(await f.restart()).app;assert.deepEqual((await post()).json(),(await post()).json());assert.deepEqual((await save()).json(),first.json());
  assert.equal((await save({...input,inputs:{...input.inputs,futureInputs:false}})).statusCode,409);
  assert.equal((await save({...input,operationId:randomUUID()})).statusCode,409);
@@ -76,8 +77,8 @@ test('invalid capabilities, missing scope choices and changed source or device d
 
 test('revoked device connections cannot declare or anchor a new owner draft and storage failure rolls back both record and command',async t=>{
  const f=await fixture(t),paired=await f.pair();assert.equal((await f.app.inject({method:'POST',url:'/api/device-action-capabilities',headers:headers(paired.token),payload:declaration()})).statusCode,200);
- const recover=rejectSqliteWrites(f.store,'plugin_control_state');
- const input=draft(),save=()=>f.app.inject({method:'PUT',url:'/api/action-capability-drafts',headers:headers(),payload:input});assert.equal((await save()).statusCode,500);recover();assert.equal((await save()).statusCode,200,'failed transaction does not consume operation identity');
+ const recover=await rejectPgWrites(f.store,'plugin_control_state');
+ const input=draft(),save=()=>f.app.inject({method:'PUT',url:'/api/action-capability-drafts',headers:headers(),payload:input});assert.equal((await save()).statusCode,500);await recover();assert.equal((await save()).statusCode,200,'failed transaction does not consume operation identity');
  await f.connections.revoke(paired.credentialId);
  assert.equal((await f.app.inject({method:'GET',url:'/api/device-action-capabilities',headers:headers(paired.token)})).statusCode,401);
  const inventory=(await f.app.inject({url:'/api/action-capabilities',headers:headers()})).json();assert.equal(inventory.declarations[0].connectionActive,false);
@@ -155,12 +156,12 @@ test('Mac and Kotlin publisher payloads keep installed, available, authorized an
  const beat={deviceId:'generated-phone',deviceName:'Generated phone',platform:'android',status:'capturing',queueDepth:0};
  assert.equal((await f.app.inject({method:'POST',url:'/api/devices/heartbeat',headers:headers(mac.token),payload:beat})).statusCode,200,'the current generation writes its observation once');
  await f.connections.revoke(mac.credentialId);await f.connections.revoke(tablet.credentialId);
- const stored=f.store.devices();
+ const stored=await f.store.devices();
  const late=await f.app.inject({method:'POST',url:'/api/devices/heartbeat',headers:headers(mac.token),payload:beat});
  assert.ok([401,403].includes(late.statusCode),late.body);
  const cross=await f.app.inject({method:'POST',url:'/api/devices/heartbeat',headers:headers(mac.token),payload:{...beat,deviceId:'generated-other-device'}});
  assert.ok([401,403].includes(cross.statusCode),cross.body);
- assert.deepEqual(f.store.devices(),stored,'late old-generation heartbeats do not revive device state or rebind another device');
+ assert.deepEqual(await f.store.devices(),stored,'late old-generation heartbeats do not revive device state or rebind another device');
  current=await projection();
  assert.equal(current.installed,true);assert.equal(current.available,false);assert.equal(current.authorized,true);assert.equal(current.waitingDevice,true);assert.equal(current.grant,'unavailable');
 

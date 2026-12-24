@@ -49,14 +49,14 @@ async function app(t:import('node:test').TestContext,agent:QueryAgent){
   t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
   return node;
 }
-const receipts=(node:Awaited<ReturnType<typeof buildApp>>)=>(node.store.db.prepare('SELECT json FROM model_usage ORDER BY created_at,id').all() as {json:string}[]).map(row=>JSON.parse(row.json) as {status:string;tokens?:{inputTokens:number}});
+const receipts=async (node:Awaited<ReturnType<typeof buildApp>>)=>(await node.store.db.all('SELECT json::text AS json FROM model_usage ORDER BY created_at,id') as {json:string}[]).map(row=>JSON.parse(row.json) as {status:string;tokens?:{inputTokens:number}});
 
 test('a Host leaf finalizes once through the observer and reports the captured receipt',async t=>{
   const node=await app(t,leaf({hostEvents:true}));
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated Host question'}});
   assert.equal(response.statusCode,200,response.body);
   assert.equal(response.json().answer,'Generated accounting answer');
-  const rows=receipts(node);
+  const rows=await receipts(node);
   assert.equal(rows.length,1,'the Host path must not create a second receipt');
   assert.equal(rows[0].status,'completed');
   assert.equal(rows[0].tokens?.inputTokens,10);
@@ -71,21 +71,21 @@ test('caller-supplied usage samples no longer create a legacy receipt',async t=>
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated legacy question'}});
   assert.equal(response.statusCode,200,response.body);
   assert.equal(response.json().usage,undefined,'no Host run session means no reported receipt');
-  assert.equal(receipts(node).length,0,'onUsage alone must not write model_usage');
+  assert.equal((await receipts(node)).length,0,'onUsage alone must not write model_usage');
 });
 
 test('a second run id in one query is rejected and cannot finalize as success',async t=>{
   const node=await app(t,leaf({hostEvents:true,runIds:['generated-run-a','generated-run-b']}));
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated second identity question'}});
   assert.notEqual(response.statusCode,200,response.body);
-  assert.equal(receipts(node).length,1,'the first identity still owns the one receipt');
+  assert.equal((await receipts(node)).length,1,'the first identity still owns the one receipt');
 });
 
 test('a Host path that settles without a run terminal is rejected, not reported as success',async t=>{
   const node=await app(t,leaf({hostEvents:true,terminal:false}));
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated missing terminal question'}});
   assert.notEqual(response.statusCode,200,response.body);
-  const rows=receipts(node);
+  const rows=await receipts(node);
   assert.equal(rows.length,1);
   assert.equal(rows[0].status,'running','no app-side finalizer may close a Host receipt');
 });
@@ -114,7 +114,7 @@ test('an early Host failure before any envelope keeps its original error and cre
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated early failure question'}});
   assert.notEqual(response.statusCode,200,response.body);
   assert.equal(response.json().error,'model_not_configured','the leaf error must not be replaced by a terminal gap');
-  assert.equal(receipts(node).length,0,'no Host session means no receipt');
+  assert.equal((await receipts(node)).length,0,'no Host session means no receipt');
 });
 
 test('a Host failure after Host events keeps the primary error when its terminal is missing',async t=>{
@@ -127,7 +127,7 @@ test('a Host failure after Host events keeps the primary error when its terminal
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated host failure question'}});
   assert.notEqual(response.statusCode,200,response.body);
   assert.notEqual(response.statusCode,409,'a missing terminal must not replace the primary failure');
-  const rows=receipts(node);
+  const rows=await receipts(node);
   assert.equal(rows.length,1);
   assert.equal(rows[0].status,'running','app must not finalize the Host receipt in the failure gap');
 });
@@ -159,7 +159,7 @@ test('the production factory path fails as model_not_configured, never as an acc
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated production question'}});
   assert.equal(response.statusCode,503,response.body);
   assert.equal(response.json().error,'model_not_configured');
-  assert.equal(receipts(node).length,0);
+  assert.equal((await receipts(node)).length,0);
 });
 
 test('a Host leaf that uses the supplied runModel hook starts only the Host receipt',async t=>{
@@ -177,7 +177,7 @@ test('a Host leaf that uses the supplied runModel hook starts only the Host rece
   t.after(async()=>{await node.app.close();rmSync(dataDir,{recursive:true,force:true});});
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated admission question'}});
   assert.equal(response.statusCode,200,response.body);
-  const rows=receipts(node);
+  const rows=await receipts(node);
   assert.equal(rows.length,1,'admission must not start a second legacy receipt');
   assert.equal(rows[0].status,'completed');
 });
@@ -219,7 +219,7 @@ test('a real Host session finalizes one failed receipt through its own terminal,
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated real Host failure question'}});
   assert.equal(response.statusCode,502,response.body);
   assert.equal(response.json().error,'agent_response','the original failure classification survives');
-  const rows=receipts(node);
+  const rows=await receipts(node);
   assert.equal(rows.length,1,'exactly the selected Host meter row exists');
   assert.equal(rows[0].status,'failed','the Host run terminal failed the selected receipt');
   assert.equal(rows[0].tokens,undefined,'no usage sample was fabricated');
@@ -240,5 +240,5 @@ test('a Host yield without its run terminal rejects instead of completing',async
   const response=await node.app.inject({method:'POST',url:'/api/query',headers,payload:{question:'Generated yield question'}});
   assert.equal(response.statusCode,409,response.body);
   assert.equal(response.json().error,'conflict');
-  assert.equal(receipts(node).length,0,'no Host session means no receipt');
+  assert.equal((await receipts(node)).length,0,'no Host session means no receipt');
 });
