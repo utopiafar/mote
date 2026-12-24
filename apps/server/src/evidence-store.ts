@@ -126,6 +126,21 @@ function searchMetaText(record:Pick<CaptureInput,'appId'|'appName'>){
 }
 
 type StoreOptions=Omit<ManagedPostgresOptions,'dataDir'>&{embeddingEnabled?:boolean;maintenance?:boolean;backfillDays?:number};
+async function captureSettings(tx:PgTransaction){
+  const config=await tx.all<{key:string;value:string}>(`SELECT key,value FROM runtime_state WHERE key IN
+    ('capture-policy-effective','perception-effective','image-file-policy-effective') FOR SHARE`);
+  return new Map(config.map(r=>[r.key,JSON.parse(r.value)]));
+}
+type CaptureBatchMember={settings:Awaited<ReturnType<typeof captureSettings>>;occurredAt?:string};
+function notificationIdentity(input:CaptureInput){
+  return input.platform==='ios'&&input.source==='notification'&&input.metadata?.notification?.action==='posted'
+    ?input.metadata.notification.notificationKey:undefined;
+}
+function captureLocks(input:CaptureInput){
+  const key=notificationIdentity(input);
+  return key?[input.id,JSON.stringify([input.deviceId,key])]:[input.id];
+}
+
 type Ack={id:string;duplicate:boolean;blobHash:string|null;indexingStatus:string};
 type CaptureRow={id:string;search_text:string;payload_json:CaptureInput;created_at:Date;asset_hash:string|null;mime:CaptureRecord['imageMime'];
   index_status:CaptureRecord['indexingStatus'];summary:string|null;fingerprint:string;original_fingerprint:string|null;
@@ -278,11 +293,10 @@ export class EvidenceStore {
   flushLayoutOutputs(){return this.layouts.flushAsync();}
   flushLayoutOutputsAsync(){return this.layouts.flushAsync();}
 
-  private async insert(tx:PgTransaction,p:Prepared,automatic=true,batch=false):Promise<Ack>{
+  private async insert(tx:PgTransaction,p:Prepared,automatic=true,batch?:CaptureBatchMember):Promise<Ack>{
     const {input,verifiedBlob,fingerprint}=p,{id,source,deviceId,platform,appId,provenance:prov}=input;
-    const notificationKey=platform==='ios'&&source==='notification'&&input.metadata?.notification?.action==='posted'
-      ?input.metadata.notification.notificationKey:undefined;
-    await lockEvidence(tx,[id,...(notificationKey?[JSON.stringify([deviceId,notificationKey])]:[])]);
+    const notificationKey=notificationIdentity(input);
+    if(!batch)await lockEvidence(tx,captureLocks(input));
     const prior=await tx.get<CaptureRow>('SELECT * FROM items WHERE id=$1 FOR UPDATE',[id]);
     if(prior?.deleted_at||(!prior&&await tx.get("SELECT 1 FROM changes WHERE id=$1 AND operation='delete'",[id])))
       throw new StoreError('This event was deleted; queued retries cannot restore it.',410);
@@ -324,9 +338,7 @@ export class EvidenceStore {
       throw new StoreError('Verified capture asset unavailable',409);
     const indexable=hasIndexableCaptureText(input),status=this.options.embeddingEnabled&&indexable?'pending':'text_ready';
     const at=p.receivedAt??new Date().toISOString(),deviceHash=sha256(JSON.stringify(deviceId));
-    const config=await tx.all<{key:string;value:string}>(`SELECT key,value FROM runtime_state WHERE key IN
-      ('capture-policy-effective','perception-effective','image-file-policy-effective') FOR SHARE`);
-    const settings=new Map(config.map(r=>[r.key,JSON.parse(r.value)]));
+    const settings=batch?.settings??await captureSettings(tx);
     const policy=capturePolicySchema.parse(settings.get('capture-policy-effective')??defaultCapturePolicy());
     const mode=resolveScreenImageProcessing(policy,{platform,appId});
     const saved=settings.get('image-file-policy-effective') as {revision:string;policy:FilePolicy}|undefined;
@@ -354,7 +366,7 @@ export class EvidenceStore {
         title:input.windowTitle,modifiedAt:prov?.modifiedAt,timeZone:input.metadata&&'deviceTimeZone' in input.metadata&&typeof input.metadata.deviceTimeZone==='string'?input.metadata.deviceTimeZone:undefined},(this.options.backfillDays??30)*86400000)
     };
     const columns=Object.keys(fields);
-    await tx.run(`INSERT INTO items(${columns}) VALUES(${columns.map((_,i)=>'$'+(i+1))})`,Object.values(fields));
+    await tx.query(`INSERT INTO items(${columns}) VALUES(${columns.map((_,i)=>'$'+(i+1))})`,Object.values(fields),'capture_insert');
     await writeRawUiTree(tx,id,p.tree,at);
     await this.layouts.enqueue(input,fingerprint);
     await dirtyObservationGroups(tx,[key]);
@@ -378,8 +390,11 @@ export class EvidenceStore {
       [deviceId,input.deviceName,platform,device]);
     if(registration.changes)await bumpProjectionRevision(this.db,'connections');
     await writeChanges(tx,[id],'upsert');
-    if(!batch)await bumpProjectionRevision(this.db,'ideas-content','library');
-    await this.invalidation.onContentChanged({occurredAt:[time.effectiveAt]});
+    if(batch)batch.occurredAt=time.effectiveAt;
+    else{
+      await bumpProjectionRevision(this.db,'ideas-content','library');
+      await this.invalidation.onContentChanged({occurredAt:[time.effectiveAt]});
+    }
     return {id,duplicate:false,blobHash:hash,indexingStatus:status};
   }
 
@@ -450,29 +465,40 @@ export class EvidenceStore {
             return p;
           })));
         }
-        const committed=await this.db.transaction(async()=>{
+        const committed=await this.db.transaction(async tx=>{
           signal?.throwIfAborted();
           await authorize?.(offset,end);
-          const batch:Outcome[]=[];
+          // Acquire the same identities in one stable order. Configuration
+          // stays share-locked until this chunk commits or rolls back.
+          await lockEvidence(tx,prepared.flatMap(p=>p.status==='fulfilled'?captureLocks(p.value.input):[]));
+          const settings=await captureSettings(tx);
+          const batch:Outcome[]=[],occurredAt:string[]=[],devices=new Set<string>();
           for(const [j,p] of prepared.entries()){
             const {id,deviceId}=raw[offset+j];
             if(p.status==='rejected'){batch.push({id,error:p.reason});continue;}
             try{
-              const result=await this.db.transaction(async tx=>{
-                const ack=await this.insert(tx,p.value,true,true);
+              const member:CaptureBatchMember={settings};
+              const result=await this.db.transaction(async savepoint=>{
+                const ack=await this.insert(savepoint,p.value,true,member);
                 await transaction?.(ack,offset+j);
-                await this.captureReceived(deviceId);
                 return ack;
               });
+              devices.add(deviceId);
+              if(member.occurredAt)occurredAt.push(member.occurredAt);
               batch.push({id,result});
             }catch(error){
-              // Input conflicts belong to one member. Storage failures must
-              // roll back this chunk before any receipt can escape.
-              if(error instanceof DatabaseError||error instanceof StoreError&&error.statusCode>=500)throw error;
+              // The savepoint contains an individual capture CHECK rejection.
+              // Storage or processing-intent failures invalidate the whole chunk.
+              if(error instanceof DatabaseError && !(error.table==='items'&&error.code==='23514'))throw error;
+              if(error instanceof StoreError&&error.statusCode>=500)throw error;
               batch.push({id,error});
             }
           }
-          if(batch.some(item=>item.result&&!item.result.duplicate))await bumpProjectionRevision(this.db,'ideas-content','library');
+          for(const id of devices)await this.captureReceived(id);
+          if(occurredAt.length){
+            await bumpProjectionRevision(this.db,'ideas-content','library');
+            await this.invalidation.onContentChanged({occurredAt});
+          }
           signal?.throwIfAborted();
           return batch;
         });

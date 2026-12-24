@@ -371,7 +371,7 @@ test('batch PostgreSQL write failures preserve accepted receipts and permit idem
   await store.db.exec(`CREATE FUNCTION fail_batch() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
       IF NEW.device_id='quota-fixture' AND (SELECT count(*) FROM items WHERE device_id='quota-fixture')>=3 THEN
-        RAISE EXCEPTION 'Generated PostgreSQL batch write failure';
+        RAISE check_violation USING TABLE=TG_TABLE_NAME, MESSAGE='Generated PostgreSQL batch write failure';
       END IF;
       RETURN NEW;
     END $$;
@@ -380,7 +380,7 @@ test('batch PostgreSQL write failures preserve accepted receipts and permit idem
   const send=()=>app.inject({method:'POST',url:'/api/captures/batch',headers:headers(),payload:{captures}});
   const first=await send();assert.equal(first.statusCode,200);
   const statuses=first.json().results.map((r:{status:number})=>r.status);
-  assert.ok(statuses.includes(201));assert.ok(statuses.includes(500));
+  assert.deepEqual(statuses,[201,201,201,...Array(22).fill(500)]);
   assert.deepEqual((await send()).json().results.map((r:{status:number})=>r.status),statuses.map((s:number)=>s===201?200:s));
   await store.db.exec('DROP TRIGGER generated_batch_failure ON items; DROP FUNCTION fail_batch()');
   assert.deepEqual((await send()).json().results.map((r:{status:number})=>r.status),statuses.map((s:number)=>s===201?200:201));

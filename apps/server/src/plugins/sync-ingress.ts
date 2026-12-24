@@ -328,10 +328,11 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
             bound().requests.assertCurrent(request);
             await assets.protectSyncUpload(sha256);
             if(collector)remember(collector.id+':'+sha256);
-            // Never disclose another credential's prior upload.
-            const duplicate=admitted.duplicate&&(!collector||!!existing);
-            return reply.code(duplicate?200:201).send({sha256,size:admitted.bytes,duplicate});
           }finally{await admitted.release();}
+          // Finish the pin handoff before Fastify can deliver the receipt.
+          // Never disclose another credential's prior upload.
+          const duplicate=admitted.duplicate&&(!collector||!!existing);
+          return reply.code(duplicate?200:201).send({sha256,size:admitted.bytes,duplicate});
         }
         if(existing){
           if(bytes.length!==existing.bytes||sha256Hex(bytes)!==sha256)throw new StoreError('Blob checksum does not match the URL digest',400);
@@ -354,8 +355,8 @@ export function createSyncIngress(options:SyncIngressOptions,dependencies:SyncIn
           bound().requests.assertCurrent(request);
           await assets.protectSyncUpload(sha256);
           if(collector)remember(collector.id+':'+sha256);
-          return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});
         }finally{await admitted.release();}
+        return reply.code(201).send({sha256:admitted.hash,size:admitted.bytes,duplicate:false});
       }catch(error){
         if(error instanceof StoreError&&error.statusCode===409&&/checksum/i.test(error.message))throw new StoreError('Blob checksum does not match the URL digest',400);
         throw error;
