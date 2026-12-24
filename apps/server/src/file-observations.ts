@@ -54,9 +54,10 @@ export class FileObservationReader {
   private get files(){return this.reader.files;}
   private async capture(id:string){return (await this.store.evidenceMetadata([id]))[0];}
   private async source(record:CaptureRecord){try{return await this.reader.sources.getSource(record.provenance!.sourceId);}catch{throw unavailable();}}
-  private async allowed(record:CaptureRecord,scope:QueryScope){
+  private async allowed(record:CaptureRecord,scope:QueryScope,predecessor=false){
     if(!selected(record,scope)||!(await this.source(record)).enabled)return false;
-    return await this.reader.contextDependenciesAllowed([record.id],this.policy);
+    const inline=predecessor&&record.provenance?.layer==='snapshot'&&(await this.source(record)).kind==='lark-docs'&&!await this.manifest(record.id);
+    return await this.reader.contextDependenciesAllowed([record.id],this.policy,inline);
   }
   private async current(id:string,scope:QueryScope){
     // Read the identity before enforcing the exact head, including a
@@ -115,7 +116,7 @@ export class FileObservationReader {
     const p=snapshot.record.provenance!,source=await this.source(snapshot.record);
     if(source.retention==='reference'||p.layer==='reference'||p.deleted||snapshot.version.coverage.extraction.status!=='ready')return {reason:'body_unavailable'};
     if(!snapshot.manifest){
-      const record=(await this.store.evidence([snapshot.record.id]))[0];
+      const record=(await (successor?this.store.historicalEvidence([snapshot.record.id]):this.store.evidence([snapshot.record.id])))[0];
       if(!record?.ocrText||source.kind!=='lark-docs'||p.layer!=='snapshot'||p.document?.contentRole==='summary')return {reason:'body_unavailable'};
       return record.ocrText.length>MAX_COMPARISON_CHARACTERS?{reason:'comparison_limit'}:{text:record.ocrText};
     }
@@ -151,7 +152,7 @@ export class FileObservationReader {
     }
     const priorRecord=previousId&&(scope.evidenceIds===undefined||scope.evidenceIds.includes(previousId))?(await this.store.historicalEvidence([previousId],true))[0]:undefined;
     const prior=priorRecord&&!p.deleted&&priorRecord.provenance?.sourceId===p.sourceId&&priorRecord.provenance.externalId===p.externalId&&
-      !priorRecord.provenance.deleted&&(await this.allowed(priorRecord,scope)||await this.reader.fileHistoricalObservationAllowed(priorRecord.id,scope,this.policy))?await this.snapshot(priorRecord):undefined;
+      !priorRecord.provenance.deleted&&(await this.allowed(priorRecord,scope,true)||await this.reader.fileHistoricalObservationAllowed(priorRecord.id,scope,this.policy))?await this.snapshot(priorRecord):undefined;
     const first=current.manifest?current.manifest.previousRevision===null:!await db.get("SELECT 1 FROM connector_sync_state WHERE kind='source_version' AND item_id=$1 AND revision=$2 AND content_text!=$3 LIMIT 1",[p.sourceId,p.externalId,id]);
     const changes:FileObservation['changes']=[];
     let comparison:Comparison={status:'unavailable',reason:first?'no_previous_version':'previous_unavailable'};
@@ -170,7 +171,7 @@ export class FileObservationReader {
     const dependencies=[id,...(prior?[prior.record.id]:[]),...(missingPrior?[missingPrior.id]:[]),...activities.map(activity=>activity.captureId)];
     // The body or its ancestors may be withdrawn while the comparison runs.
     await this.current(id,scope);
-    if(prior&&!await this.allowed(prior.record,scope)&&!await this.reader.fileHistoricalObservationAllowed(prior.record.id,scope,this.policy))throw unavailable();
+    if(prior&&!await this.allowed(prior.record,scope,true)&&!await this.reader.fileHistoricalObservationAllowed(prior.record.id,scope,this.policy))throw unavailable();
     if(activities.length&&!isDeepStrictEqual(activities,await this.activities(record,scope,activityIds)))throw unavailable();
     return {sourceId:p.sourceId,externalId:p.externalId,current:current.version,
       previous:prior?.version??(missingPrior?{revision:previousRevision!}:null),changes,comparison,activities,

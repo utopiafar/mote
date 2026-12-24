@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 import {asyncSome} from '../async-collections.js';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
@@ -41,12 +42,15 @@ export function documentRevision(item:Omit<SourceItem,'revision'>,prior?:SourceI
     const {revisionId:_,...metadata}=document.originalMetadata;
     return {...document,originalMetadata:metadata};
   };
-  const old=prior?JSON.stringify({externalId:prior.externalId,title:prior.title,text:prior.text,kind:prior.kind,layer:prior.layer,deleted:prior.deleted,calendar:prior.calendar,document:evidenceDocument(prior.document),uri:prior.uri,mimeType:prior.mimeType,modifiedAt:prior.modifiedAt}):'';
-  const current=JSON.stringify({externalId:item.externalId,title:item.title,text:item.text,kind:item.kind,layer:item.layer,deleted:item.deleted,calendar:item.calendar,document:evidenceDocument(item.document),uri:item.uri,mimeType:item.mimeType,modifiedAt:item.modifiedAt});
+  // PostgreSQL preserves metadata values but may reorder JSON object keys.
+  const evidence=(value:Omit<SourceItem,'revision'>)=>({
+    externalId:value.externalId,title:value.title,text:value.text,kind:value.kind,layer:value.layer,deleted:value.deleted,
+    calendar:value.calendar,document:evidenceDocument(value.document),uri:value.uri,mimeType:value.mimeType,modifiedAt:value.modifiedAt
+  });
   // A provider counter is not evidence of a changed exported body. Reuse the
   // entire immutable document metadata too: changing it under the old revision
   // would violate SourceStore's content hash and break replay with a 409.
-  return old===current?{...item,document:prior!.document,revision:prior!.revision}:{...item,revision:larkHash(`${JSON.stringify(content)}:${prior?.revision??''}`)};
+  return prior&&isDeepStrictEqual(evidence(prior),evidence(item))?{...item,document:prior.document,revision:prior.revision}:{...item,revision:larkHash(`${JSON.stringify(content)}:${prior?.revision??''}`)};
 }
 const docSchema=z.object({document_id:z.string().min(1).max(1000),revision_id:z.union([z.number(),z.string()]),title:z.string().max(2000).optional(),content:z.string()});
 const wikiNodeSchema=z.object({node_token:z.string().min(1),obj_token:z.string().optional(),obj_type:z.string(),space_id:z.string().optional(),has_child:z.boolean().optional(),title:z.string().optional()});
