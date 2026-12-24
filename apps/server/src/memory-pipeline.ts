@@ -1963,7 +1963,7 @@ export class MemoryPipeline {
           const isCapacityRecovery=(error:unknown)=>
             (error instanceof MemoryOutputValidationError&&error.cause instanceof ProviderFailure&&error.cause.details.code==='processing_limit')||
             (error instanceof AgentProviderError&&error.details.code==='processing_limit'&&error.repairReason==='output_limit');
-          const extractionPhaseKey=directExtraction?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,this.options.memories.deletions.snapshot()])):savedDraftKey;
+          const extractionPhaseKey=directExtraction?sha256(JSON.stringify(['memory-direct-extraction@1',savedDraftKey,await this.options.memories.deletions.snapshot()])):savedDraftKey;
 
         type Extracted={result:QueryResult;rawDraft?:QueryResult;draftKey?:string;reviewReceipt?:MemoryReviewReceipt;draftOrigin:MemoryDraftOrigin;repair?:string};
         await yieldTurn();await assertGrant();
