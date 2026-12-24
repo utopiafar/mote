@@ -113,18 +113,35 @@ type EvidenceContextInput={anchor_id:string;evidence_id:string;chunk_capture_id:
 type EvidenceContexts={materials:Map<string,AttributionContext|undefined>;originals:Map<string,AttributionContext>;anchors:Map<string,string>;inputs:Map<string,EvidenceContextInput[]>;chunks:Map<string,string>};
 type EvidenceAnchorRow={id:string;material_id:string;revision:string;block_id:string};
 type EvidenceBlockRow={id:string;text:string;locator:string|null;evidence_context:string|null};
-type CurrentEvidenceRow={id:string;source_id:string;sequence:number;min_visible_sequence:number;retired:number;revision:string;evidence_revision:string;coding_active:number;snapshot_active:number;invalidated:number};
+type CurrentEvidenceRow={id:string;revision:string;evidence_revision:string};
 const HEAD_COLS="h.item_id AS id,h.content_text AS source_id,(h.metadata_json->>'external_id') AS external_id,(h.metadata_json->>'kind') AS kind,h.revision,CAST((h.metadata_json->>'sequence') AS INTEGER) AS sequence,CASE WHEN h.current=false THEN 1 ELSE 0 END AS retired,CAST(COALESCE(h.metadata_json->>'min_visible_sequence','1') AS INTEGER) AS min_visible_sequence,h.created_at,h.updated_at";
 const REV_COLS="r.revision,CAST((r.metadata_json->>'sequence') AS INTEGER) AS sequence,(r.metadata_json->>'manifest') AS manifest,r.created_at AS version_created_at,CAST((r.metadata_json->>'text_length') AS INTEGER) AS text_length,CAST((r.metadata_json->>'block_count') AS INTEGER) AS block_count,CAST((r.metadata_json->>'member_count') AS INTEGER) AS member_count,CAST((r.metadata_json->>'asset_count') AS INTEGER) AS asset_count,NULLIF(r.content_text,'') AS draft_hash";
 const BLOCK_TEXT_JOIN="LEFT JOIN item_chunks sc ON sc.id=(b.metadata_json->>'source_chunk_id') LEFT JOIN material_state p ON p.id='mp:'||b.content_text AND p.kind='material_payload'";
 const BLOCK_TEXT="COALESCE(sc.content_text,p.content_text,'')";
-const currentEvidenceColumns=`SELECT e.content_text AS id,h.content_text AS source_id,CAST((h.metadata_json->>'sequence') AS INTEGER) AS sequence,CAST(COALESCE(h.metadata_json->>'min_visible_sequence','1') AS INTEGER) AS min_visible_sequence,CASE WHEN h.current=false THEN 1 ELSE 0 END AS retired,h.revision,e.revision evidence_revision,CASE WHEN e.current=false THEN 1 ELSE 0 END AS invalidated,
-    EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block' AND b.item_id=h.item_id AND b.revision=h.revision AND (b.metadata_json->>'anchor_id')=e.content_text) snapshot_active,
-    EXISTS(SELECT 1 FROM material_state b WHERE b.kind='material_block_version' AND (b.metadata_json->>'anchor_id')=e.content_text AND b.item_id=h.item_id AND CAST((b.metadata_json->>'from_sequence') AS INTEGER)<=CAST((h.metadata_json->>'sequence') AS INTEGER)
-      AND ((b.metadata_json->>'until_sequence') IS NULL OR CAST((b.metadata_json->>'until_sequence') AS INTEGER)>CAST((h.metadata_json->>'sequence') AS INTEGER))) coding_active`;
-const currentEvidenceSelection=`${currentEvidenceColumns}
-    FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'`;
-const currentEvidenceAllowed=(row:CurrentEvidenceRow|undefined)=>Boolean(row&&!row.retired&&!row.invalidated&&row.sequence>=row.min_visible_sequence&&(row.snapshot_active||row.coding_active));
+// Read the requested blocks once, even before a freshly published revision
+// has statistics. Joining by item_id alone can scan the full revision once
+// per anchor. Both item IDs are non-null. Keep that identity check as a
+// filter on the primary-key lookup for the immutable evidence record.
+const evidenceBlocks=`WITH blocks AS MATERIALIZED (
+    SELECT item_id,revision,kind,content_text,metadata_json,metadata_json->>'anchor_id' AS anchor
+    FROM material_state WHERE kind IN ('material_block','material_block_version')
+      AND item_id=ANY(ARRAY(SELECT DISTINCT item_id FROM material_state
+        WHERE kind='material_evidence' AND content_text=ANY($1::text[])))
+      AND metadata_json->>'anchor_id'=ANY($1::text[])
+  )`;
+const evidenceBinding=`FROM blocks b JOIN material_state e ON e.id='me:'||b.anchor
+    AND e.kind='material_evidence' AND e.content_text=b.anchor AND e.item_id IS NOT DISTINCT FROM b.item_id`;
+const currentEvidenceSelection=`${evidenceBlocks}
+  SELECT DISTINCT e.content_text AS id,h.revision,e.revision AS evidence_revision
+  ${evidenceBinding}
+  JOIN material_state h ON h.id='mh:'||b.item_id AND h.kind='material_head'
+  WHERE h.current AND e.current
+    AND (h.metadata_json->>'sequence')::int>=coalesce((h.metadata_json->>'min_visible_sequence')::int,1)
+    AND ((b.kind='material_block' AND b.revision=h.revision)
+      OR (b.kind='material_block_version'
+        AND (b.metadata_json->>'from_sequence')::int<=(h.metadata_json->>'sequence')::int
+        AND (b.metadata_json->>'until_sequence' IS NULL OR
+          (b.metadata_json->>'until_sequence')::int>(h.metadata_json->>'sequence')::int)))`;
 
 /** Load immutable original coordinates by the requested anchor IDs. */
 export function prepareMaterialEvidenceUriLookup(db:Store['db']){
@@ -707,7 +724,7 @@ export class MaterialStore {
     const coding=await this.codingLayout(material.id,material.revision);
     return await this.store.db.all<{anchor_id:string;active:boolean}>(`SELECT b.metadata_json->>'anchor_id' AS anchor_id,
       e.current IS TRUE AS active FROM material_state b
-      LEFT JOIN material_state e ON e.id='me:'||(b.metadata_json->>'anchor_id') AND e.kind='material_evidence' AND e.item_id=b.item_id
+      LEFT JOIN material_state e ON e.id='me:'||(b.metadata_json->>'anchor_id') AND e.kind='material_evidence' AND e.item_id IS NOT DISTINCT FROM b.item_id
       WHERE b.item_id=$1 AND b.kind=$2 AND
        (($2='material_block' AND b.revision=$3) OR ($2='material_block_version'
           AND (b.metadata_json->>'from_sequence')::int<=$4 AND coalesce((b.metadata_json->>'until_sequence')::int,2147483647)>$4))
@@ -794,13 +811,13 @@ export class MaterialStore {
     // Read only the approved anchors. Each batch uses the same revision and
     // block identity as the individual reads, including retained Coding blocks.
     const load=async (kind:'material_block'|'material_block_version',wanted:readonly string[])=>await db.all<EvidenceBlockRow>(`
+       ${evidenceBlocks}
        SELECT e.content_text AS id,${metadataOnly?"''":BLOCK_TEXT} AS text,
        CASE WHEN $2='material_block_version' THEN b.metadata_json->>'locator' END AS locator,c.metadata_json::text AS evidence_context
-       FROM material_state e JOIN material_state b ON b.kind=$2 AND b.item_id=e.item_id AND b.revision=e.revision
-          AND b.metadata_json->>'block_id'=e.metadata_json->>'block_id'
+       ${evidenceBinding} AND b.revision=e.revision AND b.metadata_json->>'block_id'=e.metadata_json->>'block_id'
        ${metadataOnly?'':BLOCK_TEXT_JOIN}
        LEFT JOIN material_state c ON c.id='mat_ec:'||e.content_text AND c.kind='material_evidence_ctx'
-       WHERE e.kind='material_evidence' AND e.content_text=ANY($1::text[])`,[wanted,kind]);
+       WHERE b.kind=$2`,[wanted,kind]);
     const snapshots=snapshotIds.length?await load('material_block',snapshotIds):[];
     const codingRows=codingIds.length?await load('material_block_version',codingIds):[];
     const blocks=new Map([...snapshots,...codingRows].map(row=>[row.id,row]));
@@ -821,19 +838,19 @@ export class MaterialStore {
     const messages=coding&&block.locator?codingMessages(JSON.parse(block.locator)):[];
     return [{id,attributionContext:material.attributionContext??unknownAttributionContext(),deviceId:material.origin.deviceId??material.origin.sourceId,deviceName:'Material',platform:'import',capturedAt:at,receivedAt:material.createdAt,durationMs:0,source:'message',appId:'mote.material',appName:material.title,windowTitle:material.title,ocrText:metadataOnly?'':block.text,indexingStatus:'indexed',privacy:{excluded:false,redacted:false,mode:'none'},provenance:{sourceId:material.origin.sourceId,externalId:material.id,revision:material.revision,layer:'snapshot',deleted:false,uri:material.ref+'#'+anchor.block_id,document:{...document,...(messages.length?{codingMessages:messages}:{}),...(coding?{coding:{version:1,provider:material.origin.provider,projectKey:material.origin.projectKey,projectName:material.origin.projectName,projectIdentity:material.origin.projectIdentity,cwd:material.origin.cwd,repositoryKey:material.origin.repositoryKey,branch:material.origin.branch,sessionId:material.origin.sessionId,eventId:anchor.block_id,role:'transcript',part:0,parts:1}}:{})}}} as CaptureRecord];
   });}
-  private async currentEvidenceRow(id:string){return await this.store.db.get(`${currentEvidenceSelection} WHERE e.id=$1 AND e.kind='material_evidence'`,[materialEvidenceId(id)]) as CurrentEvidenceRow|undefined;}
-  async isCurrentEvidence(id:string){return currentEvidenceAllowed(await this.currentEvidenceRow(id));}
+  private currentEvidenceRow(id:string){return this.store.db.get<CurrentEvidenceRow>(currentEvidenceSelection,[[id]]);}
+  async isCurrentEvidence(id:string){return Boolean(await this.currentEvidenceRow(id));}
   async retainedEvidenceDependencies(id:string):Promise<string[]>{
     const anchor=await this.currentEvidenceRow(id);
-    if(!anchor||anchor.evidence_revision===anchor.revision||!currentEvidenceAllowed(anchor))return [];
+    if(!anchor||anchor.evidence_revision===anchor.revision)return [];
     return (await this.store.db.all(`SELECT target_id AS evidence_id FROM evidence_links WHERE owner_type='${MATERIAL_ANCHOR_OWNER}' AND owner_id=$1 AND target_type='item' AND role='${MATERIAL_ANCHOR_ROLE}'`,[id])).map(row=>String(row.evidence_id));
   }
   /** The same current-anchor predicate as the single-ID resolver for arbitrary
    * evidence sets, including retained Coding prefixes. */
   async currentEvidenceIds(ids:readonly string[]):Promise<Set<string>> {
     if(!ids.length)return new Set();
-    const rows=await this.store.db.all(`${currentEvidenceColumns} FROM jsonb_array_elements_text($1::jsonb) wanted JOIN material_state e ON e.id='me:'||wanted.value AND e.kind='material_evidence' JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'`,[JSON.stringify([...new Set(ids)])]) as CurrentEvidenceRow[];
-    return new Set(rows.filter(currentEvidenceAllowed).map(row=>row.id));
+    const rows=await this.store.db.all<CurrentEvidenceRow>(currentEvidenceSelection,[[...new Set(ids)]]);
+    return new Set(rows.map(row=>row.id));
   }
   private async needsRebuild(id:string,revision:string,sequence:number):Promise<boolean> {
     const key=`${id}:${revision}:${sequence}`;

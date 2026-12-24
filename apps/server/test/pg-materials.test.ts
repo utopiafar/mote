@@ -24,6 +24,44 @@ function draft(text:string,externalId='generated'):MaterialDraft{
     coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
 }
 
+test('large Material reads bind blocks once and reject a withdrawn reference in the same batch',async t=>{
+  const {store,materials}=await setup(t);
+  const input=draft('Generated');
+  input.kind='mote.note';
+  const source=randomUUID();
+  await store.ingest(captureSchema.parse({id:source,capturedAt:'2026-09-24T01:03:00Z',platform:'import',source:'note',
+    deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated'}));
+  input.members=[{id:'member',kind:'capture',ref:'capture:'+source}];
+  const first=await materials.publish(input);
+  input.blocks=Array.from({length:2500},(_,i)=>({id:'block-'+i,kind:'text',format:'plain',text:'x',memberIds:['member']}));
+  const material=await materials.publish(input,{expectedRevision:first.revision}),ids=await materials.evidenceIds(material.ref);
+  assert.equal(ids.length,input.blocks.length);
+  const queries=t.mock.method(store.db,'all');
+  const page=await materials.evidence(ids);
+  assert.deepEqual(page.map(item=>item.id),ids);
+  assert.deepEqual(page.map(item=>item.ocrText),input.blocks.map(()=>'x'));
+  assert.deepEqual(await materials.currentEvidenceIds(ids),new Set(ids));
+  const reads=queries.mock.calls.map(call=>call.arguments).filter(([sql])=>
+    sql.includes('material_evidence')&&sql.includes('material_block')&&(sql.includes('AS evidence_context')||sql.includes('evidence_revision')));
+  queries.mock.restore();
+  assert.ok(reads.length>=2,'check both hydration and current authority');
+  type Plan={'Actual Loops':number;'Rows Removed by Filter'?:number;'Rows Removed by Join Filter'?:number;Plans?:Plan[]};
+  const check=(plan:Plan)=>{
+    const rejected=(plan['Rows Removed by Filter']??0)+(plan['Rows Removed by Join Filter']??0);
+    assert.ok(plan['Actual Loops']<ids.length||rejected<ids.length/4,
+      'a probe per requested anchor must not walk the rest of the revision');
+    for(const child of plan.Plans??[])check(child);
+  };
+  for(const [sql,parameters] of reads){
+    const result=await store.db.get<{'QUERY PLAN':{Plan:Plan}[]}>('EXPLAIN (ANALYZE,FORMAT JSON) '+sql,parameters);
+    check(result!['QUERY PLAN'][0].Plan);
+  }
+  const withdrawn=ids.at(-1)!;
+  await store.db.run("UPDATE material_state SET current=false WHERE id=$1 AND kind='material_evidence'",['me:'+withdrawn]);
+  assert.deepEqual(await materials.currentEvidenceIds([ids[0],withdrawn,ids[0]]),new Set([ids[0]]));
+  assert.equal(await materials.isCurrentEvidence(withdrawn),false);
+});
+
 test('immutable revisions serialize competing publishers and retire every original',async t=>{
   const {materials,store}=await setup(t);
   const id=randomUUID();
@@ -119,7 +157,10 @@ test('Coding append preserves prefix blocks and a repeated checkpoint never dupl
   const same=await materials.publish({...append,reuseBlocks:2,blocks:[],baseRevision:b.revision},{expectedRevision:b.revision,codingSnapshot});
   assert.equal(same.changed,false);
   assert.equal(same.ref,b.ref);
-  assert.deepEqual((await materials.evidenceIds(b.ref)).slice(0,1),await materials.evidenceIds(a.ref));
+  const both=await materials.evidenceIds(b.ref);
+  assert.deepEqual(both.slice(0,1),await materials.evidenceIds(a.ref));
+  assert.deepEqual(await materials.currentEvidenceIds(both),new Set(both));
+  assert.deepEqual((await materials.evidence(both)).map(item=>item.id),both);
 });
 
 import {MaterialMemoryWork,type MaterialMemoryRunner} from '../src/material-memory-work.js';
