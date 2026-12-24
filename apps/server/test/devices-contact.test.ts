@@ -64,7 +64,7 @@ test('LB1-05 Central calculates contact loss from generated heartbeats and sync 
   assert.equal((await f.list()).nextRefreshAt,undefined);
   const before=(await f.list()).items;
   assert.ok(before.every(device=>device.status==='capturing'),'timeout never overwrites the last reported capture state');
-  assert.ok(f.node.store.devices().every(device=>!Object.hasOwn(device,'disconnected')),'derived contact state is never persisted');
+  assert.ok((await f.node.store.devices()).every(device=>!Object.hasOwn(device,'disconnected')),'derived contact state is never persisted');
 
   await f.post(beat('realtime','realtime'));
   assert.deepEqual(await lost(),['batch','interval'],'a fresh heartbeat restores contact');

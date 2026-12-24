@@ -591,7 +591,7 @@ export class EvidenceStore {
     });
   }
   async captureReceived(deviceId:string){
-    const result=await this.db.run("UPDATE devices SET json=json||jsonb_build_object('lastSeenAt',now()),updated_at=now() WHERE id=$1",[deviceId]);
+    const result=await this.db.run("UPDATE devices SET json=json||jsonb_build_object('lastSeenAt',$2::text),updated_at=now() WHERE id=$1",[deviceId,new Date().toISOString()]);
     if(result.changes)await bumpProjectionRevision(this.db,'connections');
   }
   async devices(){return (await this.db.all<{json:DeviceRecord}>('SELECT json FROM devices')).map(r=>r.json);}

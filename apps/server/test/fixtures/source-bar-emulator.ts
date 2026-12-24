@@ -41,13 +41,13 @@ export async function seedSourceBar(node: Central, headers: { authorization: str
         assert.equal(note.statusCode, 201, note.body);
         notes.set(device.deviceId, 'capture:' + id);
     }
-    node.sources.register(external);
+    await node.sources.register(external);
     const externalId = 'generated-document';
     const text = 'Generated service document';
     const original = await node.sources.upsert(external.id, {
         externalId, revision: 'generated-v1', observedAt: at, title: text, kind: 'message', layer: 'snapshot', text, deleted: false,
     });
-    const material = node.materials.publish({
+    const material = await node.materials.publish({
         id: materialId(external.id, externalId), kind: 'mote.message', schemaVersion: 1, title: text,
         origin: { sourceId: external.id, externalId, deviceId: external.deviceId, lastAt: at },
         members: [{ id: 'original', kind: 'capture', ref: 'capture:' + original.id }],
