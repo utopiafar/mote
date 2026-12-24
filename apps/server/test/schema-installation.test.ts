@@ -1,111 +1,101 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import {DatabaseSync} from 'node:sqlite';
-import {installSchemaPlan,type SchemaInstallation} from '../src/schema-installation.js';
-import {installVaultSchema,vaultSchemaInstallations} from '../src/vault-schema-installation.js';
-import {StoreDatabase} from '../src/sqlite-database.js';
-import {StoreError} from '../src/evidence-store.js';
+import {test,type TestContext} from 'node:test';
+import {StoreError} from '../src/store-error.js';
+import {ALL_SCOPES} from '../src/projection-scopes.js';
+import {installPgEpoch8Schema,listInstalledPgTables} from '../src/pg-schema.js';
+import {createTestPgDatabase} from './helpers/pg-test-harness.js';
+import {schemaSnapshot} from './helpers/pg-catalog.js';
 
-const schema=(db:DatabaseSync)=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
-function incompatibleCatalog(db:DatabaseSync){
- db.exec(`CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-  INSERT INTO settings VALUES('backend_epoch','7'),('generated-fixture','retained');
-  CREATE TABLE file_versions(marker TEXT PRIMARY KEY);
-  INSERT INTO file_versions VALUES('retained');`);
-}
-function retainedData(db:DatabaseSync){
- assert.equal(db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value,'7');
- assert.equal(db.prepare("SELECT value FROM settings WHERE key='generated-fixture'").get()?.value,'retained');
- assert.equal(db.prepare('SELECT marker FROM file_versions').get()?.marker,'retained');
+async function empty(t:TestContext){
+  const {db,close}=await createTestPgDatabase({empty:true});t.after(close);
+  assert.deepEqual(await listInstalledPgTables(db),[]);
+  await db.exec("CREATE TABLE generated_existing(value text); INSERT INTO generated_existing VALUES('retained')");
+  return db;
 }
 
-test('the complete core plan rejects reversed, missing and duplicate owners before invoking any installer',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  incompatibleCatalog(db);const before=schema(db);
-  const invalid:Array<{plan:readonly SchemaInstallation[];error:RegExp}>=[
-   {plan:[...vaultSchemaInstallations].reverse(),error:/source-catalog schema requires capture first/},
-   {plan:vaultSchemaInstallations.filter(item=>item.owner!=='capture'),error:/perception schema requires missing owner capture/},
-   {plan:[...vaultSchemaInstallations,vaultSchemaInstallations[0]],error:/Duplicate schema owner: vault/},
-   {plan:[{owner:'generated-cycle',requires:['generated-cycle'],install:()=>assert.fail('Self dependency was installed')}],error:/generated-cycle schema requires generated-cycle first/},
-  ];
-  for(const {plan,error} of invalid){
-   let invoked=false;
-   const probe:SchemaInstallation={owner:'generated-probe',requires:[],install:()=>{invoked=true;db.exec('CREATE TABLE generated_half_install(id TEXT)');}};
-   assert.throws(()=>installSchemaPlan(db,[probe,...plan]),error);
-   assert.equal(invoked,false,'Preflight must check the final owner before running the first installer');
-   assert.equal(db.isTransaction,false);assert.deepEqual(schema(db),before);retainedData(db);
-  }
- }finally{db.close();}
+// The optional per-owner SQLite plan no longer exists. Race two real first
+// opens and verify the complete dependency order, unique seeds and retry.
+test('concurrent first installs publish a complete schema and one seed per projection',async t=>{
+  const db=await empty(t);
+  await Promise.all([installPgEpoch8Schema(db),installPgEpoch8Schema(db)]);
+  const before=await schemaSnapshot(db);
+  const names=await listInstalledPgTables(db);
+  for(const name of ['items','item_chunks','assets','jobs','task_records','model_usage'])assert.ok(names.includes(name),name);
+  assert.deepEqual((await db.all('SELECT name FROM projection_revisions ORDER BY name')).map(r=>r.name),[...ALL_SCOPES].sort());
+  assert.deepEqual(await db.all('SELECT key,value FROM runtime_state ORDER BY key'),[
+    {key:'backend_epoch',value:'8'},{key:'schema_version',value:'8'},
+  ]);
+  assert.deepEqual(await db.all("SELECT conname FROM pg_constraint WHERE connamespace='public'::regnamespace AND NOT convalidated"),[]);
+  await installPgEpoch8Schema(db);
+  assert.deepEqual(await schemaSnapshot(db),before);
 });
 
-test('a native failure in the final core owner rolls back earlier DDL and seed rows and permits retry',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  incompatibleCatalog(db);const before=schema(db);
-  assert.throws(()=>installVaultSchema(db),/no such column/);
-  assert.equal(db.isTransaction,false);assert.deepEqual(schema(db),before);retainedData(db);
-  db.exec('DROP TABLE file_versions');
-  installVaultSchema(db);
-  assert.equal(db.isTransaction,false);
-  assert.equal(db.prepare('SELECT count(*) n FROM assets').get()?.n,0,'The rolled back unified assets table must be installed on retry');
-  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name='items_fts'").get());
-  assert.equal(db.prepare("SELECT value FROM settings WHERE key='backend_epoch'").get()?.value,'7');
-  const installed=schema(db);installVaultSchema(db);assert.deepEqual(schema(db),installed);
- }finally{db.close();}
+for(const nested of [false,true])test(`late native DDL failure rolls back ${nested?'only the installer savepoint':'all installer writes'} and permits retry`,async t=>{
+  const db=await empty(t);
+  // Auxiliary indexes are built after all domain tables.
+  await db.exec("CREATE TABLE model_usage(marker text); INSERT INTO model_usage VALUES('existing')");
+  const before=await schemaSnapshot(db);
+  const attempt=async()=>{
+    await assert.rejects(installPgEpoch8Schema(db),{code:'42703'});
+    assert.equal(db.inTransaction,nested);
+    assert.deepEqual(await schemaSnapshot(db),before);
+    assert.deepEqual(await db.get('SELECT * FROM model_usage'),{marker:'existing'});
+    assert.deepEqual(await db.get('SELECT * FROM generated_existing'),{value:'retained'});
+    await db.run("INSERT INTO generated_existing VALUES('after')");
+  };
+  if(nested)await db.transaction(attempt);else await attempt();
+  assert.equal(db.inTransaction,false);
+  assert.deepEqual(await db.get('SELECT count(*) n FROM generated_existing'),{n:2});
+  await db.exec('DROP TABLE model_usage');
+  await installPgEpoch8Schema(db);
+  assert.deepEqual(await db.get('SELECT count(*) n FROM assets'),{n:0});
+  assert.ok(await db.get("SELECT 1 FROM pg_indexes WHERE tablename='items' AND indexdef LIKE '%gin_trgm_ops%'"));
+  assert.deepEqual(await db.get("SELECT value FROM runtime_state WHERE key='backend_epoch'"),{value:'8'});
 });
 
-test('failed core installation rolls back only its savepoint and leaves the caller transaction usable',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  incompatibleCatalog(db);db.exec("BEGIN; CREATE TABLE generated_outer(id TEXT PRIMARY KEY); INSERT INTO generated_outer VALUES('before')");
-  const before=schema(db);
-  assert.throws(()=>installVaultSchema(db),/no such column/);
-  assert.equal(db.isTransaction,true);assert.deepEqual(schema(db),before);retainedData(db);
-  db.exec("INSERT INTO generated_outer VALUES('after'); COMMIT");
-  assert.equal(db.prepare('SELECT count(*) n FROM generated_outer').get()?.n,2);
- }finally{db.close();}
+test('caller rollback removes the successful install and its extension and allows another first open',async t=>{
+  const db=await empty(t),before=await schemaSnapshot(db);
+  const extensions=()=>db.all('SELECT extname FROM pg_extension ORDER BY extname'),original=await extensions();
+  await assert.rejects(db.transaction(async tx=>{
+    await installPgEpoch8Schema(db);
+    assert.equal(db.inTransaction,true);
+    assert.deepEqual(await tx.get('SELECT count(*) n FROM assets'),{n:0});
+    assert.ok(await tx.get("SELECT 1 FROM pg_extension WHERE extname='pg_trgm'"));
+    throw Error('generated caller rollback');
+  }),/generated caller rollback/);
+  assert.deepEqual(await schemaSnapshot(db),before);
+  assert.deepEqual(await extensions(),original);
+  await installPgEpoch8Schema(db);
+  assert.deepEqual(await db.get('SELECT * FROM generated_existing'),{value:'retained'});
+  assert.deepEqual(await db.get('SELECT count(*) n FROM assets'),{n:0});
 });
 
-test('an outer rollback removes a successful core installation and the next call installs it again',()=>{
- const db=new DatabaseSync(':memory:');
- try{
-  db.exec("CREATE TABLE generated_existing(id TEXT); INSERT INTO generated_existing VALUES('retained')");
-  const before=schema(db);
-  db.exec('BEGIN');installVaultSchema(db);
-  assert.equal(db.isTransaction,true);assert.ok(db.prepare('SELECT count(*) n FROM assets').get());
-  db.exec('ROLLBACK');assert.deepEqual(schema(db),before);
-  installVaultSchema(db);
-  assert.ok(db.prepare('SELECT count(*) n FROM assets').get());
-  assert.equal(db.prepare('SELECT id FROM generated_existing').get()?.id,'retained');
-  assert.equal(db.isTransaction,false);
- }finally{db.close();}
-});
-
-for(const nested of [false,true])test(`SQLite FULL preserves the original 507 error after automatic ${nested?'outer transaction':'transaction'} rollback`,()=>{
- const db=new StoreDatabase(':memory:');
- try{
-  db.exec("CREATE TABLE generated_existing(value TEXT); INSERT INTO generated_existing VALUES('retained')");
-  const before=schema(db),pages=Number(db.prepare('PRAGMA page_count').get()?.page_count),maximum=Number(db.prepare('PRAGMA max_page_count').get()?.max_page_count);
-  db.exec(`PRAGMA max_page_count=${pages+8}`);
-  if(nested)db.exec('BEGIN');
-  let bytes=1_048_576,original:unknown;
-  const plan:readonly SchemaInstallation[]=[
-   {owner:'generated-first',requires:[],install:db=>db.exec("CREATE TABLE generated_seed(id TEXT); INSERT INTO generated_seed VALUES('seed'); UPDATE generated_existing SET value='uncommitted'")},
-   {owner:'generated-full',requires:['generated-first'],install:db=>{
-    db.exec('CREATE TABLE generated_payload(value BLOB)');
-    try{db.prepare('INSERT INTO generated_payload VALUES(zeroblob(?))').run(bytes);}catch(error){original=error;throw error;}
-   }},
-  ];
-  assert.throws(()=>installSchemaPlan(db,plan),error=>{
-   assert.equal(error,original);assert.ok(error instanceof StoreError);assert.equal(error.statusCode,507);
-   assert.equal((error.cause as {errcode:number}).errcode&255,13);return true;
+// Raise PostgreSQL disk_full on the last seed, without consuming host disk.
+// Exercise the native SQLSTATE, 507 normalization and rejection identity.
+for(const nested of [false,true])test(`PostgreSQL disk_full retains its 507 cause across ${nested?'outer':'installer'} rollback`,async t=>{
+  const db=await empty(t);
+  await db.exec(`
+    CREATE TABLE runtime_state(key text PRIMARY KEY,value text NOT NULL,updated_at timestamptz DEFAULT now());
+    CREATE FUNCTION generated_full() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'generated disk full' USING ERRCODE='53100'; END $$;
+    CREATE TRIGGER generated_full BEFORE INSERT ON runtime_state FOR EACH ROW
+      WHEN (new.key='schema_version') EXECUTE FUNCTION generated_full()`);
+  const before=await schemaSnapshot(db);
+  let original:unknown;
+  const run=async()=>{
+    if(nested)await db.run("UPDATE generated_existing SET value='pending'");
+    try{await installPgEpoch8Schema(db);}catch(error){original=error;throw error;}
+  };
+  await assert.rejects(nested?db.transaction(run):run(),error=>{
+    assert.equal(error,original);assert.ok(error instanceof StoreError);
+    assert.equal(error.statusCode,507);assert.equal((error.cause as {code:string}).code,'53100');
+    return true;
   });
-  assert.equal(db.isTransaction,false,'SQLite FULL must have automatically aborted the transaction');
-  assert.deepEqual(schema(db),before);assert.equal(db.prepare('SELECT value FROM generated_existing').get()?.value,'retained');
-  db.exec(`PRAGMA max_page_count=${maximum}`);bytes=16;
-  installSchemaPlan(db,plan);
-  assert.equal(db.prepare('SELECT length(value) bytes FROM generated_payload').get()?.bytes,16);
-  assert.equal(db.isTransaction,false);
- }finally{db.close();}
+  assert.equal(db.inTransaction,false);
+  assert.deepEqual(await schemaSnapshot(db),before);
+  assert.deepEqual(await db.all('SELECT * FROM runtime_state'),[]);
+  assert.deepEqual(await db.get('SELECT * FROM generated_existing'),{value:'retained'});
+  await db.exec('DROP TRIGGER generated_full ON runtime_state; DROP FUNCTION generated_full()');
+  await installPgEpoch8Schema(db);
+  assert.deepEqual(await db.get('SELECT count(*) n FROM runtime_state'),{n:2});
 });

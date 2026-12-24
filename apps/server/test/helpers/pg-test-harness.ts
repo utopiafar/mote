@@ -81,11 +81,11 @@ async function initializeSharedCluster() {
   return {runtime, admin};
 }
 
-async function cloneDatabase() {
+async function cloneDatabase(empty = false) {
   const {runtime, admin} = await (shared ??= initializeSharedCluster());
   const databaseName = 'mote_test_' + randomUUID().replaceAll('-', '');
   const identifier = escapeIdentifier(databaseName);
-  await admin.exec(`CREATE DATABASE ${identifier} TEMPLATE ${template} STRATEGY FILE_COPY`);
+  await admin.exec(`CREATE DATABASE ${identifier} TEMPLATE ${empty ? 'template0' : template} STRATEGY FILE_COPY`);
   return {runtime, admin, databaseName, identifier};
 }
 
@@ -110,8 +110,9 @@ export async function openTestStore(directory: string, options: Parameters<typeo
   return store;
 }
 
-export async function createTestPgDatabase({max = 10} = {}) {
-  const {runtime, admin, databaseName, identifier} = await cloneDatabase();
+// Start installer probes from template0. Regular fixtures clone the installed epoch.
+export async function createTestPgDatabase({max = 10, empty = false} = {}) {
+  const {runtime, admin, databaseName, identifier} = await cloneDatabase(empty);
   const db = new PgDatabase({
     ...runtime.poolConfig, database: databaseName, max, connectionTimeoutMillis: 5000, allowExitOnIdle: true,
   });
