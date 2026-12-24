@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -55,9 +56,9 @@ test('locateMemoryQuote handles lossless CRLF, curly quotes and NBSP while persi
  assert.equal(mixedMatch.offset,mixed.indexOf('“hi”'));
 });
 
-test('memory extraction uses coding_scope with candidateIndex for unresolved project identity and supports offsets > 100000',()=>{
+test('memory extraction uses coding_scope with candidateIndex for unresolved project identity and supports offsets > 100000',async ()=>{
  const dir=mkdtempSync(join(tmpdir(),'mote-memory-cleanup-'));
- const store=new Store(dir);
+ const store=await openTestStore(dir);
  try{
   const id=randomUUID();
   const tailQuote='Exact late quote beyond 100k boundary.';
@@ -80,14 +81,14 @@ test('memory extraction uses coding_scope with candidateIndex for unresolved pro
     evidenceIds:[id],evidence:[{id,quote:tailQuote,...(offset!==undefined?{offset}:{})}],
    }]}),
   });
-  assert.throws(
-   ()=>memories.extract(makeResult('project'),'gen-model',{validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]}),
+  await assert.rejects(
+   async ()=>await memories.extract(makeResult('project'),'gen-model',{validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]}),
    error=>error instanceof MemoryOutputValidationError&&error.code==='coding_scope'&&error.details.candidateIndex===0,
    'unresolved project scope must report coding_scope with candidateIndex',
   );
-  const saved=memories.extract(makeResult('session',100_500),'gen-model',{validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]});
+  const saved=await memories.extract(makeResult('session',100_500),'gen-model',{validateOnly:true,evidenceRanges:[{id,offset:100_400,length:ocrText.length-100_400}]});
   assert.equal(saved.runId,'gen-run');
- }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+ }finally{await store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
 test('validateConversationClaims uses unambiguous codingMessages recordedAt, canonicalizes omitted fraction, and includes claim paths',()=>{
@@ -174,9 +175,9 @@ test('turnGroupingPrompt evaluates locale lazily and model-prompts.json fixes es
 
 test('file reviews pass responseMode:other and validateOutput for repair and re-anchor unique term offsets',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'mote-file-reviews-cleanup-'));
- const store=new Store(dir);
+ const store=await openTestStore(dir);
  const sources=new SourceStore(store);
- sources.register({id:'rec-src',name:'Rec',kind:'custom',deviceId:'rec-dev',platform:'import'});
+ await sources.register({id:'rec-src',name:'Rec',kind:'custom',deviceId:'rec-dev',platform:'import'});
  const files=new FileStore(store,sources);
  let seenResponseMode:string|undefined;
  let seenValidateOutput:boolean=false;
@@ -203,7 +204,7 @@ test('file reviews pass responseMode:other and validateOutput for repair and re-
   assert.equal(proposal.suggestions.length,1);
   assert.equal(proposal.suggestions[0].start,6);
   assert.equal(proposal.suggestions[0].end,10);
- }finally{store.close();rmSync(dir,{recursive:true,force:true});}
+ }finally{await store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
 test('assistant follow-up handles mixed coding + recording prompt safely and tolerates marking a card read during in-flight analysis',async t=>{
@@ -234,20 +235,20 @@ test('assistant follow-up handles mixed coding + recording prompt safely and tol
  },close:async()=>{}}});
  t.after(async()=>{allowFinish();await node.app.close();rmSync(dir,{recursive:true,force:true});});
  await node.app.ready();
- node.sources.register({id:'rec-src',name:'Rec',kind:'feishu.recordings',deviceId:'rec-dev',platform:'import',retention:'archive'});
- node.sources.register({id:'code-src',name:'Code',kind:'coding-agent',deviceId:'code-dev',platform:'macos',retention:'archive'});
- node.sourcePipelines.configure('code-src',{settleSeconds:0});
+ await node.sources.register({id:'rec-src',name:'Rec',kind:'feishu.recordings',deviceId:'rec-dev',platform:'import',retention:'archive'});
+ await node.sources.register({id:'code-src',name:'Code',kind:'coding-agent',deviceId:'code-dev',platform:'macos',retention:'archive'});
+ await node.sourcePipelines.configure('code-src',{settleSeconds:0});
  const recAck=await node.files.transcriptRevision('rec-src',{externalId:'r-mix',kind:'file',title:'Rec',observedAt:'2026-10-05T10:00:00Z',document:{contentRole:'transcript',recordedAt:'2026-10-05T10:00:00Z',timeBasis:'recorded'}},'Plan to review Mote docs.',{durationMs:1000,coverage:'full',engine:'gen',segments:[{startMs:0,endMs:1000,text:'Plan to review Mote docs.',speaker:'Owner'}]},()=>{});
  const sessionId=randomUUID();
  await node.sources.upsert('code-src',{externalId:sessionId+':1',revision:'1',observedAt:'2026-10-05T10:05:00Z',kind:'message',layer:'original',text:'Fix prompt overflow bug.',title:'',document:{contentRole:'transcript',timeBasis:'recorded',recordedAt:'2026-10-05T10:05:00Z',coding:{version:1,provider:'codex',sessionId,turnId:randomUUID(),eventId:sessionId+':1',role:'user',attribution:'human',order:{entry:1,event:0},part:0,parts:1,projectKey:'c'.repeat(64)}}});
  await node.materialOrganizer.tick(100);
  await node.sourcePipelines.tick();
- const recMat=node.materials.list({sourceId:'rec-src',limit:10}).items[0]!;
- const codeMat=node.materials.list({sourceId:'code-src',limit:10}).items[0]!;
+ const recMat=(await node.materials.list({sourceId:'rec-src',limit:10})).items[0]!;
+ const codeMat=(await node.materials.list({sourceId:'code-src',limit:10})).items[0]!;
  assert.equal(codeMat.kind,'mote.coding-session');
  // Seed an existing open card that the user will mark as read while the follow-up runs.
  const cardId=randomUUID();
- const existingCard=node.featureServices.assistantCards.publish({
+ const existingCard=await node.featureServices.assistantCards.publish({
   id:cardId,kind:'activity',matterId:null,version:'seed:1',state:'open',title:'Existing',body:'Body',
   evidence:[{id:recAck.id,offset:0,quote:'Plan to review Mote docs.'}],
   activity:{kind:'milestone',at:'2026-10-05T10:00:00Z'},
@@ -265,13 +266,13 @@ test('assistant follow-up handles mixed coding + recording prompt safely and tol
  assert.match(capturedQuestion,/Return recordingItems/);
  assert.match(capturedQuestion,/Return activities:/);
  // Marking the existing card read is local UI state: it must not bump card revision or abort the in-flight batch.
- const readCard=node.featureServices.assistantCards.feedback(cardId,{expectedRevision:existingCard.revision,action:'read'},{kind:'all'});
+ const readCard=await node.featureServices.assistantCards.feedback(cardId,{expectedRevision:existingCard.revision,action:'read'},{kind:'all'});
  assert.equal(readCard.revision,existingCard.revision);
  assert.ok(readCard.readAt);
  allowFinish();
- const batchId=node.featureServices.assistantFollowup.progress(task.id).batch!.task.id;
+ const batchId=(await node.featureServices.assistantFollowup.progress(task.id)).batch!.task.id;
  for(let i=0;i<100;i++){
-  if(node.batchProcessing.progress(batchId).items[0]?.state==='succeeded')break;
+  if((await node.batchProcessing.progress(batchId)).items[0]?.state==='succeeded')break;
   await new Promise(r=>setTimeout(r,20));
  }
  const finished=await node.featureServices.assistantFollowup.finish(task.id);
