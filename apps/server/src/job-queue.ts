@@ -287,8 +287,7 @@ export class JobQueue {
     await tx.run(`UPDATE jobs SET depends_on=$2,payload_json=coalesce($3,payload_json),
       subject_item_id=coalesce(subject_item_id,$4) WHERE id=$1`,[id,JSON.stringify(deps),options.payloadJson??null,subjectItemId]);
    }
-   await linkOperation(this.store,operationId,id,options);
-   await this.project(id);
+   await linkOperation(this.store,operationId,id,options,()=>this.project(id));
    return id;
   });
  }
@@ -377,9 +376,9 @@ export class JobQueue {
    if(alias){this.localEffect(()=>{alias.cancelled=true;});id=alias.stepId;}
    const changed=await tx.run(`UPDATE jobs SET state='cancelled',fence=NULL,lease_until=0,error=$1,updated_at=$2
      WHERE id=$3 AND state NOT IN ('succeeded','superseded','cancelled')`,[reason,this.now(),id]);
+   await this.project(id);
    if(changed.changes){await publishStepOperationChanges(db,id);this.localEffect(()=>notifyStepRevoked(this.vaultId,id));}
    if(abortLocal)this.abortLocal(id);
-   await this.project(id);
   });
  }
 
@@ -412,13 +411,16 @@ export class JobQueue {
   if(!/^[a-z][a-z0-9_]{0,80}$/.test(code))throw new StoreError('Invalid execution failure code',400);
   const db=this.store.db;
   return db.transaction(async tx=>{
-   if((await tx.run(`UPDATE jobs SET state='failed',fence=NULL,lease_until=0,error=$1,updated_at=$2
-     WHERE id=$3 AND state NOT IN ('succeeded','failed','cancelled','superseded')`,[code,this.now(),id])).changes){
+   const changed=await tx.run(`UPDATE jobs SET state='failed',fence=NULL,lease_until=0,error=$1,updated_at=$2
+     WHERE id=$3 AND state NOT IN ('succeeded','failed','cancelled','superseded')`,[code,this.now(),id]);
+   if(changed.changes){
     await this.retainFailure((await this.get(id))!,'failed',new ExecutionFailure('permanent',code),context?retainFailureContext(new Error(),context):undefined);
+   }
+   await this.project(id);
+   if(changed.changes){
     await publishStepOperationChanges(db,id);
     this.localEffect(()=>notifyStepRevoked(this.vaultId,id));
    }
-   await this.project(id);
    this.abortLocal(id);
   });
  }
@@ -439,8 +441,8 @@ export class JobQueue {
    const changed=await tx.run(`UPDATE jobs SET state='waiting',attempts=CASE WHEN $1 THEN 0 ELSE attempts END,available_at=0,
      lease_until=0,fence=NULL,error=NULL,recovery_deadline=CASE WHEN $1 THEN 0 ELSE recovery_deadline END,updated_at=$2 WHERE id=$3`,
      [resetAttempts,this.now(),id]);
-   if(changed.changes)await publishStepOperationChanges(db,id);
    if(options?.project!==false)await this.project(id);
+   if(changed.changes)await publishStepOperationChanges(db,id);
   });
  }
 
@@ -545,7 +547,7 @@ export class JobQueue {
     await tx.run(`UPDATE jobs SET state=$2,active=active AND NOT $3,attempts=greatest(0,attempts-1),
       fence=NULL,lease_until=0,error='interrupted',available_at=0,updated_at=$4 WHERE id=$1`,
       [row.id,cancel?'cancelled':'waiting',cancel,now]);
-    if(!cancel){await publishStepOperationChanges(db,row.id);await this.project(row.id);}
+    if(!cancel){await this.project(row.id);await publishStepOperationChanges(db,row.id);}
     tx.afterCommit(()=>{
      for(const entry of vaultActiveSteps.get(this.vaultId)?.get(row.id)??[]){
       if(entry.fence===row.fence){entry.controller.abort(interrupted);entry.claimed=false;this.unmarkVaultActive(row.id,entry);this.releaseResources(row.id,entry);}
@@ -570,8 +572,9 @@ export class JobQueue {
    }
    if(this.policy(handler,view(row)).maxRecoveryWindowMs===null){await db.run('UPDATE jobs SET recovery_deadline=0 WHERE id=$1',[row.id]);continue;}
    if(!await handler.validate(view(row))){
-    if((await db.run("UPDATE jobs SET state='superseded',fence=NULL,error='input_changed',updated_at=$1 WHERE id=$2 AND state='waiting'",[now,row.id])).changes)await publishStepOperationChanges(db,row.id);
+    const changed=await db.run("UPDATE jobs SET state='superseded',fence=NULL,error='input_changed',updated_at=$1 WHERE id=$2 AND state='waiting'",[now,row.id]);
     await this.project(row.id);
+    if(changed.changes)await publishStepOperationChanges(db,row.id);
    }else await this.fail(row.id,'recovery_window_exhausted');
   }
   });
@@ -603,8 +606,8 @@ export class JobQueue {
      if((await tx.run(`UPDATE jobs SET state='blocked',error='dependency_failed',updated_at=$1 WHERE id=$2 AND state='waiting' AND active
        AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(jobs.depends_on) d JOIN jobs p ON p.id=d.value
          WHERE p.state IN ('failed','blocked','cancelled','superseded'))`,[this.now(),id])).changes){
-      await publishStepOperationChanges(db,id);
       await this.project(id);
+      await publishStepOperationChanges(db,id);
      }
     });
    }

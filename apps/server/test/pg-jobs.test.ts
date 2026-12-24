@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {writeChanges} from '../src/pg-evidence.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import test from 'node:test';
 import {EvidenceStore} from '../src/evidence-store.js';
@@ -18,6 +20,29 @@ async function setup(t:import('node:test').TestContext){
   };
   return {db:store.db,store,start,advance:(n:number)=>clock+=n};
 }
+
+test('job transitions project evidence before locking the operation journal, like file completion',async t=>{
+  const {db,start}=await setup(t);
+  const outside=AsyncLocalStorage.snapshot();
+  const states:string[]=[];
+  const queue=start({project:async step=>{
+    if(step.id==='seed')return;
+    await db.transaction(tx=>writeChanges(tx,[step.id],'upsert'));
+    // A second worker must still be able to finish publishing its operation.
+    // Taking this lock before changes would deadlock against a file commit.
+    await outside(async()=>assert.ok(await db.get(
+      "SELECT name FROM change_sequences WHERE name='operation_changes' FOR UPDATE NOWAIT")));
+    states.push(step.state);
+  }});
+  await queue.enqueue('seed','work',{},{id:'seed'});
+  const id=await queue.enqueue('file','work',{},{id:'projected'});
+  await queue.fail(id,'generated_failure');
+  await queue.retry(id);
+  await queue.cancel(id);
+  assert.deepEqual(states,['waiting','failed','waiting','cancelled']);
+  assert.equal((await db.get("SELECT count(*) AS n FROM changes WHERE id=$1",[id]))?.n,4);
+  assert.equal((await db.get("SELECT count(*) AS n FROM operation_changes WHERE operation_id='file'"))?.n,4);
+});
 
 test('concurrent idempotent enqueue, conflicting identity, distinct SKIP LOCKED claims and stable pagination',async t=>{
   const {db,start}=await setup(t);
