@@ -293,6 +293,7 @@ export async function importArchive(store:Store,raw:unknown,restore:RestoreCaptu
     return {imported:restored.length,duplicates:prepared.length-restored.length};
   },{maxRetries:0}).catch(async error=>{
     if(!store.db.inTransaction)await store.assets.discardUnregistered([
+      ...(portable?.assets??[]).map(asset=>asset.hash),
       ...preparedFiles.map(({file})=>file.hash),...prepared.flatMap(item=>item.verifiedBlob?[item.verifiedBlob.hash]:[])
     ]);
     throw error;
