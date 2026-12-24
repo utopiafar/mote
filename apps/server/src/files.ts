@@ -13,7 +13,8 @@ import {rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
 import {isDeepStrictEqual} from 'node:util';
-import {fileRevisionSchema,fileViewSchema,sourceItemSchema,FILE_MAX_BYTES,FILE_PART_BYTES,FILE_PART_RECEIPTS,executionEnvelope,transcriptSchema,type FileCoverage,type SourceItem,type Transcript,type FileRevision,type CaptureRecord,type ArchivedFile,type FileProcessingJobView,type ExecutionEnvelope,fileEvidenceSchema} from '@mote/shared';
+import {fileRevisionSchema,fileViewSchema,sourceItemSchema,FILE_MAX_BYTES,FILE_PART_BYTES,FILE_PART_RECEIPTS,executionEnvelope,transcriptSchema,type FilePolicy,type FileCoverage,type SourceItem,type Transcript,type FileRevision,type CaptureRecord,type ArchivedFile,type FileProcessingJobView,type ExecutionEnvelope,fileEvidenceSchema} from '@mote/shared';
+import {selectFilePolicy} from './file-policy.js';
 import {writeFileTranscriptChunks} from './file-transcript-chunks.js';
 import type {ContextRecord,ContextRange} from '@mote/agent';
 
@@ -276,6 +277,22 @@ export class FileStore {
       else await tx.run(`INSERT INTO file_control_state(id,item_id,kind,revision,content_text)
         VALUES($1,$2,'file_head',$3,$4) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id,current=true,updated_at=now()`,
         [pointer,id,sourceId,externalId]);
+      // Pin intake with the accepted file version. A later policy change
+      // cannot authorize an old image or replace its processing selection.
+      if(!item.deleted&&item.mimeType?.startsWith('image/')){
+        const settings=await tx.all<{key:string;value:string}>(`SELECT key,value FROM runtime_state
+          WHERE key IN ('perception-effective','image-file-policy-effective') FOR SHARE`);
+        const state=new Map(settings.map(row=>[row.key,JSON.parse(row.value)]));
+        const saved=state.get('image-file-policy-effective') as {policy:FilePolicy;revision:string}|undefined;
+        const policy=saved&&selectFilePolicy(saved.policy,sourceId,item.mimeType,saved.revision,input.processingProfileId);
+        await tx.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json)
+          VALUES($1,$2,'image_input',$3,$4,$5)`,['img_in:'+id,id,sourceId,input.sha256??'',{
+            capture_id:id,adapter:'mote.file-image',source_id:sourceId,hash:input.sha256??null,mime:item.mimeType,revision,
+            override_id:input.processingProfileId??null,app_id:'',platform:'',screen_mode:null,auto_eligible:1,generation:0,
+            reuse_allowed:1,understanding_enabled:Number(state.get('perception-effective')?.understandingEnabled!==false),
+            semantic_withdrawn:0,policy_json:policy?JSON.stringify(policy):null,created_at:Math.floor(Date.now()/1000)*1000,
+          }]);
+      }
       if(input.sha256&&!item.deleted){
         if(item.layer==='snapshot')await this.snapshotInput(tx,id,input.sha256);
         await tx.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json)

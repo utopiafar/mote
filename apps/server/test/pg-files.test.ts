@@ -307,3 +307,23 @@ test('playback waits for source checks and a retired grant cannot authorize a la
   const next=new PlaybackGrants(),issued=next.issue(id,'generated',async()=>{throw Error('revoked');});
   assert.equal(await next.verify(id,issued.token),false);
 });
+
+test('image upload commits a single pinned file input and erases it with its original',async t=>{
+  const {store,files}=await setup(t);
+  const bytes=await (await import('sharp')).default({create:{width:12,height:12,channels:3,background:'#1188aa'}}).png().toBuffer();
+  const input={sourceId:'generated',previousRevision:null,item:{externalId:'image.png',revision:'1',
+    observedAt:'2026-11-07T00:00:00Z',kind:'file',layer:'original',mimeType:'image/png',title:'Generated',text:''},
+    relativePath:'image.png',sizeBytes:bytes.length,sha256:sha256(bytes)};
+  await store.db.run("INSERT INTO runtime_state(key,value) VALUES('perception-effective',$1)",[JSON.stringify({understandingEnabled:false})]);
+  const allow=()=>{},session=await files.begin(input,allow);
+  await files.part(session.uploadId,0,bytes,allow);
+  const first=await files.commit(session.uploadId,allow);
+  assert.equal((await files.commit(session.uploadId,allow)).id,first.id);
+  const read=()=>store.db.all(`SELECT item_id,revision,content_text,metadata_json->>'adapter' adapter,
+    metadata_json->>'mime' mime,metadata_json->'understanding_enabled' enabled FROM pipeline_work_queue
+    WHERE kind='image_input' AND current`);
+  assert.deepEqual(await read(),[{item_id:first.id,revision:'generated',content_text:input.sha256,
+    adapter:'mote.file-image',mime:'image/png',enabled:0}]);
+  await files.forget(first.id);
+  assert.deepEqual(await read(),[]);
+});
