@@ -175,10 +175,11 @@ test('installing organizers over an existing source archive backfills readable m
   for(let i=0;i<8;i++)await organizers.tick();
   const old=(await materials.get(materialId('fixture-existing','old')))!;assert.ok(old);
   assert.equal(await work.readyForMemory(old.ref),true);assert.equal((await materials.list({query:'existing original'})).items[0]?.id,old.id);
-  let calls=0;const runner={create:()=>{calls++;return {id:'fixture'};},get:()=>({status:'completed'}),run:async()=>{},cancel:()=>{}};
+  let calls=0;const runner={create:async()=>{calls++;return {id:'fixture'};},state:async()=>({status:'completed'}),run:async()=>{},cancel:async()=>{}};
   assert.equal(await work.drain(runner,true),0);assert.equal(calls,0);
   await sources.upsert('fixture-existing',{externalId:'new',revision:'1',observedAt:at(1),text:'Generated new original',kind:'message',layer:'original'});
   await organizers.tick();await work.drain(runner,true);assert.equal(calls,1);
+  assert.deepEqual(await store.db.all("SELECT metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND metadata_json->>'job_id'='fixture'"),[{error:null}]);
 });
 
 test('real FileStore original stays pinned while processing and late attachment changes rebuild its material',async t=>{

@@ -519,7 +519,7 @@ test('A1-26: an explicit owner retry processes one file immediately while the sw
   if(!request.ownerIntentId&&!control.currentId)await control.automatic(id,['capture:'+request.captureId],'file');
   return control.run(id,async authorizedSignal=>{const check=async ()=>{authorizedSignal.throwIfAborted();await control.assertCurrent(request.connection);};await check();const result=await task(authorizedSignal,check);await check();return result;},signal);
  }) as ModelProcessingAuthority;
- authority.ownerIntent=async captureId=>{const id=control.currentId;if(id&&control.currentKind==='manual'){await control.assertOwnerIntent(id,'capture:'+captureId);return id;}return undefined;};
+ authority.ownerIntent=captureId=>control.ownerIntent('capture:'+captureId);;
  const f=await fixture(t,{file:{name:'generated-retry.png',mimeType:'image/png',bytes},settings:{imageProcessor:'image.http',imageEndpoint:'http://127.0.0.1:9008/ocr',summarize:false},modelAuthority:authority});
  control=new BackgroundModelAuthorization(f.store,()=>[]);
  await control.command({action:'off',revision:(await control.view()).revision,operationId:randomUUID()});
@@ -527,7 +527,13 @@ test('A1-26: an explicit owner retry processes one file immediately while the sw
  await f.store.db.transaction(()=>control.receive('capture:'+f.id,{sourceId:'phone'}));
  await f.processing.tick();assert.equal(calls,0);
  const work='generated-owner-retry:'+randomUUID();control.manual(work,'manual',['capture:'+f.id],f.processing.modelConnections());
- await control.run(work,async()=>{await f.processing.retry(f.id,'transcribe');});
+ assert.equal(authority.ownerIntent(f.id),undefined);
+ await control.run(work,async()=>{
+  assert.equal(authority.ownerIntent!(f.id),work);
+  assert.equal(authority.ownerIntent!(randomUUID()),undefined);
+  await f.processing.retry(f.id,'transcribe');
+ });
+ assert.equal(authority.ownerIntent(f.id),undefined);
  await f.processing.tick();assert.equal(calls,1);assert.equal((await f.files.detail(f.id)).job?.state,'succeeded');
  await f.processing.tick();assert.equal(calls,1,'the single owner retry issues exactly one request');
 });
@@ -660,7 +666,7 @@ test('manual correction route rejects device credentials and validates owner seg
  const f=await fixture(t,{settings:{summarize:false}});await f.processing.tick();
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');
  const app=Fastify();t.after(()=>app.close());
- registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},req=>req.headers['x-generated-device']?'generated-device':undefined,{evidence:()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
+ registerFileRoutes(app,f.files,f.processing,{} as any,async()=>{},req=>req.headers['x-generated-device']?'generated-device':undefined,{evidence:async()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
  const before=(await f.files.chunks(f.id))[0],originalText=String((await f.store.db.get('SELECT content_text AS text FROM item_chunks WHERE id=$1', [before.id]))!.text);
  const payload={artifactId:before.fileEvidence!.artifactId,chunkId:before.id,originalText,correctedText:'Generated manual correction'};
  const request={method:'POST' as const,url:'/api/files/'+f.id+'/corrections',payload};
@@ -822,7 +828,7 @@ test('late old processor cannot clear the replacement attempt token after acknow
 test('file cancel/retry routes enforce owner access, completion races and explicit unknown consent',async t=>{
  const f=await fixture(t,{transcribe:async()=>{throw new TypeError('generated transport loss');}});await f.processing.tick();
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');const app=Fastify();t.after(()=>app.close());
- registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},req=>req.headers['x-generated-device']?'generated-device':undefined,{evidence:()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
+ registerFileRoutes(app,f.files,f.processing,{} as any,async()=>{},req=>req.headers['x-generated-device']?'generated-device':undefined,{evidence:async()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
  for(const action of ['cancel','retry'])assert.equal((await app.inject({method:'POST',url:'/api/files/'+f.id+'/'+action,payload:{},headers:{'x-generated-device':'true'}})).statusCode,403);
  assert.equal((await app.inject({method:'POST',url:'/api/files/'+f.id+'/cancel',payload:{}})).json().state,'cancelled');
  assert.equal((await app.inject({method:'POST',url:'/api/files/'+f.id+'/retry',payload:{}})).statusCode,409);
@@ -833,7 +839,7 @@ test('every retry reaches the owner intent wrapper with the file ID before proce
  const f=await fixture(t);
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');const app=Fastify();t.after(()=>app.close());
  const calls:string[]=[];
- registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},()=>undefined,{evidence:()=>[{}]} as any,undefined,async(id,task)=>{calls.push(id);return task();},async(_ids,task)=>task());
+ registerFileRoutes(app,f.files,f.processing,{} as any,async()=>{},()=>undefined,{evidence:async()=>[{}]} as any,undefined,async(id,task)=>{calls.push(id);return task();},async(_ids,task)=>task());
  const response=await app.inject({method:'POST',url:'/api/files/'+f.id+'/retry',payload:{}});
  assert.equal(response.statusCode,200,response.body);
  assert.deepEqual(calls,[f.id],'retry must call the owner intent wrapper exactly once with this file ID');
@@ -847,7 +853,7 @@ test('reprocessing passes the frozen file targets through the owner batch wrappe
  const f=await fixture(t);
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');const app=Fastify();t.after(()=>app.close());
  const batches:string[][]=[];
- registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},()=>undefined,{evidence:async ()=>await f.store.evidence([f.id]),contextDependenciesAllowed:()=>true} as any,undefined,async(_id,task)=>task(),async(ids,task)=>{batches.push([...ids]);return task();});
+ registerFileRoutes(app,f.files,f.processing,{} as any,async()=>{},()=>undefined,{evidence:async ()=>await f.store.evidence([f.id]),contextDependenciesAllowed:()=>true} as any,undefined,async(_id,task)=>task(),async(ids,task)=>{batches.push([...ids]);return task();});
  const preview=await f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}});
  assert.deepEqual(preview.items.map(item=>item.id),[f.id]);
  const response=await app.inject({method:'POST',url:'/api/file-processing/reprocess',payload:{token:preview.token}});
@@ -864,7 +870,7 @@ test('a rejected owner wrapper returns 403 and leaves retry and reprocess withou
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js');const app=Fastify();t.after(()=>app.close());
  const calls:string[]=[],processing={retry:(id:string)=>{calls.push('retry:'+id);return {queued:true};},reprocessTargets:async (raw:unknown)=>await f.processing.reprocessTargets(raw),reprocess:()=>{calls.push('reprocess');return {queued:1};}} as any;
  const denied=()=>{throw new StoreError('Owner access required',403);};
- registerFileRoutes(app,f.files,processing,{} as any,()=>{},()=>undefined,{evidence:()=>[{}]} as any,undefined,async(_id,_task)=>denied(),async(_ids,_task)=>denied());
+ registerFileRoutes(app,f.files,processing,{} as any,async()=>{},()=>undefined,{evidence:async()=>[{}]} as any,undefined,async(_id,_task)=>denied(),async(_ids,_task)=>denied());
  const preview=await f.processing.preview({revision:f.processing.view().revision,scope:{kind:'all'}}),before=JSON.stringify(await f.store.db.get("SELECT * FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [f.id]));
  const retry=await app.inject({method:'POST',url:'/api/files/'+f.id+'/retry',payload:{}});
  assert.equal(retry.statusCode,403,retry.body);

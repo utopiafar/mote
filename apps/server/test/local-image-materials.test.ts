@@ -244,8 +244,9 @@ test('a retained original is ready before interpretation and late products never
  const earlySections=imageMaterialSections((await f.node.store.evidence([id]))[0],await imageMaterialProjection(f.node.store,id),`frame/${id}`);
  assert.equal(earlySections.find(section=>section.artifact.key.endsWith('/original-image'))!.artifact.state,'ready');assert.equal(earlySections.find(section=>section.artifact.key.endsWith('/understanding'))!.artifact.state,'pending');
  assert.deepEqual(f.calls(),{local:0,configured:0});
- let calls=0;const created:unknown[]=[];const runner={create:(input:unknown)=>{created.push(structuredClone(input));return {id:randomUUID(),count:++calls};},get:()=>({status:'completed'}),run:async()=>{},cancel:()=>{}};
+ let calls=0;const created:unknown[]=[],jobs:string[]=[];const runner={create:async(input:unknown)=>{created.push(structuredClone(input));const id=randomUUID();jobs.push(id);return {id,count:++calls};},state:async()=>({status:'completed'}),run:async()=>{},cancel:async()=>{}};
  t.mock.timers.tick(20000);await f.node.sourcePipelines.memoryWork.drain(runner,true);assert.equal(calls,1);
+ assert.deepEqual(await f.node.store.db.all("SELECT metadata_json->>'error' AS error FROM pipeline_work_queue WHERE kind='material_memory_request' AND metadata_json->>'job_id'=$1",[jobs[0]]),[{error:null}]);
  const authorizations=async ()=>await f.node.store.db.all('SELECT source_id,input_key,scope,capture_id,authorized,received_at,binding_json,revoked_at FROM memory_input_authorizations WHERE capture_id=$1', [id]);
  const receipts=await authorizations();
  const first=structuredClone(created[0]);
