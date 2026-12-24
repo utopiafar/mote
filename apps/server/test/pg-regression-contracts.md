@@ -58,6 +58,19 @@ excluded quote disappears from the badge even when a peer changes privacy
 after the cache is warm. Owner archive visibility and model authorization
 are checked independently.
 
+[Material publication](pg-materials.test.ts) checks the projection lock
+order against a second writer. A revised 257-segment transcript must keep
+every unchanged evidence ID and chunk link. An invalid final link must
+roll back earlier pages. Image locators and capture membership come from
+one statement snapshot and a deleted membership revokes the next read.
+
+[Organizer commits](material-organizers.test.ts) exercise a transcript
+change between the engine grant check and publication. The old generation
+must remain visible as superseded, with no stale text published.
+[Offline persona replay](persona-dataset.test.ts) drains the remaining
+changes and verifies that no pending, failed or blocked steps remain
+before reopening the generated vault.
+
 [Plugin evidence](pg-evidence.test.ts) binds each result to the source
 exclusions used to read it. A temporary permission change forces a fresh
 read. Direct item exclusion invalidates the revision even without a
@@ -77,6 +90,19 @@ change and old receipts cannot authorize a forgotten body.
 request with a durable receipt from an interrupted in-process transform.
 The first waits for explicit confirmation. The second can run again locally.
 Both paths check that the late result never becomes a reusable artifact.
+
+[Media intake](import-media.test.ts) exercises transcription and OCR
+with optional transcript refinement and image understanding turned off.
+A test-owned loopback listener counts requests to the file analysis endpoint
+separately from the generated Memory agent. Every intake case requires
+zero HTTP model requests. [Refinement](transcript-refinement.test.ts)
+and [image processing](image-processing.test.ts) cover the optional stages.
+
+The [agent startup journey](agent-plugin-startup.test.ts) checks the current
+in-process HTTP adapter against a generated provider. The former subprocess
+and private runtime directory checks now require both to stay absent.
+The journey also checks the exact requests, persisted citations,
+configuration receipts and shutdown of the database pool.
 
 ## Running the tests
 
