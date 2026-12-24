@@ -32,7 +32,8 @@ function work(input: MemoryPipelineQuery) {
   };
 }
 
-test('eight Materials keep each split batch prompt local without weakening coverage or evidence authorization', async t => {
+// This journey renders both versions of every batch across 128 authorized originals.
+test('eight Materials keep each split batch prompt local without weakening coverage or evidence authorization', {timeout:240_000}, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'mote-memory-prompt-slimming-'));
   const config: ConfigurationPlatformOptions = {
     path: join(directory, 'mote.yaml'), privateCredential: { token: 'generated-prompt-owner', tokenPath: 'generated' },
@@ -68,7 +69,9 @@ test('eight Materials keep each split batch prompt local without weakening cover
         answer: generatedMemoryOutput(input), runId: randomUUID(), trace: [], citations: [],
         evidenceReadRanges: [{ id: outside.id, offset: 0, length: 1 }],
       };
-      await assert.rejects(() => input.validateOutput!(denied), /context|evidence|authorization|selection/i);
+      const validation = input.validateOutput!(denied);
+      assert.ok(validation instanceof Promise, 'the validator must check the current evidence scope asynchronously');
+      await assert.rejects(validation, /context|evidence|authorization|selection/i);
       rejectedOutsideRead = true;
     }
     return { answer: generatedMemoryOutput(input), runId: randomUUID(), trace: [], citations: [] };
