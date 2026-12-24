@@ -238,6 +238,7 @@ export function createQueryRunsPlatform(dependencies:QueryRunDependencies):Query
     runs=new QueryRuns(dependencies.store,createRunCallbacks(dependencies,()=>runs,dependencies.queryRuntime()),{
       interactiveConcurrency:()=>dependencies.runtimeSettings.execution().interactiveConcurrency,
     });
+    await runs.initialize();
     return {runs,queue:new ConversationQueue(dependencies,runs)};
   };
   const port:QueryRunsPort=Object.freeze({
