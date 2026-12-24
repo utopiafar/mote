@@ -1,3 +1,4 @@
+import {asyncFind} from '../src/async-collections.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -38,11 +39,11 @@ async function fixture(t:import('node:test').TestContext,options:{authorize?:boo
   const direct=input.directImages?.[0];assert.ok(direct,'this contract never runs a generated Memory/chat model');
   assert.deepEqual(input.hostToolSelection,['read_image'],'intake interpretation receives only the existing read-only image tool');
   assert.equal(settings.model,'generated-configured-image','local routing does not change the selected model settings');
-  const record=node!.store.evidence([direct.id])[0],image=images.find(item=>sha256(item.bytes)===direct.hash);assert.ok(image);
+  const record=(await node!.store.evidence([direct.id]))[0],image=images.find(item=>sha256(item.bytes)===direct.hash);assert.ok(image);
   const pixels=await reader.readImage!({id:direct.id,...(image.region?{expectedImageSha256:direct.hash,region:image.region}:{})});
   let result=image.interpretation;
   if(enabled){
-   const ocr=JSON.parse(String(node!.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(direct.id)!.json)).payload;
+   const ocr=JSON.parse(String((await node!.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='ocr' AND current=true", [direct.id]))!.json)).payload;
    const document=record.provenance?.document,attributionContext=(input.taskContext?.imageEvidence as {attributionContext?:AttributionContext}|undefined)?.attributionContext;
    const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,ocr,context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId:record.provenance?.sourceId,sourceRevision:record.provenance?.revision,title:record.windowTitle,appName:record.appName,attributionContext,document:document?{contentRole:document.contentRole,timeBasis:document.timeBasis,recordedAt:document.recordedAt,occurredAt:document.occurredAt,attachmentOf:document.attachmentOf}:undefined}});
    const bytes=Buffer.from(JSON.stringify(request));let raw:unknown;
@@ -69,7 +70,7 @@ async function fixture(t:import('node:test').TestContext,options:{authorize?:boo
  };
  await appNode.perception.save({revision:appNode.configService.revision,settings:{...appNode.perception.settings(),allowQueryImages:true}});
  await setFixtureModelProcessing(appNode,options.authorize===false?'off':'on');
- appNode.sources.register({id:sourceId,name:'Generated image contract',kind:'upload',deviceId:'generated-image-device',platform:'import',retention:'archive'});
+ await appNode.sources.register({id:sourceId,name:'Generated image contract',kind:'upload',deviceId:'generated-image-device',platform:'import',retention:'archive'});
  return {node:appNode,headers,worker,responses,images,setEnabled(value:boolean){enabled=value;},calls:()=>({ocr:ocrCalls,configured:configuredCalls,local:worker.requests.length}),async upload(image:LocalImageFixture,profile?:'archive'){
   const response=await appNode.app.inject({method:'POST',url:'/api/file-sync/v1/uploads',headers,payload:{sourceId,processingProfileId:profile,item:{externalId:`${++serial}-${image.id}.png`,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'original',mimeType:image.mimeType,title:`Generated ${image.id}`,text:'',document:{contentRole:'reference',timeBasis:'unknown'}},sha256:sha256(image.bytes),sizeBytes:image.bytes.length}});
   assert.equal(response.statusCode,200,response.body);const upload=response.json();let ack=upload.ack;
@@ -89,17 +90,17 @@ async function fixture(t:import('node:test').TestContext,options:{authorize?:boo
  }};
 }
 
-function imageMaterial(node:Node,id:string){
- const detail=node.perception.detail(id),material=node.materials.list({sourceId}).items.find(item=>node.materials.members(item.ref,{limit:100}).items.some(member=>member.ref==='capture:'+id));
+async function imageMaterial(node:Node,id:string){
+ const detail=await node.perception.detail(id),material=await asyncFind((await node.materials.list({sourceId})).items,async item=>(await node.materials.members(item.ref,{limit:100})).items.some(member=>member.ref==='capture:'+id));
  assert.ok(material,'real organizer publishes the uploaded original');return {detail,material};
 }
-function originalAnchor(node:Node,material:ReturnType<typeof imageMaterial>['material']){
+async function originalAnchor(node:Node,material:ReturnType<typeof imageMaterial>['material']){
  const original=material.artifacts!.find(artifact=>artifact.key==='image-original');assert.equal(original?.state,'ready');
- const anchors=node.materials.evidenceIds(material.ref),anchor=anchors.find(id=>node.store.db.prepare("SELECT json_extract(metadata_json,'$.block_id') AS block_id FROM material_state WHERE id='me:'||? AND kind='material_evidence'").get(id)?.block_id===original!.blockIds[0]);assert.ok(anchor);return anchor;
+ const anchors=await node.materials.evidenceIds(material.ref),anchor=await asyncFind(anchors,async id=>(await node.store.db.get("SELECT (metadata_json#>>'{block_id}') AS block_id FROM material_state WHERE id='me:'||$1 AND kind='material_evidence'", [id]))?.block_id===original!.blockIds[0]);assert.ok(anchor);return anchor;
 }
 async function readArchivedImage(node:Node,id:string,image:LocalImageFixture){
- const {material}=imageMaterial(node,id),anchor=originalAnchor(node,material),pin=node.materials.input(material.ref,['image-original']);assert.equal(pin?.ready,true);
- const grants=memoryImageGrants(node.store,[pin!]);assert.equal(grants.length,1);assert.equal(grants[0].id,anchor);
+ const {material}=await imageMaterial(node,id),anchor=await originalAnchor(node,material),pin=await node.materials.input(material.ref,['image-original']);assert.equal(pin?.ready,true);
+ const grants=await memoryImageGrants(node.store,[pin!]);assert.equal(grants.length,1);assert.equal(grants[0].id,anchor);
  const reader=node.featureServices.evidenceReader.agent({diagnostics:node.diagnostics,allowQueryImages:()=>node.perception.settings().allowQueryImages,currentGrantContext:()=>({processingImages:grants})});
  const bridge=await startBridge(reader,{question:'Inspect this generated original using its Material locator',evidenceIds:pin!.evidenceIds,processingImages:grants,processingMaterialInputs:[pin!],hostToolSelection:['read_image']},8);
  try{
@@ -123,16 +124,16 @@ test('generated local and configured-model results reach real archive products, 
  for(const enabled of [true,false]){
   f.setEnabled(enabled);
   for(const image of f.images){
-   const id=await f.upload(image);await f.settle();const {detail,material}=imageMaterial(f.node,id);
-   assert.equal(detail.original.hash,sha256(image.bytes));assert.equal(f.node.files.detail(id).hasOriginal,true);
+   const id=await f.upload(image);await f.settle();const {detail,material}=await imageMaterial(f.node,id);
+   assert.equal(detail.original.hash,sha256(image.bytes));assert.equal((await f.node.files.detail(id)).hasOriginal,true);
    assert.equal(detail.products.find(product=>product.kind==='understanding')?.text,image.interpretation.text);
    assert.deepEqual(detail.products.find(product=>product.kind==='understanding')?.regions,image.interpretation.regions);
    assert.equal(material.artifacts!.find(artifact=>artifact.key==='extracted-text')?.state,'ready','successful empty OCR is ready too');
    assert.equal(material.artifacts!.find(artifact=>artifact.key==='image-understanding')?.state,'ready');
-   const interpretation=f.node.materials.read(material.ref).text;assert.match(interpretation,/model_interpretation/);assert.ok(interpretation.includes(image.interpretation.text));
-   const stored=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(id)!.json));
+   const interpretation=(await f.node.materials.read(material.ref)).text;assert.match(interpretation,/model_interpretation/);assert.ok(interpretation.includes(image.interpretation.text));
+   const stored=JSON.parse(String((await f.node.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='understanding' AND current=true", [id]))!.json));
    assert.equal(stored.evidence.original.sha256,sha256(image.bytes));assert.equal(stored.evidence.coordinateSpace,'encoded-raster-pixels-v1');
-   const ocr=JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(id)!.json));assert.deepEqual(ocr.payload,image.ocr);
+   const ocr=JSON.parse(String((await f.node.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='ocr' AND current=true", [id]))!.json));assert.deepEqual(ocr.payload,image.ocr);
    await readArchivedImage(f.node,id,image);
   }
   assert.deepEqual(f.node.modelSettings.view(),before,'the generated intake route switch preserves all selected models');
@@ -141,28 +142,28 @@ test('generated local and configured-model results reach real archive products, 
  assert.ok(f.responses.every(response=>response.model.id==='InternVL3-14B-4bit'&&response.model.quantization==='4bit'&&response.elapsedMs===17));
  assert.ok(f.responses.every(response=>response.usage===undefined),'unavailable usage is absent, never fabricated zero');
  assert.equal(f.node.modelSettings.select('memory').settings.model,'generated-memory-model');assert.equal(f.node.modelSettings.select('chat').settings.model,'generated-chat-model');
- assert.equal(f.node.memories.list().length,0,'interpretations never create Memory by themselves');
+ assert.equal((await f.node.memories.list()).length,0,'interpretations never create Memory by themselves');
 });
 
 test('local transport failures never publish interpretation, lose original/OCR or fall back to the configured model',async t=>{
  const cases:[LocalImageWorkerFault,string][]=[['model_missing','model_missing'],['worker_unavailable','image_worker_unavailable'],['busy','rate_limited'],['inference_failed','image_processing_failed'],['invalid-json','invalid_image_product'],['normalized-region','invalid_image_product'],['out-of-bounds','invalid_image_region'],['wrong-version','invalid_image_product'],['wrong-original','invalid_image_product'],['wrong-operation','invalid_image_product'],['wrong-view','invalid_image_product']];
  for(const [fault,code] of cases)await t.test(fault,async child=>{
   const f=await fixture(child),image=f.images.find(image=>image.id==='small-text')!;
-  f.worker.setFault(fault);const id=await f.upload(image);await f.settle();const {detail,material}=imageMaterial(f.node,id);
+  f.worker.setFault(fault);const id=await f.upload(image);await f.settle();const {detail,material}=await imageMaterial(f.node,id);
   const job=detail.jobs.find(job=>job.name==='understanding');assert.ok(job);assert.notEqual(job.state,'succeeded');assert.equal(job.error,code);
   assert.equal(detail.products.some(product=>product.kind==='understanding'),false);assert.equal(detail.products.find(product=>product.kind==='ocr')?.text,image.ocr.segments[0].text);
-  assert.equal(material.artifacts!.find(artifact=>artifact.key==='extracted-text')?.state,'ready');originalAnchor(f.node,material);
-  assert.equal(f.node.files.detail(id).sha256,sha256(image.bytes));assert.equal(f.node.files.detail(id).hasOriginal,true);assert.equal(f.calls().configured,0);
+  assert.equal(material.artifacts!.find(artifact=>artifact.key==='extracted-text')?.state,'ready');await originalAnchor(f.node,material);
+  assert.equal((await f.node.files.detail(id)).sha256,sha256(image.bytes));assert.equal((await f.node.files.detail(id)).hasOriginal,true);assert.equal(f.calls().configured,0);
  });
 });
 
 test('an explicit retry after local readiness recovery reuses successful OCR and retains the exact original',async t=>{
  const f=await fixture(t),image=f.images.find(image=>image.id==='empty-ocr')!;
  f.worker.setFault('model_missing');const id=await f.upload(image);await f.settle();const before=f.calls();
- assert.equal(imageMaterial(f.node,id).detail.jobs.find(job=>job.name==='understanding')?.state,'blocked');
+ assert.equal((await imageMaterial(f.node,id)).detail.jobs.find(job=>job.name==='understanding')?.state,'blocked');
  f.worker.setFault();const retry=await f.node.app.inject({method:'POST',url:`/api/images/${id}/retry`,headers:f.headers,payload:{mode:'complete'}});assert.equal(retry.statusCode,200,retry.body);
  await f.settle();assert.equal(f.calls().ocr,before.ocr);assert.equal(f.calls().local,before.local+1);assert.equal(f.calls().configured,0);
- assert.equal(imageMaterial(f.node,id).detail.products.find(product=>product.kind==='understanding')?.text,image.interpretation.text);await readArchivedImage(f.node,id,image);
+ assert.equal((await imageMaterial(f.node,id)).detail.products.find(product=>product.kind==='understanding')?.text,image.interpretation.text);await readArchivedImage(f.node,id,image);
 });
 
 test('cancelling an in-flight local request preserves OCR and original while rejecting its late interpretation',async t=>{
@@ -173,20 +174,20 @@ test('cancelling an in-flight local request preserves OCR and original while rej
   const cancelled=await f.node.app.inject({method:'POST',url:`/api/images/${id}/cancel`,headers:f.headers,payload:{}});assert.equal(cancelled.statusCode,200,cancelled.body);
   await running;
  }finally{held.release();await running;}
- await f.settle();const {detail,material}=imageMaterial(f.node,id);
+ await f.settle();const {detail,material}=await imageMaterial(f.node,id);
  assert.equal(detail.jobs.find(job=>job.name==='understanding')?.state,'cancelled');assert.equal(detail.products.some(product=>product.kind==='understanding'),false);
- assert.equal(detail.products.find(product=>product.kind==='ocr')?.text,image.ocr.segments[0].text);originalAnchor(f.node,material);
+ assert.equal(detail.products.find(product=>product.kind==='ocr')?.text,image.ocr.segments[0].text);await originalAnchor(f.node,material);
  assert.equal(f.calls().local,1);assert.equal(f.calls().configured,0);await readArchivedImage(f.node,id,image);
 });
 
 test('local availability cannot force archive-only or disabled understanding, or enable original-image queries',async t=>{
  const f=await fixture(t),photo=f.images.find(image=>image.id==='photo')!;
  const archived=await f.upload(photo,'archive');await f.settle();assert.deepEqual(f.calls(),{ocr:0,configured:0,local:0});
- assert.equal(f.node.files.detail(archived).job.stage,'archive');assert.equal(f.node.files.detail(archived).hasOriginal,true);assert.equal(imageMaterial(f.node,archived).detail.products.length,0);
+ assert.equal((await f.node.files.detail(archived)).job.stage,'archive');assert.equal((await f.node.files.detail(archived)).hasOriginal,true);assert.equal((await imageMaterial(f.node,archived)).detail.products.length,0);
  await f.node.perception.save({revision:f.node.configService.revision,settings:{...f.node.perception.settings(),understandingEnabled:false,allowQueryImages:false}});
  for(const enabled of [false,true]){
   f.setEnabled(enabled);const id=await f.upload(f.images.find(image=>image.id==='small-text')!);await f.settle();
-  const {detail}=imageMaterial(f.node,id);assert.deepEqual(detail.products.map(product=>product.kind),['ocr']);
+  const {detail}=await imageMaterial(f.node,id);assert.deepEqual(detail.products.map(product=>product.kind),['ocr']);
   assert.equal(f.node.perception.settings().understandingEnabled,false);assert.equal(f.node.perception.settings().allowQueryImages,false);
   await assert.rejects(f.node.featureServices.archiveReader.readImage!({id}),{code:'image_disclosure_disabled'});
  }
@@ -195,8 +196,8 @@ test('local availability cannot force archive-only or disabled understanding, or
 
 test('a ready generated local service still obeys the existing background model authorization',async t=>{
  const f=await fixture(t,{authorize:false}),id=await f.upload(f.images[0]);await f.settle();
- assert.deepEqual(f.calls(),{ocr:0,configured:0,local:0});assert.equal(f.node.files.detail(id).hasOriginal,true);
- assert.equal(imageMaterial(f.node,id).detail.products.length,0);
+ assert.deepEqual(f.calls(),{ocr:0,configured:0,local:0});assert.equal((await f.node.files.detail(id)).hasOriginal,true);
+ assert.equal((await imageMaterial(f.node,id)).detail.products.length,0);
  const view=await f.node.app.inject({url:'/api/model-authorization',headers:f.headers});assert.equal(view.json().authorization.state,'off');
 });
 
