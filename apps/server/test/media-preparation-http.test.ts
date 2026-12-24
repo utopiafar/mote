@@ -39,7 +39,7 @@ test('preparation HTTP requires owner authority and cannot turn installation int
  const config:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:'generated-media-owner',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'generated-model',baseUrl:'https://fixture.invalid',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{level:'silent'}}};
  const node=await buildApp(config,{backgroundWorker:false,createModelAgent:async()=>({configured:false,close:async()=>{},query:async()=>{throw Error('No model call expected');}})});
  t.after(async()=>{await node.app.close();await rm(directory,{recursive:true,force:true});});
- const headers={authorization:'Bearer '+config.privateCredential!.token},before=node.modelAuthorization.view(),initialPerception=node.perception.settings();
+ const headers={authorization:'Bearer '+config.privateCredential!.token},before=await node.modelAuthorization.view(),initialPerception=node.perception.settings();
  assert.equal((await node.app.inject({url:'/api/media-preparation'})).statusCode,401);
  const invitation=node.connections.invite({serverUrl:'https://fixture.invalid',label:'Generated collector'},'collector');
  const collector=await node.connections.redeem({code:invitation.invitation.code,deviceId:'generated-collector',deviceName:'Generated collector',platform:'android'}),collectorHeaders={authorization:'Bearer '+collector.token};
@@ -50,7 +50,7 @@ test('preparation HTTP requires owner authority and cannot turn installation int
  assert.equal((await node.app.inject({method:'POST',url:'/api/media-preparation/speaker-wespeaker',headers,payload:{}})).statusCode,400,'the retired installation entry is not a managed preparation role');
  assert.equal((await node.app.inject({method:'POST',url:'/api/media-preparation/unlisted',headers,payload:{}})).statusCode,400);
  assert.equal((await node.app.inject({method:'POST',url:'/api/media-preparation/ocr',headers,payload:{source:'https://untrusted.invalid'}})).statusCode,400);
- assert.deepEqual(node.modelAuthorization.view(),before);assert.deepEqual(node.perception.settings(),initialPerception);
+ assert.deepEqual(await node.modelAuthorization.view(),before);assert.deepEqual(node.perception.settings(),initialPerception);
 });
 
 test('a platform without managed local-image inference reports unsupported before invoking dependency or asset installation',async t=>{
@@ -58,9 +58,9 @@ test('a platform without managed local-image inference reports unsupported befor
  const response=await f.node.app.inject({url:'/api/media-preparation',headers});assert.equal(response.statusCode,200);
  assert.equal(response.json()['local-image'].state,'unsupported');assert.equal(response.json()['local-image'].error,'platform_unsupported');
  assert.equal(response.json()['local-image'].runtimeReady,false);assert.equal(response.json()['local-image'].model.state,'not_installed');
- const before=f.node.modelAuthorization.view();
+ const before=await f.node.modelAuthorization.view();
  const request=await f.node.app.inject({url:'/api/media-preparation/local-image',method:'POST',headers,payload:{}});assert.equal(request.statusCode,409);
- assert.deepEqual(f.counts,{prepare:0,pip:0,probe:0});assert.deepEqual(f.node.modelAuthorization.view(),before);
+ assert.deepEqual(f.counts,{prepare:0,pip:0,probe:0});assert.deepEqual(await f.node.modelAuthorization.view(),before);
 });
 
 
@@ -97,11 +97,11 @@ for(const mode of ['ready','missing','unreachable','marker-only','modified'] as 
  const id=randomUUID(),bytes=await sharp({create:{width:8,height:8,channels:3,background:'#aabbcc'}}).png().toBuffer();
  await node.store.ingest({id,deviceId:'generated-'+mode,deviceName:'Generated',platform:'macos',capturedAt:new Date().toISOString(),durationMs:0,source:'screen',appId:'generated',appName:'Generated',ocrText:'',ocr:{status:'disabled'},privacy:{excluded:false,redacted:false,mode:'local'},imageMime:'image/png',imageBase64:bytes.toString('base64')});
  for(let index=0;index<100;index++){
-  await node.perception.tick();const step=node.executor.list({operationId:'image:'+id,kind:'images.ocr'}).items[0];
+  await node.perception.tick();const step=(await node.executor.list({operationId:'image:'+id,kind:'images.ocr'})).items[0];
   if(mode==='ready'&&step?.state==='succeeded'||modelMissing&&step?.error==='model_missing'||mode==='unreachable'&&step?.error==='ocr_worker_unavailable')break;
   await delay(10);
  }
- const step=node.executor.list({operationId:'image:'+id,kind:'images.ocr'}).items[0];
- if(mode==='ready'){assert.equal(posts,1,'a ready worker receives the OCR task');assert.equal(step?.state,'succeeded');assert.match(node.store.evidence([id])[0].ocrText,/Generated readiness OCR/);}
+ const step=(await node.executor.list({operationId:'image:'+id,kind:'images.ocr'})).items[0];
+ if(mode==='ready'){assert.equal(posts,1,'a ready worker receives the OCR task');assert.equal(step?.state,'succeeded');assert.match((await node.store.evidence([id]))[0].ocrText,/Generated readiness OCR/);}
  else{assert.equal(posts,0,'an unready worker never receives the OCR task');assert.equal(step?.error,modelMissing?'model_missing':'ocr_worker_unavailable');}
 });

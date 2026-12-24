@@ -23,9 +23,9 @@ test('concurrent requests localize presentation, retain protocol codes and leave
   if(locale==='en')assert.doesNotMatch(r.json().message,/\p{Script=Han}/u);else assert.match(r.json().message,/\p{Script=Han}/u);
  }
  const text='设置 $& {0} <b>Generated Chinese evidence</b>';
- node.sources.register({id:'fixture',name:'设置',kind:'custom',deviceId:'fixture',platform:'import'});
+ await node.sources.register({id:'fixture',name:'设置',kind:'custom',deviceId:'fixture',platform:'import'});
  const source=await node.sources.upsert('fixture',{externalId:'fixture',revision:'1',observedAt:'2026-01-01T00:00:00Z',text,kind:'file',layer:'original'});
- assert.equal(node.sources.getItem('fixture','fixture')?.text,text);
+ assert.equal((await node.sources.getItem('fixture','fixture'))?.text,text);
 });
 test('async language context and preloaded error maps remain isolated',async()=>{
  const messages=await Promise.all(['en','zh-CN'].map(locale=>requestLocale.run(locale as 'en'|'zh-CN',async()=>{

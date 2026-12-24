@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -31,7 +32,7 @@ const source=(id:string,deviceId='synthetic-device')=>({id,name:id,kind:'custom'
 const item=(text='Synthetic OAuth evidence')=>({externalId:`item-${randomBytes(4).toString('hex')}`,revision:randomBytes(8).toString('hex'),observedAt:new Date().toISOString(),title:'Synthetic item',text,kind:'file',layer:'original'});
 
 async function fixture(t:test.TestContext,options:{mcp?:boolean;write?:boolean;clock?:()=>number;publicUrl?:string|null}={}){
-  const directory=await mkdtemp(join(tmpdir(),'mote-mcp-oauth-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store);
+  const directory=await mkdtemp(join(tmpdir(),'mote-mcp-oauth-')),store=await openTestStore(join(directory,'vault')),sources=new SourceStore(store);
   const connections=new Connections(store,sources,{clock:options.clock});
   await connections.init();
   const ctx:ConnectorContext={
@@ -41,12 +42,12 @@ async function fixture(t:test.TestContext,options:{mcp?:boolean;write?:boolean;c
     ownerAuthorization:header=>header===`Bearer ${owner}`,
   };
   ctx.mcpAuthorization=(header,resource)=>connections.mcpAuthorization(header,ctx.config.connectors,resource);
-  sources.register(source('allowed'));sources.register(source('other','synthetic-other'));
+  await sources.register(source('allowed'));await sources.register(source('other','synthetic-other'));
   const app=Fastify(),ownerAuthorization=(header:string|undefined)=>header===`Bearer ${owner}`;
   const oauth=new McpOAuthServer({connections,directory:ctx.config.connectors!.directory,...(options.clock?{clock:options.clock}:{}),policy:()=>{const local=ctx.config.connectors;return {enabled:Boolean(local?.mcpEnabled),writeEnabled:Boolean(local?.mcpEnabled&&local.mcpWriteEnabled&&local.mcpWriteSourceIds?.length),writeSourceIds:local?.mcpWriteSourceIds??[]};}});
   registerMcpOAuthRoutes(app,{oauth,configuration:()=>ctx.config.connectors,publicUrl:ctx.config.publicUrl,allowedOrigins:ctx.config.allowedOrigins,ownerAuthorization});
   const mcp=mcpContext(ctx),mount=registerMcp(app,mcp);
-  t.after(async()=>{await mount.close();await app.close();await connections.close();store.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await mount.close();await app.close();await connections.close();await store.close();await rm(directory,{recursive:true,force:true});});
   return {app,connections,ctx,directory,store,sources,mcp};
 }
 const resource=()=>`${publicUrl}/mcp`;
@@ -231,11 +232,11 @@ test('static MCP Bearer tokens and generated JSON credentials still work beside 
 });
 
 test('the live central mounts discovery, owner approval and the control-API boundary; generated MCP JSON still works',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'mote-mcp-oauth-central-')),store=new Store(directory),connections=new Connections(store,new SourceStore(store));
+  const directory=await mkdtemp(join(tmpdir(),'mote-mcp-oauth-central-')),store=await openTestStore(directory),connections=new Connections(store,new SourceStore(store));
   await connections.init();
   const cfg:ConfigurationPlatformOptions={path:(directory)+'/mote.yaml',privateCredential:{token:owner,tokenPath:join(directory,'owner-token')},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:4*1024*1024},server:{host:'127.0.0.1',port:0,profile:'test',allowedOrigins:['https://synthetic.invalid']},execution:{insightIntervalHours:0},models:{deployment:{model:'',baseUrl:'https://api.deepseek.com',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}},diagnostics:{enabled:false},connectors:{directory:join(directory,'connectors'),mcpEnabled:true,mcpReadToken:readToken,mcpWriteEnabled:false,mcpWriteSourceIds:[]}}};
   const node=await buildApp(cfg,{store,agent:inactive,connections});
-  t.after(async()=>{await node.app.close();store.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await node.app.close();await store.close();await rm(directory,{recursive:true,force:true});});
   const discovery=await node.app.inject({url:'/.well-known/oauth-protected-resource/mcp'});assert.equal(discovery.statusCode,200);
   const resourceValue=discovery.json().resource as string;assert.match(resourceValue,/^http:\/\/localhost(:\d+)?\/mcp$/);
   const clientId=await registerClient(node.app),codeVerifier=verifier(),base=resourceValue.slice(0,-4);

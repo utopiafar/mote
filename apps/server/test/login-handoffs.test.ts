@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, rm} from 'node:fs/promises';
@@ -17,10 +18,10 @@ const verifier=randomBytes(32).toString('base64url');
 const input={serverUrl,deviceId:'generated-mac',deviceName:'Generated Mac',platform:'macos',challenge:createHash('sha256').update(verifier).digest('hex')};
 async function fixture(t:TestContext){
  const root=await mkdtemp(join(tmpdir(),'mote-login-fixture-'));
- const store=new Store(root),sources=new SourceStore(store);let now=Date.now(),saved:any;const cleanup={app:undefined as undefined|(()=>Promise<unknown>)};
+ const store=await openTestStore(root),sources=new SourceStore(store);let now=Date.now(),saved:any;const cleanup={app:undefined as undefined|(()=>Promise<unknown>)};
  const file:ConnectionFile={read:async()=>saved,write:async value=>{saved=structuredClone(value);}};
  const connections=new Connections(store,sources,{clock:()=>now,file});await connections.init();
- t.after(async()=>{await cleanup.app?.();await connections.close();store.close();await rm(root,{recursive:true,force:true});});
+ t.after(async()=>{await cleanup.app?.();await connections.close();await store.close();await rm(root,{recursive:true,force:true});});
  return {cleanup,root,store,sources,connections,handoffs:new LoginHandoffs(connections,()=>now),advance:(ms:number)=>{now+=ms;},saved:()=>saved};
 }
 test('handoff codes are single use, expire, honor the client deadline and recheck parent revocation',async t=>{

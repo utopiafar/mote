@@ -14,7 +14,7 @@ test('owner Library types filter published original facts before paging, preserv
  const node=await buildApp({path:(directory)+'/mote.yaml',privateCredential:{token:'generated-library-type-token',tokenPath:'fixture'},initialDocument:{version:1,revision:0,storage:{dataDir:directory,maxExportBytes:1_000_000},server:{host:'127.0.0.1',port:0,allowedOrigins:[]},execution:{insightIntervalHours:0},models:{deployment:{model:'',apiKey:'',allowUnauthenticatedLocal:false,protocol:'deepseek',reasoningEffort:'high'},embedding:{model:'',baseUrl:'',apiKey:''}}}},{backgroundWorker:false});
  t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
  const headers={authorization:'Bearer generated-library-type-token','x-mote-ingress-version':'2'};
- node.sources.register({id:'generated-type-source',kind:'custom',name:'Generated source',deviceId:'generated-type-device',platform:'import'});
+ await node.sources.register({id:'generated-type-source',kind:'custom',name:'Generated source',deviceId:'generated-type-device',platform:'import'});
  const drafts=new Map<string,MaterialDraft>();
  async function original(name:string,extra:Partial<SourceItem>={},kind?:string){
   const item:SourceItem={externalId:name,revision:'v1',observedAt:at,title:'Generated '+name,text:'Generated literal body for '+name,kind:'file',layer:'snapshot',...extra};
@@ -24,7 +24,7 @@ test('owner Library types filter published original facts before paging, preserv
   }else captureId=(await node.sources.upsert('generated-type-source',item)).id;
   const member={id:captureId,kind:'capture',ref:'capture:'+captureId,...(kind==='mote.note'?{}:{revision:item.revision})};
   const draft:MaterialDraft={id:materialId('generated-type-source',item.externalId),kind:kind??'mote.'+item.kind,schemaVersion:1,title:item.title!,origin:{sourceId:'generated-type-source',externalId:item.externalId,deviceId:'generated-type-device',firstAt:at,lastAt:at},members:[member],blocks:[{id:'body',kind:'text',format:'plain',text:item.text||'Generated metadata-only reference',memberIds:[member.id]}],coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:item.layer==='reference'?'unavailable':'retained',policy:'keep'}};
-  drafts.set(name,draft);return node.materials.publish(draft);
+  drafts.set(name,draft);return await node.materials.publish(draft);
  }
  const note=await original('note',{kind:'message'},'mote.note');
  const image=await original('image',{mimeType:'image/png'});
@@ -43,11 +43,11 @@ test('owner Library types filter published original facts before paging, preserv
  const custom=await original('custom',{kind:'message'},'generated.custom');
  // Attachments cannot turn a note into an image or transcript.
  const noteDraft=drafts.get('note')!,imageMember=drafts.get('image')!.members[0]!;
- node.materials.publish({...noteDraft,members:[...noteDraft.members,imageMember],blocks:[...noteDraft.blocks,{id:'attachment-transcript',kind:'text',format:'transcript',text:'Generated attached transcript',memberIds:[noteDraft.members[0]!.id,imageMember.id],locator:{startMs:0,endMs:1000}}]},{expectedRevision:note.revision});
+ await node.materials.publish({...noteDraft,members:[...noteDraft.members,imageMember],blocks:[...noteDraft.blocks,{id:'attachment-transcript',kind:'text',format:'transcript',text:'Generated attached transcript',memberIds:[noteDraft.members[0]!.id,imageMember.id],locator:{startMs:0,endMs:1000}}]},{expectedRevision:note.revision});
  const timed=await original('timed',{mimeType:'audio/wav'}),timedDraft=drafts.get('timed')!;
- node.materials.publish({...timedDraft,blocks:[...timedDraft.blocks,{id:'timed',kind:'text',format:'speech-text',text:'Generated timed transcript',memberIds:[timedDraft.members[0]!.id],locator:{startMs:0,endMs:1000}}]},{expectedRevision:timed.revision});
+ await node.materials.publish({...timedDraft,blocks:[...timedDraft.blocks,{id:'timed',kind:'text',format:'speech-text',text:'Generated timed transcript',memberIds:[timedDraft.members[0]!.id],locator:{startMs:0,endMs:1000}}]},{expectedRevision:timed.revision});
  const ocr=await original('ocr',{mimeType:'image/jpeg'}),ocrDraft=drafts.get('ocr')!;
- node.materials.publish({...ocrDraft,blocks:[...ocrDraft.blocks,{id:'ocr',kind:'text',format:'speech-text',text:'Generated OCR with spatial fields',memberIds:[ocrDraft.members[0]!.id],locator:{imageLocation:{x:0,y:0}}}]},{expectedRevision:ocr.revision});
+ await node.materials.publish({...ocrDraft,blocks:[...ocrDraft.blocks,{id:'ocr',kind:'text',format:'speech-text',text:'Generated OCR with spatial fields',memberIds:[ocrDraft.members[0]!.id],locator:{imageLocation:{x:0,y:0}}}]},{expectedRevision:ocr.revision});
  // More than a default page of unrelated recent inputs cannot hide filtered files.
  for(let index=0;index<27;index++)await original('later-note-'+index,{kind:'message'},'mote.note');
  const read=async(query:URLSearchParams|string,expected=200,auth=headers)=>{const response=await node.app.inject({url:'/api/library/catalog?'+query,headers:auth});assert.equal(response.statusCode,expected,response.body);return response.json();};
@@ -73,7 +73,7 @@ test('owner Library types filter published original facts before paging, preserv
  // A newer source head cannot relabel the still-published, pinned old material.
  await node.sources.upsert('generated-type-source',{externalId:'image',revision:'v2',observedAt:at,title:'Generated newer PDF',text:'New version',kind:'file',layer:'snapshot',mimeType:'application/pdf'});
  assert.equal((await ids('image')).has(image.id),true);assert.equal((await ids('document')).has(image.id),false);
- node.materials.retire(referenceImage.id,{expectedRevision:referenceImage.revision});
+ await node.materials.retire(referenceImage.id,{expectedRevision:referenceImage.revision});
  assert.equal((await ids('image')).has(referenceImage.id),false);assert.deepEqual(await ids('reference'),new Set());
  await read(new URLSearchParams({type:'image',limit:'1',cursor:page.nextCursor}),409);
  assert.equal((await node.app.inject('/api/library/catalog?type=image')).statusCode,401);

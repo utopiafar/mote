@@ -20,7 +20,7 @@ test('480 long-horizon events aggregate into four conversations per source: HTTP
   for(;;){
    // Background workers may still own source or index steps when a manual tick returns.
    await node.sourcePipelines.tick();
-   const work=node.sourcePipelines.status().work,indexes=node.materials.list().items.map(m=>m.indexing.state);
+   const work=node.sourcePipelines.status().work,indexes=(await node.materials.list()).items.map(m=>m.indexing.state);
    if(work.every(row=>row.state==='complete')&&indexes.every(state=>state==='indexed'||state==='disabled'))return;
    assert.ok(Date.now()<deadline,JSON.stringify({work,indexes}));
    await new Promise(resolve=>setTimeout(resolve,25));
@@ -38,21 +38,21 @@ test('480 long-horizon events aggregate into four conversations per source: HTTP
   await settlePipelines();
   const reader=new EvidenceReader(node.store,node.sources,node.files,undefined,undefined,node.materials);
   let cursor:string|undefined;const found:string[]=[];
-  do{const page=reader.materialCatalog({query:'LONG_HORIZON',deviceId:'device-'+mode,limit:2,cursor});found.push(...page.items.map(x=>x.id));cursor=page.nextCursor??undefined;}while(cursor);
+  do{const page=await reader.materialCatalog({query:'LONG_HORIZON',deviceId:'device-'+mode,limit:2,cursor});found.push(...page.items.map(x=>x.id));cursor=page.nextCursor??undefined;}while(cursor);
   assert.equal(found.length,4);assert.equal(new Set(found).size,4);
-  assert.equal(reader.materialCatalog({query:'LONG_HORIZON',deviceId:'device-'+mode,after:'2026-03-01T00:00:00Z',before:'2026-09-01T00:00:00Z'}).items.length,4);
-  const before=node.materials.list({sourceId}).items.find(m=>m.origin.projectKey==='fixture-project-0')!;
+  assert.equal((await reader.materialCatalog({query:'LONG_HORIZON',deviceId:'device-'+mode,after:'2026-03-01T00:00:00Z',before:'2026-09-01T00:00:00Z'})).items.length,4);
+  const before=(await node.materials.list({sourceId})).items.find(m=>m.origin.projectKey==='fixture-project-0')!;
   const updated=await request('PUT',`/api/sources/${sourceId}/items`,{...rows[0],revision:'v2',observedAt:'2026-09-02T00:00:00Z',text:'Corrected fixture; earlier decision was scoped.'});
   assert.notEqual(updated.id,receipts[0].id);await settlePipelines();
-  assert.ok(node.materials.read(before.ref).text.includes('March decision: use SQLite.'));
-  assert.ok(node.materials.read(node.materials.get(before.id)!.ref).text.includes('Corrected fixture'));
+  assert.ok((await node.materials.read(before.ref)).text.includes('March decision: use SQLite.'));
+  assert.ok((await node.materials.read((await node.materials.get(before.id))!.ref)).text.includes('Corrected fixture'));
 
  }
- assert.equal(node.store.list({limit:1}).totalCount,0);
- assert.equal(node.materials.list().items.length,8);
+ assert.equal((await node.store.list({limit:1})).totalCount,0);
+ assert.equal((await node.materials.list()).items.length,8);
  await request('DELETE','/api/source-pipelines/fixture-batch');
  await node.app.close();node=await buildApp(config);
- assert.equal(node.store.list({limit:1}).totalCount,0);
- assert.equal(node.materials.list().items.length,4);
+ assert.equal((await node.store.list({limit:1})).totalCount,0);
+ assert.equal((await node.materials.list()).items.length,4);
  const replay=await node.app.inject({method:'PUT',url:'/api/sources/fixture-batch/items',headers,payload:rows[10]});assert.equal(replay.statusCode,409,'erased source stays paused; queued data cannot restore it');
 });
