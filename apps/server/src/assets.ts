@@ -42,7 +42,9 @@ export class AssetStore {
  }
  async hold(hash:string){
   const id='apin:'+randomUUID();
-  await this.store.db.run("INSERT INTO asset_pins(id,asset_hash,expires_at) VALUES($1,$2,now()+interval '1 day')",[id,hash]);
+  const pin=await this.store.db.run(`INSERT INTO asset_pins(id,asset_hash,expires_at)
+    SELECT $1,hash,now()+interval '1 day' FROM assets WHERE hash=$2 FOR KEY SHARE`,[id,hash]);
+  if(!pin.changes)throw new StoreError('Asset unavailable',404);
   return async()=>{await this.store.db.run('DELETE FROM asset_pins WHERE id=$1',[id]);};
  }
  async protectSyncUpload(hash:string){
