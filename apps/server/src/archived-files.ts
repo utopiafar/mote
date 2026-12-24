@@ -1,3 +1,4 @@
+import {historicalCaptureSql} from './file-access.js';
 import {lockEvidence,writeChanges,PgParams} from './pg-evidence.js';
 import type {PgTransaction} from './pg-database.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
@@ -66,8 +67,9 @@ export class ArchivedFileStore {
   private async savePrepared({relativePath,name,mimeType}:{relativePath:string;name:string;mimeType:string},sizeBytes:number,
     asset:Asset & {release:()=>Promise<void>},authorize?:()=>unknown){
     const hash=asset.hash;
+    let saved=false;
     try{
-      return await this.store.db.transaction(async tx=>{
+      const file=await this.store.db.transaction(async tx=>{
         await lockEvidence(tx,[hash]);
         await authorize?.();
         const duplicate=await tx.get<{file:ArchivedFile}>(`SELECT metadata_json AS file FROM items WHERE kind='archived_file'
@@ -78,7 +80,12 @@ export class ArchivedFileStore {
         await authorize?.();
         return value;
       });
-    }finally{await asset.release();}
+      saved=true;
+      return file;
+    }finally{
+      await asset.release();
+      if(!saved&&!this.store.db.inTransaction)await this.store.assets.sweep(Date.now(),hash);
+    }
   }
   async get(id:string){
     const row=await this.store.db.get<{file:ArchivedFile}>(`SELECT metadata_json AS file FROM items WHERE id=$1
@@ -146,7 +153,7 @@ export class ArchivedFileStore {
       EXISTS(SELECT FROM file_control_state WHERE kind='file_version') AS versions,
       EXISTS(SELECT FROM connector_sync_state WHERE kind='source_pipeline_binding') AS pipelines,
       EXISTS(SELECT FROM links a WHERE NOT EXISTS(
-        SELECT FROM items i WHERE i.id=a.item_id AND ${this.store.captureScope({},new PgParams()).where}
+        SELECT FROM items i WHERE i.id=a.item_id AND ${historicalCaptureSql(this.store.db)}
       )) AS denied,
       coalesce((SELECT jsonb_agg(jsonb_build_array(item_id,content_text,version) ORDER BY item_id,content_text)
         FROM links),'[]') AS links,
@@ -195,7 +202,9 @@ export class ArchivedFileStore {
         if(prior&&!prior.matches)throw new StoreError('Portable file ID already has different metadata',409);
         if(prior)continue;
         const asset=await this.store.assets.putParts([bytes],file.sizeBytes,file.hash);
-        try{await this.insert(tx,file);}finally{await asset.release();}
+        // Both the pin and insert belong to this transaction. A rollback releases the pin.
+        await this.insert(tx,file);
+        await asset.release();
       }
     });
   }

@@ -257,11 +257,23 @@ export class AssetStore {
   if(hashOf(bytes)!==hash)throw new StoreError('Asset checksum mismatch',500);
   return bytes;
  }
- async sweep(now=Date.now()){
+ // A failed transaction can leave installed bytes behind. Recheck under
+ // the same lock as publication, including when another pool retried first.
+ async discardUnregistered(hashes:Iterable<string>){
+  for(const hash of new Set(hashes)){
+   if(!/^[a-f0-9]{64}$/.test(hash))continue;
+   await this.store.db.transaction(async tx=>{
+    await lockEvidence(tx,[hash]);
+    if(!await tx.get('SELECT 1 FROM assets WHERE hash=$1',[hash]))
+     await rm(join(this.directory,hash),{recursive:true,force:true});
+   });
+  }
+ }
+ async sweep(now=Date.now(),only?:string){
   const db=this.store.db;
   return db.transaction(async tx=>{
-   await tx.run('DELETE FROM asset_pins WHERE expires_at<=$1',[new Date(now)]);
-   const candidates=await tx.all<{hash:string}>(`SELECT hash FROM assets WHERE hash NOT IN (
+   if(!only)await tx.run('DELETE FROM asset_pins WHERE expires_at<=$1',[new Date(now)]);
+   const candidates=only?[{hash:only}]:await tx.all<{hash:string}>(`SELECT hash FROM assets WHERE hash NOT IN (
      SELECT h FROM (
       SELECT asset_hash h FROM items UNION SELECT asset_hash FROM files UNION SELECT asset_hash FROM asset_pins
       UNION SELECT asset_hash FROM asset_references UNION SELECT metadata_json->>'objectHash' FROM file_control_state WHERE kind='file_asset'
@@ -287,14 +299,8 @@ export class AssetStore {
    // A rollback must leave bytes intact. Serialize the final check and unlink
    // with reinstallation by another pool or process.
    tx.afterCommit(async()=>{
-    for(const hash of readdirSync(this.directory)){
-     if(!/^[a-f0-9]{64}$/.test(hash))continue;
-     await db.transaction(async clean=>{
-      await lockEvidence(clean,[hash]);
-      if(!await clean.get('SELECT 1 FROM assets WHERE hash=$1',[hash]))
-       await rm(join(this.directory,hash),{recursive:true,force:true});
-     });
-    }
+    await this.discardUnregistered(only?[only]:readdirSync(this.directory));
+    if(only)return;
     const live=new Set((await db.all<{hash:string}>('SELECT hash FROM assets')).map(row=>row.hash));
     purgeThumbnailCache(join(this.store.directory,'cache','thumbnails'),'a',live);
    });

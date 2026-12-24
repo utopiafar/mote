@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {gmailContext} from '../src/connectors/google-oauth.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,16 +24,16 @@ const message=(id:string,text=`Generated mail ${id}`,day=0)=>({id,threadId:`thre
 async function fixture(t:any,handle:(url:URL,init?:RequestInit)=>Promise<Response>|Response){
   const directory=await mkdtemp(join(tmpdir(),'mote-gmail-'));
   const sourceStore=(store:Store)=>new SourceStore(store,undefined,new MemoryInputAuthorization(store,()=>true));
-  let store=new Store(join(directory,'vault')),sources=sourceStore(store);
+  let store=await openTestStore(join(directory,'vault')),sources=sourceStore(store);
   const ctx:ConnectorContext={evidenceReader:connectorReader(store,sources),store,sources,config:{dataDir:directory,token:'generated-owner-token-1234567890',allowedOrigins:[],connectors:{directory:join(directory,'credentials'),googleClientId:'generated-client',googleClientSecret:'generated-secret',googleRedirectUri:'http://127.0.0.1/oauth/google/callback'}}};
   const oauth=new OAuth2Client({clientId:'generated-client',redirectUri:ctx.config.connectors!.googleRedirectUri});
   oauth.getToken=(async()=>({tokens:{refresh_token:'generated-refresh-secret',access_token:'generated-access-secret',scope:gmailScope}})) as any;
   oauth.getAccessToken=(async()=>({token:'generated-access-secret'})) as any;
   const deps:GoogleDependencies={oauthFactory:()=>oauth,fetch:(async(input,init)=>{assert.equal(init?.method,'GET');assert.equal(new URL(String(input)).hostname,'gmail.googleapis.com');return handle(new URL(String(input)),init);}) as typeof fetch};
   let context=gmailContext(ctx),connector=new GmailConnector(context,deps);await connector.init();
-  t.after(async()=>{await connector.close();store.close();await rm(directory,{recursive:true,force:true});});
+  t.after(async()=>{await connector.close();await store.close();await rm(directory,{recursive:true,force:true});});
   const authorize=async()=>{const url=new URL((await connector.start()).authorizationUrl);assert.equal(url.searchParams.get('scope'),gmailScope);assert.equal(url.searchParams.get('code_challenge_method'),'S256');const state=url.searchParams.get('state')!;await connector.callback(state,'generated-code');return state;};
-  return {ctx,get context(){return context;},get sources(){return sources;},get store(){return store;},directory,oauth,authorize,get connector(){return connector;},restart:async(reopen=false)=>{await connector.close();if(reopen){store.close();store=new Store(join(directory,'vault'));sources=sourceStore(store);ctx.store=store;ctx.sources=sources;}context=gmailContext(ctx);connector=new GmailConnector(context,deps);await connector.init();}};
+  return {ctx,get context(){return context;},get sources(){return sources;},get store(){return store;},directory,oauth,authorize,get connector(){return connector;},restart:async(reopen=false)=>{await connector.close();if(reopen){await store.close();store=await openTestStore(join(directory,'vault'));sources=sourceStore(store);ctx.store=store;ctx.sources=sources;}context=gmailContext(ctx);connector=new GmailConnector(context,deps);await connector.init();}};
 }
 
 test('Gmail history counter and JSON key order replays preserve immutable sources, original assets and Material across storage restart',async t=>{
@@ -46,29 +47,29 @@ test('Gmail history counter and JSON key order replays preserve immutable source
     return Response.json(current);
   });
   await f.authorize();assert.equal((await f.connector.sync()).imported,2);
-  const source=f.sources.listSources()[0],initial=f.sources.getItem(source.id,'stable:0')!,initialTail=f.sources.getItem(source.id,'stable:1')!;
-  const archived=new ArchivedFileStore(f.store),original=archived.read(initial.document!.fileId!);
-  const fingerprint=memoryEvidenceFingerprint(f.store.evidence([initial.captureId])[0]);
-  const grants=f.store.db.prepare('SELECT * FROM memory_input_authorizations ORDER BY input_key').all();assert.equal(grants.length,2);
+  const source=(await f.sources.listSources())[0],initial=(await f.sources.getItem(source.id,'stable:0'))!,initialTail=(await f.sources.getItem(source.id,'stable:1'))!;
+  const archived=new ArchivedFileStore(f.store),original=await archived.read(initial.document!.fileId!);
+  const fingerprint=memoryEvidenceFingerprint((await f.store.evidence([initial.captureId]))[0]);
+  const grants=await f.store.db.all('SELECT * FROM memory_input_authorizations ORDER BY input_key');assert.equal(grants.length,2);
   let materials=new MaterialStore(f.store);runtime=new MaterialOrganizerRuntime(f.store,materials);
-  const material=async()=>{for(let i=0;i<20;i++){await runtime.tick();const value=materials.get(materialId(source.id,'stable:0'));if(value)return value;}throw Error('Generated Material did not publish');};
-  const first=await material(),firstRead=materials.read(first.ref);
+  const material=async()=>{for(let i=0;i<20;i++){await runtime.tick();const value=await materials.get(materialId(source.id,'stable:0'));if(value)return value;}throw Error('Generated Material did not publish');};
+  const first=await material(),firstRead=await materials.read(first.ref);
   const diagnostics=new ServerDiagnostics({enabled:false,directory:join(f.directory,'diagnostics')});
-  const modelRead=()=>new EvidenceReader(f.store,f.sources,undefined,undefined,undefined,materials).agent({diagnostics}).evidence({ids:materials.evidenceIds(first.ref).slice(0,1)});
+  const modelRead=async ()=>new EvidenceReader(f.store,f.sources,undefined,undefined,undefined,materials).agent({diagnostics}).evidence({ids:(await materials.evidenceIds(first.ref)).slice(0,1)});
   const firstModelRead=await modelRead();assert.equal(firstModelRead.length,1);
   assert.deepEqual(firstModelRead[0].provenance?.document?.originalMetadata?.labels,['INBOX']);
   const check=async()=>{
     assert.deepEqual(await f.connector.sync(),{imported:0,duplicates:2,hasMore:false});
-    assert.deepEqual(f.sources.getItem(source.id,'stable:0'),initial);
-    assert.deepEqual(f.sources.getItem(source.id,'stable:1'),initialTail);
-    assert.equal(f.sources.history(source.id,'stable:0').length,1);
-    assert.equal(f.store.db.prepare("SELECT count(*) n FROM changes WHERE operation='supersede'").get()!.n,0);
-    assert.equal(f.store.db.prepare('SELECT count(*) n FROM archived_files').get()!.n,1);
-    assert.deepEqual(f.store.db.prepare('SELECT * FROM memory_input_authorizations ORDER BY input_key').all(),grants);
-    assert.equal(memoryEvidenceFingerprint(f.store.evidence([initial.captureId])[0]),fingerprint);
-    assert.deepEqual(new ArchivedFileStore(f.store).read(initial.document!.fileId!),original);
+    assert.deepEqual(await f.sources.getItem(source.id,'stable:0'),initial);
+    assert.deepEqual(await f.sources.getItem(source.id,'stable:1'),initialTail);
+    assert.equal((await f.sources.history(source.id,'stable:0')).length,1);
+    assert.equal((await f.store.db.get("SELECT count(*) n FROM changes WHERE operation='supersede'"))!.n,0);
+    assert.equal((await f.store.db.get("SELECT count(*) n FROM items WHERE kind='archived_file'"))!.n,1);
+    assert.deepEqual(await f.store.db.all('SELECT * FROM memory_input_authorizations ORDER BY input_key'),grants);
+    assert.equal(memoryEvidenceFingerprint((await f.store.evidence([initial.captureId]))[0]),fingerprint);
+    assert.deepEqual(await new ArchivedFileStore(f.store).read(initial.document!.fileId!),original);
     assert.equal((await material()).ref,first.ref);
-    assert.deepEqual(materials.read(first.ref),firstRead);
+    assert.deepEqual(await materials.read(first.ref),firstRead);
     assert.deepEqual(await modelRead(),firstModelRead);
   };
   current.historyId='101';await check();await check();
@@ -87,7 +88,7 @@ test('Gmail keeps genuine state, time, authorship, body and raw attachment chang
     if(path==='history')return Response.json({history:[{labelsAdded:[{message:{id:current.id}}]}],historyId:'200'});
     return Response.json(current);
   });await f.authorize();await f.connector.sync();
-  const source=f.sources.listSources()[0],original=f.sources.getItem(source.id,'changes:0')!;
+  const source=(await f.sources.listSources())[0],original=(await f.sources.getItem(source.id,'changes:0'))!;
   const variants:[string,(m:any)=>void][]=[
     ['labels',m=>{m.labelIds=['INBOX','UNREAD'];}],
     ['thread',m=>{m.threadId='another-generated-thread';}],
@@ -104,16 +105,16 @@ test('Gmail keeps genuine state, time, authorship, body and raw attachment chang
   for(const [name,change]of variants){
     change(current);current.historyId=String(Number(current.historyId)+1);
     assert.equal((await f.connector.sync()).imported,1,name);
-    const next=f.sources.getItem(source.id,'changes:0')!;assert.notEqual(next.revision,prior.revision,name);assert.notEqual(next.captureId,prior.captureId,name);
-    assert.deepEqual(JSON.parse(new ArchivedFileStore(f.store).read(next.document!.fileId!).toString()),current,name);
+    const next=(await f.sources.getItem(source.id,'changes:0'))!;assert.notEqual(next.revision,prior.revision,name);assert.notEqual(next.captureId,prior.captureId,name);
+    assert.deepEqual(JSON.parse((await new ArchivedFileStore(f.store).read(next.document!.fileId!)).toString()),current,name);
     assert.deepEqual((await f.connector.sync()),{imported:0,duplicates:1,hasMore:false},`${name} duplicate ACK`);
     prior=next;
   }
-  current=structuredClone(base);await f.connector.sync();const reverted=f.sources.getItem(source.id,'changes:0')!;
+  current=structuredClone(base);await f.connector.sync();const reverted=(await f.sources.getItem(source.id,'changes:0'))!;
   assert.notEqual(reverted.revision,original.revision);assert.notEqual(reverted.captureId,original.captureId);
   assert.equal(reverted.document!.fileId,original.document!.fileId);
-  assert.equal(f.sources.history(source.id,'changes:0').length,variants.length+2);
-  assert.equal(f.store.evidence([original.captureId])[0].ocrText,original.text);
+  assert.equal((await f.sources.history(source.id,'changes:0')).length,variants.length+2);
+  assert.equal((await f.store.historicalEvidence([original.captureId]))[0].ocrText,original.text);
 });
 
 test('480 generated Gmail messages over 480 days: restart paging, dedupe, delta edits/deletes and expired history rescan',async t=>{
@@ -134,23 +135,31 @@ test('480 generated Gmail messages over 480 days: restart paging, dedupe, delta 
   assert.ok(!JSON.stringify(f.connector.status()).includes('generated-refresh-secret'));
   assert.equal((await f.connector.sync()).imported,100);failSecond=true;await assert.rejects(f.connector.sync(),/rate_limited/);
   await f.restart();failSecond=false;let more=true;while(more)more=(await f.connector.sync()).hasMore;
-  const source=f.sources.listSources().find(s=>s.kind==='gmail')!;let cursor:string|undefined;const ids:string[]=[];
-  do{const page=f.sources.listItems({sourceId:source.id,limit:137,cursor});ids.push(...page.items.map(i=>i.externalId));cursor=page.nextCursor??undefined;}while(cursor);
+  const source=(await f.sources.listSources()).find(s=>s.kind==='gmail')!;let cursor:string|undefined;const ids:string[]=[];
+  do{const page=await f.sources.listItems({sourceId:source.id,limit:137,cursor});ids.push(...page.items.map(i=>i.externalId));cursor=page.nextCursor??undefined;}while(cursor);
   assert.equal(ids.length,480);assert.equal(new Set(ids).size,480);
-  assert.equal(f.sources.getItem(source.id,'0:0')!.document!.recordedAt,'2024-01-01T00:00:00.000Z');
-  const archived=new ArchivedFileStore(f.store);const original=f.sources.getItem(source.id,'0:0')!;assert.deepEqual(JSON.parse(archived.read(original.document!.fileId!).toString()),messages.get('0'));assert.equal(archived.listForCapture(original.captureId).length,1);
+  assert.equal((await f.sources.getItem(source.id,'0:0'))!.document!.recordedAt,'2024-01-01T00:00:00.000Z');
+  const archived=new ArchivedFileStore(f.store);const original=(await f.sources.getItem(source.id,'0:0'))!;assert.deepEqual(JSON.parse((await archived.read(original.document!.fileId!)).toString()),messages.get('0'));assert.equal((await archived.listForCapture(original.captureId)).length,1);
   assert.equal((await f.connector.sync()).imported,0);
-  const first=f.sources.getItem(source.id,'1:0')!.revision;
+  const first=(await f.sources.getItem(source.id,'1:0'))!.revision;
   messages.set('1',message('1','Edited generated mail',1));messages.delete('2');changes=['1','1','2'];history=101;
-  await f.connector.sync();assert.notEqual(f.sources.getItem(source.id,'1:0')!.revision,first);assert.equal(f.sources.getItem(source.id,'2:0')!.deleted,true);
+  await f.connector.sync();assert.notEqual((await f.sources.getItem(source.id,'1:0'))!.revision,first);assert.equal((await f.sources.getItem(source.id,'2:0'))!.deleted,true);
   assert.equal((await f.connector.sync()).imported,0,'replayed delta does not create versions');
-  messages.set('1',message('1',undefined,1));await f.connector.sync();assert.equal(f.sources.getItem(source.id,'1:0')!.text,'Generated mail 1','provider content reverting still creates a current version');
+  messages.set('1',message('1',undefined,1));await f.connector.sync();assert.equal((await f.sources.getItem(source.id,'1:0'))!.text,'Generated mail 1','provider content reverting still creates a current version');
   expired=true;messages.delete('3');changes=[];assert.equal((await f.connector.sync()).hasMore,true);
   do{more=(await f.connector.sync()).hasMore;}while(more);
-  assert.equal(f.sources.getItem(source.id,'3:0')!.deleted,true,'only a complete rescan tombstones missing mail');
-  assert.equal(f.sources.listItems({sourceId:source.id,limit:200}).items.length,200);
-  const portable=await f.store.exportArchive();const restored=new Store(join(f.directory,'restored'));try{await restored.importArchive(portable);const item=new SourceStore(restored).getItem(source.id,'0:0')!;assert.deepEqual(new ArchivedFileStore(restored).read(item.document!.fileId!),archived.read(original.document!.fileId!));}finally{restored.close();}
-  await f.connector.disconnect();assert.equal(f.sources.getSource(source.id).enabled,false);await assert.rejects(readFile(join(f.directory,'credentials/gmail.json')),{code:'ENOENT'});
+  assert.equal((await f.sources.getItem(source.id,'3:0'))!.deleted,true,'only a complete rescan tombstones missing mail');
+  assert.equal((await f.sources.listItems({sourceId:source.id,limit:200})).items.length,200);
+  const portable=await f.store.exportArchive();const restored=await openTestStore(join(f.directory,'restored'));try{await restored.importArchive(portable);
+    const replay=new SourceStore(restored);
+    assert.equal((await replay.getSource(source.id)).enabled,false);
+    assert.equal(await replay.getItem(source.id,'0:0'),undefined);
+    await replay.update(source.id,{enabled:true});
+    const item=(await replay.getItem(source.id,'0:0'))!;
+    assert.equal(item.captureId,original.captureId);
+    assert.equal((await replay.getItem(source.id,'3:0'))?.deleted,true);
+    assert.deepEqual(await new ArchivedFileStore(restored).read(item.document!.fileId!),await archived.read(original.document!.fileId!));}finally{await restored.close();}
+  await f.connector.disconnect();assert.equal((await f.sources.getSource(source.id)).enabled,false);await assert.rejects(readFile(join(f.directory,'credentials/gmail.json')),{code:'ENOENT'});
   assert.ok(requested.every(path=>path==='profile'||path==='messages'||path==='history'||path.startsWith('messages/')));
 });
 
@@ -168,7 +177,7 @@ test('Gmail missing scope and revoked authorization never advance checkpoints or
   await assert.rejects(f.authorize(),/scope_missing/);assert.equal(f.connector.status().connected,false);
   f.oauth.getToken=(async()=>({tokens:{refresh_token:'generated',scope:gmailScope}})) as any;
   await f.authorize();revoked=true;await assert.rejects(f.connector.sync(),/permission_required/);assert.equal(f.connector.status().state,'permission_required');
-  assert.equal(f.sources.listItems().items.length,0);
+  assert.equal((await f.sources.listItems()).items.length,0);
   const checkpoint=JSON.parse(await readFile(join(f.directory,'credentials/gmail.json'),'utf8'));assert.equal(checkpoint.historyId,undefined);assert.equal(checkpoint.full.pageToken,undefined);
 });
 
@@ -182,8 +191,8 @@ test('disconnect aborts an in-flight Gmail read and prevents late source commits
     return Response.json(message('late'));
   });
   await f.authorize();const sync=f.connector.sync();const rejected=assert.rejects(sync,/connector_closed/);await started;
-  await f.connector.disconnect();await rejected;assert.equal(f.sources.listItems().items.length,0);assert.equal(f.connector.status().connected,false);
-  assert.equal(f.sources.listSources()[0].enabled,false);
+  await f.connector.disconnect();await rejected;assert.equal((await f.sources.listItems()).items.length,0);assert.equal(f.connector.status().connected,false);
+  assert.equal((await f.sources.listSources())[0].enabled,false);
 });
 
 
@@ -196,16 +205,16 @@ test('Gmail projected capabilities preserve message parts and full-sync membersh
   }
   assert.deepEqual(Object.keys(context.sources).sort(),['getItem','getSource','register','reportStatus','update','upsert','upsertBatch']);
   await f.authorize();assert.equal((await f.connector.sync()).imported,2);
-  const sourceId=f.sources.listSources()[0].id;
-  assert.deepEqual(context.syncState.partIds(sourceId,'projection'),['projection:0','projection:1']);
-  assert.deepEqual(context.syncState.partIds(sourceId,'project'),[],'part lookup is an exact message prefix');
-  assert.deepEqual(context.syncState.staleMembers(sourceId,'another-epoch'),['projection']);
-  const original=f.sources.getItem(sourceId,'projection:0')!.document!.fileId!;
+  const sourceId=(await f.sources.listSources())[0].id;
+  assert.deepEqual(await context.syncState.partIds(sourceId,'projection'),['projection:0','projection:1']);
+  assert.deepEqual(await context.syncState.partIds(sourceId,'project'),[],'part lookup is an exact message prefix');
+  assert.deepEqual(await context.syncState.staleMembers(sourceId,'another-epoch'),['projection']);
+  const original=(await f.sources.getItem(sourceId,'projection:0'))!.document!.fileId!;
   await f.restart(true);
-  assert.deepEqual(f.context.syncState.partIds(sourceId,'projection'),['projection:0','projection:1']);
-  assert.ok(f.context.archives.read(original).includes(Buffer.from('projection')));
-  f.context.syncState.touchMember(sourceId,'projection','new-epoch');
-  assert.deepEqual(f.context.syncState.staleMembers(sourceId,'new-epoch'),[]);
-  f.context.syncState.forgetMember(sourceId,'projection');
-  assert.deepEqual(f.context.syncState.staleMembers(sourceId,'another-epoch'),[]);
+  assert.deepEqual(await f.context.syncState.partIds(sourceId,'projection'),['projection:0','projection:1']);
+  assert.ok((await f.context.archives.read(original)).includes(Buffer.from('projection')));
+  await f.context.syncState.touchMember(sourceId,'projection','new-epoch');
+  assert.deepEqual(await f.context.syncState.staleMembers(sourceId,'new-epoch'),[]);
+  await f.context.syncState.forgetMember(sourceId,'projection');
+  assert.deepEqual(await f.context.syncState.staleMembers(sourceId,'another-epoch'),[]);
 });

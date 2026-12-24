@@ -273,5 +273,10 @@ export async function importArchive(store:Store,raw:unknown,restore:RestoreCaptu
     const materials=await restorePortableMaterials(store,portable,archive.sources,new Set(inputs.keys()));
     await restoreProducts(store,tx,archive,materials,originals);
     return {imported:restored.length,duplicates:prepared.length-restored.length};
-  },{maxRetries:0});
+  },{maxRetries:0}).catch(async error=>{
+    if(!store.db.inTransaction)await store.assets.discardUnregistered([
+      ...preparedFiles.map(({file})=>file.hash),...prepared.flatMap(item=>item.verifiedBlob?[item.verifiedBlob.hash]:[])
+    ]);
+    throw error;
+  });
 }
