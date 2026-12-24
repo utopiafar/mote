@@ -1,3 +1,4 @@
+import {sourceRevisionHash} from './sources.js';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import {sourceConnectionSchema,sourceItemSchema,type CaptureInput,type CaptureRecord} from '@mote/shared';
@@ -118,15 +119,18 @@ async function restoreSources(store:Store,tx:PgTransaction,archive:Archive,input
     const e=inputs.get(v.capture_id)??(await store.evidence([v.capture_id]))[0],p=e?.provenance;
     if(!p||p.sourceId!==v.source_id||p.externalId!==v.external_id||p.revision!==v.revision||
       !await tx.get(`SELECT FROM sources WHERE id=$1 AND ${SOURCE_REGISTERED_SQL}`,[v.source_id]))throw new StoreError('Source revision evidence mismatch');
-    const {observedAt,...semantic}=sourceItemSchema.parse({externalId:p.externalId,revision:p.revision,observedAt:e.capturedAt,
+    const sourceItem=sourceItemSchema.parse({externalId:p.externalId,revision:p.revision,observedAt:e.capturedAt,
       modifiedAt:p.modifiedAt,title:e.windowTitle,text:p.deleted||p.layer==='reference'?'':e.ocrText,uri:p.uri,kind:e.source,layer:p.layer,
       mimeType:p.mimeType,calendar:p.calendar,deleted:p.deleted,metadata:p.metadata,document:p.document});
-    if(sha256(JSON.stringify(semantic))!==v.hash)throw new StoreError('Source revision checksum mismatch');
+    // Earlier V2 exports used the schema's insertion order. Verify that wire
+    // checksum on import only. All new receipts use the same canonical digest.
+    const {observedAt,...semantic}=sourceItem,revisionHash=sourceRevisionHash(sourceItem);
+    if(revisionHash!==v.hash&&sha256(JSON.stringify(semantic))!==v.hash)throw new StoreError('Source revision checksum mismatch');
     const id=sourceVersionId(v.source_id,v.external_id,v.revision);
     const inserted=await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
       VALUES($1,$2,'source_version',$3,$4,$5,$6,$6) ON CONFLICT DO NOTHING`,
-      [id,v.source_id,v.external_id,v.capture_id,{hash:v.hash,revision:v.revision},observedAt]);
-    if(!inserted.changes&&!await tx.get("SELECT FROM connector_sync_state WHERE id=$1 AND content_text=$2 AND metadata_json->>'hash'=$3",[id,v.capture_id,v.hash]))
+      [id,v.source_id,v.external_id,v.capture_id,{hash:revisionHash,revision:v.revision},observedAt]);
+    if(!inserted.changes&&!await tx.get("SELECT FROM connector_sync_state WHERE id=$1 AND content_text=$2 AND metadata_json->>'hash'=$3",[id,v.capture_id,revisionHash]))
       throw new StoreError('Source revision conflict',409);
   }
   for(const h of archive.sourceHeads){

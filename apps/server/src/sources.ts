@@ -1,3 +1,4 @@
+import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import {PgParams,lockEvidence,removeArtifacts,writeChanges} from './pg-evidence.js';
 import {revokeMemoryEvidence} from './memory-evidence-revocation.js';
 import {visibleCaptureSql} from './file-access.js';
@@ -12,6 +13,10 @@ import {SourceContextStore} from './source-context.js';
 import {SOURCE_REGISTERED_SQL,sourceHeadId,sourceVersionId} from './unified-storage.js';
 
 const uuid=(text:string)=>{const h=createHash('sha256').update(text).digest('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;};
+// JSONB does not retain property insertion order, including free-form connector metadata.
+export function sourceRevisionHash({observedAt:_,...semantic}:SourceItem){
+  return sha256(canonicalFingerprintJson(semantic));
+}
 type Version={capture_id:string;hash:string};
 export type SourceRegistration=z.infer<typeof sourceConnectionSchema>;
 export class SourceStore {
@@ -181,7 +186,7 @@ export class SourceStore {
       }
       const plans:{item:SourceItem;hash:string;id:string;prior:Version|undefined;capture:unknown}[]=[];
       for(const item of items){
-        const {observedAt,...semantic}=item,hash=sha256(JSON.stringify(semantic));
+        const {observedAt}=item,hash=sourceRevisionHash(item);
         const prior=await tx.get<Version>("SELECT content_text capture_id,metadata_json->>'hash' hash FROM connector_sync_state WHERE id=$1",
           [sourceVersionId(sourceId,item.externalId,item.revision)]);
         if(prior&&prior.hash!==hash)throw new StoreError('Revision already has different content',409);

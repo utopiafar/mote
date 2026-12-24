@@ -32,7 +32,7 @@ function writableCalendar(calendar:Calendar):boolean {
 }
 
 const googleJsonCodes={tooLarge:'google_response_too_large',invalid:'google_response_invalid'};
-const readJson=<T>(response:Response)=>readGoogleJson<T>(response,googleJsonCodes);
+const readJson=async <T>(response:Response)=>await readGoogleJson<T>(response,googleJsonCodes);
 
 async function writeCredentialRejected(response:Response):Promise<boolean> {
   if(response.status===401)return true;
@@ -162,7 +162,7 @@ export class GoogleCalendarConnector {
       if(tokens.scope&&!readScopes.every(scope=>granted.has(scope)))throw new ConnectorError('google_scope_missing',403);
       // Connecting another account must not inherit the previous account's read
       // or write token, selected calendars or checkpoints.
-      for(const previous of this.saved.calendars)this.ctx.sources.update(this.sourceId(previous.id),{enabled:false});
+      for(const previous of this.saved.calendars)await this.ctx.sources.update(this.sourceId(previous.id),{enabled:false});
       const next:Saved={version:1,tokens,calendars:[],checkpoints:{}};await this.file.write(next);this.saved=next;this.state='idle';this.code=undefined;
     });
   }
@@ -300,7 +300,7 @@ export class GoogleCalendarConnector {
   }
   private async readResponse<T>(response:Response):Promise<T> {
     if(!response.ok){if(response.status===410)throw new ConnectorError('google_sync_expired',410);if([401,403].includes(response.status)){this.state='permission_required';this.code='google_permission_required';throw new ConnectorError(this.code,response.status);}if([429,503].includes(response.status))throw new ConnectorError('google_rate_limited',503);throw new ConnectorError('google_request_failed',502);}
-    return readJson<T>(response);
+    return await readJson<T>(response);
   }
   private async api<T>(path:string,query:Record<string,string>):Promise<T> {
     return this.readResponse<T>(await this.readRequest(path,query));
@@ -345,10 +345,10 @@ export class GoogleCalendarConnector {
       if(!c)throw new ConnectorError('google_calendar_not_found',404);
       return {id:c.id,summary:c.summary,timeZone:c.timeZone,primary:Boolean(c.primary),accessRole:c.accessRole};
     });
-    for(const prior of this.saved.calendars)if(!calendarIds.includes(prior.id)){const sourceId=this.sourceId(prior.id);this.ctx.sources.update(sourceId,{enabled:false});}
+    for(const prior of this.saved.calendars)if(!calendarIds.includes(prior.id)){const sourceId=this.sourceId(prior.id);await this.ctx.sources.update(sourceId,{enabled:false});}
     // Registration enables a genuinely new source. Saving selected calendars must
     // retain an existing source's owner pause, including after authorization changes.
-    for(const calendar of selected){const id=this.sourceId(calendar.id);this.ctx.sources.register({id,name:moteText("日历 · {0}", calendar.summary).slice(0,200),kind:'google-calendar',deviceId:'google-calendar',platform:'import',retention:'snapshot',enabled:true});this.ctx.sources.update(id,{name:moteText("日历 · {0}", calendar.summary).slice(0,200)});}
+    for(const calendar of selected){const id=this.sourceId(calendar.id);await this.ctx.sources.register({id,name:moteText("日历 · {0}", calendar.summary).slice(0,200),kind:'google-calendar',deviceId:'google-calendar',platform:'import',retention:'snapshot',enabled:true});await this.ctx.sources.update(id,{name:moteText("日历 · {0}", calendar.summary).slice(0,200)});}
     this.saved.calendars=selected;this.saved.checkpoints=Object.fromEntries(selected.flatMap(c=>this.saved.checkpoints[c.id]?[[c.id,this.saved.checkpoints[c.id]]]:[]));await this.file.write(this.saved);return this.status();
   }
   private sourceId(calendarId:string){return `google-${hash(calendarId).slice(0,24)}`;}
@@ -365,8 +365,8 @@ export class GoogleCalendarConnector {
       // A metadata failure must not interrupt event reads or checkpointing.
       if(this.writeAuthorized()&&this.saved.calendars.length)await this.refreshCalendarRoles().catch(()=>{});
       for(const calendar of this.saved.calendars){
-        const sourceId=this.sourceId(calendar.id),source=this.ctx.sources.getSource(sourceId);if(!source.enabled)continue;
-        this.ctx.sources.reportStatus(sourceId,{state:'syncing'});
+        const sourceId=this.sourceId(calendar.id),source=await this.ctx.sources.getSource(sourceId);if(!source.enabled)continue;
+        await this.ctx.sources.reportStatus(sourceId,{state:'syncing'});
         const day=new Date(this.clock()).toISOString().slice(0,10),checkpoint=this.saved.checkpoints[calendar.id]??{};
         const min=new Date(this.clock()-90*86400000).toISOString(),max=new Date(this.clock()+365*86400000).toISOString();
         let syncToken=checkpoint.day===day?checkpoint.syncToken:undefined,full=!syncToken;
@@ -386,7 +386,7 @@ export class GoogleCalendarConnector {
         for(const event of fetched){
           if(this.closed)throw new ConnectorError('connector_closed',503);
           if(!event.id)throw new ConnectorError('google_event_invalid',502);seen.add(event.id);
-          const prior=this.ctx.sources.getItem(sourceId,event.id),item=googleItem(event,calendar,prior,source.retention==='reference');
+          const prior=await this.ctx.sources.getItem(sourceId,event.id),item=googleItem(event,calendar,prior,source.retention==='reference');
           // Incremental feeds can include changes outside the selected rolling window. Keep revisions
           // of already collected items, while bounding collection of previously unseen instances.
           if(!prior&&!item.deleted&&item.calendar&&(Date.parse(item.calendar.end)<Date.parse(min)||Date.parse(item.calendar.start)>=Date.parse(max)))continue;
@@ -394,15 +394,15 @@ export class GoogleCalendarConnector {
         }
         if(full){
           let cursor:string|undefined;const missing:SourceItemRecord[]=[];
-          do{const page=this.ctx.sources.listItems({sourceId,after:min,before:max,limit:200,cursor});missing.push(...page.items.filter(item=>!seen.has(item.externalId)));cursor=page.nextCursor??undefined;}while(cursor);
+          do{const page=await this.ctx.sources.listItems({sourceId,after:min,before:max,limit:200,cursor});missing.push(...page.items.filter(item=>!seen.has(item.externalId)));cursor=page.nextCursor??undefined;}while(cursor);
           for(const prior of missing){const item=googleItem({id:prior.externalId,status:'cancelled'},calendar,prior,source.retention==='reference');const result=await this.ctx.sources.upsert(sourceId,item);result.duplicate?duplicates++:imported++;}
         }
         this.saved.checkpoints[calendar.id]={syncToken:next,day};await this.file.write(this.saved);
-        this.ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:now()});calendars++;
+        await this.ctx.sources.reportStatus(sourceId,{state:'idle',lastSyncAt:now()});calendars++;
       }
       this.state='idle';this.code=undefined;this.lastSyncAt=now();return {imported,duplicates,calendars};
-    }catch(error){this.code=error instanceof ConnectorError?error.code:'google_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';for(const c of this.saved.calendars)if(this.ctx.sources.getSource(this.sourceId(c.id)).enabled)this.ctx.sources.reportStatus(this.sourceId(c.id),{state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError('google_sync_failed',502);}
+    }catch(error){this.code=error instanceof ConnectorError?error.code:'google_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';for(const c of this.saved.calendars)if((await this.ctx.sources.getSource(this.sourceId(c.id))).enabled)await this.ctx.sources.reportStatus(this.sourceId(c.id),{state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError('google_sync_failed',502);}
   }
-  disconnect(){return this.changeCalendarScope(async()=>{for(const c of this.saved.calendars)this.ctx.sources.update(this.sourceId(c.id),{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{},calendars:[],checkpoints:{}};this.state='idle';this.code=undefined;return this.status();});}
+  disconnect(){return this.changeCalendarScope(async()=>{for(const c of this.saved.calendars)await this.ctx.sources.update(this.sourceId(c.id),{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{},calendars:[],checkpoints:{}};this.state='idle';this.code=undefined;return this.status();});}
   async close(){this.closed=true;this.invalidateCalendarActions();this.timer?.();this.timer=undefined;this.pending.clear();this.abort.abort();await this.sequence;await Promise.allSettled([...this.calendarWrites]);await this.file.flush();}
 }

@@ -81,3 +81,81 @@ test('recording receipt rollback, scan watermarks and work pages share the curre
   assert.equal(head.id,'c');
   assert.deepEqual((await work.steps([kind],'first',{limit:2,cursor:head.rowid})).map(row=>row.id),['b','a']);
 });
+
+import {randomUUID} from 'node:crypto';
+import {transcriptSchema} from '@mote/shared';
+import {RecordingConnector} from '../src/connectors/recordings.js';
+import {FileStore} from '../src/files.js';
+import {EvidenceReader} from '../src/evidence-reader.js';
+import {GmailConnector} from '../src/connectors/gmail.js';
+import {gmailContext} from '../src/connectors/google-oauth.js';
+import {PrivateFile} from '../src/connectors/private-file.js';
+import {sha256} from '../src/evidence-store.js';
+import {OAuth2Client} from 'google-auth-library';
+
+test('synthetic recording discovery publishes one transcript and its media through real leased jobs',async t=>{
+  const {store,sources}=await setup(t);
+  const files=new FileStore(store,sources),evidenceReader=new EvidenceReader(store,sources,files);
+  const directory=store.directory+'/connector';
+  sources.capabilities.register('fixture.recordings',{lifecycle:'continuous',discovery:'provider-list',listening:'polling',readOriginal:'explicit-provider-read',synchronization:'revisions',externalWrite:false});
+  const connector=new RecordingConnector({store,sources,files,evidenceReader,config:{dataDir:store.directory,token:randomUUID(),allowedOrigins:[],connectors:{directory}}},{
+    id:'fixture',version:'generated',account:async()=>({id:'generated'}),discover:async()=>({ids:['item']}),
+    metadata:async()=>({id:'item',title:'Generated recording',durationMs:1000,recordedAt:'2026-09-09T09:00:00Z'}),
+    transcript:async()=>({rawText:'Generated words',transcript:transcriptSchema.parse({durationMs:1000,coverage:'full',segments:[{startMs:0,endMs:1000,text:'Generated words'}]})}),
+    media:async()=>({mimeType:'audio/wav',bytes:Buffer.from('generated media')}),
+  });
+  try{
+    await connector.init();await connector.connect();
+    await connector.select({enabled:true,start:'2026-09-08T00:00:00Z',end:'2026-09-10T00:00:00Z',autoSync:false,backupAudio:true});
+    await connector.drain();
+    const status=await connector.status();
+    assert.equal(status.counts.failed,0,JSON.stringify(status.steps));
+    assert.equal(status.counts.transcripts,1);
+    assert.equal(status.counts.audio,1);
+    assert.equal(status.stepsTotal,4);
+    const [recording]=(await connector.items()).items;
+    assert.equal(recording.title,'Generated recording');
+    assert.ok(recording.audio);
+    assert.equal((await connector.disconnect()).connected,false);
+    assert.equal((await sources.getSource(status.sourceId!)).enabled,false);
+  }finally{await connector.close();await files.close();}
+});
+
+test('generated mail full sync and replay use the source transaction and retain the immutable original',async t=>{
+  const {store,sources}=await setup(t);
+  const directory=store.directory+'/mail',account='generated@example.invalid',sourceId='gmail-'+sha256(account).slice(0,24);
+  await sources.register({id:sourceId,name:'Generated',kind:'custom',platform:'import',deviceId:sourceId,retention:'snapshot',enabled:true});
+  await new PrivateFile(directory,'gmail.json').write({version:1,account,tokens:{access_token:randomUUID(),refresh_token:randomUUID()}});
+  const oauth=new OAuth2Client();
+  t.mock.method(oauth,'getAccessToken',async()=>({token:randomUUID()}));
+  const ctx=gmailContext({store,sources,config:{dataDir:store.directory,token:randomUUID(),allowedOrigins:[],connectors:{
+    directory,googleClientId:randomUUID(),googleClientSecret:randomUUID(),googleRedirectUri:'http://127.0.0.1:39999/callback'}}});
+  const mail=new GmailConnector(ctx,{oauthFactory:()=>oauth,fetch:async input=>{
+    const path=new URL(String(input)).pathname;
+    if(path.endsWith('/profile'))return Response.json({historyId:'1'});
+    if(path.endsWith('/messages'))return Response.json({messages:[{id:'abc'}]});
+    if(path.endsWith('/history'))return Response.json({historyId:'2',history:[{messages:[{id:'abc'}]}]});
+    assert.ok(path.endsWith('/messages/abc'));
+    return Response.json({id:'abc',threadId:'thread',internalDate:'1767225600000',payload:{mimeType:'text/plain',
+      headers:[{name:'Subject',value:'Generated email'}],body:{data:Buffer.from('Generated words').toString('base64url')}}});
+  }});
+  try{
+    await mail.init();assert.equal((await mail.sync()).imported,1);
+    const prior=await sources.getItem(sourceId,'abc:0');
+    assert.ok(prior?.document?.fileId);
+    assert.equal((await mail.sync()).duplicates,1);
+    assert.equal((await sources.getItem(sourceId,'abc:0'))?.document?.fileId,prior.document.fileId);
+    await mail.disconnect();
+    assert.equal((await sources.getSource(sourceId)).enabled,false);
+  }finally{await mail.close();}
+});
+
+test('JSONB object order cannot change source revision or original capture identity',async t=>{
+  const {sources}=await setup(t);
+  const item={externalId:'generated',revision:'stable',observedAt:'2026-04-02T00:00:00.000Z',kind:'message',layer:'original',text:'Generated',
+    document:{contentRole:'other',timeBasis:'unknown',originalMetadata:{z:'last',a:'first'}}};
+  const first=await sources.upsert('generated',item);
+  const retry=await sources.upsert('generated',{...item,document:{...item.document,originalMetadata:{a:'first',z:'last'}}});
+  assert.equal(retry.id,first.id);assert.equal(retry.duplicate,true);
+  await assert.rejects(sources.upsert('generated',{...item,text:'Changed'}),/different content/);
+});

@@ -18,7 +18,7 @@ export interface RecordingContext {
  diagnostics?:Pick<ServerDiagnostics,'record'>;
  state:RecordingState;
  work:RecordingWorkReadModel;
- configureDefaults(sourceId:string,enable?:boolean):void;
+ configureDefaults(sourceId:string,enable?:boolean):Promise<void>;
 }
 export function recordingResources(context:Pick<ConnectorContext,'store'|'config'|'sources'|'files'|'sourcePipelines'|'memoryRecipeSettings'|'diagnostics'>):{context:RecordingContext;engine:ExecutionEngine} {
  const {store,sources,files,diagnostics,sourcePipelines,memoryRecipeSettings}=context;
@@ -29,9 +29,9 @@ export function recordingResources(context:Pick<ConnectorContext,'store'|'config
   ...(files?{files:{transcriptRevision:files.transcriptRevision.bind(files)}}:{}),
   archives:{putParts:archives.putParts.bind(archives),putRecordingMedia:archives.putRecordingMedia.bind(archives),attach:archives.attach.bind(archives),get:archives.get.bind(archives)},
   engine:{register:engine.register.bind(engine),cancelKind:engine.cancelKind.bind(engine),enqueue:engine.enqueue.bind(engine),get:engine.get.bind(engine),retry:engine.retry.bind(engine),tick:engine.tick.bind(engine),drain:engine.drain.bind(engine)},
-  closeEngine:sourcePipelines?async()=>{}:()=>engine.close(),
+  closeEngine:sourcePipelines?async()=>{}:async ()=>await engine.close(),
   ...(diagnostics?{diagnostics:{record:diagnostics.record.bind(diagnostics)}}:{}),state,work:recordingWorkReadModel(store),
-  configureDefaults:(sourceId,enable)=>{if(configurePipeline&&!state.pipelineConfigured(sourceId))configurePipeline(sourceId,{settleSeconds:0});if(enable===true&&configureMemory&&!state.memoryRecipeConfigured(sourceId))configureMemory({sourceId,recipes:[recordingMemoryRecipe]});},
+  configureDefaults:async (sourceId,enable)=>{if(configurePipeline&&!await state.pipelineConfigured(sourceId))await configurePipeline(sourceId,{settleSeconds:0});if(enable===true&&configureMemory&&!await state.memoryRecipeConfigured(sourceId))await configureMemory({sourceId,recipes:[recordingMemoryRecipe]});},
  };
  return {context:runtime,engine};
 }

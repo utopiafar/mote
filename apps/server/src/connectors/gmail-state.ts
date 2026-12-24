@@ -3,6 +3,7 @@ import type {EvidenceStore as Store} from '../evidence-store.js';
 /** Full-sync membership and current message parts share the source transaction. */
 export function gmailSyncState({db}:Pick<Store,'db'>){
   return {
+    publish:<T>(write:()=>Promise<T>)=>db.transaction(write),
     async partIds(sourceId:string,messageId:string){
       const rows=await db.all<{revision:string}>(`SELECT revision FROM connector_sync_state
         WHERE kind='source_head' AND item_id=$1 AND starts_with(revision,$2) AND current ORDER BY revision`,[sourceId,messageId+':']);

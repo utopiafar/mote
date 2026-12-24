@@ -1,3 +1,4 @@
+import {canonicalFingerprintJson} from '@mote/shared/fingerprints';
 import { createHash } from 'node:crypto';
 import {readdir,stat} from 'node:fs/promises';
 import { join } from 'node:path';
@@ -236,7 +237,7 @@ export class EvidenceStore {
   private preparedCapture(input:CaptureInput,verifiedBlob?:VerifiedBlob):Prepared {
     const {imageBase64:_,...original}=input,blobHash=verifiedBlob?.hash??null;
     // Fingerprints, intake observers and queue admission see the original input.
-    return {input:original,verifiedBlob,fingerprint:sha256(JSON.stringify({...original,blobHash})),
+    return {input:original,verifiedBlob,fingerprint:sha256(canonicalFingerprintJson({...original,blobHash})),
       payload:hotPayload(original,blobHash),tree:compressRawUiTree(original.metadata?.rawUiTree)};
   }
   private async installOriginal(p:Prepared,releases:Array<()=>Promise<void>>,signal?:AbortSignal){
@@ -767,7 +768,7 @@ export class EvidenceStore {
       if(update.status==='failed'&&update.ocrText)throw new StoreError('Failed OCR cannot contain recognized text');
       const ocr={status:update.status,updatedAt:new Date().toISOString()};
       const next=captureSchema.innerType().parse({...await hydrateRawUiTree(tx,previous),ocrText:update.ocrText,ocr,imageMime:row.mime});
-      const fingerprint=sha256(JSON.stringify({...next,blobHash:row.asset_hash}));
+      const fingerprint=sha256(canonicalFingerprintJson({...next,blobHash:row.asset_hash}));
       const indexable=hasIndexableCaptureText(next);
       const key=observationKey(next);
       await tx.run(`UPDATE items SET original_fingerprint=coalesce(original_fingerprint,fingerprint),payload_json=$2,fingerprint=$3,

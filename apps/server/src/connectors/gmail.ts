@@ -97,9 +97,9 @@ export class GmailConnector {
         const profile=await this.api<{emailAddress:string}>('profile');
         if(typeof profile.emailAddress!=='string'||profile.emailAddress.length>320)throw new ConnectorError('gmail_profile_invalid',502);
         this.check();this.saved.account=profile.emailAddress.toLowerCase();await this.file.write(this.saved);
-        if(previous.account&&previous.account!==this.saved.account)this.ctx.sources.update(`gmail-${hash(previous.account).slice(0,24)}`,{enabled:false});
-        this.ctx.sources.register({id:this.sourceId,name:`Gmail · ${this.saved.account}`.slice(0,200),kind:'gmail',deviceId:this.sourceId,platform:'import',retention:'snapshot',enabled:true});
-        this.ctx.sources.update(this.sourceId,{enabled:true});this.state='idle';this.code=undefined;
+        if(previous.account&&previous.account!==this.saved.account)await this.ctx.sources.update(`gmail-${hash(previous.account).slice(0,24)}`,{enabled:false});
+        await this.ctx.sources.register({id:this.sourceId,name:`Gmail · ${this.saved.account}`.slice(0,200),kind:'gmail',deviceId:this.sourceId,platform:'import',retention:'snapshot',enabled:true});
+        await this.ctx.sources.update(this.sourceId,{enabled:true});this.state='idle';this.code=undefined;
       }catch(error){this.saved=previous;await this.file.write(previous);throw error;}
     });}
   private async api<T>(path:string,query:Record<string,string>={}):Promise<T>{
@@ -111,39 +111,47 @@ export class GmailConnector {
     const response=await (this.dependencies.fetch??fetch)(url,{method:'GET',headers:{Authorization:`Bearer ${token}`},redirect:'error',signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(20000)])});
     this.check();
     if(!response.ok)throw new ConnectorError([401,403].includes(response.status)?'gmail_permission_required':response.status===404?'gmail_not_found':response.status===429?'gmail_rate_limited':'gmail_request_failed',response.status);
-    return readGoogleJson<T>(response,{tooLarge:'gmail_response_too_large',invalid:'gmail_response_invalid'},()=>this.check());
+    return await readGoogleJson<T>(response,{tooLarge:'gmail_response_too_large',invalid:'gmail_response_invalid'},()=>this.check());
   }
   private async removeMessage(id:string){
-    const partIds=this.ctx.syncState.partIds(this.sourceId,id);
-    for(const partId of partIds){const prior=this.ctx.sources.getItem(this.sourceId,partId);if(prior){const {captureId,sourceId,receivedAt,current,...item}=prior;await this.ctx.sources.upsert(this.sourceId,{...item,text:'',deleted:true,observedAt:new Date(this.clock()).toISOString(),revision:hash(`deleted:${prior.revision}`)});}}
-    this.ctx.syncState.forgetMember(this.sourceId,id);
+    return this.ctx.syncState.publish(async()=>{
+      this.check();
+      const partIds=await this.ctx.syncState.partIds(this.sourceId,id);
+      for(const partId of partIds){const prior=await this.ctx.sources.getItem(this.sourceId,partId);if(prior){const {captureId,sourceId,receivedAt,current,...item}=prior;await this.ctx.sources.upsert(this.sourceId,{...item,text:'',deleted:true,observedAt:new Date(this.clock()).toISOString(),revision:hash(`deleted:${prior.revision}`)});}}
+      await this.ctx.syncState.forgetMember(this.sourceId,id);
+      this.check();
+    });
   }
   private async collect(id:string,epoch:string){
     if(!/^[a-zA-Z0-9_-]{1,200}$/.test(id))throw new ConnectorError('gmail_message_invalid',502);
     let message:Message;try{message=await this.api<Message>(`messages/${encodeURIComponent(id)}`,{format:'full'});}catch(error){if(error instanceof ConnectorError&&error.statusCode===404){await this.removeMessage(id);return {imported:0,duplicates:0};}throw error;}
     if(message.id!==id)throw new ConnectorError('gmail_message_identity_mismatch',502);
-    const source=this.ctx.sources.getSource(this.sourceId);if(!source.enabled)throw new ConnectorError('gmail_source_paused',409);
+    const source=await this.ctx.sources.getSource(this.sourceId);if(!source.enabled)throw new ConnectorError('gmail_source_paused',409);
     const items=gmailItems(message,new Date(this.clock()).toISOString(),source.retention==='reference');
-    const priorFileId=this.ctx.sources.getItem(this.sourceId,`${id}:0`)?.document?.fileId;
+    const priorFileId=(await this.ctx.sources.getItem(this.sourceId,`${id}:0`))?.document?.fileId;
     // Equal evidence retains the complete immutable original, including its old
     // counter. Substituting a new file ID would change both source hashes and
     // Material assets even when all extracted text and effective context agree.
-    const original=source.retention==='reference'?undefined:priorFileId&&isDeepStrictEqual(messageEvidence(JSON.parse(this.archives.read(priorFileId).toString('utf8'))),messageEvidence(message))
-      ?this.archives.get(priorFileId):this.archives.put({name:`gmail-${id}.json`,mimeType:'application/json',bytes:Buffer.from(JSON.stringify(message))});
+    const original=source.retention==='reference'?undefined:priorFileId&&isDeepStrictEqual(messageEvidence(JSON.parse((await this.archives.read(priorFileId)).toString('utf8'))),messageEvidence(message))
+      ?await this.archives.get(priorFileId):await this.archives.put({name:`gmail-${id}.json`,mimeType:'application/json',bytes:Buffer.from(JSON.stringify(message))});
     if(original)for(const item of items)item.document={...item.document,fileId:original.id};
-    for(const item of items){const prior=this.ctx.sources.getItem(this.sourceId,item.externalId);const semantic=(v:SourceItem)=>({title:v.title,text:v.text,layer:v.layer,deleted:v.deleted,document:v.document,uri:v.uri});item.revision=prior&&isDeepStrictEqual(semantic(prior),semantic(item))?prior.revision:hash(`${item.revision}:${prior?.revision??''}`);}
-    const result=await this.ctx.sources.upsertBatch(this.sourceId,items,()=>{this.check();if(!this.ctx.sources.getSource(this.sourceId).enabled)throw new ConnectorError('gmail_source_paused',409);},receipt=>{if(original)this.archives.attach(receipt.id,[original.id]);});
-    // Remove obsolete tail chunks when a provider revision becomes shorter.
-    for(const partId of this.ctx.syncState.partIds(this.sourceId,id)){if(!items.some(i=>i.externalId===partId)){const prior=this.ctx.sources.getItem(this.sourceId,partId)!;const {captureId,sourceId,receivedAt,current,...item}=prior;await this.ctx.sources.upsert(this.sourceId,{...item,text:'',deleted:true,revision:hash(`deleted:${prior.revision}`)});}}
-    this.ctx.syncState.touchMember(this.sourceId,id,epoch);
-    return {imported:result.receipts.filter(r=>!r.duplicate).length,duplicates:result.receipts.filter(r=>r.duplicate).length};
+    for(const item of items){const prior=await this.ctx.sources.getItem(this.sourceId,item.externalId);const semantic=(v:SourceItem)=>({title:v.title,text:v.text,layer:v.layer,deleted:v.deleted,document:v.document,uri:v.uri});item.revision=prior&&isDeepStrictEqual(semantic(prior),semantic(item))?prior.revision:hash(`${item.revision}:${prior?.revision??''}`);}
+    return this.ctx.syncState.publish(async()=>{
+      this.check();
+      const result=await this.ctx.sources.upsertBatch(this.sourceId,items,async ()=>{this.check();if(!(await this.ctx.sources.getSource(this.sourceId)).enabled)throw new ConnectorError('gmail_source_paused',409);},async receipt=>{if(original)await this.archives.attach(receipt.id,[original.id]);});
+      // Remove obsolete tail chunks when a provider revision becomes shorter.
+      for(const partId of await this.ctx.syncState.partIds(this.sourceId,id)){if(!items.some(i=>i.externalId===partId)){const prior=(await this.ctx.sources.getItem(this.sourceId,partId))!;const {captureId,sourceId,receivedAt,current,...item}=prior;await this.ctx.sources.upsert(this.sourceId,{...item,text:'',deleted:true,revision:hash(`deleted:${prior.revision}`)});}}
+      await this.ctx.syncState.touchMember(this.sourceId,id,epoch);
+      this.check();
+      return {imported:result.receipts.filter(r=>!r.duplicate).length,duplicates:result.receipts.filter(r=>r.duplicate).length};
+    });
   }
   sync(){if(this.running)return this.running;this.running=this.serialize(()=>this.performSync()).finally(()=>{this.running=undefined;});return this.running;}
   private async performSync(){
     if(!this.saved.account)throw new ConnectorError('gmail_not_connected',401);
-    if(!this.ctx.sources.getSource(this.sourceId).enabled)return {imported:0,duplicates:0,hasMore:false};
+    if(!(await this.ctx.sources.getSource(this.sourceId)).enabled)return {imported:0,duplicates:0,hasMore:false};
     this.state='syncing';this.code=undefined;let imported=0,duplicates=0;
-    this.ctx.sources.reportStatus(this.sourceId,{state:'syncing'});
+    await this.ctx.sources.reportStatus(this.sourceId,{state:'syncing'});
     try{
       if(!this.saved.historyId&&!this.saved.full){const profile=await this.api<{historyId:string}>('profile');if(!/^\d+$/.test(profile.historyId))throw new ConnectorError('gmail_checkpoint_missing',502);this.saved.full={epoch:randomUUID(),anchor:profile.historyId};await this.file.write(this.saved);}
       if(this.saved.full){
@@ -152,26 +160,26 @@ export class GmailConnector {
         for(const {id}of result.messages??[]){const counts=await this.collect(id,full.epoch);imported+=counts.imported;duplicates+=counts.duplicates;}
         if(result.nextPageToken)full.pageToken=result.nextPageToken;
         else{
-          const stale=this.ctx.syncState.staleMembers(this.sourceId,full.epoch);
+          const stale=await this.ctx.syncState.staleMembers(this.sourceId,full.epoch);
           for(const messageId of stale)await this.removeMessage(messageId);
           this.saved.historyId=full.anchor;delete this.saved.full;
         }
       }else{
         let result:{history?:History[];nextPageToken?:string;historyId?:string};
         try{result=await this.api('history',{startHistoryId:this.saved.historyId!,maxResults:'100',...(this.saved.deltaPage?{pageToken:this.saved.deltaPage}:{})});}
-        catch(error){if(error instanceof ConnectorError&&error.statusCode===404){delete this.saved.historyId;delete this.saved.deltaPage;await this.file.write(this.saved);this.state='idle';this.ctx.sources.reportStatus(this.sourceId,{state:'idle',code:'gmail_history_expired'});return {imported,duplicates,hasMore:true};}throw error;}
+        catch(error){if(error instanceof ConnectorError&&error.statusCode===404){delete this.saved.historyId;delete this.saved.deltaPage;await this.file.write(this.saved);this.state='idle';await this.ctx.sources.reportStatus(this.sourceId,{state:'idle',code:'gmail_history_expired'});return {imported,duplicates,hasMore:true};}throw error;}
         const ids=new Set<string>();for(const h of result.history??[])for(const id of [...(h.messages??[]).map(m=>m.id),...[...(h.messagesAdded??[]),...(h.messagesDeleted??[]),...(h.labelsAdded??[]),...(h.labelsRemoved??[])].map(m=>m.message.id)])ids.add(id);
         if(ids.size>1000)throw new ConnectorError('gmail_history_limit',413);
         for(const id of ids){const counts=await this.collect(id,'incremental');imported+=counts.imported;duplicates+=counts.duplicates;}
         if(result.nextPageToken)this.saved.deltaPage=result.nextPageToken;
         else{if(!result.historyId||!/^\d+$/.test(result.historyId))throw new ConnectorError('gmail_checkpoint_missing',502);this.saved.historyId=result.historyId;delete this.saved.deltaPage;}
       }
-      this.check();await this.file.write(this.saved);this.state='idle';this.lastSyncAt=new Date(this.clock()).toISOString();this.ctx.sources.reportStatus(this.sourceId,{state:'idle',lastSyncAt:this.lastSyncAt});
+      this.check();await this.file.write(this.saved);this.state='idle';this.lastSyncAt=new Date(this.clock()).toISOString();await this.ctx.sources.reportStatus(this.sourceId,{state:'idle',lastSyncAt:this.lastSyncAt});
       return {imported,duplicates,hasMore:Boolean(this.saved.full||this.saved.deltaPage)};
-    }catch(error){this.code=error instanceof ConnectorError?error.code:'gmail_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';this.ctx.sources.reportStatus(this.sourceId,{state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError(this.code,502);}
+    }catch(error){this.code=error instanceof ConnectorError?error.code:'gmail_sync_failed';this.state=error instanceof ConnectorError&&[401,403].includes(error.statusCode)?'permission_required':'error';await this.ctx.sources.reportStatus(this.sourceId,{state:this.state,code:this.code});throw error instanceof ConnectorError?error:new ConnectorError(this.code,502);}
   }
   async disconnect(){this.abort.abort();return this.serializeDisconnect();}
-  private async serializeDisconnect(){await this.sequence.catch(()=>{});this.checkClosed();if(this.saved.account)this.ctx.sources.update(this.sourceId,{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{}};this.abort=new AbortController();this.state='idle';this.code=undefined;return this.status();}
+  private async serializeDisconnect(){await this.sequence.catch(()=>{});this.checkClosed();if(this.saved.account)await this.ctx.sources.update(this.sourceId,{enabled:false});this.pending.clear();await this.file.clear();this.saved={version:1,tokens:{}};this.abort=new AbortController();this.state='idle';this.code=undefined;return this.status();}
   private checkClosed(){if(this.closed)throw new ConnectorError('connector_closed',503);}
   async close(){this.closed=true;this.abort.abort();this.timer?.();this.timer=undefined;this.pending.clear();await this.sequence;await this.file.flush();}
 }
