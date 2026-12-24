@@ -1,3 +1,4 @@
+import {InsightSchedule} from '../src/insight-runs.js';
 import {observeRowWrites} from './fixtures/pg-writer.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
@@ -52,8 +53,7 @@ test('dirty dates bypass the 24h scan gate with debounce and only scan the dirty
   let hasEvidence = false;
   const plannedDates: string[] = [];
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     now: () => now,
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => true,
@@ -102,8 +102,7 @@ test('failed insight steps retry with exponential backoff at most three times an
   let now = Date.parse('2026-12-19T06:00:00.000Z');
   let runs = 0;
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     now: () => now,
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => true,
@@ -169,8 +168,7 @@ test('terminal execution failures schedule their own bounded retries without ano
   const executor = new ExecutionEngine(store);
   let runs = 0;
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => true,
     enabled: false,
@@ -215,8 +213,7 @@ test('month GET is read-only with five analysis states and ensure is idempotent 
   let authorized = true;
   let configured = true;
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured: () => configured,
     isBackgroundAuthorized: () => authorized,
     enabled: false,

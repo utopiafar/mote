@@ -9,7 +9,8 @@ import {EvidenceStore as Store,StoreError} from './evidence-store.js';
 import {safeError} from './diagnostics.js';
 import type {ExecutionEnvelope} from '@mote/shared/execution';
 import {RunExecution,runEnvelope,type RunExecutionOptions,type RunDeadline} from './run-execution.js';
-import type {ExecutionStep} from './execution-engine.js';
+import {readBackgroundModelAuthorized} from './fact-stream.js';
+import type {ExecutionEngine,ExecutionStep} from './execution-engine.js';
 import {lockEvidence} from './pg-evidence.js';
 
 type RunWork=(observe:(event:AgentProgress)=>void,signal:AbortSignal,snapshot:InsightSnapshot)=>Promise<QueryResult>;
@@ -137,4 +138,99 @@ export class InsightRuns {
   resume(){if(this.closed||this.execution.engine.closed)throw new StoreError('Feature is closed',503);this.paused=false;}
   async close(){this.closed=true;this.paused=true;await this.execution.close();}
   async stop(){this.closed=true;this.paused=true;await this.execution.stop();}
+}
+
+type InsightRetry = { now:number; backoff:number; schedule:(stepId:string,at:number)=>void };
+type InsightDay = { pluginId:string; date:string; timeZone:string; inputHash:string };
+
+/** The day receipt, execution identity and retry budget belong to the same
+ * durable run. A losing scan observes the winner before deciding to enqueue. */
+export class InsightSchedule {
+  readonly kind='plugin.insight.analyze';
+  readonly retryLimit=3;
+  readonly #db:Store['db'];
+  constructor(store:Store,readonly executor:ExecutionEngine){this.#db=store.db;}
+
+  authorized(){return readBackgroundModelAuthorized(this.#db);}
+
+  async analyzed(pluginId:string,date:string,hash:string){
+    return Boolean(await this.#db.get(`SELECT FROM plugin_insight_auto_state
+      WHERE plugin_id=$1 AND date=$2 AND input_hash=$3`,[pluginId,date,hash]));
+  }
+
+  async markAnalyzed(pluginId:string,date:string,inputHash:string,now:number){
+    await this.#db.run(`INSERT INTO plugin_insight_auto_state(plugin_id,date,input_hash,analyzed_at)
+      VALUES($1,$2,$3,$4) ON CONFLICT(plugin_id,date) DO UPDATE SET
+      input_hash=excluded.input_hash,analyzed_at=excluded.analyzed_at`,[pluginId,date,inputHash,new Date(now).toISOString()]);
+  }
+
+  async lastScan(pluginId:string){
+    return (await this.#db.get<{last_scan_at:number}>(
+      'SELECT last_scan_at FROM plugin_insight_auto_runs WHERE plugin_id=$1',[pluginId]))?.last_scan_at;
+  }
+
+  async recordScan(pluginId:string,at:number){
+    await this.#db.run(`INSERT INTO plugin_insight_auto_runs(plugin_id,last_scan_at)
+      VALUES($1,$2) ON CONFLICT(plugin_id) DO UPDATE SET
+      last_scan_at=greatest(plugin_insight_auto_runs.last_scan_at,excluded.last_scan_at)`,[pluginId,at]);
+  }
+
+  async reserve(day:InsightDay,today:string,active:()=>boolean,retry:InsightRetry):Promise<'skipped'|'analyzed'|'queued'|'pending'>{
+    const {pluginId,date,inputHash}=day;
+    const digest=createHash('sha256').update(`${pluginId}:${date}:${inputHash}`).digest('hex').slice(0,24);
+    const id='insight-auto:'+digest;
+    return this.#db.transaction(async tx=>{
+      await lockEvidence(tx,['insight:auto:'+id]);
+      if(await this.analyzed(pluginId,date,inputHash))return 'analyzed';
+      const step=await this.executor.get(id);
+      if(!active())return 'skipped';
+      if(step?.state==='waiting'||step?.state==='running')return 'pending';
+      if(!step)await this.executor.enqueue(`insight-auto:${pluginId}:${today}`,this.kind,day,{id});
+      else if(step.state==='superseded'||step.state==='cancelled')await this.executor.retry(id,false);
+      else if(step.state==='failed'){
+        if(!await this.retry(id,retry,true))return 'skipped';
+        await this.executor.retry(id,true);
+      }else return 'skipped';
+      return 'queued';
+    });
+  }
+
+  async defer(id:string,retry:InsightRetry){
+    await this.#db.transaction(async tx=>{
+      await lockEvidence(tx,['insight:auto:'+id]);
+      await this.retry(id,retry,false);
+    });
+  }
+
+  private async retry(id:string,{now,backoff,schedule}:InsightRetry,claim:boolean){
+    const row=await this.#db.get<{retry_count:number;next_retry_at:number}>(
+      'SELECT retry_count,next_retry_at FROM plugin_insight_auto_retries WHERE step_id=$1',[id]);
+    const count=Number(row?.retry_count??0);
+    if(count>=this.retryLimit)return false;
+    if(claim&&row?.next_retry_at&&now>=row.next_retry_at){
+      await this.#db.run('UPDATE plugin_insight_auto_retries SET retry_count=retry_count+1,next_retry_at=0 WHERE step_id=$1',[id]);
+      return true;
+    }
+    const at=row?.next_retry_at||now+backoff*2**count;
+    if(!row?.next_retry_at)await this.#db.run(`INSERT INTO plugin_insight_auto_retries(step_id,retry_count,next_retry_at)
+      VALUES($1,$2,$3) ON CONFLICT(step_id) DO UPDATE SET next_retry_at=excluded.next_retry_at`,[id,count,at]);
+    this.#db.afterCommit(()=>schedule(id,at));
+    return false;
+  }
+
+  async dateStates(pluginId:string,dates:readonly string[]){
+    const states=new Map<string,'pending'|'failed'>();
+    if(!dates.length)return states;
+    const rows=await this.#db.all<{date:string;state:string;exhausted:boolean}>(`
+      SELECT DISTINCT ON (j.input->>'date') j.input->>'date' AS date, j.state,
+        COALESCE(r.retry_count >= $3,false) AS exhausted
+      FROM jobs j LEFT JOIN plugin_insight_auto_retries r ON r.step_id=j.id
+      WHERE j.kind=$4 AND j.input->>'pluginId'=$1 AND j.input->>'date'=ANY($2::text[])
+      ORDER BY j.input->>'date',j.queue_seq DESC`,[pluginId,dates,this.retryLimit,this.kind]);
+    for(const row of rows){
+      if(row.state==='waiting'||row.state==='running')states.set(row.date,'pending');
+      if(row.state==='failed'&&row.exhausted)states.set(row.date,'failed');
+    }
+    return states;
+  }
 }

@@ -1,3 +1,4 @@
+import {InsightSchedule} from '../src/insight-runs.js';
 import {observeRowWrites} from './fixtures/pg-writer.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
@@ -106,8 +107,7 @@ test('mock big-data climate map user journey is read-only, cached, immediately f
   let configured = false;
   let modelCalls = 0;
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured: () => configured,
     isBackgroundAuthorized: () => true,
     enabled: false,
@@ -307,8 +307,7 @@ test('auto analysis reuses the execution plan snapshot instead of gathering the 
   const store = await openTestStore(directory);
   const executor = new ExecutionEngine(store);
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => true,
     enabled: false,

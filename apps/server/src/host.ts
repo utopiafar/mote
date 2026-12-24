@@ -1,3 +1,4 @@
+import {InsightSchedule} from './insight-runs.js';
 import {isAbsentSource} from './sources.js';
 import {canonicalIngestEnvelopeSchema} from '@mote/shared';
 import {assertQueryAuthority,withQueryAuthority} from './query-authority.js';
@@ -1036,8 +1037,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   };
   resources.defer(()=>shutdownVectorWorkerPool());
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
-    db:store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured:()=>agent.configured,
     isBackgroundAuthorized:isBackgroundModelAuthorized,
     enabled:dependencies?.backgroundWorker!==false,

@@ -1,3 +1,4 @@
+import {InsightSchedule} from '../src/insight-runs.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -288,8 +289,7 @@ test('T1-0-04 InsightAutoAnalyzer admit gate and host pluginQueryAutomatic block
   let backgroundOn = false;
   let runAutoDayCalls = 0;
   const analyzer = new InsightAutoAnalyzer({
-    db: isolatedStore.db,
-    executor,
+    schedule:new InsightSchedule(isolatedStore,executor),
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => backgroundOn,
     enabled: false,

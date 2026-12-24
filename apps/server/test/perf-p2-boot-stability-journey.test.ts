@@ -1,3 +1,4 @@
+import {InsightSchedule} from '../src/insight-runs.js';
 import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -91,8 +92,7 @@ test('boot stability: InsightAutoAnalyzer defers notifyEnabled during startup gr
 
   let planCalls = 0;
   const analyzer = new InsightAutoAnalyzer({
-    db: store.db,
-    executor,
+    schedule:new InsightSchedule(store,executor),
     isModelConfigured: () => true,
     isBackgroundAuthorized: () => true,
     enabled: true,

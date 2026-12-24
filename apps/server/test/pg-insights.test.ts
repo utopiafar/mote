@@ -1,3 +1,4 @@
+import {InsightSchedule} from '../src/insight-runs.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -86,7 +87,7 @@ import {InsightAutoAnalyzer} from '../src/plugins/insight-auto-analyzer.js';
 test('parallel automatic scans enqueue once and publish the day hash after a successful lease',async t=>{
   const {store,executor}=await fixture(t);
   let authorized=true,calls=0;
-  const analyzer=new InsightAutoAnalyzer({db:store.db,executor,isModelConfigured:()=>true,
+  const analyzer=new InsightAutoAnalyzer({schedule:new InsightSchedule(store,executor),isModelConfigured:()=>true,
     isBackgroundAuthorized:async()=>{await store.db.get('SELECT 1');return authorized;},enabled:false});
   const pluginId='generated',date='2026-01-15',inputHash='generated-hash';
   const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
@@ -100,7 +101,7 @@ test('parallel automatic scans enqueue once and publish the day hash after a suc
     const rows=await store.db.all<{id:string}>("SELECT id FROM jobs WHERE kind='plugin.insight.analyze'");
     assert.equal(rows.length,1);
     await started.promise;
-    assert.equal((await analyzer.getDateStatesAsync(pluginId,[date])).get(date),'pending');
+    assert.equal((await analyzer.getDateStates(pluginId,[date])).get(date),'pending');
     assert.equal((await store.db.all('SELECT * FROM plugin_insight_auto_state')).length,0);
     release.resolve();
     await executor.drain([rows[0].id]);
