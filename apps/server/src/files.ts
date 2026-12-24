@@ -471,7 +471,9 @@ export class FileStore {
       const retired=!preserveDialogue&&(await retiredConversationRoot(this.store,id))?.file;
       const v=retired?{source_id:retired.sourceId,external_id:retired.externalId}:
         await tx.get<{source_id:string;external_id:string}>(`SELECT source_id,external_id FROM files WHERE id=$1
-        UNION ALL SELECT item_id,revision FROM connector_sync_state WHERE $2 AND kind='source_version' AND content_text=$1 LIMIT 1`,[id,forgetFuture]);
+        UNION ALL SELECT v.item_id,v.revision FROM connector_sync_state v WHERE $2 AND v.kind='source_version' AND v.content_text=$1
+        AND NOT EXISTS(SELECT FROM connector_sync_state f WHERE f.kind='file_forgotten' AND f.item_id=v.item_id AND f.revision=v.revision)
+        LIMIT 1`,[id,forgetFuture]);
       if(!v)throw new StoreError('File not found',404);
       const sourceId=v.source_id,externalId=v.external_id;
       await this.sources.getSource(sourceId,true);
@@ -512,7 +514,7 @@ export class FileStore {
       const expired=await tx.all<{id:string}>("DELETE FROM file_uploads WHERE state='committed' OR expires_at<=now() RETURNING id");
       for(const row of expired)tx.afterCommit(()=>rm(join(this.uploads,row.id),{recursive:true,force:true}));
     });
-    await this.store.assets.sweep();
+    await this.store.collectDeletedEvidence();
   }
   async list(args:Range&{query?:string;mimePrefix?:string}={}){
     const p=new PgParams(),clauses=[this.store.captureScope(args,p).where],signature=fileListSignature(args);

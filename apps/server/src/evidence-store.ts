@@ -742,7 +742,10 @@ export class EvidenceStore {
     if(!row)throw new StoreError('Insight not found',404);
     return insightRecord(row);
   }
-  async collectDeletedEvidence(){await this.assets.sweep();}
+  async collectDeletedEvidence(){
+    if(this.db.inTransaction)throw new StoreError('Evidence collection requires a committed transaction');
+    await this.assets.sweep();
+  }
   sweep(){return this.assets.sweep();}
   imageReference(id:string){
     return this.db.get<{deviceId:string;blobHash:string|null;mime:string}>(`SELECT i.device_id "deviceId",i.asset_hash "blobHash",i.mime

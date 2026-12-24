@@ -30,7 +30,9 @@ export function retainedConversationResult(result:QueryResult):QueryResult {
 }
 
 async function identity(store:EvidenceStore,id:string):Promise<{root:RetiredConversationRoot;expiresAt:Date|null}|undefined> {
- const db=store.db,record=(await store.evidenceMetadata([id]))[0];
+ // Older file revisions can still support saved turns when a newer head
+ // exists. Preserve their scoped identity before the archive is released.
+ const db=store.db,record=(await store.historicalEvidence([id],true))[0];
  const sourceKind=async(sourceId:string|undefined,fallback:string)=>{
   const source=sourceId?await db.get("SELECT kind FROM sources WHERE id=$1 AND config_json->>'id' IS NOT NULL",[sourceId]):undefined;
   return {kind:source?String(source.kind):fallback,registered:Boolean(source)};
