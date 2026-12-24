@@ -386,7 +386,7 @@ export function createAuthorizationPlatform(options:AuthorizationPlatformOptions
     })();return closing;
   }
   return Object.freeze({
-    async prepare(){if(phase!=='created')throw denied('authorization_unavailable',503);try{control=dependencies.vault.authorizationControlForAssembly(dependencies.availableModelConnections);controlPort=authorizationControlPort(control);phase='prepared';}catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Authorization preparation and cleanup failed',{cause:error});}throw error;}},
+    async prepare(){if(phase!=='created')throw denied('authorization_unavailable',503);try{control=dependencies.vault.authorizationControlForAssembly(dependencies.availableModelConnections);await control.view();controlPort=authorizationControlPort(control);phase='prepared';}catch(error){try{await close();}catch(cleanup){throw new AggregateError([error,cleanup],'Authorization preparation and cleanup failed',{cause:error});}throw error;}},
     bindRepositories(value:AuthorizationRepositories){
       if(phase!=='prepared')throw denied('authorization_unavailable',503);
       repositories=value;
