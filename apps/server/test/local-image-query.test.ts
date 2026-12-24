@@ -1,3 +1,5 @@
+import {asyncFind} from '../src/async-collections.js';
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginStorage} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -71,19 +73,20 @@ async function fixture(t:TestContext){
   respond(response,step,await plan(body,step));
  })().catch(error=>{errors.push(error);if(!response.headersSent)response.writeHead(400,{'content-type':'application/json'});response.end(JSON.stringify({error:{message:'Generated provider assertion failed'}}));});});
  await new Promise<void>(resolve=>endpoint.listen(0,'127.0.0.1',resolve));
- const controlStore=new Store(join(directory,'plugin-control')),executor=new ExecutionEngine(controlStore),host=new PluginHost({kind:'central',id:randomUUID()});
+ const controlStore=await openTestStore(join(directory,'plugin-control')),executor=new ExecutionEngine(controlStore),host=new PluginHost({kind:'central',id:randomUUID()});
+ let committed:Awaited<ReturnType<PluginCenter["control"]["observeBuild"]>>|undefined;
  let plugins:PluginCenter|undefined;
  const local=createLocalImageProcessing({
-  desired:()=>plugins?.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.desired,
+  desired:()=>committed?.()?.desired,
   modelStatus:()=>({role:'local-image',state:'ready',version:'generated-image-assets',bytes:1,totalBytes:1,source:'generated',runtimeReady:Boolean(worker)}),
   createWorker:()=>({prepare(){},async start(){worker=await startLocalImageFixtureWorker(images);worker.setFault(fault);},quiesce(){},async stop(){const owned=worker;worker=undefined;await owned?.close();},dispose(){}}),
  });
  const control=createPluginControlPlatform({store:controlStore,executor,host,releases:new GitHubPluginReleases(join(directory,'packages')),controlForScope:testPluginStorage(controlStore).controlForScope},[local.registration]);
  const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-query-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:control.factory});
- plugins=control.assembly;await control.startBuilds();
+ plugins=control.assembly;committed=await plugins.control.observeBuild(LOCAL_IMAGE_PROCESSING_INSTANCE);await control.startBuilds();
  t.after(async()=>{
   try{await node?.app.close();await handle.close('shutdown');}
-  finally{try{await host.close();await executor.close();controlStore.close();endpoint.closeAllConnections();await new Promise<void>(resolve=>endpoint.close(()=>resolve()));}
+  finally{try{await host.close();await executor.close();await controlStore.close();endpoint.closeAllConnections();await new Promise<void>(resolve=>endpoint.close(()=>resolve()));}
    finally{rmSync(directory,{recursive:true,force:true});}}
   assert.deepEqual(errors,[],'provider assertions must not be hidden by query failure handling');
  });
@@ -96,7 +99,7 @@ async function fixture(t:TestContext){
    if(selected){
     const response=await selected.run(async signal=>{
      assert.ok(worker);counts.local++;
-     const record=node!.store.evidence([direct.id])[0],ocr=JSON.parse(String(node!.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='ocr' AND current=1").get(direct.id)!.json)).payload;
+     const record=(await node!.store.evidence([direct.id]))[0],ocr=JSON.parse(String((await node!.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='ocr' AND current=true", [direct.id]))!.json)).payload;
      const request=localImageRequestSchema.parse({version:LOCAL_IMAGE_PROTOCOL.version,operationId:input.traceContext!.operationId,captureId:direct.id,image:pixels,ocr,context:{capturedAt:record.capturedAt,sourceType:record.source,sourceId,sourceRevision:record.provenance?.revision,document:{contentRole:'reference',timeBasis:'unknown'},attributionContext:unknownAttributionContext()}});
      const bytes=Buffer.from(JSON.stringify(request)),raw=await requestLocalJson(worker.url,{method:LOCAL_IMAGE_PROTOCOL.method,headers:{Authorization:'Bearer '+worker.token,'Content-Type':'application/json','Content-Length':String(bytes.length)},body:(async function*(){yield bytes;})(),signal,limit:LOCAL_IMAGE_PROTOCOL.maxResponseBytes,requireOfflineExecution:true});
      return parseLocalImageResponse(raw,request);
@@ -117,7 +120,7 @@ async function fixture(t:TestContext){
  };
  await central.perception.save({revision:central.configService.revision,settings:{...central.perception.settings(),allowQueryImages:true}});
  await authorizeFixtureModels(central);
- central.sources.register({id:sourceId,name:'Generated Ask evidence',kind:'upload',deviceId:'generated-query-device',platform:'import',retention:'archive'});
+ await central.sources.register({id:sourceId,name:'Generated Ask evidence',kind:'upload',deviceId:'generated-query-device',platform:'import',retention:'archive'});
  let serial=0;
  const settle=async()=>{await central.perception.tick();for(let i=0;i<30;i++)if(await central.materialOrganizer.tick(100)===0)return;assert.fail('Material organizer did not settle');};
  const query=async(question:string,next:Plan,extra:Record<string,unknown>={})=>{
@@ -128,8 +131,8 @@ async function fixture(t:TestContext){
  return {node:central,headers,images,local,counts,
   setFault(value?:LocalImageWorkerFault){fault=value;worker?.setFault(value);},
   async enable(enabled:boolean){
-   if(!enabled&&!plugins!.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)){assert.equal(local.selection(),undefined);return;}
-   const receipt=await plugins!.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{operationId:randomUUID(),expectedRevision:plugins!.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)?.revision??plugins!.revision(),selection:enabled?localImageProcessingSelection:null});
+   if(!enabled&&!await plugins!.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE)){assert.equal(local.selection(),undefined);return;}
+   const receipt=await plugins!.selectBuild(LOCAL_IMAGE_PROCESSING_INSTANCE,{operationId:randomUUID(),expectedRevision:(await plugins!.control.build(LOCAL_IMAGE_PROCESSING_INSTANCE))?.revision??await plugins!.revision(),selection:enabled?localImageProcessingSelection:null});
    assert.equal(Boolean(JSON.parse(JSON.stringify(receipt)).desired),enabled);assert.equal(local.port.state().enabled,enabled);
   },
   async upload(image:LocalImageFixture){
@@ -153,7 +156,7 @@ test('local intake on and off preserve model-selected search, original pixels, c
  const runs:{enabled:boolean;result:QueryResult;tools:string[];originalId:string;originalHash:string;cropHash:string;product:unknown;modelRequests:Body[]}[]=[];
  for(const enabled of [true,false]){
   await f.enable(enabled);const captureId=await f.upload(image);
-  const product=f.node.perception.detail(captureId).products.find(product=>product.kind==='understanding');assert.equal(product?.text,image.interpretation.text);
+  const product=(await f.node.perception.detail(captureId)).products.find(product=>product.kind==='understanding');assert.equal(product?.text,image.interpretation.text);
   let id='',hash='',region=image.interpretation.regions![0];
   const cropRegion={x:region.x,y:region.y,width:region.width,height:region.height};
   const {result,requests}=await f.ask('What supports the handoff decision?',(body,step)=>{
@@ -175,11 +178,11 @@ test('local intake on and off preserve model-selected search, original pixels, c
   const followup=await f.ask('Check that same detail once more.',(body,step)=>step===0?{tool:'search_context',args:{query:'rising blue line'}}:step===1?{tool:'evidence',args:{ids:[id]}}:step===2?{tool:'read_image',args:{id,expectedImageSha256:hash,region:cropRegion}}:{answer:`The same exhibit remains available. [${id}]`,citationIds:[id]},{conversationId:result.conversationId});
   assert.equal(followup.result.citations[0].id,id,'toggling the intake plugin does not rewrite the existing image citation');assert.equal(pixelPayloads(followup.requests.at(-1)!).length,1,'a new turn sends its pixels again');
   const tools=requests[0].tools.map(tool=>tool.function.name).sort();assert.ok(tools.includes('read_image'));assert.ok(tools.includes('search_context'));
-  runs.push({enabled,result,tools,originalId:captureId,originalHash:hash,cropHash:sha256(crop),product:JSON.parse(String(f.node.store.db.prepare("SELECT metadata_json AS json FROM item_outputs WHERE item_id=? AND kind='image_product' AND json_extract(metadata_json,'$.kind')='understanding' AND current=1").get(captureId)!.json)),modelRequests:[requests[0],requests[4],requests[5]]});
+  runs.push({enabled,result,tools,originalId:captureId,originalHash:hash,cropHash:sha256(crop),product:JSON.parse(String((await f.node.store.db.get("SELECT metadata_json::text AS json FROM item_outputs WHERE item_id=$1 AND kind='image_product' AND (metadata_json#>>'{kind}')='understanding' AND current=true", [captureId]))!.json)),modelRequests:[requests[0],requests[4],requests[5]]});
   assert.deepEqual(f.node.modelSettings.view(),before);
   // Retire the first generated source before the next arm, so discovery cannot
   // accidentally pass by finding the previous arm's still-readable result.
-  if(enabled)f.node.store.delete(captureId);
+  if(enabled)await f.node.store.delete(captureId);
  }
  assert.deepEqual(f.counts,{local:1,configured:1});assert.deepEqual(runs[0].tools,runs[1].tools);
  assert.equal(runs[0].originalHash,runs[1].originalHash);assert.equal(runs[0].cropHash,runs[1].cropHash);
@@ -195,14 +198,14 @@ test('image source lists, raw-match search and timeline use the same interpretat
   const source=(await reader.sourceItems!({sourceId}) as {items:any[]}).items;
   const search=await reader.search({query:'Generated handoff exhibit'}),timeline=await reader.timeline({source:'file'});
   for(const rows of [source,search,Array.isArray(timeline)?timeline:timeline.items]){
-   const card=rows.find(row=>row.provenance?.externalId===f.node.store.evidence([id])[0].provenance!.externalId);assert.ok(card);
+   const card=await asyncFind(rows,async row=>row.provenance?.externalId===(await f.node.store.evidence([id]))[0].provenance!.externalId);assert.ok(card);
    assert.notEqual(card.id,id,'formal image navigation suppresses the raw file card');
    assert.equal(card.provenance.uri.split('#')[1],understandingEnabled?'image:understanding':'source-metadata');
    assert.doesNotMatch(card.ocrText,/originalImage/,'a locator never replaces the visible item body');
    if(understandingEnabled)assert.equal(JSON.parse(card.ocrText).imageInterpretation,image.interpretation.text);
    else assert.equal(JSON.parse(card.ocrText).captureId,id);
   }
-  f.node.store.delete(id);
+  await f.node.store.delete(id);
  }
 });
 
@@ -249,7 +252,7 @@ test('Ask combines text and attached pixels, retains attachments on follow-up an
 
 test('failed local interpretation still permits the selected Ask model to inspect a directly attached original',async t=>{
  const f=await fixture(t),image=f.images.find(image=>image.id==='empty-ocr')!;await f.enable(true);f.setFault('inference_failed');
- const id=await f.upload(image),detail=f.node.perception.detail(id);
+ const id=await f.upload(image),detail=await f.node.perception.detail(id);
  assert.equal(detail.products.some(product=>product.kind==='understanding'),false);assert.equal(detail.jobs.find(job=>job.name==='understanding')?.error,'image_processing_failed');
  const {result,requests}=await f.ask('Describe the supplied exhibit.',(body,step)=>{
   if(step===0){assert.deepEqual(pixelPayloads(body),[]);return {tool:'read_image',args:{id}};}
