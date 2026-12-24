@@ -4,7 +4,6 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { StatementSync } from 'node:sqlite';
 import Fastify from 'fastify';
 import { FILE_PART_BYTES } from '@mote/shared';
 import { buildApp } from '../src/app.js';
@@ -58,7 +57,7 @@ test('E2E: async multi-part file & archived-file streaming serves exact bytes, s
   // 1. Multi-part archived file (5 MiB = 3 parts of 2 MiB)
   const payload = randomBytes(FILE_PART_BYTES * 2 + 256 * 1024);
   const expectedHash = sha256(payload);
-  const archived = archivedFiles.put({
+  const archived = await archivedFiles.put({
     name: 'generated-large.bin',
     mimeType: 'application/octet-stream',
     bytes: payload,
@@ -76,7 +75,7 @@ test('E2E: async multi-part file & archived-file streaming serves exact bytes, s
   assert.equal(sha256(downloaded), expectedHash);
 
   // 2. Multi-part native file (FileStore) over real HTTP with full & Range 206 reads
-  sources.register({
+  await sources.register({
     id: 'generated-files-src',
     name: 'Generated files',
     kind: 'custom',
@@ -84,7 +83,7 @@ test('E2E: async multi-part file & archived-file streaming serves exact bytes, s
     platform: 'macos',
     retention: 'archive',
   });
-  const begin = files.begin(
+  const begin = await files.begin(
     {
       sourceId: 'generated-files-src',
       relativePath: 'recordings/sample.bin',
@@ -107,7 +106,7 @@ test('E2E: async multi-part file & archived-file streaming serves exact bytes, s
   assert.ok('uploadId' in begin);
   for (let part = 0; part * FILE_PART_BYTES < payload.length; part++) {
     const slice = payload.subarray(part * FILE_PART_BYTES, (part + 1) * FILE_PART_BYTES);
-    files.part(begin.uploadId, part, slice, () => {});
+    await files.part(begin.uploadId, part, slice, () => {});
   }
   const committed = await files.commit(begin.uploadId, () => {});
   const fileId = committed.id;
@@ -131,9 +130,9 @@ test('E2E: async multi-part file & archived-file streaming serves exact bytes, s
   const firstChunk = await iter.next();
   assert.equal(firstChunk.done, false);
   assert.equal(firstChunk.value.length, FILE_PART_BYTES);
-  files.deleteArchive(fileId);
-  await assert.rejects(() => iter.next(), /File not found|404|not found/i);
-  assert.equal(store.db.prepare('SELECT 1 FROM file_versions WHERE capture_id=?').get(fileId), undefined);
+  await files.deleteArchive(fileId);
+  await assert.rejects(() => iter.next(), {statusCode:404,message:"Original unavailable"});
+  assert.equal(await store.db.get('SELECT 1 FROM files WHERE id=$1', [fileId]), undefined);
 });
 
 test('E2E: SWR caches /api/storage-statistics and /api/model-settings/codex-models with explicit refresh bypass', async t => {
@@ -226,7 +225,7 @@ test('E2E: GET /api/nav-state caches ideas.count() across unchanged polls and in
     durationMs: 0,
     ocrText: 'Generated explicit action note for ideas badge test.',
   });
-  const card = featureServices.assistantCards.publish(
+  const card = await featureServices.assistantCards.publish(
     {
       id: randomUUID(),
       kind: 'suggestion',
@@ -249,22 +248,12 @@ test('E2E: GET /api/nav-state caches ideas.count() across unchanged polls and in
   assert.equal(first.json().badges.ideas, 1);
   const firstEtag = first.headers.etag;
 
-  // Spy on SQLite prepares: unchanged second poll must NOT re-scan assistant_card_versions
+  // Count actual PostgreSQL queries, including calls on cache hits.
   const sqls: string[] = [];
-  const originalPrepare = store.db.prepare.bind(store.db);
-  (store.db as unknown as { prepare: (sql: string) => StatementSync }).prepare = (sql: string) => {
-    const stmt = originalPrepare(sql);
-    for (const m of ['get', 'all'] as const) {
-      const orig = stmt[m].bind(stmt) as (...args: unknown[]) => unknown;
-      (stmt as unknown as Record<string, unknown>)[m] = (...args: unknown[]) => {
-        sqls.push(sql);
-        return orig(...args);
-      };
-    }
-    return stmt;
-  };
-  t.after(() => {
-    (store.db as unknown as { prepare: typeof originalPrepare }).prepare = originalPrepare;
+  const query = store.db.query.bind(store.db);
+  t.mock.method(store.db, 'query', (...args: Parameters<typeof query>) => {
+    sqls.push(args[0]);
+    return query(...args);
   });
 
   const second = await app.inject({
@@ -280,7 +269,7 @@ test('E2E: GET /api/nav-state caches ideas.count() across unchanged polls and in
 
   // Snooze the card for 150ms -> DB write immediately invalidates cache (ideas drops to 0)
   const untilIso = new Date(Date.now() + 150).toISOString();
-  featureServices.assistantCards.feedback(
+  await featureServices.assistantCards.feedback(
     card.id,
     { action: 'later', until: untilIso, expectedRevision: card.revision },
     { kind: 'all' },
