@@ -86,6 +86,9 @@ export function createImportServices(dependencies:ImportServicesDependencies,imp
           if(!modelAuthorization.ownerIntent(step.operationId))return;
           if(!await modelAuthorization.stepAuthority(step.id))await modelAuthorization.bindCurrentStep(step);
           else if(ownerRetry)await modelAuthorization.renewOwnerRetryAuthority(step);
+          await store.db.run(`UPDATE jobs SET payload_json=coalesce(payload_json,'{}'::jsonb)
+            ||jsonb_build_object('ownerOperationId',operation_id) WHERE id=$1 AND operation_id=$2 AND kind=$3`,
+            [step.id,step.operationId,step.kind]);
         },
         prepare:dependencies.prepareImport??(input=>importHost.prepare(input)),
         onImported:async()=>({}),

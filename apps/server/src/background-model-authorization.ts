@@ -256,8 +256,14 @@ export class BackgroundModelAuthorization {
     if(step.operationId.startsWith('query:')){
       return {id:'owner-query:'+step.operationId.slice('query:'.length),kind:'manual',roots:[step.operationId],connections:this.available()};
     }
-    if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&step.operationId.startsWith('import:')){
-      return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
+    if(step.kind==='imports.prepare'||step.kind==='imports.commit'){
+      // An import row is created before the owner starts the phase. Only
+      // recover a grant recorded for this exact operation and generation.
+      if(typeof input.jobId!=='string'||step.operationId!=='import:'+input.jobId||step.kind!=='imports.'+input.phase)return;
+      const grant=await this.store.db.get(`SELECT FROM jobs WHERE id=$1 AND operation_id=$2 AND kind=$3 AND active
+        AND payload_json->>'ownerOperationId'=operation_id`,[step.id,step.operationId,step.kind]);
+      if(grant)return {id:'owner-step:'+step.operationId,kind:'manual',roots:[step.operationId],connections:this.available()};
+      return;
     }
     if((await this.state()).automaticStepIds?.includes(step.id)){
       return {id:'automatic-step:'+step.id,kind:'automatic',purpose:'working',roots:[],sourceIds:new Set()};
@@ -478,6 +484,7 @@ export class BackgroundModelAuthorization {
   async captureStep(step:ExecutionStep){
     const id=this.currentId;
     if(!id)return;
+    if((step.kind==='imports.prepare'||step.kind==='imports.commit')&&!this.ownerIntent(step.operationId))return;
     this.bindStep(step.id,id);
     if(!this.store.db.inTransaction)return;
     const work=this.store.db.cached(this.works,id);
