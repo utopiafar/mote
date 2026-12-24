@@ -1,3 +1,4 @@
+import {cp,mkdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {join, resolve} from 'node:path';
@@ -123,6 +124,24 @@ export async function openTestStore(directory: string, options: Parameters<typeo
   const store = await EvidenceStore.open(resolve(directory), {...options, databaseUrl: await testDatabaseUrl(directory)});
   stores.add(store);
   return store;
+}
+
+// A server-level round trip between independent test databases. Only the
+// generated immutable chunks accompany the native dump. CLI manifest and
+// archive validation are separate integration tests.
+export async function dumpTestStore(directory:string,snapshot:string) {
+  const pg=new ManagedPostgresRuntime({dataDir:directory,databaseUrl:await testDatabaseUrl(directory)});
+  await mkdir(snapshot,{mode:0o700});
+  await pg.dumpDatabase(join(snapshot,'database.dump'));
+  await cp(join(directory,'files','objects'),join(snapshot,'objects'),{recursive:true});
+}
+
+export async function restoreTestStore(snapshot:string,directory:string) {
+  const pg=new ManagedPostgresRuntime({dataDir:directory,databaseUrl:await testDatabaseUrl(directory)});
+  await mkdir(join(directory,'files'),{recursive:true,mode:0o700});
+  await cp(join(snapshot,'objects'),join(directory,'files','objects'),{recursive:true});
+  await pg.restoreDatabase(join(snapshot,'database.dump'));
+  return openTestStore(directory);
 }
 
 // Start installer probes from template0. Regular fixtures clone the installed epoch.

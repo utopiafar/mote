@@ -83,7 +83,11 @@ export class ImportStore {
   private registerHandlers(){
     for(const phase of ['prepare','commit'] as const)this.unregister.push(this.executor.register({kind:`imports.${phase}`,pool:`imports.${phase}`,concurrency:()=>1,policy:EXECUTION_POLICIES.orchestration,maxAttempts:1,validate:async step=>{
       const row=await this.store.db.get('SELECT value AS json FROM runtime_state WHERE key=$1',[importJobKey(String(step.input.jobId))]) as {json:string}|undefined;
-      return Boolean(!this.closed&&row&&step.input.phase===phase&&step.id===this.phaseId(JSON.parse(row.json) as InternalJob,phase));
+      if(this.closed||!row||step.input.phase!==phase)return false;
+      const job=JSON.parse(row.json) as InternalJob;
+      // The shared executor can poll while restore rebases a copied job.
+      // A phase from the old directory must never reopen that workspace.
+      return job.workspace===join(this.directory,job.id)&&step.id===this.phaseId(job,phase);
     },execute:async(step,signal,grant)=>{
       const result=phase==='prepare'?await this.prepareNow(String(step.input.jobId),grant,signal):await this.confirmNow(String(step.input.jobId),grant,signal);
       if(['failed','unsupported','needs_configuration'].includes(result.status))throw new ExecutionFailure(result.status==='needs_configuration'?'blocked':'permanent',result.status==='needs_configuration'?'model_unconfigured':result.status==='unsupported'?'unsupported_format':'import_failed');return result;
@@ -548,7 +552,7 @@ export class ImportStore {
   }
   private async projectPhase(step:ExecutionStep){
     const id=String(step.input.jobId),job=await this.load(id);job.operationId=`import:${id}`;
-    if(step.id!==this.phaseId(job,step.input.phase as 'prepare'|'commit')){
+    if(job.workspace!==join(this.directory,id)||step.id!==this.phaseId(job,step.input.phase as 'prepare'|'commit')){
       // A late projection from an obsolete preview cannot overwrite its successor.
       this.notifySettled(step);
       return;

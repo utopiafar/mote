@@ -379,6 +379,20 @@ export class ManagedPostgresRuntime {
     await run(this.binaries.pgRestore, [
       ...args, '--no-password', '--clean', '--if-exists', '--no-owner', '--no-privileges', '--single-transaction', resolve(dumpFile),
     ], {env});
+    // A restored database has no live owners for the original cluster's
+    // execution fences. Expire the claims, leaving retry accounting and
+    // projections to normal scheduler recovery. Never do this on pool open.
+    await withClient(this.poolConfig, async client => {
+      await client.query(`DO $$ BEGIN
+        IF to_regclass('runtime_state') IS NULL THEN RETURN; END IF;
+        IF NOT EXISTS (SELECT FROM runtime_state WHERE key='backend_epoch' AND value='8') THEN RETURN; END IF;
+        UPDATE jobs SET lease_until=0,fence=NULL WHERE state='running';
+        UPDATE pipeline_work_queue SET
+          revision=CASE WHEN revision='running' THEN 'waiting' ELSE revision END,
+          content_text=CASE WHEN content_text='running' THEN 'waiting' ELSE content_text END
+          WHERE kind='file_job' AND (revision='running' OR content_text='running');
+      END $$`);
+    });
   }
 }
 
