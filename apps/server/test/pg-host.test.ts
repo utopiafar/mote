@@ -5,6 +5,7 @@ import test from 'node:test';
 import Fastify from 'fastify';
 import {createTestScope} from './fixtures/plugin-scope.js';
 import {EvidenceStore} from '../src/evidence-store.js';
+import {IngressService} from '../src/ingress.js';
 import {MaterialStore} from '../src/materials.js';
 import {FileStore} from '../src/files.js';
 import {SourceStore} from '../src/sources.js';
@@ -32,17 +33,18 @@ async function activate(t:import('node:test').TestContext){
   await vault.prepare();
   const sources=new SourceStore(store),files=new FileStore(store,sources),materials=new MaterialStore(store);
   close.push(()=>files.close());
-  const auth=createAuthorizationPlatform({ownerToken:randomUUID()},{vault,availableModelConnections:()=>[]});
+  const ownerToken=randomUUID();
+  const auth=createAuthorizationPlatform({ownerToken},{vault,availableModelConnections:()=>[]});
   close.push(auth.close);
   await auth.prepare();
-  auth.bindRepositories({sources,files,materials});
+  auth.bindRepositories({sources,files,materials,ingress:new IngressService(store,sources,files)});
   await auth.start();
   const {modelAuthorization}=auth.trusted();
   const execution=createExecutionPlatform({vault,modelAuthorization,settings:{execution:()=>executionSettingsSchema.parse({})}});
   close.push(execution.close);
   await execution.prepare();
   execution.start();
-  return {vault,store,sources,files,modelAuthorization,execution,close};
+  return {vault,store,sources,files,modelAuthorization,execution,close,auth,ownerToken};
 }
 
 test('trusted host scope awaits grant and handler commits before returning a serializable execution receipt',async t=>{
@@ -114,4 +116,31 @@ test('Fastify import and owner routes share real PostgreSQL vault, authorization
   assert.equal((await app.inject({method:'GET',url:'/api/imports/'+requestId})).json().status,'completed');
   const next=await services.imports.create({processing:'automatic',files:[{name:'second.txt',dataBase64:Buffer.from('Generated reactivation').toString('base64')}]});
   assert.equal((await services.imports.prepare(next.id)).status,'completed');
+});
+
+test('host source admission rechecks pause and request lifetime when a write resumes',async t=>{
+  const {auth,sources,ownerToken}=await activate(t);
+  const sourceId='generated';
+  await sources.register({id:sourceId,name:'Generated',deviceId:'device',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  const item={externalId:'ref',revision:'1',observedAt:'2026-09-16T00:00:00Z',kind:'message',layer:'original',text:'Generated original'};
+  const bind=()=>auth.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:sourceId}});
+  const request=bind();
+  const result=await auth.withSource(request,sourceId,item,()=>auth.sourceIntake.sourceItem(sourceId,item,auth.commits.capture()));
+  assert.equal(result.duplicate,false);
+  const next={...item,revision:'2',text:'Generated update'};
+  const paused=auth.withSource(request,sourceId,next,async()=>{
+    const permit=auth.commits.capture();
+    await sources.update(sourceId,{enabled:false});
+    return auth.sourceIntake.sourceItem(sourceId,next,permit);
+  });
+  await assert.rejects(paused);
+  assert.equal(await sources.getItem(sourceId,item.externalId),undefined);
+  await sources.update(sourceId,{enabled:true});
+  assert.equal((await sources.getItem(sourceId,item.externalId))?.captureId,result.id);
+  await assert.rejects(auth.withSource(request,sourceId,next,async()=>{
+    const permit=auth.commits.capture();
+    auth.releaseRequest(request);
+    return auth.sourceIntake.sourceItem(sourceId,next,permit);
+  }));
+  assert.equal((await sources.getItem(sourceId,item.externalId))?.captureId,result.id);
 });

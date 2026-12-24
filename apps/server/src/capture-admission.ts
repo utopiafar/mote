@@ -13,11 +13,11 @@ export function assertExternalCaptures(inputs:CaptureInput[],owner=false){
 }
 
 /** Reference declarations never authorize a device to attach another device's bytes. */
-export function assertCaptureAttachments(inputs:CaptureInput[],files:FileStore,credential?:ConnectionCredential){
+export async function assertCaptureAttachments(inputs:CaptureInput[],files:FileStore,credential?:ConnectionCredential){
  for(const input of inputs)for(const id of input.metadata?.attachments??[]){
-  const attachment=files.detail(id);
+  const attachment=await files.detail(id);
   if(credential?.scope==='collector'){
-    const source=files.sources.getSource(attachment.sourceId);
+    const source=await files.sources.getSource(attachment.sourceId);
     if(source.deviceId!==credential.deviceId||source.platform!==(credential.platform==='other'?'import':credential.platform)||!collectorAllowsSource(credential,source.id))throw new StoreError('Attachment outside collector scope',403);
   }
  }

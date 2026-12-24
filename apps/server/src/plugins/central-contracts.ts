@@ -57,7 +57,7 @@ export interface CommitAuthorization {
    * revalidate the admitted domain grant/fence in trusted context. Writers must also keep
    * resource/action/owner checks against the actual write input in that same transaction;
    * reference validity is not their substitute. Never invoke a consumer-carried validator. */
-  assertCurrent(authority: CommitAuthority): void;
+  assertCurrent(authority: CommitAuthority): Promise<void>;
 }
 
 /** The vault owns SQLite/locks. Repository implementations close over their private SQL;
@@ -83,7 +83,7 @@ export interface RequestAuthority extends CommitAuthority { readonly [requestAut
 export interface RequestAuthorization {
   authenticate(authorization: string | undefined): RequestAuthority | undefined;
   assertCurrent(authority: RequestAuthority): void;
-  assertCapture(authority: RequestAuthority, input: CaptureInput): void;
+  assertCapture(authority: RequestAuthority, input: CaptureInput): Promise<void>;
   assertOwnSource(authority: RequestAuthority, sourceId: string): void;
   assertOwnDevice(authority: RequestAuthority, input: {deviceId: string}): void;
   /** Existing collector platform identity check; this does not admit a write. */
