@@ -17,6 +17,8 @@ connect through the disposable cluster's Unix socket.
 | WAL descriptor lifetime, busy errors and competing writers | [pg-process-locks](pg-process-locks.test.ts) uses a child process and `FOR UPDATE NOWAIT`. The row remains locked across a second pool's open and close, then becomes writable after rollback. [Task revisions](task-records.test.ts) also probe advisory lock ownership. |
 | Savepoints, abort triggers and a full disk | [Generated write failures](fixtures/pg-writer.ts) exercise real transactions. [pg-foundation](pg-foundation.test.ts) checks SQLSTATE 53100 and [Memory cancellation](memory-background-state.test.ts) forces a serialization retry after earlier writes. |
 | Schema pragmas, authorizer refusal and installation retries | [Catalog checks](helpers/pg-catalog.ts) compare installed definitions and constraints, reject a selected index with SQLSTATE 42501, and check rollback, outer transaction survival and idempotent retry. [Schema fingerprint](schema-fingerprint.test.ts) guards owner data. |
+| Ordered installer lists and owner dependency checks | [Schema installation](schema-installation.test.ts) races first opens, checks the complete catalog, validates every constraint and compares exact projection seeds. [Memory installation](memory-search-schema.test.ts) rejects incompatible upstream storage, repeats late failures with and without retained receipts, and covers outer transactions. |
+| SQLite workers, thread IDs and queue overflow | [Concurrent scans](perf-p2-worker-isolation-journey.test.ts) use PostgreSQL backend PIDs, preserve the 40 ms p95 and 150 ms maximum HTTP budgets and check request context, abort, timeout and backend replacement. [Pool saturation](perf-worker-thread-isolation-sync.test.ts) exercises a real single-session pool, bounded waits and shutdown. |
 | FTS triggers, token maps, rebuilds, WAL checkpoint tuning and poller change counts | [PR-3](pr3-postgres-indexes-and-pollers.test.ts) checks insert, replacement, deletion, native GIN reinstall, flushed commits and idle pollers. A row trigger with a nontransactional sequence detects even rolled-back writes across backends. [HTTP import](pg-import-http.test.ts) covers failure, retry and restart. |
 | Query-plan scans, affinity, covering indexes and temporary sorts | [Query journeys](query-indexes-e2e.test.ts) and [PR-3](pr3-postgres-indexes-and-pollers.test.ts) run planner-selected `EXPLAIN (ANALYZE, BUFFERS)` on generated history. Ordered reads reject extra sorts. Covering probes freeze visibility and require zero heap fetches. |
 | Read-only probes and statement counts | [Read hygiene](read-path-hygiene.test.ts) checks physical writes. [Query journeys](query-indexes-e2e.test.ts) count pool and transaction calls, including named statements. [Memory polling](memory-background-state.test.ts) compares tuple versions and values. |
@@ -30,11 +32,20 @@ and [configuration](config-ssot-and-cli.test.ts) use generated legacy inputs to
 exercise refusal without adoption. SQLite inputs in the OpenCode tests model
 the external source format. All server writes use PostgreSQL.
 
+[Single-memory reads](memory-read-snapshot.test.ts) require key predicates on
+every captured body read and check statement growth from 2,500 to 10,000
+records. [Daily projections](perf-p2-materialized-daily-journey.test.ts) compare
+visible records and require indexed time and publication-state predicates.
+
 Memory fixtures publish originals and select the material's actual evidence
 IDs through [the normal admission path](fixtures/memory-source.ts). Deletion,
-privacy and revision tests retain the original IDs separately. A paused
-source retains its grant while new processing waits for resume. Owner archive
-visibility and model authorization are checked independently.
+privacy and revision tests retain the original IDs separately. The
+[paused-source case](automatic-memory-recipes.test.ts) preserves an existing
+intake grant, requires zero jobs while paused and verifies exactly one replay
+on resume. [Ideas](perf-ideas-owner-questions.test.ts) checks that a newly
+excluded quote disappears from the badge even when a peer changes privacy
+after the cache is warm. Owner archive visibility and model authorization
+are checked independently.
 
 ## Running the tests
 
