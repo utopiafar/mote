@@ -243,7 +243,8 @@ export class DeletionService {
         JOIN items i ON i.id=peer.item_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded
         WHERE gone.kind='mo_input' AND gone.item_id=ANY($1) AND peer.item_id<>ALL($1)
         GROUP BY peer.revision,peer.content_text`,[all]);
-      await tx.run('DELETE FROM pipeline_work_queue WHERE item_id=ANY($1)',[all]);
+      await tx.run(`DELETE FROM pipeline_work_queue WHERE item_id=ANY($1)
+        OR (kind='material_index_request' AND item_id=ANY($2))`,[all,materialIds]);
       if(regroup.length)await writeChanges(tx,[...new Set(regroup.map(row=>row.id))],'upsert');
       await tx.run("DELETE FROM runtime_state WHERE key=ANY($1)",[ids.map(id=>'mobile-layout:'+id)]);
       await tx.run("UPDATE memory_input_authorizations SET authorized=false,revoked_at=now() WHERE capture_id=ANY($1)",[ids]);

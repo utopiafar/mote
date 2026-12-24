@@ -649,9 +649,13 @@ export class MaterialStore {
       const prior=await db.get("SELECT revision,current AS enabled,CAST((metadata_json->>'generation') AS INTEGER) AS generation FROM pipeline_work_queue WHERE id=$1 AND kind='material_index_request'",[`mat_idx:${id}`]);
       if(prior&&prior.revision===row.revision&&Boolean(prior.enabled)===enabled){return;}
       await db.run("DELETE FROM material_state WHERE id=$1 AND kind='material_searchable'",[`mat_srch:${id}`]);
+      // Forgetting removes the pending grant but execution history can
+      // outlive it. A later publication must own a fresh generation.
+      const generation=Number(prior?.generation??(await tx.get(`SELECT max((input->>'generation')::int) AS last
+        FROM jobs WHERE operation_id=$1 AND kind='material.index'`,['material-index:'+id]))?.last??0)+1;
       const nowIso=new Date().toISOString();
       await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'material_index_request',$3,$4,$5,$6,$7,$8)
-        ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,current=excluded.current,content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,[`mat_idx:${id}`,id,row.revision,enabled?'pending':'disabled',JSON.stringify({generation:Number(prior?.generation??0)+1,error:null}),enabled,nowIso,nowIso]);
+        ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,current=excluded.current,content_text=excluded.content_text,metadata_json=excluded.metadata_json,updated_at=excluded.updated_at`,[`mat_idx:${id}`,id,row.revision,enabled?'pending':'disabled',JSON.stringify({generation,error:null}),enabled,nowIso,nowIso]);
 
     });
   }
