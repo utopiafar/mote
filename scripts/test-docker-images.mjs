@@ -93,8 +93,31 @@ import {cliReleases,managedCliBinary} from './apps/server/dist/connectors/cli-ru
 import * as agent from '@mote/agent';import {bundledSkills} from './packages/agent/dist/skills.js';
 assert.equal(typeof agent.createImportAgent,'function');assert.equal(typeof agent.createOfficialAgent,'function');
 for(const id of ['document-import','memory-extraction','coding-memory'])assert.ok(bundledSkills.some(skill=>skill.id===id&&skill.content.length));
-const require=createRequire(import.meta.url),Database=require('better-sqlite3'),db=new Database(':memory:');
-try{db.exec('create table proof(value text)');db.prepare('insert into proof values(?)').run('generated');assert.equal(db.prepare('select value from proof').get().value,'generated');}finally{db.close();}
+import {ManagedPostgresRuntime} from './apps/server/dist/pg-runtime.js';
+import {PgDatabase} from './apps/server/dist/pg-database.js';
+const require=createRequire(import.meta.url);
+const dataDir=mkdtempSync(join(tmpdir(),'mote-image-postgres-'));
+const runtime=new ManagedPostgresRuntime({dataDir,databaseUrl:''});
+try{
+  for(const fresh of [true,false]){
+    await runtime.start();
+    assert.equal(runtime.hasPgVector,true);
+    const db=new PgDatabase(runtime.poolConfig);
+    try{
+      if(fresh){
+        await db.exec('CREATE TABLE proof(value text)');
+        await db.run('INSERT INTO proof VALUES($1)',['generated']);
+      }
+      assert.equal((await db.get('SELECT value FROM proof')).value,'generated');
+    }finally{await db.close();}
+    if(fresh){
+      const dump=join(dataDir,'database.dump');
+      await runtime.dumpDatabase(dump);
+      assert.equal(spawnSync(runtime.binaries.pgRestore,['--list',dump]).status,0);
+    }
+    await runtime.stop();
+  }
+}finally{await runtime.stop();rmSync(dataDir,{recursive:true,force:true});}
 await new Promise((resolve,reject)=>{const shell=require('node-pty').spawn('/bin/bash',['--noprofile','--norc','-c','printf generated-pty'],{cwd:'/tmp',env:{PATH:'/usr/bin:/bin',HOME:'/tmp'}});let text='';const timer=setTimeout(()=>{shell.kill();reject(Error('PTY did not finish'));},5000);shell.onData(value=>text+=value);shell.onExit(({exitCode})=>{clearTimeout(timer);try{assert.equal(exitCode,0);assert.match(text,/generated-pty/);resolve();}catch(error){reject(error);}});});
 const root=mkdtempSync(join(tmpdir(),'mote-o1-runtime-'));
 try{const file='generated.yaml';writeFileSync(join(root,file),'text: generated parser evidence\\n');
@@ -128,7 +151,7 @@ try{
   const id=await docker(['image','inspect','--format','{{.Id}}',image]);
   progress(`Consuming local image ${id}`);
   const officialPlugins=JSON.parse(await docker(['run','--rm','--pull','never','--network','none','--entrypoint','node',image,'--input-type=module','-e',runtimeProof]));
-  progress('Actual Agent/import/SQLite/PTY and optional CLI boundaries passed without a network');
+  progress('Actual Agent/import/PostgreSQL restart and dump/PTY and optional CLI boundaries passed without a network');
   progress(`Found manifests and loaded entrypoints for ${officialPlugins.length} public official plugins without a network`);
   if(variant==='full'){
     const offline=['--env','HF_HUB_OFFLINE=1','--env','TRANSFORMERS_OFFLINE=1','--env','HF_HUB_DISABLE_TELEMETRY=1','--env','PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True'];
