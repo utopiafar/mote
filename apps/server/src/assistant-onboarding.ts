@@ -158,7 +158,7 @@ export class AssistantOnboarding {
   return {jobs,job:jobs.at(-1),ownerQuestions,contextQuestions,complete,reviewed};
  }
  private async assertActive(id:string){if(this.closed||!['waiting','running'].includes((await this.task(id)).state))throw new StoreError('Onboarding is no longer active',409);}
- private async view(item:Item,scope:QueryScope,selectionScope:QueryScope){
+ private async view(item:Item,scope:QueryScope,selectionScope:QueryScope,retry=true):Promise<Awaited<ReturnType<AssistantUnderstandingReader['read']>>>{
   const material=await this.materials.get(item.material_id);
   const task=await this.tasks.get(item.selection_id);let selection:Selection;
   try{selection=await this.tasks.input<Selection>(task.id,task.revision,this.assertCurrent);}
@@ -175,8 +175,16 @@ export class AssistantOnboarding {
    selection={pin};
   }
   if(!material||!await this.reader.materialSourceCurrent(selection.pin,material.id))throw new StoreError('Selected original changed',409);
-  const view=await this.understanding.read({ref:material.ref,scope:selectionScope,limit:1});
-  return scope===selectionScope?view:await this.understanding.read({ref:material.ref,scope,limit:1});
+  try{
+   const view=await this.understanding.read({ref:material.ref,scope:selectionScope,limit:1});
+   return scope===selectionScope?view:await this.understanding.read({ref:material.ref,scope,limit:1});
+  }catch(error){
+   // Extraction can replace a pending revision between resolving the source
+   // pin and loading its view. Recheck the original pin and both scopes.
+   if(retry&&error instanceof StoreError&&error.statusCode===404&&(await this.materials.get(item.material_id))?.ref!==material.ref)
+    return this.view(item,scope,selectionScope,false);
+   throw error;
+  }
  }
  async start(raw:unknown,commandId:string=randomUUID()):Promise<OnboardingStartResult>{
   if(this.closed||!this.outputs)throw new StoreError('Onboarding is unavailable',503);
@@ -233,6 +241,10 @@ export class AssistantOnboarding {
     const nowIso=new Date().toISOString();
     const row:Omit<Item,'source_id'>={onboarding_id:task.id,position,material_id:value.material.id,selection_id:selection.id,memory_job_id:null,processing_ref:null,followup_id:null,completed_ref:null,error_code:null};
     await this.store.db.run("INSERT INTO assistant_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'assistant_onboarding_item',$3,$4,$5,true,$6,$7)",[`aoi:${task.id}:${position}`,task.id,String(position),value.material.id,JSON.stringify(row),nowIso,nowIso]);
+   }
+   if(!selections.length&&!skippedSources.length){
+    const counts:OnboardingCounts={sources:0,materials:0,memories:0,ideas:0,feed:0};
+    return await this.tasks.saveResult(task.id,task.revision,{counts},deps([]),this.assertCurrent);
    }
    return await this.tasks.setState(task.id,task.revision,'running');
   });
