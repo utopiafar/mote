@@ -22,7 +22,7 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal((await app.inject({url:'/api/export'})).statusCode,401);
   const scope={kind:'all'};
   for(const url of [
-    '/api/materials','/api/materials/status','/api/library/descriptor','/api/library/catalog','/api/library/browse','/api/hotwords','/api/audio-auxiliary-asr','/api/audio-refinement/settings','/api/context-trees','/api/context-trees/topics/nodes/personal','/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
+    '/api/status','/api/materials','/api/materials/status','/api/library/descriptor','/api/library/catalog','/api/library/browse','/api/hotwords','/api/audio-auxiliary-asr','/api/audio-refinement/settings','/api/context-trees','/api/context-trees/topics/nodes/personal','/api/memory-settings','/api/memory-jobs','/api/memories','/api/operations','/api/todos','/api/imports','/api/model-authorization','/api/export','/api/owner-identity',
     '/api/owner-identity/reprocess-candidates','/api/nav-state',
     '/api/assistant/ideas?'+new URLSearchParams({scope:JSON.stringify(scope)}),
     '/api/assistant/goals?'+new URLSearchParams({group:'matter',scope:JSON.stringify(scope)}),
@@ -63,6 +63,11 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.equal(layers.statusCode,200,layers.body);
   assert.equal(layers.json().memories,0);
   const sourceUrl='/api/sources/'+source.id;
+  const annotationPath='/api/annotations/source/'+source.id;
+  const annotation=await app.inject({method:'PUT',url:annotationPath,headers,payload:{note:'Generated note',reprocessExisting:true}});
+  assert.equal(annotation.statusCode,200,annotation.body);
+  assert.equal(annotation.json().annotation.note,'Generated note');
+  assert.equal((await app.inject({url:annotationPath,headers})).json().note,'Generated note');
   const item={externalId:'record',revision:'1',observedAt:'2026-09-16T00:00:00Z',kind:'message',layer:'original',text:'generated body'};
   const put=()=>app.inject({url:sourceUrl+'/items',method:'PUT',headers,payload:item});
   const savedItem=await put();
@@ -152,6 +157,12 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
   assert.doesNotMatch(revoked.body,/AAAAAA/);
   store.archive.get=get;
   await setAgentView(app,headers);
+  const itemAnnotation=await app.inject({method:'PUT',url:'/api/annotations/item/'+captureId,headers,payload:{note:'Generated item note'}});
+  assert.equal(itemAnnotation.statusCode,200,itemAnnotation.body);
+  assert.equal(itemAnnotation.json().reprocessedJobIds.length,1);
+  const replay=await app.inject({method:'PUT',url:'/api/annotations/item/'+captureId,headers,payload:{note:'Generated item note'}});
+  assert.equal(replay.statusCode,200,replay.body);
+  assert.deepEqual(replay.json().reprocessedJobIds,[]);
   const retry=await app.inject({method:'POST',url:'/api/memory-jobs/retry-failed',headers,payload:{limit:3}});
   assert.equal(retry.statusCode,202,retry.body);
   assert.deepEqual(retry.json(),{retried:0,skipped:0,jobIds:[],skippedReasons:{}});

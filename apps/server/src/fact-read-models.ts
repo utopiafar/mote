@@ -18,7 +18,7 @@ export type FactReadStore=Pick<Store,'db'|'currentEvidenceIds'|'evidence'>;
 /** Host-owned scope. `sourceIds` is the live read grant, never a model argument. */
 export interface FactReadOptions{
   readonly sourceIds?:readonly string[];
-  readonly getExcludedSourceIds?:()=>readonly string[];
+  readonly getExcludedSourceIds?:()=>readonly string[] | Promise<readonly string[]>;
 }
 
 interface FactWindow{

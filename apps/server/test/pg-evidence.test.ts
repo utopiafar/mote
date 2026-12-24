@@ -393,7 +393,7 @@ test('PG fact windows combine canonical and capture evidence, honor device grant
 
 test('Cordis context reads enforce source exclusions through versioned card and memory lineage',async t=>{
   const {store}=await fixture(t),db=store.db,n=note(),excluded:string[]=[];
-  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'},getExcludedSourceIds=()=>excluded;
+  const range={after:'2026-09-20T00:00:00Z',before:'2026-09-21T00:00:00Z'},getExcludedSourceIds=async()=>{await db.get('SELECT 1');return excluded;};
   const port=createMoteContextPort({db,facts:new FactStreamReader(store),getExcludedSourceIds});
   assert.ok(port.readRevision);
   const before=await port.readRevision();

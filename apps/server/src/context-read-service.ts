@@ -79,7 +79,7 @@ export interface ContextQueryOptions {
 }
 
 export interface ContextReadServiceOptions {
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
   readonly isBackgroundAuthorized?: () => boolean;
 }
 
@@ -184,7 +184,7 @@ export class ContextReadService {
     return !setting||setting.state==='on';
   }
   async excludedSourceIds(extra:readonly string[]=[]){
-    const ids=this.options.getExcludedSourceIds?.()??(await this.setting())?.excludedSourceIds??[];
+    const ids=await this.options.getExcludedSourceIds?.()??(await this.setting())?.excludedSourceIds??[];
     const rows=await this.db.all<{id:string}>('SELECT id FROM sources WHERE excluded OR NOT enabled');
     return new Set([...ids,...extra,...rows.map(r=>r.id)]);
   }

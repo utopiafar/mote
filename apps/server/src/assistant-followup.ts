@@ -295,7 +295,7 @@ export class AssistantFollowup {
   private readonly allowsAutomatic:(ids:readonly string[])=>boolean|Promise<boolean>=()=>false,private readonly diagnostics?:Pick<ServerDiagnostics,'record'>&Partial<Pick<ServerDiagnostics,'accepts'>>,
   private readonly questions?:Pick<OwnerQuestionsPort,'get'|'page'>,
   private readonly requestCapacity?:(input?:Pick<QueryInput,'modelProfileId'|'modelOverride'|'modelBudget'>)=>AssistantRequestCapacity|undefined,
-  private readonly defaultTimeZone?:()=>string,
+  private readonly defaultTimeZone?:()=>string|Promise<string>,
   private readonly runtimeOptions?:{
    getSettings?:()=>AssistantSettings;
    contextRecall?:ContextRecallService;
@@ -310,13 +310,13 @@ export class AssistantFollowup {
  private backfillMaxAgeMs():number{
   return this.settings().backfillDays*86_400_000;
  }
- private isHistoricalItem(input:{contentAt?:string;ingestedAt?:string;title?:string|null;modifiedAt?:string|null;timeZone?:string|null}):boolean{
+ private async isHistoricalItem(input:{contentAt?:string;ingestedAt?:string;title?:string|null;modifiedAt?:string|null;timeZone?:string|null}):Promise<boolean>{
   return isHistoricalContentBackfill({
    contentAt:input.contentAt,
    ingestedAt:input.ingestedAt,
    title:input.title??undefined,
    modifiedAt:input.modifiedAt??undefined,
-   timeZone:input.timeZone??this.resolveTimeZone(),
+   timeZone:input.timeZone??await this.resolveTimeZone(),
   },this.backfillMaxAgeMs());
  }
  private static readonly SETTLED_PRUNE_KEY='assistant-followup-prune-v1';
@@ -504,8 +504,9 @@ export class AssistantFollowup {
    };
    const titles=views.map(view=>view.material.title).filter(Boolean);
    const excerpts=materialContext.map(item=>item.body?.text??item.products.map(p=>p.summary).join(' ')).filter(Boolean);
+   const fileTimeZone=await this.resolveTimeZone(undefined,scope.timeZone);
    const contentTimes=fileRecords.map(rec=>effectiveContentTimeMs({
-    contentAt:sourceContentTime(rec),ingestedAt:rec.capturedAt,title:rec.windowTitle,modifiedAt:rec.provenance?.modifiedAt,timeZone:this.resolveTimeZone(undefined,scope.timeZone),
+    contentAt:sourceContentTime(rec),ingestedAt:rec.capturedAt,title:rec.windowTitle,modifiedAt:rec.provenance?.modifiedAt,timeZone:fileTimeZone,
    })).filter((ms):ms is number=>ms!==undefined);
    const recalled=await this.runtimeOptions.contextRecall.recall({
     titles,
@@ -616,7 +617,7 @@ export class AssistantFollowup {
   const memoryRecords=await this.reader.memories.readEvidence(unique(mergedMemories.flatMap(memory=>memory.evidenceIds)));
   const pins=await liveSourceContextPins(this.reader.sources.contexts,combineSourceContextDependencies([...views.map(view=>view.sourceContextDependencies),...contextCards.map(card=>card.sourceContextDependencies),...commitments.map(item=>item.sourceContextDependencies),
    ...(await this.materials.contextsForEvidence(memoryRecords)).map(context=>sourceContextPins(context))]));
-  const timeZone=this.resolveTimeZone(undefined,scope.timeZone);
+  const timeZone=await this.resolveTimeZone(undefined,scope.timeZone);
   await this.prepareRequest(withAssistantCardOutput({question,taskContext:context,evidenceIds,contextTime:asOf,executionLane:'background',...(timeZone?{timeZone}:{})},outputSchema,followupOutputFormat),originals,capacity,input.materialRefs.length===1,currentRecords);
   await yieldTurn();await assertActive();
   const completedEarlier=await this.prior(input,selectedAdmission);if(completedEarlier)return await accept(completedEarlier);
@@ -799,7 +800,7 @@ export class AssistantFollowup {
   const taskId=String(row.id);
   const snapshot=await this.snapshot(await this.tasks.get(taskId));
   if(snapshot.batchId!==batchId||canonicalRecipeJson(unique(input.evidenceIds??[]))!==canonicalRecipeJson(unique(snapshot.evidenceIds)))throw new StoreError('Assistant batch context changed',409);
-  const timeZone=this.resolveTimeZone(input.timeZone,snapshot.input.scope.timeZone);
+  const timeZone=await this.resolveTimeZone(input.timeZone,snapshot.input.scope.timeZone);
   const zonedInput=timeZone&&!input.timeZone?{...input,timeZone}:input;
   const validated=withAssistantCardOutput(zonedInput,outputSchema,followupOutputFormat,
    async (output,result)=>{
@@ -1052,7 +1053,7 @@ export class AssistantFollowup {
      // Bulk archive imports ('upload') and historical backfills older than the
      // configured backfillDays window stay searchable and Memory-eligible
      // without crowding out real-time automatic Feed/Goals follow-up.
-     if(row.sourceKind==='upload'||this.isHistoricalItem({contentAt:row.contentAt,ingestedAt:row.ingestedAt,title:row.titleHint,modifiedAt:row.modifiedAt,timeZone:row.deviceTimeZone}))return false;
+     if(row.sourceKind==='upload'||await this.isHistoricalItem({contentAt:row.contentAt,ingestedAt:row.ingestedAt,title:row.titleHint,modifiedAt:row.modifiedAt,timeZone:row.deviceTimeZone}))return false;
      if(!row.blocked){this.deferredBackoff.delete(row.taskId);return true;}
      if(!this.deferredBackoff.has(row.taskId))return true;
      return !this.isDeferred(row.taskId,nowMs,await this.backoffStamp({materialId:row.materialId,captureId:row.captureId},await currentGlobalStamp()));
@@ -1214,7 +1215,7 @@ export class AssistantFollowup {
    const capture=candidate.input.captureId?(await this.store.evidenceMetadata([candidate.input.captureId]))[0]:undefined;
    const contentAt=material?.origin.lastAt??candidate.input.document?.recordedAt??candidate.input.observedAt??'';
    const ingestedAt=candidate.input.observedAt??material?.createdAt??'';
-   if(this.isHistoricalItem({contentAt,ingestedAt,title:capture?.windowTitle??material?.title,modifiedAt:capture?.provenance?.modifiedAt}))continue;
+   if(await this.isHistoricalItem({contentAt,ingestedAt,title:capture?.windowTitle??material?.title,modifiedAt:capture?.provenance?.modifiedAt}))continue;
    group.push(candidate);
   }
   // Native notes are authorized as device originals; their Material catalog
@@ -1944,7 +1945,7 @@ export class AssistantFollowup {
  async followupPolicy():Promise<FollowupPolicy>{
   const control=await this.control?.view();
   return {autoOn:control?.state==='on',excludedSourceIds:control?.excludedSourceIds??[],
-    timeZone:this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
+    timeZone:await this.resolveTimeZone(),maxAgeMs:this.backfillMaxAgeMs()};
  }
  async feedStatus():Promise<FeedFollowupStatus> {
   return await readFollowupStatus(this.store.db,await this.followupPolicy());

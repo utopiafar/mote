@@ -181,7 +181,7 @@ export class AssistantIdeas{
   private readonly extras?:{
    getSettings?:()=>AssistantSettings;
    ownerIdentity?:Pick<OwnerIdentityService,'get'|'view'|'epoch'>;
-   defaultTimeZone?:()=>string;
+   defaultTimeZone?:()=>string|Promise<string>;
   },
  ){
   this.records=new TaskRecords(store);
@@ -222,10 +222,10 @@ export class AssistantIdeas{
   }
  }
 
- private questionFilter(questions:QuestionPage):QuestionFilter{
+ private async questionFilter(questions:QuestionPage):Promise<QuestionFilter>{
   const settings=this.extras?.getSettings?.()??DEFAULT_ASSISTANT_SETTINGS;
   return {active:questions.map(q=>({id:q.id,materialId:q.materialId??undefined,evidenceIds:q.evidence.map(span=>span.id)})),
-    deduplicate:settings.dedupCrossSourceContent,maxBackfillMs:settings.backfillDays*86_400_000,timeZone:this.extras?.defaultTimeZone?.()};
+    deduplicate:settings.dedupCrossSourceContent,maxBackfillMs:settings.backfillDays*86_400_000,timeZone:await this.extras?.defaultTimeZone?.()};
  }
 
  private async countNavQuestions(){
@@ -234,7 +234,7 @@ export class AssistantIdeas{
   do{
    const page=await this.questions.page({state:['open','deferred'],limit:64,cursor});
    if(!page.items.length)break;
-   const visible=await visibleQuestionIndexes(this.store,this.reader,this.questionFilter(page.items));
+   const visible=await visibleQuestionIndexes(this.store,this.reader,await this.questionFilter(page.items));
    for(const index of visible){
     const question=page.items[index]!;
     if(!questionLabel(question).title||question.materialId&&seen.has(question.materialId))continue;
@@ -256,7 +256,7 @@ export class AssistantIdeas{
     const page=await this.questions.page({state:['open','deferred'],limit:100,cursor});
     const active=page.items;
     if(!active.length)break;
-    for(const index of await visibleQuestionIndexes(this.store,this.reader,this.questionFilter(active),scope)){
+    for(const index of await visibleQuestionIndexes(this.store,this.reader,await this.questionFilter(active),scope)){
      const question=active[index]!,{detail,title}=questionLabel(question);
      if(!title)continue;
      const updated=Date.parse(question.updatedAt);

@@ -214,11 +214,11 @@ export interface ContextAnnotationRouteDeps {
   readonly store:Store;
   readonly annotations:ContextAnnotationStore;
   readonly owner:(request:FastifyRequest)=>void;
-  readonly syncSourceRecord:(sourceId:string,annotation:ContextAnnotation|undefined)=>void;
-  readonly refreshMaterial:(materialId:string)=>string|undefined;
-  readonly refreshSourceMaterials:(sourceId:string)=>string[];
-  readonly findMaterialsForCapture:(captureId:string)=>string[];
-  readonly getSourceOwnerRelation:(sourceId:string)=>OwnerRelation|null;
+  readonly syncSourceRecord:(sourceId:string,annotation:ContextAnnotation|undefined)=>void|Promise<void>;
+  readonly refreshMaterial:(materialId:string)=>string|undefined|Promise<string|undefined>;
+  readonly refreshSourceMaterials:(sourceId:string)=>string[]|Promise<string[]>;
+  readonly findMaterialsForCapture:(captureId:string)=>string[]|Promise<string[]>;
+  readonly getSourceOwnerRelation:(sourceId:string)=>OwnerRelation|null|Promise<OwnerRelation|null>;
   readonly reprocess:(input:{materialIds:string[];captureIds?:string[];originKey:string})=>Promise<string[]>;
 }
 

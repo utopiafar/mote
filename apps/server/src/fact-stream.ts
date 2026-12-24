@@ -19,7 +19,7 @@ export function readBackgroundModelAuthorized(db:PgDatabase){
 }
 
 export interface FactStreamReaderOptions {
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
 }
 
 export type FactSource = CaptureInput['source'];
@@ -390,19 +390,19 @@ export class FactStreamReader {
   constructor(
     private readonly store: Pick<Store, 'db' | 'currentEvidenceIds' | 'evidence'>,
     private readonly options?: FactStreamReaderOptions,
-    private readonly additionalExclusions?:()=>readonly string[],
+    private readonly additionalExclusions?:()=>readonly string[]|Promise<readonly string[]>,
   ) {
     this.contextReader = new ContextReadService(store.db, {
       getExcludedSourceIds: options?.getExcludedSourceIds,
     });
   }
 
-  withExclusions(extra?:()=>readonly string[]){
+  withExclusions(extra?:()=>readonly string[]|Promise<readonly string[]>){
     if(!extra||extra===this.options?.getExcludedSourceIds)return this;
-    return new FactStreamReader(this.store,this.options,()=>[...(this.additionalExclusions?.()??[]),...extra()]);
+    return new FactStreamReader(this.store,this.options,async()=>[...(await this.additionalExclusions?.()??[]),...await extra()]);
   }
-  private excluded(){
-    return this.contextReader.excludedSourceIds(this.additionalExclusions?.());
+  private async excluded(){
+    return this.contextReader.excludedSourceIds(await this.additionalExclusions?.());
   }
 
   /** Hydrate a bounded keyset window at a time. The same policy and event
@@ -437,7 +437,7 @@ export class FactStreamReader {
       last=rows.at(-1);
       const ids=rows.map(r=>r.id);
       const shadowed=await listShadowedCaptureIds(this.store,ids);
-      const contexts=new Map((await this.contextReader.getByIds(ids,{excludedSourceIds:this.additionalExclusions?.()})).map(c=>[c.id,c]));
+      const contexts=new Map((await this.contextReader.getByIds(ids,{excludedSourceIds:await this.additionalExclusions?.()})).map(c=>[c.id,c]));
       const originals=await this.store.evidence(rows.filter(r=>r.capture).map(r=>r.id));
       const captures=new Map(originals.map(c=>[c.id,c]));
       const empty=originals.filter(r=>!r.ocrText.trim()).map(r=>r.id);

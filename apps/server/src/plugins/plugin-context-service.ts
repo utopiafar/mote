@@ -53,8 +53,8 @@ export interface HistoricalMemorySummary {
 export interface MoteContextServiceDeps {
   readonly db: PgDatabase;
   readonly facts: FactStreamReader;
-  readonly defaultTimeZone?: (explicit?: string) => string;
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly defaultTimeZone?: (explicit?: string) => string | Promise<string>;
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
 }
 
 function normalizeBasis(raw: string | null | undefined, fallback: EventTimeBasis = 'occurred'): EventTimeBasis {
@@ -104,7 +104,7 @@ export interface MoteContextPort {
 class PgContextReader implements MoteContextPort {
   private readonly db: PgDatabase;
   private readonly facts: FactStreamReader;
-  private readonly resolveTz: (explicit?: string) => string;
+  private readonly resolveTz: (explicit?: string) => string | Promise<string>;
   private readonly reader: ContextReadService;
 
   constructor(deps: MoteContextServiceDeps) {

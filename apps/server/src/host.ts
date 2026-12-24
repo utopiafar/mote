@@ -1,3 +1,4 @@
+import {withQueryAuthority} from './query-authority.js';
 import {lockEvidence} from './pg-evidence.js';
 import {AssistantMatters} from './assistant-matters.js';
 import {createProcessingPackageHost} from './plugins/service-plugin-loader.js';
@@ -565,7 +566,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       return false;
     },'auto_resolved_by_identity');
   }));
-  const resolveAssistantTimeZone=()=>resolveDefaultTimeZone({devices:store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
+  const resolveAssistantTimeZone=async()=>resolveDefaultTimeZone({devices:await store.devices(),actionsTimeZone:configService.current(actionsConfigDomain).timeZone,notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone});
   const goalsAndIdeas=prepareAssistantGoalAndIdeaRoutes({
     store,commitments:assistantCommitments,matters:assistantMatters,routines:assistantRoutines,
     reader:evidenceReader,actions:()=>workDomains.actions,cards:assistantCards,questions:ownerQuestions,tasks:assistantTasks,
@@ -798,7 +799,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   resources.defer(()=>{sourcePipelines.setMemoryCandidateAllowed(undefined);});
 
   async function diagnosticProjection() {
-    const devices=store.devices(),storage=await storageSummary(store);
+    const devices=await store.devices(),storage=await storageSummary(store);
     const counts={pending:0,failed:0,indexed:0,textReady:0};
     for(const row of storage.indexing as {status:string;count:number}[]){
       if(row.status==='pending')counts.pending=row.count;
@@ -806,7 +807,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       else if(row.status==='indexed')counts.indexed=row.count;
       else if(row.status==='text_ready')counts.textReady=row.count;
     }
-    return {execution:{failureReceipts:executor.failureDiagnostics(),llm:llmGate.snapshot(),delegated:executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
+    return {execution:{failureReceipts:executor.failureDiagnostics(),llm:llmGate.snapshot(),delegated:await executor.poolSnapshot('delegated-agents')},services:{agentConfigured:agent.configured,embeddingConfigured:indexer?.configured??false,activeQueries:query.activeQueries(),closing:serverLifecycle.isClosing()},queue:{index:counts,devices:devices.length,reportedPending:devices.reduce((n,d)=>n+d.queueDepth,0)},storage:{captures:storage.captures,imageCaptures:storage.imageCaptures,blobs:storage.blobs,bytes:storage.bytes,logicalBytes:storage.logicalBytes}};
   }
   async function systemStatus() {
     const profiles=modelSettings.profiles(),current=modelSettings.current(),unbounded=profiles.some(p=>p.settings.agentTimeoutMs===null),agentTimeouts=profiles.map(p=>p.settings.agentTimeoutMs).filter((value):value is number=>value!==null);
@@ -894,9 +895,9 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   configService.setHandler(connectorsConfigDomain,(next,previous)=>({apply:()=>{},publish:()=>connectors.configureSyncInterval(next.syncIntervalMs),rollback:()=>connectors.configureSyncInterval(previous.syncIntervalMs)}));
   const assistantNotifications=new AssistantNotifications(assistantCards,()=>configService.current(notificationsConfigDomain));
   const assistantWorkbench=new AssistantWorkbench(store,evidenceReader,assistantMatters,assistantCommitments,memoryOwnerPublication);
-  const ownerDefaultTimeZone=(explicit?:string)=>resolveDefaultTimeZone({
+  const ownerDefaultTimeZone=async(explicit?:string)=>resolveDefaultTimeZone({
     explicitTimeZone:explicit,
-    devices:store.devices(),
+    devices:await store.devices(),
     actionsTimeZone:configService.current(actionsConfigDomain).timeZone,
     notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone,
   });
@@ -921,7 +922,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   await assistantFollowup.initialize();
   const runAssistantLifecycleSweep=async(nowIso?:string)=>{
     const cfg=configService.current(assistantConfigDomain);
-    const timeZone=ownerDefaultTimeZone();
+    const timeZone=await ownerDefaultTimeZone();
     const cardsResult=await assistantCards.autoArchiveExpired({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
     const commitmentsResult=await goalsAndIdeas.goals.autoArchiveExpiredCommitments({maxAgeDays:cfg.autoArchiveDays,timeZone,nowIso});
     return {archivedCardIds:cardsResult.archivedCardIds,archivedCommitmentIds:commitmentsResult.archivedCommitmentIds};
@@ -979,27 +980,30 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
       signal=>query.queryAgent({...input,signal},operation,moduleId),
       input.signal,
     );
-  const getExcludedSourceIds=()=>modelAuthorization.view().excludedSourceIds;
-  const isBackgroundModelAuthorized=()=>modelAuthorization.view().state==='on';
-  const pluginQueryAutomatic=(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>{
-    const authorityView=modelAuthorization.view();
-    if(authorityView.state!=='on'){
-      return Promise.reject(new ProviderFailure(
-        {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
-        'Background model processing needs owner authorization',
-      ));
-    }
-    const excluded=new Set(authorityView.excludedSourceIds);
-    if(excluded.size&&input.evidenceIds?.length){
-      const disclosures=modelAuthorizationHost.disclosure(input.evidenceIds);
-      if(disclosures.some(disclosure=>excluded.has(disclosure.sourceId))){
-        return Promise.reject(new ProviderFailure(
-          {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
-          'Background model processing excludes one or more selected sources',
-        ));
+  const getExcludedSourceIds=async()=>(await modelAuthorization.view()).excludedSourceIds;
+  const isBackgroundModelAuthorized=async()=>(await modelAuthorization.view()).state==='on';
+  const pluginQueryAutomatic=async(input:Parameters<typeof query.queryAgent>[0],operation?:Parameters<typeof query.queryAgent>[1],moduleId?:Parameters<typeof query.queryAgent>[2])=>{
+    const checkAuthority=async()=>{
+      const authorityView=await modelAuthorization.view();
+      let message:string|undefined;
+      if(authorityView.state!=='on'){
+        message='Background model processing needs owner authorization';
+      }else if(authorityView.excludedSourceIds.length&&input.evidenceIds?.length){
+        const excluded=new Set(authorityView.excludedSourceIds);
+        const disclosures=await modelAuthorizationHost.disclosure(input.evidenceIds);
+        if(disclosures.some(disclosure=>excluded.has(disclosure.sourceId))){
+          message='Background model processing excludes one or more selected sources';
+        }
       }
-    }
-    return query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights');
+      if(message)throw new ProviderFailure(
+        {category:'blocked',code:'background_model_authorization_required',executionStarted:false,admissionWaiting:true,retryAfterMs:BACKGROUND_MODEL_AUTHORIZATION_RECHECK_MS},
+        message,
+      );
+    };
+    await checkAuthority();
+    const result=await withQueryAuthority(checkAuthority,()=>query.queryAgent({...input,executionLane:'background'},operation??'insight',moduleId??'insights'));
+    await checkAuthority();
+    return result;
   };
   resources.defer(()=>shutdownVectorWorkerPool());
   const insightAutoAnalyzer=new InsightAutoAnalyzer({
@@ -1036,7 +1040,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     factStream:{db:store.db,facts:factStream,defaultTimeZone:ownerDefaultTimeZone,getExcludedSourceIds},
     ingest:{
       submitCapture:async input=>{
-        const res=ingress.pipeline.ingest(input as unknown as import('@mote/shared').CanonicalIngestEnvelopeInput);
+        const res=await ingress.pipeline.ingest(input as unknown as import('@mote/shared').CanonicalIngestEnvelopeInput);
         return {id:res.id,duplicate:res.deduplicated||res.shadowed};
       },
     },
@@ -1110,17 +1114,17 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     store,
     annotations:materials.annotations,
     owner:ownerAudioGuard,
-    syncSourceRecord:sourceId=>{sources.contexts.syncSourceRecord(sourceId);},
-    refreshMaterial:materialId=>{const ref=materials.refreshItemAnnotation(materialId);invalidation.onItemAnnotated({targetType:'item',targetId:materialId,materialId,changed:Boolean(ref)});return ref;},
-    refreshSourceMaterials:sourceId=>{const ids=materials.refreshSourceAnnotation(sourceId);invalidation.onSourceAnnotated({sourceId,materialIds:ids});return ids;},
+    syncSourceRecord:async sourceId=>{await sources.contexts.syncSourceRecord(sourceId);},
+    refreshMaterial:async materialId=>{const ref=await materials.refreshItemAnnotation(materialId);await invalidation.onItemAnnotated({targetType:'item',targetId:materialId,materialId,changed:Boolean(ref)});return ref;},
+    refreshSourceMaterials:async sourceId=>{const ids=await materials.refreshSourceAnnotation(sourceId);await invalidation.onSourceAnnotated({sourceId,materialIds:ids});return ids;},
     findMaterialsForCapture:captureId=>materials.findMaterialIdsForCapture(captureId),
-    getSourceOwnerRelation:sourceId=>{try{return sources.getSource(sourceId).ownerRelation??null;}catch{return null;}},
+    getSourceOwnerRelation:async sourceId=>{try{return (await sources.getSource(sourceId)).ownerRelation??null;}catch{return null;}},
     reprocess:async({materialIds,captureIds,originKey})=>{
       const evidenceIds=new Set<string>();
       for(const matId of materialIds){
-        const mat=materials.get(matId);
+        const mat=await materials.get(matId);
         if(!mat||mat.coverage.state!=='complete')continue;
-        for(const id of materials.evidenceIds(mat.ref))evidenceIds.add(id);
+        for(const id of await materials.evidenceIds(mat.ref))evidenceIds.add(id);
       }
       for(const capId of captureIds??[])evidenceIds.add(capId);
       const allIds=[...evidenceIds];
@@ -1134,7 +1138,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         const key=allIds.length>chunkSize?`${originKey}:${offset/chunkSize}`:originKey;
         try{
           const created=await modelAuthorizationHost.manual('owner-annotation:'+randomUUID(),late.availableModelConnections(),async()=>{
-            const job=memoryPipeline.create({
+            const job=await memoryPipeline.create({
               evidenceIds:chunk,
               originKey:key,
               modelProfileId:profile.id,

@@ -51,8 +51,8 @@ export interface CordisHostModelDeps {
 export interface CordisFactStreamDeps {
   readonly db: PgDatabase;
   readonly facts: FactStreamReader;
-  readonly defaultTimeZone?: (explicit?: string) => string;
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly defaultTimeZone?: (explicit?: string) => string | Promise<string>;
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
 }
 
 export interface PluginHttpRequest {
@@ -501,8 +501,8 @@ export interface StandaloneInsightHarnessDeps {
   readonly db?: PgDatabase;
   readonly store?: { readonly db: PgDatabase };
   readonly facts: FactStreamReader;
-  readonly defaultTimeZone?: (explicit?: string) => string;
-  readonly getExcludedSourceIds?: () => readonly string[];
+  readonly defaultTimeZone?: (explicit?: string) => string | Promise<string>;
+  readonly getExcludedSourceIds?: () => readonly string[] | Promise<readonly string[]>;
   readonly owner: (request: FastifyRequest) => void;
   readonly isModelConfigured: () => boolean;
   readonly queryAgent?: (input: QueryInput, operation?: 'query' | 'insight', moduleId?: string) => Promise<QueryResult>;
