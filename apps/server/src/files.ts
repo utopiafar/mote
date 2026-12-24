@@ -74,6 +74,10 @@ export class FileStore {
   }
 
   async syncHead(sourceId:string,externalId:string){
+    const {revision,forgotten}=await this.revisionHead(sourceId,externalId);
+    return {revision,forgotten};
+  }
+  private async revisionHead(sourceId:string,externalId:string){
     const row=await this.store.db.get<{revision:string|null;archived_id:string|null}>(`SELECT v.metadata_json->>'revision' revision,i.id archived_id
       FROM connector_sync_state h JOIN connector_sync_state v ON v.kind='source_version' AND v.content_text=h.content_text
       LEFT JOIN items i ON i.id=h.content_text AND i.deleted_at IS NULL WHERE h.id=$1`,[sourceHeadId(sourceId,externalId)]);
@@ -253,7 +257,7 @@ export class FileStore {
       if(resumed.changes)tx.afterCommit(()=>this.snapshotInputResupplied?.(prior.capture_id));
       return this.ack(input,prior.capture_id,false);
     }
-    const head=await this.syncHead(sourceId,externalId);
+    const head=await this.revisionHead(sourceId,externalId);
     if(head.revision!==input.previousRevision&&!(input.previousRevision===null&&!head.archivedId))
       throw new StoreError('Revision predecessor mismatch; upload previous revision first',409);
     if(await tx.get('SELECT 1 FROM connector_sync_state WHERE id=$1',[sourceVersionId(sourceId,externalId,revision)]))
