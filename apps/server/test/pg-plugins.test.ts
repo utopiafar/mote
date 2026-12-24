@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtemp,rm} from 'node:fs/promises';
+import test from 'node:test';
+import {EvidenceStore} from '../src/evidence-store.js';
+async function setup(t:import('node:test').TestContext){
+  const dir=await mkdtemp('/tmp/mote-pg-plugins-');
+  const store=await EvidenceStore.open(dir,{databaseUrl:''});
+  t.after(async()=>{await store.close();await rm(dir,{recursive:true,force:true});});
+  return store;
+}
+import {createTestScope} from './fixtures/plugin-scope.js';
+import {createVaultInstanceState,bindInstanceStateCommit} from '../src/plugin-instance-state-storage.js';
+import {createVaultPluginControlStore} from '../src/plugin-control-storage.js';
+import {PluginCrashLoopGuard} from '../src/plugins/plugin-guardrails.js';
+import {stateLimits} from '@mote/shared/plugin-contracts';
+
+test('Cordis instance state fences concurrent keys, scope changes, quotas and rollback of joined commits',async t=>{
+ const store=await setup(t),owner=createTestScope(),other=createTestScope();
+ t.after(async()=>{await owner.close();await other.close();});
+ const limits={...stateLimits,namespaceRecords:1};
+ const state=createVaultInstanceState(store,owner.scope,()=>{},limits,['generated']);
+ assert.deepEqual(Object.keys(state).sort(),['checkpoint','compareAndSet','get','list']);
+ const races=await Promise.allSettled(['a','b'].map(k=>state.compareAndSet(k,null,{a:2,b:'文本'})));
+ assert.equal(races.filter(r=>r.status==='fulfilled').length,1);
+ assert.match(races.find(r=>r.status==='rejected')?.reason.code,/namespace_limit/);
+ const [first]=await state.list();
+ assert.deepEqual(await state.get(first.key),first);
+ const checkpoint=await state.checkpoint();
+ assert.equal(checkpoint.bytes,first.bytes+1);
+ const joined=bindInstanceStateCommit(state,first.key);
+ await assert.rejects(store.db.transaction(async()=>{await joined(1,{next:true});throw Error('outer');}),/outer/);
+ assert.deepEqual(await state.checkpoint(),checkpoint);
+ await assert.rejects(state.compareAndSet(first.key,1,true,{sourceId:'generated',syncScopeVersion:1}),{code:'condition_failed'});
+ await store.db.run("INSERT INTO sources(id,kind,config_json) VALUES('generated','generated',$1)",[JSON.stringify({id:'generated',syncScopeVersion:1,enabled:true})]);
+ const writes=await Promise.allSettled([2,3].map(value=>state.compareAndSet(first.key,1,value,{sourceId:'generated',syncScopeVersion:1})));
+ assert.equal(writes.filter(r=>r.status==='fulfilled').length,1);
+ assert.equal(writes.find(r=>r.status==='rejected')?.reason.code,'conflict');
+ assert.equal((await state.get(first.key))?.revision,2);
+ assert.deepEqual(await createVaultInstanceState(store,other.scope,()=>{}).list(),[]);
+ await owner.close();
+ await assert.rejects(state.get(first.key),{code:'stale_scope'});
+});
+
+test('control commands serialize fresh revisions and publish an acknowledgement only on commit',async t=>{
+ const store=await setup(t);
+ let current=true;
+ const control=createVaultPluginControlStore(store,()=>{if(!current)throw Error('retired');});
+ const input={operationId:randomUUID(),expectedRevision:1};
+ const apply=()=>control.saveBuild({id:'generated',packageId:'generated',installationId:'local',revision:1,
+    desired:null,retired:false,observed:'stopped',blockers:[],operationId:input.operationId});
+ await assert.rejects(control.command('enable',input,control.revision,async()=>{await apply();current=false;}),/retired/);
+ current=true;
+ assert.equal(await control.revision(),1);
+ assert.deepEqual(await control.builds(),[]);
+ assert.equal(await control.receipt(input.operationId),undefined);
+ const race=await Promise.all([1,2].map(()=>control.command('enable',input,control.revision,apply)));
+ assert.deepEqual(race.sort(),[false,true]);
+ assert.equal(await control.revision(),2);
+ assert.equal((await control.builds()).length,1);
+ assert.deepEqual(await control.receipt(input.operationId),{kind:'enable',operationId:input.operationId,revision:2});
+ await assert.rejects(control.command('disable',input,control.revision,apply),/identity conflict/);
+ await assert.rejects(control.command('enable',{...input,operationId:randomUUID()},control.revision,apply),/settings changed/);
+});
+
+test('an interrupted boot is counted across restarts, a handled failure is not',async t=>{
+ const {db}=await setup(t),guard=new PluginCrashLoopGuard(db);
+ await guard.beginBoot('generated');
+ await guard.abortBoot('generated');
+ await guard.beginBoot('generated');
+ assert.equal((await guard.state('generated')).consecutiveCrashes,0);
+ await new PluginCrashLoopGuard(db).beginBoot('generated');
+ await assert.rejects(new PluginCrashLoopGuard(db).beginBoot('generated'),/disabled/);
+ assert.equal(await guard.isDisabled('generated'),true);
+ await guard.reset('generated');
+ await guard.beginBoot('generated');
+ await guard.finishBoot('generated');
+ assert.deepEqual(await guard.state('generated'),{pluginId:'generated',booting:false,disabled:false,consecutiveCrashes:0});
+});

@@ -1,5 +1,4 @@
-import type {DatabaseSync} from 'node:sqlite';
-import {installSchemaPlan,type SchemaInstallation} from './schema-installation.js';
+import {lockEvidence} from './pg-evidence.js';
 import {createHash} from 'node:crypto';
 import type {HostScope} from './runtime-scope.js';
 import {
@@ -9,23 +8,8 @@ import {
 import type {EvidenceStore as Store} from './evidence-store.js';
 import {sourceIdSchema} from '@mote/shared';
 
-export const instanceStateSchemaInstallation={owner:'plugin-instance-state',requires:[],install:instanceStateSchema} as const satisfies SchemaInstallation;
-
-/** Only the original instance-state table; ledger registration stays at its call site. */
-function instanceStateSchema(db:DatabaseSync){
-  db.exec('DROP TABLE IF EXISTS plugin_instance_state;');
-}
-
-type Row = {key: string; json: string; bytes: number; revision: number; updated_at: string};
+type Row = {key: string; json: string; bytes: number; revision: number; updated_at: Date};
 type Namespace = {readonly packageId: string; readonly installationId: string; readonly instanceId: string};
-
-/** Feature-owned DDL for the fixed startup inventory. Production wiring calls
- * this before app.ready(); InstanceState also calls it defensively for isolated
- * module tests. One table in the existing vault, no second control/state DB. */
-export function installInstanceStateSchema(store: Store) {
-  installSchemaPlan(store.db,[instanceStateSchemaInstallation]);
-  store.logicalBytes();
-}
 
 function bounded(input: StateLimits): StateLimits {
   const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
@@ -48,31 +32,29 @@ export class InstanceState implements StateStore {
       instanceId: scope.identity.instanceId,
     });
     this.limits = bounded(limits);
-    installInstanceStateSchema(store);
   }
 
   get(key: string, ...namespace: never[]): Promise<StateRecord | undefined> {
-    return this.admit(() => {
+    return this.admit(async () => {
       this.rejectNamespace(namespace);
       this.key(key);
-      const row = this.row(key);
+      const row = await this.row(key);
       return row ? this.record(row) : undefined;
     });
   }
 
   list(prefix = '', limit = this.limits.listDefault, ...namespace: never[]): Promise<readonly StateRecord[]> {
-    return this.admit(() => {
+    return this.admit(async () => {
       this.rejectNamespace(namespace);
       this.prefix(prefix);
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > this.limits.listMax) throw new StateError('invalid_limit');
-      const rows = this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM plugin_control_state
-        WHERE kind='plugin_instance_state' AND item_id=? ORDER BY content_text`).all(this.nsKey()) as Row[];
+      const rows = await this.rows();
       return rows.filter(row => String(row.key).startsWith(prefix)).slice(0, limit).map(row => this.record(row));
     });
   }
 
   compareAndSet(key: string, expectedRevision: number | null, value: StateValue, condition?: StateWriteCondition, ...namespace: never[]): Promise<StateRecord> {
-    return this.admit(() => {
+    return this.admit(async () => {
       this.rejectNamespace(namespace);
       if (condition !== undefined) {
         if (!condition || typeof condition !== 'object' || Array.isArray(condition) || Object.keys(condition).sort().join(',') !== 'sourceId,syncScopeVersion') throw new StateError('invalid_namespace');
@@ -86,10 +68,9 @@ export class InstanceState implements StateStore {
   }
 
   checkpoint(...namespace: never[]): Promise<StateCheckpoint> {
-    return this.admit(() => {
+    return this.admit(async () => {
       this.rejectNamespace(namespace);
-      const rows = this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM plugin_control_state
-        WHERE kind='plugin_instance_state' AND item_id=? ORDER BY content_text`).all(this.nsKey()) as Row[];
+      const rows = await this.rows();
       const digest = createHash('sha256').update(JSON.stringify({
         namespace: this.namespace,
         records: rows.map(row => [row.key, row.revision, row.json]),
@@ -104,72 +85,69 @@ export class InstanceState implements StateStore {
 
   /** Trusted owner-only binding, never part of StateStore or given to native
    * code. The namespace comes from this real Host scope and the key is fixed. */
-  bindCommit(key:string):(expectedRevision:number,value:StateValue)=>StateRecord {
+  bindCommit(key:string):(expectedRevision:number,value:StateValue)=>Promise<StateRecord> {
     this.key(key);
-    return (expectedRevision,value)=>{
+    return async (expectedRevision,value)=>{
       this.current();
-      if(!this.store.db.isTransaction)throw new StateError('invalid_condition');
+      if(!this.store.db.inTransaction)throw new StateError('invalid_condition');
       if(!Number.isSafeInteger(expectedRevision)||expectedRevision<1)throw new StateError('invalid_revision');
       const json=this.serialize(value);
-      return this.write(key,expectedRevision,json,Buffer.byteLength(json),undefined,true);
+      return this.write(key,expectedRevision,json,Buffer.byteLength(json));
     };
   }
 
-  private write(key: string, expectedRevision: number | null, json: string, bytes: number, condition?: StateWriteCondition, joined=false): StateRecord {
-    const db = this.store.db, now = new Date().toISOString(), keyBytes = Buffer.byteLength(key);
-    if(!joined)db.exec('BEGIN IMMEDIATE');
-    try {
+  private write(key:string, expectedRevision:number|null, json:string, bytes:number, condition?:StateWriteCondition):Promise<StateRecord>{
+    const db=this.store.db, keyBytes=Buffer.byteLength(key);
+    return db.transaction(async tx=>{
+      await lockEvidence(tx,['plugin:state:'+this.nsKey()]);
       this.current();
-      if (condition) {
-        const source = db.prepare("SELECT COALESCE(json_extract(config_json,'$.syncScopeVersion'),0) version,json_extract(config_json,'$.enabled') enabled FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL AND kind IN (SELECT value FROM json_each(?))").get(condition.sourceId,JSON.stringify(this.sourceKinds));
-        if (!source || source.enabled !== 1 || source.version !== condition.syncScopeVersion) throw new StateError('condition_failed');
+      if(condition){
+        const source=await tx.get(`SELECT 1 FROM sources WHERE id=$1 AND kind=ANY($2::text[]) AND enabled AND NOT excluded
+          AND config_json->>'id'=id AND config_json->'enabled'='true'::jsonb
+          AND coalesce((config_json->>'syncScopeVersion')::bigint,0)=$3 FOR SHARE`,
+          [condition.sourceId,this.sourceKinds,condition.syncScopeVersion]);
+        if(!source)throw new StateError('condition_failed');
       }
-      const existing = this.row(key);
-      const usage = db.prepare(`SELECT COALESCE(SUM(current + length(CAST(content_text AS BLOB))),0) AS bytes, COUNT(*) AS records
-        FROM plugin_control_state WHERE kind='plugin_instance_state' AND item_id=?`).get(this.nsKey()) as {bytes: number; records: number};
+      const existing=await this.row(key);
+      const usage=await tx.get<{bytes:number;records:number}>(`SELECT coalesce(sum((metadata_json->>'bytes')::integer+octet_length(content_text)),0) AS bytes,
+         count(*) AS records FROM plugin_control_state WHERE kind='plugin_instance_state' AND item_id=$1`,[this.nsKey()]);
+      if(!usage)throw new StateError('namespace_limit');
       const prior = existing ? Number(existing.bytes) + Buffer.byteLength(String(existing.key)) : 0;
       const namespaceDelta = keyBytes + bytes - prior;
       if (Number(usage.bytes) + namespaceDelta > this.limits.namespaceBytes || (!existing && Number(usage.records) >= this.limits.namespaceRecords)) {
         throw new StateError('namespace_limit');
       }
-      let revision: number;
-      if (expectedRevision === null) {
-        if (existing) throw new StateError('conflict');
-        db.prepare(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-          VALUES(?,?,'plugin_instance_state','1',?,?,?,?,?)`).run(this.rowId(key), this.nsKey(), key, json, bytes, now, now);
-        revision = 1;
-      } else {
-        if (!existing) throw new StateError('not_found');
-        if (Number(existing.revision) !== expectedRevision) throw new StateError('conflict');
-        const result = db.prepare(`UPDATE plugin_control_state SET metadata_json=?,current=?,revision=?,updated_at=?
-          WHERE id=? AND kind='plugin_instance_state' AND revision=?`)
-          .run(json, bytes, String(expectedRevision + 1), now, this.rowId(key), String(expectedRevision));
-        if (Number(result.changes) !== 1) throw new StateError('conflict');
-        revision = expectedRevision + 1;
-      }
+      if(expectedRevision===null&&existing)throw new StateError('conflict');
+      if(expectedRevision!==null&&!existing)throw new StateError('not_found');
+      if(existing&&existing.revision!==expectedRevision)throw new StateError('conflict');
+      const revision=(expectedRevision??0)+1,now=new Date().toISOString();
+      // Preserve serialized bytes and digest across JSONB key normalization.
+      const result=await tx.run(`INSERT INTO plugin_control_state(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
+        VALUES($1,$2,'plugin_instance_state',$3,$4,$5,$6,$6)
+        ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,revision=excluded.revision,updated_at=excluded.updated_at
+        WHERE plugin_control_state.kind='plugin_instance_state' AND plugin_control_state.revision=$7`,
+        [this.rowId(key),this.nsKey(),String(revision),key,JSON.stringify({json,bytes}),now,expectedRevision===null?null:String(expectedRevision)]);
+      if(!result.changes)throw new StateError('conflict');
       this.current();
-      if(!joined)db.exec('COMMIT');
-      return {key, value: JSON.parse(json) as StateValue, revision, bytes, updatedAt: now};
-    } catch (error) {
-      if (!joined&&db.isTransaction) db.exec('ROLLBACK');
-      throw error;
-    }
+      return {key,value:JSON.parse(json) as StateValue,revision,bytes,updatedAt:now};
+    });
   }
-
-
 
   private nsKey(): string { return JSON.stringify([this.namespace.packageId, this.namespace.installationId, this.namespace.instanceId]); }
   private rowId(key: string): string { return `pis:${createHash('sha256').update(JSON.stringify([this.namespace.packageId, this.namespace.installationId, this.namespace.instanceId, key])).digest('hex')}`; }
-  private row(key: string): Row | undefined {
-    return this.store.db.prepare(`SELECT content_text AS key,metadata_json AS json,current AS bytes,CAST(revision AS INTEGER) AS revision,updated_at FROM plugin_control_state
-      WHERE id=? AND kind='plugin_instance_state'`).get(this.rowId(key)) as Row | undefined;
+  private rows(key?:string){
+    return this.store.db.all<Row>(`SELECT content_text AS key,metadata_json->>'json' AS json,
+      (metadata_json->>'bytes')::integer AS bytes,revision::bigint AS revision,updated_at FROM plugin_control_state
+      WHERE item_id=$1 AND kind='plugin_instance_state' AND ($2::text IS NULL OR id=$2) ORDER BY content_text COLLATE "C"`,
+      [this.nsKey(),key===undefined?null:this.rowId(key)]);
   }
+  private async row(key:string){return (await this.rows(key))[0];}
 
   private record(row: Row): StateRecord {
     let value: StateValue;
     try { value = JSON.parse(String(row.json)) as StateValue; }
     catch { throw new StateError('invalid_value'); }
-    return {key: String(row.key), value, revision: Number(row.revision), bytes: Number(row.bytes), updatedAt: String(row.updated_at)};
+    return {key: String(row.key), value, revision: Number(row.revision), bytes: Number(row.bytes), updatedAt: row.updated_at.toISOString()};
   }
 
   private serialize(value: StateValue): string {
@@ -202,16 +180,14 @@ export class InstanceState implements StateStore {
     if (typeof prefix !== 'string' || Buffer.byteLength(prefix) > this.limits.keyBytes || prefix.includes('\0')) throw new StateError('invalid_key');
   }
 
-  private values(): [string, string, string] { return [this.namespace.packageId, this.namespace.installationId, this.namespace.instanceId]; }
-
   private current() {
     try { this.ownerCurrent();this.scope.assertCurrent(); }
     catch { throw new StateError('stale_scope'); }
   }
 
-  private admit<T>(work: () => T): Promise<T> {
+  private admit<T>(work: () => Promise<T>): Promise<T> {
     if (this.scope.signal.aborted) return Promise.reject(new StateError('stale_scope'));
-    return this.scope.run(() => { this.current();return {value: work()}; }).then(result => {
+    return this.scope.run(async () => { this.current();const value=await work();this.current();return {value}; }).then(result => {
       if (!result) throw new StateError('quiesced');
       return result.value;
     }, error => {
@@ -221,7 +197,7 @@ export class InstanceState implements StateStore {
   }
 }
 
-const joinedCommits=new WeakMap<StateStore,(key:string)=>(expectedRevision:number,value:StateValue)=>StateRecord>();
+const joinedCommits=new WeakMap<StateStore,(key:string)=>(expectedRevision:number,value:StateValue)=>Promise<StateRecord>>();
 
 /** Vault-owned storage root. The returned object has only the four public state
  * operations; neither its prototype nor own properties expose the backend,
@@ -234,6 +210,6 @@ export function createVaultInstanceState(store:Store,scope:HostScope,ownerCurren
 
 /** Host-only fixed-key binding. Copies and lookalike state objects cannot acquire
  * it; the existing owner still checks its exact transaction, CAS and limits. */
-export function bindInstanceStateCommit(state:StateStore,key:string):(expectedRevision:number,value:StateValue)=>StateRecord {
+export function bindInstanceStateCommit(state:StateStore,key:string):(expectedRevision:number,value:StateValue)=>Promise<StateRecord> {
   const bind=joinedCommits.get(state);if(!bind)throw new StateError('invalid_namespace');return bind(key);
 }

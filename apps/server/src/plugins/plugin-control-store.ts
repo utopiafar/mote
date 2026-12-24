@@ -32,11 +32,11 @@ export interface BuildInstanceRecord {view:PluginInstanceView;configurationId?:s
 /** Intent and read capabilities supplied by the Vault owner. No database, Store
  * or namespace chooser is part of the control consumer's value. */
 export interface PluginControlStore {
-  revision():number;
-  bump():void;
-  command(kind:string,input:PluginCommand,revision:()=>number,apply:()=>void):boolean;
-  receipt(operationId:string):PluginCommandReceipt|undefined;
-  build(id:string):BuildInstance|undefined;
-  builds():BuildInstance[];
-  saveBuild(value:BuildInstance):void;
+  revision():Promise<number>;
+  bump():Promise<void>;
+  command(kind:string,input:PluginCommand,revision:()=>number|Promise<number>,apply:()=>void|Promise<void>):Promise<boolean>;
+  receipt(operationId:string):Promise<PluginCommandReceipt|undefined>;
+  build(id:string):Promise<BuildInstance|undefined>;
+  builds():Promise<BuildInstance[]>;
+  saveBuild(value:BuildInstance):Promise<void>;
 }

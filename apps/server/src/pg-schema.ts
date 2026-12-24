@@ -212,6 +212,7 @@ const scoped = `
   CREATE INDEX IF NOT EXISTS pipeline_work_active ON pipeline_work_queue (kind, revision, updated_at, item_id) WHERE current;
   CREATE INDEX IF NOT EXISTS pipeline_work_material ON pipeline_work_queue ((metadata_json->>'material_id')) WHERE kind = 'assistant_change_work';
   CREATE INDEX IF NOT EXISTS pipeline_work_capture ON pipeline_work_queue ((metadata_json->>'capture_id')) WHERE kind = 'assistant_change_work';
+  ALTER TABLE plugin_control_state ADD COLUMN IF NOT EXISTS control_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   ALTER TABLE connector_sync_state ADD COLUMN IF NOT EXISTS receive_seq BIGINT GENERATED ALWAYS AS IDENTITY;
   CREATE INDEX IF NOT EXISTS connector_received ON connector_sync_state(item_id,revision,receive_seq DESC) WHERE kind='source_version';
   CREATE INDEX IF NOT EXISTS connector_heads ON connector_sync_state (item_id, revision, current) WHERE kind = 'source_head';
