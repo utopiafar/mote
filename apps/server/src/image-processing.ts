@@ -558,7 +558,8 @@ export class ImageProcessing {
   await this.processing.completeMediaStep(step.id);
   if(result.kind==='ocr'){
    const transcript=transcriptSchema.parse(result.payload),rawText=transcript.segments.map(s=>s.text).join('\n');
-   const record=(await this.store.evidence([row.capture_id]))[0],layoutInput=record?captureLayoutInput(record,transcript):undefined;
+   const original=row.adapter==='mote.capture-image'?await this.store.layoutCapture(row.capture_id):(await this.store.evidence([row.capture_id]))[0];
+   const layoutInput=original?captureLayoutInput(original,transcript):undefined;
    const layoutResult=layoutInput?defaultAppLayoutParserRegistry.parse(layoutInput):undefined;
    const layout=layoutInput&&layoutResult?await publishMobileLayoutOutputs(db,row.capture_id,layoutInput,layoutResult,nowIso,row.adapter==='mote.capture-image'):undefined;
    const text=layoutResult&&layoutResult.confidence>=MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD&&layout?.structuredText?[rawText,layout.structuredText].filter(Boolean).join('\n'):rawText;

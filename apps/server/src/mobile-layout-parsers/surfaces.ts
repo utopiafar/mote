@@ -2,11 +2,14 @@ import type {AppLayoutParseInput,RawUiTreeNode} from '@mote/shared';
 import {findLayoutNode,flattenLayoutTree,normalizedBounds,resourceId} from './parser-utils.js';
 
 /** Only the market tab needs to read the potentially cold accessibility tree. */
+export function needsMarketTree(appId?:string,activityName?:string){
+  return appId==='com.xiaomi.market'&&/(?:^|\.)MarketTabActivity$/.test(activityName??'');
+}
 export function isMarketUpdateSurface(appId?:string,metadata?:{activityName?:string;rawUiTree?:RawUiTreeNode}):boolean{
   if(appId!=='com.xiaomi.market')return false;
   const activityName=metadata?.activityName;
   if(/(?:^|\.)UpdateListActivity$/.test(activityName??''))return true;
-  return /(?:^|\.)MarketTabActivity$/.test(activityName??'')&&
+  return needsMarketTree(appId,activityName)&&
     Boolean(findLayoutNode(metadata?.rawUiTree,node=>resourceId(node)==='auto_update_via_wifi_checkbox'));
 }
 

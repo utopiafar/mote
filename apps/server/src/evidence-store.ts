@@ -505,6 +505,13 @@ export class EvidenceStore {
   ownerArchiveEvidence(ids:readonly string[],metadataOnly=false){return this.records(ids,metadataOnly,true,true);}
   historicalEvidence(ids:readonly string[],metadataOnly=false){return this.records(ids,metadataOnly,true);}
   evidence(ids:readonly string[]){return this.records(ids);}
+  /** Recheck scope for explicit layout reads, even when the caller holds
+   * a hot record from before a deletion or a privacy change. */
+  async layoutCapture(id:string){
+    const row=await this.db.get<{payload_json:CaptureInput}>(`SELECT i.payload_json FROM items i
+      WHERE i.id=$1 AND ${this.captureScope({},new PgParams()).where}`,[id]);
+    return row&&hydrateRawUiTree(this.db,row.payload_json);
+  }
   evidenceMetadata(ids:readonly string[]){return this.records(ids,true);}
   async existingCaptureIds(ids:readonly string[]){
     return (await this.db.all<{id:string}>('SELECT id FROM items WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[ids])).map(r=>r.id);

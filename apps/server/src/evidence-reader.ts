@@ -1,3 +1,4 @@
+import {needsMarketTree} from './mobile-layout-parsers/surfaces.js';
 import {asyncEvery,asyncFilter,asyncFlatMap,asyncMap,asyncSome} from './async-collections.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {isDeepStrictEqual} from 'node:util';
@@ -102,14 +103,19 @@ function memoryEvidenceProofMatches(anchor:CaptureRecord&{fileEvidence?:unknown}
  * again in the raw stream. Only its first evaluation should affect deduplication. */
 function rangeCaptureAdmission(store:Store){
   const funnel=createCaptureMemoryFunnel(),memberDecisions=new Map<string,boolean>();
-  const capture=(record:CaptureRecord)=>memberDecisions.get(record.id)??funnel.evaluate(captureMemoryFunnelInput(record)).admit;
+  const capture=async(record:CaptureRecord)=>{
+    const prior=memberDecisions.get(record.id);
+    if(prior!==undefined)return prior;
+    const input=needsMarketTree(record.appId,record.metadata?.activityName)?await store.layoutCapture(record.id):record;
+    return Boolean(input&&funnel.evaluate(captureMemoryFunnelInput(input)).admit);
+  };
   const material=async (members:readonly MaterialMember[])=>{
     // An aggregate block can quote more than its named anchor. Check every
     // capture before admitting any of the Material's blocks or recipe plans.
     const ids=members.flatMap(member=>member.kind==='capture'?[evidenceRefId(member.ref,'capture')!]:[]);
     const unread=ids.filter(id=>!memberDecisions.has(id));
     for(let offset=0;offset<unread.length;offset+=200){
-      for(const record of await store.evidence(unread.slice(offset,offset+200)))memberDecisions.set(record.id,capture(record));
+      for(const record of await store.evidence(unread.slice(offset,offset+200)))memberDecisions.set(record.id,await capture(record));
     }
     return ids.every(id=>memberDecisions.get(id));
   };
@@ -454,7 +460,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
           if(await this.hasMaterialSource(record,scope,materialOriginals))continue;
           if(bindings.every(binding=>binding.requires!==undefined)||record.ocr?.status==='pending'||record.ocr?.status==='failed')continue;
           if(record.ocrText.length&&await this.memories.isCurrentEvidence(record.id)&&record.provenance?.layer!=='reference'&&record.provenance?.document?.fileIndex?.coverage!=='lightweight'&&
-            await this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))raw.add(record.id);
+            await this.captureExposure(record,'memory',policy,'capture')&&await admission.capture(record))raw.add(record.id);
           if(manualPlans.length+raw.size>maximum)throw new StoreError('Choose a smaller range or fewer recipes for memory extraction',413);
         }
         cursor=page.nextCursor??undefined;
@@ -494,7 +500,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
         if(requirements.some(required=>required!==undefined)){unavailable.push(record.id);continue;}
         if(record.ocr?.status==='pending'){waiting.push(record.id);continue;}
         if(record.ocr?.status==='failed'){unavailable.push(record.id);continue;}
-        if(await this.captureExposure(record,'memory',policy,'capture')&&admission.capture(record))await add(record.id);
+        if(await this.captureExposure(record,'memory',policy,'capture')&&await admission.capture(record))await add(record.id);
       }
       cursor=page.nextCursor??undefined;
     }while(cursor);
