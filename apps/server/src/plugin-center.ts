@@ -1242,6 +1242,10 @@ export class PluginCenter {
         if(record.instance&&pkg&&await this.blockUnsupportedInstance(record.instance,pkg.manifest))continue;
         if(!record.desired){if(record.observed==='restart_required'){record.observed='stopped';record.blockers=[];await this.control.saveBuild(record);}continue;}
         const ready=record.instance&&this.instanceChecked(record.instance);
+        // Early startup can already have mounted this exact selection for
+        // the agent registry. Do not dispose a live service and boot it twice.
+        if(service&&ready&&record.instance?.view.observed==='ready'&&this.serviceFibers.has(record.instance.view.id)&&
+            isDeepStrictEqual(record.activeSelection,record.desired))continue;
         record.observed=ready?(service?'starting':'active'):'blocked';record.blockers=ready?[]:['capability_unverified'];if(service&&record.instance){record.instance.view.observed=ready?'checking':'blocked';record.activeSelection=null;}await this.control.saveBuild(record);
         if(record.instance&&service&&ready)void this.activateServiceInstance(record.instance.view.id).catch(()=>{});
         continue;

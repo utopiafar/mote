@@ -9,6 +9,7 @@ import {officialPluginCatalog, OFFICIAL_PLUGIN_CATALOG} from '../src/official-pl
 import {officialPluginLocalDirectory, pluginManifestSchema} from '../src/plugin-release.js';
 import {cliDriverFromModule, isAgentRuntimeCapability} from '../src/plugins/service-plugin-loader.js';
 import {buildApp} from '../src/app.js';
+import {PluginCrashLoopGuard} from '../src/plugins/plugin-guardrails.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {PluginInstanceView} from '@mote/shared';
 import type {ModelSettingsView, ModelTestResult} from '@mote/shared/models';
@@ -496,6 +497,7 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
 
   // 7. Restart Central and verify resumeCliRuntimeInstances restores live CLI runtime before assembleAgent.
   await node.app.close();
+  const boots = t.mock.method(PluginCrashLoopGuard.prototype, 'beginBoot');
   node = await buildApp({path: configOptions.path, privateCredential: configOptions.privateCredential}, {backgroundWorker: false});
   const restartedModels = await api<ModelSettingsView>('GET', '/api/model-settings');
   assert.ok(restartedModels.json.cliRuntimes?.some(rt => rt.instanceId === readyInst.id));
@@ -508,6 +510,9 @@ test('qoder-cli official plugin installs, probes, lists models, passes connectio
   const liveInst = enabledPlugins.json.instances.find(i => i.id === readyInst.id)!;
   assert.equal(liveInst.desired, true);
   assert.equal(liveInst.observed, 'ready');
+  assert.equal(boots.mock.calls.filter(call => call.arguments[0] === readyInst.id).length, 1,
+    'restoring the selection must keep the CLI mounted by early startup');
+  boots.mock.restore();
   assert.ok(liveInst.allowedActions.includes('configure'), 'enabled CLI runtime should expose configure action');
   assert.ok(liveInst.allowedActions.includes('disable'));
   const windowField = liveInst.configurationSchema.find(field => field.id === 'contextWindow');
