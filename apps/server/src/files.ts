@@ -484,7 +484,10 @@ export class FileStore {
       for(const [table,kind] of [['file_control_state','file_snapshot_input'],['item_outputs','file_snapshot_text']])
         await tx.run(`DELETE FROM ${table} t USING files f,sources s WHERE t.kind=$1 AND t.item_id=f.id
           AND f.source_id=s.id AND s.config_json->>'retention'='reference'`,[kind]);
-      const expired=await tx.all<{id:string}>('DELETE FROM file_uploads WHERE expires_at<=now() RETURNING id');
+      // The durable file version supplies subsequent acknowledgements.
+      // Reclaim committed transport receipts and parts, never age out
+      // a resumable upload solely because it was created long ago.
+      const expired=await tx.all<{id:string}>("DELETE FROM file_uploads WHERE state='committed' OR expires_at<=now() RETURNING id");
       for(const row of expired)tx.afterCommit(()=>rm(join(this.uploads,row.id),{recursive:true,force:true}));
     });
     await this.store.assets.sweep();
