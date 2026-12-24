@@ -72,6 +72,7 @@ export abstract class PgExecutor {
 // a sibling write with ROLLBACK TO. Children have their own independent queue.
 class Frame {
   readonly hooks: Hook[] = [];
+  readonly flush = new Set<(db:PgDatabase)=>Promise<void>>();
   readonly staged = new Map<object,Map<unknown,unknown>>();
   private tail = Promise.resolve();
   private active = true;
@@ -198,6 +199,15 @@ export class PgDatabase extends PgExecutor {
     });
   }
 
+  /** Flush a domain's staged writes once, at the end of the outer transaction.
+   * A rolled-back savepoint contributes neither changes nor a callback. */
+  beforeCommit(write:(db:PgDatabase)=>Promise<void>){
+    const frame=this.context.getStore();
+    if(!frame)throw Error('No active transaction');
+    frame.assertActive();
+    frame.flush.add(write);
+  }
+
   /** Dispatch only when the surrounding unit of work is durable. */
   afterCommit(hook: () => void): void {
     const frame = this.context.getStore();
@@ -217,14 +227,14 @@ export class PgDatabase extends PgExecutor {
     return cache.get(key);
   }
 
-  stage<K,V>(cache:Map<K,V>,key:K,value:V|undefined,publish:()=>void){
+  stage<K,V>(cache:Map<K,V>,key:K,value:V|undefined,publish?:()=>void){
     const frame=this.context.getStore();
-    if(!frame)return publish();
+    if(!frame)return publish?.();
     frame.assertActive();
     let values=frame.staged.get(cache);
     if(!values){values=new Map();frame.staged.set(cache,values);}
     values.set(key,value);
-    frame.hooks.push(publish);
+    if(publish)frame.hooks.push(publish);
   }
 
   get inTransaction() { return !!this.context.getStore(); }
@@ -257,6 +267,7 @@ export class PgDatabase extends PgExecutor {
         for(const [key,value] of changes)merged.set(key,value);
         parent.staged.set(owner,merged);
       }
+      for(const write of child.flush)parent.flush.add(write);
       parent.hooks.push(...child.hooks);
       return value;
     } catch (error) {
@@ -274,7 +285,11 @@ export class PgDatabase extends PgExecutor {
     client.on('error', disconnected);
     try {
       await client.query(`BEGIN ISOLATION LEVEL ${isolation}`);
-      const value = await this.invoke(frame, fn);
+      const value = await this.invoke(frame, async tx=>{
+        const result=await fn(tx);
+        for(const write of frame.flush)await write(this);
+        return result;
+      });
       // A caught statement error leaves a failed transaction. PostgreSQL then
       // acknowledges COMMIT with ROLLBACK, which must never publish hooks.
       const result = await client.query('COMMIT');

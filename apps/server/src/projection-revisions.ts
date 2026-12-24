@@ -42,7 +42,7 @@ export function projectionRevisionSnapshot():Record<string,number>{
 export async function readAllProjectionRevisions(db:PgDatabase):Promise<Record<string,number>>{
   const rows=await db.all<{name:string;value:number}>(
     'SELECT name,value FROM projection_revisions WHERE name=ANY($1::text[])',[ALL_SCOPES]);
-  return Object.fromEntries(rows.map(row=>[row.name,row.value]));
+  return Object.fromEntries(rows.map(row=>[row.name,row.value+pendingRevision(db,row.name)]));
 }
 
 export function projectionRevisionSource(db?:PgDatabase){
@@ -67,26 +67,39 @@ function projectionScopes(scopes:readonly ProjectionScope[]){
   return [...affected];
 }
 
-export async function lockProjectionRevisions(db:PgDatabase,...scopes:readonly ProjectionScope[]){
-  if(!db.inTransaction)throw new Error('Projection locks require a transaction');
-  await db.query('SELECT name FROM projection_revisions WHERE name=ANY($1::text[]) ORDER BY name FOR UPDATE',[projectionScopes(scopes)]);
+// This key has no process-wide values. Each transaction stages only its own
+// increments. Acquire the union of projection rows last, in canonical order,
+// after journal allocation and domain writes (including released savepoints).
+const increments=new Map<string,number>();
+function pendingRevision(db:PgDatabase,scope:string){return db.cached(increments,scope)??0;}
+
+async function publish(db:PgDatabase,scopes:readonly ProjectionScope[],deltas:number[]){
+  const rows=await db.all<{name:string;value:number}>(`
+    WITH locked AS MATERIALIZED (
+      SELECT name FROM projection_revisions WHERE name=ANY($1::text[]) ORDER BY name FOR UPDATE
+    )
+    UPDATE projection_revisions p SET value=p.value+delta.n
+    FROM locked JOIN unnest($1::text[],$2::bigint[]) AS delta(name,n) USING(name)
+    WHERE p.name=locked.name RETURNING p.name,p.value`,[scopes,deltas]);
+  db.afterCommit(()=>{for(const row of rows)notifyProjection(row.name,row.value,db);});
+}
+async function flushRevisions(db:PgDatabase){
+  const scopes=ALL_SCOPES.filter(scope=>pendingRevision(db,scope)>0);
+  await publish(db,scopes,scopes.map(scope=>pendingRevision(db,scope)));
 }
 
 export async function bumpProjectionRevision(db:PgDatabase,...scopes:readonly ProjectionScope[]){
   if(!scopes.length)return;
-  const rows=await db.all<{name:string;value:number}>(`
-    WITH locked AS (
-      SELECT name FROM projection_revisions WHERE name=ANY($1::text[]) ORDER BY name FOR UPDATE
-    )
-    UPDATE projection_revisions p SET value=p.value+1 FROM locked
-    WHERE p.name=locked.name RETURNING p.name,p.value`,[projectionScopes(scopes)]);
-  db.afterCommit(()=>{for(const row of rows)notifyProjection(row.name,row.value,db);});
+  const affected=projectionScopes(scopes);
+  if(!db.inTransaction)return publish(db,affected,affected.map(()=>1));
+  for(const scope of affected)db.stage(increments,scope,pendingRevision(db,scope)+1);
+  db.beforeCommit(flushRevisions);
 }
 
 export async function readProjectionRevision(db:PgDatabase,scope:ProjectionScope){
   const row=await db.get<{value:number}>('SELECT value FROM projection_revisions WHERE name=$1',[scope]);
   if(!row)throw new Error('Missing projection revision '+scope);
-  return row.value;
+  return row.value+pendingRevision(db,scope);
 }
 
 export async function projectionFence(db:PgDatabase,scopes:readonly ProjectionScope[]=ALL_SCOPES){
@@ -96,7 +109,10 @@ export async function projectionFence(db:PgDatabase,scopes:readonly ProjectionSc
     SELECT name,value::text FROM projection_revisions WHERE name=ANY($1::text[])
     UNION ALL
     SELECT 'excluded',encode(sha256(convert_to(coalesce(string_agg(length(id)||':'||id,'' ORDER BY id),''),'UTF8')),'hex') FROM items WHERE privacy_excluded`,[scopes]);
-  const revisions=new Map(rows.map(row=>[row.name,row.value]));
+  const revisions=new Map(rows.map(row=>{
+    const delta=pendingRevision(db,row.name);
+    return [row.name,delta?String(BigInt(row.value)+BigInt(delta)):row.value] as const;
+  }));
   return [...scopes,'excluded'].map(name=>revisions.get(name));
 }
 

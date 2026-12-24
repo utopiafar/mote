@@ -91,3 +91,29 @@ test('operation membership is transactional and its journal orders only committe
   assert.equal(await readOperationProgress(store,'source:root'),undefined);
   assert.deepEqual((await readOperationChanges(store,cursor)).ids,['source:root']);
 });
+
+test('projection publication and journal allocation cannot deadlock across opposing writer orders',async t=>{
+  const {db,close}=await createTestPgDatabase({max:2});
+  t.after(close);
+  const {allocateSequence}=await import('../src/pg-database.js');
+  const left=Promise.withResolvers<void>(),right=Promise.withResolvers<void>();
+  const source=projectionRevisionSource(db),seen:number[]=[];
+  t.after(source.subscribe((name,revision)=>{if(name==='library')seen.push(revision);}));
+  await Promise.all([
+    db.transaction(async tx=>{
+      await bumpProjectionRevision(db,'library');
+      left.resolve();await right.promise;
+      await allocateSequence(tx,'changes');
+      await db.transaction(async()=>{await bumpProjectionRevision(db,'library');});
+      assert.equal(await readProjectionRevision(db,'library'),3);
+    },{maxRetries:0}),
+    db.transaction(async tx=>{
+      await allocateSequence(tx,'changes');
+      right.resolve();await left.promise;
+      await bumpProjectionRevision(db,'library');
+    },{maxRetries:0}),
+  ]);
+  assert.equal(await readProjectionRevision(db,'library'),3);
+  assert.equal((await source.snapshot()).nav,3);
+  assert.deepEqual(seen.sort(),[1,3]);
+});
