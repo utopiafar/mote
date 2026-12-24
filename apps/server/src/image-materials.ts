@@ -77,7 +77,7 @@ export async function imageMaterialProjection(store:Store,id:string):Promise<Ima
  // even when it failed before publishing a product.
  const stages=await store.db.all("SELECT slot AS name,substr(kind,8) AS kind FROM jobs WHERE operation_id=$1 AND active AND kind LIKE 'images.%'",['image:'+id]);
  const kinds=new Map(stages.map(row=>[String(row.name),String(row.kind)]));
- const jobs=(await store.db.all("SELECT revision AS kind,content_text AS state,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE item_id=$1 AND kind='perception_job'",[id])).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
+ const jobs=(await store.db.all("SELECT revision AS kind,content_text AS state,metadata_json->>'error' AS error FROM pipeline_work_queue WHERE item_id=$1 AND kind='perception_job' ORDER BY revision,id",[id])).map(row=>({name:String(row.kind),kind:kinds.get(String(row.kind)),state:String(row.state),error:row.error?String(row.error):null}));
  const settings=await store.db.get("SELECT value FROM runtime_state WHERE key='perception-effective'");
  let originalAvailable=false;
  if(input.hash){

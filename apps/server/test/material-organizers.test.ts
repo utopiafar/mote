@@ -575,3 +575,34 @@ test('organizer status excludes historical failures and counts current failures 
  const restarted=new MaterialOrganizerRuntime(store,materials);cleanup.push(()=>restarted.close());
  assert.equal((await restarted.status()).failedSteps,1,'a missing plugin must not silently remove the current failure');
 });
+
+test('a changed OCR result during a build discards the pending draft and rebuilds from the settled input',async t=>{
+  const {store,materials,organizers}=await fixture(t),id=randomUUID(),key=materialId('fixture-image',id);
+  const png=await sharp({create:{width:6,height:6,channels:3,background:'#505050'}}).png().toBuffer();
+  const states:string[]=[];
+  organizers.registry.register({id:'fixture.ocr',version:'1',exclusive:true,
+    select:r=>r.id===id?{captureId:r.id}:undefined,identity:()=>key,
+    async build(reader){
+      const capture=await reader.capture();assert.ok(capture);
+      const image=(await reader.file(id))?.image;assert.ok(image);
+      const state=image.jobs.find(job=>job.name==='ocr')?.state;assert.ok(state);
+      states.push(state);
+      if(states.length===1){
+        // The processing queue can settle independently of the original's journal.
+        await store.db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+          VALUES($1,$2,'perception_job','ocr','failed','{"error":"model_missing"}',true,now(),now())`,['generated-ocr:'+id,id]);
+      }
+      return {id:key,kind:'fixture.ocr',schemaVersion:1,title:state,
+        origin:{sourceId:'fixture-image',externalId:id,deviceId:capture.deviceId},
+        blocks:[{id:'body',kind:'text',format:'plain',text:state,memberIds:[id]}],
+        members:[{id,kind:'capture',ref:'capture:'+id}],coverage:{state:'complete'},
+        fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
+    }});
+  await store.ingest({id,deviceId:'fixture-screen',deviceName:'Generated',platform:'macos',source:'screen',capturedAt:at(0),
+    durationMs:1000,ocrText:'Generated',imageMime:'image/png',imageBase64:png.toString('base64')});
+  await organizers.tick();
+  assert.deepEqual(states,['pending','failed']);
+  assert.equal((await materials.get(key))?.title,'failed');
+  const steps=await store.db.all("SELECT state FROM jobs WHERE kind='material.organizer' AND input->>'organizerId'='fixture.ocr' ORDER BY queue_seq");
+  assert.deepEqual(steps.map(step=>step.state),['superseded','succeeded']);
+});

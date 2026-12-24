@@ -959,11 +959,11 @@ export class MaterialOrganizerRuntime {
     const db=this.store.db;
     const rows=ids.length?(await db.all(`SELECT metadata_json::text FROM pipeline_work_queue
       WHERE id=ANY($1::text[]) AND kind='mo_group' AND current LIMIT 500`,[ids])).map(r=>JSON.parse(String(r.metadata_json)) as OrganizerGroupRow):[];
-    if(!rows.length){this.lastRepairStaleSignature=signature;return;}
+    if(!rows.length){this.lastRepairStaleSignature=signature;return [];}
     const candidates=rows.filter(prior=>!this.repairedGenerations.has(`${prior.group_key}:${prior.generation}`));
-    if(!candidates.length){this.lastRepairStaleSignature=signature;return;}
-    const committedRepairs:string[]=[];
-    await db.transaction(async tx=>{
+    if(!candidates.length){this.lastRepairStaleSignature=signature;return [];}
+    return db.transaction(async tx=>{
+      const committedRepairs:string[]=[],steps:string[]=[];
       await lockEvidence(tx,['material:organizers']);
       const nowIso=new Date().toISOString();
       for(const prior of candidates){
@@ -990,12 +990,15 @@ export class MaterialOrganizerRuntime {
         await db.run("UPDATE pipeline_work_queue SET metadata_json=jsonb_set(metadata_json,'{generation}',to_jsonb($1::bigint)),updated_at=$2 WHERE id=$3 AND kind='mo_group'",[input.generation,nowIso,`mo_grp:${prior.group_key}`]);
         await db.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES($1,$2,'mo_digest',$3,$4,'{}',true,$5,$6)
           ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,current=true,updated_at=excluded.updated_at`,[`mo_dig:${prior.group_key}`,prior.group_key,String(input.generation),replayDigest,nowIso,nowIso]);
-        await this.executor.enqueue(`material-organizer:${prior.group_key}`,ORGANIZER_STEP,input,{id:digest([ORGANIZER_STEP,prior.group_key,input.generation]),generation:{slot:'organize',version:String(input.generation)}});
+        const id=digest([ORGANIZER_STEP,prior.group_key,input.generation]);
+        await this.executor.enqueue(`material-organizer:${prior.group_key}`,ORGANIZER_STEP,input,{id,generation:{slot:'organize',version:String(input.generation)}});
+        steps.push(id);
       }
       tx.afterCommit(()=>{
         for(const marker of committedRepairs)this.repairedGenerations.add(marker);
         if(!committedRepairs.length)this.lastRepairStaleSignature=signature;
       });
+      return steps;
     });
   }
   private async selectedFor(captureId:string){
@@ -1253,7 +1256,27 @@ export class MaterialOrganizerRuntime {
       const waiting=await this.store.db.all("SELECT id FROM jobs WHERE kind=$1 AND state='waiting' AND available_at<=$2 ORDER BY available_at LIMIT 500",[ORGANIZER_STEP,Date.now()]) as {id:string}[];
       await this.executor.drain([...new Set([...stepIds,...waiting.map(row=>row.id)])]);
       await this.executor.drain(await this.retryReadyRetirements());
-      for(const id of stepIds){const failure=this.failures.get(id);if(failure)throw failure;}
+      // OCR and other producers can finish between reading the file and
+      // committing its Material. Only a durably superseded input can be
+      // rebuilt. A newer change on the journal takes precedence over repair.
+      let changed=false;
+      for(const id of stepIds){
+        const failure=this.failures.get(id);
+        if(!failure)continue;
+        this.failures.delete(id);
+        if(!(failure instanceof ExecutionFailure&&failure.category==='stale'&&failure.code==='input_changed'&&
+            (await this.executor.get(id))?.state==='superseded'))throw failure;
+        changed=true;
+      }
+      if(changed&&this.accepting&&!this.closed&&!await this.hasBacklog()){
+        const repairs=await organizerRepairs(this.store.db,ORGANIZER_STEP,this.lastRepairStaleSignature);
+        const rebuilt=await this.repairStale(repairs);
+        await this.executor.drain(rebuilt);
+        for(const id of rebuilt){
+          const failure=this.failures.get(id);this.failures.delete(id);
+          if(failure)throw failure;
+        }
+      }
       await this.materials.index?.tick(limit);
       return count;
     }finally{this.running=undefined;release();if(this.accepting&&!this.closed)await this.afterTick?.();}
