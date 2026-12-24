@@ -418,7 +418,7 @@ export class AssistantIdeas{
     }
    }
   }
-  for(let attempt=0;attempt<2;attempt++){
+  for(let attempt=0;attempt<8;attempt++){
    const attemptNow=attempt===0?now:Date.now();
    const before=canCache?await this.revisionState():undefined;
    const reusableBase=canCache&&isUnfiltered&&before&&this.baseCache&&this.baseCache.baseKey===before.baseKey&&this.baseCache.contentRevision===before.rev.contentRevision&&attemptNow<this.baseCache.nextSnoozeAt
@@ -524,7 +524,7 @@ export class AssistantIdeas{
     return this.baseCache.mine.length+this.baseCache.yoursCards.length+this.baseCache.clarifications.length;
    }
   }
-  for(let attempt=0;attempt<2;attempt++){
+  for(let attempt=0;attempt<8;attempt++){
    const attemptNow=attempt===0?now:Date.now();
    const before=canCache?await this.revisionState():undefined;
    let nextSnoozeAt=Infinity;

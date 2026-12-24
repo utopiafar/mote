@@ -13,7 +13,9 @@ import {buildApp} from '../src/app.js';
 import type {AssistantCardPublication} from '../src/assistant-cards.js';
 import type {ConfigurationPlatformOptions} from '../src/config.js';
 import type {OwnerQuestionProvider} from '../src/owner-question-contract.js';
-import {OwnerQuestions} from '../src/owner-questions.js';
+import {checkOldEpochRefusal} from './helpers/pg-catalog.js';
+import {observeRowWrites} from './fixtures/pg-writer.js';
+import {installPgEpoch8Schema} from '../src/pg-schema.js';
 import {TaskRecords} from '../src/task-records.js';
 
 const token='generated-ideas-owner',headers={authorization:'Bearer '+token};
@@ -24,9 +26,9 @@ const ignoreAllUrl='/api/assistant/ideas/ignore-all';
 const captureAt='2026-11-20T01:00:00Z';
 type Original={id:string;text:string};
 
-async function until(check:()=>boolean,label:string){
+async function until(check:()=>boolean|Promise<boolean>,label:string){
  const end=Date.now()+10_000;
- while(Date.now()<end){if(check())return;await new Promise(resolve=>setTimeout(resolve,10));}
+ while(Date.now()<end){if(await check())return;await new Promise(resolve=>setTimeout(resolve,10));}
  throw Error('Timed out waiting for '+label);
 }
 
@@ -50,18 +52,18 @@ async function fixture(t:TestContext,options:{configured?:boolean;query?:(input:
   id:'fixture.ideas',version:'1',installationEpoch:'generated',validate:()=>true,
   answer:()=>({kind:'continued',continuationId:'fixture:continued'}),
  };
- questions.register(provider);
+ await questions.register(provider);
 
  const capture=async(text:string):Promise<Original>=>{
   const id=randomUUID();
   await store.ingest({id,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'note',capturedAt:captureAt,durationMs:0,ocrText:text});
   return {id,text};
  };
- const publish=(kind:AssistantCardPublication['kind'],original?:Original,override:Partial<AssistantCardPublication>={},expectedRevision?:number)=>
-  cards.publish({id:randomUUID(),kind,matterId:null,version:'v1',state:'open',title:'Generated '+kind,body:'Generated card detail',
+ const publish=async (kind:AssistantCardPublication['kind'],original?:Original,override:Partial<AssistantCardPublication>={},expectedRevision?:number)=>
+  await cards.publish({id:randomUUID(),kind,matterId:null,version:'v1',state:'open',title:'Generated '+kind,body:'Generated card detail',
    evidence:original?[{id:original.id,quote:original.text}]:[],evidenceDependencies:{version:1,complete:true,ids:original?[original.id]:[]},
    ...override},expectedRevision,all,()=>{});
- const question=(original?:Original)=>questions.create(provider,{
+ const question=async (original?:Original)=>await questions.create(provider,{
   key:randomUUID(),operationId:'fixture:ideas',workId:'fixture:ideas',title:'Generated clarification',
   prompt:'Which generated record should be used?',choices:[],evidence:original?[{id:original.id,quote:original.text}]:[],
   dependencyIds:original?[original.id]:[],
@@ -80,21 +82,21 @@ async function fixture(t:TestContext,options:{configured?:boolean;query?:(input:
  const taskInput=async(item:IdeaItem)=>{
   const response=await app.inject({url:'/api/assistant-cards/'+item.id+'?'+scoped(all),headers});
   assert.equal(response.statusCode,200,response.body);
-  const card=response.json<ReturnType<typeof cards.get>>();
+  const card=await response.json<ReturnType<typeof cards.get>>();
   assert.equal(card.revision,item.revision);
   assert.ok(card.taskScope);
   return {cardId:item.id,expectedRevision:item.revision,goal:card.title,scope:card.taskScope,requestId:randomUUID()};
  };
  const start=(input:Awaited<ReturnType<typeof taskInput>>)=>app.inject({method:'POST',url:'/api/assistant/tasks',headers,payload:input});
- return {app,store,cards,questions,capture,publish,question,read,nav,ignoreAll,taskInput,start,connections:node.connections};
+ return {app,store,cards,organizer:node.materialOrganizer,questions,capture,publish,question,read,nav,ignoreAll,taskInput,start,connections:node.connections};
 }
 
 test('ID1-01 suggestions, question cards and clarifications share the list and badge',async t=>{
  const f=await fixture(t),original=await f.capture('Generated scope for suggestions');
- const first=f.publish('suggestion',original),second=f.publish('suggestion',original);
- const question=f.publish('question',original),clarification=f.question(original);
- f.publish('activity',original);
- f.publish('suggestion',original,{state:'resolved'});
+ const first=await f.publish('suggestion',original),second=await f.publish('suggestion',original);
+ const question=await f.publish('question',original),clarification=await f.question(original);
+ await f.publish('activity',original);
+ await f.publish('suggestion',original,{state:'resolved'});
  const view=await f.read();
  assert.deepEqual(view.mine.map(item=>item.id),[second.id,first.id]);
  assert.ok(view.mine.every(item=>item.source==='card'&&item.kind==='suggestion'));
@@ -111,14 +113,14 @@ test('ID1-01 suggestions, question cards and clarifications share the list and b
 
 test('ID1-02 starting a suggestion moves it into started with honest task progress',async t=>{
  const f=await fixture(t),original=await f.capture('Generated accepted suggestion original');
- const card=f.publish('suggestion',original);
+ const card=await f.publish('suggestion',original);
  const before=await f.read();
  assert.equal((await f.nav()).count,1);
  const command=await f.taskInput(before.mine[0]);
  const response=await f.start({...command,goal:'Generated edited task goal'});
  assert.equal(response.statusCode,200,response.body);
  const {taskId}=response.json<{taskId:string}>();
- const current=await f.read(),record=new TaskRecords(f.store).get(taskId);
+ const current=await f.read(),record=await new TaskRecords(f.store).get(taskId);
  assert.deepEqual(current.mine,[]);
  assert.equal(current.started.length,1);
  assert.equal(current.started[0].taskId,taskId);
@@ -127,7 +129,7 @@ test('ID1-02 starting a suggestion moves it into started with honest task progre
  assert.equal(current.started[0].progress,record.state==='blocked'?'需要你补充':'已完成 0/1');
  assert.ok(Date.parse(current.started[0].updatedAt)>=Date.parse(record.updatedAt));
  assert.notEqual(current.revision,before.revision);
- assert.equal(f.cards.get(card.id,all).acceptedTaskId,taskId);
+ assert.equal((await f.cards.get(card.id,all)).acceptedTaskId,taskId);
  assert.equal((await f.nav()).count,0);
 });
 
@@ -158,14 +160,14 @@ test('a started suggestion waiting on its own owner question is not duplicated a
   },
  });
  const original=await f.capture('Generated rent reminder original');
- f.publish('suggestion',original,{title:'Generated offer: set up monthly rent reminder'});
+ await f.publish('suggestion',original,{title:'Generated offer: set up monthly rent reminder'});
  const before=await f.read();
  const command=await f.taskInput(before.mine[0]);
  const started=await f.start(command);
  assert.equal(started.statusCode,200,started.body);
  const {taskId}=started.json<{taskId:string}>();
  const records=new TaskRecords(f.store);
- await until(()=>records.get(taskId).state==='blocked','task blocked on clarification');
+ await until(async ()=>(await records.get(taskId)).state==='blocked','task blocked on clarification');
 
  // Only one row appears in Ideas (under yours), never duplicated in started.
  const waiting=await f.read();
@@ -180,7 +182,7 @@ test('a started suggestion waiting on its own owner question is not duplicated a
  const reply=await f.app.inject({method:'POST',url:'/api/owner-questions/'+waiting.yours[0].id+'/reply',headers,
   payload:{requestId:randomUUID(),expectedRevision:waiting.yours[0].revision,action:'answer',answer:'1st of each month, 2 days early'}});
  assert.equal(reply.statusCode,200,reply.body);
- await until(()=>records.get(taskId).state==='succeeded','resumed task succeeded');
+ await until(async ()=>(await records.get(taskId)).state==='succeeded','resumed task succeeded');
 
  const finished=await f.read();
  assert.deepEqual(finished.yours,[]);
@@ -220,11 +222,12 @@ test('ignoring a blocked suggestion clarification returns the task to started wi
   },
  });
  const original=await f.capture('Generated blocked original');
- f.publish('suggestion',original,{title:'Generated blocked suggestion'});
+ await f.publish('suggestion',original,{title:'Generated blocked suggestion'});
  const command=await f.taskInput((await f.read()).mine[0]);
- const {taskId}=(await f.start(command)).json<{taskId:string}>();
+ const response=await f.start(command);assert.equal(response.statusCode,200,response.body);
+ const {taskId}=response.json<{taskId:string}>();
  const records=new TaskRecords(f.store);
- await until(()=>records.get(taskId).state==='blocked','task blocked');
+ await until(async ()=>(await records.get(taskId)).state==='blocked','task blocked');
 
  const waiting=await f.read();
  assert.equal(waiting.yours.length,1);
@@ -255,9 +258,10 @@ test('main chat can stop a suggestion task while another conversation cannot see
   },
  });
  const original=await f.capture('Generated stoppable original');
- f.publish('suggestion',original,{title:'Generated stoppable suggestion'});
+ await f.publish('suggestion',original,{title:'Generated stoppable suggestion'});
  const command=await f.taskInput((await f.read()).mine[0]);
- const {taskId}=(await f.start(command)).json<{taskId:string}>();
+ const response=await f.start(command);assert.equal(response.statusCode,200,response.body);
+ const {taskId}=response.json<{taskId:string}>();
 
  const main=(await f.app.inject({url:'/api/conversations/main',headers})).json<{id:string}>();
  const mainTasks=(await f.app.inject({url:`/api/conversations/${main.id}/assistant-tasks`,headers})).json<{items:ConversationTaskStatus[]}>().items;
@@ -293,30 +297,30 @@ test('main chat cannot cancel a suggestion task after its original is excluded o
 
  // Case 1: excluding the original revokes card visibility and blocks main-chat cancellation.
  const excludedOriginal=await f.capture('Generated excluded cancel original');
- f.publish('suggestion',excludedOriginal,{title:'Generated excluded task'});
+ await f.publish('suggestion',excludedOriginal,{title:'Generated excluded task'});
  const firstCommand=await f.taskInput((await f.read()).mine[0]);
  const firstTaskId=(await f.start(firstCommand)).json<{taskId:string}>().taskId;
- f.store.db.prepare("UPDATE items SET payload_json=json_set(payload_json,'$.privacy.excluded',json('true')),privacy_excluded=1 WHERE id=?").run(excludedOriginal.id);
+ await f.store.db.run("UPDATE items SET payload_json=jsonb_set(payload_json,'{privacy,excluded}','true'::jsonb),privacy_excluded=true WHERE id=$1", [excludedOriginal.id]);
  const deniedExcluded=await f.app.inject({method:'POST',url:`/api/conversations/${main.id}/assistant-tasks/${firstTaskId}/cancel`,headers});
  assert.equal(deniedExcluded.statusCode,404);
 
  // Case 2: republishing the accepted card supersedes its version and blocks main-chat cancellation.
  const updatedOriginal=await f.capture('Generated republished cancel original');
- const card=f.publish('suggestion',updatedOriginal,{title:'Generated versioned task'});
+ const card=await f.publish('suggestion',updatedOriginal,{title:'Generated versioned task'});
  const secondCommand=await f.taskInput((await f.read()).mine[0]);
  const secondTaskId=(await f.start(secondCommand)).json<{taskId:string}>().taskId;
- const currentCard=f.cards.get(card.id,all);
- f.publish('suggestion',updatedOriginal,{id:card.id,version:'v2',title:'Generated updated task'},currentCard.revision);
+ const currentCard=await f.cards.get(card.id,all);
+ await f.publish('suggestion',updatedOriginal,{id:card.id,version:'v2',title:'Generated updated task'},currentCard.revision);
  const deniedSuperseded=await f.app.inject({method:'POST',url:`/api/conversations/${main.id}/assistant-tasks/${secondTaskId}/cancel`,headers});
  assert.equal(deniedSuperseded.statusCode,404);
 });
 
 test('ID1-03 a stale watermark keeps new cards and newly published versions',async t=>{
  const f=await fixture(t);
- const edited=f.publish('suggestion'),dismissed=f.publish('question'),clarification=f.question();
+ const edited=await f.publish('suggestion'),dismissed=await f.publish('question'),clarification=await f.question();
  const before=await f.read();
- const fresh=f.publish('suggestion');
- f.publish('suggestion',undefined,{id:edited.id,version:'v2'},edited.revision);
+ const fresh=await f.publish('suggestion');
+ await f.publish('suggestion',undefined,{id:edited.id,version:'v2'},edited.revision);
  const response=await f.ignoreAll(before.watermark);
  assert.equal(response.statusCode,200,response.body);
  const result=ideasIgnoreAllResultSchema.parse(response.json()),after=await f.read();
@@ -324,7 +328,7 @@ test('ID1-03 a stale watermark keeps new cards and newly published versions',asy
  assert.deepEqual(after.mine.map(item=>item.id),[edited.id,fresh.id]);
  assert.ok(after.mine.every(item=>item.seq>before.watermark));
  assert.deepEqual(after.yours.map(item=>item.id),[clarification.id]);
- assert.equal(f.cards.get(dismissed.id,all).feedback.at(-1)?.action,'ignore');
+ assert.equal((await f.cards.get(dismissed.id,all)).feedback.at(-1)?.action,'ignore');
  assert.equal((await f.nav()).count,3);
  const retried=await f.ignoreAll(before.watermark);
  assert.equal(retried.statusCode,200,retried.body);
@@ -332,7 +336,7 @@ test('ID1-03 a stale watermark keeps new cards and newly published versions',asy
 });
 
 test('ID2-04 bulk ignore dismisses the clarifications the surface has seen',async t=>{
- const f=await fixture(t),card=f.publish('suggestion'),question=f.question();
+ const f=await fixture(t),card=await f.publish('suggestion'),question=await f.question();
  const before=await f.read();
  assert.equal(before.mine.length,1);
  assert.equal(before.yours.length,1);
@@ -350,18 +354,18 @@ test('ID2-04 bulk ignore dismisses the clarifications the surface has seen',asyn
  assert.equal(detail.statusCode,200,detail.body);
  assert.equal(detail.json().state,'ignored','ignoring the Ideas row resolves the question as ignored');
  assert.equal('ignoredAt' in detail.json(),false);
- assert.deepEqual(f.cards.get(card.id,all).feedback.map(value=>value.action),['ignore']);
+ assert.deepEqual((await f.cards.get(card.id,all)).feedback.map(value=>value.action),['ignore']);
 });
 
 test('ID2-04 a clarification created after the read stays even in the same millisecond',async t=>{
  const f=await fixture(t),at=Date.parse('2026-11-21T06:00:00Z');
  t.mock.timers.enable({apis:['Date'],now:at});
- const card=f.publish('suggestion'),seen=f.question();
+ const card=await f.publish('suggestion'),seen=await f.question();
  const before=await f.read();
  assert.deepEqual(before.mine.map(item=>item.id),[card.id]);
  assert.deepEqual(before.yours.map(item=>item.id),[seen.id]);
  assert.equal(before.questionWatermark,at);
- const unseen=f.question();
+ const unseen=await f.question();
  assert.equal(unseen.updatedAt,seen.updatedAt);
  t.mock.timers.setTime(at+1000);
  const response=await f.ignoreAll(before.watermark,before.questionWatermark,before.revision);
@@ -380,11 +384,11 @@ test('ID2-04 a clarification created after the read stays even in the same milli
 test('ID2-04 two views at the same watermark cannot widen each other\'s bulk ignore',async t=>{
  const f=await fixture(t),at=Date.parse('2026-11-21T06:00:00Z');
  t.mock.timers.enable({apis:['Date'],now:at});
- const card=f.publish('suggestion'),seen=f.question();
+ const card=await f.publish('suggestion'),seen=await f.question();
  const first=await f.read();
  assert.deepEqual(first.mine.map(item=>item.id),[card.id]);
  assert.deepEqual(first.yours.map(item=>item.id),[seen.id]);
- const unseen=f.question();
+ const unseen=await f.question();
  assert.equal(unseen.updatedAt,seen.updatedAt);
  const second=await f.read();
  assert.deepEqual(new Set(second.yours.map(item=>item.id)),new Set([seen.id,unseen.id]));
@@ -410,11 +414,11 @@ test('ID2-04 two views at the same watermark cannot widen each other\'s bulk ign
 test('ID2-04 the latest view can dismiss the complete list it displayed',async t=>{
  const f=await fixture(t),at=Date.parse('2026-11-21T06:00:00Z');
  t.mock.timers.enable({apis:['Date'],now:at});
- const card=f.publish('suggestion'),seen=f.question();
+ const card=await f.publish('suggestion'),seen=await f.question();
  const first=await f.read();
  assert.deepEqual(first.mine.map(item=>item.id),[card.id]);
  assert.deepEqual(first.yours.map(item=>item.id),[seen.id]);
- const unseen=f.question();
+ const unseen=await f.question();
  assert.equal(unseen.updatedAt,seen.updatedAt);
  const second=await f.read();
  assert.deepEqual(new Set(second.yours.map(item=>item.id)),new Set([seen.id,unseen.id]));
@@ -439,9 +443,9 @@ test('ID2-04 the latest view can dismiss the complete list it displayed',async t
 test('ID2-04 a clarification retained by an older view can be dismissed after reloading',async t=>{
  const f=await fixture(t),at=Date.parse('2026-11-21T06:00:00Z');
  t.mock.timers.enable({apis:['Date'],now:at});
- const card=f.publish('suggestion'),seen=f.question();
+ const card=await f.publish('suggestion'),seen=await f.question();
  const first=await f.read();
- const unseen=f.question();
+ const unseen=await f.question();
  assert.equal(unseen.updatedAt,seen.updatedAt);
  const second=await f.read();
  assert.deepEqual(new Set(second.yours.map(item=>item.id)),new Set([seen.id,unseen.id]));
@@ -474,7 +478,7 @@ test('ID1-04 a snoozed card stays out of both views until tomorrow at 09:00',asy
  const f=await fixture(t);
  let now=Date.parse('2026-11-21T08:00:00+08:00');
  t.mock.method(Date,'now',()=>now);
- const until='2026-11-22T09:00:00+08:00',card=f.publish('suggestion');
+ const until='2026-11-22T09:00:00+08:00',card=await f.publish('suggestion');
  const before=await f.nav();
  const response=await f.app.inject({method:'POST',url:'/api/assistant-cards/'+card.id+'/feedback?'+scoped(all),
   headers,payload:{expectedRevision:card.revision,action:'later',until}});
@@ -496,7 +500,7 @@ test('ID1-04 a snoozed card stays out of both views until tomorrow at 09:00',asy
 
 test('ID1-05 two tabs starting the same revision admit only one task and batch',async t=>{
  const f=await fixture(t),original=await f.capture('Generated simultaneous start original');
- f.publish('suggestion',original);
+ await f.publish('suggestion',original);
  const [idea]=(await f.read()).mine;
  const command=await f.taskInput(idea),inputs=[command,{...command,requestId:randomUUID()}];
  const responses=await Promise.all(inputs.map(f.start));
@@ -506,15 +510,15 @@ test('ID1-05 two tabs starting the same revision admit only one task and batch',
  const replay=await f.start(inputs[winner]);
  assert.equal(replay.statusCode,200,replay.body);
  assert.equal(replay.json().taskId,taskId);
- const tasks=f.store.db.prepare("SELECT id FROM task_records WHERE kind='assistant.task'").all();
+ const tasks=await f.store.db.all("SELECT id FROM task_records WHERE kind='assistant.task'");
  assert.deepEqual(tasks.map(row=>row.id),[taskId]);
- assert.equal(f.store.db.prepare("SELECT count(*) n FROM task_records WHERE kind='batch.item'").get()?.n,1);
+ assert.equal((await f.store.db.get("SELECT count(*) n FROM task_records WHERE kind='batch.item'"))?.n,1);
  assert.deepEqual((await f.read()).started.map(item=>item.taskId),[taskId]);
 });
 
 test('ID1-06 answering through the chat question route removes the clarification and lowers the badge',async t=>{
  const f=await fixture(t);
- const pending=f.question(),card=f.publish('question');
+ const pending=await f.question(),card=await f.publish('question');
  const before=await f.read(),navBefore=await f.nav();
  assert.ok(before.yours.some(item=>item.id===pending.id&&item.actions.includes('answer')));
  assert.equal(navBefore.count,2);
@@ -526,7 +530,7 @@ test('ID1-06 answering through the chat question route removes the clarification
  assert.deepEqual(after.yours.map(item=>item.id),[card.id]);
  assert.equal((await f.nav()).count,1);
  assert.notEqual(after.revision,before.revision);
- f.publish('question',undefined,{id:card.id,version:'v2',state:'resolved'},card.revision);
+ await f.publish('question',undefined,{id:card.id,version:'v2',state:'resolved'},card.revision);
  assert.deepEqual((await f.read()).yours,[]);
  assert.equal((await f.nav()).count,0);
 });
@@ -534,9 +538,9 @@ test('ID1-06 answering through the chat question route removes the clarification
 test('scoped ideas hide other originals and cannot supply a global dismissal watermark',async t=>{
  const f=await fixture(t);
  const selected=await f.capture('Generated selected original'),outside=await f.capture('Generated unselected original');
- const card=f.publish('suggestion',selected),other=f.publish('suggestion',outside);
- const question=f.question(selected),otherQuestion=f.question(outside);
- const ungrounded=f.publish('suggestion');
+ const card=await f.publish('suggestion',selected),other=await f.publish('suggestion',outside);
+ const question=await f.question(selected),otherQuestion=await f.question(outside);
+ const ungrounded=await f.publish('suggestion');
  assert.deepEqual((await f.read()).mine.find(item=>item.id===ungrounded.id)?.actions,['later','ignore']);
  const scope:QueryScope={kind:'selection',evidenceIds:[selected.id]};
  const filtered=await f.read(scope);
@@ -548,7 +552,7 @@ test('scoped ideas hide other originals and cannot supply a global dismissal wat
  assert.equal(ignored.statusCode,200,ignored.body);
  assert.equal(ignored.json().ignored,0);
  assert.equal((await f.nav()).count,5);
- f.store.delete(selected.id);
+ await f.store.delete(selected.id);
  const remaining=await f.read();
  assert.deepEqual(remaining.mine.map(item=>item.id),[ungrounded.id,other.id]);
  assert.deepEqual(remaining.yours.map(item=>item.id),[otherQuestion.id]);
@@ -557,7 +561,7 @@ test('scoped ideas hide other originals and cannot supply a global dismissal wat
 
 test('ideas include pending clarifications beyond the first owner-question page',async t=>{
  const f=await fixture(t);
- const ids=Array.from({length:101},()=>f.question().id);
+ const ids=await Promise.all(Array.from({length:101},async ()=>(await f.question()).id));
  const view=await f.read();
  assert.deepEqual(view.yours.map(item=>item.id).sort(),ids.sort());
  assert.equal(view.watermark,0);
@@ -577,51 +581,57 @@ test('idea routes require owner authorization and a valid scope and watermark',a
 });
 
 test('bulk ignore rolls back prior card feedback when a later write fails',async t=>{
- const f=await fixture(t),first=f.publish('question'),second=f.publish('suggestion');
+ const f=await fixture(t),first=await f.publish('question'),second=await f.publish('suggestion');
  const before=await f.read();
- f.store.db.exec(`CREATE TEMP TRIGGER generated_ignore_failure BEFORE INSERT ON assistant_card_feedback
-  WHEN new.card_id='${first.id}' BEGIN SELECT RAISE(ABORT,'Generated feedback write failure'); END`);
+ await f.store.db.exec(`CREATE FUNCTION generated_ignore_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'Generated feedback write failure'; END $$;
+  CREATE TRIGGER generated_ignore_failure BEFORE INSERT ON assistant_card_feedback
+  FOR EACH ROW WHEN (new.card_id='${first.id}') EXECUTE FUNCTION generated_ignore_failure()`);
  const failed=await f.ignoreAll(before.watermark);
  assert.equal(failed.statusCode,500,failed.body);
  assert.equal((await f.read()).revision,before.revision);
  assert.equal((await f.nav()).count,2);
- assert.deepEqual(f.cards.get(second.id,all).feedback,[]);
- f.store.db.exec('DROP TRIGGER generated_ignore_failure');
+ assert.deepEqual((await f.cards.get(second.id,all)).feedback,[]);
+ await f.store.db.exec('DROP TRIGGER generated_ignore_failure ON assistant_card_feedback; DROP FUNCTION generated_ignore_failure()');
  const retried=await f.ignoreAll(before.watermark);
  assert.equal(retried.statusCode,200,retried.body);
  assert.equal(retried.json().ignored,2);
  assert.equal((await f.nav()).count,0);
 });
 
-test('upgrading a legacy vault drops owner_question surface-cache tables and normal GET /api/assistant/ideas makes zero SQLite writes',async t=>{
- const f=await fixture(t),pending=f.question();
+test('Epoch 8 refuses incompatible Ideas caches and normal GET /api/assistant/ideas writes no rows',async t=>{
+ const f=await fixture(t),pending=await f.question();
  const db=f.store.db;
- db.exec(`
+ await checkOldEpochRefusal(db,`
   CREATE TABLE owner_question_surfaces(watermark INTEGER PRIMARY KEY,questions TEXT NOT NULL);
   CREATE TABLE owner_question_surface_views(view_revision TEXT PRIMARY KEY,watermark INTEGER NOT NULL,questions TEXT NOT NULL);
+  INSERT INTO owner_question_surfaces VALUES(1000,'[]');
+  INSERT INTO owner_question_surface_views VALUES('v1',1000,'[]');
  `);
- db.prepare('INSERT INTO owner_question_surfaces VALUES(?,?)').run(1000,'[]');
- db.prepare('INSERT INTO owner_question_surface_views VALUES(?,?,?)').run('v1',1000,'[]');
- new OwnerQuestions(f.store);
- assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('owner_question_surfaces','owner_question_surface_views')").all(),[]);
- // Normal Ideas reads perform zero SQLite writes and do not recreate the retired cache tables.
- const changesBefore=Number(db.prepare('SELECT total_changes() n').get()!.n);
+ const retired=()=>db.all("SELECT relname FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('owner_question_surfaces','owner_question_surface_views')");
+ assert.deepEqual(await retired(),[]);
+ const wrote=await observeRowWrites(f.store);
  const view=await f.read();
  assert.deepEqual(view.yours.map(item=>item.id),[pending.id]);
- assert.equal(Number(db.prepare('SELECT total_changes() n').get()!.n),changesBefore,'normal GET /api/assistant/ideas writes no SQLite rows');
- assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('owner_question_surfaces','owner_question_surface_views')").all(),[]);
- // Idempotent on second construction.
- new OwnerQuestions(f.store);
+ assert.equal(await wrote(),false,'normal GET /api/assistant/ideas writes no PostgreSQL rows');
+ assert.deepEqual(await retired(),[]);
+ await installPgEpoch8Schema(db);
+ assert.deepEqual(await retired(),[]);
 });
 
 test('Ideas SWR coalesces capture refresh, honors force and keeps owner writes strongly consistent',async t=>{
- const f=await fixture(t),original=await f.capture('Generated SWR original'),firstCard=f.publish('suggestion',original);
+ const f=await fixture(t);
+ // Hold derived Material publication outside the raw-capture window. It
+ // independently advances the strong Ideas revision just like an owner edit.
+ f.organizer.quiesce();
+ await f.organizer.drainAccepted();
+ const original=await f.capture('Generated SWR original'),firstCard=await f.publish('suggestion',original);
  const cold=await f.read();
  const candidates=t.mock.method(f.cards,'ideaCandidates');
  const {IdeasProjectionRevisions}=await import('../src/projection-revisions.js'),revisions=new IdeasProjectionRevisions(f.store.db);
- const beforeUpload=revisions.read();
+ const beforeUpload=await revisions.read();
  await f.capture('Generated upload that does not directly create an Idea');
- const afterUpload=revisions.read();
+ const afterUpload=await revisions.read();
  assert.equal(afterUpload.baseRevision,beforeUpload.baseRevision,'raw capture is not a strong Ideas write');
  assert.equal(afterUpload.contentRevision,beforeUpload.contentRevision+1);
  const staleResponses=await Promise.all(Array.from({length:5},()=>f.app.inject({url:ideasUrl(),headers})));
@@ -633,6 +643,9 @@ test('Ideas SWR coalesces capture refresh, honors force and keeps owner writes s
  }
  await until(()=>candidates.mock.callCount()===1,'single background Ideas refresh');
  assert.equal(candidates.mock.callCount(),1,'five stale reads share one revalidation');
+ // Starting the asynchronous candidate read does not publish the refreshed projection.
+ await until(async()=> (await f.app.inject({url:ideasUrl(),headers})).headers['x-ideas-stale']==='0','Ideas refresh publication');
+ assert.equal(candidates.mock.callCount(),1);
  const refreshed=await f.app.inject({url:ideasUrl(),headers});
  assert.equal(refreshed.headers['x-ideas-stale'],'0');
  assert.equal(refreshed.json().revision,cold.revision);
@@ -643,11 +656,11 @@ test('Ideas SWR coalesces capture refresh, honors force and keeps owner writes s
  assert.equal(forced.headers['x-ideas-stale'],'0');
  assert.equal(candidates.mock.callCount(),2,'refresh=1 recomputes before responding');
 
- const secondCard=f.publish('suggestion');
+ const secondCard=await f.publish('suggestion');
  const afterPublish=await f.app.inject({url:ideasUrl(),headers});
  assert.equal(afterPublish.headers['x-ideas-stale'],'0');
  assert.deepEqual(afterPublish.json().mine.map(item=>item.id),[secondCard.id,firstCard.id]);
- f.cards.feedback(secondCard.id,{expectedRevision:secondCard.revision,action:'ignore'},all);
+ await f.cards.feedback(secondCard.id,{expectedRevision:secondCard.revision,action:'ignore'},all);
  const afterIgnore=await f.app.inject({url:ideasUrl(),headers});
  assert.equal(afterIgnore.headers['x-ideas-stale'],'0');
  assert.deepEqual(afterIgnore.json().mine.map(item=>item.id),[firstCard.id],'an ignored Idea cannot flash back from a stale snapshot');
