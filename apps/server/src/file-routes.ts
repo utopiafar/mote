@@ -106,6 +106,9 @@ export function registerFileRoutes(app:FastifyInstance,files:FileStore,processin
     if(etagMatches(req.headers['if-none-match'],etag))return reply.code(304).send();
     const controller=new AbortController(),abort=()=>{if(!reply.raw.writableEnded)controller.abort();};
     req.raw.once('aborted',abort);reply.raw.once('close',abort);
+    // Authorization awaits PostgreSQL. A requester can already have
+    // disconnected before we attach these listeners.
+    if(req.raw.aborted||reply.raw.destroyed)abort();
     const stillRetained=async ()=>{try{return (await files.version(currentId)).object_hash===objectHash&&await files.store.assets.retained(objectHash);}catch{return false;}};
     try{
       let bytes:Buffer;

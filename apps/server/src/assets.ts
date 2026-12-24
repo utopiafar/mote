@@ -302,7 +302,13 @@ export class AssetStore {
     await this.discardUnregistered(only?[only]:readdirSync(this.directory));
     if(only)return;
     const live=new Set((await db.all<{hash:string}>('SELECT hash FROM assets')).map(row=>row.hash));
-    purgeThumbnailCache(join(this.store.directory,'cache','thumbnails'),'a',live);
+    const thumbnails=join(this.store.directory,'cache','thumbnails');
+    purgeThumbnailCache(thumbnails,'a',live);
+    // A file and a captured image can share bytes. Retained file assets
+    // must not keep an erased capture's thumbnail in either cache.
+    const blobs=await db.all<{hash:string}>(`SELECT DISTINCT asset_hash AS hash FROM items
+      WHERE asset_hash IS NOT NULL AND fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded`);
+    purgeThumbnailCache(thumbnails,'b',new Set(blobs.map(row=>row.hash)));
    });
    return removed;
   });
