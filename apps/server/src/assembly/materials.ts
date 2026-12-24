@@ -152,5 +152,5 @@ export async function assembleMaterials(dependencies:MaterialsAssemblyDependenci
     };
   };
   return Object.freeze({indexer,materialOrganizer,contextTrees,evidenceReader,sourceContexts,createMaterialWorkPage,
-    setMaterialConsumerTick:(callback:(()=>void)|undefined)=>materialOrganizer.setAfterTick(callback)});
+    setMaterialConsumerTick:(callback:(()=>void|Promise<void>)|undefined)=>materialOrganizer.setAfterTick(callback)});
 }

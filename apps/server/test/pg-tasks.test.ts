@@ -70,3 +70,33 @@ for(const steering of [false,true])test('the owner starts a saved draft once and
     await assert.rejects(drafts.command({...command,goal:'Changed'}),/changed/);
   }finally{await batches.close();await tasks.close();await queue.close();auth.close();}
 });
+
+import {AssistantChangeFeed} from '../src/assistant-change-feed.js';
+test('the durable change cursor and its task commit once across concurrent polls and respect withdrawal',async t=>{
+  const store=await setup(t),auth=new BackgroundModelAuthorization(store,()=>[]);
+  t.after(()=>auth.close());
+  const id=randomUUID(),sourceId='device:generated';
+  const feed=new AssistantChangeFeed(store,new MaterialStore(store),auth,async ids=>{
+    assert.equal((await store.currentEvidenceIds(ids)).size,ids.length);
+  },Date.now,0);
+  await feed.initialize();
+  await store.ingest(captureSchema.parse({id,capturedAt:new Date().toISOString(),platform:'import',source:'note',deviceId:'generated',deviceName:'Generated',durationMs:0,ocrText:'Generated note'}));
+  await assert.rejects(store.db.transaction(async()=>{
+    await auth.receive('capture:'+id,{sourceId});
+    throw Error('abort receive');
+  }),/abort receive/);
+  assert.equal(await feed.tick(),0);
+  await store.db.transaction(async()=>{await auth.receive('capture:'+id,{sourceId});});
+  const [a,b]=await Promise.all([feed.tick(),feed.tick()]);
+  assert.equal(a+b,1);
+  assert.equal((await feed.coverage()).cursor,1);
+  const ready=await feed.selectReady(1,()=>true);
+  assert.deepEqual(ready.map(r=>r.input.evidenceIds),[[id]]);
+  const taskId=ready[0].task.id;
+  assert.equal((await feed.ready([taskId])).length,1);
+  await feed.defer(taskId);
+  assert.deepEqual(await feed.requeueBlockedWork([taskId]),[taskId]);
+  await auth.command({action:'exclude',revision:0,operationId:randomUUID(),excludedSourceIds:[sourceId]});
+  assert.deepEqual(await feed.selectReady(1,()=>true),[]);
+  assert.deepEqual(await feed.ready(),[]);
+});

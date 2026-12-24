@@ -523,15 +523,16 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   assistantDrafts.setVersionValidator(context=>assistantTasks.validateDraftVersion(context));
   assistantDrafts.register('assistant.task.start',context=>assistantTasks.start(context));
   resources.defer(()=>batchProcessing.close());
-  const assistantChanges=new AssistantChangeFeed(store,materials,modelAuthorization,ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant input is no longer permitted',409);
+  const assistantChanges=new AssistantChangeFeed(store,materials,modelAuthorization,async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant input is no longer permitted',409);
   });
+  await assistantChanges.initialize();
   // Reuse the existing Central poll; the routine does not depend on a material
   // change, and a change-feed failure cannot suppress a due occurrence.
-  setMaterialConsumerTick(()=>{
-    try{assistantChanges.tick();late.tickAssistantFollowup();}
+  setMaterialConsumerTick(async()=>{
+    try{await assistantChanges.tick();late.tickAssistantFollowup();}
     finally{
-      try{assistantRoutines.tick();}
+      try{await assistantRoutines.tick();}
       finally{void late.assistantOnboarding?.tick()?.catch(()=>{});}
     }
   });
@@ -632,8 +633,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   app.addHook('onReady',async()=>{await batchProcessing.start();});
   app.addHook('onReady',async()=>{
     runOrDeferBackgroundTick(()=>{
-      try{assistantChanges.tick();}
-      finally{assistantRoutines.tick();}
+      void assistantChanges.tick().finally(()=>assistantRoutines.tick()).catch(error=>app.log.error(error));
     });
   });
   app.addHook('onReady',async()=>{
@@ -897,8 +897,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
     actionsTimeZone:configService.current(actionsConfigDomain).timeZone,
     notificationsTimeZone:configService.current(notificationsConfigDomain).timeZone,
   });
-  const assistantFollowup=new AssistantFollowup(store,materials,evidenceReader,assistantCards,assistantCommitments,assistantMatters,batchProcessing,ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
+  const assistantFollowup=new AssistantFollowup(store,materials,evidenceReader,assistantCards,assistantCommitments,assistantMatters,batchProcessing,async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Assistant evidence is no longer permitted',409);
   },undefined,modelAuthorization,automaticEvidenceAllowed,diagnostics,ownerQuestions,input=>{
     const settings=modelSettings.select('chat',input?.modelProfileId).settings;
     const budget=input?.modelBudget??queryModelBudget({...settings,model:input?.modelOverride??settings.model},cliRuntimeHost,'followup');
@@ -938,8 +938,8 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   late.tickAssistantFollowup=()=>{void assistantFollowup.tick(assistantChanges).catch(()=>{});};
   resources.beforeClose(async()=>{late.tickAssistantFollowup=()=>{};await assistantFollowup.close();});
   app.addHook('onReady',async()=>{runOrDeferBackgroundTick(()=>{late.tickAssistantFollowup();});});
-  const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,availableModelConnections,ids=>{
-    if(!evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
+  const assistantOnboarding=new AssistantOnboarding(store,materials,evidenceReader,modelAuthorization,memoryPipeline,availableModelConnections,async ids=>{
+    if(!await evidenceReader.contextDependenciesAllowed(ids,new EvidenceExposurePolicy()))throw new StoreError('Onboarding evidence is no longer permitted',409);
   },ref=>materialMemoryWork.sourceRequirements(ref),sourcePipelines,ownerQuestions,diagnostics);
   late.assistantOnboarding=assistantOnboarding;
   resources.beforeClose(()=>assistantOnboarding.close());
