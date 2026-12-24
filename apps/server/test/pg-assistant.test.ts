@@ -133,3 +133,28 @@ test('owner question pages recheck an asynchronously retired dependency before e
  assert.equal((await store.db.get("SELECT json->>'private' AS payload FROM owner_questions WHERE id=$1",[first.id]))?.payload,null);
  await remove();
 });
+
+import {OwnerIdentityService} from '../src/owner-identity.js';
+test('owner attribution publishes only committed changes and survives restart and revocation',async t=>{
+  const store=await setup(t),identity=new OwnerIdentityService(store);
+  await identity.initialize();
+  const changes:number[]=[];
+  identity.onChange(profile=>changes.push(profile.version));
+  await assert.rejects(store.db.transaction(async()=>{
+    await identity.update({canonicalName:'Withdrawn',confirmed:true});
+    assert.equal(identity.get().confirmed,true);
+    throw Error('withdraw');
+  }),/withdraw/);
+  assert.deepEqual(changes,[]);
+  assert.equal(identity.get().version,0);
+  const [a,b]=await Promise.all([identity.update({canonicalName:'Generated',confirmed:true}),identity.update({aliases:['Fixture']})]);
+  assert.deepEqual([a.profile.version,b.profile.version].sort(),[1,2]);
+  assert.equal(identity.matchesOwnerName('Fixture'),true);
+  const restarted=new OwnerIdentityService(store);
+  await restarted.initialize();
+  assert.deepEqual((await restarted.view()).profile,identity.get());
+  const revoked=await identity.revoke();
+  assert.equal(revoked.confirmed,false);
+  assert.equal(identity.matchesOwnerName('Generated'),false);
+  assert.deepEqual(changes,[1,2,3]);
+});

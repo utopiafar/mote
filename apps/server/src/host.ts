@@ -1,3 +1,4 @@
+import {lockEvidence} from './pg-evidence.js';
 import {AssistantMatters} from './assistant-matters.js';
 import {createProcessingPackageHost} from './plugins/service-plugin-loader.js';
 import {AssistantWorkbench} from './assistant-workbench.js';
@@ -540,6 +541,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   // Emit only our fixed-schema events, never serialize arbitrary request/error objects.
   const {workflows,processing,resolveFileModel,mediaModelAuthority,processingServices,hotwords,voiceprints,voiceprintPlugin,auxiliaryAsr,refinement}=await assembleProcessing({foundation,routes,store,media,configService,diagnostics,executor,backendContext,resources,materials,sourcePipelines,files,sourceContexts,mediaAssets,mediaPreparation,archivedFiles,indexer,plugins:dependencies?.processingPlugins,modelAuthorization,modelAuthorizationHost,modelSettings,factory,admittedUsage,transcriptionProvider:dependencies?.transcriptionProvider,withMediaOwnerBatch,withMediaOwnerIntent});
   const ownerIdentity=new OwnerIdentityService(store,{voiceprints,configService,invalidation});
+  await ownerIdentity.initialize();
   const ambientContext=new AmbientContextResolver({store,ownerIdentity,voiceprints});
   late.ambientContext=ambientContext;
   resources.defer(invalidation.subscribe('identityUpdated',async({profile})=>{
@@ -1065,19 +1067,12 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
   const ownerAudioGuard=(request:FastifyRequest)=>{assertRequestActive(request);if(credential(request))throw new StoreError('Owner authorization is required',403);};
   registerCalibrationSampleRoutes(app,{dataDir:facts.dataDir,owner:ownerAudioGuard});
   registerOwnerIdentityRoutes(app,ownerIdentity,ownerAudioGuard,{
-    preview:()=>scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id)).summary,
+    preview:async()=>(await scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id))).summary,
     reprocess:async()=>{
-      const scan=scanIdentityReprocessCandidates(store,ownerIdentity.get(),materials,id=>memories.isCurrentEvidence(id));
+      const identity=ownerIdentity.get();
+      const scan=await scanIdentityReprocessCandidates(store,identity,materials,id=>memories.isCurrentEvidence(id));
       const fp=scan.summary.identityFingerprint;
       if(!scan.candidates.length)return {queued:0,jobIds:[],supersededMemoryIds:[],identityFingerprint:fp};
-      const allEvidenceIds=[...new Set(scan.candidates.flatMap(candidate=>candidate.evidenceIds))];
-      if(allEvidenceIds.length&&store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_checkpoints'").get()){
-        store.db.exec('BEGIN IMMEDIATE');
-        try{
-          store.db.prepare('DELETE FROM memory_checkpoints WHERE evidence_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(allEvidenceIds));
-          store.db.exec('COMMIT');
-        }catch(error){if(store.db.isTransaction)store.db.exec('ROLLBACK');throw error;}
-      }
       const profile=modelSettings.select('memory');
       const runAutomatically=agent.configuredFor(profile.id);
       const jobIds:string[]=[];
@@ -1088,16 +1083,19 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
         const batchEvidence=[...new Set(slice.flatMap(candidate=>candidate.evidenceIds))];
         if(!batchEvidence.length)continue;
         const originKey=`${IDENTITY_REPROCESS_ORIGIN_PREFIX}${fp}:${offset/IDENTITY_REPROCESS_CANDIDATES_PER_BATCH}:${runTag}`;
-        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),async()=>{
-          const job=memoryPipeline.create({
+        const created=await modelAuthorizationHost.manual('owner-identity-reprocess:'+randomUUID(),late.availableModelConnections(),()=>store.db.transaction(async tx=>{
+          await lockEvidence(tx,['owner:identity']);
+          if(ownerIdentity.get().fingerprint!==identity.fingerprint)throw new StoreError('Owner identity changed',409);
+          await store.db.run('DELETE FROM memory_checkpoints WHERE evidence_id=ANY($1::text[])',[batchEvidence]);
+          const job=await memoryPipeline.create({
             evidenceIds:batchEvidence,
             originKey,
             modelProfileId:profile.id,
             modelOverride:modelSettings.view().defaultModels?.memory,
           });
-          if(runAutomatically)void memoryPipeline.run(job.id).catch(()=>{});
+          if(runAutomatically)store.db.afterCommit(()=>{void memoryPipeline.run(job.id).catch(()=>{});});
           return job;
-        });
+        }));
         jobIds.push(created.id);
         queued+=slice.length;
       }
@@ -1138,7 +1136,7 @@ export async function buildHost(configuration:ConfigurationPlatformOptions,depen
               modelProfileId:profile.id,
               modelOverride:modelSettings.view().defaultModels?.memory,
             });
-            if(runAutomatically)void memoryPipeline.run(job.id).catch(()=>{});
+            if(runAutomatically)store.db.afterCommit(()=>{void memoryPipeline.run(job.id).catch(()=>{});});
             return job;
           });
           jobIds.push(created.id);

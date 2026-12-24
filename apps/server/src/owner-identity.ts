@@ -1,3 +1,4 @@
+import {lockEvidence} from './pg-evidence.js';
 import {randomUUID} from 'node:crypto';
 import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {
@@ -80,7 +81,7 @@ export interface OwnerIdentityOptions {
  * Persisted in the core settings table; every change bumps version & fingerprint
  * so confirmations remain explicitly revocable. */
 export class OwnerIdentityService {
-  private cached?:OwnerIdentityProfile;
+  private readonly profiles=new Map<string,OwnerIdentityProfile>();
   private changeEpoch=0;
   private readonly listeners=new Set<(profile:OwnerIdentityProfile)=>void>();
 
@@ -115,34 +116,29 @@ export class OwnerIdentityService {
     });
   }
 
-  get():OwnerIdentityProfile {
-    if(this.cached)return structuredClone(this.cached);
-    const fromConfig=tryReadDomain(this.options.configService,identityConfigDomain);
-    if(fromConfig&&(fromConfig.version>0||fromConfig.confirmed||fromConfig.canonicalName||fromConfig.aliases.length||fromConfig.phoneNumbers.length||fromConfig.knownPeople.length)){
-      const fp=fromConfig.fingerprint&&/^[a-f0-9]{64}$/.test(fromConfig.fingerprint)?fromConfig.fingerprint:profileFingerprint(fromConfig);
-      const normalized=ownerIdentityProfileSchema.parse({...fromConfig,fingerprint:fp});
-      this.cached=normalized;
-      return structuredClone(normalized);
-    }
-    const db=this.store.db;
-    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
-      return this.defaultProfile();
-    }
-    const row=db.prepare('SELECT value FROM runtime_state WHERE key=?').get(SETTINGS_KEY) as {value:string}|undefined;
-    if(!row?.value){
-      const fallback=this.defaultProfile();
-      this.cached=fallback;
-      return structuredClone(fallback);
-    }
-    try{
+  private async load(){
+    const configured=tryReadDomain(this.options.configService,identityConfigDomain);
+    const row=await this.store.db.get<{value:string}>('SELECT value FROM runtime_state WHERE key=$1',[SETTINGS_KEY]);
+    if(row?.value){
       const parsed=ownerIdentityProfileSchema.parse(JSON.parse(row.value));
-      this.cached=parsed;
-      return structuredClone(parsed);
-    }catch{
-      const fallback=this.defaultProfile();
-      this.cached=fallback;
-      return structuredClone(fallback);
+      if(!configured||parsed.version>=configured.version)return parsed;
     }
+    if(!configured)return this.defaultProfile();
+    const fingerprint=/^[a-f0-9]{64}$/.test(configured.fingerprint??'')?configured.fingerprint:profileFingerprint(configured);
+    return ownerIdentityProfileSchema.parse({...configured,fingerprint});
+  }
+
+  async initialize(){
+    const profile=await this.load();
+    this.profiles.set(SETTINGS_KEY,profile);
+  }
+
+  /** Synchronous attribution hooks use only the committed profile or the
+   * surrounding transaction's own pending change. */
+  get():OwnerIdentityProfile {
+    const profile=this.store.db.cached(this.profiles,SETTINGS_KEY);
+    if(!profile)throw Error('Owner identity is not initialized');
+    return structuredClone(profile);
   }
 
   epoch():string {
@@ -150,82 +146,85 @@ export class OwnerIdentityService {
     return `${this.changeEpoch}:${profile.version}:${profile.confirmed?1:0}:${profile.fingerprint.slice(0,12)}`;
   }
 
-  update(raw:OwnerIdentityUpdate):{profile:OwnerIdentityProfile;voiceprintAttributedCalls?:number} {
+  async update(raw:OwnerIdentityUpdate):Promise<{profile:OwnerIdentityProfile;voiceprintAttributedCalls?:number}> {
     const input=ownerIdentityUpdateSchema.parse(raw);
-    const current=this.get();
-    const now=this.now();
-    const canonicalName=input.canonicalName!==undefined?input.canonicalName.trim():current.canonicalName;
-    const aliases=input.aliases!==undefined?uniqueStrings(input.aliases,50):current.aliases;
-    const phoneNumbers=input.phoneNumbers!==undefined?uniqueStrings(input.phoneNumbers.map(normalizePhone),10):current.phoneNumbers;
-    const knownPeople=input.knownPeople!==undefined
-      ?input.knownPeople.map(person=>({
-        id:person.id.trim()||randomUUID(),
-        name:person.name.trim(),
-        aliases:uniqueStrings(person.aliases,20),
-        phoneNumbers:uniqueStrings(person.phoneNumbers.map(normalizePhone),10),
-        ...(person.relation?.trim()?{relation:person.relation.trim()}:{}),
-      }))
-      :current.knownPeople;
-    const rules=ownerIdentityRulesSchema.parse({...current.rules,...(input.rules??{})});
-    const confirmed=input.confirmed!==undefined?input.confirmed:current.confirmed;
-    const confirmedAt=confirmed?(current.confirmed&&current.confirmedAt?current.confirmedAt:now):undefined;
-    const version=current.version+1;
-    const priorAttributionVersion=current.attributionVersion??(current.confirmed?Math.max(1,current.version):0);
-    const attributionChanged=attributionSemanticFingerprint({confirmed,canonicalName,aliases,rules})!==attributionSemanticFingerprint(current);
-    const attributionVersion=attributionChanged?priorAttributionVersion+1:priorAttributionVersion;
-    const core={version,attributionVersion,canonicalName,aliases,phoneNumbers,knownPeople,rules,confirmed,...(confirmedAt?{confirmedAt}:{})};
-    const next=ownerIdentityProfileSchema.parse({...core,updatedAt:now,fingerprint:profileFingerprint(core)});
+    return this.store.db.transaction(async tx=>{
+      await lockEvidence(tx,['owner:identity']);
+      const current=await this.load();
+      const now=this.now();
+      const canonicalName=input.canonicalName!==undefined?input.canonicalName.trim():current.canonicalName;
+      const aliases=input.aliases!==undefined?uniqueStrings(input.aliases,50):current.aliases;
+      const phoneNumbers=input.phoneNumbers!==undefined?uniqueStrings(input.phoneNumbers.map(normalizePhone),10):current.phoneNumbers;
+      const knownPeople=input.knownPeople!==undefined
+        ?input.knownPeople.map(person=>({
+          id:person.id.trim()||randomUUID(),
+          name:person.name.trim(),
+          aliases:uniqueStrings(person.aliases,20),
+          phoneNumbers:uniqueStrings(person.phoneNumbers.map(normalizePhone),10),
+          ...(person.relation?.trim()?{relation:person.relation.trim()}:{}),
+        }))
+        :current.knownPeople;
+      const rules=ownerIdentityRulesSchema.parse({...current.rules,...(input.rules??{})});
+      const confirmed=input.confirmed!==undefined?input.confirmed:current.confirmed;
+      const confirmedAt=confirmed?(current.confirmed&&current.confirmedAt?current.confirmedAt:now):undefined;
+      const version=current.version+1;
+      const priorAttributionVersion=current.attributionVersion??(current.confirmed?Math.max(1,current.version):0);
+      const attributionChanged=attributionSemanticFingerprint({confirmed,canonicalName,aliases,rules})!==attributionSemanticFingerprint(current);
+      const attributionVersion=attributionChanged?priorAttributionVersion+1:priorAttributionVersion;
+      const core={version,attributionVersion,canonicalName,aliases,phoneNumbers,knownPeople,rules,confirmed,...(confirmedAt?{confirmedAt}:{})};
+      const next=ownerIdentityProfileSchema.parse({...core,updatedAt:now,fingerprint:profileFingerprint(core)});
 
-    if(this.options.configService&&tryReadDomain(this.options.configService,identityConfigDomain)){
-      void enqueueConfigDomainUpdate(this.options.configService,identityConfigDomain,()=>next);
-    }
-    if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_state'").get()){
-      this.store.db.prepare('INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-        .run(SETTINGS_KEY,JSON.stringify(next));
-      bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-    }
-    this.cached=next;
-    this.changeEpoch++;
+      await tx.run('INSERT INTO runtime_state(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()',
+        [SETTINGS_KEY,JSON.stringify(next)]);
+      this.store.db.stage(this.profiles,SETTINGS_KEY,next,()=>{
+        this.profiles.set(SETTINGS_KEY,next);
+        this.changeEpoch++;
+      });
+      if(this.options.invalidation)await this.options.invalidation.onIdentityUpdated({profile:structuredClone(next)});
+      else await bumpProjectionRevision(this.store.db,IDEAS_BASE_REVISION,ASSISTANT_REVISION);
 
-    let voiceprintAttributedCalls:number|undefined;
-    if(confirmed&&this.options.voiceprints){
-      const anchor=input.confirmVoiceprintAnchor??(rules.autoEnrollVoiceprint?this.options.voiceprints.ownerAnchorStatus().candidate:undefined);
-      if(anchor){
-        try{
-          const res=this.options.voiceprints.confirmOwnerAnchor({
-            captureId:anchor.captureId,
-            artifactId:anchor.artifactId,
-            speakerLabel:anchor.speakerLabel,
-            name:canonicalName||'Owner',
-          });
-          voiceprintAttributedCalls=res.attributedCalls;
-        }catch{/* Optional anchor confirmation never fails profile save. */}
+      let voiceprintAttributedCalls:number|undefined;
+      if(confirmed&&this.options.voiceprints){
+        const anchor=input.confirmVoiceprintAnchor??(rules.autoEnrollVoiceprint?(await this.options.voiceprints.ownerAnchorStatus()).candidate:undefined);
+        if(anchor){
+          try{
+            const res=await this.options.voiceprints.confirmOwnerAnchor({
+              captureId:anchor.captureId,
+              artifactId:anchor.artifactId,
+              speakerLabel:anchor.speakerLabel,
+              name:canonicalName||'Owner',
+            });
+            voiceprintAttributedCalls=res.attributedCalls;
+          }catch{/* Optional anchor confirmation never fails profile save. */}
+        }
       }
-    }
 
-    if(this.options.invalidation){
-      try{this.options.invalidation.onIdentityUpdated({profile:structuredClone(next)});}catch{/* Never break profile save on listener error. */}
-    }
-    for(const listener of this.listeners){
-      try{listener(structuredClone(next));}catch{/* Never break profile save on listener error. */}
-    }
-    return {profile:structuredClone(next),...(voiceprintAttributedCalls!==undefined?{voiceprintAttributedCalls}:{})};
+      tx.afterCommit(async()=>{
+        if(this.options.configService&&tryReadDomain(this.options.configService,identityConfigDomain)){
+          await enqueueConfigDomainUpdate(this.options.configService,identityConfigDomain,current=>current.version>next.version?current:next);
+        }
+        for(const listener of this.listeners){
+          try{listener(structuredClone(next));}catch{/* Isolate observers of the committed profile. */}
+        }
+      });
+      return {profile:structuredClone(next),...(voiceprintAttributedCalls!==undefined?{voiceprintAttributedCalls}:{})};
+    });
   }
 
-  revoke():OwnerIdentityProfile {
-    return this.update({confirmed:false}).profile;
+  async revoke():Promise<OwnerIdentityProfile> {
+    return (await this.update({confirmed:false})).profile;
   }
 
   /** Deterministically infer an initial owner-identity draft from connected
    * accounts, frequent call-recording contacts, and pending voiceprint anchor.
    * Never guesses private facts or mutates storage. */
-  infer():OwnerIdentityInference {
+  async infer():Promise<OwnerIdentityInference> {
     const db=this.store.db;
     const accountNames:string[]=[];
     const evidenceSummary:string[]=[];
 
-    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").get()){
-      const rows=db.prepare("SELECT json_extract(config_json,'$.name') AS source_name, json_extract(config_json,'$.ownerAccount.name') AS acc_name, json_extract(config_json,'$.ownerAccount.provider') AS provider FROM sources WHERE json_extract(config_json,'$.id') IS NOT NULL AND json_extract(config_json,'$.ownerAccount.name') IS NOT NULL").all() as {source_name:string|null;acc_name:string|null;provider:string|null}[];
+    {
+      const rows=await db.all("SELECT config_json#>>'{name}' AS source_name, config_json#>>'{ownerAccount,name}' AS acc_name, config_json#>>'{ownerAccount,provider}' AS provider FROM sources WHERE config_json#>>'{id}' IS NOT NULL AND config_json#>>'{ownerAccount,name}' IS NOT NULL") as {source_name:string|null;acc_name:string|null;provider:string|null}[];
       for(const row of rows){
         if(row.acc_name?.trim()){
           accountNames.push(row.acc_name.trim());
@@ -236,8 +235,8 @@ export class OwnerIdentityService {
 
     // Collect top recurring named contacts from call-recording filenames
     const contactCounts=new Map<string,{name:string;phones:Set<string>;count:number}>();
-    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").get()){
-      const rows=db.prepare("SELECT json_extract(payload_json,'$.windowTitle') AS title FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND json_extract(payload_json,'$.windowTitle') IS NOT NULL ORDER BY occurred_at DESC LIMIT 1200").all() as {title:string|null}[];
+    {
+      const rows=await db.all("SELECT payload_json#>>'{windowTitle}' AS title FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded AND payload_json#>>'{windowTitle}' IS NOT NULL ORDER BY occurred_at DESC LIMIT 1200") as {title:string|null}[];
       for(const row of rows){
         if(!row.title)continue;
         const meta=parseCallRecordingFilename(row.title);
@@ -266,12 +265,12 @@ export class OwnerIdentityService {
     }
 
     let pendingOwnerQuestionsCount=0;
-    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_questions'").get()){
-      const row=db.prepare("SELECT COUNT(*) AS n FROM owner_questions WHERE json_extract(json,'$.state') IN ('open','deferred')").get() as {n:number}|undefined;
+    {
+      const row=await db.get("SELECT COUNT(*) AS n FROM owner_questions WHERE json#>>'{state}' IN ('open','deferred')") as {n:number}|undefined;
       pendingOwnerQuestionsCount=Number(row?.n??0);
     }
 
-    const anchorStatus=this.options.voiceprints?.ownerAnchorStatus();
+    const anchorStatus=await this.options.voiceprints?.ownerAnchorStatus();
     const pendingVoiceprintAnchor=anchorStatus?.state==='pending_confirmation'?anchorStatus.candidate:undefined;
     if(pendingVoiceprintAnchor){
       evidenceSummary.push(`跨 ${pendingVoiceprintAnchor.distinctPhones} 个号码发现高频共同声纹（${pendingVoiceprintAnchor.clusterSize} 段）`);
@@ -293,8 +292,9 @@ export class OwnerIdentityService {
     });
   }
 
-  view():OwnerIdentityView {
-    return ownerIdentityViewSchema.parse({profile:this.get(),inference:this.infer()});
+  async view():Promise<OwnerIdentityView> {
+    const inference=await this.infer();
+    return ownerIdentityViewSchema.parse({profile:this.get(),inference});
   }
 
   matchesOwnerName(candidate:string|undefined):boolean {
@@ -353,7 +353,7 @@ export class OwnerIdentityService {
 }
 
 export interface OwnerIdentityReprocessHandlers {
-  readonly preview:()=>OwnerIdentityReprocessCandidates;
+  readonly preview:()=>Promise<OwnerIdentityReprocessCandidates>;
   readonly reprocess:()=>Promise<OwnerIdentityReprocessResult>;
 }
 
@@ -384,7 +384,7 @@ export function registerOwnerIdentityRoutes(
   app.post('/api/owner-identity/confirm',{bodyLimit:32768},async request=>{
     owner(request);
     const body=request.body&&typeof request.body==='object'?ownerIdentityUpdateSchema.parse(request.body):{};
-    const inferred=service.infer();
+    const inferred=await service.infer();
     return service.update({
       canonicalName:body.canonicalName??inferred.canonicalName,
       aliases:body.aliases??inferred.aliases,
@@ -397,6 +397,6 @@ export function registerOwnerIdentityRoutes(
   });
   app.post('/api/owner-identity/revoke',{bodyLimit:1024},async request=>{
     owner(request);
-    return {profile:service.revoke()};
+    return {profile:await service.revoke()};
   });
 }
