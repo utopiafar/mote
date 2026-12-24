@@ -129,6 +129,41 @@ export class PgDatabase extends PgExecutor {
     return frame ? frame.enqueue(() => execute<T>(frame.client, sql, params)) : execute<T>(this.pool, sql, params);
   }
 
+  /** Keep the backend checked out until both the scan and cancellation
+   * finish, so a late signal cannot cancel the next borrower. */
+  async cancellableGet<T>(sql: string, params: readonly unknown[], signal: AbortSignal): Promise<T | undefined> {
+    signal.throwIfAborted();
+    return this.transaction(async tx => {
+      const backend = await tx.get<{pid: number}>('SELECT pg_backend_pid() AS pid');
+      signal.throwIfAborted();
+      const cancel = async () => {
+        // Both scan slots might be using the last pool connections.
+        const control = new Client({...this.config, connectionTimeoutMillis: 1000, query_timeout: 1000});
+        try {
+          await control.connect();
+          await control.query('SELECT pg_cancel_backend($1)', [backend!.pid]);
+        } finally {
+          await control.end();
+        }
+      };
+      let cancellation: Promise<void | {error: unknown}> | undefined;
+      const abort = () => { cancellation = cancel().catch(error => ({error})); };
+      signal.addEventListener('abort', abort, {once: true});
+      try {
+        const row = await tx.get<T>(sql, params);
+        signal.throwIfAborted();
+        return row;
+      } catch (error) {
+        if (code(error) === '57014') signal.throwIfAborted();
+        throw error;
+      } finally {
+        signal.removeEventListener('abort', abort);
+        const failure = await cancellation;
+        if (failure) throw failure.error;
+      }
+    });
+  }
+
   /** Dispatch only when the surrounding unit of work is durable. */
   afterCommit(hook: () => void): void {
     const frame = this.context.getStore();

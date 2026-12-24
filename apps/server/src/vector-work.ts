@@ -16,7 +16,7 @@ async function rank(task:VectorTask,signal:AbortSignal){
   for(const query of task.queries){
     signal.throwIfAborted();
     const param='$'+(query.values.length+1);
-    const rows=await db.get<{scanned:number;invalid:number;candidates:VectorCandidate[]}>(`
+    const rows=await db.cancellableGet<{scanned:number;invalid:number;candidates:VectorCandidate[]}>(`
       WITH scored AS MATERIALIZED (
         SELECT id,embedding,CASE WHEN vector_dims(embedding)=vector_dims(${param}::vector)
           AND vector_norm(embedding)>0 THEN embedding <=> ${param}::vector END distance
@@ -27,7 +27,7 @@ async function rank(task:VectorTask,signal:AbortSignal){
       )
       SELECT count(*) scanned,count(*) FILTER(WHERE distance IS NULL) invalid,
         coalesce((SELECT jsonb_agg(best ORDER BY score DESC,id) FROM best),'[]') candidates FROM scored`,
-        [...query.values,JSON.stringify(vector),limit]);
+        [...query.values,JSON.stringify(vector),limit],signal);
     signal.throwIfAborted();
     results.push({candidates:rows!.candidates,coverage:{candidateLimit:null,scanned:rows!.scanned,invalid:rows!.invalid,
       bounded:false,selection:'pgvector_cosine'}});
