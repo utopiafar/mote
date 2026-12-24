@@ -64,7 +64,7 @@ test('the production query adapter sends two queued turns in order to a controll
   const id=await main(node),invitation=(await node.app.inject({method:'POST',url:'/api/connections/invitations',headers,payload:{serverUrl:'https://generated.invalid',label:'Generated provider phone'}})).json();
   const redeemed=(await node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.invitation.code,deviceId:'generated-provider-phone',deviceName:'Generated phone',platform:'android'}})).json();
   const first=await post(node,id,'GENERATED PROVIDER FIRST');await entered.promise;
-  const second=await post(node,id,'GENERATED PROVIDER SECOND',{authorization:`Bearer ${redeemed.token}`});assert.equal(second.message.status,'queued');await until(()=>node.conversations.message(second.message.id).steering?.state==='continuation','model-selected persistent continuation');assert.equal(normalRequests.length,1);assert.equal(requests.length,2);
+  const second=await post(node,id,'GENERATED PROVIDER SECOND',{authorization:`Bearer ${redeemed.token}`});assert.equal(second.message.status,'queued');await until(async ()=>(await node.conversations.message(second.message.id)).steering?.state==='continuation','model-selected persistent continuation');assert.equal(normalRequests.length,1);assert.equal(requests.length,2);
   release.release();assert.equal((await settled(node,id,first.message.id)).status,'completed');assert.equal((await settled(node,id,second.message.id)).status,'completed');
   assert.equal(normalRequests.length,2);assert.equal(requests.length,3);assert.match(normalRequests[0],/GENERATED PROVIDER FIRST/);assert.doesNotMatch(normalRequests[0],/GENERATED PROVIDER SECOND/);assert.match(normalRequests[1],/GENERATED PROVIDER SECOND/);assert.match(normalRequests[1],/Generated provider answer 1/);
   const saved=(await node.app.inject({url:`/api/conversations/${id}`,headers})).json();assert.deepEqual(saved.turns.map((turn:any)=>[turn.id,turn.result.answer]),[[first.message.id,'Generated provider answer 1'],[second.message.id,'Generated provider answer 2']]);
@@ -92,7 +92,7 @@ test('a controlled loopback provider resumes the original turn after both admiss
   const original=node.modelAuthorization.run.bind(node.modelAuthorization);
   t.mock.method(node.modelAuthorization,'run',async(id:string,task:any,abort?:AbortSignal)=>{if(id.startsWith('owner-query:'))await startGate.promise;return original(id,task,abort);});
   const id=await main(node),turn=await post(node,id,'Generated provider restart');
-  await until(()=>{const current=node.conversations.message(turn.message.id);return current.runId&&!node.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(current.runId)?current:undefined;},'saved message before provider admission');
+  await until(async ()=>{const current=await node.conversations.message(turn.message.id);return current.runId&&!await node.store.db.get('SELECT 1 FROM query_runs WHERE id=$1', [current.runId])?current:undefined;},'saved message before provider admission');
   await node.app.close();startGate.release();await new Promise(resolve=>setImmediate(resolve));assert.equal(calls,0);
   node=await buildApp(cfg,{backgroundWorker:false});await entered.promise;assert.equal(calls,1);
   await node.app.close();providerGate.release();node=await buildApp(cfg,{backgroundWorker:false});
@@ -106,7 +106,7 @@ test('two clients keep accepted messages in sequence and the real query complete
   const id=await main(f.node),invitation=(await f.node.app.inject({method:'POST',url:'/api/connections/invitations',headers,payload:{serverUrl:'https://generated.invalid',label:'Generated second client'}})).json();
   const redeemed=(await f.node.app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.invitation.code,deviceId:'generated-phone',deviceName:'Generated phone',platform:'android'}})).json();
   const first=await post(f.node,id,'  Generated first  ');await entered.promise;
-  const tasks=new TaskRecords(f.node.store),task=tasks.create({operationId:'generated-independent-task',kind:'assistant',requestId:randomUUID(),input:{goal:'Generated long work'},evidenceDependencies:{version:1,complete:true,ids:[]}},()=>{});assert.equal(task.state,'waiting');
+  const tasks=new TaskRecords(f.node.store),task=await tasks.create({operationId:'generated-independent-task',kind:'assistant',requestId:randomUUID(),input:{goal:'Generated long work'},evidenceDependencies:{version:1,complete:true,ids:[]}},()=>{});assert.equal(task.state,'waiting');
   const second=await post(f.node,id,'Generated second',{authorization:`Bearer ${redeemed.token}`});
   assert.deepEqual([first.message.seq,second.message.seq],[0,1]);assert.equal(second.message.status,'queued');assert.equal(seen.length,1);
   const pending=await until(async()=>{
@@ -115,14 +115,14 @@ test('two clients keep accepted messages in sequence and the real query complete
   },'the queue processing the accepted second turn');
   assert.deepEqual(pending.turns.map((turn:any)=>turn.question),['  Generated first  ','Generated second']);
   assert.equal(pending.status,'running');assert.equal(pending.turnCount,2);
-  const listed=new Conversations(f.node.store).list();assert.equal(listed.items.find(item=>item.id===id)?.turnCount,2);
+  const listed=await new Conversations(f.node.store).list();assert.equal(listed.items.find(item=>item.id===id)?.turnCount,2);
   const retried=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:second.payload});assert.equal(retried.statusCode,202,retried.body);assert.equal(retried.json().id,second.message.id);
   const conflicting=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{...second.payload,question:'Changed input'}});assert.equal(conflicting.statusCode,409);
   release.release();assert.equal((await settled(f.node,id,first.message.id)).status,'completed');assert.equal((await settled(f.node,id,second.message.id)).status,'completed');
   assert.deepEqual(seen.map(input=>input.question),['Generated first','Generated second']);assert.equal(seen[1].conversation?.turns[0]?.answer,'Answer to Generated first');
   const saved=(await f.node.app.inject({url:`/api/conversations/${id}`,headers})).json();assert.equal(saved.turns.length,2);
   assert.deepEqual(saved.turns.map((turn:any)=>turn.id),[first.message.id,second.message.id]);assert.deepEqual(saved.turns.map((turn:any)=>turn.result.answer),['Answer to Generated first','Answer to Generated second']);
-  assert.equal(tasks.get(task.id).state,'waiting');
+  assert.equal((await tasks.get(task.id)).state,'waiting');
 });
 
 test('cancelled queued and running messages never receive a late answer and the next turn proceeds',async t=>{
@@ -140,7 +140,7 @@ test('cancelled queued and running messages never receive a late answer and the 
 test('quiescing keeps accepted messages readable and retryable while refusing new admission',async t=>{
   const entered=signal(),release=signal();const f=await fixture(t,async()=>{entered.release();await release.promise;return result('Generated draining answer');});t.after(()=>release.release());
   const id=await main(f.node),turn=await post(f.node,id,'Generated draining question');await entered.promise;
-  f.node.queryRunServices.quiesce('disabled');assert.equal((await message(f.node,id,turn.message.id)).id,turn.message.id);
+  await f.node.queryRunServices.quiesce('disabled');assert.equal((await message(f.node,id,turn.message.id)).id,turn.message.id);
   const retry=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:turn.payload});assert.equal(retry.statusCode,202,retry.body);assert.equal(retry.json().id,turn.message.id);
   const refused=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload:{...turn.payload,clientRequestId:randomUUID()}});assert.equal(refused.statusCode,503);
   release.release();assert.equal((await settled(f.node,id,turn.message.id)).status,'completed');
@@ -152,11 +152,11 @@ test('restart after admission and while a result is in flight recovers exactly t
   const originalRun=f.node.modelAuthorization.run.bind(f.node.modelAuthorization);
   t.mock.method(f.node.modelAuthorization,'run',async(id:string,task:any,abort?:AbortSignal)=>{if(id.startsWith('owner-query:'))await blocked.promise;return originalRun(id,task,abort);});
   const id=await main(f.node),received=await post(f.node,id,'Generated restart');
-  await until(()=>{const current=f.node.conversations.message(received.message.id);return current.runId&&!f.node.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(current.runId)?current:undefined;},'admitted turn before query start');
+  await until(async ()=>{const current=await f.node.conversations.message(received.message.id);return current.runId&&!await f.node.store.db.get('SELECT 1 FROM query_runs WHERE id=$1', [current.runId])?current:undefined;},'admitted turn before query start');
   await f.node.app.close();blocked.release();await new Promise(resolve=>setImmediate(resolve));
   await f.restart();assert.equal(await main(f.node),id);await started.promise;assert.equal(calls,1);
   f.setQuery(async()=>{calls++;return result('Recovered answer');});await f.restart();
-  const completed=await settled(f.node,id,received.message.id);assert.equal(completed.status,'completed',JSON.stringify({completed,turn:f.node.conversations.message(received.message.id),run:f.node.queryRuns.get(received.message.id)}));
+  const completed=await settled(f.node,id,received.message.id);assert.equal(completed.status,'completed',JSON.stringify({completed,turn:await f.node.conversations.message(received.message.id),run:await f.node.queryRuns.get(received.message.id)}));
   const saved=(await f.node.app.inject({url:`/api/conversations/${id}`,headers})).json();assert.equal(saved.turns.length,1);assert.equal(saved.turns[0].id,received.message.id);assert.equal(saved.turns[0].result.answer,'Recovered answer');assert.equal(calls,2);
   await f.restart();assert.equal((await message(f.node,id,received.message.id)).status,'completed');assert.equal(calls,2);
 });
@@ -199,7 +199,7 @@ test('a source with 31 originals reaches the production provider without seeding
   await new Promise<void>(resolve=>provider.listen(0,'127.0.0.1',resolve));
   const node=await buildApp(((sourceInput:ConfigurationPlatformOptions)=>({...sourceInput,initialDocument:{...sourceInput.initialDocument!,models:{...((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>),deployment:{...(((sourceInput.initialDocument! as Record<string,unknown>)["models"] as Record<string,unknown>)["deployment"] as Record<string,unknown>),provider:'custom',protocol:'openai-completions',baseUrl:`http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,maxTokens:512}}}}))(config(dir)),{backgroundWorker:false});
   t.after(async()=>{await node.app.close();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));rmSync(dir,{recursive:true,force:true});});
-  node.sources.register({id:'generated-bulk-source',name:'Generated bulk source',kind:'custom',deviceId:'generated-device',platform:'import'});
+  await node.sources.register({id:'generated-bulk-source',name:'Generated bulk source',kind:'custom',deviceId:'generated-device',platform:'import'});
   // 31 is the smallest source that would fail a mistaken conversion to the
   // existing strict 30-original selection, before any provider request.
   for(let i=0;i<31;i++)await node.sources.upsert('generated-bulk-source',{externalId:'file-'+i,revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'file',layer:'snapshot',title:'GENERATED_BULK_TITLE_'+i,text:'GENERATED_BULK_BODY_'+i,document:{path:'generated-bulk-path/'+i+'.txt',contentRole:'other',timeBasis:'unknown'}});
@@ -227,17 +227,17 @@ test('source-only history excludes the wider main summary and exposes only compa
   });
   const id=await main(f.node),ids:string[]=[];
   for(const sourceId of ['generated-visible','generated-hidden']){
-    f.node.sources.register({id:sourceId,name:sourceId,kind:'custom',deviceId:'generated-device',platform:'import'});
+    await f.node.sources.register({id:sourceId,name:sourceId,kind:'custom',deviceId:'generated-device',platform:'import'});
     ids.push((await f.node.sources.upsert(sourceId,{externalId:'item',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'Generated history original'})).id);
   }
-  f.node.conversations.append(f.node.conversations.get(id),{question:'Generated visible history',kind:'selection',sourceIds:['generated-visible']},result('Generated visible answer',[ids[0]]));
-  f.node.conversations.append(f.node.conversations.get(id),{question:'GENERATED_WIDE_QUESTION',kind:'all'},result('GENERATED_WIDE_ANSWER',ids));
-  f.node.conversations.append(f.node.conversations.get(id),{question:'GENERATED_HIDDEN_QUESTION',kind:'selection',sourceIds:['generated-hidden']},result('GENERATED_HIDDEN_ANSWER',[ids[1]]));
-  f.node.conversations.append(f.node.conversations.get(id),{question:'GENERATED_HIDDEN_TAINTED_HISTORY',kind:'selection',sourceIds:['generated-visible']},result('GENERATED_HIDDEN_TAINTED_ANSWER',[ids[0]]));
-  const conversation=f.node.conversations.get(id),summary={text:'GENERATED_WIDE_SUMMARY',coveredThroughSeq:3,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:createHash('sha256').update(JSON.stringify([0,3,conversation.turns])).digest('hex'),evidenceDependencies:{version:1,complete:true,ids}};
-  f.node.store.db.prepare('INSERT INTO runtime_state(key,value,updated_at) VALUES(?,?,?)').run('wm:'+id,JSON.stringify(summary),summary.generatedAt);
+  await f.node.conversations.append(await f.node.conversations.get(id),{question:'Generated visible history',kind:'selection',sourceIds:['generated-visible']},result('Generated visible answer',[ids[0]]));
+  await f.node.conversations.append(await f.node.conversations.get(id),{question:'GENERATED_WIDE_QUESTION',kind:'all'},result('GENERATED_WIDE_ANSWER',ids));
+  await f.node.conversations.append(await f.node.conversations.get(id),{question:'GENERATED_HIDDEN_QUESTION',kind:'selection',sourceIds:['generated-hidden']},result('GENERATED_HIDDEN_ANSWER',[ids[1]]));
+  await f.node.conversations.append(await f.node.conversations.get(id),{question:'GENERATED_HIDDEN_TAINTED_HISTORY',kind:'selection',sourceIds:['generated-visible']},result('GENERATED_HIDDEN_TAINTED_ANSWER',[ids[0]]));
+  const conversation=await f.node.conversations.get(id),summary={text:'GENERATED_WIDE_SUMMARY',coveredThroughSeq:3,contextVersion:0,generatedAt:'2026-10-03T00:00:00Z',fingerprint:createHash('sha256').update(JSON.stringify([0,3,conversation.turns])).digest('hex'),evidenceDependencies:{version:1,complete:true,ids}};
+  await f.node.store.db.run('INSERT INTO runtime_state(key,value,updated_at) VALUES($1,$2,$3)', ['wm:'+id,JSON.stringify(summary),summary.generatedAt]);
   const turn=await post(f.node,id,'Generated source follow-up',headers,{kind:'selection',sourceIds:['generated-visible']});
-  const finished=await settled(f.node,id,turn.message.id);if(failure)throw failure;assert.equal(finished.status,'completed',JSON.stringify(f.node.conversations.message(turn.message.id)));
+  const finished=await settled(f.node,id,turn.message.id);if(failure)throw failure;assert.equal(finished.status,'completed',JSON.stringify(await f.node.conversations.message(turn.message.id)));
 });
 
 test('empty, unknown and disabled source grants never fall back to all, and outside anchors still fail',async t=>{
@@ -251,7 +251,7 @@ test('empty, unknown and disabled source grants never fall back to all, and outs
       return result('Generated owner text answer');
     }catch(error){failure=error;throw error;}
   });
-  f.node.sources.register({id:'generated-disabled',name:'GENERATED_RESTRICTED_TITLE',kind:'custom',deviceId:'generated-device',platform:'import'});
+  await f.node.sources.register({id:'generated-disabled',name:'GENERATED_RESTRICTED_TITLE',kind:'custom',deviceId:'generated-device',platform:'import'});
   const original=(await f.node.sources.upsert('generated-disabled',{externalId:'item',revision:'1',observedAt:'2026-10-01T00:00:00Z',kind:'message',layer:'original',text:'GENERATED_RESTRICTED_BODY'})).id;
   const disabled=await f.node.app.inject({method:'PATCH',url:'/api/sources/generated-disabled',headers,payload:{enabled:false}});assert.equal(disabled.statusCode,200,disabled.body);
   const id=await main(f.node);
@@ -269,11 +269,11 @@ test('history receipts survive later completed turns but reject changes to a tur
   const note={id:randomUUID(),deviceId:'generated-device',deviceName:'Generated device',platform:'android',capturedAt:'2026-10-01T00:00:00Z',text:'Generated history original',metadata:{version:1,observedAt:'2026-10-01T00:00:00Z'}};
   const created=await f.node.app.inject({method:'POST',url:'/api/notes',headers,payload:note});assert.equal(created.statusCode,201,created.body);
   const scope={kind:'selection',evidenceIds:[note.id]},first=await post(f.node,id,'First history',headers,scope);assert.equal((await settled(f.node,id,first.message.id)).status,'completed');
-  const snapshot=f.node.conversations.historyContext(f.node.conversations.get(id));
+  const snapshot=f.node.conversations.historyContext(await f.node.conversations.get(id));
   const second=await post(f.node,id,'Later history',headers,scope);assert.equal((await settled(f.node,id,second.message.id)).status,'completed');
-  assert.deepEqual([...f.node.conversations.assertHistoryContext(snapshot)],[],'an unrelated appended turn does not invalidate the pinned prefix');
+  assert.deepEqual([...await f.node.conversations.assertHistoryContext(snapshot)],[],'an unrelated appended turn does not invalidate the pinned prefix');
   const removed=await f.node.app.inject({method:'DELETE',url:`/api/notes/${note.id}`,headers});assert.equal(removed.statusCode,200,removed.body);
-  assert.throws(()=>f.node.conversations.assertHistoryContext(snapshot),/Conversation changed|lineage changed/,'a changed turn that was actually read invalidates the receipt');
+  await assert.rejects(async ()=>await f.node.conversations.assertHistoryContext(snapshot),/Conversation changed|lineage changed/,'a changed turn that was actually read invalidates the receipt');
 });
 
 test('withdrawing selected evidence while a query is in flight cannot publish the late result',async t=>{
@@ -301,7 +301,7 @@ test('a changed accepted input cannot publish the previous in-flight answer',asy
   const id=await main(f.node),turn=await post(f.node,id,'Generated revision race');await entered.promise;
   // A metadata/ACK revision is legitimate. A changed owner input is not; no
   // public edit command exists, so inject that actual content race explicitly.
-  f.node.store.db.prepare("UPDATE conversation_turns SET json=json_set(json,'$.version',json_extract(json,'$.version')+1,'$.question','Generated changed owner input') WHERE id=?").run(turn.message.id);
+  await f.node.store.db.run("UPDATE conversation_turns SET json=jsonb_set(jsonb_set(json,'{version}',to_jsonb((json#>>'{version}')::bigint+1)),'{question}',to_jsonb('Generated changed owner input'::text)) WHERE id=$1", [turn.message.id]);
   release.release();assert.equal((await settled(f.node,id,turn.message.id)).status,'failed');
   const history=await f.node.app.inject({url:`/api/conversations/${id}`,headers});assert.doesNotMatch(history.body,/Generated stale revision answer/);
 });
@@ -311,7 +311,7 @@ test('a separate query-run request cannot replace a queued message scope',async 
   const run=f.node.modelAuthorization.run.bind(f.node.modelAuthorization);
   t.mock.method(f.node.modelAuthorization,'run',async(id:string,task:any,abort?:AbortSignal)=>{if(id.startsWith('owner-query:'))await gate.promise;return run(id,task,abort);});
   const id=await main(f.node),turn=await post(f.node,id,'Generated protected question',headers,{kind:'selection',evidenceIds:[]});
-  await until(()=>{const current=f.node.conversations.message(turn.message.id);return current.runId&&!f.node.store.db.prepare('SELECT 1 FROM query_runs WHERE id=?').get(current.runId)?current:undefined;},'message before query run');
+  await until(async ()=>{const current=await f.node.conversations.message(turn.message.id);return current.runId&&!await f.node.store.db.get('SELECT 1 FROM query_runs WHERE id=$1', [current.runId])?current:undefined;},'message before query run');
   const forged=await f.node.app.inject({method:'POST',url:'/api/query-runs',headers,payload:{id:turn.message.id,input:{conversationId:id,question:'Generated protected question'}}});assert.equal(forged.statusCode,409,forged.body);assert.equal(seen.length,0);
   gate.release();assert.equal((await settled(f.node,id,turn.message.id)).status,'completed');assert.deepEqual(seen[0].hostToolSelection,[]);
 });
@@ -319,13 +319,13 @@ test('a separate query-run request cannot replace a queued message scope',async 
 test('a withdrawn image loses its title and a late response cannot publish',async t=>{
   const entered=signal(),release=signal();const f=await fixture(t,async input=>{assert.equal(input.directImages?.length,1);entered.release();await release.promise;return result('Generated late image answer');});t.after(()=>release.release());
   const bytes=await sharp({create:{width:2,height:2,channels:3,background:'#224466'}}).png().toBuffer(),hash=createHash('sha256').update(bytes).digest('hex');
-  f.node.sources.register({id:'generated-queue-image',name:'Generated',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
-  const upload=f.node.files.begin({sourceId:'generated-queue-image',item:{externalId:'image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'GENERATED_PRIVATE_ATTACHMENT_NAME',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
-  f.node.files.part(upload.uploadId,0,bytes,()=>{});const imageId=(await f.node.files.commit(upload.uploadId,()=>{})).captureId,id=await main(f.node);
+  await f.node.sources.register({id:'generated-queue-image',name:'Generated',kind:'upload',deviceId:'generated-device',platform:'import',retention:'archive'});
+  const upload=await f.node.files.begin({sourceId:'generated-queue-image',item:{externalId:'image',revision:'1',observedAt:'2026-10-01T00:00:00Z',title:'GENERATED_PRIVATE_ATTACHMENT_NAME',kind:'file',layer:'original',text:'',mimeType:'image/png'},sha256:hash,sizeBytes:bytes.length},()=>{});
+  await f.node.files.part(upload.uploadId,0,bytes,()=>{});const imageId=(await f.node.files.commit(upload.uploadId,()=>{})).captureId,id=await main(f.node);
   const payload={conversationId:id,clientRequestId:randomUUID(),question:'Generated image question',scope:{kind:'all'},attachmentIds:[imageId]};
   const response=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});assert.equal(response.statusCode,202,response.body);const turn=response.json();await entered.promise;
   const before=await f.node.app.inject({url:`/api/conversations/${id}`,headers});assert.match(before.body,/GENERATED_PRIVATE_ATTACHMENT_NAME/);
-  assert.doesNotMatch(String(f.node.store.db.prepare('SELECT json FROM conversation_turns WHERE id=?').get(turn.id)!.json),/GENERATED_PRIVATE_ATTACHMENT_NAME/,'the immutable input does not retain a derived filename');
+  assert.doesNotMatch(String((await f.node.store.db.get('SELECT json::text AS json FROM conversation_turns WHERE id=$1', [turn.id]))!.json),/GENERATED_PRIVATE_ATTACHMENT_NAME/,'the immutable input does not retain a derived filename');
   const deleted=await f.node.app.inject({method:'DELETE',url:`/api/captures/${imageId}`,headers});assert.equal(deleted.statusCode,200,deleted.body);
   const pending=await f.node.app.inject({url:`/api/conversations/${id}`,headers});assert.doesNotMatch(pending.body,/GENERATED_PRIVATE_ATTACHMENT_NAME/);assert.equal((await message(f.node,id,turn.id)).attachmentIds,undefined);
   const retry=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});assert.equal(retry.statusCode,202,retry.body);assert.equal(retry.json().id,turn.id);assert.equal(retry.json().attachmentIds,undefined);
@@ -336,10 +336,10 @@ test('a withdrawn image loses its title and a late response cannot publish',asyn
 test('deleting a conversation during a query does not recreate its turn',async t=>{
   const entered=signal(),release=signal();const f=await fixture(t,async()=>{entered.release();await release.promise;return result('Generated deleted conversation answer');});t.after(()=>release.release());
   const id=await main(f.node),turn=await post(f.node,id,'Generated delete while running');await entered.promise;
-  new Conversations(f.node.store).delete(id);release.release();
+  await new Conversations(f.node.store).delete(id);release.release();
   await until(()=>!f.node.queryRuns.isActive(turn.message.id)?true:undefined,'deleted query to stop');
   assert.equal((await f.node.app.inject({url:`/api/conversations/${id}`,headers})).statusCode,404);
-  const listed=JSON.stringify(new Conversations(f.node.store).list());assert.doesNotMatch(listed,/Generated deleted conversation answer|Generated delete while running/);
+  const listed=JSON.stringify(await new Conversations(f.node.store).list());assert.doesNotMatch(listed,/Generated deleted conversation answer|Generated delete while running/);
 });
 
 test('one-turn model selection is persisted and part of idempotent admission',async t=>{
@@ -348,7 +348,7 @@ test('one-turn model selection is persisted and part of idempotent admission',as
   let response=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});
   assert.equal(response.statusCode,202,response.body);const message=response.json();
   assert.equal(message.modelProfileId,'env:deployment');assert.equal(message.modelOverride,'generated-model');
-  assert.equal(f.node.conversations.message(message.id).modelProfileId,'env:deployment');
+  assert.equal((await f.node.conversations.message(message.id)).modelProfileId,'env:deployment');
   assert.equal((await settled(f.node,id,message.id)).status,'completed');
   response=await f.node.app.inject({method:'POST',url:'/api/conversations/messages',headers,payload});
   assert.equal(response.statusCode,202,response.body);assert.equal(response.json().id,message.id);
@@ -374,5 +374,5 @@ test('query preparation compacts against the model window even with a conflictin
  const final=seen.find(input=>input.question==='Generated follow-up after budget change')!;
  assert.equal(final.modelBudget?.contextWindow,60000);assert.ok(compactions.every(call=>call.modelBudget?.contextWindow===60000));assert.match(final.conversation?.workingMemory?.text??'',/compact summary/);
  assert.ok(final.conversation!.turns.length>0,'the latest dialogue tail remains present');
- assert.equal(f.node.conversations.get(id).turns.length,5,'compaction does not remove the original history');
+ assert.equal((await f.node.conversations.get(id)).turns.length,5,'compaction does not remove the original history');
 });

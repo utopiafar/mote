@@ -41,7 +41,8 @@ function authorizedSourceSql(alias:string){
 /** Source history may use older versions, but never an old authorization. */
 export function historicalCaptureSql(db:PgDatabase){
   return `i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL
-    AND EXISTS(SELECT FROM sources s WHERE s.id=i.source_id AND ${sourceRegisteredSql('s')})
+    AND ((i.source_id IS NULL AND i.provenance_source_id IS NULL AND i.payload_json#>>'{provenance,sourceId}' IS NULL)
+      OR EXISTS(SELECT FROM sources s WHERE s.id=i.source_id AND ${sourceRegisteredSql('s')}))
     AND ${authorizedSourceSql('i')} AND ${availableFileAttachmentSql(db,'i.id')}`;
 }
 

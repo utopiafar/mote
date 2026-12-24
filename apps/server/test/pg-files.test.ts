@@ -327,3 +327,17 @@ test('image upload commits a single pinned file input and erases it with its ori
   await files.forget(first.id);
   assert.deepEqual(await read(),[]);
 });
+
+test('history accepts an unscoped device note only while the original is visible',async t=>{
+  const {store}=await setup(t),id=randomUUID();
+  await store.ingest({id,deviceId:'generated-local',deviceName:'Generated',platform:'import',source:'note',
+    capturedAt:'2026-09-20T20:00:00Z',durationMs:0,ocrText:'generated private note'});
+  const read=async ()=>(await store.historicalEvidence([id],true)).map(row=>row.id);
+  assert.deepEqual(await read(),[id]);
+  for(const flag of [true,false]){
+    await store.db.run('UPDATE items SET privacy_excluded=$1 WHERE id=$2',[flag,id]);
+    assert.deepEqual(await read(),flag?[]:[id]);
+  }
+  await store.delete(id);
+  assert.deepEqual(await read(),[]);
+});
