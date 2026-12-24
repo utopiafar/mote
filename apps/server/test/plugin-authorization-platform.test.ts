@@ -1,3 +1,8 @@
+import {once} from 'node:events';
+async function waitForAbort(signal:AbortSignal){
+  if(!signal.aborted)await once(signal,'abort',{signal:AbortSignal.timeout(3000)});
+}
+import {openTestStore} from './helpers/pg-test-harness.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,mkdirSync,writeFileSync} from 'node:fs';
@@ -28,7 +33,7 @@ const ownerToken='generated-owner-authorization-token';
 const capture=(deviceId='generated-phone-a'):CaptureInput=>captureSchema.parse({id:randomUUID(),deviceId,deviceName:'Generated phone',platform:'android',source:'note',capturedAt:new Date().toISOString(),durationMs:0,ocrText:'Generated evidence only'});
 const item=(externalId=randomUUID())=>({externalId,revision:'1',observedAt:new Date().toISOString(),title:'Generated source input',text:'Generated source body',kind:'file',layer:'snapshot',deleted:false});
 async function fixture(t:import('node:test').TestContext,withRecipes=false){
-  const directory=mkdtempSync(join(tmpdir(),'mote-authorization-platform-')),store=new Store(directory),materials=new MaterialStore(store);
+  const directory=mkdtempSync(join(tmpdir(),'mote-authorization-platform-')),store=await openTestStore(directory),materials=new MaterialStore(store);
   let now=Date.now();const recipes=withRecipes?new MemoryRecipeSettings(store,new MemoryStrategies()):undefined;
   const memory=new MaterialMemoryWork(store,materials,()=>now,()=>true,recipes),sources=new SourceStore(store,undefined,memory.inputs),files=new FileStore(store,sources);
   const vault=await testVault(store,directory);
@@ -39,15 +44,15 @@ async function fixture(t:import('node:test').TestContext,withRecipes=false){
   let platform=createAuthorizationPlatform(options,dependencies);
   const ingress=new IngressService(store,sources,files);
   const prepare=async()=>{await platform.prepare();platform.bindRepositories({sources,files,materials,ingress,memoryInputs:memory.inputs,memoryWork:memory});await platform.start();};await prepare();
-  const disposeCapture=installCaptureMemoryIntake(store,memory,input=>platform.trusted().modelAuthorizationHost!.capture(input));
-  for(const [id,deviceId] of [['generated-source-a','generated-phone-a'],['generated-source-b','generated-phone-b']])sources.register({id,name:id,kind:'custom',deviceId,platform:'android',enabled:true,retention:'snapshot'});
+  const disposeCapture=installCaptureMemoryIntake(store,memory,async input=>await platform.trusted().modelAuthorizationHost!.capture(input));
+  for(const [id,deviceId] of [['generated-source-a','generated-phone-a'],['generated-source-b','generated-phone-b']])await sources.register({id,name:id,kind:'custom',deviceId,platform:'android',enabled:true,retention:'snapshot'});
   const connections=()=>platform.trusted().connections!;
   const app=Fastify(),requests=new WeakMap<FastifyRequest,RequestAuthority>();
   app.setErrorHandler((error,_request,reply)=>{const value=error as Error&{code?:string;statusCode?:number};reply.code(value.statusCode??500).send({error:value.code??'authorization_unavailable'});});
   app.addHook('onRequest',async request=>{requests.set(request,platform.bindRequest({authorization:request.headers.authorization,method:request.method,route:request.routeOptions.url!,params:request.params as {id?:string},origin:request.headers.origin}));});
   app.addHook('onResponse',async request=>{const pin=requests.get(request);if(pin)platform.releaseRequest(pin);});
   app.post('/api/captures',async request=>{const input=captureSchema.parse(request.body),pin=requests.get(request)!;return platform.withCapture(pin,input,()=>platform.captureIntake.capture(input,platform.commits.capture()));});
-  app.post('/api/model-authorization/commands',async request=>{return platform.trusted().modelAuthorization.command(request.body);});
+  app.post('/api/model-authorization/commands',async request=>{return await platform.trusted().modelAuthorization.command(request.body);});
   app.put('/api/sources/:id/items',async request=>{const sourceId=(request.params as {id:string}).id,pin=requests.get(request)!;return platform.withSource(pin,sourceId,request.body,()=>platform.sourceIntake.sourceItem(sourceId,request.body,platform.commits.capture()));});
   // Scope/authorization HTTP boundary, not a replacement MCP protocol implementation.
   // The actual target is committed by the same SourceIntake/Ingress/SourceStore producer.
@@ -55,7 +60,7 @@ async function fixture(t:import('node:test').TestContext,withRecipes=false){
   await app.listen({host:'127.0.0.1',port:0});const address=app.server.address();assert.ok(address&&typeof address==='object');const url='http://127.0.0.1:'+address.port;
   const http=async(path:string,token:string,body:unknown,method='POST')=>{const response=await fetch(url+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,value:await response.json() as {error?:string;id?:string;receipt?:{version:number;state:string}}};};
   const collector=async()=>{const invitation=connections().invite({serverUrl:'https://generated.invalid',label:'Generated collector',deviceId:'generated-phone-a'},'collector');return connections().redeem({code:invitation.invitation.code,deviceId:'generated-phone-a',deviceName:'Generated phone',platform:'android'});};
-  t.after(async()=>{await app.close();disposeCapture();await platform.close();await vault.close();await files.close();store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await app.close();disposeCapture();await platform.close();await vault.close();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   return {store,sources,files,memory,materials,recipes,http,collector,connections,connectorConfig,
     get platform(){return platform;},get model(){return models[0];},advance(ms:number){now+=ms;},
     addModel(){models=[...models,modelConnection('generated-replacement',{model:'generated-new',apiKey:'fixture-only'})];},
@@ -66,9 +71,9 @@ async function fixture(t:import('node:test').TestContext,withRecipes=false){
 
 test('loopback owner, collector and MCP HTTP boundaries retain the existing route/device/source rules',async t=>{
   const f=await fixture(t),paired=await f.collector();
-  const accepted=await f.http('/api/captures',paired.token,capture());assert.equal(accepted.status,200);assert.equal(accepted.value.receipt?.version,2);assert.equal(f.store.evidence([accepted.value.id!]).length,1);
+  const accepted=await f.http('/api/captures',paired.token,capture());assert.equal(accepted.status,200);assert.equal(accepted.value.receipt?.version,2);assert.equal((await f.store.evidence([accepted.value.id!])).length,1);
   assert.equal((await f.http('/api/captures',paired.token,capture('generated-phone-b'))).status,403);
-  assert.equal((await f.http('/api/model-authorization/commands',paired.token,{})).status,403);assert.equal(f.platform.trusted().modelAuthorization.view().revision,0);
+  assert.equal((await f.http('/api/model-authorization/commands',paired.token,{})).status,403);assert.equal((await f.platform.trusted().modelAuthorization.view()).revision,0);
   const owner=await f.http('/api/captures',ownerToken,capture('generated-phone-b'));assert.equal(owner.status,200);
   assert.equal((await f.http('/api/sources/generated-source-a/items',paired.token,item(),'PUT')).status,200);
   assert.equal((await f.http('/api/sources/generated-source-b/items',paired.token,item(),'PUT')).status,403);
@@ -92,7 +97,7 @@ test('actual Ingress target checks reject mutable, forged, expired and cross-adm
   let invoked=false;assert.throws(()=>Reflect.apply(p.commits.assertCurrent,undefined,[{assertCurrent(){invoked=true;}}]),{code:'commit_authority_invalid'});assert.equal(invoked,false);
   const foreign=await fixture(t);
   await p.withCapture(request,input,async()=>{
-    const grant=p.commits.capture();expired=grant;assert.throws(()=>p.commits.assertCurrent(request),{code:'commit_authority_invalid'});
+    const grant=p.commits.capture();expired=grant;await assert.rejects(async ()=>await p.commits.assertCurrent(request),{code:'commit_authority_invalid'});
     const foreignRequest=foreign.platform.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/captures'});
     try{await foreign.platform.withCapture(foreignRequest,input,async()=>{await assert.rejects(foreign.platform.captureIntake.capture(input,grant),{code:'commit_authority_invalid'});});}finally{foreign.platform.releaseRequest(foreignRequest);}
     await assert.rejects(p.captureIntake.capture(input,JSON.parse(JSON.stringify(grant)) as CommitAuthority),{code:'commit_authority_invalid'});
@@ -101,7 +106,7 @@ test('actual Ingress target checks reject mutable, forged, expired and cross-adm
     const result=await p.captureIntake.capture(input,grant);assert.equal(result.receipt.state,'received');
   });
   await assert.rejects(p.captureIntake.capture(input,expired!),{code:'commit_authority_invalid'});p.releaseRequest(request);
-  assert.equal(f.store.stats().captures,1);
+  assert.equal((await f.store.stats()).captures,1);
   const sourceRequest=p.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:'generated-source-a'}}),raw=item();
   try{await p.withSource(sourceRequest,'generated-source-a',raw,async()=>{const pin=p.commits.capture();await assert.rejects(p.sourceIntake.sourceItem('generated-source-b',raw,pin),{code:'commit_target_mismatch'});const received=await p.sourceIntake.sourceItem('generated-source-a',raw,pin);assert.equal(received.receipt.sourceId,'generated-source-a');});}finally{p.releaseRequest(sourceRequest);}
 });
@@ -121,52 +126,54 @@ for(const cause of ['credential-revocation','request-release','platform-stop'] a
     else stop=p.stop('revoked');
     assert.equal(signal.aborted,true);
   }finally{release();f.store.prepare=prepare;}
-  await rejected;await stop;assert.equal(f.store.evidence([raw.id]).length,0,'late preparation must not commit');
+  await rejected;await stop;assert.equal((await f.store.evidence([raw.id])).length,0,'late preparation must not commit');
   if(cause==='credential-revocation'){await f.restart();assert.equal(f.connections().authenticate('Bearer '+paired.token),undefined);}
 });
 
 test('serialized Memory pins are consumed by their exact real SQLite claim and source withdrawal is not revived',async t=>{
   const f=await fixture(t),p=f.platform,control=p.trusted().modelAuthorization;
-  control.command({action:'on',revision:0,operationId:randomUUID()});
+  await control.command({action:'on',revision:0,operationId:randomUUID()});
   const request=p.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:'generated-source-a'}}),raw=item();
   const receipt=await p.withSource(request,'generated-source-a',raw,()=>p.sourceIntake.sourceItem('generated-source-a',raw,p.commits.capture()));p.releaseRequest(request);
   const pin=JSON.parse(JSON.stringify({sourceId:'generated-source-a',inputKey:receipt.id,scope:DEFAULT_MEMORY_INPUT_SCOPE}));
-  const material=f.materials.publish({id:materialId(pin.sourceId,'generated-memory-input'),kind:'mote.file',schemaVersion:1,title:'Generated Memory input',origin:{sourceId:pin.sourceId,externalId:'generated-memory-input'},members:[{id:'original',kind:'capture',ref:'capture:'+receipt.id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated Memory source text',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'source-body',state:'ready'}],fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  f.memory.observe(material.id,['source-body'],{inputKey:receipt.id,change:'source'});
+  const material=await f.materials.publish({id:materialId(pin.sourceId,'generated-memory-input'),kind:'mote.file',schemaVersion:1,title:'Generated Memory input',origin:{sourceId:pin.sourceId,externalId:'generated-memory-input'},members:[{id:'original',kind:'capture',ref:'capture:'+receipt.id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated Memory source text',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'source-body',state:'ready'}],fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
+  await f.memory.observe(material.id,['source-body'],{inputKey:receipt.id,change:'source'});
   const engine=new ExecutionEngine(f.store);engine.bindModelAuthority(control);let jobId='',executed=0;
   t.after(()=>engine.close());
-  engine.register({kind:'generated.c04-memory',pool:'generated-c04',concurrency:()=>1,validate:step=>f.memory.authorized({id:step.id,automaticGrant:pin}),
-    execute:async step=>p.withMemoryGrant(step.input.pin,step.id,async(_signal,assertCurrent)=>{assertCurrent();control.assertCurrent(f.model);executed++;return 'generated accepted Memory result';}),
-    commit:step=>{assert.equal(f.memory.authorized({id:step.id,automaticGrant:pin}),true);}});
-  assert.equal(f.memory.drain({create:input=>{jobId=engine.enqueue('generated-memory-job','generated.c04-memory',{pin,evidenceIds:input.evidenceIds});return {id:jobId};},state:id=>({status:engine.get(id)?.state==='succeeded'?'completed':'queued'}),run:id=>engine.drain([id]),cancel:id=>{engine.cancel(id);}},true),1);
-  await engine.drain([jobId]);assert.equal(engine.get(jobId)?.state,'succeeded');assert.equal(executed,1);await engine.close();
-  await p.withMemoryGrant(pin,jobId,async(signal,assertCurrent)=>{f.store.db.exec('BEGIN IMMEDIATE');try{f.memory.inputs.forgetSource(pin.sourceId);}finally{f.store.db.exec('ROLLBACK');}await Promise.resolve();assert.equal(signal.aborted,false,'rolled-back source withdrawal must not revoke the accepted grant');assertCurrent();});
-  let uses=0;await p.withMemoryGrant(pin,jobId,async(_signal,assertCurrent)=>{assertCurrent();control.assertCurrent(f.model);uses++;});assert.equal(uses,1);
-  assert.throws(()=>p.withMemoryGrant({...pin,scope:'forged.scope'},jobId,async()=>{}));
-  assert.throws(()=>p.withMemoryGrant(pin,'forged-job',async()=>{}));
-  let release!:()=>void,entered!:()=>void;const held=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{entered=resolve;});let published=false,aborted=false;
-  const work=p.withMemoryGrant(pin,jobId,async(signal,assertCurrent)=>{entered();await held;aborted=signal.aborted;assertCurrent();published=true;});const rejected=assert.rejects(work);
-  await started;f.memory.inputs.forgetSource(pin.sourceId);await Promise.resolve();release();await rejected;assert.equal(aborted,true);assert.equal(published,false);
-  await f.restart();assert.throws(()=>f.platform.withMemoryGrant(pin,jobId,async()=>{published=true;}));assert.equal(published,false);
+  engine.register({kind:'generated.c04-memory',pool:'generated-c04',concurrency:()=>1,validate:async step=>await f.memory.authorized({id:step.id,automaticGrant:pin}),
+    execute:async step=>p.withMemoryGrant(step.input.pin,step.id,async(_signal,assertCurrent)=>{await assertCurrent();await control.assertCurrent(f.model);executed++;return 'generated accepted Memory result';}),
+    commit:async step=>{assert.equal(await f.memory.authorized({id:step.id,automaticGrant:pin}),true);}});
+  assert.equal(await f.memory.drain({create:async input=>{jobId=await engine.enqueue('generated-memory-job','generated.c04-memory',{pin,evidenceIds:input.evidenceIds});return {id:jobId};},state:async id=>({status:(await engine.get(id))?.state==='succeeded'?'completed':'queued'}),run:id=>engine.drain([id]),cancel:async id=>{await engine.cancel(id);}},true),1);
+  await engine.drain([jobId]);assert.equal((await engine.get(jobId))?.state,'succeeded');assert.equal(executed,1);await engine.close();
+  await p.withMemoryGrant(pin,jobId,async(signal,assertCurrent)=>{await assert.rejects(f.store.db.transaction(async()=>{await f.memory.inputs.forgetSource(pin.sourceId);throw new Error('Rollback generated pin');}),/Rollback generated pin/);await Promise.resolve();assert.equal(signal.aborted,false,'rolled-back source withdrawal must not revoke the accepted grant');await assertCurrent();});
+  let uses=0;await p.withMemoryGrant(pin,jobId,async(_signal,assertCurrent)=>{await assertCurrent();await control.assertCurrent(f.model);uses++;});assert.equal(uses,1);
+  await assert.rejects(()=>p.withMemoryGrant({...pin,scope:'forged.scope'},jobId,async()=>{}));
+  await assert.rejects(()=>p.withMemoryGrant(pin,'forged-job',async()=>{}));
+  let release!:()=>void,entered!:()=>void;const held=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{entered=resolve;});let published=false,aborted=false,active!:AbortSignal;
+  const work=p.withMemoryGrant(pin,jobId,async(signal,assertCurrent)=>{active=signal;entered();await held;aborted=signal.aborted;await assertCurrent();published=true;});const rejected=assert.rejects(work);
+  await started;
+  try{await f.memory.inputs.forgetSource(pin.sourceId);await waitForAbort(active);}finally{release();}
+  await rejected;assert.equal(aborted,true);assert.equal(published,false);
+  await f.restart();await assert.rejects(()=>f.platform.withMemoryGrant(pin,jobId,async()=>{published=true;}));assert.equal(published,false);
 });
 
 test('automatic work keeps running across model connection changes while platform close fences a captured relay',async t=>{
   const f=await fixture(t),control=f.platform.trusted().modelAuthorization,original=f.model;
-  control.command({action:'on',revision:0,operationId:randomUUID()});
-  f.store.db.exec('BEGIN IMMEDIATE');control.receive('generated-pinned',{sourceId:'generated-source-a'});f.store.db.exec('COMMIT');control.automatic('generated-pinned-work',['generated-pinned']);let captured:(()=>void)|undefined;
-  await control.run('generated-pinned-work',async()=>{captured=control.capture(original);control.assertCurrent(original);f.addModel();f.platform.refreshFences();control.assertCurrent(original);});
-  captured!();await f.platform.close();assert.throws(()=>captured!());
+  await control.command({action:'on',revision:0,operationId:randomUUID()});
+  await f.store.db.transaction(async()=>await control.receive('generated-pinned',{sourceId:'generated-source-a'}));await control.automatic('generated-pinned-work',['generated-pinned']);let captured:(()=>Promise<void>)|undefined;
+  await control.run('generated-pinned-work',async()=>{captured=control.capture(original);await control.assertCurrent(original);f.addModel();await f.platform.refreshFences();await control.assertCurrent(original);});
+  await captured!();await f.platform.close();await assert.rejects(captured!());
   await f.restart();const replacement=f.platform.trusted().modelAuthorization;
-  replacement.command({action:'on',revision:replacement.view().revision,operationId:randomUUID()});
-  f.store.db.exec('BEGIN IMMEDIATE');replacement.receive('generated-original',{sourceId:'generated-source-a'});f.store.db.exec('COMMIT');replacement.automatic('generated-automatic',['generated-original']);
-  await replacement.run('generated-automatic',async()=>{replacement.assertCurrent(original);f.withdrawOriginalModel();replacement.assertCurrent(original);},undefined);
+  await replacement.command({action:'on',revision:(await replacement.view()).revision,operationId:randomUUID()});
+  await f.store.db.transaction(async()=>await replacement.receive('generated-original',{sourceId:'generated-source-a'}));await replacement.automatic('generated-automatic',['generated-original']);
+  await replacement.run('generated-automatic',async()=>{await replacement.assertCurrent(original);f.withdrawOriginalModel();await replacement.assertCurrent(original);},undefined);
 });
 
 
 test('expired real connection sessions and opaque handles remain rejected across platform restart',async t=>{
   const f=await fixture(t),session=await f.connections().session('https://generated.invalid','Generated expiring session',undefined,86400000);
   const request=f.platform.bindRequest({authorization:'Bearer '+session.token,method:'POST',route:'/api/captures'}),signal=f.platform.requestSignal(request);
-  f.advance(86400001);f.platform.refreshFences();assert.equal(signal.aborted,true);assert.throws(()=>f.platform.requests.assertCurrent(request));
+  f.advance(86400001);await f.platform.refreshFences();assert.equal(signal.aborted,true);assert.throws(()=>f.platform.requests.assertCurrent(request));
   const old=f.platform;await f.restart();assert.equal(f.connections().authenticate('Bearer '+session.token),undefined);
   assert.throws(()=>f.platform.requests.assertCurrent(request));assert.throws(()=>old.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/captures'}));
 });
@@ -178,7 +185,7 @@ test('failed credential initialization disposes authorization hooks without clos
   const previous=f.memory.inputs.onOriginalInput,platform=createAuthorizationPlatform({ownerToken},{vault:await testVault(f.store,f.store.directory),availableModelConnections:()=>[f.model]});
   await platform.prepare();platform.bindRepositories({sources:f.sources,files:f.files,materials:f.materials,memoryInputs:f.memory.inputs,memoryWork:f.memory});
   await assert.rejects(platform.start(),{code:'connection_storage_invalid'});await platform.close();
-  assert.equal(f.store.db.isOpen,true);assert.ok(f.store.stats());assert.equal(f.memory.inputs.onOriginalInput,previous);assert.equal(platform.validOwnerBearer('Bearer '+ownerToken),false);
+  assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);assert.ok(await f.store.stats());assert.equal(f.memory.inputs.onOriginalInput,previous);assert.equal(platform.validOwnerBearer('Bearer '+ownerToken),false);
 });
 
 test('closing a pending real login approval revokes its persisted credential before connection disposal',async t=>{
@@ -194,16 +201,24 @@ test('closing a pending real login approval revokes its persisted credential bef
 
 for(const committed of [false,true])test(`source invalidation after a real transaction ${committed?'commits':'rolls back'} respects the pending target fence`,async t=>{
   const f=await fixture(t),platform=f.platform,raw=item(),request=platform.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:'generated-source-a'}}),signal=platform.requestSignal(request);
-  const prepare=f.store.prepare.bind(f.store);let release!:()=>void,entered!:()=>void;
+  // Hold the authorized request before the source FOR UPDATE lock so a concurrent change can commit.
+  const upsert=f.sources.upsertBatch.bind(f.sources);let release!:()=>void,entered!:()=>void;
   const held=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{entered=resolve;});
-  f.store.prepare=async input=>{const prepared=await prepare(input);entered();await held;return prepared;};
+  f.sources.upsertBatch=async(...args)=>{entered();await held;return upsert(...args);};
   const operation=platform.withSource(request,'generated-source-a',raw,()=>platform.sourceIntake.sourceItem('generated-source-a',raw,platform.commits.capture()));
   const outcome=operation.then(value=>({value,error:undefined}),error=>({value:undefined,error}));
   try{
-    await started;f.store.db.exec('BEGIN IMMEDIATE');try{f.sources.update('generated-source-a',{enabled:false});f.memory.inputs.forgetSource('generated-source-a');f.store.db.exec(committed?'COMMIT':'ROLLBACK');}catch(error){if(f.store.db.isTransaction)f.store.db.exec('ROLLBACK');throw error;}
-    await Promise.resolve();assert.equal(signal.aborted,committed);
-  }finally{release();f.store.prepare=prepare;}
-  const result=await outcome;if(committed){assert.ok(result.error);assert.equal(f.sources.getItem('generated-source-a',raw.externalId),undefined);}else{assert.equal(result.error,undefined);assert.equal(result.value?.receipt.state,'received');}
+    await started;
+    const change=f.store.db.transaction(async()=>{
+      await f.sources.update('generated-source-a',{enabled:false});
+      await f.memory.inputs.forgetSource('generated-source-a');
+      if(!committed)throw new Error('Rollback generated source');
+    });
+    if(committed)await change;else await assert.rejects(change,/Rollback generated source/);
+    if(committed)await waitForAbort(signal);
+    assert.equal(signal.aborted,committed);
+  }finally{release();f.sources.upsertBatch=upsert;}
+  const result=await outcome;if(committed){assert.ok(result.error);assert.equal(await f.sources.getItem('generated-source-a',raw.externalId),undefined);}else{assert.equal(result.error,undefined);assert.equal(result.value?.receipt.state,'received');}
 });
 
 
@@ -218,23 +233,23 @@ test('partial binding rejects a foreign-vault Connections without taking ownersh
 
 test('two selected recipe scopes independently consume the same original through real Memory jobs',async t=>{
   const f=await fixture(t,true),p=f.platform,control=p.trusted().modelAuthorization;
-  f.recipes!.configure({sourceId:'generated-source-a',recipes:[{id:'mote.personal-memory',version:'5'},{id:'mote.coding-memory',version:'3'}]});
-  control.command({action:'on',revision:0,operationId:randomUUID()});
+  await f.recipes!.configure({sourceId:'generated-source-a',recipes:[{id:'mote.personal-memory',version:'5'},{id:'mote.coding-memory',version:'3'}]});
+  await control.command({action:'on',revision:0,operationId:randomUUID()});
   const request=p.bindRequest({authorization:'Bearer '+ownerToken,method:'PUT',route:'/api/sources/:id/items',params:{id:'generated-source-a'}}),raw=item();
   const receipt=await p.withSource(request,'generated-source-a',raw,()=>p.sourceIntake.sourceItem('generated-source-a',raw,p.commits.capture()));p.releaseRequest(request);
-  const material=f.materials.publish({id:materialId('generated-source-a','generated-sibling-recipes'),kind:'mote.file',schemaVersion:1,title:'Generated sibling recipe input',origin:{sourceId:'generated-source-a',externalId:'generated-sibling-recipes'},members:[{id:'original',kind:'capture',ref:'capture:'+receipt.id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated shared original',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'source-body',state:'ready'}],fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
-  f.memory.observe(material.id,['source-body'],{inputKey:receipt.id,change:'source'});
+  const material=await f.materials.publish({id:materialId('generated-source-a','generated-sibling-recipes'),kind:'mote.file',schemaVersion:1,title:'Generated sibling recipe input',origin:{sourceId:'generated-source-a',externalId:'generated-sibling-recipes'},members:[{id:'original',kind:'capture',ref:'capture:'+receipt.id}],blocks:[{id:'body',kind:'text',format:'plain',text:'Generated shared original',memberIds:['original']}],coverage:{state:'complete'},artifacts:[{key:'source-body',state:'ready'}],fidelity:{state:'derived'},retention:{original:'retained',policy:'keep'}});
+  await f.memory.observe(material.id,['source-body'],{inputKey:receipt.id,change:'source'});
   const engine=new ExecutionEngine(f.store),jobs:string[]=[],executed:string[]=[];engine.bindModelAuthority(control);t.after(()=>engine.close());
   engine.register({kind:'generated.c04-sibling-memory',pool:'generated-c04-siblings',concurrency:()=>2,
-    validate:step=>f.memory.authorized({id:step.id,automaticGrant:automaticMemoryGrantSchema.parse(step.input.pin)}),
-    execute:async step=>p.withMemoryGrant(step.input.pin,step.id,async(_signal,assertCurrent)=>{assertCurrent();control.assertCurrent(f.model);executed.push(automaticMemoryGrantSchema.parse(step.input.pin).scope);return 'generated recipe result';}),
-    commit:step=>{assert.equal(f.memory.authorized({id:step.id,automaticGrant:automaticMemoryGrantSchema.parse(step.input.pin)}),true);}});
-  assert.equal(f.memory.drain({create:input=>{const id=engine.enqueue('generated-sibling-memory-job','generated.c04-sibling-memory',{pin:input.automaticGrant,evidenceIds:input.evidenceIds});jobs.push(id);return {id};},state:id=>({status:engine.get(id)?.state==='succeeded'?'completed':'queued'}),run:id=>engine.drain([id]),cancel:id=>{engine.cancel(id);}},true),2);
+    validate:async step=>await f.memory.authorized({id:step.id,automaticGrant:automaticMemoryGrantSchema.parse(step.input.pin)}),
+    execute:async step=>p.withMemoryGrant(step.input.pin,step.id,async(_signal,assertCurrent)=>{await assertCurrent();await control.assertCurrent(f.model);executed.push(automaticMemoryGrantSchema.parse(step.input.pin).scope);return 'generated recipe result';}),
+    commit:async step=>{assert.equal(await f.memory.authorized({id:step.id,automaticGrant:automaticMemoryGrantSchema.parse(step.input.pin)}),true);}});
+  assert.equal(await f.memory.drain({create:async input=>{const id=await engine.enqueue('generated-sibling-memory-job','generated.c04-sibling-memory',{pin:input.automaticGrant,evidenceIds:input.evidenceIds});jobs.push(id);return {id};},state:async id=>({status:(await engine.get(id))?.state==='succeeded'?'completed':'queued'}),run:id=>engine.drain([id]),cancel:async id=>{await engine.cancel(id);}},true),2);
   await engine.drain(jobs);
-  assert.deepEqual(jobs.map(id=>engine.get(id)?.state),['succeeded','succeeded']);
+  assert.deepEqual(await Promise.all(jobs.map(async id=>(await engine.get(id))?.state)),['succeeded','succeeded']);
   assert.equal(new Set(executed).size,2,'both independently selected scopes execute once');
-  assert.deepEqual(executed.sort(),f.memory.inputs.list('generated-source-a',receipt.id).map(grant=>grant.scope).sort());
-  for(const id of jobs)await p.withMemoryGrant(engine.get(id)!.input.pin,id,async(_signal,assertCurrent)=>{assertCurrent();control.assertCurrent(f.model);});
+  assert.deepEqual(executed.sort(),(await f.memory.inputs.list('generated-source-a',receipt.id)).map(grant=>grant.scope).sort());
+  for(const id of jobs)await p.withMemoryGrant((await engine.get(id))!.input.pin,id,async(_signal,assertCurrent)=>{await assertCurrent();await control.assertCurrent(f.model);});
 });
 
 
@@ -292,9 +307,9 @@ test('public authorization ports are frozen function-only closures with no Store
     for(const key of Reflect.ownKeys(port))assert.equal(typeof (port as unknown as Record<PropertyKey,unknown>)[key],'function',String(key));
     assert.throws(()=>structuredClone(port),/could not be cloned|DataCloneError/i);
   }
-  assert.equal(assembly.modelAuthorization.view().revision,0);
+  assert.equal((await assembly.modelAuthorization.view()).revision,0);
   assert.deepEqual(assembly.connections!.inventory().items,[]);
   const nested=assembly.modelAuthorizationHost!.control();
-  assert.ok(Object.isFrozen(nested));assert.equal('store' in nested,false);assert.equal(nested.view().revision,0);
-  await f.platform.close();assert.throws(()=>assembly.modelAuthorization.view());
+  assert.ok(Object.isFrozen(nested));assert.equal('store' in nested,false);assert.equal((await nested.view()).revision,0);
+  await f.platform.close();await assert.rejects(async ()=>await assembly.modelAuthorization.view());
 });
