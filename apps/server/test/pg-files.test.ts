@@ -178,7 +178,14 @@ test('archive revalidates all parent origins when a source is paused, restored a
   await assert.rejects(child(),/evidence_changed/);
   await sources.update('generated',{enabled:true});
   assert.equal((await store.archive.get('child'))?.text,'Generated');
+  await sources.update('generated',{retention:'reference'});
+  assert.deepEqual(await sources.history('generated','text'),[]);
+  assert.equal(await store.archive.get('child'),undefined);
+  assert.deepEqual(await store.search({query:'Private'}),[]);
+  await sources.update('generated',{retention:'archive'});
+  assert.equal((await sources.history('generated','text'))[0]?.captureId,id);
   await sources.deleteSource('generated');
+  assert.deepEqual(await store.historicalEvidence([id]),[]);
   assert.deepEqual(await store.evidence([id]),[]);
   assert.deepEqual((await store.archive.page()).items,[]);
 });

@@ -13,7 +13,7 @@ export const readableFileSql=(capture:string,allowPausedSource=false)=>`EXISTS (
       AND EXISTS(SELECT 1 FROM file_control_state missing WHERE missing.id='fv:'||sh.content_text AND missing.kind='file_version' AND (missing.metadata_json#>>'{source_id}')=(fv.metadata_json#>>'{source_id}') AND (missing.metadata_json#>>'{external_id}')=(fv.metadata_json#>>'{external_id}'))))`;
 
 /** The SQL candidate and coverage counts must use the same attachment lineage
- * as fileAttachmentAvailable, before a vector worker sees any candidates. */
+ * as fileAttachmentAvailable, before applying the ranking limit. */
 export function availableFileAttachmentSql(_db:PgDatabase,capture:string){
   return `(
   NOT EXISTS(SELECT 1 FROM file_control_state av WHERE av.id='fv:'||(${capture}) AND av.kind='file_version' AND (av.metadata_json#>>'{manifest,item,document,attachmentOf}') IS NOT NULL)
@@ -29,12 +29,24 @@ export function availableFileAttachmentSql(_db:PgDatabase,capture:string){
 )`;
 }
 
+function authorizedSourceSql(alias:string){
+  return `(NOT EXISTS(SELECT FROM sources s WHERE s.id=${alias}.source_id AND (s.excluded OR NOT s.enabled
+      OR (s.config_json->>'retention'='reference' AND ${alias}.payload_json#>>'{provenance,layer}' IS DISTINCT FROM 'reference')))
+    AND (NOT EXISTS(SELECT FROM connector_sync_state registered WHERE registered.kind='source_version' AND registered.content_text=${alias}.id)
+      OR EXISTS(SELECT FROM sources live WHERE live.id=${alias}.source_id AND ${sourceRegisteredSql('live')})))`;
+}
+
+/** Source history may use older versions, but never an old authorization. */
+export function historicalCaptureSql(db:PgDatabase){
+  return `i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL
+    AND EXISTS(SELECT FROM sources s WHERE s.id=i.source_id AND ${sourceRegisteredSql('s')})
+    AND ${authorizedSourceSql('i')} AND ${availableFileAttachmentSql(db,'i.id')}`;
+}
+
 /** Shared by capture, context, daily counts and chunk ranking. Apply before LIMIT. */
 export function visibleCaptureSql(db:PgDatabase,alias='i'){
   const id=alias+'.id';
-  return `(NOT EXISTS(SELECT 1 FROM sources s WHERE s.id=${alias}.source_id AND (s.excluded OR NOT s.enabled))
-    AND (NOT EXISTS(SELECT FROM connector_sync_state registered WHERE registered.kind='source_version' AND registered.content_text=${id})
-      OR EXISTS(SELECT FROM sources live WHERE live.id=${alias}.source_id AND ${sourceRegisteredSql('live')}))
+  return `(${authorizedSourceSql(alias)}
     AND (${sourceCaptureCurrentSql(id)} OR EXISTS(SELECT 1 FROM file_control_state h WHERE h.kind='file_head' AND h.item_id=${id}))
     AND (NOT EXISTS(SELECT 1 FROM file_control_state v WHERE v.id='fv:'||${id} AND v.kind='file_version') OR ${readableFileSql(id)})
     AND ${availableFileAttachmentSql(db,id)}

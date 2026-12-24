@@ -9,7 +9,7 @@ import {PgDatabase,type PgTransaction} from './pg-database.js';
 import {openManagedPostgres,type ManagedPostgresRuntime,type ManagedPostgresOptions} from './pg-runtime.js';
 import {installPgEpoch8Schema} from './pg-schema.js';
 import {dirtyObservationGroups,lockEvidence,PgParams,removeArtifacts,substringPattern,writeChanges} from './pg-evidence.js';
-import {visibleCaptureSql} from './file-access.js';
+import {historicalCaptureSql,visibleCaptureSql} from './file-access.js';
 import {isHistoricalContentBackfill} from '@mote/shared';
 import {privateDirectory} from './private-storage.js';
 import {isDeepStrictEqual} from 'node:util';
@@ -465,7 +465,7 @@ export class EvidenceStore {
         ((kind='perception_result' AND revision='ocr') OR (kind='image_product' AND metadata_json->>'kind'='ocr'))
         ORDER BY kind='perception_result' DESC,updated_at DESC LIMIT 1) o ON true
       LEFT JOIN item_outputs f ON f.id='fsx:'||i.id AND f.kind='file_snapshot_index'
-      WHERE i.id=ANY($1) AND ${history?"i.deleted_at IS NULL AND NOT i.privacy_excluded AND i.fingerprint IS NOT NULL AND EXISTS(SELECT 1 FROM sources s WHERE s.id=i.source_id AND s.enabled AND NOT s.excluded)":this.captureScope({},new PgParams()).where}`,[ids]);
+      WHERE i.id=ANY($1) AND ${history?historicalCaptureSql(this.db):this.captureScope({},new PgParams()).where}`,[ids]);
     const byId=new Map(rows.map(row=>[row.id,row]));
     return ids.flatMap(id=>{
       const row=byId.get(id);
