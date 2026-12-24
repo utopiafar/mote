@@ -1,11 +1,8 @@
 import type {ServerRouteRegistry} from '../foundation.js';
 import type {ServerResources} from '../server-resources.js';
 import {createActivityServices,type ActivityServicesDependencies} from '../plugins/activity-services.js';
-import {createAgentViewServices,type AgentViewRouteDependencies} from '../plugins/agent-view-routes.js';
 
-export interface ActivityAssemblyDependencies extends ActivityServicesDependencies {
-  readonly agentView:AgentViewRouteDependencies;
-}
+export type ActivityAssemblyDependencies = ActivityServicesDependencies;
 
 export function prepareActivityDomains(routes:ServerRouteRegistry,resources:ServerResources,dependencies:ActivityAssemblyDependencies){
   const activityServices=createActivityServices({
@@ -18,12 +15,5 @@ export function prepareActivityDomains(routes:ServerRouteRegistry,resources:Serv
   activityServices.start();
   routes.add('mote.activity',app=>activityServices.routes(app));
 
-  const agentViewServices=createAgentViewServices(dependencies.agentView);
-  resources.beforeClose(()=>agentViewServices.quiesce());
-  resources.defer(()=>agentViewServices.close());
-  agentViewServices.prepare();
-  agentViewServices.start();
-  routes.add('mote.agent-view',app=>agentViewServices.routes(app));
-
-  return Object.freeze({activityServices,agentViewServices});
+  return Object.freeze({activityServices});
 }

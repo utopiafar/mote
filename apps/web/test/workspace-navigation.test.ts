@@ -85,7 +85,7 @@ test('AI access keeps its own route while source setup retains its parent',async
 });
 
 
-test('fixed Settings cards react to page disposal and restoration without invoking an unavailable destination',async t=>{
+test('contextual Settings rows react to page disposal and restoration without invoking an unavailable destination',async t=>{
  configureLocale(()=> 'zh-CN');
  const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/#/preferences'}),previous=new Map<string,PropertyDescriptor|undefined>();
  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true})){
@@ -99,8 +99,8 @@ test('fixed Settings cards react to page disposal and restoration without invoki
  await act(async()=>root.render(React.createElement(SettingsDirectory,settingsProps(page=>destinations.push(page)))));
  assert.equal(agentCard().disabled,false);await act(async()=>agentCard().click());assert.deepEqual(destinations,['agentView']);
  await act(async()=>registration.dispose());
- assert.equal(agentCard().disabled,true);assert.equal(agentCard().querySelector('strong')?.textContent,'Agent 能看到什么');assert.match(agentCard().textContent??'',/当前服务未提供此入口/);
- await act(async()=>agentCard().click());assert.deepEqual(destinations,['agentView']);assert.equal(dom.window.location.hash,'#/preferences');
+ assert.equal(agentCard(),undefined,'disposal hides the contextual entry');
+ assert.deepEqual(destinations,['agentView']);assert.equal(dom.window.location.hash,'#/preferences');
  await act(async()=>{registration=await install();});
  assert.equal(agentCard().disabled,false);assert.doesNotMatch(agentCard().textContent??'',/当前服务未提供此入口/);
  await act(async()=>agentCard().click());assert.deepEqual(destinations,['agentView','agentView']);

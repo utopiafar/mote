@@ -1,3 +1,4 @@
+import {setAgentView} from './fixtures/agent-view.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
@@ -438,6 +439,7 @@ async function materialBody(f:Awaited<ReturnType<typeof installedNotion>>,source
  await waitFor(async()=>{await f.node.materialOrganizer.tick(1000);const record=f.node.materials.get(materialId(sourceId,externalId)),head=f.node.sources.getItem(sourceId,externalId);return Boolean(record&&record.coverage.reason!=='source_evidence_changed'&&f.node.materials.members(record.ref).items.some(member=>member.ref==='capture:'+head?.captureId));},'current Notion Material');
  const id=materialId(sourceId,externalId),record=await f.request('/api/materials/'+id),read=await f.request('/api/materials/'+id+'/read?length=12000');
  assert.equal(read.material.ref,record.ref);assert.deepEqual(read.material.coverage,record.coverage);
+ await setAgentView(f.node.app,headers);
  const model=await f.request('/api/agent-view/material-read?ref='+encodeURIComponent(record.ref)+'&length=4000');assert.deepEqual(model.material.coverage,record.coverage);
  return {id,record,read,model};
 }

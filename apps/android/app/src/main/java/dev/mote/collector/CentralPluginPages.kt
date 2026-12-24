@@ -4,6 +4,7 @@ import dev.mote.collector.ui.MoteGlyph
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
+import java.net.URLEncoder
 
 /** One server-declared plugin page projected from `GET /api/ui/plugin-pages`.
  * The client only accepts bounded same-origin hash routes (no schemes, host
@@ -45,6 +46,21 @@ internal data class CentralPluginPagesSnapshot(
     val pages: List<CentralPluginPage>,
 ) {
     fun enabledPages(): List<CentralPluginPage> = pages.filter { it.enabled }
+
+    /** Only the live bundled inspector may receive an owner work run ID. */
+    fun agentViewTarget(work: JSONObject): AdvancedWebTarget.PluginPage? {
+        val page = pages.firstOrNull {
+            it.enabled && it.pageId == "agentView" && it.packageId == "mote.agent-view" &&
+                it.buildId == "bundled:agent-view" && it.route == "#/connections/access/agent"
+        } ?: return null
+        val runId = sequenceOf("evidence", "technical")
+            .mapNotNull { work.optJSONObject(it)?.opt("runId") as? String }
+            .firstOrNull { it.length <= 200 && MoteLink.runId(it) } ?: return null
+        val encoded = URLEncoder.encode(runId, "UTF-8").replace("+", "%20").replace("*", "%2A")
+        val route = "${page.route}?tab=input&runId=$encoded"
+        if (!isSafeHashRoute(route)) return null
+        return AdvancedWebTarget.PluginPage(route, page.label)
+    }
 
     fun isPinned(pageId: String): Boolean = pageId in pinnedPages
 

@@ -1,6 +1,11 @@
 import {StoreError} from '../evidence-store.js';
 import {readUtf16Range} from '../unicode-slice.js';
-import type {FastifyInstance} from 'fastify';
+import type {FastifyRequest} from 'fastify';
+import {
+  AGENT_VIEW_BUILD_ID, AGENT_VIEW_NAVIGATION, AGENT_VIEW_PAGE_ID, AGENT_VIEW_PLUGIN_ID, AGENT_VIEW_ROUTE,
+} from '@mote/shared/agent-view';
+import type {MotePluginRegistration} from '../plugin-center.js';
+import type {CordisPluginRouteRegistration, MotePluginRoutesService} from './cordis-services.js';
 import {z} from 'zod';
 import type {ContextReader} from '@mote/agent';
 import {navigationScopeSchema} from '../context-navigation.js';
@@ -19,99 +24,152 @@ export interface AgentViewRouteDependencies {
   readonly evidenceReader:Pick<EvidenceReader,'artifact'>;
 }
 
-export function registerAgentViewRoutes(app:FastifyInstance,{archiveReader,diagnostics,evidenceReader}:AgentViewRouteDependencies){
-  app.get('/api/agent-view/catalog',async req=>archiveReader.catalog!(z.object({...scope,path:z.string().max(100).optional()}).strict().parse(req.query)));
-  app.get('/api/agent-view/materials',async req=>archiveReader.materialCatalog!(z.object({...scope,kind:z.string().max(128).optional()}).strict().parse(req.query)));
-  app.get('/api/agent-view/material-read',async req=>archiveReader.materialRead!(z.object({...navigationScopeSchema.shape,ref:z.string().min(1).max(1600),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(req.query)));
-  app.get('/api/agent-view/memories',async req=>{
-    const page=await archiveReader.memories!(z.object({...scope,id:z.string().max(128).optional(),includeEvidence:z.enum(['true','false']).transform(v=>v==='true').optional()}).strict().parse(req.query));
-    return {...page,...(page.sourceSpans?{sourceSpans:page.sourceSpans.map(span=>({...span,offset:0,record:{...span.record,ocrText:span.record.ocrText.slice(span.offset,span.offset+span.length)}}))}:{})};
-  });
-  app.get('/api/agent-view/source-items',async req=>{
-    const page=await archiveReader.sourceItems!(z.object({...scope,sourceId:z.string().max(128)}).strict().parse(req.query));
-    const items=(Array.isArray(page)?page:page.items).map(record=>({id:record.id,ref:record.ref,appName:record.appName,windowTitle:record.windowTitle,capturedAt:record.capturedAt,sourceType:record.sourceType,revisionState:record.revisionState,preview:record.ocrText.slice(0,400),characters:record.ocrText.length}));
-    return {items,nextCursor:Array.isArray(page)?null:page.nextCursor};
-  });
-  app.get('/api/agent-view/segments',async req=>{
-    const {offset,length,...range}=z.object({...scope,id:z.string().max(1600).optional(),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(req.query);
-    // Discover through the same Agent exposure guard before expanding the exact scoped revision.
-    const page=await archiveReader.segments!(range);
-    if(!range.id)return page;
-    return {...page,items:page.items.flatMap(item=>{
-      const artifact=typeof item.ref==='string'?evidenceReader.artifact(item.ref,range):undefined;
-      if(!artifact)return [];
-      const rangeText=readUtf16Range(artifact.text,offset,length);
-      if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
-      return [{...item,...rangeText}];
-    })};
-  });
-  app.post('/api/agent-view/startup',{bodyLimit:16384},async req=>{
-    const input=z.object({question:z.string().max(4000).default(''),after:navigationScopeSchema.shape.after,before:navigationScopeSchema.shape.before,deviceId:navigationScopeSchema.shape.deviceId,timeZone:z.string().max(100).default('UTC')}).strict().parse(req.body);
-    // Preview a NEW conversation through the same reader and envelope builder.
-    // Never compact dialogue, invoke a provider, or reconstruct a previous run.
-    const contextTime=new Date().toISOString(),opening=await openingMemoryContext({
-      memories:archiveReader.memories?args=>archiveReader.memories!({...args,...openingMemoryFilters(args,false)}):undefined,
-    },input.question,{...input,contextTime});
-    const query={...input,language:requestLocale.getStore()??'zh-CN',contextTime,openingMemories:opening.leads,openingStandingIndex:opening.standingIndex,toolContributions:archiveReader.contextTools?.()};
-    const tools=taskTools(query);
-    return {kind:'new_conversation_preview',context:buildContextEnvelope(query,[]),system:systemInstructions(query,[]),tools,toolDefinitions:contextToolDefinitions(query).filter(([name])=>tools.includes(name)),modelCalls:0};
-  });
-  app.get('/api/agent-view/evidence',async req=>{
-    const {id,offset,length,...range}=z.object({...navigationScopeSchema.shape,id:z.string().min(1).max(1600),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(req.query);
-    const records=await archiveReader.evidence({...range,ids:[id]});
-    return {items:records.map(record=>{
-      const rangeText=readUtf16Range(record.ocrText,offset,length);
-      if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
-      return {...record,ocrText:rangeText.text,textRange:rangeText.textRange};
-    })};
-  });
-  app.get('/api/agent-view/runs',async()=>{
-    const snapshot=diagnostics.snapshot(),runs=new Map<string,{runId:string;at:string;type:string;firstSeq:number}>();
-    // Retained model runs remain discoverable after unrelated background diagnostics.
-    // Read only the bounded in-memory retention buffer, stopping at this snapshot.
-    let afterSeq=0;
-    while(afterSeq<snapshot.lastSeq){
-      const events=diagnostics.events(afterSeq,500);
-      for(const event of events.items){if(event.seq>snapshot.lastSeq)break;const trace=event.trace;if(event.event!=='agent.trace'||typeof trace?.runId!=='string'||typeof trace.type!=='string')continue;const previous=runs.get(trace.runId);runs.set(trace.runId,{runId:trace.runId,at:event.at,type:trace.type,firstSeq:previous?.firstSeq??event.seq});}
-      if(events.nextSeq<=afterSeq)break;
-      afterSeq=events.nextSeq;
-    }
-    return {items:[...runs.values()].reverse().slice(0,20),recording:snapshot.agentTrace,partial:true};
-  });
-  app.post('/api/agent-view/read',{bodyLimit:8192},async req=>{
-    const {ref,offset,length,...range}=z.object({...navigationScopeSchema.shape,ref:z.string().min(1).max(1600),offset:z.number().int().min(0).default(0),length:z.number().int().min(1).max(4000).default(4000)}).strict().parse(req.body);
-    return archiveReader.materialRead!({...range,ref,offset,length});
-  });
-  // Only previously recorded events; never reconstruct a historical prompt from current data.
-  app.get('/api/agent-view/events',async req=>{
-    const {afterSeq,runId}=z.object({afterSeq:z.coerce.number().int().min(0).default(0),runId:z.string().max(200).optional()}).strict().parse(req.query);
-    const page=diagnostics.events(afterSeq,100);
-    const items:typeof page.items=[];let characters=0,nextSeq=afterSeq;
-    for(const event of page.items){
-      if(event.event!=='agent.trace'||runId&&event.trace?.runId!==runId){nextSeq=event.seq;continue;}
-      const payload=JSON.stringify(event.trace?.payload??null),bounded=payload.length>12000?{...event,trace:{...event.trace,truncated:true,payload:{preview:payload.slice(0,12000)}}}:event;
-      const size=JSON.stringify(bounded).length;if(characters+size>60000)break;
-      items.push(bounded);characters+=size;nextSeq=event.seq;
-    }
-    return {items,nextSeq,oldestSeq:page.oldestSeq,recording:diagnostics.snapshot().agentTrace};
-  });
+const page={...AGENT_VIEW_NAVIGATION,pageId:AGENT_VIEW_PAGE_ID,route:`#/${AGENT_VIEW_ROUTE}`};
+
+function payloadPreview(payload:string){
+  const bytes=Buffer.from(payload);
+  let end=12000;
+  // Do not split a UTF-8 character or insert a replacement character at the boundary.
+  while((bytes[end]!&0xc0)===0x80)end--;
+  return bytes.toString('utf8',0,end);
 }
 
-export function createAgentViewServices(dependencies:AgentViewRouteDependencies){
-  let phase:'created'|'prepared'|'active'|'stopped'='created';
-  const mounted=new WeakSet<FastifyInstance>();
-  const close=()=>{phase='stopped';};
-  return Object.freeze({
-    prepare(){if(phase!=='created')throw new StoreError('Agent view is unavailable',503);phase='prepared';},
-    start(){if(phase==='created')throw new StoreError('Agent view is unavailable',503);phase='active';},
-    quiesce:close,stop:close,dispose:close,close,
-    routes(app:FastifyInstance){
-      if(mounted.has(app))throw new StoreError('Agent view routes are already installed',409);
-      if(phase!=='prepared'&&phase!=='active')throw new StoreError('Agent view is unavailable',503);
-      mounted.add(app);app.register(async child=>{
-        child.addHook('onRequest',async(_request,reply)=>{if(phase!=='active')return reply.code(503).send({error:'feature_unavailable'});});
-        registerAgentViewRoutes(child,dependencies);
-      });
+// The host readers live only in this closure. Cordis holds the bounded, read-only
+// operations for the lifetime of the enabled build, never the readers themselves.
+function createController({archiveReader,diagnostics,evidenceReader}:AgentViewRouteDependencies){
+  return {
+    async catalog(raw:unknown){return archiveReader.catalog!(z.object({...scope,path:z.string().max(100).optional()}).strict().parse(raw));},
+    async materials(raw:unknown){return archiveReader.materialCatalog!(z.object({...scope,kind:z.string().max(128).optional()}).strict().parse(raw));},
+    async materialRead(raw:unknown){return archiveReader.materialRead!(z.object({...navigationScopeSchema.shape,ref:z.string().min(1).max(1600),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(raw));},
+    async memories(raw:unknown){
+      const page=await archiveReader.memories!(z.object({...scope,id:z.string().max(128).optional(),includeEvidence:z.enum(['true','false']).transform(v=>v==='true').optional()}).strict().parse(raw));
+      return {...page,...(page.sourceSpans?{sourceSpans:page.sourceSpans.map(span=>({...span,offset:0,record:{...span.record,ocrText:span.record.ocrText.slice(span.offset,span.offset+span.length)}}))}:{})};
     },
-  });
+    async sourceItems(raw:unknown){
+      const page=await archiveReader.sourceItems!(z.object({...scope,sourceId:z.string().max(128)}).strict().parse(raw));
+      const items=(Array.isArray(page)?page:page.items).map(record=>({id:record.id,ref:record.ref,appName:record.appName,windowTitle:record.windowTitle,capturedAt:record.capturedAt,sourceType:record.sourceType,revisionState:record.revisionState,preview:record.ocrText.slice(0,400),characters:record.ocrText.length}));
+      return {items,nextCursor:Array.isArray(page)?null:page.nextCursor};
+    },
+    async segments(raw:unknown){
+      const {offset,length,...range}=z.object({...scope,id:z.string().max(1600).optional(),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(raw);
+      // Discover through the same Agent exposure guard before expanding the exact scoped revision.
+      const page=await archiveReader.segments!(range);
+      if(!range.id)return page;
+      return {...page,items:page.items.flatMap(item=>{
+        const artifact=typeof item.ref==='string'?evidenceReader.artifact(item.ref,range):undefined;
+        if(!artifact)return [];
+        const rangeText=readUtf16Range(artifact.text,offset,length);
+        if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
+        return [{...item,...rangeText}];
+      })};
+    },
+    async startup(raw:unknown){
+      const input=z.object({question:z.string().max(4000).default(''),after:navigationScopeSchema.shape.after,before:navigationScopeSchema.shape.before,deviceId:navigationScopeSchema.shape.deviceId,timeZone:z.string().max(100).default('UTC')}).strict().parse(raw);
+      // Preview a NEW conversation through the same reader and envelope builder.
+      // Never compact dialogue, invoke a provider, or reconstruct a previous run.
+      const contextTime=new Date().toISOString(),opening=await openingMemoryContext({
+        memories:archiveReader.memories?args=>archiveReader.memories!({...args,...openingMemoryFilters(args,false)}):undefined,
+      },input.question,{...input,contextTime});
+      const query={...input,language:requestLocale.getStore()??'zh-CN',contextTime,openingMemories:opening.leads,openingStandingIndex:opening.standingIndex,toolContributions:archiveReader.contextTools?.()};
+      const tools=taskTools(query);
+      return {kind:'new_conversation_preview',context:buildContextEnvelope(query,[]),system:systemInstructions(query,[]),tools,toolDefinitions:contextToolDefinitions(query).filter(([name])=>tools.includes(name)),modelCalls:0};
+    },
+    async evidence(raw:unknown){
+      const {id,offset,length,...range}=z.object({...navigationScopeSchema.shape,id:z.string().min(1).max(1600),offset:z.coerce.number().int().min(0).default(0),length:z.coerce.number().int().min(1).max(4000).default(4000)}).strict().parse(raw);
+      const records=await archiveReader.evidence({...range,ids:[id]});
+      return {items:records.map(record=>{
+        const rangeText=readUtf16Range(record.ocrText,offset,length);
+        if(!rangeText)throw new StoreError('Invalid UTF-16 text range',416);
+        return {...record,ocrText:rangeText.text,textRange:rangeText.textRange};
+      })};
+    },
+    async runs(){
+      const snapshot=diagnostics.snapshot(),runs=new Map<string,{runId:string;at:string;type:string;firstSeq:number}>();
+      // Retained model runs remain discoverable after unrelated background diagnostics.
+      // Read only the bounded in-memory retention buffer, stopping at this snapshot.
+      let afterSeq=0;
+      while(afterSeq<snapshot.lastSeq){
+        const events=diagnostics.events(afterSeq,500);
+        for(const event of events.items){if(event.seq>snapshot.lastSeq)break;const trace=event.trace;if(event.event!=='agent.trace'||typeof trace?.runId!=='string'||typeof trace.type!=='string')continue;const previous=runs.get(trace.runId);runs.set(trace.runId,{runId:trace.runId,at:event.at,type:trace.type,firstSeq:previous?.firstSeq??event.seq});}
+        if(events.nextSeq<=afterSeq)break;
+        afterSeq=events.nextSeq;
+      }
+      return {items:[...runs.values()].reverse().slice(0,20),recording:snapshot.agentTrace,partial:true};
+    },
+    async read(raw:unknown){
+      const {ref,offset,length,...range}=z.object({...navigationScopeSchema.shape,ref:z.string().min(1).max(1600),offset:z.number().int().min(0).default(0),length:z.number().int().min(1).max(4000).default(4000)}).strict().parse(raw);
+      return archiveReader.materialRead!({...range,ref,offset,length});
+    },
+    // The client can start anywhere in the global retention window. Never
+    // advance past a matching event that did not fit on this page.
+    async events(raw:unknown){
+      const {afterSeq,runId}=z.object({afterSeq:z.coerce.number().int().min(0).default(0),runId:z.string().min(1).max(200).optional()}).strict().parse(raw);
+      const snapshot=diagnostics.snapshot();
+      let batch=diagnostics.events(afterSeq,100);
+      const {oldestSeq}=batch,items:typeof batch.items=[];
+      const recording=snapshot.agentTrace;
+      // Reserve the complete response envelope, including the longest possible cursor.
+      let bytes=Buffer.byteLength(JSON.stringify({items,nextSeq:snapshot.lastSeq,oldestSeq,recording,hasMore:false}));
+      let nextSeq=afterSeq;
+      scan: for(;;){
+        for(const event of batch.items){
+          if(event.seq>snapshot.lastSeq)break scan;
+          if(event.event==='agent.trace'&&(!runId||event.trace?.runId===runId)){
+            const payload=JSON.stringify(event.trace?.payload??null);
+            const bounded=Buffer.byteLength(payload)>12000
+              ?{...event,trace:{...event.trace,truncated:true,payload:{preview:payloadPreview(payload)}}}
+              :event;
+            const size=Buffer.byteLength(JSON.stringify(bounded))+(items.length?1:0);
+            if(bytes+size>60000)break scan;
+            items.push(bounded);
+            bytes+=size;
+          }
+          nextSeq=event.seq;
+        }
+        if(!runId||nextSeq>=snapshot.lastSeq||!batch.items.length)break;
+        batch=diagnostics.events(nextSeq,100);
+      }
+      return {items,nextSeq,oldestSeq,recording,hasMore:nextSeq<snapshot.lastSeq};
+    },
+  };
+}
+
+function routeFor(routes:MotePluginRoutesService):CordisPluginRouteRegistration{
+  const controller=(request:FastifyRequest)=>{
+    routes.ownerGuard(request);
+    return routes.requireController<ReturnType<typeof createController>>(AGENT_VIEW_PLUGIN_ID);
+  };
+  return {
+    id:AGENT_VIEW_PLUGIN_ID,version:'1',
+    mount(app){
+      app.get('/api/agent-view/catalog',async req=>controller(req).catalog(req.query));
+      app.get('/api/agent-view/materials',async req=>controller(req).materials(req.query));
+      app.get('/api/agent-view/material-read',async req=>controller(req).materialRead(req.query));
+      app.get('/api/agent-view/memories',async req=>controller(req).memories(req.query));
+      app.get('/api/agent-view/source-items',async req=>controller(req).sourceItems(req.query));
+      app.get('/api/agent-view/segments',async req=>controller(req).segments(req.query));
+      app.post('/api/agent-view/startup',{bodyLimit:16384},async req=>controller(req).startup(req.body));
+      app.get('/api/agent-view/evidence',async req=>controller(req).evidence(req.query));
+      app.get('/api/agent-view/runs',async req=>controller(req).runs());
+      app.post('/api/agent-view/read',{bodyLimit:8192},async req=>controller(req).read(req.body));
+      app.get('/api/agent-view/events',async req=>controller(req).events(req.query));
+    },
+  };
+}
+
+export function createAgentViewHostPlugin(dependencies:AgentViewRouteDependencies,defaultEnabled=false){
+  const build:MotePluginRegistration={
+    id:AGENT_VIEW_BUILD_ID,packageId:AGENT_VIEW_PLUGIN_ID,version:'1.0.0',name:page.label,
+    pages:[page],defaultEnabled,seedBuild:true,sourceConnector:false,
+    capabilities:[{id:'ui.page',state:'verified'}],
+    cordisPlugin:{
+      name:AGENT_VIEW_PLUGIN_ID,
+      inject:['motePluginRoutes','motePluginPages'],
+      apply(ctx){
+        ctx.motePluginRoutes.activateFeature(AGENT_VIEW_PLUGIN_ID,createController(dependencies));
+        ctx.motePluginPages.registerPage({...page,packageId:AGENT_VIEW_PLUGIN_ID,buildId:AGENT_VIEW_BUILD_ID});
+      },
+    },
+  };
+  return Object.freeze({id:AGENT_VIEW_PLUGIN_ID,build,routeFor});
 }

@@ -25,6 +25,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
     private var detailLive = false
     /** The exact work projection the current detail view was built from. */
     private var detailSignature = ""
+    private var traceTarget: AdvancedWebTarget.PluginPage? = null
     private var branchCursor = 0
     private val branchPrevious = mutableListOf<Int>()
     private val memoryResults by lazy { CentralWorkMemoryResults(screens, { id->screens.isWorkActivityPage && selected==id && section=="results" }, { id->detail(id) }) }
@@ -40,7 +41,7 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
         require(MoteLink.runId(id))
         selected = id; section = "overview"; branchCursor = 0; branchPrevious.clear(); memoryResults.clear()
     }
-    fun clearPrivateState() { detailBody = null; rendered = ""; selected = null; section = "overview"; state = "active"; cursor = 0; previous.clear(); branchCursor = 0; branchPrevious.clear();detailLive=false;detailSignature="";memoryResults.clear();questionAttempts.clear();questionGeneration++ }
+    fun clearPrivateState() { detailBody = null; rendered = ""; selected = null; section = "overview"; state = "active"; cursor = 0; previous.clear(); branchCursor = 0; branchPrevious.clear();detailLive=false;detailSignature="";traceTarget=null;memoryResults.clear();questionAttempts.clear();questionGeneration++ }
     fun saveState(out: Bundle) { out.putString("state", state); out.putString("selected", selected); out.putString("section", section); out.putInt("cursor", cursor); out.putInt("branchCursor", branchCursor); out.putIntegerArrayList("previous", ArrayList(previous)); out.putIntegerArrayList("branchPrevious", ArrayList(branchPrevious));out.putBundle("memoryResults",Bundle().also(memoryResults::save)) }
     fun restoreState(value: Bundle, allowMemoryResult: Boolean) {
         state = value.getString("state").takeIf { it in setOf("active", "attention", "completed") } ?: "active"
@@ -117,7 +118,17 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
     private fun detail(id: String, preserveUnchanged: Boolean = false) {
         if (screens.body.childCount == 0) button(MoteI18n.text("重试")) { detail(id) }
         val api = screens.client
-        ui.work(if (preserveUnchanged) "" else MoteI18n.text("正在读取…"), { runCatching { api.get("/api/work-activity/" + enc(id) + "?limit=20&cursor=$branchCursor") } }) { result ->
+        val withTrace = section == "evidence" || section == "technical"
+        ui.work(if (preserveUnchanged) "" else MoteI18n.text("正在读取…"), {
+            runCatching {
+                val work = api.get("/api/work-activity/" + enc(id) + "?limit=20&cursor=$branchCursor")
+                // A missing or unavailable inspector must never block the work detail.
+                val target = if (withTrace) runCatching {
+                    CentralPluginPagesSnapshot.parse(api.get("/api/ui/plugin-pages")).agentViewTarget(work)
+                }.getOrNull() else null
+                work to target
+            }
+        }) { result ->
             result.onFailure { error ->
                 val status = (error as? CentralFailure)?.status
                 if (status in setOf(401, 403, 404, 410)) {
@@ -132,8 +143,9 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
                 if (status !in setOf(401, 403, 404, 410)) WorkPolling.rearm(detailLive, ui::scheduleActivityPoll)
                 return@work
             }
-            val work = result.getOrThrow()
-            if (!preserveUnchanged || rendered != "detail:$id:$section:$branchCursor" || work.toString() != detailSignature) {
+            val (work, target) = result.getOrThrow()
+            if (!preserveUnchanged || traceTarget != target || rendered != "detail:$id:$section:$branchCursor" || work.toString() != detailSignature) {
+                traceTarget = target
                 build(id, work)
                 return@work
             }
@@ -235,16 +247,16 @@ internal class CentralWorkActivity(private val screens: CentralScreens) {
     }
     private fun evidence(work: JSONObject) {
         val evidence = work.getJSONObject("evidence")
-        text(MoteI18n.text("共 {0} 条来源资料。展开原文或查看 Agent 实际读取的内容。", evidence.optInt("count")))
+        text(MoteI18n.text("共 {0} 条来源资料。", evidence.optInt("count")))
         val refs = evidence.optJSONArray("refs") ?: JSONArray()
         for (index in 0 until refs.length()) button(MoteI18n.text("来源资料 {0}", index + 1)) { screens.openWorkEvidence(refs.getString(index)) }
         if (evidence.optInt("count") > refs.length()) text(MoteI18n.text("这里只列出前 {0} 条资料；完整范围可在相关资料中查看。", refs.length()))
-        button(MoteI18n.text("查看 Agent 实际输入")) { ui.navigate("agentView") }
+        traceTarget?.let { target -> button(MoteI18n.text("查看 Agent 实际输入")) { ui.openAdvancedWeb(target) } }
     }
     private fun technical(work: JSONObject) {
         text(MoteI18n.text("技术执行记录、尝试次数与依赖用于排查问题。"))
         button(MoteI18n.text("技术执行记录")) { ui.navigate("processing") }
-        button(MoteI18n.text("Agent 读取轨迹")) { ui.navigate("agentView") }
+        traceTarget?.let { target -> button(MoteI18n.text("查看 Agent 实际输入")) { ui.openAdvancedWeb(target) } }
         ui.disclosure(MoteI18n.text("原始 Operation"), body) { target ->
             val ids = work.getJSONObject("technical").optJSONArray("operationIds") ?: JSONArray()
             for (index in 0 until ids.length()) text(ids.getString(index), parent = target)

@@ -65,6 +65,28 @@ class CentralPluginPagesTest {
                 ),
         )
 
+    @Test fun agentViewIsContextualAndCarriesOnlyTheEncodedRunToTheBundledWebRoute() {
+        val page = JSONObject().put("pageId", "agentView").put("packageId", "mote.agent-view")
+            .put("buildId", "bundled:agent-view").put("label", "Agent view").put("group", "system")
+            .put("route", "#/connections/access/agent").put("pinnable", false).put("enabled", true)
+        val work = JSONObject().put("evidence", JSONObject().put("runId", "trace:one &two"))
+            .put("technical", JSONObject().put("runId", "fallback"))
+        fun snapshot() = CentralPluginPagesSnapshot.parse(JSONObject().put("schemaVersion", 1)
+            .put("pinnedPages", JSONArray().put("agentView")).put("pages", JSONArray().put(page)))
+        assertTrue(snapshot().quickAccessPages().isEmpty())
+        assertEquals("#/connections/access/agent?tab=input&runId=trace%3Aone%20%26two", snapshot().agentViewTarget(work)?.hash())
+        work.remove("evidence")
+        assertEquals("#/connections/access/agent?tab=input&runId=fallback", snapshot().agentViewTarget(work)?.hash())
+        assertEquals(null, snapshot().agentViewTarget(JSONObject()))
+        assertEquals(null, CentralPluginPagesSnapshot.parse(samplePayload).agentViewTarget(work))
+        page.put("enabled", false)
+        assertEquals(null, snapshot().agentViewTarget(work))
+        page.put("enabled", true).put("packageId", "mote.generated")
+        assertEquals(null, snapshot().agentViewTarget(work))
+        page.put("packageId", "mote.agent-view").put("route", "#/another-page")
+        assertEquals(null, snapshot().agentViewTarget(work))
+    }
+
     @Test fun parsesEnabledAndPinnedPagesWhileDroppingUnsafeRoutes() {
         val snapshot = CentralPluginPagesSnapshot.parse(samplePayload)
         assertEquals(7L, snapshot.revision)

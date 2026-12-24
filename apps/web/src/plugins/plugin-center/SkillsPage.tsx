@@ -6,11 +6,11 @@ import {errorMessage,type Api} from '../../api';
 import {containDialogFocus} from '../../dialog-focus';
 import {webFeatures} from '../../features/registry';
 import {Loading} from '../../Loading';
-import {resources} from '../../resource-cache';
+import {invalidatePluginPages,resources} from '../../resource-cache';
 import {confirmNavigation} from '../../unsaved';
 import {useForegroundResources} from '../../useForegroundResources';
 import {useResource} from '../../useResource';
-import {pinnedPageIds,savePinnedPages,type PinnablePage} from './pinned-pages';
+import {canPinPage,usePluginPagePolicies,pinnedPageIds,savePinnedPages,type PinnablePage} from './pinned-pages';
 import {PluginConfiguration} from './PluginConfiguration';
 
 export type SkillsPageProps={api:Api;pages?:readonly PinnablePage[]};
@@ -53,6 +53,7 @@ function contributionLabels(connectors:number,pages:number,capabilities:readonly
 export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   const [pollMs,setPollMs]=useState(15_000);
   const pluginResource=useResource<PluginCenterView>(api,'/api/plugins',pollMs),buildResource=useResource<PluginBuildView[]>(api,'/api/plugin-builds',pollMs);
+  const policies=usePluginPagePolicies(api);
   const configuration=useResource<ServerConfiguration>(api,'/api/configuration');
   useForegroundResources(api,['/api/plugins','/api/plugin-builds','/api/configuration']);
   const [query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState('');
@@ -70,7 +71,10 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
   /** A page contribution keeps its declaring package ID even when an external
    * package runs under a scoped instance. */
   const contributedPages=(packageId:string)=>pages.filter(page=>page.featureId===packageId&&!page.navItem);
-  const refreshPlugins=()=>resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/features'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings')||key==='/api/climate-map/settings');
+  const refreshPlugins=()=>{
+    invalidatePluginPages(api);
+    resources(api).invalidate(key=>key==='/api/plugins'||key==='/api/plugin-builds'||key.startsWith('/api/plugin-builds/')||key.startsWith('/api/plugin-instances')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings')||key==='/api/climate-map/settings');
+  };
 
   async function command(key:string,path:string,init:RequestInit,after:()=>void,onSuccess?:()=>void){
     if(busy)return;
@@ -175,7 +179,7 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
     if(build.desired&&build.configuration?.autoAnalyze===true)contributions.push(moteText('自动分析'));
     return {key:'build:'+build.id,name:build.name??build.id,
       enabled:Boolean(build.desired),failed:build.observed==='blocked',
-      contributions,pages:build.desired?buildPages:[],build};
+      contributions,pages:build.observed==='active'?buildPages:[],build};
   });
   const rows=[...buildRows,...packageRows];
   const normalized=query.trim().toLocaleLowerCase();
@@ -204,7 +208,9 @@ export function SkillsPage({api,pages=webFeatures.pages()}:SkillsPageProps){
             <strong>{row.name}</strong>
             {row.contributions.length>0&&<small>{row.contributions.join(' · ')}</small>}
             {row.failed&&<span className="badge muted">{moteText('加载失败')}</span>}
-            {row.pages.length>0&&<div className="skills-pins">{row.pages.map(page=><span className="skills-pin" key={page.id} data-page-id={page.id} data-pinned={pinned.includes(page.id)?'true':'false'}>{page.label!==row.name&&<span>{page.label??page.id}</span>}<a className="text-button" href={'#/'+(page.route??page.id)}>{moteText('打开')}</a><span aria-hidden="true">{moteText('固定到侧栏')}</span><button type="button" role="switch" className="skills-switch" aria-checked={pinned.includes(page.id)} aria-label={(page.label??page.id)+' · '+moteText(pinned.includes(page.id)?'取消固定':'固定到侧栏')} disabled={Boolean(busy)||configuration.data===undefined} onClick={()=>void togglePin(page.id)}/></span>)}</div>}
+            {row.pages.length>0&&<div className="skills-pins">{row.pages.map(page=><span className="skills-pin" key={page.id} data-page-id={page.id} data-pinned={canPinPage(page,policies)&&pinned.includes(page.id)?'true':'false'}>{page.label!==row.name&&<span>{page.label??page.id}</span>}<a className="text-button" href={'#/'+(page.route??page.id)}>{moteText('打开')}</a>
+              {canPinPage(page,policies)&&<><span aria-hidden="true">{moteText('固定到侧栏')}</span><button type="button" role="switch" className="skills-switch" aria-checked={pinned.includes(page.id)} aria-label={(page.label??page.id)+' · '+moteText(pinned.includes(page.id)?'取消固定':'固定到侧栏')} disabled={Boolean(busy)||configuration.data===undefined} onClick={()=>void togglePin(page.id)}/></>}
+            </span>)}</div>}
           </div>
           <div className="skills-row-actions">
             {row.failed&&<button className="text-button" disabled={Boolean(busy)} onClick={row.build?()=>retryBuild(row.build!):retryPackage}><RefreshCw size={14}/>{moteText('重试')}</button>}

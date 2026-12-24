@@ -1,3 +1,4 @@
+import {setAgentView} from './fixtures/agent-view.js';
 import {fixtureFilePolicy} from './fixtures/file-policy.js';
 import {sha256} from '../src/evidence-store.js';
 import {Connections} from '../src/connections.js';
@@ -50,6 +51,7 @@ test('small Coding upload flows through feature routes to pinned owner and real 
   const node=await buildApp(config);t.after(async()=>{await node.app.close();rmSync(directory,{recursive:true,force:true});});
   const headers={authorization:'Bearer '+config.privateCredential!.token,'x-mote-ingress-version':'2'};
   const call=(url:string,method:'GET'|'POST'|'DELETE'='GET',payload?:unknown)=>node.app.inject({url,method,headers,payload});
+  await setAgentView(node.app,headers);
   for(const url of ['/api/features','/api/coding/uploads','/api/agent-view/catalog','/api/agent-view/events'])assert.equal((await node.app.inject(url)).statusCode,401);
   assert.equal((await call('/api/sources','POST',{id:'fixture-coding',name:'Generated Coding',kind:'coding-agent',deviceId:'fixture-device',platform:'macos'})).statusCode,200);
   const event=(i:number)=>({externalId:'event-'+i,revision:'1',observedAt:`2026-09-24T01:00:0${i}.000Z`,kind:'message',layer:'original',text:`Generated event ${i}: everyday plugin fixture`,document:{contentRole:'transcript',coding:{version:1,provider:'codex',projectKey:'generated-project',sessionId:'generated-session',eventId:'event-'+i,role:'user',attribution:'human',part:0,parts:1}}});

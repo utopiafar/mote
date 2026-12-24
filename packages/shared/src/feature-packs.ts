@@ -7,7 +7,7 @@ export type FeatureComponent = {id:string;version:string;surface:FeatureSurface;
  * not author a second package authority in this shape. */
 export type FeatureManifest = {id:string;version:string;components:FeatureComponent[]};
 export type FeatureCapability = FeatureComponent & {featureId:string;state:'active'|'unavailable';reason?:string};
-export type FeatureInventory = {schemaVersion:1;revision:number;features:FeatureManifest[];capabilities:FeatureCapability[]};
+export type FeatureInventory = {schemaVersion:1;revision:number;features:(FeatureManifest&{state?:FeatureCapability['state']})[];capabilities:FeatureCapability[]};
 
 /** Cross-host dependencies are exact protocol identities, never inferred from content. */
 export function featureRequirementsAvailable(requires:readonly FeatureRequirement[],inventory:FeatureInventory|undefined){

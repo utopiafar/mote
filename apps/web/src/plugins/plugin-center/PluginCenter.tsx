@@ -6,7 +6,7 @@ import {ApiError,errorMessage,type Api} from '../../api';
 import {webFeatures} from '../../features/registry';
 import {PluginInstanceSurface} from '../../features/runtime';
 import {containDialogFocus} from '../../dialog-focus';
-import {resources} from '../../resource-cache';
+import {invalidatePluginPages,resources} from '../../resource-cache';
 import {operationFeed} from '../work/operation-feed';
 import {useForegroundResources} from '../../useForegroundResources';
 import {confirmNavigation,useUnsavedChanges} from '../../unsaved';
@@ -122,7 +122,7 @@ export function PluginCenter({api,onPage,viewScope,mode='plugins'}:{api:Api;onPa
  const latestBuild=dialog?.kind==='configure-build'?builds.find(item=>item.id===dialog.build.id):undefined;
  function open(next:Dialog,event?:HTMLElement){if(!confirmNavigation())return;opener.current=event??document.activeElement as HTMLElement;setDialog(next);setError('');setNotice('');setRetry(undefined);}
  function close(){if(!busy&&confirmNavigation())setDialog(undefined);}
- function refresh(){resources(api).invalidate(key=>key===pluginsPath||key==='/api/features'||key===buildsPath||key.startsWith('/api/plugin-builds')||key.startsWith('/api/plugin-instances')||key.startsWith('/api/memory-spaces')||key.startsWith('/api/operations')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings'));}
+ function refresh(){invalidatePluginPages(api);resources(api).invalidate(key=>key===pluginsPath||key===buildsPath||key.startsWith('/api/plugin-builds')||key.startsWith('/api/plugin-instances')||key.startsWith('/api/memory-spaces')||key.startsWith('/api/operations')||key==='/api/agent-runtime-settings'||key.startsWith('/api/model-settings'));}
  async function execute(intent:Intent){
   if(busyRef.current)return;const owner=api,signal=new AbortController();controller.current?.abort();controller.current=signal;busyRef.current=true;setBusy(true);setError('');setNotice('');setRetry(undefined);
   try{const value=await owner.request(intent.path,{method:intent.method,body:JSON.stringify(intent.body),signal:signal.signal});if(identity.current!==owner||signal.signal.aborted)return;refresh();setNotice(moteText('请求已登记，运行状态以中央返回为准。'));intent.after?.(value);}

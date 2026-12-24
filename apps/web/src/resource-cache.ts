@@ -179,6 +179,11 @@ export function invalidateEventResources(api:Api,domains:readonly string[],recov
  resources(api).invalidate((key,entry)=>matchesEventResource(key,domains)||
   (recovery==='reconnect'||recovery==='resume'&&entry.needsResume)&&hasPushUpdates(key));
 }
+/** A build can withdraw owner-only reads and their navigation together. */
+export function invalidatePluginPages(api:Api){
+ resources(api).invalidate(key=>key==='/api/features'||key==='/api/ui/plugin-pages'||key.startsWith('/api/agent-view/'),true);
+}
+
 /** Imports and captures only replace material-facing reads. */
 export function invalidateLibraryResources(api:Api){resources(api).invalidate(navResourceMatchers.library);}
 

@@ -32,7 +32,7 @@ test('recorded outputs and original actions use only complete stored protocol fi
 test('a Cordis home contribution is removed with its plugin and leaves unrelated pages installed',async()=>{
  const host=new WebFeatureHost();try{
   await host.install({id:'fixture.system',version:'1',components:[]},[{surface:'page',entry:{id:'overview',featureId:'fixture.system',render:()=>null}}]);
-  const feature=await host.install({id:'mote.agent-view',version:'1',components:[]},[{surface:'home',entry:{id:'agent-view',featureId:'mote.agent-view',order:0,render:()=>null}},{surface:'page',entry:{id:'agentView',featureId:'mote.agent-view',render:()=>null}}]);
-  assert.equal(host.homes().length,1);assert.ok(host.page('agentView'));await feature.dispose();assert.equal(host.homes().length,0);assert.equal(host.page('agentView'),undefined);assert.ok(host.page('overview'));
+  const feature=await host.install({id:'fixture.home',version:'1',components:[]},[{surface:'home',entry:{id:'generated-home',featureId:'fixture.home',order:0,render:()=>null}},{surface:'page',entry:{id:'generatedPage',featureId:'fixture.home',render:()=>null}}]);
+  assert.equal(host.homes().length,1);assert.ok(host.page('generatedPage'));await feature.dispose();assert.equal(host.homes().length,0);assert.equal(host.page('generatedPage'),undefined);assert.ok(host.page('overview'));
  }finally{await host.close();}
 });

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import type {FeatureCapability,FeatureComponent,FeatureInventory,FeatureManifest,FeatureRequirement} from '@mote/shared';
+import type {FeatureCapability,FeatureComponent,FeatureInventory,FeatureRequirement} from '@mote/shared';
 import type {ManifestContribution} from '@mote/shared/plugin-contracts';
 import type {PluginSnapshot} from '@mote/shared/plugin-contracts';
 
@@ -70,9 +70,11 @@ export function featureInventory(snapshot:PluginSnapshot,contributions:readonly 
     if(descriptor.self!==false)add(descriptor,active,descriptor.reason);
     for(const component of descriptor.components??[])add(descriptor,active,descriptor.reason,component);
   }
-  const features:FeatureManifest[]=[...featureVersions].map(([id,version])=>({
-    id,version,components:capabilities.filter(capability=>capability.featureId===id).map(({featureId:_,state:_state,reason:_reason,...descriptor})=>descriptor),
-  }));
+  const features:FeatureInventory['features']=[...featureVersions].map(([id,version])=>{
+    const owned=capabilities.filter(capability=>capability.featureId===id);
+    return {id,version,state:owned.some(component=>component.state==='active')?'active':'unavailable',
+      components:owned.map(({featureId:_,state:_state,reason:_reason,...descriptor})=>descriptor)};
+  });
   const revision=parseInt(createHash('sha256').update(JSON.stringify({features,capabilities})).digest('hex').slice(0,12),16);
   return {schemaVersion:1,revision,features,capabilities};
 }
