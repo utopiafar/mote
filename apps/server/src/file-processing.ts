@@ -131,7 +131,7 @@ export type FileAnalysisOptions={responseMode?:QueryInput['responseMode'];struct
 export type FileAnalysis=(records:ContextRecord[],prompt:string,settings:FileProcessingSettings&{analysisModel?:ProcessingService;modelSnapshot?:ModelSettings;modelIdentity?:ModelAgentIdentity},signal?:AbortSignal,host?:{operationId:string;jobId:string;requestId:string},validateOutput?:QueryInput['validateOutput'],options?:FileAnalysisOptions)=>Promise<{answer:string;citations:{id:string}[]}>;
 export type SummarizeFiles=(records:ContextRecord[],signal?:AbortSignal)=>Promise<{answer:string;citations:{id:string}[]}>;
 export class FileProcessing {
-  imageControl?:{owns(id:string):boolean;settings():import('./image-processing.js').ImageSettings;prepare():string[];tick():Promise<void>;retry(id:string,recompute?:boolean,confirmUnknown?:boolean):{queued:boolean};cancel(id:string):{state:string};cancellation(id:string):{canCancel:boolean;wait:'running'|'unknown'|null};configurationChanged?():void;mediaCallCurrent?:(call:MediaExecutionCall)=>boolean};
+  imageControl?:Pick<import('./image-processing.js').ImageProcessing,'owns'|'settings'|'prepare'|'tick'|'retry'|'cancel'|'cancellation'|'configurationChanged'|'mediaCallCurrent'>;
   onHotwordCaptured?:(entry:{term:string;alias?:string})=>void;
   private saved:Saved;private readonly media:MediaRuntimeSettings;readonly engine:ExecutionEngine;private owned:boolean;private execution=new AsyncLocalStorage<{step:ExecutionStep;signal:AbortSignal}>();private abort=new AbortController();private stopping=false;
   private activeProcessorCalls=new Set<string>();private manualCancellation=false;
@@ -163,7 +163,7 @@ export class FileProcessing {
       if(processor.stage!=='extract'||!acceptsType(processor.mediaTypes,mime))throw new StoreError('File processing profile does not support this MIME type',400);
     };
     files.processingReceiptCurrent=async (input,phase)=>await this.validInput(input,phase);
-    files.snapshotInputResupplied=async id=>{if(this.closing||this.stopping)return;if(this.imageControl?.owns(id))this.imageControl.prepare();else await this.enqueue(id,'pipeline');};
+    files.snapshotInputResupplied=async id=>{if(this.closing||this.stopping)return;const image=this.imageControl;if(image&&await image.owns(id))await image.prepare();else await this.enqueue(id,'pipeline');};
     options.configService?.setHandler(processingConfigDomain,async next=>{
       await this.runtime.ready;
       // Private YAML is a complete candidate, not a masked public form. Omission
@@ -415,7 +415,7 @@ export class FileProcessing {
   private async completeConfiguration(before:Map<string,string>){
     await this.publishImagePolicy();
     for(const [key,fingerprint] of before){const phase=key.endsWith(':pipeline')?'pipeline':'summary',id=key.slice(0,-phase.length-1);if(fingerprint!==(await this.configuration(id,phase)).fingerprint)await this.requeueChanged(id,phase);}
-    this.imageControl?.configurationChanged?.();
+    await this.imageControl?.configurationChanged();
 
     this.log('file.settings',undefined,{operation:'file_settings'});
   }
@@ -456,7 +456,8 @@ export class FileProcessing {
   }
   private async mediaCallCurrent(call:MediaExecutionCall){
     const step=await this.engine.get(call.stepId);if(!step||JSON.stringify(step.input)!==JSON.stringify(call.input))return false;
-    if(this.imageControl?.owns(call.captureId))return this.imageControl.mediaCallCurrent?.(call)??false;
+    const image=this.imageControl;
+    if(image&&await image.owns(call.captureId))return await image.mediaCallCurrent(call);
     return await this.exists(call.captureId,call.generation);
   }
   /** A local media worker restart proves the prior recognizer is gone. Its
@@ -555,14 +556,16 @@ export class FileProcessing {
   })());}
   private async processorWaits(id:string){let k1='',k2='';try{k1=await this.workerKey(id);k2=await this.workerKey(id,'summary');}catch{}return [...this.processorWaitMap.values()].filter(r=>r.capture_id===id||k1&&r.resource_key===k1||k2&&r.resource_key===k2);}
   async cancellation(id:string){
-    if(this.imageControl?.owns(id))return this.imageControl.cancellation(id);
+    const image=this.imageControl;
+    if(image&&await image.owns(id))return image.cancellation(id);
     const job=await this.files.store.db.get("SELECT revision AS state,content_text AS summary_state FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'",[fileJobId(id)]),waits=await this.processorWaits(id);
     const running=waits.some(row=>this.activeProcessorCalls.has(String(row.token))),wait=running?'running':waits.length?'unknown':null;
     let archiveBlocked=false;try{archiveBlocked=(await this.configuration(id,'pipeline')).receipt.processorId==='archive'&&job?.state==='blocked';}catch{}
     return {canCancel:!!job&&!archiveBlocked&&(['waiting','running','failed','blocked'].includes(String(job.state))||!await this.optionalSummary(id)&&['waiting','running','failed','blocked'].includes(String(job.summary_state))),wait};
   }
   async cancel(id:string){
-    if(this.imageControl?.owns(id))return {...this.imageControl.cancel(id),...this.imageControl.cancellation(id)};
+    const image=this.imageControl;
+    if(image&&await image.owns(id))return {...await image.cancel(id),...await image.cancellation(id)};
     await this.files.version(id);const db=this.files.store.db,job=await db.get("SELECT revision AS state,content_text AS summary_state FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'",[fileJobId(id)]);if(!job)throw new StoreError('File job unavailable',404);
     if(!(await this.cancellation(id)).canCancel)return {state:job.state==='succeeded'&&job.summary_state!=='cancelled'?'completed':'cancelled',...await this.cancellation(id)};
     // Revoke all unfinished steps for this file; completed raw artifacts remain intact.
@@ -627,7 +630,8 @@ export class FileProcessing {
   private async semanticContextFingerprint(id:string){const sourceId=(await this.files.version(id)).source_id,pin=await this.files.sources.contexts.identity(sourceId);return pin?sha256(JSON.stringify(pin)):undefined;}
   async retry(id:string,stage:'transcribe'|'diarize'|'summary'='transcribe',reuseMatchingSteps=false,confirmUnknown=false,override?:{artifactId:string;options:FileDiarizationOptions|null}){
     this.assertOpen();
-    if(this.imageControl?.owns(id))return this.imageControl.retry(id,!reuseMatchingSteps,confirmUnknown);
+    const image=this.imageControl;
+    if(image&&await image.owns(id))return image.retry(id,!reuseMatchingSteps,confirmUnknown);
     await this.files.version(id);const db=this.files.store.db,waits=await this.processorWaits(id);
     const retired=await this.retiredAudioVersion(id);
     if(retired&&stage!=='transcribe')throw new StoreError('The pinned audio implementation is unavailable; explicitly retry transcription with the current recipe',409);
@@ -732,14 +736,14 @@ export class FileProcessing {
       if(q.profileId&&selected.profile.id!==q.profileId)continue;
       if(selected.profile.processorId==='archive'||file.job?.state==='running'||file.job?.summary_state==='running'||file.job?.state==='cancelled'||file.job?.summary_state==='cancelled'||file.job?.state==='skipped'){skipped++;continue;}
       if(items.length===100){bounded=true;break;}
-      items.push({id,title:file.item.title,profileName:selected.profile.name,rule:selected.rule,services:selected.services.map(({name,execution})=>({name,execution})),summarize:selected.profile.summarize,understandingEnabled:Boolean(this.imageControl?.owns(id)&&this.imageControl.settings().understandingEnabled),requiresOriginal:Boolean(await this.requiresOriginal(id)),fingerprint:await this.jobFingerprint(id)});
+      items.push({id,title:file.item.title,profileName:selected.profile.name,rule:selected.rule,services:selected.services.map(({name,execution})=>({name,execution})),summarize:selected.profile.summarize,understandingEnabled:Boolean(await this.imageControl?.owns(id)&&this.imageControl?.settings().understandingEnabled),requiresOriginal:Boolean(await this.requiresOriginal(id)),fingerprint:await this.jobFingerprint(id)});
      }
      if(bounded||rows.length<256)break;
     }
     const token=randomUUID();this.previews.set(token,{revision:this.saved.revision,expires:now+600000,scope:q.scope,items:items.map(({id,fingerprint,requiresOriginal})=>({id,fingerprint,requiresOriginal}))});
     return {token,revision:this.view().revision,count:items.length,skipped,bounded,items:items.map(({fingerprint,...item})=>item)};
   }
-  private async jobFingerprint(id:string){return sha256(JSON.stringify([await this.files.store.db.get(`SELECT ${FJ_COLS} FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'`,[fileJobId(id)]),this.options.analysisRevision?.(),this.imageControl?.owns(id)?this.imageControl.settings():null]));}
+  private async jobFingerprint(id:string){return sha256(JSON.stringify([await this.files.store.db.get(`SELECT ${FJ_COLS} FROM pipeline_work_queue WHERE id=$1 AND kind='file_job'`,[fileJobId(id)]),this.options.analysisRevision?.(),await this.imageControl?.owns(id)?this.imageControl?.settings():null]));}
   private async reprocessPreview(raw:unknown,access?:MaintenanceAccess){
     const q=z.object({token:z.string().uuid()}).strict().parse(raw),preview=this.previews.get(q.token);
     if(!preview||preview.expires<Date.now()||preview.revision!==this.saved.revision)throw new StoreError(moteText("预览已过期或设置已改变，重新预览"),409);
@@ -786,7 +790,7 @@ export class FileProcessing {
       const task=await tasks.create({operationId:'file-reprocess:'+token+':'+ids.length,kind:'file-reprocess',requestId:'file-reprocess:'+token,input:{scope:preview.scope,ids,revision:preview.revision},evidenceDependencies:dependencies},current);
       for(const item of preview.items){
         if(this.options.modelAuthority&&!this.options.modelAuthority.ownerIntent?.(item.id))throw new StoreError('Explicit model processing intent is required',409);
-        const queued=await this.retry(item.id,'transcribe',!this.imageControl?.owns(item.id));
+        const queued=await this.retry(item.id,'transcribe',!await this.imageControl?.owns(item.id));
         if(!queued.queued)throw new StoreError('Selected file cannot be processed',409);
         if(item.requiresOriginal&&(await db.run("UPDATE pipeline_work_queue SET revision='blocked',metadata_json=metadata_json||jsonb_build_object('error','snapshot_input_expired'),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(item.id)])).changes)await recordUpsertChange(db,item.id);
       }
@@ -874,7 +878,7 @@ export class FileProcessing {
     if(this.closing||this.stopping||this.engine.closed)return [];
     await this.recoverKnownMediaFacts();
     await this.startMediaReconciliation();
-    this.imageControl?.prepare();
+    await this.imageControl?.prepare();
     for(const row of await this.files.store.db.all("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='file_job' AND current=true AND revision NOT IN ('succeeded','cancelled','skipped') AND ((metadata_json#>>'{error}') IS NULL OR (metadata_json#>>'{error}')!='file_processor_version_unavailable') AND (metadata_json#>>'{policy_json}') IS NOT NULL")){
       if(await this.retiredAudioVersion(String(row.capture_id))){const fid=fileJobId(String(row.capture_id)),ts=new Date().toISOString();const changed=(await this.files.store.db.run("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job' AND revision IS NOT 'waiting'",[ts,fid])).changes;if(changed)await recordUpsertChange(this.files.store.db,String(row.capture_id));else await this.files.store.db.run("UPDATE pipeline_work_queue SET metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[ts,fid]);}
     }
@@ -893,7 +897,7 @@ export class FileProcessing {
       this.summaryDriftWatermark=await this.readSummaryDriftWatermark();
     }
     if(this.options.mediaAssets)for(const row of await this.files.store.db.all("SELECT item_id AS capture_id FROM pipeline_work_queue WHERE kind='file_job' AND current=true AND revision='blocked' AND (metadata_json#>>'{error}')='model_missing'")){
-      const id=String(row.capture_id);if(this.imageControl?.owns(id)||(await this.configuration(id,'pipeline')).receipt.profileUnavailable)continue;
+      const id=String(row.capture_id);if(await this.imageControl?.owns(id)||(await this.configuration(id,'pipeline')).receipt.profileUnavailable)continue;
       const file=await this.files.detail(id,false),applied=await this.scopedPolicy(id,file.sourceId,file.item.mimeType??'application/octet-stream');
       const resolved=fileConfiguration(this.saved,file.sourceId,file.item.mimeType??'application/octet-stream',this.runtime.registry,applied);
       if(resolved.managedModels.length&&resolved.managedModels.every(role=>this.options.mediaAssets!.ready(role))&&(await this.files.store.db.run("UPDATE pipeline_work_queue SET revision='waiting',metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(id)])).changes)await recordUpsertChange(this.files.store.db,id);
@@ -906,7 +910,7 @@ export class FileProcessing {
     // Unknown calls retain their row, and user-cancelled jobs never match this transition.
     for(const row of await this.files.store.db.all("SELECT item_id AS capture_id,revision AS state FROM pipeline_work_queue WHERE kind='file_job' AND (metadata_json#>>'{error}') IN ('processor_still_running','processor_response_unknown') AND (revision='blocked' OR content_text='blocked')"))if(!(await this.processorWaits(String(row.capture_id))).length){await this.files.store.db.run("UPDATE pipeline_work_queue SET revision=CASE WHEN revision='blocked' THEN 'waiting' ELSE revision END,content_text=CASE WHEN content_text='blocked' THEN 'waiting' ELSE content_text END,metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(String(row.capture_id))]);if(row.state==='blocked')await recordUpsertChange(this.files.store.db,String(row.capture_id));}
     const ordered=orderFileJobsDualLane(await asyncFilter((await selectDualLaneFileJobs(this.files.store.db,Date.now())),async job=>{
-      if(this.imageControl?.owns(job.captureId))return false;
+      if(await this.imageControl?.owns(job.captureId))return false;
       if(await isCaptureShadowed(this.files.store,job.captureId)){
         await this.files.store.db.run("UPDATE pipeline_work_queue SET revision='superseded',content_text='superseded',metadata_json=metadata_json||jsonb_build_object('error','shadowed_duplicate'),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(job.captureId)]);
         if(job.state!=='superseded')await recordUpsertChange(this.files.store.db,job.captureId);

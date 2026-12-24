@@ -226,3 +226,51 @@ test('the file pipeline discards a processor response after the owner suspends i
     }finally{await worker.settle();}
   }finally{await root.close();}
 });
+
+import {ImageProcessing} from '../src/image-processing.js';
+import {defaultCapturePolicy} from '@mote/shared';
+test('image processing commits generated OCR once and fences historical replay and deleted reads',async t=>{
+  const {store,files}=await setup(t),root=createTestScope();
+  const worker=new FileProcessing(root.scope,files);
+  try{
+    await worker.initializeConfiguration();
+    let calls=0;
+    worker.runtime.registry.get('image.http').process=async input=>{
+      const chunks:Buffer[]=[];
+      for await(const chunk of input.readOriginal())chunks.push(chunk);
+      assert.ok(Buffer.concat(chunks).length>0);
+      calls++;
+      return {durationMs:0,segments:[{startMs:0,endMs:0,text:'Generated OCR content'}]};
+    };
+    const images=new ImageProcessing(store,worker,worker.engine,{capturePolicy:{...defaultCapturePolicy(),defaultScreenProcessing:'ocr'},probeOcr:async()=>true});
+    try{
+      await images.initialize();
+      const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+      const {id}=await store.ingest({id:randomUUID(),deviceId:'generated',deviceName:'Generated',capturedAt:'2026-09-20T12:00:00Z',
+        ocrText:'',platform:'android',source:'screen',appId:'generated.app',appName:'Generated',
+        durationMs:1000,ocr:{status:'pending'},imageBase64:png,imageMime:'image/png'});
+      assert.equal(await images.owns(id),true);
+      const preview=await images.previewHistoricalOcr({after:'2026-01-01T00:00:00Z'});
+      assert.equal(preview.count,1);
+      const confirmation={token:preview.token};
+      assert.deepEqual(await images.historicalOcrTargets(confirmation),[id]);
+      await assert.rejects(store.db.transaction(async()=>{
+        await images.processHistoricalOcr(confirmation);
+        throw Error('abort backfill');
+      }),/abort backfill/);
+      const attempts=await Promise.allSettled([images.processHistoricalOcr(confirmation),images.processHistoricalOcr(confirmation)]);
+      assert.equal(attempts.filter(a=>a.status==='fulfilled').length,1);
+      assert.equal((await images.view()).backfills.length,1);
+      await assert.rejects(images.processHistoricalOcr(confirmation),{statusCode:409});
+      await images.tick();
+      const result=await images.detail(id);
+      assert.equal(result.products[0]?.text,'Generated OCR content');
+      assert.equal((await store.evidence([id]))[0].ocrText,'Generated OCR content');
+      await images.tick();
+      assert.equal(calls,1);
+      assert.equal((await images.view()).backfills[0].state,'succeeded');
+      await store.forget(id);
+      await assert.rejects(images.detail(id),{statusCode:404});
+    }finally{await images.close();}
+  }finally{await worker.settle();await root.close();}
+});

@@ -114,15 +114,15 @@ export function createImageProcessingService(dependencies:ImageProcessingService
     return task;
   };
   const control:NonNullable<FileProcessing['imageControl']>=Object.freeze({
-    owns:id=>Boolean(images?.owns(id)),
+    owns:async id=>Boolean(await images?.owns(id)),
     settings:()=>readable().settings(),
-    prepare:()=>phase==='active'&&images?images.prepare():[],
+    prepare:async()=>phase==='active'&&images?await images.prepare():[],
     tick:()=>phase==='active'||phase==='quiescing'?images?track(images.tick()):Promise.resolve():Promise.resolve(),
     retry:(id,recompute,confirmUnknown)=>writable().retry(id,recompute,confirmUnknown),
     cancel:id=>writable().cancel(id),
     cancellation:id=>readable().cancellation(id),
-    configurationChanged:()=>{if(images&&['prepared','active','quiescing'].includes(phase))images.configurationChanged();},
-    mediaCallCurrent:call=>Boolean(images&&['prepared','active','quiescing'].includes(phase)&&images.mediaCallCurrent(call)),
+    configurationChanged:async()=>{if(images&&['prepared','active','quiescing'].includes(phase))await images.configurationChanged();},
+    mediaCallCurrent:async call=>Boolean(images&&['prepared','active','quiescing'].includes(phase)&&await images.mediaCallCurrent(call)),
   });
   const port:ImageProcessingPort=Object.freeze({
     get phase(){return phase;},
@@ -170,6 +170,7 @@ export function createImageProcessingService(dependencies:ImageProcessingService
           mediaAssets:dependencies.mediaAssets,media:dependencies.media,understanding,
           ...(dependencies.probeOcr?{probeOcr:dependencies.probeOcr}:{}),
         });
+        await images.initialize();
         dependencies.processing.imageControl=undefined;
         phase='prepared';
       }catch(error){
@@ -226,7 +227,7 @@ export function createImageProcessingRoutes(owner?:{readonly withMediaOwnerBatch
         child.put('/api/perception',async req=>required().save(req.body));
         child.post('/api/perception/:id/retry',async req=>{const {id}=z.object({id:z.string().uuid()}).parse(req.params);z.object({kind:z.literal('ocr')}).strict().parse(req.body);return withOwnerIntent(id,()=>required().retry(id));});
         child.post('/api/perception/ocr/historical-preview',async req=>required().previewHistoricalOcr(req.body??{}));
-        child.post('/api/perception/ocr/historical-process',async req=>withOwnerBatch(required().historicalOcrTargets(req.body),()=>required().processHistoricalOcr(req.body)));
+        child.post('/api/perception/ocr/historical-process',async req=>withOwnerBatch(await required().historicalOcrTargets(req.body),()=>required().processHistoricalOcr(req.body)));
       });
     },
   });
