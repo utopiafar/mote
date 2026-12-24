@@ -68,7 +68,7 @@ test('retained meters drain while quiescing and reject writes after stop',async 
   assert.equal((await f.store.db.get('SELECT count(*) count FROM model_usage'))!.count,2,'only the two drained meters wrote receipts');
 });
 
-test('real SQLite execution writes one admitted receipt and keeps diagnostic, domain-job and ledger identities distinct',async t=>{
+test('execution writes one admitted receipt and keeps diagnostic, domain-job and ledger identities distinct',async t=>{
   const f=await fixture(t);
   await f.platform.prepare();await f.platform.start();
   const assembly=f.platform.forAssembly(f.owner.scope),diagnostics=assembly.diagnostics;

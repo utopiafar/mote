@@ -73,6 +73,7 @@ export abstract class PgExecutor {
 class Frame {
   readonly hooks: Hook[] = [];
   readonly flush = new Set<(db:PgDatabase)=>Promise<void>>();
+  commitChecks?: Set<() => void>;
   readonly staged = new Map<object,Map<unknown,unknown>>();
   private tail = Promise.resolve();
   private active = true;
@@ -105,6 +106,11 @@ export class PgTransaction extends PgExecutor {
   }
 
   afterCommit(hook: Hook): void { this.current().hooks.push(hook); }
+
+  /** Recheck a synchronous, in-process lease after all staged work. */
+  assertAtCommit(check: () => void): void {
+    (this.current().commitChecks ??= new Set()).add(check);
+  }
 }
 
 function checkChannel(channel: string) {
@@ -268,6 +274,10 @@ export class PgDatabase extends PgExecutor {
         parent.staged.set(owner,merged);
       }
       for(const write of child.flush)parent.flush.add(write);
+      if (child.commitChecks) {
+        const checks = parent.commitChecks ??= new Set();
+        for (const check of child.commitChecks) checks.add(check);
+      }
       parent.hooks.push(...child.hooks);
       return value;
     } catch (error) {
@@ -290,6 +300,8 @@ export class PgDatabase extends PgExecutor {
         for(const write of frame.flush)await write(this);
         return result;
       });
+      // No await between the last lease check and submitting COMMIT.
+      if (frame.commitChecks) for (const check of frame.commitChecks) check();
       // A caught statement error leaves a failed transaction. PostgreSQL then
       // acknowledges COMMIT with ROLLBACK, which must never publish hooks.
       const result = await client.query('COMMIT');

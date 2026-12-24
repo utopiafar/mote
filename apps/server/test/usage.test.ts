@@ -8,6 +8,32 @@ import {EvidenceStore as Store} from '../src/evidence-store.js';
 import {UsageLedger,estimateCost,usageTotals} from '../src/usage.js';
 const price={provider:'fixture',model:'fixture-model',currency:'USD' as const,input:2,output:8,cacheRead:0.5,cacheWrite:3};
 const tokens={requests:2,reportedRequests:2,inputTokens:1000000,outputTokens:100000,cacheReadTokens:500000,cacheWriteTokens:100000,totalTokens:1100000,reasoningTokens:50000};
+test('usage checks the consumer after other staged writes and rolls back released savepoints on revocation',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'mote-usage-commit-')),store=await openTestStore(dir),ledger=new UsageLedger(store);
+ t.after(async()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
+ await ledger.ready();
+ let revoked=false;
+ const view=new UsageLedger(ledger,()=>{if(revoked)throw Object.assign(Error('generated release'),{statusCode:503});});
+ await assert.rejects(store.db.transaction(async()=>{
+   await view.setPrice(price);
+   const meter=view.start('fixture','fixture-model','pending');
+   await meter.update(tokens);await meter.finish('completed');
+   assert.equal((await store.db.get('SELECT count(*) AS n FROM model_usage'))!.n,1);
+   store.db.beforeCommit(async()=>{await store.db.get('SELECT 1');revoked=true;});
+ }),{statusCode:503});
+ assert.equal(revoked,true);
+ assert.deepEqual(await store.db.get('SELECT (SELECT count(*) FROM model_usage) AS receipts,(SELECT count(*) FROM model_prices) AS prices'),{receipts:0,prices:0});
+ // Aborting a savepoint must also discard its pending authorization check.
+ revoked=false;
+ await store.db.transaction(async()=>{
+   await assert.rejects(store.db.transaction(async()=>{
+     await view.setPrice(price);throw Error('abort inner price');
+   }),/abort inner price/);
+   revoked=true;
+   await ledger.setPrice({...price,input:3});
+ });
+ assert.deepEqual((await store.db.get('SELECT json FROM model_prices'))!.json,{...price,input:3});
+});
 test('operation totals include all research/writer/reviewer fragments and keep elapsed and cumulative model time distinct',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'mote-operation-usage-')),store=await openTestStore(dir),ledger=new UsageLedger(store);t.after(async ()=>{await store.close();rmSync(dir,{recursive:true,force:true});});
  for(const [index,moduleId] of ['query.research','query.writer','query.review'].entries()){

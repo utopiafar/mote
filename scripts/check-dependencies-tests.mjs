@@ -101,7 +101,9 @@ test('architecture gates reject business triggers, ambient fields in persistence
     await writeFile(join(root,'apps/server/src/connection-services.ts'),"import {Client} from 'pg'; store.db.get('SELECT id FROM sources');");
     await writeFile(join(root,'apps/server/src/assistant-followup.ts'),"const obsolete = store['db'];");
     await writeFile(join(root,'apps/server/src/managed-calendar.ts'),"const raw = 'SELECT id FROM action_proposals';");
+    await writeFile(join(root,'apps/server/src/usage.ts'),"const raw = 'SELECT json FROM model_usage';");
     const bad = run();
+    assert.match(bad.stderr,/gate-4:domain-boundary.*usage\.ts.*storage import or SQL/);
     for(const call of ['getSource','update','compareAndSet','current'])assert.ok(bad.stderr.includes('await or return ')&&bad.stderr.includes('.'+call),bad.stderr);
     for(const access of ['reads.getItem','load',"ctx.sources['resetCoverage']",'get','links.update',"ctx['sources'].getSource"])assert.ok(bad.stderr.includes('await or return '+access),bad.stderr);
     assert.doesNotMatch(bad.stderr,/await or return ctx.sources.getItem/);

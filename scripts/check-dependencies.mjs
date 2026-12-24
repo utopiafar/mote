@@ -184,7 +184,7 @@ function extractBlock(text, anchorRegex, openChar = '{', closeChar = '}') {
 // made after a dynamically loaded connector crosses the Cordis boundary.
 function checkDomainConsumers(root,violations){
   const ts=createRequire(import.meta.url)('typescript');
-  const consumers=['action-input-scope','actions','assistant-actions','managed-calendar','owner-calendar-instructions','external-calendar-actions','batch-processing','assistant-followup','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
+  const consumers=['action-input-scope','actions','assistant-actions','managed-calendar','owner-calendar-instructions','external-calendar-actions','batch-processing','assistant-followup','usage','plugins/observability-platform','assistant-workbench','source-pipelines','configuration','connection-services','features/connections','library-source-view',
     'owner-library-browse','plugin-center','plugins/archive-export','plugins/vault-storage-routes','model-evidence-authority',
     'plugins/insight-auto-analyzer','plugins/auxiliary-asr','plugins/action-capabilities','plugins/outbound-export-host','plugins/import-services','features/memory/runtime','plugins/query-preparation','plugins/query-runs','plugins/query-runtime',
     'plugins/plugin-context-service','plugins/climate-map/index','plugins/climate-map/store','plugins/spending-ledger/index',
@@ -192,7 +192,7 @@ function checkDomainConsumers(root,violations){
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
   const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
     .map(name=>join(root,'apps/server/test','plugin-official-'+name+'.test.ts'));
-  for(const name of ['import-backup','plugin-memory-backup'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
+  for(const name of ['import-backup','plugin-memory-backup','usage-scope'])journeys.push(join(root,'apps/server/test',name+'.test.ts'));
   for(const name of ['official-connector-flow','connections-page','source-catalog-production','vault-roundtrip','experience-journeys',
     'activity-memory-results','assistant-matters-contract','assistant-task-contract','chat-light-entry','discovery-history',
     'local-image-settings','material-processing-settings','operation-feed-contract','recording-export-view','work-progress-host'])
