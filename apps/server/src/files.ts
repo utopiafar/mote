@@ -1,3 +1,4 @@
+import {forgetRetiredConversationRoots} from './conversation-retention.js';
 import {PgParams,substringPattern,writeChanges} from './pg-evidence.js';
 import type {PgTransaction} from './pg-database.js';
 import {visibleCaptureSql} from './file-access.js';
@@ -436,7 +437,10 @@ export class FileStore {
       if(!v)throw new StoreError('File not found',404);
       const sourceId=v.source_id,externalId=v.external_id;
       await this.sources.getSource(sourceId,true);
-      if(forgetFuture)await this.store.revokeReleasedMemory({file:{sourceId,externalId}});
+      if(forgetFuture){
+        await forgetRetiredConversationRoots(this.store,{file:{sourceId,externalId}});
+        await this.store.revokeReleasedMemory({file:{sourceId,externalId}});
+      }
       if(forgetFuture)await tx.run(`INSERT INTO connector_sync_state(id,item_id,kind,revision)
         VALUES($1,$2,'file_forgotten',$3) ON CONFLICT DO NOTHING`,['ffg:'+sourceId+':'+externalId,sourceId,externalId]);
       const uploads=await tx.all<{id:string}>(`DELETE FROM file_uploads WHERE source_id=$1 AND external_id=$2 RETURNING id`,[sourceId,externalId]);

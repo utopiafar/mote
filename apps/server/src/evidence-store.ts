@@ -1,7 +1,9 @@
+import {retainConversationRoots} from './conversation-retention.js';
+import {invalidateEvidenceHistory} from './evidence-history.js';
 import {StorageLedger,type StorageMeters} from './storage-ledger.js';
 import {vaultStorageMeters} from './vault-storage-meters.js';
 import {readdir,stat} from 'node:fs/promises';
-import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope} from './memory-original-retention.js';
+import {prepareMemoryOriginalRelease,releasedOriginalIdsForScope,type ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {moteText} from './i18n.js';
 import {mediaActivity,type MediaActivityRange} from './media-activity.js';
 import {captureSessionMembersSql} from './capture-session-members.js';
@@ -142,11 +144,15 @@ export class EvidenceStore {
     this.ledger.registerAll(vaultStorageMeters);
     this.archive=new EvidenceArchive(this);
     this.layouts=new MobileLayoutQueue(db);
-    this.deletion=new DeletionService(db,{invalidation:this.invalidation,beforeHide:async(ids,mode)=>{
+    this.deletion=new DeletionService(db,{invalidation:this.invalidation,beforeHide:async(ids,mode,preserveDialogue)=>{
+      if(preserveDialogue)await retainConversationRoots(this,ids);
+      const retained:Record<string,string>={};
       for(const id of ids){
         const receipt=await prepareMemoryOriginalRelease(this,id,mode);
         await revokeMemoryEvidence(db,[id],true,receipt);
+        Object.assign(retained,receipt?.memoryFingerprints);
       }
+      return retained;
     }});
     this.invalidation.subscribe('itemsDeleted',e=>this.signalInvalidation(e.captureIds,true));
     this.invalidation.subscribe('itemsForgotten',e=>this.signalInvalidation(e.captureIds,true));
@@ -331,7 +337,7 @@ export class EvidenceStore {
     await this.layouts.enqueue(input,fingerprint);
     await dirtyObservationGroups(tx,[key]);
     const obsolete=await tx.all<{id:string}>("SELECT id FROM item_outputs WHERE item_id=$1 AND kind='ctx_artifact'",[key]);
-    if(obsolete.length)await removeArtifacts(tx,obsolete.map(r=>r.id));
+    if(obsolete.length)await revokeMemoryEvidence(this.db,await removeArtifacts(tx,obsolete.map(r=>r.id)),false);
     if(hash){
       const created=Math.floor(Date.now()/1000)*1000;
       if(source==='screen')await tx.run(`INSERT INTO pipeline_work_queue(id,item_id,kind,revision,content_text,metadata_json)
@@ -589,31 +595,46 @@ export class EvidenceStore {
   private async changed(tx:PgTransaction,id:string,keys:string[]){
     await dirtyObservationGroups(tx,keys);
     const artifacts=await removeArtifacts(tx,[],[id]);
-    await revokeMemoryEvidence(this.db,[id,...artifacts],false);
+    await this.invalidateSemanticEvidence([id,...artifacts]);
     await writeChanges(tx,[id],'supersede');
     await writeChanges(tx,[id],'upsert');
     await bumpProjectionRevision(this.db,'library','ideas-content');
-    this.signalInvalidation([id],false);
+
   }
-  async invalidateMemoryEvidence(id:string,deleted=false){
+  async invalidateConversationAnswers(ids?:string[],deleted:boolean|'retired'=false,retained?:Readonly<Record<string,string>>){
     await this.db.transaction(async()=>{
-      await revokeMemoryEvidence(this.db,[id],deleted);
-      this.signalInvalidation([id],deleted);
+      if(deleted==='retired'&&ids)await retainConversationRoots(this,ids);
+      await invalidateEvidenceHistory(this.db,ids,deleted,retained);
+      this.signalInvalidation(ids,deleted);
+    });
+  }
+  async invalidateSemanticEvidence(evidence:string|readonly string[],deleted=false,preserveDialogue=false,released?:ReleasedMemoryOriginal){
+    const ids=typeof evidence==='string'?[evidence]:evidence;
+    if(!ids.length)return;
+    await this.db.transaction(async()=>{
+      const memories=await revokeMemoryEvidence(this.db,ids,deleted,released);
+      await this.invalidateConversationAnswers([...ids,...memories],deleted&&preserveDialogue?'retired':deleted,released?.memoryFingerprints);
+    });
+  }
+  async invalidateMemoryEvidence(id:string,deleted=false,preserveDialogue=false,retainPublishedMemory=false){
+    await this.db.transaction(async()=>{
+      const receipt=deleted&&retainPublishedMemory?await prepareMemoryOriginalRelease(this,id):undefined;
+      await this.invalidateSemanticEvidence(id,deleted,preserveDialogue,receipt);
     });
   }
   async revokeReleasedMemory(scope:{sourceId?:string;materialId?:string;file?:{sourceId:string;externalId:string}}){
     return this.db.transaction(async()=>{
       const ids=await releasedOriginalIdsForScope(this,scope);
       if(ids.length){
-        await revokeMemoryEvidence(this.db,ids,true);
-        this.signalInvalidation(ids,true);
+        const memories=await revokeMemoryEvidence(this.db,ids,true);
+        await this.invalidateConversationAnswers([...ids,...memories],true);
       }
       return ids;
     });
   }
   async deleteInTransaction(id:string,preserveDialogue=false,retainPublishedMemory=false){
     if(!this.db.inTransaction)throw new StoreError('Evidence deletion requires a transaction');
-    const r=await this.deletion.hardDeleteItem(id,{gcAssets:false,retireMemories:!retainPublishedMemory});
+    const r=await this.deletion.hardDeleteItem(id,{gcAssets:false,retireMemories:!retainPublishedMemory,preserveDialogue});
     return {deleted:r.deletedItemIds.length};
   }
   async delete(id:string,assertCurrent?:()=>unknown){

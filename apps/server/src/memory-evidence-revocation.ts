@@ -1,3 +1,5 @@
+import {recordMemoryOperationChange} from './memory-storage-schema.js';
+import {recordMemoryLifecycleEvent} from './memory-lifecycle-events.js';
 import type {PgDatabase} from './pg-database.js';
 import type {ReleasedMemoryOriginal} from './memory-original-retention.js';
 import {bumpProjectionRevision} from './projection-revisions.js';
@@ -43,13 +45,18 @@ export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],d
       await tx.run(`INSERT INTO memory_provider_evidence_revocations AS r(id,generation,json,state) VALUES($1,1,$2,'submitted')
         ON CONFLICT(id) DO UPDATE SET generation=r.generation+1,json=excluded.json,state='submitted'`,[id,payload]);
     }
+    type Changed={id:string;tier:string|null};
+    let changed:Changed[];
     if(deleted){
-      await tx.run('DELETE FROM memories WHERE id=ANY($1)',[memories]);
+      changed=await tx.all<Changed>('DELETE FROM memories WHERE id=ANY($1) RETURNING id,tier',[memories]);
       await tx.run("DELETE FROM evidence_links WHERE owner_type='memory' AND owner_id=ANY($1)",[memories]);
     }else{
-      await tx.run(`UPDATE memories SET status='stale',updated_at=now(),embedding=NULL,embedding_model=NULL,
-        json=json||jsonb_build_object('status','stale','staleReason','evidence_changed','updatedAt',now()) WHERE id=ANY($1)`,[memories]);
+      changed=await tx.all<Changed>(`UPDATE memories SET status='stale',updated_at=now(),embedding=NULL,embedding_model=NULL,
+        json=json||jsonb_build_object('status','stale','staleReason','evidence_changed','updatedAt',now()) WHERE id=ANY($1)
+          AND status<>'stale' RETURNING id,tier`,[memories]);
     }
+    for(const row of changed)await recordMemoryLifecycleEvent(db,row.id,row.tier);
+    await recordMemoryOperationChange(db,changed.map(r=>r.id));
     await tx.run(`DELETE FROM memory_checkpoints WHERE evidence_id=ANY($1) OR evidence_id IN
       (SELECT target_id FROM evidence_links WHERE owner_type='memory_batch' AND owner_id=ANY($2))`,[keys,batches]);
     await tx.run(`UPDATE memory_batches SET json=(json-ARRAY['private','workerGoal','workerInstruction'])||

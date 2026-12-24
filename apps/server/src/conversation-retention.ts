@@ -7,8 +7,6 @@ import {releasedMemoryOriginal} from './memory-original-retention.js';
 /** Identity and exposure metadata only. No body, description, tool arguments or
  * owner declaration is retained here, and this table is never a retrieval source. */
 export type RetiredConversationRoot={version:1;scope:EvidenceExposureContext;sourceRegistered:boolean;materialId?:string;externalId?:string;file?:{sourceId:string;externalId:string}};
-const table=(store:EvidenceStore,name:string)=>Boolean(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-
 /** Retain the turn's tool count and exact evidence identities without keeping
  * free-form queries, declaration text, unexpected payloads or original bodies. */
 export function retainedConversationResult(result:QueryResult):QueryResult {
@@ -31,65 +29,73 @@ export function retainedConversationResult(result:QueryResult):QueryResult {
  return {...result,trace,...(imageReadReceipts?{imageReadReceipts}:{})};
 }
 
-function identity(store:EvidenceStore,id:string):{root:RetiredConversationRoot;expiresAt:string|null}|undefined {
- const db=store.db,record=store.evidenceMetadata([id])[0],hasMaterials=table(store,'material_state');
- const sourceKind=(sourceId:string|undefined,fallback:string)=>{
-  const source=sourceId?db.prepare("SELECT kind FROM sources WHERE id=? AND json_extract(config_json,'$.id') IS NOT NULL").get(sourceId):undefined;
+async function identity(store:EvidenceStore,id:string):Promise<{root:RetiredConversationRoot;expiresAt:Date|null}|undefined> {
+ const db=store.db,record=(await store.evidenceMetadata([id]))[0];
+ const sourceKind=async(sourceId:string|undefined,fallback:string)=>{
+  const source=sourceId?await db.get("SELECT kind FROM sources WHERE id=$1 AND config_json->>'id' IS NOT NULL",[sourceId]):undefined;
   return {kind:source?String(source.kind):fallback,registered:Boolean(source)};
  };
- const formal=hasMaterials?(record?.provenance?.sourceId&&record.provenance.externalId?
-  db.prepare("SELECT h.item_id AS id,h.content_text AS source_id,json_extract(h.metadata_json,'$.external_id') AS external_id,json_extract(h.metadata_json,'$.device_id') AS device_id,json_extract(h.metadata_json,'$.kind') AS kind,json_extract(r.metadata_json,'$.manifest') AS manifest FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE h.kind='material_head' AND h.content_text=? AND json_extract(h.metadata_json,'$.external_id')=? AND h.current=1").get(record.provenance.sourceId,record.provenance.externalId):
-  db.prepare("SELECT h.item_id AS id,h.content_text AS source_id,json_extract(h.metadata_json,'$.external_id') AS external_id,json_extract(h.metadata_json,'$.device_id') AS device_id,json_extract(h.metadata_json,'$.kind') AS kind,json_extract(r.metadata_json,'$.manifest') AS manifest FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision' WHERE e.id='me:'||? AND e.kind='material_evidence' AND h.current=1").get(id)):undefined;
- const file=db.prepare("SELECT json_extract(metadata_json,'$.source_id') AS source_id,json_extract(metadata_json,'$.external_id') AS external_id FROM file_control_state WHERE id='fv:'||? AND kind='file_version'").get(id);
- const expiresAt=record&&!file?String(db.prepare('SELECT context_end FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL').get(id)!.context_end):null;
+ const formal=await db.get(`SELECT h.item_id AS id,h.content_text AS source_id,h.metadata_json->>'external_id' AS external_id,
+    h.metadata_json->>'device_id' AS device_id,h.metadata_json->>'kind' AS kind,(r.metadata_json->'manifest')::text AS manifest
+    FROM material_state h JOIN material_state r ON r.id='mr:'||h.item_id||'@'||h.revision AND r.kind='material_revision'
+    WHERE h.kind='material_head' AND h.current AND ((h.content_text=$1 AND h.metadata_json->>'external_id'=$2)
+      OR EXISTS(SELECT FROM material_state e WHERE e.id='me:'||$3 AND e.item_id=h.item_id AND e.kind='material_evidence'))
+    ORDER BY h.id LIMIT 1`,[record?.provenance?.sourceId,record?.provenance?.externalId,id]);
+ const file=await db.get(`SELECT metadata_json->>'source_id' AS source_id,metadata_json->>'external_id' AS external_id
+   FROM file_control_state WHERE id='fv:'||$1 AND kind='file_version'`,[id]);
+ const expiresAt=record&&!file?(await db.get<{context_end:Date}>('SELECT context_end FROM items WHERE id=$1 AND fingerprint IS NOT NULL AND deleted_at IS NULL',[id]))?.context_end??null:null;
  if(formal){
-  const manifest=JSON.parse(String(formal.manifest)),sourceId=String(formal.source_id),source=sourceKind(sourceId,formal.kind==='mote.screen-segment'?'screen':formal.kind==='mote.coding-session'?'coding-agent':'material');
+  const manifest=JSON.parse(String(formal.manifest)),sourceId=String(formal.source_id),source=await sourceKind(sourceId,formal.kind==='mote.screen-segment'?'screen':formal.kind==='mote.coding-session'?'coding-agent':'material');
   if(!['pending','partial','complete'].includes(manifest.coverage?.state))return;
   return {expiresAt,root:{version:1,sourceRegistered:source.registered,materialId:String(formal.id),externalId:String(formal.external_id),scope:{sourceKind:source.kind,sourceId,...(formal.device_id?{deviceId:String(formal.device_id)}:{}),representation:'material',operation:'expand',phase:manifest.coverage.state},...(file?{file:{sourceId:String(file.source_id),externalId:String(file.external_id)}}:{})}};
  }
  if(!record)return;
- const p=record.provenance,source=sourceKind(p?.sourceId,record.source==='screen'||record.source==='ui_page'?'screen':p?.document?.coding?'coding-agent':record.source);
+ const p=record.provenance,source=await sourceKind(p?.sourceId,record.source==='screen'||record.source==='ui_page'?'screen':p?.document?.coding?'coding-agent':record.source);
  return {expiresAt,root:{version:1,sourceRegistered:source.registered,scope:{sourceKind:source.kind,sourceId:p?.sourceId,deviceId:record.deviceId,representation:'capture',operation:'expand',phase:record.ocr?.status==='pending'?'pending':record.ocr?.status==='failed'?'partial':'complete'},...(p?.externalId?{externalId:p.externalId}:{}),...(file?{file:{sourceId:String(file.source_id),externalId:String(file.external_id)}}:{})}};
 }
 
 /** Only ordinary retirement, inside the original mutation transaction, may
  * mint proof. Missing or previously erased originals are never reconstructed. */
-export function retainConversationRoots(store:EvidenceStore,ids:readonly string[]){
- if(!store.db.isTransaction)throw Error('Conversation retirement requires the original transaction');
- if(!table(store,'conversation_turns'))return;
+export async function retainConversationRoots(store:EvidenceStore,ids:readonly string[]){
  const db=store.db;
- for(const id of new Set(ids)){
-  const turns=db.prepare(`SELECT t.id,t.conversation_id,json_extract(t.json,'$.result.runId') run_id FROM conversation_turns t
-   WHERE coalesce(json_extract(t.json,'$.evidenceDeleted'),0)!=1 AND json_extract(t.json,'$.status')='completed'
-    AND json_extract(t.json,'$.historyEvidenceDependencies.complete')=1
-    AND EXISTS(SELECT 1 FROM json_each(t.json,'$.historyEvidenceDependencies.ids') d WHERE d.value=?)`).all(id);
-  if(!turns.length)continue;
-  if(!db.prepare('SELECT 1 FROM conversation_retired_roots WHERE id=?').get(id)){
-   const value=identity(store,id);if(!value)continue;
-   const json=JSON.stringify(value.root);
-   db.prepare('INSERT INTO conversation_retired_roots VALUES(?,?,?)').run(id,json,value.expiresAt);
-  }
-  for(const turn of turns){
-   if(typeof turn.run_id!=='string'||!turn.run_id||db.prepare('SELECT 1 FROM conversation_retired_turn_roots WHERE turn_id=? AND evidence_id=?').get(turn.id,id))continue;
-   db.prepare('INSERT INTO conversation_retired_turn_roots VALUES(?,?,?,?)').run(turn.conversation_id,turn.id,id,turn.run_id);
-  }
+ if(!db.inTransaction)throw Error('Conversation retirement requires the original transaction');
+ const turns=await db.all<{id:string;conversation_id:string;run_id:string;evidence_id:string}>(`SELECT t.id,t.conversation_id,
+   t.json#>>'{result,runId}' run_id,root.id evidence_id FROM conversation_turns t
+   CROSS JOIN LATERAL jsonb_array_elements_text(t.json#>'{historyEvidenceDependencies,ids}') root(id)
+   WHERE t.json->>'evidenceDeleted' IS DISTINCT FROM 'true' AND t.json->>'status'='completed'
+     AND t.json#>>'{historyEvidenceDependencies,complete}'='true' AND root.id=ANY($1)
+   ORDER BY t.id FOR UPDATE OF t`,[ids]);
+ const pinned=new Set<string>();
+ for(const turn of turns){
+   if(!turn.run_id)continue;
+   const id=turn.evidence_id;
+   if(!pinned.has(id)){
+     if(!await db.get('SELECT FROM conversation_retired_roots WHERE id=$1',[id])){
+       const value=await identity(store,id);
+       if(!value)continue;
+       await db.run(`INSERT INTO conversation_retired_roots(id,json,expires_at) VALUES($1,$2,$3)
+         ON CONFLICT DO NOTHING`,[id,value.root,value.expiresAt]);
+     }
+     pinned.add(id);
+   }
+   await db.run(`INSERT INTO conversation_retired_turn_roots(conversation_id,turn_id,evidence_id,result_run_id)
+     VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[turn.conversation_id,turn.id,id,turn.run_id]);
  }
 }
 
-export function retiredConversationRoot(store:EvidenceStore,id:string):RetiredConversationRoot|undefined {
- const row=store.db.prepare('SELECT json FROM conversation_retired_roots WHERE id=?').get(id);
- return row?JSON.parse(String(row.json)) as RetiredConversationRoot:undefined;
+export async function retiredConversationRoot(store:EvidenceStore,id:string){
+ return (await store.db.get<{json:RetiredConversationRoot}>('SELECT json FROM conversation_retired_roots WHERE id=$1',[id]))?.json;
 }
 
 /** The result lineage includes the dialogue supplied to the model. Only an
  * exact turn/run receipt for a deletion that predates this query can prove
  * that an overlapping ID came from saved history, never a fresh read. */
-export function retiredDraftHistory(store:EvidenceStore,conversationId:string,turn:ConversationTurn):Set<string>{
+export async function retiredDraftHistory(store:EvidenceStore,conversationId:string,turn:ConversationTurn):Promise<Set<string>>{
  const history=turn.historyEvidenceDependencies,result=turn.result;
  if(!history?.complete||!history.ids.length||!result?.draft||turn.evidenceDeleted||turn.evidenceUnavailable||turn.evidenceStale)return new Set();
- const pins=store.db.prepare(`SELECT r.evidence_id FROM conversation_retired_turn_roots r
+ const pins=await store.db.all(`SELECT r.evidence_id FROM conversation_retired_turn_roots r
    JOIN conversation_retired_roots root ON root.id=r.evidence_id
-   WHERE r.conversation_id=? AND r.turn_id=? AND r.result_run_id=?`).all(conversationId,turn.id,result.runId);
+   WHERE r.conversation_id=$1 AND r.turn_id=$2 AND r.result_run_id=$3`,[conversationId,turn.id,result.runId]);
  if(!pins.length)return new Set();
  const retired=new Set(pins.map(row=>String(row.evidence_id)));
  const direct=new Set([...(turn.scope.evidenceIds??[]),...(turn.scope.anchorEvidenceIds??[]),...(result.draft.scope.evidenceIds??[]),
@@ -97,13 +103,12 @@ export function retiredDraftHistory(store:EvidenceStore,conversationId:string,tu
  const disclosed=new Set(result.evidenceDependencies?.ids);
  const candidates=history.ids.filter(id=>retired.has(id)&&!direct.has(id));
  const inherited=new Set(candidates.filter(id=>!disclosed.has(id)));
- if(inherited.size===candidates.length||!result.evidenceDependencies?.complete||!table(store,'query_runs'))return inherited;
- const query=store.db.prepare(`SELECT json_extract(json,'$.evidenceRevision') revision FROM query_runs
-   WHERE ${turn.runId?'id=? AND ':''}json_extract(json,'$.conversationId')=? AND json_extract(json,'$.turnId')=?`)
-   .get(...(turn.runId?[turn.runId]:[]),conversationId,turn.id);
+ if(inherited.size===candidates.length||!result.evidenceDependencies?.complete)return inherited;
+ const query=await store.db.get(`SELECT json->'evidenceRevision' revision FROM query_runs
+   WHERE ($1::text IS NULL OR id=$1) AND json->>'conversationId'=$2 AND json->>'turnId'=$3`,[turn.runId,conversationId,turn.id]);
  if(typeof query?.revision==='number'){
-  const deleted=store.db.prepare(`SELECT id FROM changes WHERE operation='delete' AND id IN (SELECT value FROM json_each(?))
-    GROUP BY id HAVING max(seq)<=?`).all(JSON.stringify(candidates),query.revision);
+  const deleted=await store.db.all(`SELECT id FROM changes WHERE operation='delete' AND id=ANY($1)
+    GROUP BY id HAVING max(seq)<=$2`,[candidates,query.revision]);
   for(const row of deleted)inherited.add(String(row.id));
  }
  return inherited;
@@ -111,38 +116,40 @@ export function retiredDraftHistory(store:EvidenceStore,conversationId:string,tu
 
 /** Presentation-only availability of saved citation/scope identities. This does
  * not change the owner's separate immutable-archive routes or grant model reads. */
-export function unavailableHistoryEvidence(store:EvidenceStore,ids:readonly string[]):string[]{
- const db=store.db,materials=table(store,'material_state');
- return [...new Set(ids)].filter(id=>{
-  if(retiredConversationRoot(store,id))return true;
-  const chunk=db.prepare('SELECT item_id AS capture_id FROM item_chunks WHERE id=?').get(id),captureId=chunk?String(chunk.capture_id):id;
-  const capture=store.evidenceMetadata([captureId])[0];
-  if(capture){const p=capture.provenance;return Boolean(capture.privacy.excluded||p?.deleted||p?.sourceId&&p.externalId&&db.prepare("SELECT current FROM connector_sync_state WHERE kind='source_head' AND item_id=? AND revision=?").get(p.sourceId,p.externalId)?.current===0);}
-  const anchor=materials?db.prepare("SELECT CASE WHEN h.current=0 THEN 1 ELSE 0 END AS retired FROM material_state e JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head' WHERE e.id='me:'||? AND e.kind='material_evidence'").get(id):undefined;
-  return !anchor||Boolean(anchor.retired);
- });
+export async function unavailableHistoryEvidence(store:EvidenceStore,ids:readonly string[]){
+ const db=store.db;
+ const rows=await db.all<{id:string;capture_id:string;retired:boolean;anchor:boolean}>(`SELECT k.id,coalesce(c.item_id,k.id) capture_id,
+   root.id IS NOT NULL AS retired,h.current AS anchor
+   FROM unnest($1::text[]) k(id) LEFT JOIN conversation_retired_roots root ON root.id=k.id
+   LEFT JOIN item_chunks c ON c.id=k.id
+   LEFT JOIN material_state e ON e.id='me:'||k.id AND e.kind='material_evidence'
+   LEFT JOIN material_state h ON h.id='mh:'||e.item_id AND h.kind='material_head'`,[[...new Set(ids)]]);
+ const captures=new Map((await store.evidenceMetadata(rows.map(r=>r.capture_id))).map(r=>[r.id,r]));
+ return rows.filter(r=>{
+   const capture=captures.get(r.capture_id);
+   return r.retired||(capture?capture.privacy.excluded||capture.provenance?.deleted:!r.anchor);
+ }).map(r=>r.id);
 }
 
-/** New answers may inherit proof only from retained turns in the same dialogue.
- * Their full privacy lineage remains intact for a later forget or revocation. */
-export function inheritRetiredConversationRoots(store:EvidenceStore,conversationId:string,turn:{id:string;result?:{runId:string};historyEvidenceDependencies?:{complete:boolean;ids:string[]}}){
+/** New answers may inherit proof only from retained turns in the same dialogue. */
+export async function inheritRetiredConversationRoots(store:EvidenceStore,conversationId:string,turn:{id:string;result?:{runId:string};historyEvidenceDependencies?:{complete:boolean;ids:string[]}}){
  if(!turn.result||!turn.historyEvidenceDependencies?.complete)return;
- const rows=store.db.prepare(`SELECT DISTINCT r.evidence_id FROM conversation_retired_turn_roots r JOIN conversation_turns t ON t.id=r.turn_id
-  WHERE r.conversation_id=? AND r.evidence_id IN (SELECT value FROM json_each(?))
-   AND r.result_run_id=json_extract(t.json,'$.result.runId') AND coalesce(json_extract(t.json,'$.evidenceDeleted'),0)!=1`).all(conversationId,JSON.stringify(turn.historyEvidenceDependencies.ids));
- for(const row of rows){store.db.prepare('INSERT INTO conversation_retired_turn_roots VALUES(?,?,?,?)').run(conversationId,turn.id,row.evidence_id,turn.result.runId);}
+ await store.db.run(`INSERT INTO conversation_retired_turn_roots(conversation_id,turn_id,evidence_id,result_run_id)
+   SELECT DISTINCT r.conversation_id,$2::text,r.evidence_id,$3::text FROM conversation_retired_turn_roots r
+   JOIN conversation_turns t ON t.id=r.turn_id AND t.conversation_id=r.conversation_id
+   WHERE r.conversation_id=$1 AND r.evidence_id=ANY($4) AND r.result_run_id=t.json#>>'{result,runId}'
+     AND t.json->>'evidenceDeleted' IS DISTINCT FROM 'true' ON CONFLICT DO NOTHING`,
+   [conversationId,turn.id,turn.result.runId,turn.historyEvidenceDependencies.ids]);
 }
 
-export function forgetRetiredConversationRoots(store:EvidenceStore,scope:{sourceId?:string;materialId?:string;file?:{sourceId:string;externalId:string}},retainPublishedMemory=false){
- const predicates:string[]=[],values:string[]=[];
- if(scope.sourceId){predicates.push("json_extract(json,'$.scope.sourceId')=?");values.push(scope.sourceId);}
- if(scope.materialId){predicates.push("json_extract(json,'$.materialId')=?");values.push(scope.materialId);}
- if(scope.file){predicates.push("(json_extract(json,'$.file.sourceId')=? AND json_extract(json,'$.file.externalId')=?)");values.push(scope.file.sourceId,scope.file.externalId);}
- if(!predicates.length)return;
- const ids=store.db.prepare('SELECT id FROM conversation_retired_roots WHERE '+predicates.join(' OR ')).all(...values).map(row=>String(row.id));
- if(ids.length){
-  const retained:Record<string,string>|undefined=retainPublishedMemory?{}:undefined;
-  if(retained)for(const id of ids)Object.assign(retained,releasedMemoryOriginal(store,id)?.memoryFingerprints);
-  store.invalidateConversationAnswers(ids,true,retained);
- }
+export async function forgetRetiredConversationRoots(store:EvidenceStore,scope:{sourceId?:string;materialId?:string;file?:{sourceId:string;externalId:string}},retainPublishedMemory=false){
+ await store.db.transaction(async tx=>{
+   const rows=await tx.all<{id:string}>(`SELECT id FROM conversation_retired_roots WHERE json#>>'{scope,sourceId}'=$1
+     OR json->>'materialId'=$2 OR (json#>>'{file,sourceId}'=$3 AND json#>>'{file,externalId}'=$4) ORDER BY id FOR UPDATE`,
+     [scope.sourceId,scope.materialId,scope.file?.sourceId,scope.file?.externalId]);
+   if(!rows.length)return;
+   const retained:Record<string,string>|undefined=retainPublishedMemory?{}:undefined;
+   if(retained)for(const {id} of rows)Object.assign(retained,(await releasedMemoryOriginal(store,id))?.memoryFingerprints);
+   await store.invalidateConversationAnswers(rows.map(r=>r.id),true,retained);
+ });
 }

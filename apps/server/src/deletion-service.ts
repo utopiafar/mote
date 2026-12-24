@@ -1,3 +1,4 @@
+import {invalidateEvidenceHistory} from './evidence-history.js';
 import type {PgDatabase,PgTransaction} from './pg-database.js';
 import type {InvalidationCoordinator} from './invalidation-coordinator.js';
 import {ingestSourcePrecedence} from './ingest-pipeline.js';
@@ -43,13 +44,14 @@ export interface PrivacyForgetResult extends DeletionResult {
 
 export interface HardDeleteOptions {
   readonly retireMemories?: boolean;
+  readonly preserveDialogue?: boolean;
   readonly gcAssets?: boolean;
 }
 
 export interface DeletionServiceOptions {
   readonly now?: () => string;
   readonly invalidation?: InvalidationCoordinator;
-  readonly beforeHide?: (evidenceIds: readonly string[],mode:'hide'|'release') => Promise<void>;
+  readonly beforeHide?: (evidenceIds: readonly string[],mode:'hide'|'release',preserveDialogue:boolean) => Promise<Record<string,string>>;
 }
 
 type Target={itemIds?:readonly string[];captureIds?:readonly string[];materialIds?:readonly string[];sourceIds?:readonly string[]};
@@ -132,22 +134,28 @@ export class DeletionService {
         [target.materialIds??[],sources,ids.flatMap(id=>[id,'capture:'+id])])).map(r=>r.id);
       const related=await tx.all<Id>(`SELECT id FROM item_chunks WHERE item_id=ANY($1)
         UNION SELECT content_text FROM material_state WHERE kind='material_evidence' AND item_id=ANY($2)
+        UNION SELECT id FROM changes WHERE id=ANY($3) AND operation='delete' AND $5
+        UNION SELECT id FROM conversation_retired_roots WHERE id=ANY($3) OR json#>>'{scope,sourceId}'=ANY($4) OR json->>'materialId'=ANY($2)
         UNION SELECT id FROM memory_provider_evidence_revocations WHERE json ? 'releasedOriginal'
          AND (id=ANY($3) OR json#>>'{releasedOriginal,record,provenance,sourceId}'=ANY($4)
-              OR json#>>'{releasedOriginal,materialId}'=ANY($2))`,[ids,materialIds,requested,sources]);
+              OR json#>>'{releasedOriginal,materialId}'=ANY($2))`,[ids,materialIds,requested,sources,mode==='forget']);
       const all=[...new Set([...ids,...related.map(r=>r.id)])];
       const artifacts=await removeArtifacts(tx,[],all);
       const fileOutputs=await tx.all<Id>("SELECT id FROM item_outputs WHERE kind='file_artifact' AND item_id=ANY($1)",[ids]);
       all.push(...fileOutputs.map(r=>r.id));
       all.push(...artifacts);
       const preservedMemoryIds:string[]=[];
+      const preserveDialogue=mode==='hide'||mode==='delete'&&!!options.preserveDialogue;
+      let retained:Record<string,string>|undefined;
       let retiredMemoryIds:string[]=[];
       if(mode==='hide'||options.retireMemories===false){
-        await this.options.beforeHide?.(all,mode==='hide'?'hide':'release');
+        retained=await this.options.beforeHide?.(all,mode==='hide'?'hide':'release',preserveDialogue);
         preservedMemoryIds.push(...(await tx.all<Id>("SELECT DISTINCT owner_id id FROM evidence_links WHERE owner_type='memory' AND target_id=ANY($1)",[all])).map(r=>r.id));
       }else{
         retiredMemoryIds=await revokeMemoryEvidence(this.db,all,true);
       }
+      await invalidateEvidenceHistory(this.db,[...all,...retiredMemoryIds,...materialIds],
+        preserveDialogue?'retired':true,retained);
       const links=await tx.all<{owner_type:string;owner_id:string}>(`SELECT DISTINCT owner_type,owner_id FROM evidence_links
         WHERE target_id=ANY($1) OR (target_type='source' AND target_id=ANY($2))`,[[...all,...retiredMemoryIds,...materialIds],sources]);
       const owners=(...types:string[])=>[...new Set(links.filter(l=>types.includes(l.owner_type)).map(l=>l.owner_id))];

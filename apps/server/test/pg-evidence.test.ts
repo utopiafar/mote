@@ -75,6 +75,7 @@ test('archive, stale vectors, delete rollback, revocation and tombstones',async 
   assert.equal(await store.archive.artifactCount(),0);
   assert.equal((await store.search({query:'资料'})).length,0);
   assert.equal(await store.db.get("SELECT id FROM memories WHERE id='memory-a'"),undefined);
+  assert.deepEqual(await store.db.all("SELECT operation_id FROM operation_changes WHERE operation_id='memory:memory-a'"),[{operation_id:'memory:memory-a'}]);
   assert.ok(await store.db.get("SELECT id FROM memory_provider_evidence_revocations WHERE id=$1 AND state='submitted'",[n.id]));
   await assert.rejects(store.ingest(n),{statusCode:410});
 });
@@ -197,4 +198,44 @@ test('search and change readers observe committed replacement only and never abo
     assert.deepEqual(await search(),[commit?replacement.id:original.id]);
     assert.equal(await store.changeCursor(),commit?3:1);
   }
+});
+
+test('reclaim keeps scoped dialogue but forget erases inherited answers, working state and reports atomically',async t=>{
+  const {store}=await fixture(t),db=store.db;
+  const old=note('Generated sensitive text'),other=note('Other');
+  await store.ingestBatch([old,other]);
+  await db.run("INSERT INTO conversations(id) VALUES('thread')");
+  for(const [idx,n] of [old,other].entries()){
+    const deps={version:1,complete:true,ids:[n.id]};
+    const result={answer:n.ocrText,runId:n.id,trace:[{tool:'read',arguments:{id:n.id,query:n.ocrText},count:1}],citations:[],evidenceDependencies:deps};
+    await db.run("INSERT INTO conversation_turns(conversation_id,idx,id,json) VALUES('thread',$1,$2,$3)",
+      [idx,n.id,{status:'completed',result,historyEvidenceDependencies:deps}]);
+    await db.run('INSERT INTO runtime_state(key,value) VALUES($1,$2)',['wm:'+n.id,JSON.stringify(result)]);
+    await db.run('INSERT INTO insights(id,json) VALUES($1,$2)',[n.id,result]);
+    await db.run("INSERT INTO query_runs(id,request_hash,json) VALUES($1,'fixture',$2)",[n.id,{...result,events:[{message:n.ocrText,count:1}]}]);
+  }
+  const turn=async(id:string)=>(await db.get<{json:{result:{answer:string;trace:unknown[]};evidenceDeleted?:boolean;evidenceUnavailable?:boolean}}>(
+    'SELECT json FROM conversation_turns WHERE id=$1',[id]))!.json;
+  await store.delete(old.id);
+  assert.ok((await turn(old.id)).evidenceUnavailable);
+  assert.equal((await turn(old.id)).result.answer,old.ocrText);
+  assert.ok(!JSON.stringify((await turn(old.id)).result.trace).includes(old.ocrText));
+  const root=()=>db.get('SELECT json FROM conversation_retired_roots WHERE id=$1',[old.id]);
+  assert.ok(await root());
+  assert.ok(!JSON.stringify(await root()).includes(old.ocrText));
+  await assert.rejects(db.transaction(async()=>{
+    await store.forget(old.id);
+    assert.equal((await turn(old.id)).evidenceDeleted,true);
+    throw Error('undo forget');
+  }),/undo forget/);
+  assert.ok(await root());
+  assert.equal((await turn(old.id)).result.answer,old.ocrText);
+  await store.forget(old.id);
+  assert.equal(await root(),undefined);
+  assert.equal((await turn(old.id)).evidenceDeleted,true);
+  assert.ok(!JSON.stringify(await turn(old.id)).includes(old.ocrText));
+  assert.equal((await turn(other.id)).result.answer,other.ocrText);
+  assert.deepEqual(await db.all("SELECT key FROM runtime_state WHERE key LIKE 'wm:%'"),[{key:'wm:'+other.id}]);
+  assert.deepEqual(await db.all('SELECT id FROM insights'),[{id:other.id}]);
+  assert.deepEqual((await db.get("SELECT json->'events' events FROM query_runs WHERE id=$1",[old.id]))?.events,[{count:1}]);
 });
