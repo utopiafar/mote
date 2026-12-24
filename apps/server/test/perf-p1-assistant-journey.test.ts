@@ -30,7 +30,7 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
   captures.push(id);
  }
  const cards=node.featureServices.assistantCards;
- const published=[];
+ const published:Awaited<ReturnType<typeof cards.publish>>[]=[];
  for(let index=0;index<captures.length;index++){
   const evidenceId=captures[index]!;
   const input:AssistantCardPublication={id:randomUUID(),kind:['activity','suggestion','question','artifact'][index] as AssistantCardPublication['kind'],matterId:null,version:'v1',state:'open',
@@ -62,9 +62,7 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  assert.equal((await questions.page({state:'open',limit:10})).items.length,2);
 
  const feedUrl='/api/assistant-cards?'+new URLSearchParams({scope:JSON.stringify(all),limit:'50'});
- const inline=t.mock.method(cards,'feed');
- const worker=node.interactiveWorker&&t.mock.method(node.interactiveWorker,'run');
- const assemblies=()=>worker?worker.mock.calls.filter(call=>call.arguments[0].type==='assistant.feed').length:inline.mock.callCount();
+ const feedSpy=t.mock.method(cards,'feed');
  const coldFeed=await node.app.inject({url:feedUrl,headers});
  assert.equal(coldFeed.statusCode,200,coldFeed.body);
  const coldBody=coldFeed.json() as FeedPage&{followupStatus?:FeedFollowupStatus};
@@ -72,12 +70,12 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  assert.equal(coldBody.followupStatus?.blockedCount,2);
  const etag=coldFeed.headers.etag;
  assert.ok(etag);
- assert.equal(assemblies(),1);
+ assert.equal(feedSpy.mock.callCount(),1);
 
  const hotFeed=await node.app.inject({url:feedUrl,headers});
  assert.equal(hotFeed.statusCode,200,hotFeed.body);
  assert.equal(hotFeed.body,coldFeed.body);
- assert.equal(assemblies(),1,'hot 200 reuses the serialized response');
+ assert.equal(feedSpy.mock.callCount(),1,'hot 200 reuses the serialized response');
  const started304=performance.now();
  const notModified=await node.app.inject({url:feedUrl,headers:{...headers,'if-none-match':etag!}});
  const duration304=performance.now()-started304;
@@ -85,7 +83,7 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  assert.equal(notModified.body,'');
  assert.equal(notModified.headers.etag,etag);
  assert.ok(duration304<20,`304 took ${duration304.toFixed(2)}ms`);
- assert.equal(assemblies(),1,'304 did not rerun feed SQL assembly');
+ assert.equal(feedSpy.mock.callCount(),1,'304 did not rerun feed SQL assembly');
 
  const workbenchRequest={template:'project',scope:all,matterId:matter.id};
  const workbenchUrl='/api/assistant/workbench?'+new URLSearchParams({request:JSON.stringify(workbenchRequest)});
@@ -117,7 +115,7 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  const changedBody=changedFeed.json() as FeedPage;
  assert.notEqual(changedFeed.headers.etag,etag);
  assert.ok(changedBody.items.find(item=>item.id===published[0]!.id)?.readAt);
- assert.equal(assemblies(),2,'owner feedback rebuilds the feed exactly once');
+ assert.equal(feedSpy.mock.callCount(),2,'owner feedback rebuilds the feed exactly once');
  const changedWorkbench=await node.app.inject({url:workbenchUrl,headers});
  assert.equal(changedWorkbench.statusCode,200,changedWorkbench.body);
  assert.equal(workbenchCompositions,2,'assistant revision also invalidates workbench');
@@ -128,12 +126,12 @@ test('assistant HTTP journey reuses snapshots and invalidates every read after o
  assert.equal(await readProjectionRevision(node.store.db,ASSISTANT_REVISION),assistantAfterWrite+1);
  const invalidated=await node.app.inject({url:feedUrl,headers:{...headers,'if-none-match':changedFeed.headers.etag!}});
  assert.equal(invalidated.statusCode,304,invalidated.body);
- assert.equal(assemblies(),3,'domain invalidation bypasses the snapshot even when the unchanged body keeps its ETag');
+ assert.equal(feedSpy.mock.callCount(),3,'domain invalidation bypasses the snapshot even when the unchanged body keeps its ETag');
 
  const command=await node.app.inject({method:'POST',url:'/api/assistant/workbench/commands',headers,payload:{request:workbenchRequest,
   command:{id:'matter.pause',apiVersion:'1',matterId:matter.id,expectedRevision:matter.revision},input:{}}});
  assert.equal(command.statusCode,200,command.body);
  assert.equal((command.json() as WorkspaceView).data.state,'paused');
  assert.equal(await readProjectionRevision(node.store.db,ASSISTANT_REVISION),assistantAfterWrite+2);
- t.diagnostic(`304 ${duration304.toFixed(2)}ms; cached workbench ${durationWorkbench.toFixed(2)}ms; feed assemblies ${assemblies()}`);
+ t.diagnostic(`304 ${duration304.toFixed(2)}ms; cached workbench ${durationWorkbench.toFixed(2)}ms; feed assemblies ${feedSpy.mock.callCount()}`);
 });

@@ -50,6 +50,7 @@ test('registered calendar descriptor carries the real action input while the hos
   const prepared=prepareTaskContext(input),envelope=buildContextEnvelope(input,[]);
   assert.equal(prepared.id,'calendar');assert.equal(prepared.version,'1');assert.equal(prepared.responseMode,'calendar-extraction');
   assert.equal(envelope.taskId,'calendar');assert.deepEqual(envelope.taskProfile,{output:'calendar-extraction',retrieval:'evidence'});
+  assert.ok(envelope.actionCatalog);assert.ok(envelope.procedure);
   assert.equal(envelope.actionCatalog.tool,'action_catalog');assert.match(envelope.procedure,/Propose personal calendar events/);
   return result(input.evidenceIds![0]);
  });
@@ -97,7 +98,7 @@ test('device review grant is separate from upload authorization and cannot targe
  const r=await app.inject({method:'POST',url:`/api/actions/${randomUUID()}/confirm`,payload:{target:{deviceId:'other'}}});assert.equal(r.statusCode,403);
 });
 
-test('late file text is available to action models and reused chunk rowids do not skip work',async t=>{
+test('late file text is available to action models and replacing a chunk at the same sequence schedules new work',async t=>{
  const f=await fixture(t);await f.sources.register({id:'file-fixture',name:'合成文件',kind:'local-files',deviceId:'phone',platform:'android',retention:'archive'});
  const bytes=Buffer.from(text),manifest={sourceId:'file-fixture',item:{externalId:'fixture.txt',revision:'1',observedAt:'2026-09-16T01:00:00Z',title:'合成资料.txt',kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:(await import('../src/evidence-store.js')).sha256(bytes)};
  const begun=await f.files.begin(manifest,()=>{});await f.files.part(begun.uploadId,0,bytes,()=>{});const ack=await f.files.commit(begun.uploadId,()=>{});await f.actions.tick();assert.equal(f.calls.length,0);
@@ -105,6 +106,7 @@ test('late file text is available to action models and reused chunk rowids do no
  await f.store.db.run('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,content_text,embedding,metadata_json,created_at) VALUES($1,$2,0,NULL,NULL,$3,NULL,$4,$5)', [chunk,ack.id,text,JSON.stringify({artifact_id:artifact,embedding_model:null,index_error:null,metadata:{}}),now]);
  await f.store.db.transaction(tx=>recordActionChunkChangesForArtifacts(tx,[artifact]));
  await f.store.db.run("UPDATE item_outputs SET current=true WHERE id=$1 AND kind='file_artifact'", [artifact]);await f.store.db.transaction(tx=>recordActionChunkChangesForArtifacts(tx,[artifact]));await f.actions.tick();assert.equal(f.calls.length,1);assert.equal((await f.actions.list())[0].evidence[0].id,chunk);
+ await f.actions.tick();assert.equal(f.calls.length,1,'an unchanged chunk is processed once');
  await f.store.db.run('DELETE FROM item_chunks WHERE id=$1', [chunk]);const second=randomUUID();await f.store.db.run('INSERT INTO item_chunks(id,item_id,seq,start_offset,end_offset,content_text,embedding,metadata_json,created_at) VALUES($1,$2,0,NULL,NULL,$3,NULL,$4,$5)', [second,ack.id,text,JSON.stringify({artifact_id:artifact,embedding_model:null,index_error:null,metadata:{}}),now]);await f.store.db.transaction(tx=>recordActionChunkChangesForArtifacts(tx,[artifact]));await f.actions.tick();assert.equal(f.calls.length,2);assert.ok((await f.actions.list()).some(a=>a.evidence.some(e=>e.id===second)));
 });
 

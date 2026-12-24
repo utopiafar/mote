@@ -45,7 +45,8 @@ test('Wave A1: ownerQuestionScope validates only the targeted chunk and deduplic
   const resolved=strategies.resolve({id:recipe.id,version:recipe.version});
 
   const ids:string[]=[];
-  const chunks:Array<{key:string;id:string;offset:number;length:number;fingerprint:string;profile:string;profileVersion:string;strategy:typeof resolved.binding}>=[];
+  type WorkInputs=Parameters<typeof pipeline['workMembers']>;
+  const chunks:WorkInputs[2]=[];
   for(let i=0;i<30;i++){
     const id=randomUUID();
     await store.ingest({id,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'note',capturedAt:'2026-11-20T01:00:00Z',durationMs:0,ocrText:`Generated chunk ${i} body text`});
@@ -55,10 +56,10 @@ test('Wave A1: ownerQuestionScope validates only the targeted chunk and deduplic
     chunks.push({key:`chunk-key-${i}`,id,offset:0,length:record.ocrText.length,fingerprint:fp,profile:'personal',profileVersion:'1',strategy:resolved.binding});
   }
   const jobId=randomUUID(),batchId=randomUUID(),now='2026-11-20T01:00:00.000Z';
-  const job={id:jobId,workContract:'range-evaluation@1',activationRequired:false,inputPlanVersion:1,inputPlans:{total:0,waiting:0,blocked:0,stale:0,completed:0},recipeProgress:[],authorizedChunks:chunks,memoryCount:0,materialInputs:[],materialRefs:{},contextTime:now,batchCharacters:10000,language:'zh-CN',status:'waiting_for_input',createdAt:now,updatedAt:now,evidenceIds:ids,skillVersion:'1',totalBatches:1,completedBatches:0,failedBatches:0,skippedChunks:0,memoryIds:[]};
+  const job:WorkInputs[0]={id:jobId,workContract:'range-evaluation@1',activationRequired:false,inputPlanVersion:1,inputPlans:{total:0,waiting:0,blocked:0,stale:0,completed:0},recipeProgress:[],authorizedChunks:chunks,memoryCount:0,materialInputs:[],materialRefs:{},contextTime:now,batchCharacters:10000,language:'zh-CN',status:'waiting_for_input',createdAt:now,updatedAt:now,evidenceIds:ids,skillVersion:'1',totalBatches:1,completedBatches:0,failedBatches:0,skippedChunks:0,memoryIds:[]};
   await store.db.run('INSERT INTO memory_jobs VALUES($1,$2,$3)', [jobId,now,JSON.stringify(job)]);
 
-  const initialBatch={id:batchId,index:0,status:'completed',attempts:1,memoryIds:[],chunks,evidenceRanges:chunks.map(({id,offset,length})=>({id,offset,length})),strategy:resolved.binding,materialInputs:[],materialRefs:{},workContract:'range-evaluation@1',coverage:[] as unknown[]};
+  const initialBatch:WorkInputs[1]={id:batchId,index:0,status:'completed',attempts:1,memoryIds:[],chunks,evidenceRanges:chunks.map(({id,offset,length})=>({id,offset,length})),strategy:resolved.binding,materialInputs:[],materialRefs:{},workContract:'range-evaluation@1',coverage:[]};
   await store.db.run('INSERT INTO memory_batches(id,job_id,idx,json) VALUES($1,$2,$3,$4)', [batchId,jobId,0,JSON.stringify(initialBatch)]);
   const targetMembers=await pipeline['workMembers'](job,initialBatch,chunks);
   initialBatch.coverage=targetMembers;
@@ -174,33 +175,31 @@ test('Wave A3: GET /api/assistant-cards returns 304 before computing feed and in
 
   const url='/api/assistant-cards?'+new URLSearchParams({scope:JSON.stringify(all),kinds:'activity,briefing,artifact,discovery',window:'3d',limit:'50',tz:'UTC'});
   const feedSpy=t.mock.method(cards,'feed');
-  const worker=node.interactiveWorker&&t.mock.method(node.interactiveWorker,'run');
-  const assemblies=()=>worker?worker.mock.calls.filter(call=>call.arguments[0].type==='assistant.feed').length:feedSpy.mock.callCount();
 
   const first=await app.inject({url,headers});
   assert.equal(first.statusCode,200);
   const etag=String(first.headers.etag);
   assert.ok(etag.startsWith('"'));
-  assert.equal(assemblies(),1);
+  assert.equal(feedSpy.mock.callCount(),1);
 
   // Matching If-None-Match short-circuits to 304 without calling cards.feed().
   const second=await app.inject({url,headers:{...headers,'if-none-match':etag}});
   assert.equal(second.statusCode,304);
   assert.equal(second.headers.etag,etag);
-  assert.equal(assemblies(),1,'pre-computation 304 skipped cards.feed()');
+  assert.equal(feedSpy.mock.callCount(),1,'pre-computation 304 skipped cards.feed()');
 
   // Unrelated background writes still hit 304 without calling cards.feed().
   await store.db.run("INSERT INTO runtime_state(key,value) VALUES('material-organizer-cursor','42') ON CONFLICT(key) DO UPDATE SET value=excluded.value");
   const third=await app.inject({url,headers:{...headers,'if-none-match':etag}});
   assert.equal(third.statusCode,304);
-  assert.equal(assemblies(),1);
+  assert.equal(feedSpy.mock.callCount(),1);
 
   // Marking the card read changes read_at/updated_at and invalidates the 304 cache.
   await cards.feedback(card.id,{action:'read',expectedRevision:card.revision},all);
   const fourth=await app.inject({url,headers:{...headers,'if-none-match':etag}});
   assert.equal(fourth.statusCode,200);
   assert.notEqual(fourth.headers.etag,etag);
-  assert.equal(assemblies(),2);
+  assert.equal(feedSpy.mock.callCount(),2);
   const readEtag=String(fourth.headers.etag);
 
   // Privacy exclusion on the underlying capture invalidates the 304 cache.
