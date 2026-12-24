@@ -465,6 +465,8 @@ export class QueryRuns {
         }catch(error){
           if(signal.aborted||live.cancelled||live.invalidatedError||this.interrupted||!await this.exists(id))throw error;
           if(capacityWaiting(error)){
+            if(error instanceof ExecutionFailure||error instanceof ProviderFailure&&
+              (error.details.executionStarted===false||error.details.admissionWaiting))live.attempts--;
             const delay=Math.max(50,waitingDelayMs(error)??250);
             live.waitingCode=waitingCode(error);
             live.availableAt=Date.now()+delay;
