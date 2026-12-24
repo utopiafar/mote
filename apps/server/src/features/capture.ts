@@ -66,7 +66,7 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
     return {revision,etag,policy};
   };
   return Object.freeze({id:'mote.capture',mount(app:FastifyInstance,scope:FeatureScope){
-    scope.every(5000,()=>{if(!maintenanceWorker)store.archive.aggregate(1,Date.now()-15000);return executor.tick();});
+    scope.every(5000,async()=>{if(!maintenanceWorker)await store.archive.aggregate(1,Date.now()-15000);return executor.tick();});
     const deletion={capability:(id:string)=>evidenceDeletionForAssembly(store).capability(id),delete:(id:string)=>evidenceDeletionForAssembly(store).delete(id)};
     registerCaptureBrowser(app,{store,connections,credential,evidenceReader,deletion});
     app.get('/api/capture-policy',async(req,reply)=>{
@@ -134,12 +134,12 @@ export function captureFeature(dependencies:CaptureFeatureDependencies):FeatureR
       requireOwner(req);
       const q=factStreamQuerySchema.parse(req.query);
       const sources=q.sources?q.sources.split(',').map(s=>s.trim()).filter(Boolean).map(s=>sourceSchema.parse(s)):undefined;
-      return {items:factReader.query({after:q.after,before:q.before,deviceId:q.deviceId,platform:q.platform,sources,appIds:q.appId?[q.appId]:undefined,limit:q.limit})};
+      return {items:await factReader.query({after:q.after,before:q.before,deviceId:q.deviceId,platform:q.platform,sources,appIds:q.appId?[q.appId]:undefined,limit:q.limit})};
     });
     app.get('/api/facts/windows',async req=>{
       requireOwner(req);
       const q=factWindowsQuerySchema.parse(req.query);
-      return {windows:factReader.windows({after:q.after,before:q.before,deviceId:q.deviceId,windowMinutes:q.windowMinutes,limit:q.limit})};
+      return {windows:await factReader.windows({after:q.after,before:q.before,deviceId:q.deviceId,windowMinutes:q.windowMinutes,limit:q.limit})};
     });
   }});
 }

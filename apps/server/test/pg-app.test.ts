@@ -38,6 +38,17 @@ test('Central activates Cordis and serves owner reads from a generated PostgreSQ
     const value=response.json()[field];
     assert.ok(value&&typeof value==='string'||Array.isArray(value)||field==='archive'&&Object.keys(value??{}).length>0,url+' '+response.body.slice(0,160));
   }
+  for(const [url,field] of [
+    ['/api/facts/stream','items'],['/api/facts/windows','windows'],
+    ['/api/assistant/commitments?'+new URLSearchParams({scope:JSON.stringify(scope)}),'items'],
+  ]){
+    const response=await app.inject({url,headers});
+    assert.equal(response.statusCode,200,response.body);
+    assert.deepEqual(response.json()[field],[],url);
+  }
+  const execution=await app.inject({url:'/api/execution-settings',headers});
+  assert.equal(execution.statusCode,200,execution.body);
+  assert.equal(execution.json().queues.delegated.background.waiting,0);
   const {AssistantMatters}=await import('../src/assistant-matters.js');
   const matter=await new AssistantMatters(store).command({type:'create',requestId:randomUUID(),goal:'Generated project',scope,evidenceIds:[]},
     {currentTask:()=>undefined,currentEvidence:()=>[]});

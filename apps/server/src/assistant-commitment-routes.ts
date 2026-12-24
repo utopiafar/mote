@@ -28,6 +28,6 @@ export function registerAssistantCommitmentList(
     owner(request);
     const {scope:raw,...query}=listQuery.parse(request.query);
     let scope:unknown;try{scope=JSON.parse(raw);}catch{throw new StoreError('Invalid assistant detail scope');}
-    return sendConditionalJson(request,reply,commitments.page({...query,scope:queryScopeSchema.parse(scope)}));
+    return sendConditionalJson(request,reply,await commitments.page({...query,scope:queryScopeSchema.parse(scope)}));
   });
 }
