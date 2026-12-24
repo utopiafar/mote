@@ -60,10 +60,10 @@ async function fixture(t:TestContext){
   const noteDeletion=new MaterialNoteDeletion(store,materials),notes=createNotesSourceAssembly(store,materials,{noteDeletion});
   const sourceControl=sourceOwner.sourceControlForAssembly(),sourceIdentity=sourceOwner.sourceIdentityForAssembly(),c10Authorization=createC10AuthorizationPort(authorization,store);
   let integration:ReturnType<typeof createC10Integration>|undefined;
-  const fileCatalog=(sourceId:string,args:Parameters<typeof reader.fileCatalog>[1])=>reader.fileCatalog(sourceId,args);
-  const activate=()=>{const platform=createC10Integration({sources:sourceControl,identity:sourceIdentity,authorization:c10Authorization,capture:captureOwner.port,fileCatalog,memoryCount:()=>reader.memories.count()});platform.bindRoutes({authorization:c10Authorization,capture:captureOwner.port,fileCatalog});integration=platform;return platform;};
+  const fileCatalog=async (sourceId:string,args:Parameters<typeof reader.fileCatalog>[1])=>await reader.fileCatalog(sourceId,args);
+  const activate=()=>{const platform=createC10Integration({sources:sourceControl,identity:sourceIdentity,authorization:c10Authorization,capture:captureOwner.port,fileCatalog,memoryCount:async ()=>await reader.memories.count()});platform.bindRoutes({authorization:c10Authorization,capture:captureOwner.port,fileCatalog});integration=platform;return platform;};
   const pinCredentials=new WeakMap<RequestAuthority,ConnectionCredential|undefined>();
-  const devices=createDevicesSource({}, {devices:{heartbeat:beat=>store.heartbeat(beat),devices:()=>store.devices()},firstData:()=>firstDeviceData(store,files,reader),authority:authorization,identity:{assertOwnDevice:(pin,beat)=>authorization.requests.assertOwnDevice(pin,beat),assertOwnPlatform:(pin,value)=>{authorization.requests.assertCurrent(pin);if(!pinCredentials.has(pin))throw new ConnectionError('connection_scope_denied',403,'Unknown host request');const c=pinCredentials.get(pin);if(c)connections.assertPlatform(c,value);}}});devices.start();
+  const devices=createDevicesSource({}, {devices:{heartbeat:async beat=>await store.heartbeat(beat),devices:async ()=>await store.devices()},firstData:async ()=>await firstDeviceData(store,files,reader),authority:authorization,identity:{assertOwnDevice:(pin,beat)=>authorization.requests.assertOwnDevice(pin,beat),assertOwnPlatform:(pin,value)=>{authorization.requests.assertCurrent(pin);if(!pinCredentials.has(pin))throw new ConnectionError('connection_scope_denied',403,'Unknown host request');const c=pinCredentials.get(pin);if(c)connections.assertPlatform(c,value);}}});devices.start();
   const abortedBody=deferred(),abortDone=deferred();let sourceScope:HostScope|undefined;
   const app=Fastify();
   app.addHook('preParsing',async(request,_reply,payload)=>{if(request.headers['x-generated-abort']==='yes')abortedBody.resolve();return payload;});
@@ -106,7 +106,7 @@ test('source control binds real owner/collector request and actual device/platfo
   assert.equal((await f.http('/api/sources/own/context','PATCH',{expectedVersion:0,description:'Generated owner context'})).status,200);
   assert.equal(f.sources.pipelines,f.runtime);assert.equal(f.sources.usesMemoryInputs(f.memoryWork.inputs),true);
   assert.throws(()=>f.integration.sourcesForAssembly,{statusCode:503});
-  await f.connections.revoke(paired.credentialId);assert.equal((await f.http('/api/sources/own','PATCH',{enabled:false},paired.token)).status,401);assert.equal(f.sources.getSource('own').enabled,true);
+  await f.connections.revoke(paired.credentialId);assert.equal((await f.http('/api/sources/own','PATCH',{enabled:false},paired.token)).status,401);assert.equal((await f.sources.getSource('own')).enabled,true);
 });
 
 test('formal Notes POST and gzip capture receipts share actual C10A intake and library originals with attachment bytes',async t=>{
@@ -115,19 +115,23 @@ test('formal Notes POST and gzip capture receipts share actual C10A intake and l
   const note=await f.http('/api/notes','POST',input);assert.equal(note.status,201);assert.equal((await note.json()).receipt.id,input.id);
   assert.equal((await f.http('/api/notes','POST',input)).status,200);const page=await (await f.http('/api/notes')).json();assert.equal(page.totalCount,1);assert.equal(page.items[0].ocrText,input.text);
   const library=await f.http('/api/library/device-view','POST',{source:'note',after:'2020-01-01T00:00:00Z',before:'2030-01-01T00:00:00Z'});assert.equal(library.status,200);assert.equal((await library.json()).items[0].id,input.id);
-  const pin=f.authorization.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/file-sync/v1/begin'}),check=(source:string)=>f.authorization.requests.assertOwnSource(pin,source),bytes=Buffer.from('Generated immutable attachment bytes');let fileId:string;
-  try{const upload=f.files.begin({sourceId:'attachment-source',item:{...item('attachment.txt'),kind:'file',mimeType:'text/plain',text:''},sizeBytes:bytes.length,sha256:sha256(bytes)},check);f.files.part(upload.uploadId,0,bytes,check);fileId=(await f.files.commit(upload.uploadId,check)).id;}finally{f.authorization.releaseRequest(pin);}
+  const pin=f.authorization.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/file-sync/v1/begin'}),check=async (source:string)=>await f.authorization.requests.assertOwnSource(pin,source),bytes=Buffer.from('Generated immutable attachment bytes');let fileId:string;
+  try{const upload=await f.files.begin({sourceId:'attachment-source',item:{...item('attachment.txt'),kind:'file',mimeType:'text/plain',text:''},sizeBytes:bytes.length,sha256:sha256(bytes)},check);await f.files.part(upload.uploadId,0,bytes,check);fileId=(await f.files.commit(upload.uploadId,check)).id;}finally{f.authorization.releaseRequest(pin);}
   const capture=captureSchema.parse({id:randomUUID(),deviceId:input.deviceId,deviceName:input.deviceName,platform:'android',capturedAt:input.capturedAt,durationMs:0,source:'note',ocrText:'Generated bundle original',metadata:{version:1,observedAt:input.capturedAt,attachments:[fileId]}}),body=gzipSync(Buffer.from(JSON.stringify(capture)+'\n'));
   const first=await f.http('/api/captures/bundle','POST',body);assert.equal(first.status,200);assert.equal((await first.json()).results[0].receipt.id,capture.id);
   const duplicate=await (await f.http('/api/captures/bundle','POST',body)).json();assert.equal(duplicate.results[0].duplicate,true);
-  const browser=await f.http('/api/capture-browser/'+capture.id);assert.equal(browser.status,200);assert.equal((await browser.json()).ocrText,capture.ocrText);assert.equal(f.store.evidence([fileId])[0].deviceId,input.deviceId);
-  assert.deepEqual(Buffer.concat([...f.files.bytes(fileId)]),bytes);assert.equal(f.store.list({source:'note',deviceId:input.deviceId}).totalCount,2);assert.equal(f.store.list({source:'note',deviceId:'generated-foreign'}).totalCount,0);
+  const browser=await f.http('/api/capture-browser/'+capture.id);assert.equal(browser.status,200);assert.equal((await browser.json()).ocrText,capture.ocrText);assert.equal((await f.store.evidence([fileId]))[0].deviceId,input.deviceId);
+  assert.deepEqual(Buffer.concat(await Array.fromAsync(f.files.bytes(fileId))),bytes);assert.equal((await f.store.list({source:'note',deviceId:input.deviceId})).totalCount,2);assert.equal((await f.store.list({source:'note',deviceId:'generated-foreign'})).totalCount,0);
 });
 
 for(const revoke of ['source','credential','stop','quiesce'] as const)test(`actual source commit ${revoke} keeps authority and persistence boundaries`,async t=>{
   const f=await fixture(t),paired=await f.pair();await f.register('own','generated-phone-a',paired.token);await f.register('other');
-  const entered=deferred(),release=deferred(),original=f.store.ingestBatch.bind(f.store);t.after(()=>release.resolve());
-  t.mock.method(f.store,'ingestBatch',async(...args:Parameters<typeof original>)=>{if(args[0].some(input=>Boolean(input&&typeof input==='object'&&'provenance' in input&&input.provenance&&typeof input.provenance==='object'&&'externalId' in input.provenance&&input.provenance.externalId==='held'))){entered.resolve();await release.promise;}return original(...args);});
+  const entered=deferred(),release=deferred(),original=f.sources.upsert.bind(f.sources);t.after(()=>release.resolve());
+  // Hold the accepted write before upsertBatch takes the source row lock.
+  t.mock.method(f.sources,'upsert',async(...args:Parameters<typeof original>)=>{
+    if(args[0]==='own'){entered.resolve();await release.promise;}
+    return original(...args);
+  });
   const pending=f.http('/api/sources/own/items','PUT',item('held'),paired.token);await entered.promise;let closing:Promise<void>|undefined,drained=false;
   if(revoke==='source')assert.equal((await f.http('/api/sources/own','PATCH',{enabled:false})).status,200);
   if(revoke==='credential')await f.connections.revoke(paired.credentialId);
@@ -137,36 +141,36 @@ for(const revoke of ['source','credential','stop','quiesce'] as const)test(`actu
   if(closing){closing=closing.then(()=>{drained=true;});await new Promise<void>(done=>setImmediate(done));assert.equal(drained,false,'owner must drain the accepted write before resolving shutdown');}
   release.resolve();const response=await pending;await closing;
   assert.equal(response.status,revoke==='quiesce'?200:revoke==='credential'?401:revoke==='source'?403:503,await response.clone().text());
-  assert.equal(Boolean(f.sources.getItem('own','held')),revoke==='quiesce');assert.equal(f.store.db.isOpen,true);assert.equal(f.runtime.engine.closed,false);
+  assert.equal(Boolean(await f.sources.getItem('own','held')),revoke==='quiesce');assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);assert.equal(f.runtime.engine.closed,false);
   if(revoke==='stop')assert.equal((await f.http('/api/notes','POST',{id:randomUUID(),deviceId:'generated-phone-a',deviceName:'Generated',platform:'android',capturedAt:new Date().toISOString(),text:'Generated independent Notes owner'})).status,201);
 });
 
 
 test('scope loss inside a source registration transaction rolls back metadata without deleting prior sources',async t=>{
   const f=await fixture(t);await f.register('retained');const register=f.sources.register.bind(f.sources);let closing:Promise<void>|undefined;
-  t.mock.method(f.sources,'register',(raw,authorize)=>{let checks=0;return register(raw,input=>{if(++checks===2)closing=f.owner.close('revoked');authorize?.(input);});});
+  t.mock.method(f.sources,'register',async (raw,authorize)=>{let checks=0;return await register(raw,async input=>{if(++checks===2)closing=f.owner.close('revoked');await authorize?.(input);});});
   const response=await f.http('/api/sources','POST',{id:'late-registration',name:'Generated late source',kind:'custom',deviceId:'generated-phone-a',platform:'android'});
-  assert.equal(response.status,503);await closing;assert.equal(f.sources.listSources().length,1);assert.equal(f.sources.getSource('retained').id,'retained');assert.equal(f.store.db.isOpen,true);
+  assert.equal(response.status,503);await closing;assert.equal((await f.sources.listSources()).length,1);assert.equal((await f.sources.getSource('retained')).id,'retained');assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);
 });
 
 test('trusted archive ingestion keeps callback rejection and the original checkpoint contract',async t=>{
   const f=await fixture(t),response=await f.http('/api/sources','POST',{id:'coding',name:'Generated coding',kind:'coding-agent',deviceId:'generated-device',platform:'macos'});assert.equal(response.status,200);
   const raw={...item('coding-event'),layer:'snapshot',document:{contentRole:'transcript',coding:{version:1,provider:'codex',sessionId:'generated-session',projectKey:'generated-project',eventId:'coding-event',role:'user',attribution:'human',part:0,parts:1}}};let callbacks=0;
-  await assert.rejects(f.sources.upsert('coding',raw,undefined,()=>{callbacks++;}),{statusCode:409});assert.equal(callbacks,0);assert.equal(f.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation' AND external_id LIKE 'coding-session:%'").get()!.n,0);
-  const received=await f.http('/api/sources/coding/items','PUT',raw);assert.equal(received.status,200);await f.runtime.tick();assert.equal(f.materials.list().items.length,1);assert.equal(f.store.db.prepare("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation' AND external_id LIKE 'coding-session:%'").get()!.n,1);
+  await assert.rejects(f.sources.upsert('coding',raw,undefined,()=>{callbacks++;}),{statusCode:409});assert.equal(callbacks,0);assert.equal((await f.store.db.get("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation' AND external_id LIKE 'coding-session:%'"))!.n,0);
+  const received=await f.http('/api/sources/coding/items','PUT',raw);assert.equal(received.status,200);await f.runtime.tick();assert.equal((await f.materials.list()).items.length,1);assert.equal((await f.store.db.get("SELECT count(*) n FROM items WHERE source_id='coding' AND modality='conversation' AND external_id LIKE 'coding-session:%'"))!.n,1);
 });
 
 
 test('failed source owner binding retires its own facade and preserves the shared repository and active owner',async t=>{
   const f=await fixture(t);await f.register('retained');
   const badCapture={...f.captureOwner.port,assertRepositories(){throw new StoreError('Source repository identity changed',503);}};
-  const candidate=createC10Integration({sources:f.sourceControl,identity:f.sourceIdentity,authorization:f.c10Authorization,capture:badCapture,fileCatalog:(id,args)=>f.reader.fileCatalog(id,args),memoryCount:()=>f.reader.memories.count()});
-  assert.throws(()=>candidate.bindRoutes({authorization:f.c10Authorization,capture:badCapture,fileCatalog:(id,args)=>f.reader.fileCatalog(id,args)}),{statusCode:503});
-  await candidate.close();assert.equal(f.store.db.isOpen,true);assert.equal(f.sources.getSource('retained').enabled,true);
+  const candidate=createC10Integration({sources:f.sourceControl,identity:f.sourceIdentity,authorization:f.c10Authorization,capture:badCapture,fileCatalog:async (id,args)=>await f.reader.fileCatalog(id,args),memoryCount:async ()=>await f.reader.memories.count()});
+  assert.throws(()=>candidate.bindRoutes({authorization:f.c10Authorization,capture:badCapture,fileCatalog:async (id,args)=>await f.reader.fileCatalog(id,args)}),{statusCode:503});
+  await candidate.close();assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);assert.equal((await f.sources.getSource('retained')).enabled,true);
   assert.equal((await f.http('/api/sources/retained/items','PUT',item('active-owner'))).status,200);
   const badSources={} as typeof f.sourceControl;
-  const rejected=createC10Integration({sources:badSources,identity:f.sourceIdentity,authorization:f.c10Authorization,capture:f.captureOwner.port,fileCatalog:(id,args)=>f.reader.fileCatalog(id,args),memoryCount:()=>f.reader.memories.count()});
-  assert.throws(()=>rejected.bindRoutes({authorization:f.c10Authorization,capture:f.captureOwner.port,fileCatalog:(id,args)=>f.reader.fileCatalog(id,args)}),{statusCode:503});
+  const rejected=createC10Integration({sources:badSources,identity:f.sourceIdentity,authorization:f.c10Authorization,capture:f.captureOwner.port,fileCatalog:async (id,args)=>await f.reader.fileCatalog(id,args),memoryCount:async ()=>await f.reader.memories.count()});
+  assert.throws(()=>rejected.bindRoutes({authorization:f.c10Authorization,capture:f.captureOwner.port,fileCatalog:async (id,args)=>await f.reader.fileCatalog(id,args)}),{statusCode:503});
   await rejected.close();
 });
 
@@ -175,47 +179,47 @@ test('route binding rejects a different actual Ingress repository even within th
   const f=await fixture(t),sources=new SourceStore(f.store,f.runtime,f.memoryWork.inputs);
   const badCapture={...f.captureOwner.port,assertRepositories(){throw new StoreError('Capture intake repository mismatch',503);}};
   assert.equal(f.captureOwner.ingress.usesRepositories(f.store,sources,f.files),false);
-  const candidate=createC10Integration({sources:f.sourceControl,identity:f.sourceIdentity,authorization:f.c10Authorization,capture:badCapture,fileCatalog:(id,args)=>f.reader.fileCatalog(id,args),memoryCount:()=>f.reader.memories.count()});
-  assert.throws(()=>candidate.bindRoutes({authorization:f.c10Authorization,capture:badCapture,fileCatalog:(id,args)=>f.reader.fileCatalog(id,args)}),{statusCode:503});
-  await candidate.close();assert.equal(f.captureOwner.ingress.usesRepositories(f.store,f.sources,f.files),true);await f.register('still-active');assert.equal(f.store.db.isOpen,true);
+  const candidate=createC10Integration({sources:f.sourceControl,identity:f.sourceIdentity,authorization:f.c10Authorization,capture:badCapture,fileCatalog:async (id,args)=>await f.reader.fileCatalog(id,args),memoryCount:async ()=>await f.reader.memories.count()});
+  assert.throws(()=>candidate.bindRoutes({authorization:f.c10Authorization,capture:badCapture,fileCatalog:async (id,args)=>await f.reader.fileCatalog(id,args)}),{statusCode:503});
+  await candidate.close();assert.equal(f.captureOwner.ingress.usesRepositories(f.store,f.sources,f.files),true);await f.register('still-active');assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);
 });
 
 test('formal Devices shares the actual C04 pin and device rows while source ownership remains independent',async t=>{
   const f=await fixture(t),paired=await f.pair(),beat={deviceId:'generated-phone-a',deviceName:'Generated phone',platform:'android',status:'capturing',queueDepth:2};
   assert.equal((await f.http('/api/devices/heartbeat','POST',beat,paired.token)).status,200);
-  const before=f.store.devices();assert.equal(before.length,1);
+  const before=await f.store.devices();assert.equal(before.length,1);
   assert.equal((await f.http('/api/devices/heartbeat','POST',{...beat,deviceId:'generated-phone-b'},paired.token)).status,403);
   assert.equal((await f.http('/api/devices/heartbeat','POST',{...beat,platform:'macos'},paired.token)).status,403);
-  assert.deepEqual(f.store.devices(),before);
+  assert.deepEqual(await f.store.devices(),before);
   assert.equal((await f.http('/api/devices/first-data','GET',undefined,paired.token)).status,403);
   assert.equal((await f.http('/api/devices/first-data')).status,200);
   await f.owner.close('disabled');assert.equal((await f.http('/api/devices/heartbeat','POST',beat,paired.token)).status,200);
   f.devices.quiesce('upgrade');assert.equal((await f.http('/api/devices/heartbeat','POST',beat,paired.token)).status,503);assert.equal((await f.http('/api/devices')).status,200);
-  await f.devices.close();assert.equal((await f.http('/api/devices')).status,503);assert.equal(f.store.devices().length,1);
+  await f.devices.close();assert.equal((await f.http('/api/devices')).status,503);assert.equal((await f.store.devices()).length,1);
 });
 
 
 for(const mode of ['quiesce','close'] as const)test(`independent FileStore receipts survive C10 ${mode} before source metadata commit`,async t=>{
   const f=await fixture(t);await f.register('file-owner');assert.equal((await f.http('/api/sources/file-owner','PATCH',{retention:'archive'})).status,200);
-  const pin=f.authorization.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/file-sync/v1/begin'}),check=(id:string)=>f.authorization.requests.assertOwnSource(pin,id),bytes=Buffer.from('Generated independent file original'),entered=deferred(),release=deferred();
+  const pin=f.authorization.bindRequest({authorization:'Bearer '+ownerToken,method:'POST',route:'/api/file-sync/v1/begin'}),check=async (id:string)=>await f.authorization.requests.assertOwnSource(pin,id),bytes=Buffer.from('Generated independent file original'),entered=deferred(),release=deferred();
   const prepare=f.store.assets.putUpload.bind(f.store.assets);let first=true;t.after(()=>release.resolve());
   t.mock.method(f.store.assets,'putUpload',async(...args:Parameters<typeof prepare>)=>{const prepared=await prepare(...args);if(first){first=false;entered.resolve();await release.promise;}return prepared;});
-  const begin=(externalId:string)=>{const upload=f.files.begin({sourceId:'file-owner',item:{...item(externalId),kind:'file',text:'',mimeType:'text/plain'},sizeBytes:bytes.length,sha256:sha256(bytes)},check);f.files.part(upload.uploadId,0,bytes,check);return upload.uploadId;};
+  const begin=async (externalId:string)=>{const upload=await f.files.begin({sourceId:'file-owner',item:{...item(externalId),kind:'file',text:'',mimeType:'text/plain'},sizeBytes:bytes.length,sha256:sha256(bytes)},check);await f.files.part(upload.uploadId,0,bytes,check);return upload.uploadId;};
   try{
-    const upload=begin('accepted-file.txt'),committed=f.files.commit(upload,check);await entered.promise;
+    const upload=await begin('accepted-file.txt'),committed=f.files.commit(upload,check);await entered.promise;
     if(mode==='close')await f.owner.close('disabled');else await f.owner.quiesce('upgrade');
-    release.resolve();const receipt=await committed;assert.equal(receipt.duplicate,false);assert.deepEqual(Buffer.concat([...f.files.bytes(receipt.id)]),bytes);assert.equal(f.files.version(receipt.id).source_id,'file-owner');
-    const next=await f.files.commit(begin('independent-next.txt'),check);assert.equal(next.duplicate,false);assert.deepEqual(Buffer.concat([...f.files.bytes(next.id)]),bytes);
-    assert.equal((await f.http('/api/sources/own/items','PUT',item('late'))).status,503);assert.equal(f.store.db.isOpen,true);
+    release.resolve();const receipt=await committed;assert.equal(receipt.duplicate,false);assert.deepEqual(Buffer.concat(await Array.fromAsync(f.files.bytes(receipt.id))),bytes);assert.equal((await f.files.version(receipt.id)).source_id,'file-owner');
+    const next=await f.files.commit(await begin('independent-next.txt'),check);assert.equal(next.duplicate,false);assert.deepEqual(Buffer.concat(await Array.fromAsync(f.files.bytes(next.id))),bytes);
+    assert.equal((await f.http('/api/sources/own/items','PUT',item('late'))).status,503);assert.equal((await f.store.db.get('SELECT 1 AS ok'))?.ok,1);
   }finally{f.authorization.releaseRequest(pin);release.resolve();}
 });
 
 test('quiescing source routes keep authorized GET and HEAD browsing while every write stays fenced',async t=>{
   const f=await fixture(t),paired=await f.pair();await f.register('own','generated-phone-a',paired.token);await f.register('foreign','generated-phone-b');await f.owner.quiesce('upgrade');
-  const before=f.sources.listSources();assert.equal((await f.http('/api/sources')).status,200);assert.equal((await f.http('/api/sources','HEAD')).status,200);
+  const before=await f.sources.listSources();assert.equal((await f.http('/api/sources')).status,200);assert.equal((await f.http('/api/sources','HEAD')).status,200);
   const own=await (await f.http('/api/sources','GET',undefined,paired.token)).json();assert.deepEqual(own.items.map((source:{id:string})=>source.id),['own']);assert.equal((await f.http('/api/sources/foreign/items','GET',undefined,paired.token)).status,403);
   for(const [path,method,body] of [['/api/sources','POST',{id:'late'}],['/api/sources/own','PATCH',{enabled:false}],['/api/sources/own/items','PUT',item('late')],['/api/sources/own/items/batch','POST',{items:[item('late')]}]] as const)assert.equal((await f.http(path,method,body)).status,503);
-  assert.deepEqual(f.sources.listSources(),before);assert.equal(f.sources.getItem('own','late'),undefined);
+  assert.deepEqual(await f.sources.listSources(),before);assert.equal(await f.sources.getItem('own','late'),undefined);
 });
 
 test('an interrupted source upload body releases its real C04 pin and scope listener before shutdown',async t=>{
@@ -223,7 +227,7 @@ test('an interrupted source upload body releases its real C04 pin and scope list
   const socket=createConnection({host:'127.0.0.1',port:f.port});t.after(()=>socket.destroy());await once(socket,'connect');
   socket.write(`PUT /api/sources/own/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${ownerToken}\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nX-Generated-Abort: yes\r\n\r\n{"externalId":"aborted"`);
   await f.abortedBody.promise;assert.ok(getEventListeners(f.sourceScope.signal,'abort').length>baseline,'the request really acquired a C04 pin');const closed=once(socket,'close');socket.destroy();await closed;await f.abortDone.promise;
-  assert.equal(getEventListeners(f.sourceScope.signal,'abort').length,baseline,'the aborted body must release its C04 scope-abort listener');assert.equal(f.sources.getItem('own','aborted'),undefined);
+  assert.equal(getEventListeners(f.sourceScope.signal,'abort').length,baseline,'the aborted body must release its C04 scope-abort listener');assert.equal(await f.sources.getItem('own','aborted'),undefined);
   assert.equal((await f.http('/api/sources/own/items','PUT',item('after-abort'))).status,200);assert.equal(getEventListeners(f.sourceScope.signal,'abort').length,baseline);
 });
 
@@ -242,13 +246,13 @@ async function defaultFixture(t:TestContext){
 test('default startup quiesces source writes while GET and capture-context reads remain available',async t=>{
   const f=await defaultFixture(t);
   assert.equal((await f.request('/api/sources','POST',f.source)).statusCode,200);
-  f.node.store.heartbeat({deviceId:'generated-default-phone',deviceName:'Generated default phone',platform:'android',status:'capturing',queueDepth:0});
+  await f.node.store.heartbeat({deviceId:'generated-default-phone',deviceName:'Generated default phone',platform:'android',status:'capturing',queueDepth:0});
   await f.node.sourceIntegration.quiesce('upgrade');
   assert.equal((await f.request('/api/sources','POST',{...f.source,id:'generated-quiesced-source'})).statusCode,503);
   assert.equal((await f.request('/api/sources/generated-default-source/items','PUT',item('quiesced'))).statusCode,503);
   const sources=await f.request('/api/sources');assert.equal(sources.statusCode,200,sources.body);assert.deepEqual(sources.json().items.map((source:{id:string})=>source.id),[f.source.id]);
   assert.equal((await f.request('/api/devices/generated-default-phone/capture-context/screen')).statusCode,200);
-  assert.equal(f.node.sources.getItem(f.source.id,'quiesced'),undefined);
+  assert.equal(await f.node.sources.getItem(f.source.id,'quiesced'),undefined);
 });
 
 test('real source, capture and authorization ports are frozen function-only with no Store or runtime escape',async t=>{
@@ -268,7 +272,7 @@ test('real source, capture and authorization ports are frozen function-only with
     for(const key of forbidden){if(keys.includes(key))continue;assert.equal(Reflect.get(port,key),undefined,`${name}.${key}`);assert.equal(key in port,false,`${name}.${key} inherited`);}
     assert.throws(()=>structuredClone(port));
   }
-  assert.deepEqual(f.sourceControl.listSources.call({}),[]);
+  assert.deepEqual(await f.sourceControl.listSources.call({}),[]);
   assert.doesNotThrow(()=>f.captureOwner.port.assertRepositories.call({}));
   assert.deepEqual(Object.keys(f.captureOwner.port.sources).sort(),['getItem','getSource','history','listItems','listSources','register']);
 });
