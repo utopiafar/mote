@@ -128,6 +128,14 @@ export class PgDatabase extends PgExecutor {
     return frame ? frame.enqueue(() => execute<T>(frame.client, sql, params)) : execute<T>(this.pool, sql, params);
   }
 
+  /** Dispatch only when the surrounding unit of work is durable. */
+  afterCommit(hook: () => void): void {
+    const frame = this.context.getStore();
+    if (!frame) return hook();
+    frame.assertActive();
+    frame.hooks.push(hook);
+  }
+
   private async invoke<T>(frame: Frame, fn: (tx: PgTransaction) => Promise<T>) {
     const tx = new PgTransaction(() => {
       frame.assertActive();
