@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import Fastify from 'fastify';
+import Fastify,{type FastifyInstance,type FastifyRequest} from 'fastify';
 import {FILE_PART_BYTES,type FileRevision} from '@mote/shared';
 import {EvidenceStore as Store,StoreError,sha256} from '../src/evidence-store.js';
 import {SourceStore} from '../src/sources.js';
@@ -20,6 +20,14 @@ import {fileOriginalRawRef} from '../src/file-raw-reader.js';
 import {createFilesSource,PlaybackGrants} from '../src/plugins/files-source.js';
 
 const sourceId='generated-phone';
+function observePlayback(app:FastifyInstance){
+  const checks:boolean[]=[];
+  let authorize:(req:FastifyRequest)=>Promise<boolean>=async()=>false;
+  app.addHook('onRequest',async req=>{
+    if(req.routeOptions.url==='/api/files/:id/content')checks.push(await authorize(req));
+  });
+  return {checks,set:(value:typeof authorize)=>{authorize=value;}};
+}
 async function fixture(t:any,options:{sweepIntervalMs?:number;clock?:()=>number}={}){
   const directory=mkdtempSync(join(tmpdir(),'mote-files-source-'));
   const store=await openTestStore(directory,{}),sources=new SourceStore(store);
@@ -38,9 +46,9 @@ function manifest(bytes:Buffer,revision='v1'):FileRevision {
 }
 function routes(fixture:{store:Store;sources:SourceStore;source:ReturnType<typeof createFilesSource>;allowed:{value:boolean}}){
   const app=Fastify(),files=fixture.source.assemblyForRoutes().files,ingress=new IngressService(fixture.store,fixture.sources,files);
-  const authorize=(_req:unknown,_source:string)=>{if(!fixture.allowed.value)throw new StoreError('Source is not authorized',403);};
+  const authorize=async(_req:unknown,_source:string)=>{if(!fixture.allowed.value)throw new StoreError('Source is not authorized',403);};
   const playback=fixture.source.assemblyForRoutes().playback;
-  const verify=registerFileRoutes(app,files,{} as FileProcessing,ingress,authorize as any,()=>undefined,{evidence:()=>[{}]} as any,undefined,async(_id:string,task:()=>unknown)=>task(),async(_ids:readonly string[],task:()=>unknown)=>task(),playback);
+  const verify=registerFileRoutes(app,files,{} as FileProcessing,ingress,authorize,()=>undefined,{evidence:async()=>[{}]} as any,undefined,async(_id,task)=>task(),async(_ids,task)=>task(),playback);
   return {app,verify};
 }
 
@@ -164,31 +172,31 @@ test('HTTP playback cookie is scoped to the issuing file and stops verifying aft
 test('files-source route contribution keeps ranged original reads and source authorization, and rejects traffic after quiesce',async t=>{
   const f=await fixture(t);await f.source.prepare();f.source.start();
   const app=Fastify();t.after(()=>app.close());
-  let playback:(req:unknown)=>boolean|Promise<boolean>=()=>false;
+  const playback=observePlayback(app);
   const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('0123456789'),input=manifest(bytes);
   const upload=await files.begin(input,()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
   f.source.routes(app,{
     processing:{} as FileProcessing,
     ingress:new IngressService(f.store,f.sources,files),
-    authorize:(_req,sourceId)=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);},
+    authorize:async(_req,sourceId)=>{if(!f.allowed.value)throw new StoreError('Source is not authorized',403);},
     device:()=>undefined,
-    evidence:{evidence:()=>[{}]} as any,
-    withOwnerIntent:async(_id:string,task:()=>unknown)=>task(),
-    withOwnerBatch:async(_ids:readonly string[],task:()=>unknown)=>task(),
-    setPlaybackAuthorization:value=>{playback=value;},
+    evidence:{evidence:async()=>[{}]} as any,
+    withOwnerIntent:async(_id,task)=>task(),
+    withOwnerBatch:async(_ids,task)=>task(),
+    setPlaybackAuthorization:playback.set,
   });
   await app.ready();
   const issued=await app.inject({method:'POST',url:`/api/files/${ack.id}/playback`,payload:{}});
   assert.equal(issued.statusCode,200,issued.body);
   const cookie=String(issued.headers['set-cookie']).split(';')[0];
-  assert.equal(await playback({routeOptions:{url:'/api/files/:id/content'},method:'GET',params:{id:ack.id},headers:{cookie}}),true);
   const content=await app.inject({url:`/api/files/${ack.id}/content`,headers:{cookie,range:'bytes=2-5'}});
+  assert.deepEqual(playback.checks,[true]);
   assert.equal(content.statusCode,206);assert.equal(content.body,'2345');
   assert.equal((await app.inject({url:`/api/files/${ack.id}/content`,headers:{cookie,range:'bytes=99-100'}})).statusCode,416);
   f.allowed.value=false;
   assert.equal((await app.inject({url:`/api/files/${ack.id}`,headers:{cookie}})).statusCode,403);
   f.allowed.value=true;
-  f.source.quiesce('test');
+  await f.source.quiesce('disabled');
   assert.equal((await app.inject({url:'/api/files',headers:{cookie}})).statusCode,503);
 });
 
@@ -202,12 +210,12 @@ test('a new files-source activation on the same profile reads the previously wri
   };
   const first=await open();
   let second:Awaited<ReturnType<typeof open>>|undefined,secondSource:ReturnType<typeof createFilesSource>|undefined;
-  t.after(async()=>{await secondSource?.close();await first.store.close();second?.store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await secondSource?.close();await first.store.close();await second?.store.close();rmSync(directory,{recursive:true,force:true});});
   const firstSource=createFilesSource({store:first.store,sources:first.sources,archivedFiles:new ArchivedFileStore(first.store),registerRoutes:registerFileRoutes,rawAccess:access},{sweepIntervalMs:0});
   await firstSource.prepare();firstSource.start();
   const bytes=Buffer.from('Generated restart bytes'),input=manifest(bytes),files=firstSource.assemblyForRoutes().files;
   const upload=await files.begin(input,()=>{});await files.part(upload.uploadId,0,bytes,()=>{});const ack=await files.commit(upload.uploadId,()=>{});
-  await firstSource.stop();
+  await firstSource.stop('shutdown');
   second=await open();secondSource=createFilesSource({store:second.store,sources:second.sources,archivedFiles:new ArchivedFileStore(second.store),registerRoutes:registerFileRoutes,rawAccess:access},{sweepIntervalMs:0});
   await secondSource.prepare();secondSource.start();
   assert.deepEqual(Buffer.concat(await Array.fromAsync(secondSource.assemblyForRoutes().files.bytes(ack.id))),bytes);
@@ -229,20 +237,32 @@ test('import upload transport refuses a late final after its owner closes withou
 test('mote.files feature registration never closes the plugin-owned FileStore and retires its bypass on scope stop',async t=>{
   const f=await fixture(t);await f.source.prepare();f.source.start();
   const app=Fastify(),scope=new FeatureScope();t.after(async()=>{await app.close();});
-  let playback:(req:unknown)=>boolean|Promise<boolean>=()=>true;
+  const playback=observePlayback(app);
   filesFeature({
     processing:{prepare(){},close(){}} as any,ingress:{} as any,
-    sourceOwner:()=>{},credential:()=>undefined,evidenceReader:{evidence:()=>[{}]} as any,
-    diagnostics:{} as any,withMediaOwnerIntent:async(_id:string,task:()=>unknown)=>task(),
-    withMediaOwnerBatch:async(_ids:readonly string[],task:()=>unknown)=>task(),
-    setPlaybackAuthorization:(value:(req:unknown)=>boolean)=>{playback=value;},
+    sourceOwner:async()=>{},credential:()=>undefined,evidenceReader:{evidence:async()=>[{}]} as any,
+    diagnostics:{} as any,withMediaOwnerIntent:async(_id,task)=>task(),
+    withMediaOwnerBatch:async(_ids,task)=>task(),
+    setPlaybackAuthorization:playback.set,
     filesSource:f.source,
   }).mount(app,scope);
   await app.ready();
+  const files=f.source.assemblyForRoutes().files,initial=Buffer.from('Generated before feature dispose');
+  const input=manifest(initial);
+  const seed=await files.begin({...input,item:{...input.item,externalId:'content://generated/seed.wav'}},()=>{});
+  await files.part(seed.uploadId,0,initial,()=>{});
+  const ack=await files.commit(seed.uploadId,()=>{});
+  const issued=await app.inject({method:'POST',url:'/api/files/'+ack.id+'/playback',payload:{}});
+  assert.equal(issued.statusCode,200,issued.body);
+  const cookie=String(issued.headers['set-cookie']).split(';')[0];
+  const read=()=>app.inject({url:'/api/files/'+ack.id+'/content',headers:{cookie}});
+  assert.equal((await read()).body,initial.toString());
+  assert.deepEqual(playback.checks,[true]);
   await scope.close();
-  const request={routeOptions:{url:'/api/files/:id/content'},method:'GET',params:{id:'00000000-0000-4000-8000-000000000000'},headers:{}};
-  assert.equal(await playback(request),false,'feature retire must revoke its playback bypass');
-  const files=f.source.assemblyForRoutes().files,bytes=Buffer.from('Generated after feature dispose'),upload=await files.begin(manifest(bytes),()=>{});
+  await read();
+  await app.inject({url:'/api/files/00000000-0000-4000-8000-000000000000/content'});
+  assert.deepEqual(playback.checks,[true,false,false],'feature retire must revoke its playback bypass even for an issued token');
+  const bytes=Buffer.from('Generated after feature dispose'),upload=await files.begin(manifest(bytes),()=>{});
   assert.ok(upload.uploadId,'a feature scope must not close the plugin-owned FileStore');
   await files.part(upload.uploadId,0,bytes,()=>{});
   await files.commit(upload.uploadId,()=>{});

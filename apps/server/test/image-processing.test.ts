@@ -166,7 +166,7 @@ test('file maintenance reacquires a released snapshot image before running its e
  assert.equal((await f.files.detail(id)).job.state,'succeeded');assert.equal(await f.store.db.get("SELECT 1 FROM file_control_state WHERE kind='file_snapshot_input' AND item_id=$1", [id]),undefined);
  const {default:Fastify}=await import('fastify'),{registerFileRoutes}=await import('../src/file-routes.js'),app=Fastify();t.after(()=>app.close());
  const reader=new EvidenceReader(f.store,f.sources,f.files,undefined,undefined,f.materials);
- registerFileRoutes(app,f.files,f.processing,{} as any,()=>{},()=>undefined,reader,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
+ registerFileRoutes(app,f.files,f.processing,{} as any,async()=>{},()=>undefined,reader,undefined,async(_id,task)=>task(),async(_ids,task)=>task());
  const before=f.calls(),requestPreview=()=>app.inject({method:'POST',url:'/api/file-processing/preview',payload:{revision:f.processing.view().revision,scope:{kind:'selection',sourceIds:['generated-maintenance-image']}}});
  const stale=await requestPreview();assert.equal(stale.statusCode,200,stale.body);assert.equal(stale.json().items[0].understandingEnabled,true);
  await f.images.configure({...f.images.settings(),understandingEnabled:false});
