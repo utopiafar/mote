@@ -659,7 +659,18 @@ export class FileProcessing {
       else await db.run("DELETE FROM file_control_state WHERE id=$1 AND kind='file_diarization_override'",[`fdo:${id}`]);
       this.configurationCache.clear();
     }
-    if(confirmUnknown)tx.afterCommit(()=>{for(const row of waits){const cur=this.processorWaitMap.get(row.resource_key);if(cur?.token===row.token)this.processorWaitMap.delete(row.resource_key);}});
+    if(confirmUnknown&&waits.length){
+      // A restored wait is keyed by request ID, a live one by resource.
+      // Consume the acknowledged receipts atomically with the replacement job.
+      for(const {token} of waits){
+        const call=await this.mediaCalls.get(token);
+        if(call?.state==='issued'){
+          await this.mediaCalls.cleanup(token);
+          if(call.supported===0)await this.mediaCalls.erased(token);
+        }
+      }
+      tx.afterCommit(()=>{for(const row of waits)this.deleteProcessorWaitByToken(row.token);});
+    }
     await db.run("DELETE FROM file_control_state WHERE id=$1 AND kind='file_semantic_withdrawal'",[`fsw:${id}`]);
     if(stage==='summary'){
       await db.run("UPDATE pipeline_work_queue SET content_text='waiting',metadata_json=metadata_json||jsonb_build_object('available_at',0,'error',null),updated_at=$1 WHERE id=$2 AND kind='file_job'",[new Date().toISOString(),fileJobId(id)]);
