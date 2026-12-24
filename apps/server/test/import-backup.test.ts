@@ -1,5 +1,5 @@
-import {ManagedPostgresRuntime} from '../src/pg-runtime.js';
-import {testDatabaseUrl,dumpTestStore,restoreTestStore,openTestStore} from './helpers/pg-test-harness.js';
+import {databaseDump,interruptFileProcessing,fileRetryDeadline,seedLegacyVault,setAssetFormat,dumpOldEpoch} from './fixtures/offline-vault.js';
+import {dumpTestStore,restoreTestStore,openTestStore} from './helpers/pg-test-harness.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
@@ -7,7 +7,6 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
-import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import {FILE_PART_BYTES} from '@mote/shared';
 import {EvidenceStore as Store,sha256} from '../src/evidence-store.js';
@@ -21,14 +20,6 @@ import {restoreProfile,verifiedBackup,repository} from '../../../scripts/profile
 const backupScript=fileURLToPath(new URL('../../../ops/backup.ts',import.meta.url));
 const takeBackup=(source:string,snapshot:string)=>execFileSync(process.execPath,[backupScript,'--data',source,'--out',snapshot],{stdio:'pipe'});
 
-// The CLI must emit one native database archive alongside the file tree.
-// Identify it by PostgreSQL's custom format instead of assuming its filename.
-function databaseDump(directory:string){
- const files=readdirSync(directory,{withFileTypes:true}).filter(f=>f.isFile()&&f.name!=='backup-manifest.json');
- assert.equal(files.length,1);
- assert.equal(readFileSync(join(directory,files[0].name)).subarray(0,5).toString(),'PGDMP');
- return files[0].name;
-}
 
 test('restored import rebases all paths and replays a partial import without losing new evidence IDs',async t=>{
  const root=realpathSync(mkdtempSync(join(tmpdir(),'mote-import-backup-'))),originalDirectory=join(root,'original'),snapshot=join(root,'snapshot'),target=join(root,'restored');
@@ -85,8 +76,7 @@ for(const backup of ['server','CLI'] as const)test(backup+' backup restores impo
  const session=await files.begin(revision,()=>{});for(let part=0;part<2;part++)await files.part(session.uploadId,part,bytes.subarray(part*FILE_PART_BYTES,(part+1)*FILE_PART_BYTES),()=>{});const ack=await files.commit(session.uploadId,()=>{});
  const partBase=join(files.objects,sha256(bytes));
  assert.deepEqual(readFileSync(join(partBase,'0.plain')),bytes.subarray(0,FILE_PART_BYTES));
- assert.equal((await original.db.run(`UPDATE pipeline_work_queue SET revision='running',content_text='running',
-   metadata_json=metadata_json||'{"attempts":2,"available_at":12345}'::jsonb WHERE kind='file_job' AND item_id=$1`,[ack.id])).changes,1);
+ await interruptFileProcessing(original,ack.id,12345);
  if(backup==='server'){
    await dumpTestStore(source,snapshot);
    restored=await restoreTestStore(snapshot,target);
@@ -105,7 +95,8 @@ for(const backup of ['server','CLI'] as const)test(backup+' backup restores impo
  cleanup.push(()=>restoredImports.stop());assert.equal((await restoredArchived.read(imported.files[0].id)).toString('utf8'),'Synthetic imported original');assert.equal((await restoredImports.get(imported.id)).status,'queued');
  assert.deepEqual(Buffer.concat(await Array.fromAsync(restoredFiles.bytes(ack.id))),bytes);assert.deepEqual(Buffer.concat(await Array.fromAsync(restoredFiles.bytes(ack.id,FILE_PART_BYTES-3,FILE_PART_BYTES+3))),bytes.subarray(FILE_PART_BYTES-3,FILE_PART_BYTES+4));
  const job=(await restoredFiles.detail(ack.id)).job;assert.equal(job.state,'waiting');assert.equal(job.summary_state,'waiting');assert.equal(job.attempts,2);
- assert.equal((await restored.db.get("SELECT (metadata_json->>'available_at')::bigint available_at FROM pipeline_work_queue WHERE kind='file_job' AND item_id=$1", [ack.id]))!.available_at,12345);assert.equal(readdirSync(restoredFiles.uploads).filter(name=>name.endsWith('.session.json')).length,0);
+ assert.equal(await fileRetryDeadline(restored,ack.id),12345);
+ assert.equal(readdirSync(restoredFiles.uploads).filter(name=>name.endsWith('.session.json')).length,0);
  assert.equal((await restoredFiles.detail(ack.id)).hasOriginal,true);assert.equal((await restoredSources.history('backup-phone',revision.item.externalId)).length,1);
 });
 
@@ -147,8 +138,7 @@ test('backup rejects an old or unmarked vault without adopting its schema or lea
  const root=realpathSync(mkdtempSync(join(tmpdir(),'mote-backup-epoch-')));t.after(()=>rmSync(root,{recursive:true,force:true}));
  for(const epoch of [undefined,'2']){
   const source=join(root,epoch??'unmarked'),snapshot=join(root,'snapshot-'+(epoch??'unmarked'));mkdirSync(source);
-  const db=new DatabaseSync(join(source,'mote.sqlite'));db.exec('CREATE TABLE captures(id TEXT PRIMARY KEY,json TEXT)');db.prepare('INSERT INTO captures VALUES(?,?)').run('generated-retained','generated original');
-  if(epoch!==undefined){db.exec('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)');db.prepare('INSERT INTO settings VALUES(?,?)').run('backend_epoch',epoch);}db.close();
+  seedLegacyVault(source,epoch);
   const before=readFileSync(join(source,'mote.sqlite'));assert.throws(()=>takeBackup(source,snapshot),/Unsupported Mote vault epoch/);assert.equal(existsSync(snapshot),false);assert.deepEqual(readFileSync(join(source,'mote.sqlite')),before);
  }
 });
@@ -159,13 +149,11 @@ test('Epoch 8 backup rejects retired asset formats and does not adopt bare chunk
  const bytes=Buffer.from('Generated canonical asset'),file=await archived.put({name:'generated.txt',bytes}),part=join(store.assets.directory,file.hash,'0.plain');
  await store.close();
  for(const format of ['image-legacy','archive-legacy']){
-  const edit=await Store.open(source,{databaseUrl:'',maintenance:true});
-  try{assert.equal((await edit.db.run('UPDATE assets SET format=$1 WHERE hash=$2',[format,file.hash])).changes,1);}finally{await edit.close();}
+  await setAssetFormat(source,file.hash,format);
   const snapshot=join(root,format);
   assert.throws(()=>takeBackup(source,snapshot),/Invalid asset format/);assert.equal(existsSync(snapshot),false);assert.deepEqual(readFileSync(part),bytes);
  }
- const edit=await Store.open(source,{databaseUrl:'',maintenance:true});
- try{assert.equal((await edit.db.run("UPDATE assets SET format='chunks' WHERE hash=$1",[file.hash])).changes,1);}finally{await edit.close();}
+ await setAssetFormat(source,file.hash,'chunks');
  renameSync(part,join(store.assets.directory,file.hash,'0'));const snapshot=join(root,'bare');
  assert.throws(()=>takeBackup(source,snapshot),/referenced content is missing/);assert.equal(existsSync(snapshot),false);assert.deepEqual(readFileSync(join(store.assets.directory,file.hash,'0')),bytes);
 });
@@ -192,10 +180,8 @@ test('backup rejects retired source archive manifests and restores reject a miss
  writeFileSync(join(snapshot,'backup-manifest.json'),JSON.stringify({...manifest,storageEpoch:6}));
  await assert.rejects(restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:oldTarget,processFile:join(root,'none')},snapshot),/Unsupported backup storage epoch/);
  assert.deepEqual(readdirSync(oldTarget),[]);
- const dump=databaseDump(snapshot),other=join(root,'other-data'),old=await openTestStore(other);
- try{assert.equal((await old.db.run("UPDATE runtime_state SET value='2' WHERE key='backend_epoch'")).changes,1);}finally{await old.close();}
- const pg=new ManagedPostgresRuntime({dataDir:other,databaseUrl:await testDatabaseUrl(other)});
- await pg.dumpDatabase(join(snapshot,dump));
+ const dump=databaseDump(snapshot);
+ await dumpOldEpoch(join(root,'other-data'),join(snapshot,dump));
  writeFileSync(join(snapshot,'backup-manifest.json'),JSON.stringify({...manifest,checksums:{...manifest.checksums,[dump]:sha256(readFileSync(join(snapshot,dump)))}}));
  const target=join(root,'untouched');mkdirSync(target);await assert.rejects(restoreProfile({meta:{runtime:'native',release:repository},env:{},dataDir:target,processFile:join(root,'none')},snapshot),/Unsupported backup database epoch/);assert.equal(existsSync(join(target,'mote.sqlite')),false);
 });

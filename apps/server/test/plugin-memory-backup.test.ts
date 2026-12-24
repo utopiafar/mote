@@ -1,4 +1,4 @@
-import {insertMemoryRow} from '../src/memory-storage-schema.js';
+import {seedPublishedMemory} from './fixtures/generated-history.js';
 import {dumpTestStore,restoreTestStore,openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginControl} from './fixtures/plugin-storage.js';
 import test from 'node:test';
@@ -51,8 +51,7 @@ for(const backup of ['server','CLI'] as const)test('stopped-host '+backup+' back
  const originalId=randomUUID(),at='2026-10-12T00:00:00Z';
  await store.ingest({id:originalId,deviceId:'generated-device',deviceName:'Generated',platform:'import',source:'message',capturedAt:at,durationMs:0,appId:'generated',appName:'Generated',ocrText:'Generated original telescope preference',privacy:{excluded:false,redacted:false,mode:'none'}});
  const saved:Memory=memorySchema.parse({id:randomUUID(),version:2,title:'Corrected generated telescope',statement:'The fixture uses an amber telescope.',uncertainty:'Generated only',status:'published',domain:'personal',tier:'episode',kind:'episodic',createdAt:at,evidenceIds:[originalId],evidence:[],model:'fixture',runId:'fixture',fingerprint:hash('generated-correction'),admission:{layer:'memory',reason:'Generated fixture',scope:'Generated only',attribution:'observed'}});
- await insertMemoryRow(store.db,saved.id,at,saved);
- await store.db.run("INSERT INTO evidence_links(owner_type,owner_id,target_type,target_id,role,metadata_json,created_at) VALUES('memory',$1,'item',$2,'evidence','{}',now())", [saved.id,originalId]);
+ await seedPublishedMemory(store,saved);
  await store.invalidateMemoryEvidence(originalId);
  const projected=await memories.get(saved.id);
  assert.equal(projected.status,'stale');assert.ok(projected.updatedAt);assert.equal(projected.version,saved.version);
