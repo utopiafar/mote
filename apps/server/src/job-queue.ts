@@ -742,13 +742,22 @@ export class JobQueue {
     return reject('failed','retry_budget_exhausted');
    }
    if(signal.aborted||this.stopping||this.quiescing)return;
-   const claimed=await tx.get<Row>(`UPDATE jobs e SET state='running',attempts=attempts+1,fence=$2,
-     lease_until=$3,error=NULL,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
-     AND available_at<=$4 AND ${dependenciesSatisfied} RETURNING *`,[row.id,fence,claimedAt+LEASE_MS,claimedAt,lane,keys]);
-   if(!claimed)return;
-   await publishStepOperationChanges(db,row.id);
-   await this.project(row.id);
-   return {step:view(claimed),policy,priorRecoveryDeadline,keys};
+   // Keep the candidate locked while undoing a failed claim and projection.
+   // A disk-full error aborts the savepoint before we can publish a block.
+   try{
+    return await db.transaction(async grantTx=>{
+     const claimed=await grantTx.get<Row>(`UPDATE jobs e SET state='running',attempts=attempts+1,fence=$2,
+       lease_until=$3,error=NULL,updated_at=$4,lane=$5,resource_keys=$6 WHERE id=$1 AND active AND state='waiting'
+       AND available_at<=$4 AND ${dependenciesSatisfied} RETURNING *`,[row.id,fence,claimedAt+LEASE_MS,claimedAt,lane,keys]);
+     if(!claimed)return;
+     await publishStepOperationChanges(db,row.id);
+     await this.project(row.id);
+     return {step:view(claimed),policy,priorRecoveryDeadline,keys};
+    });
+   }catch(error){
+    if(error instanceof StoreError&&error.statusCode===507)return reject('blocked','storage_full');
+    throw error;
+   }
   });
   if(!claim)return;
   const {step,policy,priorRecoveryDeadline,keys}=claim,timeout=policy.timeoutMs;

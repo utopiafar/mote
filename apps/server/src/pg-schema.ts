@@ -430,6 +430,7 @@ const execution = `
   CREATE UNIQUE INDEX IF NOT EXISTS jobs_queue_seq ON jobs(queue_seq);
   CREATE INDEX IF NOT EXISTS jobs_claim ON jobs (pool, available_at, priority DESC, created_at, id)
     WHERE state = 'waiting' AND active;
+  CREATE INDEX IF NOT EXISTS jobs_waiting_deps ON jobs (id) WHERE active AND state='waiting' AND depends_on!='[]';
   CREATE INDEX IF NOT EXISTS jobs_lease ON jobs (lease_until, id) WHERE state = 'running';
   CREATE INDEX IF NOT EXISTS jobs_operation ON jobs (operation_id, active, created_at);
   CREATE INDEX IF NOT EXISTS jobs_subject ON jobs (subject_item_id) WHERE subject_item_id IS NOT NULL;
