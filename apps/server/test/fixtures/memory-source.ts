@@ -13,7 +13,7 @@ export function memorySource(sources:SourceStore){
  const admission:MemoryPipelineOptions['admission']={
   materialInput:(ref,required)=>materials.input(ref,required),
   materialAllowedForMemory:(ref,_profile,required,ready)=>reader.materialAllowedForMemory(ref,undefined,required,ready),
-  materialRequirements:()=>['source-body'],
+  materialRequirements:async ref=>(await materials.get(ref))?.kind==='mote.coding-session'?['material']:['source-body'],
  };
  return {memories:openEvidenceMemoryRecords(store,materials),admission};
 }
