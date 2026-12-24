@@ -1,3 +1,4 @@
+import {invalidateTaskEvidenceDb} from './task-evidence.js';
 import {retireCommitmentEvents} from './assistant-commitment-storage.js';
 import {retireCardEvidence} from './assistant-card-storage.js';
 import {recordMemoryOperationChange} from './memory-storage-schema.js';
@@ -103,14 +104,10 @@ export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],d
 export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],deleted=false){
   if(!ids.length)return;
   await db.transaction(async tx=>{
-    const rows=await tx.all<{owner_type:string;owner_id:string;role:string}>(`SELECT owner_type,owner_id,role FROM evidence_links
-      WHERE target_type='item' AND target_id=ANY($1) AND owner_type IN ('task','assistant_card','assistant_commitment_event')`,[ids]);
-    const owners=(kind:string)=>rows.filter(r=>r.owner_type===kind).map(r=>r.owner_id);
+    await invalidateTaskEvidenceDb(db,ids,deleted);
     await retireCommitmentEvents(db,ids,[],deleted);
     await retireCardEvidence(db,ids,[],deleted);
     if(deleted){
-      await tx.run(`UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,
-        updated_at=now() WHERE id=ANY($1)`,[owners('task')]);
       await tx.run("DELETE FROM evidence_links WHERE (owner_type='memory' AND owner_id=ANY($1)) OR (target_type='item' AND target_id=ANY($1))",[ids]);
       await removeReleaseFingerprints(tx,ids);
       await recordMemoryOperationChange(db,ids);
