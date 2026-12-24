@@ -995,7 +995,7 @@ test('mote_sources budgets the complete directory page and resumes by source ID 
   const template=(await sources.listSources())[0];
   const all=Array.from({length:90},(_,i)=>({...template,id:'fixture:'+String(i).padStart(3,'0'),name:'多语言😀'.repeat(35)+i}));
   let visible=all.slice().reverse();
-  context.read.sources.listSources=()=>visible;
+  context.read.sources.listSources=async()=>visible;
   const connector=registerMcp(app,context);t.after(async()=>{await connector.close();await app.close();});
   const call=async(args:Record<string,unknown>,token=readToken)=>{
     const response=await app.inject({method:'POST',url:'/mcp',headers:{authorization:'Bearer '+token,accept:'application/json, text/event-stream'},

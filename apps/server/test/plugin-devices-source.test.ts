@@ -62,12 +62,12 @@ async function fixture(t:TestContext,options:{releaseOnRequest?:boolean;releaseA
   });
   app.addHook('onResponse',async request=>{const pin=pins.get(request);if(pin)platform.releaseRequest(pin);});
   intake.routes(app,{request:request=>pins.get(request)});
-  t.after(async()=>{await app.close();await intake.close();await platform.close();await vault.close();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
+  t.after(async()=>{await app.close();await intake.close();await platform.close();await vault.close();reader.dispose();await files.close();await store.close();rmSync(directory,{recursive:true,force:true});});
   await sources.register({id:'generated-source',name:'Generated source',kind:'custom',deviceId:'generated-phone',platform:'android',enabled:true,retention:'archive'});
   const post=(url:string,token:string,payload:unknown)=>app.inject({method:'POST',url,headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},payload:JSON.stringify(payload)});
   const get=(url:string,headers:Record<string,string>={authorization:`Bearer ${ownerToken}`})=>app.inject({url,headers});
   const upload=async(sourceId:string,name:string,bytes:Buffer)=>{const pending=await files.begin({sourceId,item:{externalId:name,revision:'1',observedAt:new Date().toISOString(),title:name,kind:'file',layer:'original',text:'',mimeType:'text/plain',deleted:false},sizeBytes:bytes.length,sha256:sha256(bytes)},()=>{});await files.part(pending.uploadId,0,bytes,()=>{});return (await files.commit(pending.uploadId,()=>{})).id;};
-  return {store,sources,files,platform,intake,app,calls,post,get,upload,beat,capture};
+  return {store,sources,files,reader,platform,intake,app,calls,post,get,upload,beat,capture};
 }
 
 test('owner and collector heartbeats write only the admitted device and stay listable',async t=>{

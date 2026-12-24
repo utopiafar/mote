@@ -177,7 +177,7 @@ test('adapter close joins a pending hot install and its late cleanup',async t=>{
   let resolveCreate!:()=>void,enteredCreate!:()=>void,releaseLate!:()=>void;
   const held=new Promise<void>(resolve=>{resolveCreate=resolve;}),entered=new Promise<void>(resolve=>{enteredCreate=resolve;}),lateClose=new Promise<void>(resolve=>{releaseLate=resolve;});
   let initialized=0,closed=0;
-  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-late',sourceKinds:[{kind:'generated.hot-late',capabilities}],create:async()=>{enteredCreate();await held;return {init:()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
+  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-late',sourceKinds:[{kind:'generated.hot-late',capabilities}],create:async()=>{enteredCreate();await held;return {init:async()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
   const adapter=createConnectorHostAdapter({manifests:[manifest('generated-hot-late-ok',{statusKey:'ok'})],context:f.context,dispatcher:f.dispatcher,statusScope:statusScope.scope,
     scopeFor:m=>{const scope=instanceScope(m.id);scopes.push(scope);return scope;}});
   t.after(async()=>{releaseLate();resolveCreate();for(const scope of scopes)await scope.close().catch(()=>{});});
@@ -196,7 +196,7 @@ test('stop during a pending hot install prevents late activation',async t=>{
   let resolveCreate!:()=>void,enteredCreate!:()=>void;
   const held=new Promise<void>(resolve=>{resolveCreate=resolve;}),entered=new Promise<void>(resolve=>{enteredCreate=resolve;});
   let initialized=0;
-  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-stop',sourceKinds:[{kind:'generated.hot-stop',capabilities}],create:async()=>{enteredCreate();await held;return {init:()=>{initialized++;},close:()=>{}};}};
+  const late:ConnectorManifest={apiVersion:1,id:'generated-hot-stop',sourceKinds:[{kind:'generated.hot-stop',capabilities}],create:async()=>{enteredCreate();await held;return {init:async()=>{initialized++;},close:()=>{}};}};
   const adapter=createConnectorHostAdapter({manifests:[manifest('generated-hot-stop-ok',{statusKey:'ok'})],context:f.context,dispatcher:f.dispatcher,statusScope:statusScope.scope,
     scopeFor:m=>{const scope=instanceScope(m.id);scopes.push(scope);return scope;}});
   t.after(async()=>{resolveCreate();for(const scope of scopes)await scope.close().catch(()=>{});});
@@ -484,7 +484,7 @@ test('close during a pending connector create disposes the late instance without
   let resolveCreate!:()=>void,enteredCreate!:()=>void,releaseLate!:()=>void;
   const held=new Promise<void>(resolve=>{resolveCreate=resolve;}),entered=new Promise<void>(resolve=>{enteredCreate=resolve;}),lateClose=new Promise<void>(resolve=>{releaseLate=resolve;});
   let initialized=0,closed=0;
-  const late:ConnectorManifest={apiVersion:1,id:'generated-late',sourceKinds:[{kind:'generated.late',capabilities}],create:async()=>{enteredCreate();await held;return {init:()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
+  const late:ConnectorManifest={apiVersion:1,id:'generated-late',sourceKinds:[{kind:'generated.late',capabilities}],create:async()=>{enteredCreate();await held;return {init:async()=>{initialized++;},close:()=>{closed++;return lateClose;}};}};
   const adapter=createConnectorHostAdapter({manifests:[late],context:f.context,dispatcher:f.dispatcher,statusScope:statusScope.scope,
     scopeFor:m=>{const scope=instanceScope(m.id);scopes.push(scope);return scope;}});
   t.after(async()=>{releaseLate();resolveCreate();for(const scope of scopes)await scope.close().catch(()=>{});});

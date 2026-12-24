@@ -179,7 +179,7 @@ test('P2-02 bundled insight plugins run as real Cordis fibers with atomic route/
     {
       backgroundWorker: false,
       agent: fakeAgent as unknown as import('../src/host.js').QueryAgent,
-      createModelAgent: () => fakeAgent as unknown as import('../src/host.js').QueryAgent,
+      createModelAgent: async () => fakeAgent as unknown as import('../src/host.js').QueryAgent,
     },
   );
   await node.app.ready();

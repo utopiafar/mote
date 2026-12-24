@@ -29,7 +29,7 @@ function dependencies(f:Awaited<ReturnType<typeof fixture>>):ActivityServicesDep
 function viewDependencies(f:Awaited<ReturnType<typeof fixture>>):AgentViewRouteDependencies{return {
   archiveReader:{} as unknown as ContextReader,
   diagnostics:f.diagnostics,
-  evidenceReader:{artifact:()=>undefined},
+  evidenceReader:{artifact:async()=>undefined},
 };}
 
 test('stop, restart and close gate Activity routes cleanly without mounting retired automatic-activity endpoints',async t=>{

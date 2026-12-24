@@ -141,7 +141,7 @@ test('Mac and Kotlin publisher payloads keep installed, available, authorized an
 
  const providerCapability=calendarPluginCapabilitySchema.parse({id:'calendar.manage',version:1,inputSchema:'calendar.event.v1',outputSchema:'calendar.receipt.v1',operations:['calendar.create','calendar.update','calendar.cancel','calendar.complete'],executionLocation:'device',risk:'calendar-write',constraints:{writableCalendar:true,completeEvent:true,currentEvidence:true,unexpiredCreatesAndUpdates:true,noParticipants:true,existingMoteEventsOnly:true,sameDeviceCalendar:true,completionInMoteOnly:true}});
  const provider=()=>({identity:{packageId:'generated.calendar',releaseDigest:'a'.repeat(64),instanceId:'generated-instance',instanceRevision:1,capabilityDigest:sha256(JSON.stringify(providerCapability))},name:'Generated calendar',capability:providerCapability});
- f.pluginCenter.actionProviders=()=>[provider()];
+ f.pluginCenter.actionProviders=async()=>[provider()];
  current=await projection();assert.equal(current.installed,true);assert.equal(current.available,true);assert.equal(current.authorized,false);assert.equal(current.waitingDevice,false);
 
  const target=(await inventory()).declarations.find((value:any)=>value.deviceId==='generated-phone');
