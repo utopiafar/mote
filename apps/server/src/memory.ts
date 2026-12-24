@@ -9,7 +9,7 @@ import {PgParams,lockEvidence,substringPattern} from './pg-evidence.js';
 import {z} from 'zod';
 import {ASSISTANT_REVISION,IDEAS_BASE_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import {validateInlineCitations,SOURCE_TIME_INSTRUCTIONS,skillCatalog,type QueryInput} from '@mote/agent';
-import {fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
+import {attributionContextSchema,fileEvidenceSchema,sourceContentTime,noteCapture,ProviderFailure,type CaptureRecord,type QueryResult} from '@mote/shared';
 import {hasMeaningfulAttribution} from '@mote/shared/fingerprints';
 import {EvidenceStore as Store,StoreError,sha256} from './evidence-store.js';
 import {prepareMaterialEvidenceUriLookup,type MaterialStore} from './materials.js';
@@ -72,7 +72,8 @@ export function memoryEvidenceFingerprint(record:MemoryRecord):string {
   // A processing container can change while the exact versioned chunk remains identical.
   // Dynamic read-time ambient context lives outside AttributionContext and never enters fingerprints.
   const file=record.fileEvidence&&typeof record.fileEvidence==='object'?Object.fromEntries(Object.entries(record.fileEvidence).filter(([key])=>key!=='artifactId')):record.fileEvidence;
-  return sha256(JSON.stringify([record.id,record.ocrText,record.capturedAt,record.provenance??null,record.metadata??null,...(file?[file]:[]),...(record.attributionContext&&hasMeaningfulAttribution(record.attributionContext)?[record.attributionContext]:[])]));
+  // JSONB key order differs from the recorded proof. Hash the same attribution schema on both paths.
+  return sha256(JSON.stringify([record.id,record.ocrText,record.capturedAt,record.provenance??null,record.metadata??null,...(file?[file]:[]),...(record.attributionContext&&hasMeaningfulAttribution(record.attributionContext)?[attributionContextSchema.parse(record.attributionContext)]:[])]));
 }
 function reference(record:MemoryRecord,span?:{offset?:number;length?:number;quote?:string;image?:MemoryEvidence['image']}):MemoryEvidence {
   const p=record.provenance,d=p?.document;

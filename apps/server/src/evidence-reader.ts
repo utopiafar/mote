@@ -82,7 +82,7 @@ const attributionMetadata=(context:AttributionContext)=>JSON.stringify(attributi
 function sameNonSourceAttribution(current:AttributionContext|undefined,recorded:AttributionContext|undefined):boolean {
   const strip=(value:AttributionContext|undefined)=>{
     if(!value)return null;
-    const {ownerAccount:_,sourceDeclaration:__,sourceContexts:___,ownerRelation,basis,...rest}=value;
+    const {ownerAccount:_,sourceDeclaration:__,sourceContexts:___,ownerRelation,basis,...rest}=attributionContextSchema.parse(value);
     const materialOwned=basis==='owner_material'||Boolean(rest.correction)||Boolean(rest.materialDeclarations)||Boolean(rest.itemAnnotations?.length);
     return {...rest,...(materialOwned?{ownerRelation,basis}:{})};
   };
