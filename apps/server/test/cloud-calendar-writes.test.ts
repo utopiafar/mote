@@ -1,3 +1,4 @@
+import {openTestStore} from './helpers/pg-test-harness.js';
 import {testPluginControl} from './fixtures/plugin-storage.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,11 +35,11 @@ const ownerToken='generated-cloud-calendar-owner';
 const event={title:'Generated cloud appointment',start:'2099-09-18T15:00:00Z',end:'2099-09-18T16:00:00Z',timeZone:'UTC',allDay:false,location:'Generated room',description:'Generated description'};
 const text='Generated cloud calendar appointment is scheduled on 18 September 2099.';
 const command=(expectedRevision:number)=>({operationId:randomUUID(),expectedRevision});
-const until=async(check:()=>boolean,message:string)=>{const end=Date.now()+8000;while(!check()){assert.ok(Date.now()<end,message);await new Promise(resolve=>setTimeout(resolve,10));}};
+const until=async(check:()=>boolean|Promise<boolean>,message:string)=>{const end=Date.now()+8000;while(!await check()){assert.ok(Date.now()<end,message);await new Promise(resolve=>setTimeout(resolve,10));}};
 
 async function local(t:TestContext,prefix:string){
- const directory=await mkdtemp(join(tmpdir(),prefix)),store=new Store(join(directory,'vault')),sources=new SourceStore(store);
- t.after(async()=>{store.close();await rm(directory,{recursive:true,force:true});});
+ const directory=await mkdtemp(join(tmpdir(),prefix)),store=await openTestStore(join(directory,'vault')),sources=new SourceStore(store);
+ t.after(async()=>{await store.close();await rm(directory,{recursive:true,force:true});});
  return {directory,store,sources};
 }
 function context(directory:string,store:Store,sources:SourceStore):ConnectorContext{
@@ -121,7 +122,7 @@ async function larkFixture(t:TestContext){
  const connector=new LarkConnector(larkContext(ctx),runner);await connector.init();t.after(()=>connector.close());
  return {connector,state};
 }
-async function done(connector:LarkConnector){for(let n=0;n<500;n++){const status=connector.status();if(!status.job||!['running','waiting'].includes(status.job.state))return status;await new Promise(resolve=>setTimeout(resolve,5));}throw Error('Lark job did not finish');}
+async function done(connector:LarkConnector){for(let n=0;n<500;n++){const status=await connector.status();if(!status.job||!['running','waiting'].includes(status.job.state))return status;await new Promise(resolve=>setTimeout(resolve,5));}throw Error('Lark job did not finish');}
 
 test('Google write consent enables only selected calendars with a writable role',async t=>{
  const f=await googleFixture(t);
@@ -202,40 +203,40 @@ const centralCapability=centralCalendarPluginCapabilitySchema.parse({id:'calenda
 const provider=(packageId:string,calendarId:string):ActionPluginProvider=>({identity:{packageId,releaseDigest:'a'.repeat(64),instanceId:'generated-instance',instanceRevision:1,capabilityDigest:'b'.repeat(64)},name:'Generated cloud connector',capability:centralCapability,calendarId});
 
 test('a single calendar-scoped Central grant auto-dispatches only that calendar; ambiguous or revoked scopes stay pending until the owner confirms',async t=>{
- const directory=await mkdtemp(join(tmpdir(),'mote-cloud-host-')),store=new Store(join(directory,'vault')),sources=new SourceStore(store);
+ const directory=await mkdtemp(join(tmpdir(),'mote-cloud-host-')),store=await openTestStore(join(directory,'vault')),sources=new SourceStore(store);
  const files=new FileStore(store,sources),connections=new Connections(store,sources);await connections.init();
  const providers=[provider('mote.builtin.google-calendar','generated-calendar-a'),provider('mote.builtin.google-calendar','generated-calendar-b'),provider('mote.builtin.lark-calendar','generated-lark-calendar-a')];
  const calls:{target:any;request:any}[]=[];
  const capabilities=new ActionCapabilities(store,sources,connections,()=>providers);
- const actions=new Actions(store,files,async input=>({runId:randomUUID(),answer:JSON.stringify({actions:[{kind:'calendar.create',event,uncertainty:'',sameAs:null,evidence:[{id:input.evidenceIds![0],quote:text}]}]}),citations:[{id:input.evidenceIds![0],capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',excerpt:text}],trace:[]}),()=>true,{connectorTargets:()=>capabilities.centralConnectors(),messageSendAuthorized:()=>false});
- t.after(async()=>{await actions.close();await files.close();await connections.close();store.close();await rm(directory,{recursive:true,force:true});});
+ const actions=new Actions(store,files,async input=>({runId:randomUUID(),answer:JSON.stringify({actions:[{kind:'calendar.create',event,uncertainty:'',sameAs:null,evidence:[{id:input.evidenceIds![0],quote:text}]}]}),citations:[{id:input.evidenceIds![0],capturedAt:'2026-01-01T00:00:00Z',appName:'Generated',excerpt:text}],trace:[]}),()=>true,{connectorTargets:async ()=>await capabilities.centralConnectors(),messageSendAuthorized:()=>false});
+ t.after(async()=>{await actions.close();await files.close();await connections.close();await store.close();await rm(directory,{recursive:true,force:true});});
  const managed=new ManagedCalendar(store,actions,capabilities,connections,async({target,request})=>{calls.push({target,request});return {status:'succeeded',externalId:'generated-cloud-'+calls.length};});
- actions.configure({enabled:true,timeZone:'UTC',reviewDeviceIds:[]});
- sources.register({id:'generated-source',kind:'custom',name:'Generated source',deviceId:'generated-input',platform:'import'});
- const propose=async()=>{const record=await sources.upsert('generated-source',{externalId:randomUUID(),revision:'1',observedAt:'2026-01-01T00:00:00Z',text,title:'Generated original',kind:'message',layer:'original'});for(let n=0;n<20;n++){await actions.tick();const action=actions.list().find(item=>item.evidence.some(evidence=>evidence.id===record.id));if(action)return action;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('proposal not published');};
- const save=async(target:any)=>{const draft=capabilities.saveDraft({...command(0),id:randomUUID(),capability:{id:'calendar.manage',version:1},target,inputs:{sources:[{sourceId:'generated-source',kind:'custom',deviceId:'generated-input',platform:'import'}],existingArchived:true,futureInputs:true}});return capabilities.authorize({...command(0),id:randomUUID(),draftId:draft.id,draftRevision:draft.revision,plugin:providers.find(provider=>provider.calendarId===target.calendarId)!.identity,acknowledgeCalendarWrites:true});};
- const choice=(calendarId:string)=>capabilities.centralConnectors().find(item=>item.target.calendarId===calendarId)!;
+ await actions.configure({enabled:true,timeZone:'UTC',reviewDeviceIds:[]});
+ await sources.register({id:'generated-source',kind:'custom',name:'Generated source',deviceId:'generated-input',platform:'import'});
+ const propose=async()=>{const record=await sources.upsert('generated-source',{externalId:randomUUID(),revision:'1',observedAt:'2026-01-01T00:00:00Z',text,title:'Generated original',kind:'message',layer:'original'});for(let n=0;n<20;n++){await actions.tick();const action=(await actions.list()).find(item=>item.evidence.some(evidence=>evidence.id===record.id));if(action)return action;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('proposal not published');};
+ const save=async(target:any)=>{const draft=await capabilities.saveDraft({...command(0),id:randomUUID(),capability:{id:'calendar.manage',version:1},target,inputs:{sources:[{sourceId:'generated-source',kind:'custom',deviceId:'generated-input',platform:'import'}],existingArchived:true,futureInputs:true}});return await capabilities.authorize({...command(0),id:randomUUID(),draftId:draft.id,draftRevision:draft.revision,plugin:providers.find(provider=>provider.calendarId===target.calendarId)!.identity,acknowledgeCalendarWrites:true});};
+ const choice=async (calendarId:string)=>(await capabilities.centralConnectors()).find(item=>item.target.calendarId===calendarId)!;
 
- const first=await propose();await managed.tick();assert.equal(actions.get(first.id).status,'proposed','enabling or declaring a connector never writes');
- const grantA=await save(choice('generated-calendar-a').target);assert.equal(capabilities.available(grantA),true);
- await managed.tick();await until(()=>actions.get(first.id).status==='succeeded','calendar-scoped grant auto-dispatches');assert.equal((actions.get(first.id).target as any).calendarId,'generated-calendar-a');assert.equal(calls.length,1);assert.equal(calls[0].target.calendarId,'generated-calendar-a');
+ const first=await propose();await managed.tick();assert.equal((await actions.get(first.id)).status,'proposed','enabling or declaring a connector never writes');
+ const grantA=await save((await choice('generated-calendar-a')).target);assert.equal(await capabilities.available(grantA),true);
+ await managed.tick();await until(async ()=>(await actions.get(first.id)).status==='succeeded','calendar-scoped grant auto-dispatches');assert.equal(((await actions.get(first.id)).target as any).calendarId,'generated-calendar-a');assert.equal(calls.length,1);assert.equal(calls[0].target.calendarId,'generated-calendar-a');
 
- const grantB=await save(choice('generated-calendar-b').target);const second=await propose();await managed.tick();assert.equal(actions.get(second.id).status,'proposed','overlapping grants never choose a destination silently');
- const confirmed=actions.confirm(second.id,{version:second.version,event:second.event,target:choice('generated-calendar-b').target});assert.equal(confirmed.status,'approved');
- await managed.tick();await until(()=>actions.get(second.id).status==='succeeded','owner confirmation dispatches the explicit target');assert.equal(calls.at(-1).target.calendarId,'generated-calendar-b');
+ const grantB=await save((await choice('generated-calendar-b')).target);const second=await propose();await managed.tick();assert.equal((await actions.get(second.id)).status,'proposed','overlapping grants never choose a destination silently');
+ const confirmed=await actions.confirm(second.id,{version:second.version,event:second.event,target:(await choice('generated-calendar-b')).target});assert.equal(confirmed.status,'approved');
+ await managed.tick();await until(async ()=>(await actions.get(second.id)).status==='succeeded','owner confirmation dispatches the explicit target');assert.equal(calls.at(-1).target.calendarId,'generated-calendar-b');
 
- capabilities.revokeGrant(grantA.id,command(grantA.revision));capabilities.revokeGrant(grantB.id,command(grantB.revision));
- const third=await propose();await managed.tick();assert.equal(actions.get(third.id).status,'proposed','revoking the grants stops new automatic writes');
+ await capabilities.revokeGrant(grantA.id,command(grantA.revision));await capabilities.revokeGrant(grantB.id,command(grantB.revision));
+ const third=await propose();await managed.tick();assert.equal((await actions.get(third.id)).status,'proposed','revoking the grants stops new automatic writes');
  assert.equal(calls.length,2);
 });
 
 test('the host dispatch seam revalidates a built-in calendar target and the catalog never gains installable calendar writers',async t=>{
- const directory=await mkdtemp(join(tmpdir(),'mote-cloud-center-')),store=new Store(join(directory,'vault')),executor=new ExecutionEngine(store);
+ const directory=await mkdtemp(join(tmpdir(),'mote-cloud-center-')),store=await openTestStore(join(directory,'vault')),executor=new ExecutionEngine(store);
  const releases=new GitHubPluginReleases(join(directory,'packages'),async()=>{throw Error('No release fetch in this fixture');});
- const center=new PluginCenter(store,executor,releases,testPluginControl(store));t.after(async()=>{await center.close();await executor.close();store.close();await rm(directory,{recursive:true,force:true});});
+ const center=new PluginCenter(store,executor,releases,testPluginControl(store));t.after(async()=>{await center.close();await executor.close();await store.close();await rm(directory,{recursive:true,force:true});});
  const builtin=provider('mote.builtin.google-calendar','generated-calendar-a'),calls:{connectorId:string;target:any;request:any}[]=[];
  center.builtinActions={providers:()=>[{connectorId:'google-calendar',provider:builtin}],execute:async({connectorId,target,request})=>{calls.push({connectorId,target,request});return {status:'succeeded',externalId:'generated-host-event'};}};
- assert.deepEqual(center.actionProviders(),[builtin],'a built-in provider appears only through its live declaration');
+ assert.deepEqual(await center.actionProviders(),[builtin],'a built-in provider appears only through its live declaration');
  const target={executionLocation:'central-connector' as const,packageId:builtin.identity.packageId,instanceId:builtin.identity.instanceId,instanceRevision:1,capabilityId:'calendar.manage',capabilityVersion:1,calendarId:'generated-calendar-a'};
  const request={capability:{id:'calendar.manage',version:1},operationId:randomUUID(),input:{kind:'calendar.create' as const,event,target,actionId:randomUUID()}};
  assert.deepEqual(await center.executeConnectorAction({target,request}),{status:'succeeded',externalId:'generated-host-event'});
@@ -328,13 +329,13 @@ async function productionCalendarFixture(t:TestContext,kind:'google'|'lark'){
  const disconnectWrite=async()=>{if(kind==='google')await request('DELETE','/api/connectors/google/write');else{await request('POST','/api/connectors/lark/write/disconnect');await settleLark();}};
  const source={sourceId:'generated-cloud-input',kind:'custom',deviceId:'generated-input',platform:'import'};
  const excluded={...source,sourceId:'generated-cloud-excluded-input'};
- for(const identity of [source,excluded])current().sources.register({id:identity.sourceId,kind:'custom',name:'Generated cloud input',deviceId:identity.deviceId,platform:'import'});
+ for(const identity of [source,excluded])await current().sources.register({id:identity.sourceId,kind:'custom',name:'Generated cloud input',deviceId:identity.deviceId,platform:'import'});
  await authorizeFixtureModels(current());
  const settings=await request('GET','/api/actions');await request('PUT','/api/actions/settings',{revision:settings.revision,authorizationRevision:settings.authorizationRevision,settings:{enabled:true,timeZone:'UTC',reviewDeviceIds:[]}});
  const invitation=await request('POST','/api/connections/collector-invitations',{serverUrl:'https://generated.invalid',label:'Generated cloud review device'});
  const pairing=await current().app.inject({method:'POST',url:'/api/connections/redeem',payload:{code:invitation.invitation.code,deviceId:'generated-cloud-review-device',deviceName:'Generated cloud review device',platform:'macos'}});assert.equal(pairing.statusCode,200,pairing.body);
  const tick=async()=>{const response=await current().app.inject({url:'/api/managed-calendar-deliveries',headers:{authorization:'Bearer '+pairing.json().token}});assert.equal(response.statusCode,200,response.body);};
- const propose=async(sourceId=source.sourceId)=>{const record=await current().sources.upsert(sourceId,{externalId:randomUUID(),revision:'1',observedAt:'2026-01-01T00:00:00Z',text,title:'Generated cloud original',kind:'message',layer:'original'});for(let n=0;n<20;n++){await current().actions.tick();const action=current().actions.list().find(item=>item.evidence.some(evidence=>evidence.id===record.id));if(action)return action;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Production proposal not published');};
+ const propose=async(sourceId=source.sourceId)=>{const record=await current().sources.upsert(sourceId,{externalId:randomUUID(),revision:'1',observedAt:'2026-01-01T00:00:00Z',text,title:'Generated cloud original',kind:'message',layer:'original'});for(let n=0;n<20;n++){await current().actions.tick();const action=(await current().actions.list()).find(item=>item.evidence.some(evidence=>evidence.id===record.id));if(action)return action;await new Promise(resolve=>setTimeout(resolve,10));}throw Error('Production proposal not published');};
  const grant=async(choice:ActionConnectorChoice)=>{const provider=(await inventory()).providers.find(value=>value.identity.packageId===choice.target.packageId&&value.calendarId===choice.target.calendarId)!;const draft=await request('PUT','/api/action-capability-drafts',{...command(0),id:randomUUID(),capability:choice.capability,target:choice.target,inputs:{sources:[source],existingArchived:true,futureInputs:true}});return await request('PUT','/api/action-capability-grants',{...command(0),id:randomUUID(),draftId:draft.id,draftRevision:draft.revision,plugin:provider.identity,acknowledgeCalendarWrites:true}) as ActionGrant;};
  const setEnabled=async(enabled:boolean)=>{const path='/api/plugin-builds/'+encodeURIComponent('bundled:'+(kind==='google'?'google-calendar':'lark'));const build=await request('GET',path) as PluginBuildView;return request('PATCH',path,{...command(build.revision),selection:enabled?{packageId:build.packageId,version:build.version,configurationRevision:0}:null});};
  return {current,state,calendarIds,packageId,excluded,inventory,request,connectRead,connectWrite,disconnectWrite,select,propose,grant,tick,setEnabled,
@@ -353,7 +354,7 @@ test('production Google keeps readable calendars selected and other targets avai
  const grantA=await f.grant(choices.find(choice=>choice.target.calendarId===calendarA.id)!);
  f.state.googleDeniedCalendar=calendarA.id;
  const denied=await f.propose();await f.tick();
- await until(()=>f.current().actions.get(denied.id).status==='uncertain','the target rejection settles the dispatched operation');
+ await until(async ()=>(await f.current().actions.get(denied.id)).status==='uncertain','the target rejection settles the dispatched operation');
  assert.deepEqual(f.state.calls.map(call=>call.calendarId),[calendarA.id]);
  await f.tick();assert.equal(f.state.calls.length,1,'a forbidden mutation is never replayed');
  assert.equal((await f.request('GET','/api/connectors/status')).google.writeConnected,true);
@@ -363,14 +364,14 @@ test('production Google keeps readable calendars selected and other targets avai
  const beforeRefresh=(await f.inventory()).grants.find(grant=>grant.id===grantA.id);
  assert.equal(beforeRefresh?.available,true,'the cached role is still writable before the next Google read');
  const stale=await f.propose();await f.tick();
- await until(()=>f.current().actions.get(stale.id).status==='uncertain','the dispatch preflight sees the downgraded role');
+ await until(async ()=>(await f.current().actions.get(stale.id)).status==='uncertain','the dispatch preflight sees the downgraded role');
  assert.equal(f.state.calls.length,1,'the downgraded calendar never receives a mutation');
  const refreshed=await f.inventory();
  assert.deepEqual(refreshed.centralConnectors.map(choice=>choice.target.calendarId),[calendarB.id]);
  assert.equal(refreshed.grants.find(grant=>grant.id===grantA.id)?.available,false);
  await f.grant(refreshed.centralConnectors[0]);
  const other=await f.propose();await f.tick();
- await until(()=>f.current().actions.get(other.id).status==='succeeded','the other calendar writes under the same account consent');
+ await until(async ()=>(await f.current().actions.get(other.id)).status==='succeeded','the other calendar writes under the same account consent');
  assert.deepEqual(f.state.calls.map(call=>call.calendarId),[calendarA.id,calendarB.id]);
 
  const listed=await f.request('GET','/api/connectors/google/calendars');
@@ -378,7 +379,7 @@ test('production Google keeps readable calendars selected and other targets avai
  assert.deepEqual(await f.request('POST','/api/connectors/google/sync'),{imported:3,duplicates:0,calendars:3});
  for(const calendar of [calendarA,calendarReader]){
   const sourceId='google-'+createHash('sha256').update(calendar.id).digest('hex').slice(0,24);
-  assert.equal(f.current().sources.getItem(sourceId,'generated-read-event')?.title,'Generated Google import');
+  assert.equal((await f.current().sources.getItem(sourceId,'generated-read-event'))?.title,'Generated Google import');
  }
 
  f.state.googleCalendars.set(calendarA.id,{...calendarA,accessRole:'writerWithoutPrivateAccess'});
@@ -415,7 +416,7 @@ for(const change of ['stop','new write consent'] as const)test('production Googl
  const f=await productionCalendarFixture(t,'google');await f.connectRead();await f.connectWrite();
  const choice=(await f.inventory()).centralConnectors.find(value=>value.target.calendarId===calendarA.id)!;await f.grant(choice);
  const pending=await f.propose(),gate=f.holdNext('write');
- await f.tick();await until(()=>gate.state.entered,'the cloud write is issued');
+ const delivery=f.tick();await until(()=>gate.state.entered,'the cloud write is issued');
  let stopping:Promise<PluginBuildView>|undefined;
  if(change==='stop'){
   stopping=f.setEnabled(false);
@@ -424,8 +425,8 @@ for(const change of ['stop','new write consent'] as const)test('production Googl
   await f.disconnectWrite();await f.connectWrite();
  }
  f.state.googleWriteUnauthorized=true;
- gate.release();await stopping;
- await until(()=>f.current().actions.get(pending.id).status==='uncertain','the dispatched operation settles after rejection');
+ gate.release();await stopping;await delivery;
+ await until(async ()=>(await f.current().actions.get(pending.id)).status==='uncertain','the dispatched operation settles after rejection');
  if(change==='stop')await f.setEnabled(true);
  const status=(await f.request('GET','/api/connectors/status')).google;
  assert.equal(status.connected,true);
@@ -438,26 +439,26 @@ for(const kind of ['google','lark'] as const)test('production '+kind+' calendar 
  const f=await productionCalendarFixture(t,kind);
  await f.connectRead();
  assert.deepEqual((await f.inventory()).centralConnectors,[],'read authorization never declares cloud write targets');
- const pending=await f.propose();await f.tick();assert.equal(f.current().actions.get(pending.id).status,'proposed');assert.equal(f.state.calls.length,0);
+ const pending=await f.propose();await f.tick();assert.equal((await f.current().actions.get(pending.id)).status,'proposed');assert.equal(f.state.calls.length,0);
  await f.connectWrite();
  const inventory=await f.inventory(),choices=inventory.centralConnectors;
  assert.deepEqual(choices.map(choice=>choice.target.calendarId).sort(),[...f.calendarIds].sort(),'the real production manifest declares exactly the selected calendars');
  assert.ok(choices.every(choice=>choice.target.packageId===f.packageId&&choice.capability.id==='calendar.manage'));
  assert.equal(inventory.executionEnabled,false,'provider write consent does not grant Action execution');
  assert.ok(!JSON.stringify(inventory).includes('synthetic-write'),'the live directory contains no cloud credentials');
- await f.tick();assert.equal(f.current().actions.get(pending.id).status,'proposed');assert.equal(f.state.calls.length,0);
+ await f.tick();assert.equal((await f.current().actions.get(pending.id)).status,'proposed');assert.equal(f.state.calls.length,0);
  const choice=choices.find(value=>value.target.calendarId===f.calendarIds[0])!,grant=await f.grant(choice);
- await f.tick();await until(()=>f.current().actions.get(pending.id).status==='succeeded','the production host consumes the cloud receipt');
- const completed=f.current().actions.get(pending.id);
+ await f.tick();await until(async ()=>(await f.current().actions.get(pending.id)).status==='succeeded','the production host consumes the cloud receipt');
+ const completed=await f.current().actions.get(pending.id);
  assert.equal(completed.managed?.state,'succeeded');assert.deepEqual(completed.target,choice.target);assert.equal(completed.externalId,'generated-'+kind+'-event-1');
  assert.equal(f.state.calls.length,1,'an exact preauthorized scope executes without per-event confirmation');
  assert.equal(f.state.calls[0].calendarId,f.calendarIds[0]);assert.equal(f.state.calls[0].event.summary,event.title);
  assert.match(String(f.state.calls[0].event.description),new RegExp(completed.operationId!),'the host operation identity reaches the cloud writer');
  if(kind==='google')assert.equal(f.state.calls[0].authorization,'Bearer synthetic-write-access-private','the production writer uses the separate write token');
- const excluded=await f.propose(f.excluded.sourceId);await f.tick();assert.equal(f.current().actions.get(excluded.id).status,'proposed','a grant never includes an unselected input source');assert.equal(f.state.calls.length,1);
+ const excluded=await f.propose(f.excluded.sourceId);await f.tick();assert.equal((await f.current().actions.get(excluded.id)).status,'proposed','a grant never includes an unselected input source');assert.equal(f.state.calls.length,1);
 
  assert.equal((await f.setEnabled(false)).observed,'stopped');assert.deepEqual((await f.inventory()).centralConnectors,[]);
- const paused=await f.propose();await f.tick();assert.equal(f.current().actions.get(paused.id).status,'proposed');
+ const paused=await f.propose();await f.tick();assert.equal((await f.current().actions.get(paused.id)).status,'proposed');
  const requests=f.state.requests;await f.restart();assert.equal(f.state.requests,requests,'persisted disabled connectors acquire no cloud resources on restart');
  assert.deepEqual((await f.inventory()).centralConnectors,[]);assert.equal((await f.inventory()).grants.find(value=>value.id===grant.id)?.available,false);
  const request={capability:choice.capability,operationId:randomUUID(),input:{kind:'calendar.create' as const,event,target:choice.target,actionId:randomUUID()}};
@@ -465,19 +466,19 @@ for(const kind of ['google','lark'] as const)test('production '+kind+' calendar 
  assert.equal(f.state.calls.length,1);
  assert.equal((await f.setEnabled(true)).observed,'active');
  assert.deepEqual((await f.inventory()).centralConnectors.map(value=>value.target.calendarId).sort(),[...f.calendarIds].sort(),'re-enabling restores only the saved selection');
- await f.tick();await until(()=>f.current().actions.get(paused.id).status==='succeeded','the retained exact grant resumes after re-enable');assert.equal(f.state.calls.length,2);
+ await f.tick();await until(async ()=>(await f.current().actions.get(paused.id)).status==='succeeded','the retained exact grant resumes after re-enable');assert.equal(f.state.calls.length,2);
 
  await f.disconnectWrite();assert.deepEqual((await f.inventory()).centralConnectors,[]);
- const revoked=await f.propose();await f.tick();assert.equal(f.current().actions.get(revoked.id).status,'proposed');assert.equal(f.state.calls.length,2,'write withdrawal fences pending automatic dispatch');
+ const revoked=await f.propose();await f.tick();assert.equal((await f.current().actions.get(revoked.id)).status,'proposed');assert.equal(f.state.calls.length,2,'write withdrawal fences pending automatic dispatch');
  await assert.rejects(()=>f.current().pluginCenter.executeConnectorAction({target:choice.target,request}),/provider is unavailable/);
- await f.connectWrite();f.state.outcome='missing';await f.tick();await until(()=>f.current().actions.get(revoked.id).status==='uncertain','a missing cloud event identity remains uncertain');
- assert.equal(f.current().actions.get(revoked.id).managed?.state,'uncertain');assert.equal(f.current().actions.get(revoked.id).externalId,undefined);
+ await f.connectWrite();f.state.outcome='missing';await f.tick();await until(async ()=>(await f.current().actions.get(revoked.id)).status==='uncertain','a missing cloud event identity remains uncertain');
+ assert.equal((await f.current().actions.get(revoked.id)).managed?.state,'uncertain');assert.equal((await f.current().actions.get(revoked.id)).externalId,undefined);
  await f.tick();assert.equal(f.state.calls.length,3,'an uncertain operation is not blindly retried');
  f.state.outcome='ok';await f.select([f.calendarIds[1]]);
  assert.deepEqual((await f.inventory()).centralConnectors.map(value=>value.target.calendarId),[f.calendarIds[1]]);
  assert.equal((await f.inventory()).grants.find(value=>value.id===grant.id)?.available,false,'removing a selected destination withdraws its exact Action grant');
  await assert.rejects(()=>f.current().pluginCenter.executeConnectorAction({target:choice.target,request}),/provider is unavailable/);
- const unselected=await f.propose();await f.tick();assert.equal(f.current().actions.get(unselected.id).status,'proposed');assert.equal(f.state.calls.length,3);
+ const unselected=await f.propose();await f.tick();assert.equal((await f.current().actions.get(unselected.id)).status,'proposed');assert.equal(f.state.calls.length,3);
  await f.changeAccount();assert.deepEqual((await f.inventory()).centralConnectors,[],'a changed read account inherits neither calendar selection nor write targets');
  await f.tick();assert.equal(f.state.calls.length,3);
  const center=f.current().pluginCenter,host=center.connectorHost!;await f.current().app.close();
@@ -490,32 +491,32 @@ for(const kind of ['google','lark'] as const)test('production '+kind+' calendar 
 for(const [kind,phase] of [['google','preflight'],['google','role'],['lark','preflight']] as const)for(const withdrawal of ['stop','selection','write authorization'] as const)test('production '+kind+' '+(phase==='role'?'role check':'preflight')+' is fenced by '+withdrawal+' even when the cloud ignores cancellation',async t=>{
  const f=await productionCalendarFixture(t,kind);await f.connectRead();await f.connectWrite();
  const choice=(await f.inventory()).centralConnectors.find(value=>value.target.calendarId===f.calendarIds[0])!;await f.grant(choice);
- const pending=await f.propose(),gate=f.holdNext(phase);await f.tick();await until(()=>gate.state.entered,'the write reaches the controlled cloud preflight');
+ const pending=await f.propose(),gate=f.holdNext(phase);const delivery=f.tick();await until(()=>gate.state.entered,'the write reaches the controlled cloud preflight');
  assert.equal(f.state.calls.length,0,'the cloud create has not been issued');
  if(withdrawal==='stop'){assert.equal((await f.setEnabled(false)).observed,'stopped');assert.deepEqual((await f.inventory()).centralConnectors,[]);}
  else if(withdrawal==='selection'){await f.select([f.calendarIds[1]]);await f.select(f.calendarIds);}
  else{await f.disconnectWrite();await f.connectWrite();}
  assert.equal(gate.state.returned,false,'scope withdrawal completes while the old cloud preflight is still blocked');
  assert.equal(f.state.calls.length,0);
- gate.release();await gate.finished;await until(()=>['succeeded','uncertain'].includes(f.current().actions.get(pending.id).status),'the old accepted operation settles');
+ gate.release();await gate.finished;await delivery;await until(async ()=>['succeeded','uncertain'].includes((await f.current().actions.get(pending.id)).status),'the old accepted operation settles');
  await new Promise(resolve=>setImmediate(resolve));
  assert.equal(f.state.calls.length,0,'late preflight results cannot dispatch an old authorization generation');
- assert.equal(f.current().actions.get(pending.id).status,'uncertain');assert.equal(f.current().actions.get(pending.id).externalId,undefined);
+ assert.equal((await f.current().actions.get(pending.id)).status,'uncertain');assert.equal((await f.current().actions.get(pending.id)).externalId,undefined);
  await f.tick();assert.equal(f.state.calls.length,0,'an interrupted operation is not blindly retried');
  if(withdrawal==='stop')await f.setEnabled(true);
- const next=await f.propose();await f.tick();await until(()=>f.current().actions.get(next.id).status==='succeeded','a new operation can use the current explicit scope');
+ const next=await f.propose();await f.tick();await until(async ()=>(await f.current().actions.get(next.id)).status==='succeeded','a new operation can use the current explicit scope');
  assert.equal(f.state.calls.length,1);assert.equal(f.state.calls[0].calendarId,f.calendarIds[0]);
 });
 
 for(const kind of ['google','lark'] as const)test('production '+kind+' stop tracks an issued write and keeps a missing late receipt uncertain',async t=>{
  const f=await productionCalendarFixture(t,kind);await f.connectRead();await f.connectWrite();
  const choice=(await f.inventory()).centralConnectors.find(value=>value.target.calendarId===f.calendarIds[0])!;await f.grant(choice);
- const pending=await f.propose(),gate=f.holdNext('write');await f.tick();await until(()=>gate.state.entered,'the cloud write is issued');assert.equal(f.state.calls.length,1);
+ const pending=await f.propose(),gate=f.holdNext('write');const delivery=f.tick();await until(()=>gate.state.entered,'the cloud write is issued');assert.equal(f.state.calls.length,1);
  let stopped=false;const stopping=f.setEnabled(false).then(value=>{stopped=true;return value;});
  await until(()=>gate.state.signal?.aborted===true,'stop signals the in-flight cloud write');await new Promise(resolve=>setImmediate(resolve));
  assert.equal(stopped,false,'an issued write is tracked until its runner settles');
- f.state.outcome='missing';gate.release();assert.equal((await stopping).observed,'stopped');
- await until(()=>f.current().actions.get(pending.id).status==='uncertain','a missing issued-write receipt remains uncertain');
- assert.equal(f.current().actions.get(pending.id).managed?.state,'uncertain');assert.equal(f.current().actions.get(pending.id).externalId,undefined);
+ f.state.outcome='missing';gate.release();assert.equal((await stopping).observed,'stopped');await delivery;
+ await until(async ()=>(await f.current().actions.get(pending.id)).status==='uncertain','a missing issued-write receipt remains uncertain');
+ assert.equal((await f.current().actions.get(pending.id)).managed?.state,'uncertain');assert.equal((await f.current().actions.get(pending.id)).externalId,undefined);
  await f.tick();assert.equal(f.state.calls.length,1,'stop never claims the cloud write was undone or retries it');
 });
