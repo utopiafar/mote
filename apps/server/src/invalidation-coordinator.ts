@@ -84,7 +84,7 @@ type AnyListener=(event:AnyInvalidationEvent)=>void;
 
 /** Single explicit application-layer invalidation and projection-version bus.
  * Replaces single-slot `materials.onContextChanged` callback chaining, scattered
- * `authorityEpoch` wiring, and implicit dynamic SQLite projection triggers. */
+ * `authorityEpoch` wiring, and implicit projection triggers. */
 export class InvalidationCoordinator {
   private readonly listeners=new Map<InvalidationEventName,Set<Listener<InvalidationEventName>>>();
   private readonly wildcard=new Set<AnyListener>();
@@ -129,67 +129,67 @@ export class InvalidationCoordinator {
 
   async bumpAuthority(domain:string,...scopes:readonly ProjectionScope[]){
     if(this.db&&scopes.length)await bumpProjectionRevision(this.db,...scopes);
-    this.committed(()=>this.emit('authorityChanged',{domain,version:++this.authority}));
+    await this.committed(()=>this.emit('authorityChanged',{domain,version:++this.authority}));
     return this.authority;
   }
 
-  private committed(action:()=>void){
-    if(this.db)this.db.afterCommit(action);
-    else action();
+  private async committed(action:()=>Promise<void>){
+    if(this.db?.inTransaction)this.db.afterCommit(action);
+    else await action();
   }
 
   async onContentChanged(event:ContentChangedEvent){
     await this.bumpProjection(ASSISTANT_REVISION);
-    this.committed(()=>{this.emit('contentChanged',event);});
+    await this.committed(()=>{return this.emit('contentChanged',event);});
   }
 
   async onItemUpdated(event:ItemUpdatedEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,LIBRARY_REVISION);
-    this.committed(()=>{this.emit('itemUpdated',event);});
+    await this.committed(()=>{return this.emit('itemUpdated',event);});
   }
 
   async onItemAnnotated(event:ItemAnnotatedEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,LIBRARY_REVISION);
-    this.committed(()=>{this.emit('itemAnnotated',event);});
+    await this.committed(()=>{return this.emit('itemAnnotated',event);});
   }
 
   async onSourceAnnotated(event:SourceAnnotatedEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,LIBRARY_REVISION);
-    this.committed(()=>{this.emit('sourceAnnotated',event);});
+    await this.committed(()=>{return this.emit('sourceAnnotated',event);});
   }
 
   async onIdentityUpdated(event:IdentityUpdatedEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-    this.committed(()=>{this.authority++;this.emit('identityUpdated',event);});
+    await this.committed(()=>{this.authority++;return this.emit('identityUpdated',event);});
   }
 
   async onQuestionResolved(event:QuestionResolvedEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,ASSISTANT_REVISION);
-    this.committed(()=>{this.emit('questionResolved',event);});
+    await this.committed(()=>{return this.emit('questionResolved',event);});
   }
 
   async onItemsDeleted(event:ItemsDeletedEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);
-    this.committed(()=>{this.authority++;this.emit('itemsDeleted',event);});
+    await this.committed(()=>{this.authority++;return this.emit('itemsDeleted',event);});
   }
 
   async onItemsForgotten(event:ItemsForgottenEvent){
     await this.bumpProjection(IDEAS_BASE_REVISION,LIBRARY_REVISION,ASSISTANT_REVISION);
-    this.committed(()=>{this.authority++;this.emit('itemsForgotten',event);});
+    await this.committed(()=>{this.authority++;return this.emit('itemsForgotten',event);});
   }
 
   async onStartedTaskChanged(){
     await this.bumpProjection(IDEAS_STARTED_REVISION,ASSISTANT_REVISION);
   }
 
-  private emit<K extends InvalidationEventName>(kind:K,payload:InvalidationEventMap[K]):void{
+  private async emit<K extends InvalidationEventName>(kind:K,payload:InvalidationEventMap[K]){
     const set=this.listeners.get(kind);
     if(set){
-      for(const listener of [...set])listener(payload);
+      for(const listener of [...set])await listener(payload);
     }
     if(this.wildcard.size){
       const envelope={kind,payload} as AnyInvalidationEvent;
-      for(const listener of [...this.wildcard])listener(envelope);
+      for(const listener of [...this.wildcard])await listener(envelope);
     }
   }
 }

@@ -121,3 +121,49 @@ test('Coding append preserves prefix blocks and a repeated checkpoint never dupl
   assert.equal(same.ref,b.ref);
   assert.deepEqual((await materials.evidenceIds(b.ref)).slice(0,1),await materials.evidenceIds(a.ref));
 });
+
+import {MaterialMemoryWork,type MaterialMemoryRunner} from '../src/material-memory-work.js';
+import {SourceStore} from '../src/sources.js';
+
+test('two planners share a single claimed material package and a withdrawn grant cancels it',async t=>{
+  const {store,materials}=await setup(t);
+  const sources=new SourceStore(store);
+  await sources.register({id:'fixture-source',name:'Generated',deviceId:'device',kind:'upload',platform:'import',retention:'archive',enabled:true});
+  const work=new MaterialMemoryWork(store,materials),peer=new MaterialMemoryWork(store,materials);
+  t.after(()=>{work.dispose();peer.dispose();});
+  const origin=await sources.upsert('fixture-source',{externalId:'generated',revision:'1',observedAt:'2026-09-24T01:03:00Z',kind:'message',layer:'original',text:'Generated source body'});
+  const material=await materials.publish({...draft('Generated source body'),members:[{id:'member',kind:'capture',ref:'capture:'+origin.id}],artifacts:[{key:'source-body',state:'ready'}]});
+  const input={sourceId:'fixture-source',inputKey:'raw',captureId:origin.id};
+  await store.db.transaction(async()=>{await work.inputs.receive(input,true);});
+  await work.observe(material.id,['source-body'],{inputKey:input.inputKey,change:'source'});
+  const [candidate]=await work.catalog();
+  assert.ok(candidate);
+  assert.equal((await work.planningInput(candidate)).fingerprint,candidate.fingerprint);
+  const launched=Promise.withResolvers<string>(),cancelled:string[]=[];
+  const runner:MaterialMemoryRunner={
+    create:async payload=>{
+      const id=randomUUID();
+      await store.db.run('INSERT INTO memory_jobs(id,json) VALUES($1,$2)',[id,{...payload,status:'queued'}]);
+      return {id};
+    },
+    run:async id=>{
+      const row=await store.db.get('SELECT id FROM memory_jobs WHERE id=$1',[id]);
+      assert.equal(row?.id,id);
+      launched.resolve(id);
+    },
+    state:async()=>({status:'queued'}),
+    cancel:async id=>{cancelled.push(id);},
+  };
+  const wins=await Promise.all([work.drainBounded(runner,true),peer.drainBounded(runner,true)]);
+  assert.equal(wins[0]+wins[1],1);
+  const id=await launched.promise;
+  assert.equal((await store.db.all('SELECT id FROM memory_jobs')).length,1);
+  const grant={sourceId:input.sourceId,inputKey:input.inputKey,scope:candidate.scope};
+  assert.equal(await work.authorized({id,automaticGrant:grant}),true);
+  await work.withdraw(material.id);
+  assert.equal(await work.authorized({id,automaticGrant:grant}),false);
+  await work.drainBounded(runner,false);
+  assert.deepEqual(cancelled,[id]);
+  await work.observe(material.id,['source-body'],{inputKey:input.inputKey,change:'rebuild'});
+  assert.deepEqual(await work.catalog(),[]);
+});

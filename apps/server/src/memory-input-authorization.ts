@@ -21,7 +21,7 @@ export class MemoryInputAuthorization {
   private notifyInvalidated(){if(this.queued)return;this.queued=true;queueMicrotask(()=>{this.queued=false;for(const listener of this.invalidated)listener();});}
   onInvalidated(listener:()=>void){this.invalidated.add(listener);return ()=>{this.invalidated.delete(listener);};}
   onOriginalInput?: (input:Identity,automatic:boolean)=>void|Promise<void>;
-  constructor(private readonly store:Store,private readonly enabled=()=>false,private readonly now=Date.now,private readonly recipes?:MemoryRecipeSettings){
+  constructor(private readonly store:Store,private readonly enabled:()=>boolean|Promise<boolean>=()=>false,private readonly now=Date.now,private readonly recipes?:MemoryRecipeSettings){
   }
   /** Only a newly accepted raw revision calls this, inside its receive transaction.
    * Persist denied receipts too: a duplicate ACK must not acquire a later grant. */
@@ -46,7 +46,7 @@ export class MemoryInputAuthorization {
     const value=identity.parse(raw);
     if(await this.store.db.get('SELECT 1 FROM memory_input_authorizations WHERE source_id=$1 AND input_key=$2 AND scope=$3',[value.sourceId,value.inputKey,value.scope]))return;
     const json=binding?JSON.stringify(binding):null;
-    await this.store.db.run('INSERT INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES($1,$2,$3,$4,$5,$6,NULL,$7) ON CONFLICT DO NOTHING',[value.sourceId,value.inputKey,value.scope,value.captureId??null,automatic&&this.enabled(),new Date(receivedAt),json]);
+    await this.store.db.run('INSERT INTO memory_input_authorizations(source_id,input_key,scope,capture_id,authorized,received_at,job_id,binding_json) VALUES($1,$2,$3,$4,$5,$6,NULL,$7) ON CONFLICT DO NOTHING',[value.sourceId,value.inputKey,value.scope,value.captureId??null,automatic&&await this.enabled(),new Date(receivedAt),json]);
   }
   async list(sourceId:string,inputKey:string):Promise<MemoryInputGrant[]>{return (await this.store.db.all('SELECT scope,binding_json,received_at,authorized,revoked_at FROM memory_input_authorizations WHERE source_id=$1 AND input_key=$2 ORDER BY received_at,scope',[sourceId,inputKey])).map(row=>({scope:String(row.scope),binding:row.binding_json?memoryRecipeBindingSchema.parse(row.binding_json):undefined,contextTime:new Date(Number(row.received_at)).toISOString(),authorized:Boolean(row.authorized&&row.revoked_at===null)}));}
   async revokeDisabled(){if(!this.recipes)return;this.store.db.afterCommit(()=>this.notifyInvalidated());let changed=false;for(const row of await this.store.db.all('SELECT source_id,input_key,scope,binding_json FROM memory_input_authorizations WHERE authorized AND revoked_at IS NULL')){
