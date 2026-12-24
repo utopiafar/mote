@@ -94,6 +94,19 @@ and consumes no attempt. It must never send an owner cancellation.
 [Explicit cancellation](lifecycle-execution.test.ts) remains terminal
 until the owner requests a retry.
 
+[Capture admission](pg-evidence.test.ts) takes the assistant projection
+before follow-up and navigation, including registration of a new device.
+A competing session must still be able to lock both later rows while the
+assistant row is held. [Background import](memory-import-background.test.ts)
+reviews a prefix of seven originals before the stream resumes and commits
+the final original only after 999 independent checkpoints.
+
+[Concurrent messages](conversation-queue.test.ts) finish an earlier turn
+between preparation and routing. A refresh rechecks authority, includes
+that answer and excludes a later turn that has already finished.
+[Steering](conversation-steering.test.ts) keeps independent messages
+concurrent and verifies pinned recovery of acknowledged amendments.
+
 [Conversation pages](pg-conversations.test.ts) discard hydrated rows and
 reload once if a turn completes or an original disappears during the read.
 A second change fails with HTTP 409. Frozen history reads reject the first
