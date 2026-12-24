@@ -14,46 +14,107 @@ export function estimateCost(tokens:TokenUsage|undefined,price:ModelPrice|undefi
 export type OperationUsage={operationId:string;wallDurationMs:number;modelDurationMs:number;total:UsageTotals;items:UsageReceipt[]};
 class UsageBackend {
   readonly #store:Store;
+  readonly ready:Promise<void>;
+  private readonly pending=new Set<Promise<unknown>>();
   constructor(store:Store,check:()=>void){
     this.#store=store;check();
-    store.db.exec("CREATE TABLE IF NOT EXISTS model_usage(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS model_usage_created ON model_usage(created_at); CREATE INDEX IF NOT EXISTS model_usage_operation ON model_usage(json_extract(json,'$.attribution.operationId'),created_at,id); CREATE TABLE IF NOT EXISTS model_prices(id TEXT PRIMARY KEY,json TEXT NOT NULL)");
-    check();
-    for(const row of store.db.prepare("SELECT json FROM model_usage WHERE json_extract(json,'$.status')='running'").all() as {json:string}[]){
-      const receipt=JSON.parse(row.json) as UsageReceipt;
-      // An interrupted process cannot confirm that its last cumulative sample was final.
-      if(receipt.tokens?.measurement==='thread_cumulative')receipt.tokens={...receipt.tokens,complete:false};
-      this.save({...receipt,status:'failed',estimatedCost:null},check);
-    }
+    this.ready=store.db.transaction(async tx=>{
+      check();
+      // Interrupted cumulative samples are lower bounds. Never price them.
+      await tx.run(`UPDATE model_usage SET json=(CASE WHEN json#>>'{tokens,measurement}'='thread_cumulative'
+        THEN jsonb_set(json,'{tokens,complete}','false') ELSE json END)||'{"status":"failed","estimatedCost":null}'::jsonb
+        WHERE json->>'status'='running'`);
+      check();
+    });
   }
-  prices(check:()=>void):ModelPrice[]{check();return (this.#store.db.prepare('SELECT json FROM model_prices ORDER BY id').all() as {json:string}[]).map(r=>JSON.parse(r.json));}
-  setPrice(check:()=>void,body:unknown){const price=priceSchema.parse(body);check();this.#store.db.prepare('INSERT INTO model_prices VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(JSON.stringify([price.provider,price.model]),JSON.stringify(price));return price;}
-  private save(receipt:UsageReceipt,check:()=>void){const json=JSON.stringify(receipt);check();this.#store.db.prepare('INSERT INTO model_usage VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(receipt.id,receipt.createdAt,json);}
+  private track<T>(work:Promise<T>){
+    this.pending.add(work);
+    const release=()=>this.pending.delete(work);
+    void work.then(release,release);
+    return work;
+  }
+  async drain(){await this.ready;await Promise.all([...this.pending]);}
+  async prices(check:()=>void):Promise<ModelPrice[]>{
+    check();await this.ready;
+    const rows=await this.#store.db.all<{json:ModelPrice}>('SELECT json FROM model_prices ORDER BY id');
+    check();return rows.map(r=>r.json);
+  }
+  async setPrice(check:()=>void,body:unknown){
+    const price=priceSchema.parse(body);check();await this.ready;
+    return this.#store.db.transaction(async tx=>{
+      check();
+      await tx.run('INSERT INTO model_prices(id,json) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET json=excluded.json',[JSON.stringify([price.provider,price.model]),price]);
+      check();return price;
+    });
+  }
+  private async save(receipt:UsageReceipt,check:()=>void){
+    await this.#store.db.transaction(async tx=>{
+      check();
+      await tx.run('INSERT INTO model_usage(id,created_at,json) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET json=excluded.json',
+        [receipt.id,receipt.createdAt,receipt]);
+      check();
+    });
+  }
   start(check:()=>void,provider:string,model:string,operation:string,attribution?:UsageAttribution){
-    const price=this.prices(check).find(p=>p.provider===provider&&p.model===model),started=Date.now();
-    const receipt:UsageReceipt={id:randomUUID(),provider,model,operation,...(attribution?{attribution:structuredClone(attribution)}:{}),createdAt:new Date(started).toISOString(),durationMs:0,status:'running',estimatedCost:null,currency:price?.currency??'USD',...(price?{price:structuredClone(price)}:{})};
-    this.save(receipt,check);
+    check();
+    const started=Date.now(),id=randomUUID(),identity=attribution?structuredClone(attribution):undefined;
+    // Model callbacks can be synchronous. Copy each cumulative sample at the
+    // callback, then persist in order. Terminal receipts await the whole chain.
+    let tail=this.track(this.prices(check).then(async prices=>{
+      const price=prices.find(p=>p.provider===provider&&p.model===model);
+      const receipt:UsageReceipt={id,provider,model,operation,...(identity?{attribution:identity}:{}),createdAt:new Date(started).toISOString(),
+        durationMs:0,status:'running',estimatedCost:null,currency:price?.currency??'USD',...(price?{price}:{})};
+      await this.save(receipt,check);
+      return receipt;
+    }));
+    let closed=false;
     return {
-      update:(tokens:TokenUsage)=>{receipt.tokens=structuredClone(tokens);receipt.durationMs=Date.now()-started;receipt.estimatedCost=estimateCost(tokens,price);this.save(receipt,check);},
-      finish:(status:'completed'|'failed')=>{receipt.status=status;receipt.durationMs=Date.now()-started;this.save(receipt,check);return structuredClone(receipt);},
-      /** Remove a receipt that never began a model operation. Admission waits and
-       * pre-start refusals must not leave a running row or a failed usage entry. */
-      discard:()=>{check();if(receipt.status==='running')this.#store.db.prepare('DELETE FROM model_usage WHERE id=?').run(receipt.id);},
+      update:(sample:TokenUsage)=>{
+        check();if(closed)throw Error('Usage receipt is closed');
+        const tokens=structuredClone(sample),durationMs=Date.now()-started;
+        tail=this.track(tail.then(async prior=>{
+          const receipt={...prior,tokens,durationMs,estimatedCost:estimateCost(tokens,prior.price)};
+          await this.save(receipt,check);return receipt;
+        }));
+        return this.track(tail.then(()=>{}));
+      },
+      finish:(status:'completed'|'failed')=>{
+        check();if(closed)return tail;
+        closed=true;
+        const durationMs=Date.now()-started;
+        tail=this.track(tail.then(async prior=>{
+          const receipt={...prior,status,durationMs};
+          await this.save(receipt,check);return receipt;
+        }));
+        return tail;
+      },
+      discard:()=>{
+        check();if(closed)return;
+        closed=true;
+        return this.track(tail.then(()=>this.#store.db.transaction(async tx=>{
+          check();
+          await tx.run("DELETE FROM model_usage WHERE id=$1 AND json->>'status'='running'",[id]);
+          check();
+        })));
+      },
     };
   }
   /** Fold every durable fragment receipt, including yielded coordinators,
    * delegated research, working context, writers and independent reviewers. */
-  operation(check:()=>void,operationId:string,createdAt?:string,finishedAt?:string):OperationUsage{
+  async operation(check:()=>void,operationId:string,createdAt?:string,finishedAt?:string):Promise<OperationUsage>{
+    check();await this.drain();
+    const items=(await this.#store.db.all<{json:UsageReceipt}>('SELECT json FROM model_usage WHERE operation_id=$1 ORDER BY created_at,id',[operationId])).map(r=>r.json);
     check();
-    const items=(this.#store.db.prepare("SELECT json FROM model_usage WHERE json_extract(json,'$.attribution.operationId')=? ORDER BY created_at,id").all(operationId) as {json:string}[]).map(row=>JSON.parse(row.json) as UsageReceipt);
     const start=createdAt?Date.parse(createdAt):items.length?Math.min(...items.map(item=>Date.parse(item.createdAt))):Date.now();
     const end=finishedAt?Date.parse(finishedAt):items.length?Math.max(...items.map(item=>Date.parse(item.createdAt)+item.durationMs)):start;
     return {operationId,wallDurationMs:Math.max(0,end-start),modelDurationMs:items.reduce((sum,item)=>sum+item.durationMs,0),total:usageTotals(items),items};
   }
-  summary(check:()=>void,from:string,to:string,timeZone:string,filters:UsageFilters={},groupBy:UsageGroupBy='agent',page=1,pageSize=20):UsageSummary {
+  async summary(check:()=>void,from:string,to:string,timeZone:string,filters:UsageFilters={},groupBy:UsageGroupBy='agent',page=1,pageSize=20):Promise<UsageSummary> {
     check();
+    await this.drain();check();
     const day=new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'});
-    const scoped=(this.#store.db.prepare('SELECT json FROM model_usage WHERE created_at>=? AND created_at<? ORDER BY created_at DESC,id DESC').all(new Date(Date.parse(from)-86400000).toISOString(),new Date(Date.parse(to)+172800000).toISOString()) as {json:string}[])
-      .map(r=>JSON.parse(r.json) as UsageReceipt).filter(r=>{const d=day.format(new Date(r.createdAt));return d>=from&&d<=to;});
+    const scoped=(await this.#store.db.all<{json:UsageReceipt}>('SELECT json FROM model_usage WHERE created_at>=$1 AND created_at<$2 ORDER BY created_at DESC,id DESC',
+      [new Date(Date.parse(from)-86400000),new Date(Date.parse(to)+172800000)])).map(r=>r.json).filter(r=>{const d=day.format(new Date(r.createdAt));return d>=from&&d<=to;});
     const facets:UsageSummary['facets']={agentId:[],moduleId:[],skillId:[]};
     for(const [field,dimension] of [['agentId','agent'],['moduleId','module'],['skillId','skill']] as const){
       facets[field]=[...new Set(scoped.map(r=>usageIdentity(r)[field]))].map(id=>({id,label:usageLabel(dimension,id)})).sort((a,b)=>a.label.localeCompare(b.label));
@@ -74,7 +135,7 @@ class UsageBackend {
     }
     const grouped:UsageGroup[]=[...groups].map(([id,g])=>({id,label:g.label,filter:g.filter,...usageTotals(g.items)}));
     grouped.sort((a,b)=>b.totalTokens-a.totalTokens||b.runs-a.runs||a.id.localeCompare(b.id));
-    return {from,to,timeZone,groupBy,filters,total:usageTotals(rows),days:[...days].sort(([a],[b])=>b.localeCompare(a)).map(([date,items])=>({date,...usageTotals(items)})),groups:grouped,facets,items:rows.slice((page-1)*pageSize,page*pageSize),itemsTotal:rows.length,page,pageSize,prices:this.prices(check)};
+    return {from,to,timeZone,groupBy,filters,total:usageTotals(rows),days:[...days].sort(([a],[b])=>b.localeCompare(a)).map(([date,items])=>({date,...usageTotals(items)})),groups:grouped,facets,items:rows.slice((page-1)*pageSize,page*pageSize),itemsTotal:rows.length,page,pageSize,prices:await this.prices(check)};
   }
 }
 
@@ -93,18 +154,20 @@ export class UsageLedger {
       check();this.#current=check;this.#backend=new UsageBackend(source,check);
     }
   }
+  ready(){this.#current();return this.#backend.ready;}
+  drain(){return this.#backend.drain();}
   start(provider:string,model:string,operation:string,attribution?:UsageAttribution){
     this.#current();const meter=this.#backend.start(this.#current,provider,model,operation,attribution);
     return {
-      update:(tokens:TokenUsage)=>{this.#current();meter.update(tokens);},
+      update:(tokens:TokenUsage)=>{this.#current();return meter.update(tokens);},
       finish:(status:'completed'|'failed')=>{this.#current();return meter.finish(status);},
-      discard:()=>{this.#current();meter.discard();},
+      discard:()=>{this.#current();return meter.discard();},
     };
   }
-  operation(operationId:string,createdAt?:string,finishedAt?:string):OperationUsage{
+  operation(operationId:string,createdAt?:string,finishedAt?:string):Promise<OperationUsage>{
     this.#current();return this.#backend.operation(this.#current,operationId,createdAt,finishedAt);
   }
-  summary(from:string,to:string,timeZone:string,filters:UsageFilters={},groupBy:UsageGroupBy='agent',page=1,pageSize=20):UsageSummary{
+  summary(from:string,to:string,timeZone:string,filters:UsageFilters={},groupBy:UsageGroupBy='agent',page=1,pageSize=20):Promise<UsageSummary>{
     this.#current();return this.#backend.summary(this.#current,from,to,timeZone,filters,groupBy,page,pageSize);
   }
   setPrice(body:unknown){this.#current();return this.#backend.setPrice(this.#current,body);}

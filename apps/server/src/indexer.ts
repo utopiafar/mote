@@ -116,12 +116,12 @@ export class Indexer {
       validate:()=>!this.closing&&!external.aborted,
       execute:async requestSignal=>{const callDeadline=AbortSignal.timeout(timeoutMs);deadline=callDeadline;try{return await withExecutionCancellation(AbortSignal.any([requestSignal,callDeadline]),()=>this.performEmbedding(input,timeoutMs,AbortSignal.any([requestSignal,callDeadline]),parent));}catch(error){if(callDeadline.aborted&&!external.aborted)throw new ProviderFailure({category:'permanent',code:'embedding_timeout'});throw error;}},commit:result=>{value=result as number[];},read:()=>value,project:()=>{},classify:error=>new ExecutionFailure('permanent',error instanceof DOMException&&error.name==='TimeoutError'?'embedding_timeout':'embedding_invalid'),
     });}catch(error){
-      const step=this.engine.get(id);
+      const step=await this.engine.get(id);
       // Query vectors are single attempts: retain the observed cause, never leave
       // an in-memory question queued for replay after lexical fallback.
       if(step&&['waiting','running'].includes(step.state)){
-        if(external.aborted)this.engine.cancel(id);
-        else this.engine.fail(id,error instanceof ProviderFailure?error.details.code:error instanceof ExecutionFailure&&error.code!=='step_pending'?error.code:deadline?.aborted?'embedding_timeout':'embedding_capacity');
+        if(external.aborted)await this.engine.cancel(id);
+        else await this.engine.fail(id,error instanceof ProviderFailure?error.details.code:error instanceof ExecutionFailure&&error.code!=='step_pending'?error.code:deadline?.aborted?'embedding_timeout':'embedding_capacity');
       }
       throw error;
     }
@@ -133,7 +133,7 @@ export class Indexer {
     const task=async()=>{
     this.options.assertModel?.();
     const receipt=this.admission?.({bytes:Buffer.byteLength(text.slice(0,EMBEDDING_INPUT_CODE_UNITS)),operationId});
-    try{const result=await this.requestEmbedding(text,timeoutMs,signal);this.options.assertModel?.();receipt?.finish(result.usage);return this.options.targetDimensions===undefined?result.vector:shapeVector(result.vector,this.options.targetDimensions);}catch(error){receipt?.finish(undefined,true);throw error;}
+    try{const result=await this.requestEmbedding(text,timeoutMs,signal);this.options.assertModel?.();await receipt?.finish(result.usage);return this.options.targetDimensions===undefined?result.vector:shapeVector(result.vector,this.options.targetDimensions);}catch(error){await receipt?.finish(undefined,true);throw error;}
     };
     return this.diagnostics?this.diagnostics.measure('index','embedding',task,()=>({count:1})):task();
   }

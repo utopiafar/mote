@@ -183,7 +183,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
     // terminal receipt so the response reports the finalized sample without a
     // second finalize. Constructing this meter writes nothing until a model starts.
     const hostMeterBase=usageOwner==='query'?observabilityAssembly.admittedUsage(profile.settings.provider,input.modelOverride??profile.settings.model,input.skill??operation,usageAttribution):undefined;
-    let hostReceipt:import('@mote/shared').UsageReceipt|undefined;
+    let hostReceipt:Promise<import('@mote/shared').UsageReceipt>|undefined;
     const hostMeter=hostMeterBase&&{...hostMeterBase,complete:()=>hostReceipt=hostMeterBase.complete(),fail:()=>hostReceipt=hostMeterBase.fail()};
     let hostObserver:ReturnType<typeof createHostRunUsageObserver>|undefined;
     // Latch violations always reject. A missing Host terminal is only a success
@@ -270,7 +270,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       };
     }
     const heartbeat=setInterval(()=>diagnostics.record('agent.heartbeat',{jobId:input.traceContext?.jobId,elapsedMs:Date.now()-startedAt,idleMs:Date.now()-lastActivity,activeQueries:activeQueries.size},'info'),30000);heartbeat.unref();
-    const promise=diagnostics.measure('agent',operation,()=>agent.query(observed,runLease).then(result=>{
+    const promise=diagnostics.measure('agent',operation,()=>agent.query(observed,runLease).then(async result=>{
       taskSignal?.throwIfAborted();
       for(const citation of result.citations)originalIds.add(citation.id);
       assertOriginalDeliveries();
@@ -311,7 +311,7 @@ export function createQueryRuntime(dependencies:QueryRuntimeDependencies):QueryR
       const accounting=runViolation()??runSuccessGap();
       if(accounting)throw accounting;
       trace({type:'query.completed',stage:'validating',phase:'completed',status:'succeeded',payload:{answer:result.answer,citations:result.citations,trace:result.trace,contextUsage:(result as QueryResult & {contextUsage?:unknown}).contextUsage}});
-      const completedUsage=runState.mode==='host'?hostReceipt:undefined;
+      const completedUsage=runState.mode==='host'?await hostReceipt:undefined;
       // A semantic model proposal becomes a host-bound draft only inside this
       // ordinary conversation answer. The proposal itself is never persisted.
       const {draftProposal,currentAction:_untrustedAction,rememberCurrentMessage,...answerResult}=result as QueryResult & Pick<AgentAnswer,'draftProposal'|'rememberCurrentMessage'>;

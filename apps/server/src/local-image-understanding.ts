@@ -73,9 +73,9 @@ export function localImageUnderstanding(options:LocalImageUnderstandingBinding&{
      // ledger needs both token totals and must never fill unknown counts with 0.
      if(response.usage?.inputTokens!==undefined&&response.usage.outputTokens!==undefined)meter?.update({requests:1,reportedRequests:1,inputTokens:response.usage.inputTokens,outputTokens:response.usage.outputTokens,totalTokens:response.usage.inputTokens+response.usage.outputTokens});
      input.onReceipt?.({...selected.receipt,...response.model,model:response.model.id,elapsedMs:response.elapsedMs,...(response.usage?{usage:response.usage}:{})});
-     meter?.finish('completed');return response.result;
+     await meter?.finish('completed');return response.result;
     }catch(error){
-     meter?.finish('failed');
+     await meter?.finish('failed');
      if(signal.aborted)throw error;
      if(timeout.signal.aborted)throw new ProviderFailure({category:'permanent',code:'provider_timeout'});
      if(error instanceof SyntaxError)throw new ImageInterpretationError('Local worker returned invalid JSON');

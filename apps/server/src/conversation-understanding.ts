@@ -433,7 +433,7 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
     signal:input.signal,onUsage:usage=>{sampled=true;meter.update(usage);},onTrace:event=>{if(event.type==='model.admitted')started=true;}});
    input.signal.throwIfAborted();const {output,coverage}=parse(result);
    if(options.selection(input.config).fingerprint!==selected.fingerprint)throw new StoreError('Model settings changed during conversation understanding',409);
-   const usage=meter.finish('completed');
+   const usage=await meter.finish('completed');
    const text=conversationProductText(output);
    return [{kind:'semantic',text,metadata:{productsVersion:work?3:1,...(work?{generationContract,workContract:work.workContract,memoryCoverage:memoryRangeEvaluationCoverageSchema.parse(coverage)}:{}),configuration:selected,materialRef:material.ref,summary:output.summary,
     ...(candidatePolicy?{candidatePolicyFingerprint:candidatePolicy.fingerprint}:{}),
@@ -444,8 +444,8 @@ export function conversationUnderstandingProcessor(options:ConversationUnderstan
   }catch(error){
    // Same admission-wait rule as segment understanding: no receipt while the
    // owner decision is pending.
-   if(!started&&!sampled&&error instanceof ProviderFailure&&error.details.admissionWaiting===true&&error.details.executionStarted===false)meter.discard();
-   else meter.finish('failed');
+   if(!started&&!sampled&&error instanceof ProviderFailure&&error.details.admissionWaiting===true&&error.details.executionStarted===false)await meter.discard();
+   else await meter.finish('failed');
    if(error instanceof AgentTimeoutError)throw retainFailureContext(new ProcessingFailure('permanent','provider_timeout'),
     {...failureContext(error),errorName:error.name,causeCode:error.diagnostic.code});
    if(error instanceof AgentResponseError||error instanceof z.ZodError||error instanceof SyntaxError||error instanceof MemoryOutputValidationError||error instanceof StoreError&&error.statusCode===502){

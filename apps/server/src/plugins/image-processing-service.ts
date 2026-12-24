@@ -26,8 +26,8 @@ export type ImageProcessingPort=Pick<ImageProcessing,'view'|'detail'|'settings'|
 type ImageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   run<T>(task:()=>Promise<T>):Promise<T>;
   update(tokens:TokenUsage):void;
-  completed():UsageReceipt|undefined;
-  failed(error:unknown):UsageReceipt|undefined;
+  completed():Promise<UsageReceipt>|undefined;
+  failed(error:unknown):Promise<UsageReceipt>|undefined;
 };
 export type ImageModelResolver=(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};
 
@@ -90,7 +90,7 @@ export function createImageProcessingService(dependencies:ImageProcessingService
     factory:dependencies.factory,
     metered:async(settings,attribution,task)=>{
       const meter=dependencies.admittedUsage(settings.provider,settings.model,'image-understanding',{agentId:'image-understanding',moduleId:'images',skillId:null,...attribution});
-      return meter.run(async()=>{try{const output=await task(meter.update);meter.completed();return output;}catch(error){meter.failed(error);throw error;}});
+      return meter.run(async()=>{try{const output=await task(meter.update);await meter.completed();return output;}catch(error){await meter.failed(error);throw error;}});
     },
     selection:service=>{
       const selected=dependencies.modelSettings.select('file'),resolved=dependencies.resolveFileModel({...dependencies.processing.currentSettings(),analysisModel:service}),settings=resolved.settings;

@@ -82,7 +82,7 @@ export function assembleMaterials(dependencies:MaterialsAssemblyDependencies){
     input=>{
       const operationId=input.operationId??modelContext.getStore()?.traceContext?.operationId??'embedding:'+randomUUID(),provider='embedding',model=embedding.model;
       const meter=usageLedger.start(provider,model,'embedding',{agentId:'embedding',moduleId:'retrieval',skillId:null,operationId});
-      return {finish:(usage:TokenUsage|undefined,failed?:boolean)=>{if(usage)meter.update(usage);meter.finish(failed?'failed':'completed');}};
+      return {finish:async(usage:TokenUsage|undefined,failed?:boolean)=>{if(usage)await meter.update(usage);await meter.finish(failed?'failed':'completed');}};
     },
     {executor,operationId:()=>modelContext.getStore()?.traceContext?.operationId,
       assertModel:()=>modelAuthorization.assertCurrent(modelConnection('embedding:central',{model:embedding.model,baseUrl:embedding.baseUrl,apiKey:embedding.apiKey})),

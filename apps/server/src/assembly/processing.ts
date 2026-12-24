@@ -46,8 +46,8 @@ import {TranscriptRefinementService} from '../transcript-refinement.js';
 export type AdmittedUsageMeter=(...args:Parameters<UsageLedger['start']>)=>{
   run<T>(task:()=>Promise<T>):Promise<T>;
   update(tokens:TokenUsage):void;
-  completed():UsageReceipt|undefined;
-  failed(error:unknown):UsageReceipt|undefined;
+  completed():Promise<UsageReceipt>|undefined;
+  failed(error:unknown):Promise<UsageReceipt>|undefined;
 };
 
 export type FileModelResolver=(settings:Parameters<FileAnalysis>[2])=>{settings:ModelSettings;identity:ModelAgentIdentity};
@@ -209,8 +209,8 @@ export async function assembleProcessing(dependencies:ProcessingAssemblyDependen
     try{model=await factory(selected,scoped,undefined,identity);const result=await meter.run(()=>model!.query(request));
       const pins=combineSourceContextDependencies([request.contextSourceContextDependencies,result.sourceContextDependencies]);
       assertSourceContextDependencies(sourceContexts,pins);
-      return {...result,...(pins.length?{sourceContextDependencies:pins}:{}),usage:meter.completed()};}
-    catch(error){meter.failed(error);throw error;}finally{await model?.close();}
+      return {...result,...(pins.length?{sourceContextDependencies:pins}:{}),usage:await meter.completed()};}
+    catch(error){await meter.failed(error);throw error;}finally{await model?.close();}
   };
   const semanticFingerprint=()=>{const selected=modelSettings.select('memory');return modelConfiguration(selected.id,selected.settings,modelSettings.view().revision).fingerprint;};
   await migrateLegacyAudioAndIdentityConfig(store.db,configService);

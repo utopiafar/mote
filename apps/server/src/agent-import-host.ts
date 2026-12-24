@@ -86,9 +86,9 @@ export function createAgentImportHost(dependencies:AgentImportHostDependencies):
         ()=>cliResolved?cliResolved.gate.run(runImport,effectiveSignal,operationId,'background'):runImport()));
       // A late preview from a cancelled or revoked preparation cannot become
       // the next Host-validated candidate.
-      effectiveSignal?.throwIfAborted();await lease();meter.completed();
+      effectiveSignal?.throwIfAborted();await lease();await meter.completed();
       return result;
-    }catch(error){meter.failed(error);throw error;}
+    }catch(error){await meter.failed(error);throw error;}
     finally{
       effectiveSignal?.removeEventListener('abort',abort);
       try{await runtime?.close();}finally{if(runtime)active.delete(runtime);}

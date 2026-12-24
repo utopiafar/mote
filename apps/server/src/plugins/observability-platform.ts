@@ -27,7 +27,7 @@ export interface ObservabilityPlatformOptions {
   readonly updateDependencies?:{checkRelease?:ReleaseCheck;clock?:()=>number};
 }
 export interface ObservabilityPlatformDependencies {
-  /** Vault opens the usage domain for this activation, without handing out SQLite. */
+  /** Vault opens the usage domain for this activation, without handing out a raw connection. */
   usageForScope(scope:PluginScope):UsageLedger;
 }
 
@@ -37,8 +37,8 @@ export interface AdmittedUsageMeter {
   /** Idempotent marker for a real model operation; queue admission alone is not usage. */
   modelStarted():void;
   update(tokens:TokenUsage):void;
-  complete():UsageReceipt|undefined;
-  fail():UsageReceipt|undefined;
+  complete():Promise<UsageReceipt>|undefined;
+  fail():Promise<UsageReceipt>|undefined;
 }
 export type AdmittedUsageFactory=(provider:string,model:string,operation:string,attribution?:UsageAttribution)=>AdmittedUsageMeter;
 
@@ -172,7 +172,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
       const access=currentServiceAccess(),check=()=>{current();access?.assertCurrent();};
       return Object.freeze(new UsageLedger(ledger,check).start(...args));
     },
-    operation:(operationId:string,createdAt?:string,finishedAt?:string):OperationUsage=>{current();if(!ledger)throw unavailable();return ledger.operation(operationId,createdAt,finishedAt);},
+    operation:(operationId:string,createdAt?:string,finishedAt?:string):Promise<OperationUsage>=>{current();if(!ledger)throw unavailable();return ledger.operation(operationId,createdAt,finishedAt);},
   });
   const view=(check:()=>void):ObservabilityRead=>Object.freeze({
     snapshot:()=>{check();return flatSnapshot(diagnostics!);},
@@ -283,6 +283,7 @@ export function createObservabilityPlatform(options:ObservabilityPlatformOptions
         await diagnostics.init();
         if(phase!=='created'){await diagnostics.close();throw unavailable();}
         ledger=dependencies.usageForScope(owner);
+        await ledger.ready();ownerCurrent();
         eventLoop=monitorEventLoopDelay({resolution:config.eventLoopResolutionMs??20});
         softwareUpdate=createUpdateService(config.update,config.updateDependencies);
         phase='prepared';

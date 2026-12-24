@@ -198,3 +198,29 @@ test('maintenance awaits sweep, aggregate and measurement and closes a borrowed 
   }finally{await loop.close();}
   assert.equal((await store.db.get('SELECT 1 n'))?.n,1);
 });
+
+test('usage recovery marks interrupted counters incomplete and ordered samples settle within the consumer lease',async t=>{
+  const {store,vault,close}=await activate(t);
+  const owner=createTestScope(),consumer=createTestScope();
+  close.push(owner.close,consumer.close);
+  const createdAt=new Date().toISOString();
+  const tokens={measurement:'thread_cumulative' as const,complete:true,requests:1,reportedRequests:1,inputTokens:5,outputTokens:7,totalTokens:12,cacheReadTokens:0,cacheWriteTokens:0};
+  await store.db.run("INSERT INTO model_usage(id,json) VALUES('interrupted',$1)",[{id:'interrupted',createdAt,status:'running',
+    provider:'generated',model:'generated',attribution:{operationId:'older'},tokens,durationMs:100,estimatedCost:1}]);
+  const usage=vault.usageForAssembly(owner.scope,consumer.scope);
+  const earlier=await usage.operation('older');
+  assert.equal(earlier.items[0]?.status,'failed');
+  assert.equal(earlier.items[0]?.tokens?.complete,false);
+  assert.equal(earlier.items[0]?.estimatedCost,null);
+  const meter=usage.start('generated','generated','query',{operationId:'current',agentId:'query',moduleId:'query',skillId:null});
+  const pending=meter.update(tokens);
+  const final=await meter.finish('completed');
+  await pending;
+  assert.equal(final.tokens?.totalTokens,12);
+  assert.equal((await usage.operation('current')).total.completed,1);
+  const waiting=usage.start('generated','generated','query',{operationId:'waiting',agentId:'query',moduleId:'query',skillId:null});
+  await waiting.discard();
+  assert.equal((await usage.operation('waiting')).items.length,0);
+  await consumer.close();
+  assert.throws(()=>usage.start('generated','generated','query'),{statusCode:503});
+});
