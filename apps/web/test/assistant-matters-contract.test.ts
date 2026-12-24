@@ -16,13 +16,13 @@ import {AssistantCommitments} from '../../server/src/assistant-commitments';
 
 test('real serialized matters, commitments, rules and task questions reach the Web detail and return to their matter',async t=>{
  configureLocale(()=> 'zh-CN');const f=await assistantQuestionFixture(t),taskId=await f.start(),scope=f.command.scope;
- const question=await f.question().catch(async error=>{t.diagnostic(JSON.stringify({task:await f.read(taskId),steps:f.node.store.db.prepare('SELECT kind,state,error FROM execution_steps').all(),providerRequests:f.requests.length}));throw error;});
+ const question=await f.question().catch(async error=>{t.diagnostic(JSON.stringify({task:await f.read(taskId),steps:(await f.node.executor.list({limit:100})).items.map(({kind,state,error})=>({kind,state,error})),providerRequests:f.requests.length}));throw error;});
  const created=await f.api('POST','/api/assistant/matter-commands',{type:'create',requestId:randomUUID(),goal:'Generated shared meeting matter',scope,taskIds:[taskId],evidenceIds:[f.evidenceId]});
  assert.equal(created.statusCode,200,created.body);const matter=created.json(),commitmentId=randomUUID();
  const rule=await f.api('POST','/api/assistant/routines',{requestId:randomUUID(),goal:'Generated meeting review rule',scope,timeZone:'Asia/Shanghai',trigger:{kind:'daily',localTime:'09:15'},matterId:matter.id});
  assert.equal(rule.statusCode,200,rule.body);
- const original=f.node.store.evidence([f.evidenceId])[0].ocrText;
- new AssistantCommitments(f.node.store,f.node.featureServices.evidenceReader).publish({commitmentId,eventId:randomUUID(),kind:'commitment',occurredAt:null,summary:'Generated commitment from the same meeting evidence',
+ const original=(await f.node.store.evidence([f.evidenceId]))[0].ocrText;
+ await new AssistantCommitments(f.node.store,f.node.featureServices.evidenceReader).publish({commitmentId,eventId:randomUUID(),kind:'commitment',occurredAt:null,summary:'Generated commitment from the same meeting evidence',
   changes:{title:'Generated meeting follow-up promise',status:'confirmed',deadline:{text:'after the generated review',at:null},matterId:matter.id},
   evidence:[{id:f.evidenceId,quote:original,offset:0}],evidenceDependencies:{version:1,complete:true,ids:[f.evidenceId]}},undefined,scope,()=>{});
  const matterHash='#/assistant/matters?matter='+matter.id,dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/'+matterHash,pretendToBeVisual:true}),prior=new Map<string,PropertyDescriptor|undefined>();

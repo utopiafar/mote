@@ -1,3 +1,4 @@
+import {tieReportDates} from '../../server/test/fixtures/generated-history.js';
 import {modelView} from './fixtures/model-settings';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -39,8 +40,8 @@ test('real owner HTTP history reaches older pages and exact reports, then remove
  t.after(()=>{globalThis.fetch=nativeFetch;});
  const api=createApi({token:config.privateCredential!.token}),ids=Array.from({length:67},()=>randomUUID()).sort().reverse(),noteId=randomUUID();
  await api.request('/api/notes',{method:'POST',body:JSON.stringify({id:noteId,deviceId:'generated-renderer-device',deviceName:'Generated device',platform:'android',capturedAt:when,text:'Generated cited original'})});
- for(const [index,id] of ids.entries())node.store.saveInsight({...report(id,'Generated finding '+index),citations:[{id:noteId,appName:'Generated note',capturedAt:when,excerpt:'Generated cited original'}]},id);
- node.store.db.prepare('UPDATE insights SET created_at=?').run(when);
+ for(const [index,id] of ids.entries())await node.store.saveInsight({...report(id,'Generated finding '+index),citations:[{id:noteId,appName:'Generated note',capturedAt:when,excerpt:'Generated cited original'}]},id);
+ await tieReportDates(node.store,when);
  await act(async()=>{win.location.hash='#/library/insights?insight='+ids[66];root.render(view(api));});
  await until(()=>(d.querySelector('.insight-report')?.textContent?.includes('Generated finding 66')??false)&&d.querySelectorAll('.workspace-list .workspace-select').length===30);
  assert.equal(d.querySelectorAll('.workspace-list .workspace-select').length,30);assert.ok(!d.querySelector('.workspace-list')!.textContent!.includes('Generated finding 66'));

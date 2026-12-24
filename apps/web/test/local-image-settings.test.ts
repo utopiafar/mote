@@ -1,3 +1,4 @@
+import {openTestStore} from '../../server/test/helpers/pg-test-harness.js';
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
@@ -14,7 +15,7 @@ import {LocalImageSettings,type LocalImageSettingsProps,type LocalImageSettingsC
 import {MediaPreparation} from '../src/MediaPreparation.js';
 import {ApiError,readApiJson,readApiError,type Api} from '../src/api.js';
 import {resources,readResource} from '../src/resource-cache.js';
-import {EvidenceStore as Store,StoreError} from '../../server/src/evidence-store.js';
+import {StoreError} from '../../server/src/evidence-store.js';
 import {ExecutionEngine} from '../../server/src/execution-engine.js';
 import {GitHubPluginReleases} from '../../server/src/plugin-release.js';
 import {createPluginControlPlatform,pluginControlDeclaration,type PluginCenter} from '../../server/src/plugin-center.js';
@@ -151,17 +152,19 @@ test('real plugin and asset producers drive missing-model recovery, stop drainag
     const directory=await mkdtemp(join(tmpdir(),'mote-image-settings-contract-')),prior=MEDIA_CATALOG['local-image'];
     const bytes=Buffer.from('Generated local image asset; never model weights.');
     MEDIA_CATALOG['local-image']={version:'generated-settings-v1',files:[{name:'model.bin',size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),official:'https://example.invalid/generated-model'}]};
-    const assets=new MediaAssets(join(directory,'models')),store=new Store(join(directory,'store')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
+    const assets=new MediaAssets(join(directory,'models')),store=await openTestStore(join(directory,'store')),executor=new ExecutionEngine(store),host=new PluginHost({kind:'central',id:randomUUID()});
     let center:PluginCenter|undefined,running=false,failStart=false,stopGate:ReturnType<typeof gate>|undefined,ui:Awaited<ReturnType<typeof domFixture>>|undefined;
     let stopStarted=gate();
-    const local=createLocalImageProcessing({desired:()=>center?.control.build(control.instanceId)?.desired,modelStatus:async()=>({...assets.status('local-image'),runtimeReady:running}),createWorker:()=>({prepare(){if(failStart)throw Error('Generated startup failure');},start(){running=true;},quiesce(){},async stop(){stopStarted.release();await stopGate?.promise;running=false;},dispose(){running=false;}})});
+    let committed:Awaited<ReturnType<PluginCenter['control']['observeBuild']>>|undefined;
+    const local=createLocalImageProcessing({desired:()=>committed?.()?.desired,modelStatus:async()=>({...assets.status('local-image'),runtimeReady:running}),createWorker:()=>({prepare(){if(failStart)throw Error('Generated startup failure');},start(){running=true;},quiesce(){},async stop(){stopStarted.release();await stopGate?.promise;running=false;},dispose(){running=false;}})});
     const platform=createPluginControlPlatform({store,executor,host,releases:new GitHubPluginReleases(join(directory,'releases')),controlForScope:testPluginStorage(store).controlForScope},[local.registration]);
     const handle=await host.install({identity:{host:host.identity,packageId:'mote.plugin-control',installationId:'generated-control',instanceId:'control',activationId:randomUUID()},contributions:[pluginControlDeclaration],factory:platform.factory});
     const app=Fastify(),serverErrors:Error[]=[];
-    t.after(async()=>{await ui?.unmount();stopGate?.release();await app.close();await handle.close('shutdown');await host.close();await executor.close();store.close();await assets.close();MEDIA_CATALOG['local-image']=prior;await rm(directory,{recursive:true,force:true});});
+    t.after(async()=>{await ui?.unmount();stopGate?.release();await app.close();await handle.close('shutdown');await host.close();await executor.close();await store.close();await assets.close();MEDIA_CATALOG['local-image']=prior;await rm(directory,{recursive:true,force:true});});
     center=platform.assembly;
     // CORE-03 seeds the optional registered build's existing stopped record.
-    center.control.saveBuild({id:control.instanceId,packageId:control.selection.packageId,version:control.selection.version,installationId:randomUUID(),revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:randomUUID()});
+    await center.control.saveBuild({id:control.instanceId,packageId:control.selection.packageId,version:control.selection.version,installationId:randomUUID(),revision:1,desired:null,retired:false,observed:'stopped',blockers:[],operationId:randomUUID()});
+    committed=await center.control.observeBuild(control.instanceId);
     await platform.startBuilds();
     const owner=(request:{headers:{authorization?:string}})=>{if(request.headers.authorization!=='Bearer generated-image-settings-owner')throw new StoreError('Owner required',401);};
     app.setErrorHandler((error,_request,reply)=>{serverErrors.push(error);return reply.code(error instanceof StoreError?error.statusCode:500).send({error:error.message});});
@@ -188,7 +191,7 @@ test('real plugin and asset producers drive missing-model recovery, stop drainag
     assert.equal(ui.toggle().disabled,false,ui.text());
     await command();
     assert.deepEqual(serverErrors,[]);
-    assert.equal(center.control.build(control.instanceId)?.desired?.packageId,control.selection.packageId,ui.text());assert.equal(running,false);assert.ok(ui.text().includes(copy.waiting));assert.ok(ui.text().includes(copy.reasons.model_missing));
+    assert.equal((await center.buildView(control.instanceId)).desired?.packageId,control.selection.packageId,ui.text());assert.equal(running,false);assert.ok(ui.text().includes(copy.waiting));assert.ok(ui.text().includes(copy.reasons.model_missing));
     const bundle=join(directory,'bundle');await mkdir(bundle);await writeFile(join(bundle,'model.bin'),Buffer.alloc(bytes.length));
     await assert.rejects(assets.importBundle('local-image',bundle));
     await command('重试');assert.ok(ui.text().includes(copy.reasons.model_failed));
@@ -197,15 +200,15 @@ test('real plugin and asset producers drive missing-model recovery, stop drainag
     failStart=false;await command('重试');assert.ok(ui.text().includes(copy.ready));assert.equal(running,true);
     assert.match(ui.text(),/后台模型已关闭/,'ready worker does not enable background processing');
     stopStarted=gate();stopGate=gate();await act(async()=>{ui!.toggle().click();await stopStarted.promise;});
-    assert.equal(center.control.build(control.instanceId)?.desired,null);assert.equal(running,true,'stop waits for the worker boundary');
+    assert.equal((await center.buildView(control.instanceId)).desired,null);assert.equal(running,true,'stop waits for the worker boundary');
     await act(async()=>{resources(api).invalidate(()=>true);await settleReads(api);});assert.ok(ui.text().includes(copy.stopping));
     await ui.unmount();stopGate.release();await Promise.all([...writes]);
     // Re-open the persisted control store rather than reusing a hand-written
     // stopped fixture. The production control projects the same durable row.
-    const reopened=new Store(join(directory,'store'));
-    try{assert.equal(testPluginControl(reopened).build(control.instanceId)?.desired,null);}finally{reopened.close();}
+    const reopened=await openTestStore(join(directory,'store'));
+    try{assert.equal((await testPluginControl(reopened).build(control.instanceId))?.desired,null);}finally{await reopened.close();}
     ui.remount();await ui.render(api);assert.equal(ui.toggle().getAttribute('aria-checked'),'false');assert.match(ui.text(),/已关闭/);assert.equal(running,false);assert.equal(assets.ready('local-image'),true);
     assert.ok(states.some(state=>(state as {state:string}).state==='waiting'));assert.ok(states.some(state=>(state as {state:string}).state==='failed'));assert.ok(states.some(state=>(state as {state:string}).state==='ready'));
     assert.ok(calls.filter(call=>call.init.method).every(call=>call.path==='/api/plugin-builds/'+control.instanceId));
-    t.diagnostic('IMG07_INTERFACE '+JSON.stringify({states,model:assets.status('local-image'),build:center.buildView(control.instanceId)}));
+    t.diagnostic('IMG07_INTERFACE '+JSON.stringify({states,model:assets.status('local-image'),build:await center.buildView(control.instanceId)}));
 });

@@ -192,7 +192,11 @@ function checkDomainConsumers(root,violations){
       .map(file=>join(root,'apps/server/src',file+'.ts')).filter(file=>existsSync(file));
   const journeys=['feishu-session-connector','feishu-sync','notion-connector','slack-connector','slack-sync']
     .map(name=>join(root,'apps/server/test','plugin-official-'+name+'.test.ts'));
-  for(const name of ['official-connector-flow','connections-page','source-catalog-production','vault-roundtrip'])journeys.push(join(root,'apps/web/test/'+name+'.test.ts'));
+  for(const name of ['official-connector-flow','connections-page','source-catalog-production','vault-roundtrip','experience-journeys',
+    'activity-memory-results','assistant-matters-contract','assistant-task-contract','chat-light-entry','discovery-history',
+    'local-image-settings','material-processing-settings','operation-feed-contract','recording-export-view','work-progress-host'])
+    journeys.push(join(root,'apps/web/test/'+name+'.test.ts'));
+  journeys.push(join(root,'apps/web/test/experience-fixtures.tsx'));
   consumers.push(...journeys.filter(file=>existsSync(file)));
   const official=walkSourceFiles(join(root,'official-plugins'));
   for(const file of [...consumers,...official]){

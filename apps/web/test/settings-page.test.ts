@@ -143,9 +143,9 @@ test('ST1-05 ST1-06 the notification subpage writes the existing configuration a
  const settings={enabled:true,timeZone:'Asia/Shanghai',quietHours:{start:'22:00',end:'08:00'},minIntervalMinutes:60};
  assert.deepEqual(notificationSettings(configuration(settings)).quietHours,{start:'22:00',end:'08:00'});
  const card={id:'generated-card',revision:'generated-revision',title:'Generated card',reason:'Generated reason',origin:'2026-11-20T15:00:00Z',currentVersionAt:'2026-11-20T15:00:00Z',state:'open',readAt:null,feedback:[]};
- const notifications=(candidate:unknown,now:string)=>new AssistantNotifications({notificationCandidates:()=>[candidate]} as never,()=>settings as never,()=>Date.parse(now)).snapshot({});
- assert.deepEqual(notifications(card,'2026-11-20T15:30:00Z').items,[],'a card raised at 23:00 stays quiet until 08:00');
- assert.equal(notifications(card,'2026-11-21T00:00:00Z').items.length,1,'the same card appears when quiet hours end');
+ const notifications=(candidate:unknown,now:string)=>new AssistantNotifications({notificationCandidates:async()=>[candidate]} as never,()=>settings as never,()=>Date.parse(now)).snapshot({kind:'all'});
+ assert.deepEqual((await notifications(card,'2026-11-20T15:30:00Z')).items,[],'a card raised at 23:00 stays quiet until 08:00');
+ assert.equal((await notifications(card,'2026-11-21T00:00:00Z')).items.length,1,'the same card appears when quiet hours end');
 
  const {root,d}=await fixture(t,'#/preferences/notifications');
  await act(async()=>root.render(React.createElement(Notifications,{api,onPage:()=>{}})));
@@ -160,5 +160,5 @@ test('ST1-05 ST1-06 the notification subpage writes the existing configuration a
  await act(async()=>button(d,'保存').click());
  assert.equal(writes.at(-1)!.value.enabled,false);
  const disabled={...settings,enabled:false};
- assert.deepEqual(new AssistantNotifications({notificationCandidates:()=>[card]} as never,()=>disabled as never,()=>Date.parse('2026-11-21T00:00:00Z')).snapshot({}).items,[],'disabling notifications empties the assistant snapshot');
+ assert.deepEqual((await new AssistantNotifications({notificationCandidates:async()=>[card]} as never,()=>disabled as never,()=>Date.parse('2026-11-21T00:00:00Z')).snapshot({kind:'all'})).items,[],'disabling notifications empties the assistant snapshot');
 });
