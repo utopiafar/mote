@@ -13,7 +13,7 @@ import {AssistantCards} from '../src/assistant-cards.js';
 import {AssistantMatters} from '../src/assistant-matters.js';
 import {EvidenceReader} from '../src/evidence-reader.js';
 import {SourceStore} from '../src/sources.js';
-import {MaterialStore} from '../src/materials.js';
+import {MaterialStore,materialId,type MaterialDraft} from '../src/materials.js';
 import {JobQueue} from '../src/job-queue.js';
 import {BackgroundModelAuthorization} from '../src/background-model-authorization.js';
 import {BatchProcessing} from '../src/batch-processing.js';
@@ -21,7 +21,8 @@ import {AssistantCommitments} from '../src/assistant-commitments.js';
 import {AssistantFollowup} from '../src/assistant-followup.js';
 import {readFollowupStatus} from '../src/assistant-followup-status.js';
 function fixture(store:EvidenceStore){
-  const reader=new EvidenceReader(store,new SourceStore(store)),materials=new MaterialStore(store);
+  const materials=new MaterialStore(store),sources=new SourceStore(store);
+  const reader=new EvidenceReader(store,sources,undefined,undefined,undefined,materials);
   const queue=new JobQueue(store),auth=new BackgroundModelAuthorization(store,()=>[]);
   queue.bindModelAuthority(auth);
   const check=async(ids:readonly string[])=>assert.equal((await reader.memories.readCurrentEvidence(ids)).length,ids.length);
@@ -32,8 +33,8 @@ function fixture(store:EvidenceStore){
       evidenceDependencies:{version:1,complete:true,ids:[...ids]}};
   },check,check,async result=>check(result.evidenceDependencies?.ids??[]),()=>undefined,()=>1,true,reader.memories);
   const service:AssistantFollowup=new AssistantFollowup(store,materials,reader,new AssistantCards(store,reader),new AssistantCommitments(store,reader),
-    new AssistantMatters(store),batch,check,undefined,auth,()=>true);
-  return {service,queue,materials,batch};
+    new AssistantMatters(store),batch,check,undefined,auth,async()=>true);
+  return {service,queue,materials,batch,sources,reader,auth,check};
 }
 test('follow-up status pages past filtered changes and counts eligible blocked tasks once',async t=>{
   const {db}=await setup(t);
@@ -64,4 +65,81 @@ test('activation atomically compacts only settled automatic reviews and clears b
     assert.equal((await db.get("SELECT input_json->>'settled' settled FROM task_records WHERE id='assistant.followup1'"))?.settled,'true');
     assert.equal((await db.get("SELECT result_json FROM task_records WHERE id='batch1'"))?.result_json,null);
   }finally{await service.close();await queue.close();}
+});
+function draft(text:string,externalId='generated'):MaterialDraft{
+  const sourceId='fixture-source';
+  return {id:materialId(sourceId,externalId),kind:'coding.session',schemaVersion:1,title:'Generated session',
+    origin:{sourceId,externalId,firstAt:'2026-09-24T01:00:00.000Z',lastAt:'2026-09-24T01:05:00.000Z'},
+    members:[{id:'member',kind:'source-item',ref:'source-item:generated:1',revision:'v1',locator:{message:1}}],
+    blocks:[{id:'message',kind:'text',format:'plain',text,memberIds:['member'],locator:{message:1}}],
+    coverage:{state:'complete'},fidelity:{state:'lossless'},retention:{original:'retained',policy:'keep'}};
+}
+test('manual follow-up joins the admission receipt, replays once and validates the stored review at settlement',async t=>{
+  const store=await setup(t);
+  const {service,queue,materials,batch,sources}=fixture(store);
+  try{
+    await service.initialize();await batch.start();
+    const first=await publishedSource(sources);
+    const material=await materials.publish(first);
+    const input={operationId:'generated:'+randomUUID(),requestId:randomUUID(),mode:{kind:'change' as const},materialRefs:[material.ref],scope:{kind:'all' as const}};
+    const admission={identities:[],connections:[]};
+    await assert.rejects(service.start(input,admission,()=>{},async()=>{await store.db.get('SELECT 1');throw Error('withdrawn');}),/withdrawn/);
+    assert.equal((await store.db.all('SELECT id FROM jobs')).length,0);
+    const [a,b]=await Promise.all([service.start(input,admission),service.start(input,admission)]);
+    assert.equal(a.id,b.id);
+    const plan=(await service.progress(a.id)).batch!;
+    await queue.drain(plan.items.map(item=>item.id));
+    const progress=await batch.progress(plan.task.id);
+    assert.equal(progress.task.state,'succeeded',JSON.stringify(progress));
+    const result=await service.finish(a.id);
+    assert.equal((await service.progress(a.id)).task.state,'succeeded');
+    assert.deepEqual(await service.finish(a.id),result);
+  }finally{await service.close();await queue.close();}
+});
+import {ContextRecallService} from '../src/context-recall.js';
+async function publishedSource(sources:SourceStore,kind:'custom'|'upload'='upload'){
+  const text='Generated follow-up source.';
+  await sources.register({id:'fixture-source',name:'Generated',deviceId:'generated',kind,platform:'import',retention:'archive',enabled:true});
+  const origin=await sources.upsert('fixture-source',{externalId:'generated',revision:'1',observedAt:'2026-09-24T01:03:00Z',kind:'message',layer:'original',text});
+  return {...draft(text),kind:'mote.note',members:[{id:'member',kind:'capture' as const,ref:'capture:'+origin.id}]};
+}
+test('related material recall awaits the disclosure policy and rechecks it before returning titles',async t=>{
+  const store=await setup(t);
+  const {service,queue,materials,sources,reader}=fixture(store);
+  try{
+    const material=await materials.publish(await publishedSource(sources));
+    const recall=new ContextRecallService(store,reader);
+    const input={titles:['Generated'],excerpts:['Generated'],asOf:'2026-09-25T01:00:00Z'};
+    const allowed=await recall.recall(input,async()=>true);
+    assert.deepEqual(allowed.relatedMaterials.map(m=>m.ref),[material.ref]);
+    let checks=0;
+    const withdrawn=await recall.recall(input,async()=>{await store.db.get('SELECT 1');return ++checks===1;});
+    assert.deepEqual(withdrawn.relatedMaterials,[]);
+    assert.deepEqual(withdrawn.evidenceIds,[]);
+  }finally{await service.close();await queue.close();}
+});
+import {AssistantChangeFeed} from '../src/assistant-change-feed.js';
+test('concurrent change polls drive one automatic batch and compact only after settlement',async t=>{
+  const store=await setup(t);
+  const {service,queue,materials,sources,auth,check,batch}=fixture(store);
+  const feed=new AssistantChangeFeed(store,materials,auth,check,Date.now,0);
+  try{
+    await feed.initialize();await service.initialize();await batch.start();
+    const material=await publishedSource(sources,'custom');
+    const original=material.members[0].ref;
+    await materials.publish(material);
+    await store.db.transaction(async()=>{await auth.receive(original,{sourceId:'fixture-source'});});
+    await feed.tick();
+    const changes=await feed.ready();
+    assert.equal(changes.length,1);
+    assert.deepEqual(await feed.selectReady(1,()=>true,()=>{},async()=>false),[]);
+    await Promise.all([service.tick(feed),service.tick(feed)]);
+    const ids=await store.db.all<{id:string}>("SELECT id FROM jobs WHERE kind='batch.item'");
+    assert.equal(ids.length,1);
+    await queue.drain(ids.map(row=>row.id));
+    await service.tick(feed);
+    assert.equal((await store.db.get("SELECT state FROM task_records WHERE id=$1",[changes[0].task.id]))?.state,'succeeded');
+    assert.equal((await store.db.get("SELECT input_json->>'settled' settled FROM task_records WHERE kind='assistant.followup'"))?.settled,'true');
+    assert.deepEqual(await service.feedStatus(),{pendingCount:0,blockedCount:0,canRetry:false});
+  }finally{await service.close();await queue.close();auth.close();}
 });

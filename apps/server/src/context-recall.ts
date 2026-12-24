@@ -150,7 +150,7 @@ export class ContextRecallService {
 
   async recall(
     input:ContextRecallInput,
-    allowsAutomatic:(ids:readonly string[])=>boolean,
+    allowsAutomatic:(ids:readonly string[])=>boolean|Promise<boolean>,
   ):Promise<ContextRecallResult> {
     const terms=extractRecallTerms({
       titles:input.titles,
@@ -181,9 +181,9 @@ export class ContextRecallService {
           limit:6,
         },false);
         for(const item of page.items){
-          if(memoriesById.has(item.id)||memoriesById.size>=maxMemories)continue;
+          if(!('evidence' in item)||memoriesById.has(item.id)||memoriesById.size>=maxMemories)continue;
           const depIds=[item.id,...item.evidenceIds];
-          if(!allowsAutomatic(depIds))continue;
+          if(!await allowsAutomatic(depIds))continue;
           memoriesById.set(item.id,{
             id:item.id,
             version:item.version,
@@ -208,10 +208,10 @@ export class ContextRecallService {
     const lowerTerms=terms.map(t=>t.toLocaleLowerCase());
     if(this.options.cards&&lowerTerms.length){
       try{
-        const reviewed=this.options.cards.review(allScope,100,{staleMode:'suppression_only'}).items;
+        const reviewed=(await this.options.cards.review(allScope,100,{staleMode:'suppression_only'})).items;
         for(const card of reviewed){
           if(matchedCardIds.length>=maxMatchedCards)break;
-          if(card.state!=='open'||card.evidenceStale||!allowsAutomatic(card.evidenceDependencies.ids))continue;
+          if(card.state!=='open'||card.evidenceStale||!await allowsAutomatic(card.evidenceDependencies.ids))continue;
           const hay=`${card.title}\n${card.body}\n${card.subject??''}`.toLocaleLowerCase();
           if(lowerTerms.some(t=>hay.includes(t))){
             matchedCardIds.push(card.id);
@@ -224,10 +224,10 @@ export class ContextRecallService {
     const matchedCommitmentIds:string[]=[];
     if(this.options.commitments&&lowerTerms.length){
       try{
-        const page=this.options.commitments.page({scope:allScope,limit:60});
+        const page=await this.options.commitments.page({scope:allScope,limit:60});
         for(const item of page.items){
           if(matchedCommitmentIds.length>=maxMatchedCommitments)break;
-          if(['completed','cancelled'].includes(item.status)||!allowsAutomatic(item.evidenceDependencies.ids))continue;
+          if(['completed','cancelled'].includes(item.status)||!await allowsAutomatic(item.evidenceDependencies.ids))continue;
           const hay=`${item.title}\n${item.timeline.map(e=>e.summary).join(' ')}`.toLocaleLowerCase();
           if(lowerTerms.some(t=>hay.includes(t))){
             matchedCommitmentIds.push(item.id);
@@ -241,35 +241,35 @@ export class ContextRecallService {
     const relatedMaterials:RelatedMaterialLead[]=[];
     const seenMat=new Set<string>(input.excludeMaterialIds??[]);
     const db=this.store.db;
-    if(terms.length&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='material_state'").get()&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_links'").get()){
+    if(terms.length){
       const minAtIso=input.materialContentMs!==undefined
         ?new Date(input.materialContentMs-2*86_400_000).toISOString()
         :undefined;
       for(const term of terms.slice(0,5)){
         if(relatedMaterials.length>=maxRelatedMaterials)break;
         const like=`%${term.replace(/[%_\\]/g,'\\$&')}%`;
-        const rows=db.prepare(`
-          SELECT h.item_id AS id,h.revision,COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at) AS at,
-                 COALESCE(json_extract(c.payload_json,'$.windowTitle'),json_extract(h.metadata_json,'$.external_id')) AS title,
-                 c.id AS capture_id
+        const rows=await db.all<{id:string;revision:string;at:Date;title:string;capture_id:string}>(`
+          SELECT h.item_id AS id,h.revision,
+                 COALESCE((h.metadata_json->>'last_at')::timestamptz,(h.metadata_json->>'first_at')::timestamptz,h.updated_at) AS at,
+                 COALESCE(c.payload_json->>'windowTitle',h.metadata_json->>'external_id') AS title,c.id AS capture_id
           FROM material_state h
-          LEFT JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision AND m.target_type='capture'
-          LEFT JOIN items c ON c.id=SUBSTR(m.target_id,9) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL
-          WHERE h.kind='material_head' AND h.current=1 AND CAST(json_extract(h.metadata_json,'$.sequence') AS INTEGER)>=CAST(COALESCE(json_extract(h.metadata_json,'$.min_visible_sequence'),1) AS INTEGER)
-            AND (json_extract(h.metadata_json,'$.external_id') LIKE ? ESCAPE '\\' OR COALESCE(json_extract(c.payload_json,'$.windowTitle'),'') LIKE ? ESCAPE '\\')
-            ${minAtIso?"AND COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at)>=?":''}
-          ORDER BY COALESCE(json_extract(h.metadata_json,'$.last_at'),json_extract(h.metadata_json,'$.first_at'),h.updated_at) DESC
-          LIMIT 6
-        `).all(...(minAtIso?[like,like,minAtIso]:[like,like])) as {id:string;revision:string;at:string;title:string;capture_id:string|null}[];
+          JOIN evidence_links m ON m.owner_type='material_rev' AND m.owner_id=h.item_id||'@'||h.revision AND m.target_type='capture'
+          JOIN items c ON c.id=SUBSTR(m.target_id,9) AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND NOT c.privacy_excluded
+          WHERE h.kind='material_head' AND h.current AND (h.metadata_json->>'sequence')::bigint>=COALESCE((h.metadata_json->>'min_visible_sequence')::bigint,1)
+            AND (h.metadata_json->>'external_id' ILIKE $1 OR c.payload_json->>'windowTitle' ILIKE $1)
+            AND ($2::timestamptz IS NULL OR COALESCE((h.metadata_json->>'last_at')::timestamptz,(h.metadata_json->>'first_at')::timestamptz,h.updated_at)>=$2)
+          ORDER BY at DESC,h.item_id,c.id LIMIT 6
+        `,[like,minAtIso??null]);
         for(const row of rows){
           if(seenMat.has(row.id)||relatedMaterials.length>=maxRelatedMaterials)continue;
-          if(row.capture_id&&!allowsAutomatic([row.capture_id]))continue;
+          const ref=`material:${row.id}@${row.revision}`;
+          if(!await allowsAutomatic([row.capture_id])||!await this.reader.queryMaterialReference(ref,allScope))continue;
           seenMat.add(row.id);
           relatedMaterials.push({
             materialId:row.id,
             ref:`material:${row.id}@${row.revision}`,
             title:String(row.title||'').slice(0,160),
-            at:String(row.at||''),
+            at:row.at.toISOString(),
             matchedTerm:term,
             ...(row.capture_id?{captureId:row.capture_id}:{}),
           });
@@ -278,6 +278,9 @@ export class ContextRecallService {
       }
     }
 
+    if(evidenceIds.size&&(!await allowsAutomatic([...evidenceIds])||!await this.reader.contextDependenciesAllowed([...evidenceIds]))){
+      return {terms,memories:[],matchedCardIds:[],matchedCommitmentIds:[],relatedMaterials:[],evidenceIds:[],stage2MaxToolCalls:3};
+    }
     return {
       terms,
       memories:[...memoriesById.values()],

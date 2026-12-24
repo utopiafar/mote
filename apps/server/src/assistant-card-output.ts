@@ -118,7 +118,7 @@ export function withAssistantCardOutput<T>(
  input:QueryInput,
  schema:z.ZodType<T,z.ZodTypeDef,unknown>,
  format:string,
- check?:(value:T,result:AgentAnswer)=>AssistantCheckIssue|undefined,
+ check?:(value:T,result:AgentAnswer)=>AssistantCheckIssue|undefined|Promise<AssistantCheckIssue|undefined>,
  onValidationFailure?:(failure:AssistantValidationFailure)=>void,
 ):QueryInput {
  const reject=(detail:string)=>({code:'assistant_output_schema',feedback:`Return the review as a JSON object with no surrounding Markdown or explanation. ${detail}`});
@@ -154,7 +154,7 @@ export function withAssistantCardOutput<T>(
    });
    return reject(described.map(item=>item.feedback).join(' '));
   }
-  const issue=check?.(parsed.data,result);
+  const issue=await check?.(parsed.data,result);
   if(issue){
    if(typeof issue==='string'){
     onValidationFailure?.({runId:result.runId,code:'assistant_output_schema'});
