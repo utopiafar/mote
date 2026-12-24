@@ -2,7 +2,6 @@ import type {DatabaseSync} from 'node:sqlite';
 import {MEMORY_RESULTS_REVISION,bumpProjectionRevision} from './projection-revisions.js';
 import type {SchemaInstallation} from './schema-installation.js';
 import {EVIDENCE_LINKS_DDL} from './unified-storage.js';
-import {installDailyEvidenceStats,memoryDailyProjectionSnapshot,prepareDailyEvidenceStatsForWrites,recordDailyMemoryInserted,recordDailyMemoryUpdated,rebuildAllDailyEvidenceStats} from './daily-evidence-stats.js';
 
 export const MEMORY_CHANGE_TABLE='_mote_op_memory_changes';
 const memoryHooked=new WeakSet<DatabaseSync>();
@@ -32,7 +31,6 @@ export function recordMemoryOperationChange(db:DatabaseSync,ids:string|readonly 
   if(!exists)return;
  }
  synchronizeMemoryMaterialColumns(db,list);
- rebuildAllDailyEvidenceStats(db);
  const stmt=db.prepare(`INSERT OR IGNORE INTO temp.${MEMORY_CHANGE_TABLE}(id) VALUES(?)`);
  for(const id of list)stmt.run(id);
 }
@@ -161,18 +159,11 @@ export function insertMemoryRow(
  const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(createdAt,typeof memoryOrJson==='string'?json:memoryOrJson);
  const verb=options.replace?'INSERT OR REPLACE':options.ignore?'INSERT OR IGNORE':'INSERT';
  const material=memoryMaterialColumns(memoryOrJson);
- // Restores insert stale versions. They cannot add to a published-only bucket.
- // The next projection read or visible write checks the accumulated revision once.
- // A replacement can remove a published version even if its new value is stale.
- const affectsDailyStats=options.replace||material.status==='published';
- if(affectsDailyStats)prepareDailyEvidenceStatsForWrites(db);
  const res=db.prepare(
   `${verb} INTO memories(id,created_at,json,sort_at,event_start,event_end,event_time_basis,status,superseded_by,superseded_at,valid_from,valid_until,tier,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
  ).run(id,createdAt,json,sortAt,eventStart,eventEnd,eventTimeBasis,material.status,material.supersededBy,material.supersededAt,material.validFrom,material.validUntil,material.tier,material.kind);
  const changes=Number(res.changes??0);
  if(changes>0){
-  if(options.replace)rebuildAllDailyEvidenceStats(db);
-  else if(affectsDailyStats)recordDailyMemoryInserted(db,id);
   bumpProjectionRevision(db,MEMORY_RESULTS_REVISION);
  }
  return {changes,tier};
@@ -185,16 +176,14 @@ export function updateMemoryRowJson(
  memoryOrJson:string|MemoryTemporalLike,
  createdAt?:string,
 ):{changes:number;tier:string|null}{
- prepareDailyEvidenceStatsForWrites(db);
  const json=typeof memoryOrJson==='string'?memoryOrJson:JSON.stringify(memoryOrJson);
  const resolvedCreatedAt=createdAt??String((db.prepare('SELECT created_at FROM memories WHERE id=?').get(id) as {created_at?:string}|undefined)?.created_at??'');
  const {sortAt,eventStart,eventEnd,eventTimeBasis,tier}=computeMemoryTemporalColumns(resolvedCreatedAt,typeof memoryOrJson==='string'?json:memoryOrJson);
- const material=memoryMaterialColumns(memoryOrJson),before=memoryDailyProjectionSnapshot(db,id);
+ const material=memoryMaterialColumns(memoryOrJson);
  const res=db.prepare(
   'UPDATE memories SET json=?,sort_at=?,event_start=?,event_end=?,event_time_basis=?,status=?,superseded_by=?,superseded_at=?,valid_from=?,valid_until=?,tier=?,kind=? WHERE id=?',
  ).run(json,sortAt,eventStart,eventEnd,eventTimeBasis,material.status,material.supersededBy,material.supersededAt,material.validFrom,material.validUntil,material.tier,material.kind,id);
  const changes=Number(res.changes??0);
- if(changes>0)recordDailyMemoryUpdated(db,id,before);
  return {changes,tier};
 }
 
@@ -294,6 +283,5 @@ export function memoryStorageSchema(db:DatabaseSync){
   db.exec(`UPDATE memories SET sort_at=${memorySortAtExpr('memories')},event_start=${memoryEventStartExpr('memories')},event_end=${memoryEventEndExpr('memories')},event_time_basis=${memoryEventBasisExpr('memories')} WHERE sort_at IS NULL OR event_start IS NULL`);
  }
  backfillMemoryMaterialColumns(db);
- installDailyEvidenceStats(db);
  ensureMemoryOperationChangeHook(db);
 }

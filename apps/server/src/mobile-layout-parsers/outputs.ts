@@ -1,35 +1,33 @@
-import type {DatabaseSync} from 'node:sqlite';
+import type {PgDatabase} from '../pg-database.js';
 import type {AppLayoutParseInput,AppLayoutParseResult} from '@mote/shared';
-import {recordSupersedeChange,recordUpsertChange} from '../retirement-hooks.js';
-import {upsertItemFts} from '../unified-storage.js';
+import {writeChanges} from '../pg-evidence.js';
 import {structuredMobileFactFields,structuredMobileFactText} from './registry.js';
 
 export const MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD=0.8;
 
-function writeOutput(db:DatabaseSync,input:{itemId:string;kind:'ocr_layout'|'structured_fact';revision:string;text:string;metadata:Record<string,unknown>;now:string}){
+async function writeOutput(tx:import("../pg-database.js").PgTransaction,input:{itemId:string;kind:'ocr_layout'|'structured_fact';revision:string;text:string;metadata:Record<string,unknown>;now:string}){
   const id=`mobile:${input.kind}:${input.itemId}`;
-  if(db.prepare('UPDATE item_outputs SET current=0,updated_at=? WHERE item_id=? AND kind=? AND current=1').run(input.now,input.itemId,input.kind).changes)
-    recordSupersedeChange(db,input.itemId,input.now);
-  db.prepare(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=1,updated_at=excluded.updated_at`)
-    .run(id,input.itemId,input.kind,input.revision,input.text,JSON.stringify(input.metadata),input.now,input.now);
-  recordUpsertChange(db,input.itemId,input.now);
+  if((await tx.run('UPDATE item_outputs SET current=false,updated_at=$1 WHERE item_id=$2 AND kind=$3 AND current',[input.now,input.itemId,input.kind])).changes)
+    await writeChanges(tx,[input.itemId],'supersede');
+  await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at)
+    VALUES($1,$2,$3,$4,$5,$6,true,$7,$7) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,content_text=excluded.content_text,metadata_json=excluded.metadata_json,current=true,updated_at=excluded.updated_at`,
+    [id,input.itemId,input.kind,input.revision,input.text,input.metadata,input.now]);
+  await writeChanges(tx,[input.itemId],'upsert');
 }
 
-export function publishMobileLayoutOutputs(
-  db:DatabaseSync,
+export async function publishMobileLayoutOutputs(
+  db:PgDatabase,
   itemId:string,
   input:AppLayoutParseInput,
   result:AppLayoutParseResult,
   now=new Date().toISOString(),
   promote=true,
-):{structuredText:string;promoted:boolean}{
-  const own=!db.isTransaction;
-  if(own)db.exec('BEGIN IMMEDIATE');
-  try{
+){
+  return db.transaction(async tx=>{
+    if(!await tx.get('SELECT id FROM items WHERE id=$1 AND deleted_at IS NULL AND NOT privacy_excluded FOR UPDATE',[itemId]))throw Error('evidence_changed');
     if(input.ocrBoxes?.length){
       const text=input.ocrBoxes.slice().sort((a,b)=>a.bbox.y-b.bbox.y||a.bbox.x-b.bbox.x).map(box=>box.text).join('\n');
-      writeOutput(db,{itemId,kind:'ocr_layout',revision:'1',text,now,metadata:{
+      await writeOutput(tx,{itemId,kind:'ocr_layout',revision:'1',text,now,metadata:{
         version:1,screenWidth:input.screenWidth,screenHeight:input.screenHeight,boxes:input.ocrBoxes,
         parserId:result.parserId,parserVersion:result.parserVersion,matched:result.matched,confidence:result.confidence,diagnostics:result.diagnostics??[],
       }});
@@ -39,7 +37,7 @@ export function publishMobileLayoutOutputs(
       const fact=result.fact;
       structuredText=structuredMobileFactText(fact);
       const fields=structuredMobileFactFields(fact);
-      writeOutput(db,{itemId,kind:'structured_fact',revision:`${result.parserId}@${result.parserVersion}`,text:structuredText,now,metadata:{
+      await writeOutput(tx,{itemId,kind:'structured_fact',revision:`${result.parserId}@${result.parserVersion}`,text:structuredText,now,metadata:{
         version:1,fact,fields,structuredKind:fact.kind,appId:input.packageName,
         ...(input.appVersionName?{appVersion:input.appVersionName}:{}),
         ...(['content_view','content_feed','media_view'].includes(fact.kind)&&'pageKind' in fact&&fact.pageKind?{pageKind:fact.pageKind}:{}),
@@ -48,21 +46,13 @@ export function publishMobileLayoutOutputs(
         parserId:result.parserId,parserVersion:result.parserVersion,confidence:result.confidence,
       }});
       if(promote&&result.confidence>=MOBILE_STRUCTURED_CONFIDENCE_THRESHOLD&&structuredText){
-        const row=db.prepare('SELECT title,content_text FROM items WHERE id=?').get(itemId) as {title:string;content_text:string}|undefined;
-        if(row&&!row.content_text.includes(structuredText)){
-          const content=[row.content_text,structuredText].filter(Boolean).join('\n');
-          db.prepare('UPDATE items SET content_text=?,updated_at=? WHERE id=?').run(content,now,itemId);
-          upsertItemFts(db,itemId,'capture',row.title,content);
-          promoted=true;
-        }
+        const updated=await tx.run(`UPDATE items SET content_text=concat_ws(chr(10),content_text,$2::text),
+          search_text=concat_ws(chr(10),search_text,$2::text),updated_at=$3 WHERE id=$1 AND strpos(content_text,$2)=0`,[itemId,structuredText,now]);
+        promoted=updated.changes>0;
       }
-    }else if(db.prepare("UPDATE item_outputs SET current=0,updated_at=? WHERE item_id=? AND kind='structured_fact' AND current=1").run(now,itemId).changes){
-      recordSupersedeChange(db,itemId,now);
+    }else if((await tx.run("UPDATE item_outputs SET current=false,updated_at=$1 WHERE item_id=$2 AND kind='structured_fact' AND current",[now,itemId])).changes){
+      await writeChanges(tx,[itemId],'supersede');
     }
-    if(own)db.exec('COMMIT');
     return {structuredText,promoted};
-  }catch(error){
-    if(own&&db.isTransaction)db.exec('ROLLBACK');
-    throw error;
-  }
+  });
 }

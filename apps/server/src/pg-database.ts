@@ -136,6 +136,8 @@ export class PgDatabase extends PgExecutor {
     frame.hooks.push(hook);
   }
 
+  get inTransaction() { return !!this.context.getStore(); }
+
   private async invoke<T>(frame: Frame, fn: (tx: PgTransaction) => Promise<T>) {
     const tx = new PgTransaction(() => {
       frame.assertActive();

@@ -1,12 +1,11 @@
-import {installSchemaPlan} from './schema-installation.js';
-import {evidenceMaterialLineageSchemaInstallation} from './asset-evidence-schema.js';
+import {allocateSequence} from './pg-database.js';
+import {PgParams,removeArtifacts,substringPattern} from './pg-evidence.js';
+import {visibleCaptureSql} from './file-access.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {z} from 'zod';
 import type {CaptureRecord} from '@mote/shared';
 import type {EvidenceStore as Store,Range} from './evidence-store.js';
-import {insertItemFts,installUnifiedStorageSchema} from './unified-storage.js';
-import {deleteContextArtifacts} from './retirement-hooks.js';
 import {syncContextArtifactEdges} from './evidence-links.js';
 
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -27,79 +26,36 @@ export function observationKey(record:{id:string;deviceId:string;capturedAt:stri
     record.source==='screen'||record.source==='ui_page'?Math.floor(Date.parse(record.capturedAt)/300000):record.id]);
 }
 export class EvidenceArchive {
-  constructor(readonly store:Store){
-    const db=store.db;
-    installUnifiedStorageSchema(db);
-    db.function('mote_observation_key',{deterministic:true},json=>observationKey(JSON.parse(String(json))));
-    db.exec('PRAGMA recursive_triggers=ON');
-    const own=!db.isTransaction;
-    if(own)db.exec('BEGIN IMMEDIATE');
-    try{
-      db.exec(`
-        DROP TRIGGER IF EXISTS dirty_created;
-        DROP TRIGGER IF EXISTS dirty_changed;
-        DROP TRIGGER IF EXISTS artifacts_search_insert;
-        DROP TRIGGER IF EXISTS artifacts_search_delete;
-        DROP TRIGGER IF EXISTS artifacts_fts_unified_insert;
-        DROP TRIGGER IF EXISTS artifacts_fts_unified_delete;
-        DROP TRIGGER IF EXISTS context_observation_insert;
-        DROP TRIGGER IF EXISTS context_observation_delete;
-        DROP TRIGGER IF EXISTS context_observation_update;
-        DROP TRIGGER IF EXISTS context_evidence_change;
-        DROP TRIGGER IF EXISTS artifact_memory_invalidation;
-        DROP TRIGGER IF EXISTS artifact_invalidate_descendants;
-        DROP TABLE IF EXISTS artifacts_fts;
-        DROP TABLE IF EXISTS memory_artifact_dependencies;
-        DROP TABLE IF EXISTS artifact_dependencies;
-        DROP TABLE IF EXISTS artifact_material_inputs;
-        DROP TABLE IF EXISTS artifact_inputs;
-        DROP TABLE IF EXISTS artifact_events;
-        DROP TABLE IF EXISTS context_artifacts;
-        DROP TABLE IF EXISTS context_dirty;
-        DROP TABLE IF EXISTS context_observations;
-        DROP TABLE IF EXISTS context_contents;
-
-        CREATE INDEX IF NOT EXISTS items_cap_observation_key ON items(observation_key,occurred_at,id) WHERE observation_key IS NOT NULL;
-      `);
-      if(db.prepare('SELECT 1 FROM items WHERE fingerprint IS NOT NULL AND observation_key IS NULL LIMIT 1').get()){
-        db.exec('UPDATE items SET observation_key=mote_observation_key(payload_json) WHERE fingerprint IS NOT NULL AND observation_key IS NULL');
+  constructor(readonly store:Store){}
+  async revision(id:string){
+    return (await this.store.db.get<{revision:string}>("SELECT revision FROM item_outputs WHERE id=$1 AND kind='ctx_artifact'",[id]))?.revision;
+  }
+  async fingerprint(id:string){return (await this.fingerprints([id])).get(id)??null;}
+  async fingerprints(ids:readonly string[]){
+    const rows=await this.store.db.all<{id:string;fingerprint:string;source:string;results:unknown[]}>(`
+      SELECT i.id,i.fingerprint,i.capture_source AS source,coalesce((
+        SELECT jsonb_agg(jsonb_build_object('kind',o.revision,'text',o.metadata_json->>'text') ORDER BY o.revision)
+        FROM item_outputs o WHERE o.item_id=i.id AND o.kind='perception_result' AND o.current),'[]') AS results
+      FROM items i WHERE i.id=ANY($1) AND i.fingerprint IS NOT NULL AND i.deleted_at IS NULL AND NOT i.privacy_excluded
+        AND i.canonical_item_id IS NULL AND ${visibleCaptureSql(this.store.db)}`,[ids]);
+    return new Map(rows.map(r=>[r.id,hash([r.fingerprint,...(r.source==='notification'?['notification-fields-v1']:[]),r.results])]));
+  }
+  async aggregate(limit=32,settledBefore?:number){
+    const db=this.store.db;
+    const groups=await db.all<{group_key:string;generation:string}>(`SELECT item_id AS group_key,revision AS generation
+      FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text='' AND ($1::timestamptz IS NULL OR updated_at<=$1)
+      ORDER BY updated_at,id LIMIT $2`,[settledBefore===undefined?null:new Date(settledBefore),Math.min(100,Math.max(1,limit))]);
+    for(const group of groups)await db.transaction(async tx=>{
+      const current=await tx.get(`SELECT id FROM pipeline_work_queue WHERE kind='ctx_dirty' AND item_id=$1
+        AND revision=$2 AND content_text='' FOR UPDATE SKIP LOCKED`,[group.group_key,group.generation]);
+      if(!current)return;
+      const ids=await tx.all<{id:string}>('SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=$1 ORDER BY occurred_at,id LIMIT 1001 FOR SHARE',[group.group_key]);
+      if(ids.length>1000){
+        await tx.run("UPDATE pipeline_work_queue SET content_text='group_member_limit' WHERE id=$1",[current.id]);
+        return;
       }
-      if(own)db.exec('COMMIT');
-    }catch(error){if(own&&db.isTransaction)db.exec('ROLLBACK');throw error;}
-    store.installContextHistoryInvalidation();
-  }
-  revision(id:string){return this.store.db.prepare("SELECT revision FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(id)?.revision;}
-  /** Installed after MaterialStore creates its tables. Revision changes invalidate
-   * derived artifacts and their descendants through the existing archive graph. */
-  enableMaterialLineage(){installSchemaPlan(this.store.db,[evidenceMaterialLineageSchemaInstallation]);}
-  fingerprint(id:string){const row=this.store.db.prepare("SELECT fingerprint,capture_source source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(id);if(!row||!this.store.isCurrentEvidence(id))return null;return hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),this.store.db.prepare("SELECT revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id=? AND kind='perception_result' AND current=1 ORDER BY revision").all(id)]);}
-  fingerprints(ids:readonly string[]):Map<string,string>{
-    const out=new Map<string,string>(),unique=[...new Set(ids)];
-    if(!unique.length)return out;
-    const currentSet=this.store.currentEvidenceIds(unique);
-    const currentIds=unique.filter(id=>currentSet.has(id));
-    if(!currentIds.length)return out;
-    const encoded=JSON.stringify(currentIds),db=this.store.db;
-    const rows=db.prepare("SELECT id,fingerprint,capture_source source FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))").all(encoded) as {id:string;fingerprint:string;source:string|null}[];
-    const perceptions=new Map<string,{kind:string;text:unknown}[]>();
-    for(const p of db.prepare("SELECT item_id,revision AS kind,json_extract(metadata_json,'$.text') AS text FROM item_outputs WHERE item_id IN (SELECT value FROM json_each(?)) AND kind='perception_result' AND current=1 ORDER BY item_id,revision").all(encoded) as {item_id:string;kind:string;text:unknown}[]){
-      const list=perceptions.get(p.item_id)??[];list.push({kind:p.kind,text:p.text});perceptions.set(p.item_id,list);
-    }
-    for(const row of rows){
-      out.set(row.id,hash([row.fingerprint,...(row.source==='notification'?['notification-fields-v1']:[]),perceptions.get(row.id)??[]]));
-    }
-    return out;
-  }
-  /** Incremental, deterministic exact-text reduction. No semantic inference or model calls. */
-  aggregate(limit=32,settledBefore?:number){
-    const db=this.store.db,groups=db.prepare("SELECT item_id AS group_key,CAST(revision AS INTEGER) AS generation FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text='' AND (? IS NULL OR CAST(updated_at AS INTEGER)<=?) LIMIT ?").all(settledBefore??null,settledBefore??null,Math.min(100,Math.max(1,limit))) as {group_key:string;generation:number}[];
-    for(const group of groups){
-      // A 5-minute bucket may contain a replay burst: page on identity, bound every artifact.
-      const ids=db.prepare('SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=? ORDER BY occurred_at,id LIMIT 1001').all(group.group_key);
-      if(ids.length>1000){db.prepare("UPDATE pipeline_work_queue SET content_text='group_member_limit' WHERE id=? AND kind='ctx_dirty' AND revision=?").run(`ctx_dirty:${group.group_key}`,String(group.generation));continue;}
-      const currentSet=this.store.currentEvidenceIds(ids.map(row=>String(row.id)));
-      const orderedIds=ids.map(row=>String(row.id)).filter(id=>currentSet.has(id));
-      const recordsById=new Map(this.store.evidence(orderedIds).map(record=>[record.id,record]));
+      const orderedIds=ids.map(r=>r.id);
+      const recordsById=new Map((await this.store.evidence(orderedIds)).map(record=>[record.id,record]));
       const parts:CaptureRecord[][]=[];let part:CaptureRecord[]=[],characters=0;const texts=new Set<string>();
       for(const id of orderedIds){
         const record=recordsById.get(id);if(!record)continue;
@@ -112,19 +68,8 @@ export class EvidenceArchive {
         part.push(record);if(!texts.has(text)){characters+=Math.min(text.length,12000);texts.add(text);}
       }
       if(part.length)parts.push(part);
-      db.exec('BEGIN IMMEDIATE');
-      try{
-        // The member snapshot was assembled outside the write transaction. A
-        // concurrent intake, correction or deletion must keep this group dirty
-        // instead of publishing a stale subset (and waking downstream models).
-        const current=db.prepare("SELECT CAST(revision AS INTEGER) AS generation,content_text AS error FROM pipeline_work_queue WHERE id=? AND kind='ctx_dirty'").get(`ctx_dirty:${group.group_key}`) as {generation:number;error:string}|undefined;
-        const currentIds=db.prepare('SELECT id FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL AND observation_key=? ORDER BY occurred_at,id LIMIT 1001').all(group.group_key);
-        if(!current||current.generation!==group.generation||current.error!==''||
-          ids.length!==currentIds.length||ids.some((row,index)=>row.id!==currentIds[index].id)){
-          db.exec('ROLLBACK');continue;
-        }
         const retained=new Set<string>();
-        const fpMap=parts.length?this.fingerprints(parts.flatMap(records=>records.map(r=>r.id))):new Map<string,string>();
+        const fpMap=parts.length?await this.fingerprints(parts.flatMap(records=>records.map(r=>r.id))):new Map<string,string>();
         for(const records of parts){
           records.sort((a,b)=>a.capturedAt.localeCompare(b.capturedAt)||a.id.localeCompare(b.id));
           const entries=new Map<string,{text:string;ids:string[];firstAt:string;lastAt:string;complete:boolean}>();
@@ -133,48 +78,58 @@ export class EvidenceArchive {
             entry.ids.push(record.id);entry.lastAt=record.capturedAt;entries.set(contentHash,entry);
           }
           if(!records.some(r=>r.ocrText.length))continue;
-          const inputs=records.map(r=>({id:r.id,fingerprint:fpMap.get(r.id)??this.fingerprint(r.id)!}));
+          const inputs=records.map(r=>({id:r.id,fingerprint:fpMap.get(r.id)!}));
           const text=[...entries.values()].map(e=>e.text).filter(Boolean).join('\n\n').slice(0,12000);
           const metadata={grouping:'fixed_time_and_explicit_identity',semanticGrouping:false,observationCount:records.length,uniqueTexts:entries.size,complete:[...entries.values()].every(e=>e.complete)&&[...entries.values()].reduce((n,e)=>n+e.text.length+2,0)<=12002,entries:[...entries.values()].map(({text,...e})=>({...e,characters:text.length})),originalCharacters:records.reduce((n,r)=>n+r.ocrText.length,0),characters:text.length};
           const revision=hash([inputs,'mote.exact-segment','1',metadata]),id=hash([group.group_key,records[0].id]);retained.add(id);
-          if(db.prepare("SELECT 1 FROM item_outputs WHERE id=? AND kind='ctx_artifact' AND revision=?").get(id,revision))continue;
-          this.save(id,String(group.group_key),revision,{kind:'segment',text,metadata},inputs,'mote.exact-segment','1',hash({windowMs:300000,maxCharacters:12000,maxMembers:100}),[...entries.values()].map(e=>e.ids[0]));
+          if(await this.revision(id)===revision)continue;
+          await this.save(id,String(group.group_key),revision,{kind:'segment',text,metadata},inputs,'mote.exact-segment','1',hash({windowMs:300000,maxCharacters:12000,maxMembers:100}),[...entries.values()].map(e=>e.ids[0]));
         }
-        const staleArtifacts=db.prepare("SELECT id FROM item_outputs WHERE kind='ctx_artifact' AND item_id=? AND json_extract(metadata_json,'$.kind')='segment'").all(group.group_key).map(row=>String(row.id)).filter(id=>!retained.has(id));
-        if(staleArtifacts.length)deleteContextArtifacts(db,staleArtifacts);
-        db.prepare("DELETE FROM pipeline_work_queue WHERE id=? AND kind='ctx_dirty' AND revision=?").run(`ctx_dirty:${group.group_key}`,String(group.generation));
-        db.exec('COMMIT');
-      }catch(error){if(db.isTransaction){db.exec('ROLLBACK');}throw error;}
-    }
+        const stale=await tx.all<{id:string}>(`SELECT id FROM item_outputs WHERE kind='ctx_artifact' AND item_id=$1
+          AND metadata_json->>'kind'='segment' AND id<>ALL($2)`,[group.group_key,[...retained]]);
+        if(stale.length)await removeArtifacts(tx,stale.map(r=>r.id));
+        await tx.run('DELETE FROM pipeline_work_queue WHERE id=$1 AND revision=$2',[current.id,group.generation]);
+    });
     return groups.length;
   }
-  save(id:string,group:string,revision:string,output:ArtifactOutput,inputs:{id:string;fingerprint:string}[],processor:string,version:string,configFingerprint:string,representatives=inputs.map(i=>i.id),parents:{id:string;revision:string}[]=[],materialInputs:ArtifactMaterialInput[]=[]){
-    const db=this.store.db,records=inputs.map(i=>db.prepare("SELECT occurred_at AS capturedAt,device_id AS deviceId,json_extract(payload_json,'$.appId') AS appId,capture_source AS source FROM items WHERE id=? AND fingerprint IS NOT NULL AND deleted_at IS NULL").get(i.id)).filter(Boolean) as {capturedAt:string;deviceId:string;appId:string;source:string}[],upstream=parents.map(ref=>this.get(ref.id));
+  async save(id:string,group:string,revision:string,output:ArtifactOutput,inputs:{id:string;fingerprint:string}[],processor:string,version:string,configFingerprint:string,representatives=inputs.map(i=>i.id),parents:{id:string;revision:string}[]=[],materialInputs:ArtifactMaterialInput[]=[]){
+    const db=this.store.db;
+    return db.transaction(async tx=>{
+    const ids=inputs.map(i=>i.id);
+    const raw=await tx.all<{occurred_at:Date;deviceId:string;appId:string;source:string}>(`
+      SELECT occurred_at,device_id AS "deviceId",app_id AS "appId",capture_source AS source FROM items
+      WHERE id=ANY($1) AND fingerprint IS NOT NULL AND deleted_at IS NULL AND NOT privacy_excluded ORDER BY id FOR SHARE`,[ids]);
+    const records=raw.map(r=>({...r,capturedAt:r.occurred_at.toISOString()}));
+    const fp=await this.fingerprints(ids);
+    if(inputs.some(i=>!fp.has(i.id)||fp.get(i.id)!==i.fingerprint))throw Error('evidence_changed');
+    const upstream=await tx.all<{id:string;revision:string;metadata_json:Artifact}>(`SELECT id,revision,metadata_json FROM item_outputs
+      WHERE kind='ctx_artifact' AND id=ANY($1) ORDER BY id FOR SHARE`,[parents.map(p=>p.id)]);
+    if(parents.some(p=>p.id===id||!upstream.some(r=>p.id===r.id&&p.revision===r.revision)))throw Error('evidence_changed');
     if(materialInputs.length>32)throw new Error('material_input_limit');
-    const materialHeads=materialInputs.map(ref=>{const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(ref.ref);if(!match||!Number.isSafeInteger(ref.offset)||ref.offset<0||!Number.isSafeInteger(ref.length)||ref.length<1||ref.length>12000)throw new Error('evidence_changed');
-      const head=db.prepare("SELECT item_id AS id,json_extract(metadata_json,'$.first_at') AS first_at,json_extract(metadata_json,'$.last_at') AS last_at,created_at FROM material_state WHERE id='mh:'||? AND kind='material_head' AND revision=? AND current=1").get(match[1],match[2]) as {id:string;first_at:string|null;last_at:string|null;created_at:string}|undefined;
-      if(!head)throw new Error('evidence_changed');
-      // Query indexes describe original captures, not the connector's logical
-      // source ID. A material with unverifiable members remains unscoped here
-      // and is rejected by EvidenceReader before model disclosure.
-      const summary=db.prepare(`SELECT COUNT(*) AS members,
-        SUM(CASE WHEN m.target_type='capture' AND c.id IS NOT NULL THEN 1 ELSE 0 END) AS captures,
-        MIN(c.device_id) AS min_device,MAX(c.device_id) AS max_device,
-        MIN(COALESCE(json_extract(c.payload_json,'$.appId'),'')) AS min_app,MAX(COALESCE(json_extract(c.payload_json,'$.appId'),'')) AS max_app,
-        MIN(COALESCE(json_extract(c.payload_json,'$.source'),'')) AS min_source,MAX(COALESCE(json_extract(c.payload_json,'$.source'),'')) AS max_source
-        FROM evidence_links m LEFT JOIN items c ON c.fingerprint IS NOT NULL AND c.deleted_at IS NULL AND c.id=CASE WHEN m.target_type='capture' AND substr(m.target_id,1,8)='capture:' THEN substr(m.target_id,9) WHEN m.target_type='capture' THEN m.target_id END
-        WHERE m.owner_type='material_rev' AND m.owner_id=?||'@'||?`).get(head.id,match[2]) as {members:number;captures:number|null;min_device:string|null;max_device:string|null;min_app:string|null;max_app:string|null;min_source:string|null;max_source:string|null};
-      const verified=summary.members>0&&summary.members===summary.captures;
-      const only=(min:string|null,max:string|null)=>verified&&min!==null&&min===max?min:'';
-      return {head,revision:match[2],scope:{deviceId:only(summary.min_device,summary.max_device),appId:only(summary.min_app,summary.max_app),source:only(summary.min_source,summary.max_source)}};});
-    if((!records.length&&!parents.length&&!materialHeads.length)||parents.some((ref,i)=>upstream[i]?.revision!==ref.revision)||inputs.some(i=>this.fingerprint(i.id)!==i.fingerprint))throw new Error('evidence_changed');
-    const scopeRecords=[...records,...upstream.flatMap(a=>a?[{capturedAt:a.firstAt,deviceId:a.deviceId,appId:a.appId,source:a.source},{capturedAt:a.lastAt,deviceId:a.deviceId,appId:a.appId,source:a.source}]:[]),...materialHeads.flatMap(({head,scope})=>[{capturedAt:head.first_at??head.created_at,...scope},{capturedAt:head.last_at??head.created_at,...scope}])],times=scopeRecords.map(r=>r.capturedAt).sort(),contentHash=hash(output.text);
+    const materialHeads=[];
+    for(const ref of materialInputs){
+      const match=/^material:(mat_[a-f0-9]{64})@([a-f0-9]{64})$/.exec(ref.ref);
+      if(!match||!Number.isSafeInteger(ref.offset)||ref.offset<0||!Number.isSafeInteger(ref.length)||ref.length<1||ref.length>12000)throw Error('evidence_changed');
+      const row=await tx.get<{id:string;first_at:string|null;last_at:string|null;created_at:Date}>(`SELECT item_id id,
+        metadata_json->>'first_at' first_at,metadata_json->>'last_at' last_at,created_at FROM material_state
+        WHERE id='mh:'||$1 AND kind='material_head' AND revision=$2 AND current FOR SHARE`,[match[1],match[2]]);
+      if(!row)throw Error('evidence_changed');
+      const head={...row,created_at:row.created_at.toISOString()};
+      const members=await tx.all<{device_id:string;app_id:string;capture_source:string}>(`SELECT i.device_id,i.app_id,i.capture_source
+        FROM evidence_links e LEFT JOIN items i ON e.target_type='capture' AND i.id=regexp_replace(e.target_id,'^capture:','')
+          AND i.deleted_at IS NULL AND NOT i.privacy_excluded WHERE e.owner_type='material_rev' AND e.owner_id=$1`,[match[1]+'@'+match[2]]);
+      const only=(key:keyof typeof members[number])=>members.every(m=>m[key]===members[0][key])?members[0]?.[key]??'':'';
+      materialHeads.push({head,revision:match[2],scope:{deviceId:only('device_id'),appId:only('app_id'),source:only('capture_source')}});
+    }
+    if(!records.length&&!parents.length&&!materialHeads.length)throw Error('evidence_changed');
+    const scopeRecords=[...records,...upstream.map(r=>r.metadata_json).flatMap(a=>a?[{capturedAt:a.firstAt,deviceId:a.deviceId,appId:a.appId,source:a.source},{capturedAt:a.lastAt,deviceId:a.deviceId,appId:a.appId,source:a.source}]:[]),...materialHeads.flatMap(({head,scope})=>[{capturedAt:head.first_at??head.created_at,...scope},{capturedAt:head.last_at??head.created_at,...scope}])],times=scopeRecords.map(r=>r.capturedAt).sort(),contentHash=hash(output.text);
     const artifact:Artifact={id,revision,kind:output.kind,processor,processorVersion:version,configFingerprint,generatedAt:new Date().toISOString(),firstAt:times[0],lastAt:times.at(-1)!,deviceId:scopeRecords.every(r=>r.deviceId===scopeRecords[0].deviceId)?scopeRecords[0].deviceId:'',appId:scopeRecords.every(r=>r.appId===scopeRecords[0].appId)?scopeRecords[0].appId:'',source:scopeRecords.every(r=>r.source===scopeRecords[0].source)?scopeRecords[0].source:'',members:inputs.map(i=>i.id),representatives,contentHash,metadata:output.metadata,parents,...(materialInputs.length?{materialInputs}:{} )};
     // Replaying an immutable result must not evict its descendants or withdraw
     // Memory checkpoints. Validate all current inputs above before reusing it.
-    const existingRow=db.prepare("SELECT item_id,content_text,metadata_json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(id) as {item_id:string;content_text:string;metadata_json:string}|undefined;
+    const existingRow=await tx.get<{item_id:string;content_text:string;metadata_json:StoredArtifactPayload}>(
+      "SELECT item_id,content_text,metadata_json FROM item_outputs WHERE id=$1 AND kind='ctx_artifact' FOR UPDATE",[id]);
     if(existingRow&&existingRow.item_id===group){
-      const parsed=JSON.parse(existingRow.metadata_json) as StoredArtifactPayload;
+      const parsed=existingRow.metadata_json;
       const existing=stripArtifactInternal(parsed);
       const {generatedAt:priorGeneratedAt,...prior}=existing,{generatedAt:nextGeneratedAt,...next}=artifact;
       const priorInputs=[...(parsed._inputs??[])].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
@@ -184,58 +139,68 @@ export class EvidenceArchive {
     }
     const dedupMaterialDeps=[...new Map(materialHeads.map(m=>[m.head.id,{materialId:m.head.id,revision:m.revision}])).values()];
     const stored:StoredArtifactPayload={...artifact,_inputs:inputs,...(dedupMaterialDeps.length?{_materialDeps:dedupMaterialDeps}:{})};
-    deleteContextArtifacts(db,[id]);
-    const nowIso=new Date().toISOString();
-    db.prepare("INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'ctx_artifact',?,?,?,1,?,?)")
-      .run(id,group,revision,output.text,JSON.stringify(stored),artifact.firstAt,artifact.lastAt);
-    syncContextArtifactEdges(db,id,inputs,parents,dedupMaterialDeps,nowIso);
-    if(output.text)insertItemFts(db,id,'artifact','',output.text);
-    db.prepare("INSERT INTO memory_events(id,item_id,kind,revision,content_text,metadata_json,current,created_at,updated_at) VALUES(?,?,'ctx_artifact_event','ready','','{}',1,?,?)")
-      .run(`art_ev:${randomUUID()}`,id,nowIso,nowIso);
+    if(existingRow)await removeArtifacts(tx,[id]);
+    await tx.run(`INSERT INTO item_outputs(id,item_id,kind,revision,content_text,metadata_json,created_at,updated_at)
+      VALUES($1,$2,'ctx_artifact',$3,$4,$5,$6,$7)`,[id,group,revision,output.text,stored,artifact.firstAt,artifact.lastAt]);
+    await syncContextArtifactEdges(tx,id,inputs,parents,dedupMaterialDeps);
+    await tx.run(`INSERT INTO memory_events(seq,id,item_id,kind,revision)
+      VALUES($1,$2,$3,'ctx_artifact_event','ready')`,[await allocateSequence(tx,'memory_events'),'art_ev:'+randomUUID(),id]);
     return artifact;
+    });
   }
-  get(id:string){
-    const row=this.store.db.prepare("SELECT content_text,metadata_json FROM item_outputs WHERE id=? AND kind='ctx_artifact'").get(id) as {content_text:string;metadata_json:string}|undefined;
-    return row?{...stripArtifactInternal(JSON.parse(row.metadata_json) as StoredArtifactPayload),text:row.content_text}:undefined;
+  async get(id:string){
+    const row=await this.store.db.get<{metadata_json:StoredArtifactPayload;content_text:string}>(
+      "SELECT metadata_json,content_text FROM item_outputs WHERE id=$1 AND kind='ctx_artifact'",[id]);
+    return row?{...stripArtifactInternal(row.metadata_json),text:row.content_text}:undefined;
   }
-  page(args:Range&{query?:string;id?:string;maxCharacters?:number;originalTimeScope?:boolean}={}){
-    const db=this.store.db,where=["a.kind='ctx_artifact'"],values:(string|number)[]=[],budget=Math.max(1000,Math.min(args.maxCharacters??(args.id?24000:12000),24000));
-    if(args.sourceIds!==undefined){
-      // Filter complete source lineage before paging: a hidden artifact must
-      // contribute neither a preview, cursor position nor a character count.
-      const materials=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='material_state'").get());
-      where.push(`(WITH RECURSIVE lineage(id) AS (
-        SELECT a.id UNION SELECT json_extract(p.value,'$.id') FROM item_outputs parent,json_each(parent.metadata_json,'$.parents') p JOIN lineage l ON parent.id=l.id WHERE parent.kind='ctx_artifact'
-      ), origins(source_id) AS (
-        SELECT COALESCE(json_extract(c.payload_json,'$.provenance.sourceId'),'') FROM item_outputs ia,json_each(ia.metadata_json,'$._inputs') i JOIN lineage l ON ia.id=l.id LEFT JOIN items c ON c.id=json_extract(i.value,'$.id') AND c.fingerprint IS NOT NULL AND c.deleted_at IS NULL WHERE ia.kind='ctx_artifact'
-        ${materials?"UNION ALL SELECT h.content_text FROM item_outputs ia,json_each(ia.metadata_json,'$._materialDeps') m JOIN lineage l ON ia.id=l.id LEFT JOIN material_state h ON h.id='mh:'||json_extract(m.value,'$.materialId') AND h.kind='material_head' WHERE ia.kind='ctx_artifact'":''}
-      ) SELECT COUNT(*)>0 AND MIN(COALESCE(source_id,'') IN (SELECT value FROM json_each(?))) FROM origins)`);
-      values.push(JSON.stringify(args.sourceIds));
+  async page(args:Range&{query?:string;id?:string;maxCharacters?:number;originalTimeScope?:boolean}={}){
+    const db=this.store.db,p=new PgParams(),where=["a.kind='ctx_artifact'"],budget=Math.max(1000,Math.min(args.maxCharacters??(args.id?24000:12000),24000));
+    const sources=p.bind(args.sourceIds);
+    where.push(`(WITH RECURSIVE lineage(id) AS (
+        SELECT a.id UNION SELECT e.target_id FROM lineage l JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='ctx_artifact'
+      ), origins AS (
+        SELECT i.source_id FROM lineage l JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='item'
+        LEFT JOIN items i ON i.id=e.target_id AND i.deleted_at IS NULL AND NOT i.privacy_excluded AND ${visibleCaptureSql(db)}
+        UNION ALL SELECT m.content_text FROM lineage l JOIN evidence_links e ON e.owner_id=l.id AND e.owner_type='ctx_artifact' AND e.target_type='material'
+        LEFT JOIN material_state m ON m.id='mh:'||e.target_id AND m.current AND e.role='material:'||m.revision
+      ) SELECT count(*)>0 AND bool_and(${sources}::text[] IS NULL OR coalesce(source_id,'')=ANY(${sources})) FROM origins)`);
+    for(const key of ['deviceId','appId','source','id'] as const)if(args[key]){
+      const col=key==='id'?'a.id':`a.metadata_json->>'${key}'`;
+      where.push(`(${col}=${p.bind(args[key])}${args.originalTimeScope&&key!=='id'?" OR "+col+"=''":''})`);
     }
-    for(const [key,expr] of [['deviceId',"json_extract(a.metadata_json,'$.deviceId')"],['appId',"json_extract(a.metadata_json,'$.appId')"],['source',"json_extract(a.metadata_json,'$.source')"],['id','a.id']] as const)if(args[key]){
-      // Missing aggregate scope is only a candidate. EvidenceReader validates
-      // every original dependency before returning an original-scoped page.
-      where.push(args.originalTimeScope&&key!=='id'?`(${expr}=? OR ${expr}='')`:`${expr}=?`);values.push(args[key]!);}
-    // Only fully contained segments are disclosed under a narrowed query scope.
-    if(!args.originalTimeScope){if(args.after){where.push('a.created_at>=?');values.push(args.after);}if(args.before){where.push('a.updated_at<?');values.push(args.before);}}
-    // Model reads validate every original member after this page. A derived
-    // material may be activity-only media even when its source is `media`.
-    if(!args.originalTimeScope){if(args.collection==='activity')where.push("json_extract(a.metadata_json,'$.source')='activity'");else if(args.collection==='content')where.push("json_extract(a.metadata_json,'$.source')!='activity'");}
-    if(args.query)for(const term of args.query.trim().split(/\s+/u).slice(0,12)){if(Array.from(term).length>=3){where.push("a.id IN (SELECT item_id FROM items_fts WHERE items_fts MATCH ? AND kind='artifact')");values.push('\"'+term.replaceAll('\"','\"\"')+'\"');}else{where.push('instr(lower(a.content_text),lower(?))>0');values.push(term);}}
-    const scopeHash=hash({...args,cursor:undefined});let cursor:{at:string;id:string;scope:string}|undefined;
-    if(args.cursor){cursor=z.object({at:z.string(),id:z.string(),scope:z.literal(scopeHash)}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));where.push('(a.updated_at<? OR (a.updated_at=? AND a.id>?))');values.push(cursor.at,cursor.at,cursor.id);}
-    const rows=db.prepare(`SELECT a.id,a.metadata_json AS json,substr(a.content_text,1,?) AS preview,length(a.content_text) AS characters FROM item_outputs a WHERE ${where.join(' AND ')} ORDER BY a.updated_at DESC,a.id LIMIT ?`).all(args.id?12000:400,...values,Math.min(args.limit??20,100)+1);
-    const items:ReturnType<EvidenceArchive['get']>[]=[];let used=0,truncated=false;
-    for(const row of rows){const artifact={...stripArtifactInternal(JSON.parse(String(row.json)) as StoredArtifactPayload),text:String(row.preview)};const {text,...metadata}=artifact;const {entries:memberDetails,...rawDetailMetadata}=artifact.metadata;
+    if(!args.originalTimeScope){
+      if(args.after)where.push('a.created_at>='+p.bind(args.after));
+      if(args.before)where.push('a.updated_at<'+p.bind(args.before));
+      if(args.collection)where.push("a.metadata_json->>'source'"+(args.collection==='activity'?'=':'<>')+"'activity'");
+    }
+    if(args.query)for(const word of args.query.trim().split(/\s+/u).slice(0,12))where.push('a.content_text ILIKE '+p.bind(substringPattern(word)));
+    const scopeHash=hash({...args,cursor:undefined});
+    if(args.cursor){
+      const c=z.object({at:z.string(),id:z.string(),scope:z.literal(scopeHash)}).parse(JSON.parse(Buffer.from(args.cursor,'base64url').toString()));
+      const pos=p.bind(c.at);where.push(`(a.updated_at<${pos} OR (a.updated_at=${pos} AND a.id>${p.bind(c.id)}))`);
+    }
+    const rows=await db.all<{json:StoredArtifactPayload;preview:string;characters:number}>(`SELECT a.metadata_json AS json,
+      left(a.content_text,${p.bind(args.id?12000:400)}) AS preview,length(a.content_text) AS characters FROM item_outputs a
+      WHERE ${where.join(' AND ')} ORDER BY a.updated_at DESC,a.id LIMIT ${p.bind(Math.min(args.limit??20,100)+1)}`,p.values);
+    const items:(Artifact&{text:string})[]=[];let used=0,truncated=false;
+    for(const row of rows){const artifact={...stripArtifactInternal(row.json),text:String(row.preview)};const {text,...metadata}=artifact;const {entries:memberDetails,...rawDetailMetadata}=artifact.metadata;
       // Unified products duplicate exact quotes for independent consumers. Keep
       // source expansion readable under the ordinary response budget instead of
       // returning an empty page when one full product bundle is larger than it.
       const {workRecords,events,memoryCandidates,actionCues,evidenceRanges,memoryCoverage,...productHeader}=rawDetailMetadata;
       const detailMetadata=artifact.kind==='semantic'&&[1,2,3].includes(Number(rawDetailMetadata.productsVersion))?{...productHeader,productCounts:{workRecords:Array.isArray(workRecords)?workRecords.length:0,events:Array.isArray(events)?events.length:0,memoryCandidates:Array.isArray(memoryCandidates)?memoryCandidates.length:0,actionCues:Array.isArray(actionCues)?actionCues.length:0,evidenceRanges:Array.isArray(evidenceRanges)?evidenceRanges.length:0},productBodiesOmitted:true}:rawDetailMetadata;const value={...metadata,metadata:detailMetadata,...(!args.id?{members:artifact.members.slice(0,3),representatives:artifact.representatives.slice(0,3),metadata:{observationCount:artifact.members.length,uniqueTexts:artifact.metadata.uniqueTexts,complete:artifact.metadata.complete,characters:artifact.metadata.characters,detail:artifact.id}}:{}),text:text.slice(0,args.id?12000:400),textRange:{offset:0,total:Number(row.characters),complete:Number(row.characters)<=text.length}};const cost=JSON.stringify(value).length;if(items.length>=Math.min(args.limit??20,100)||used+cost>budget){truncated=true;break;}items.push(value);used+=cost;}
     const last=items.at(-1);
-    return {items,nextCursor:truncated&&last?Buffer.from(JSON.stringify({at:last.lastAt,id:last.id,scope:scopeHash})).toString('base64url'):null,truncated,characters:used,budget,coverage:{...(args.sourceIds===undefined?{pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)}:{}),scope:'processed_segments_only',fallback:'search_context',originalsPreserved:true}};
+    return {items,nextCursor:truncated&&last?Buffer.from(JSON.stringify({at:last.lastAt,id:last.id,scope:scopeHash})).toString('base64url'):null,truncated,characters:used,budget,coverage:{...(args.sourceIds===undefined?{...await this.pending()}:{}),scope:'processed_segments_only',fallback:'search_context',originalsPreserved:true}};
   }
-  artifactCount(){return Number(this.store.db.prepare("SELECT COUNT(*) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n);}
-  stats(){const db=this.store.db;return {observations:Number(db.prepare('SELECT COUNT(*) AS n FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL').get()!.n),contents:Number(db.prepare("SELECT COUNT(DISTINCT json_extract(metadata_json,'$.contentHash')) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n),artifacts:Number(db.prepare("SELECT COUNT(*) AS n FROM item_outputs WHERE kind='ctx_artifact'").get()!.n),pendingGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty'").get()!.n),blockedGroups:Number(db.prepare("SELECT COUNT(*) AS n FROM pipeline_work_queue WHERE kind='ctx_dirty' AND content_text!=''").get()!.n)};}
-  collect(){}
+  private async pending(){
+    return (await this.store.db.get<{pendingGroups:number;blockedGroups:number}>(`SELECT count(*) AS "pendingGroups",
+      count(*) FILTER(WHERE content_text!='') AS "blockedGroups" FROM pipeline_work_queue WHERE kind='ctx_dirty'`))!;
+  }
+  async artifactCount(){return (await this.store.db.get<{n:number}>("SELECT count(*) n FROM item_outputs WHERE kind='ctx_artifact'"))!.n;}
+  async stats(){
+    const row=await this.store.db.get<{observations:number;contents:number;artifacts:number}>(`SELECT
+      (SELECT count(*) FROM items WHERE fingerprint IS NOT NULL AND deleted_at IS NULL) observations,
+      count(DISTINCT metadata_json->>'contentHash') contents,count(*) artifacts FROM item_outputs WHERE kind='ctx_artifact'`);
+    return {...row!,...await this.pending()};
+  }
 }

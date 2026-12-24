@@ -1,7 +1,6 @@
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import type {SchemaInstallation,SchemaPrerequisite} from './schema-installation.js';
-import {DAILY_EVIDENCE_STATS_DDL} from './daily-evidence-stats.js';
 
 export const V2_SCHEMA_VERSION = 2;
 
@@ -670,7 +669,6 @@ export function installUnifiedStorageSchema(db:DatabaseSync){
       PRIMARY KEY(kind, item_id, fts_rowid)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS items_fts_keys_item ON items_fts_keys(item_id, kind);
-    ${DAILY_EVIDENCE_STATS_DDL}
     ${CONTEXT_ANNOTATIONS_DDL}
     ${EVIDENCE_LINKS_DDL}
     DROP TRIGGER IF EXISTS capture_import_declaration_removed;
@@ -1103,7 +1101,6 @@ export function installV2StorageSchema(db:DatabaseSync){
     CREATE INDEX IF NOT EXISTS memories_materialized_validity ON memories(valid_from,valid_until,status,superseded_by);
     CREATE INDEX IF NOT EXISTS memories_materialized_tier_kind ON memories(tier,kind,status,sort_at DESC);
     CREATE INDEX IF NOT EXISTS memories_materialized_pending ON memories(id) WHERE status IS NULL;
-    ${DAILY_EVIDENCE_STATS_DDL}
 
     CREATE TABLE IF NOT EXISTS conversations(
       id TEXT PRIMARY KEY,
