@@ -255,8 +255,8 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     });
     const captureRecords=fastOwnerMembership
       ?(ids.length?(await this.store.db.all('SELECT id FROM items WHERE id IN (SELECT value FROM jsonb_array_elements_text($1::jsonb)) AND fingerprint IS NOT NULL AND deleted_at IS NULL',[JSON.stringify(ids)]) as {id:string}[]).map(row=>({id:row.id} as CaptureRecord)):[])
-      :metadataOnly?await scopeRecords(this.store,ids):await this.store.evidence(ids);
-    const chunks=parts?parts.files.filter(record=>selectedIds!.has(record.id)):await this.files?.evidence(ids,metadataOnly)??[];
+      :metadataOnly?await scopeRecords(this.store,ids):includeHistorical?await this.store.ownerArchiveEvidence(ids):await this.store.evidence(ids);
+    const chunks=parts?parts.files.filter(record=>selectedIds!.has(record.id)):await this.files?.evidence(ids,metadataOnly,includeHistorical)??[];
     const records=[...captureRecords,...materialRecords,...chunks];
     if(fastOwnerMembership)return records;
     const contexts=metadataOnly?undefined:await this.materials?.contextsForEvidence(records);
@@ -732,7 +732,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     };
     const proofs=batch?.proofs;
     let anchors:Awaited<ReturnType<MemoryStore['readEvidenceIfCurrent']>>;
-    if(allowPausedSource)anchors=await this.memories.readEvidence(lineage.evidenceIds);
+    if(allowPausedSource)anchors=await this.archivedEvidence(lineage.evidenceIds.map(id=>formatEvidenceRef('capture',id)),scope);
     else if(proofs&&!lineage.evidenceIds.some(id=>proofs.ambiguous.has(id))){
       // A missing record may have a release receipt. A returned stale record
       // must be rejected, exactly as in readEvidenceIfCurrent.
@@ -756,7 +756,7 @@ export class EvidenceReader implements CaptureRead,CaptureContextRead,SourceFile
     const direct=new Set(lineage.evidenceIds);
     for(const id of ids){
       // Raw lineage checks do not load the archived JSON/text/image payload.
-      const record=batch?.metadata?batch.metadata.get(id):await scopeRecord(this.store,id)??(await this.readEvidence([formatEvidenceRef('capture',id)],scope,allowPausedSource,batch?.batchViews,'metadata'))[0];
+      const record=batch?.metadata&&!allowPausedSource?batch.metadata.get(id):await scopeRecord(this.store,id)??(await this.readEvidence([formatEvidenceRef('capture',id)],scope,allowPausedSource,allowPausedSource?undefined:batch?.batchViews,'metadata'))[0];
       if(!record){if(await retained(id,!direct.has(id)&&materialAncestors.has(id)?'material':undefined))continue;return false;}
       if(record.privacy.excluded||!withinEvidenceScope(record,scope)||!await currentEvidence(id))return false;
       if(!batch?.batchViews.nonFiles?.has(id)&&!await fileAttachmentAvailable(this.store,id,true))return false;

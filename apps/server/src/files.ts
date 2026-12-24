@@ -381,15 +381,15 @@ export class FileStore {
   speakerAttributions(captureId:string,artifactId:string){
     return readFileSpeakerAttributions(this.store,captureId,artifactId);
   }
-  private async chunkRecords(rows:Chunk[]){
+  private async chunkRecords(rows:Chunk[],ownerArchive=false){
     if(!rows.length)return [];
     const ids=[...new Set(rows.map(c=>c.capture_id))];
-    const parents=new Map((await this.store.evidenceMetadata(ids)).map(r=>[r.id,r]));
+    const parents=new Map((await (ownerArchive?this.store.ownerArchiveEvidence(ids,true):this.store.evidenceMetadata(ids))).map(r=>[r.id,r]));
     const versions=new Map((await this.store.db.all<Version>(`SELECT ${FV_COLS} FROM file_control_state v
       WHERE v.kind='file_version' AND v.item_id=ANY($1)`,[ids])).map(v=>[v.capture_id,v]));
     const names=new Map<string,Awaited<ReturnType<typeof readFileSpeakerAttributions>>>();
     for(const c of rows)if(!names.has(c.artifact_id))names.set(c.artifact_id,await this.speakerAttributions(c.capture_id,c.artifact_id));
-    const current=await this.currentEvidenceIds(rows.map(c=>c.id));
+    const current=await this.currentEvidenceIds(rows.map(c=>c.id),ownerArchive);
     return rows.flatMap(c=>{
       const parent=parents.get(c.capture_id),version=versions.get(c.capture_id);
       return parent&&version&&current.has(c.id)?[this.chunkRecord(c,names.get(c.artifact_id)!,parent,version)]:[];
@@ -399,10 +399,10 @@ export class FileStore {
     const metadata=JSON.parse(c.metadata??'{}'),attribution=metadata.speaker?attributions[metadata.speaker]:undefined;
     return {...record,id:c.id,capturedAt:record.capturedAt,deviceId:record.deviceId,appName:record.appName,windowTitle:record.windowTitle,sourceType:'file',ocrText:(metadata.speaker?`[${metadata.speaker}] `:'')+c.text,durationMs:0,provenance:{...record.provenance!,layer:'derived'},fileEvidence:fileEvidenceSchema.parse({captureId:c.capture_id,revision:v.revision,artifactId:c.artifact_id,chunkId:c.id,...metadata,...(attribution?{speakerAttribution:attribution}:{}),...(c.start_ms===null?{}:{startMs:c.start_ms,endMs:c.end_ms})})};
   }
-  async evidence(ids:readonly string[],metadataOnly=false){
-    const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns(metadataOnly)} ${this.chunkScope({},new PgParams())} AND c.id=ANY($1)`,[ids]);
+  async evidence(ids:readonly string[],metadataOnly=false,ownerArchive=false){
+    const rows=await this.store.db.all<Chunk>(`SELECT ${this.columns(metadataOnly)} ${this.chunkScope({},new PgParams(),ownerArchive)} AND c.id=ANY($1)`,[ids]);
     const byId=new Map(rows.map(r=>[r.id,r]));
-    return this.chunkRecords(ids.flatMap(id=>byId.get(id)??[]));
+    return this.chunkRecords(ids.flatMap(id=>byId.get(id)??[]),ownerArchive);
   }
   chunks(id:string,offset=0,limit=100){return this.preferredChunks(id,offset,Math.min(limit,200));}
   async preferredChunks(id:string,offset=0,limit=-1){

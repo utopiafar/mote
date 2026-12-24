@@ -23,6 +23,14 @@ export async function reconcileSupersededMemoryJobs(db:PgDatabase,batchIds:reado
     AND NOT EXISTS(SELECT FROM owner_questions WHERE json->>'operationId'='memory:'||j.id AND json->>'state' IN ('open','deferred'))`,[batchIds,reason]);
 }
 
+// A card can share several release receipts with other cards. Remove the
+// forgotten fingerprint from every receipt, retaining the surviving proofs.
+async function removeReleaseFingerprints(tx:Pick<PgDatabase,'run'>,ids:readonly string[]){
+  if(ids.length)await tx.run(`UPDATE memory_provider_evidence_revocations
+    SET json=jsonb_set(json,'{releasedOriginal,memoryFingerprints}',(json#>'{releasedOriginal,memoryFingerprints}')-$1::text[])
+    WHERE (json#>'{releasedOriginal,memoryFingerprints}') ?| $1::text[]`,[ids]);
+}
+
 /** Retire provider access, private work and checkpoints in the same commit.
  * A newer generation carries unacknowledged removals forward. */
 export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],deleted:boolean,releasedOriginal?:ReleasedMemoryOriginal){
@@ -64,6 +72,7 @@ export async function revokeMemoryEvidence(db:PgDatabase,ids:readonly string[],d
     if(deleted){
       changed=await tx.all<Changed>('DELETE FROM memories WHERE id=ANY($1) RETURNING id,tier',[memories]);
       await tx.run("DELETE FROM evidence_links WHERE owner_type='memory' AND owner_id=ANY($1)",[memories]);
+      await removeReleaseFingerprints(tx,memories);
     }else{
       changed=await tx.all<Changed>(`UPDATE memories SET status='stale',updated_at=now(),embedding=NULL,embedding_model=NULL,
         json=json||jsonb_build_object('status','stale','staleReason','evidence_changed','updatedAt',now()) WHERE id=ANY($1)
@@ -103,9 +112,7 @@ export async function retireMemoryProducts(db:PgDatabase,ids:readonly string[],d
       await tx.run(`UPDATE task_records SET state='stale',revision=revision+1,input_json=NULL,result_json=NULL,
         updated_at=now() WHERE id=ANY($1)`,[owners('task')]);
       await tx.run("DELETE FROM evidence_links WHERE (owner_type='memory' AND owner_id=ANY($1)) OR (target_type='item' AND target_id=ANY($1))",[ids]);
-      for(const id of ids)await tx.run(`UPDATE memory_provider_evidence_revocations
-        SET json=json #- ARRAY['releasedOriginal','memoryFingerprints',$1]
-        WHERE json#>'{releasedOriginal,memoryFingerprints}' ? $1`,[id]);
+      await removeReleaseFingerprints(tx,ids);
       await recordMemoryOperationChange(db,ids);
     }
     await bumpProjectionRevision(db,'memory-results','assistant','ideas-base');
